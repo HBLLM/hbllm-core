@@ -17,7 +17,7 @@ from enum import StrEnum
 from typing import Any
 
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.world.cortex_causal import ActionAffordance, CausalPredicate
+from hbllm.hcir.world.causal import ActionAffordance, CausalPredicate
 
 logger = logging.getLogger(__name__)
 

@@ -1617,9 +1617,9 @@ class HCIRSpatialEntityPlanner:
         effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
         if self._learned_barriers:
             effective_barriers.update(self._learned_barriers - {goal, start})
-        from hbllm.hcir.world.predictors.physics import PhysicsPredictor
+        from hbllm.hcir.algorithms.geodesic import compute_geodesic_path
 
-        return PhysicsPredictor.compute_geodesic_path(
+        return compute_geodesic_path(
             start=start,
             goal=goal,
             blocked_nodes=effective_barriers,

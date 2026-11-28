@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from hbllm.hcir.algorithms.geodesic import compute_geodesic_path
 from hbllm.hcir.graph import (
     GoalLifecycle,
     GoalNode,
@@ -25,7 +26,13 @@ from hbllm.hcir.graph import (
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.workspace import HCIRWorkspaceState
-from hbllm.hcir.world.predictors.physics import PhysicsPredictor
+
+
+class _PhysicsPathAdapter:
+    compute_geodesic_path = staticmethod(compute_geodesic_path)
+
+
+PhysicsPredictor = _PhysicsPathAdapter
 
 logger = logging.getLogger(__name__)
 

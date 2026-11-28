@@ -725,14 +725,8 @@ class CognitiveBlackbox:
         state.step_count += 1
         state.last_action_id = chosen_id
         theory = engine.symbolic_theory
-        state.learned_obstacle_features.update(theory.barrier_features)
-        state.learned_traversable_features.update(theory.walkable_features)
         state.learned_target_features.update(theory.goal_features)
-        if engine.avatar_feature is not None:
-            state.avatar_feature = engine.avatar_feature
-        for act_id, dyn in engine.action_dynamics.items():
-            if isinstance(act_id, int):
-                state.action_models[act_id] = dyn
+        state.learned_obstacle_features.update(theory.lethal_features)
 
         for avail in available_actions:
             if avail.action_id == chosen_id:

@@ -65,8 +65,7 @@ from hbllm.hcir.world.percept import RetentionPolicy, apply_boundary_retention
 
 if TYPE_CHECKING:
     from hbllm.hcir.kernel.services import KernelServices
-    from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
-    from hbllm.hcir.world.engine_state import CognitiveContext
+    from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
     from hbllm.hcir.world.surprise_engine import SurpriseEngine
 
 logger = logging.getLogger(__name__)
@@ -171,12 +170,6 @@ class CorticalGroundingBridge:
         self.relation_learner.reset()
         self.tracker.reset()
         self._committed_beliefs.clear()
-        if (
-            not boundary.is_same_context
-            and self.symbolic_theory is not None
-            and self.symbolic_theory.labels_non_stationary
-        ):
-            self.concept_store._concepts.clear()
         for ext in self.feature_registry.extractors:
             if hasattr(ext, "reset_traces"):
                 ext.reset_traces()
@@ -191,7 +184,7 @@ class CorticalGroundingBridge:
 
     def process_perception(
         self,
-        ctx: CognitiveContext | None = None,
+        ctx: Any | None = None,
         extracted_entities: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Stage 1: Converts incoming observation into SGE envelope and updates entity tracking."""
@@ -422,11 +415,23 @@ class CorticalGroundingBridge:
 
         # 3. Dynamic Relation Induction (evaluate only dyads whose participants moved/changed)
         self.relation_learner.observe_entity_states(entity_states, timestamp=now)
+        cand_pairs = self.relation_learner.last_changed_pairs
+        if len(entity_states) > 12:
+            moved_pairs = {
+                pk
+                for pk in cand_pairs
+                if entity_states.get(pk[0], {}).get("moved", False)
+                or entity_states.get(pk[1], {}).get("moved", False)
+            }
+            if step == 0 and not moved_pairs:
+                # On step 0 of dense scenes, cap initial static dyad commits instead of O(N^2) edges.
+                moved_pairs = set(sorted(cand_pairs)[:24])
+            cand_pairs = moved_pairs
         claims, ev_records = self.relation_learner.propose_claims(
             source_channel_id="cortical_perception",
             observation_id=obs_id,
             dependency_group=f"dep_cortex_s{step}",
-            candidate_pairs=self.relation_learner.last_changed_pairs,
+            candidate_pairs=cand_pairs,
         )
 
         # 3b. Fuzzy Adaptive Relation Evaluation & Dual-Channel Commit (ADR 006 Phase F1)
@@ -446,6 +451,12 @@ class CorticalGroundingBridge:
                     continue
                 sub_st = entity_states.get(pair_key[0], {})
                 obj_st = entity_states.get(pair_key[1], {})
+                if (
+                    len(entity_states) > 12
+                    and not sub_st.get("moved", False)
+                    and not obj_st.get("moved", False)
+                ):
+                    continue
                 sub_bb = sub_st.get("bbox")
                 obj_bb = obj_st.get("bbox")
                 sub_ext = (
@@ -483,7 +494,7 @@ class CorticalGroundingBridge:
                     prev_fa = self.state.committed_fuzzy_assertions.get(f_key)
                     if (fa.degree >= 0.25 or prev_fa is not None) and (
                         prev_fa is None
-                        or abs(float(fa.degree) - prev_fa[0]) >= 0.10
+                        or abs(float(fa.degree) - prev_fa[0]) >= 0.25
                         or fa.model_version != prev_fa[1]
                     ):
                         fuzzy_assertions_to_commit.append(fa)
@@ -563,14 +574,7 @@ class CorticalGroundingBridge:
         concept_assignments: list[ConceptAssignment] = []
         feature_concept_ids: dict[int, str] = {}
         role_priors: dict[int, dict[str, float]] = {}
-        infer_priors = (
-            self.enable_fuzzy_grounding
-            or self.perception_mode in ("learned", "snn")
-            or (
-                self.symbolic_theory is not None
-                and self.symbolic_theory.has_prior_context_transition
-            )
-        ) and not (self.symbolic_theory is not None and self.symbolic_theory.labels_non_stationary)
+        infer_priors = self.enable_fuzzy_grounding or self.perception_mode in ("learned", "snn")
         for fv in feature_vectors:
             try:
                 entity_id: str | None = fv.feature_metadata.get("entity_id")
@@ -622,7 +626,7 @@ class CorticalGroundingBridge:
                             prev_fa = self.state.committed_fuzzy_assertions.get(f_key)
                             if (fa.degree >= 0.25 or prev_fa is not None) and (
                                 prev_fa is None
-                                or abs(float(fa.degree) - prev_fa[0]) >= 0.10
+                                or abs(float(fa.degree) - prev_fa[0]) >= 0.25
                                 or fa.model_version != prev_fa[1]
                             ):
                                 fuzzy_assertions_to_commit.append(fa)
@@ -669,6 +673,7 @@ class CorticalGroundingBridge:
 
         # Promote eligible concepts to authoritative HCIR state (WP3: grounded concept promotion)
         promoted_concepts: list[str] = []
+        pending_promotions: list[tuple[Any, Any]] = []
         eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
         for concept in self.concept_store.get_all():
             cid = concept.concept_ref.id
@@ -683,13 +688,19 @@ class CorticalGroundingBridge:
                     concept=concept,
                     proposal_id=prop_id,
                 )
-                try:
-                    tx = self.committer.commit_concept_promotion(proposal, concept, scope=eff_scope)
-                    if tx.is_committed:
+                pending_promotions.append((proposal, concept))
+        if pending_promotions:
+            try:
+                txs = self.committer.commit_concept_promotions_batch(
+                    pending_promotions, scope=eff_scope
+                )
+                if txs and all(t.is_committed for t in txs):
+                    for _, concept in pending_promotions:
+                        cid = concept.concept_ref.id
                         promoted_concepts.append(cid)
                         self.state.promoted_concept_ids.add(cid)
-                except Exception as exc:
-                    logger.debug("Failed to commit concept promotion for %s: %s", cid, exc)
+            except Exception as exc:
+                logger.debug("Failed to commit batched concept promotions: %s", exc)
 
         self.state.last_feature_vectors = feature_vectors
         self.state.last_concept_assignments = concept_assignments
@@ -809,15 +820,11 @@ class CorticalGroundingBridge:
             if feat in haz_set:
                 roles.append("hazard")
             if theory is not None:
-                if theory.is_cargo(feat):
-                    roles.append("cargo")
                 if feat in theory.goal_features:
                     roles.append("goal")
-                if feat in theory.receptacle_features:
-                    roles.append("receptacle")
                 if feat in actuator_feats:
                     roles.append("actuator")
-                if (theory.is_barrier(feat) or feat in affinity_barriers) and feat not in haz_set:
+                if feat in affinity_barriers and feat not in haz_set:
                     roles.append("barrier")
             for r_name in roles:
                 if (feat, r_name) in seen_pairs:
@@ -958,7 +965,7 @@ class CorticalGroundingBridge:
 
     def process_assimilation(
         self,
-        ctx: CognitiveContext | None = None,
+        ctx: Any | None = None,
         current_entity_states: dict[str, dict[str, Any]] | None = None,
         terminal: Any = None,
     ) -> dict[str, Any]:
@@ -1019,7 +1026,7 @@ class CorticalGroundingBridge:
 
     def process_motor(
         self,
-        ctx: CognitiveContext | None = None,
+        ctx: Any | None = None,
         proposed_action: Any = None,
         action_data: dict[str, Any] | None = None,
         world_state: dict[str, Any] | None = None,

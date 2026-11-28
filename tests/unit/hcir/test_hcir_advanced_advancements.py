@@ -39,8 +39,7 @@ class TestPredictiveRealityLoopInWorldKernel:
 
         assert pred is not None
         assert pred.calibrated_confidence > 0.0
-        assert "physics" in pred.component_predictions
-        assert "snn" in pred.component_predictions
+        assert "symbolic_rules" in pred.component_predictions
         assert isinstance(is_high_disagreement, bool)
 
     def test_ensemble_disagreement_event_publication(self):
@@ -158,25 +157,6 @@ class TestSkillInductionEngine:
         assert len(skill.program.subgoals) == 4
         assert skill.can_handle(np.zeros((5, 5)), [1, 2, 3]) is True
         assert skill.can_handle(np.zeros((5, 5)), [1, 2]) is False  # missing action 3
-
-    def test_procedural_macro_to_declarative_skill(self):
-        from hbllm.hcir.world.cortex_episodic import ProceduralMacro
-
-        macro = ProceduralMacro(
-            macro_id="macro_win_lvl_1",
-            action_sequence=[1, 2, 1],
-            action_data_sequence=[None, None, None],
-            available_actions={1, 2},
-            level=1,
-            context_id="game_alpha",
-            confidence=0.95,
-        )
-        skill = macro.to_declarative_skill()
-        assert skill.skill_name == "macro_win_lvl_1"
-        assert skill.can_handle(np.zeros((5, 5)), [1, 2]) is True
-        assert skill.can_handle(np.zeros((5, 5)), [1]) is False
-        assert skill.program is not None
-        assert len(skill.program.subgoals) == 3
 
 
 class TestNativeRustAccelerationIntegration:

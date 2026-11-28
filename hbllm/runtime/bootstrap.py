@@ -71,6 +71,7 @@ class CognitiveSystemConfig:
     instructions: Sequence[str] | str | None = None
     memory_dir: Path | str | None = _DEFAULT_DIR_MARKER  # type: ignore[assignment]
     seed_ontology_path: Path | str | None = None
+    plugin_seed_paths: Sequence[Path | str] = ()
     tenant_id: str | None = None
     enable_grounding: bool = True
     enable_fuzzy_grounding: bool = False
@@ -203,6 +204,19 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             grant=getattr(tiered_workspace, "_system_grant", None),
             tenant_id=cfg.tenant_id,
         )
+    if cfg.plugin_seed_paths:
+        from hbllm.hcir.seed.loader import hydrate_hcir_seed
+
+        for raw_seed in cfg.plugin_seed_paths:
+            p_seed = Path(raw_seed)
+            if not p_seed.exists():
+                raise FileNotFoundError(f"plugin_seed_path not found: {p_seed}")
+            innate_priors_count += hydrate_hcir_seed(
+                tiered_workspace,
+                p_seed,
+                grant=getattr(tiered_workspace, "_system_grant", None),
+                tenant_id=cfg.tenant_id,
+            )
 
     # 4. Instantiate Autonomous Epistemic Engine with shared KernelServices
     engine = AutonomousEpistemicEngine(
@@ -215,10 +229,15 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         tiered_workspace=tiered_workspace,
     )
 
-    # Auto-hydrate world model & lifelong memory if persistent state exists
+    # Auto-hydrate world model & lifelong memory if persistent/brain state exists
     hydrated_count = 0
-    if persistent_store is not None or tiered_workspace.persistent.graph.node_count > 0:
+    if (
+        persistent_store is not None
+        or tiered_workspace.persistent.graph.node_count > 0
+        or tiered_workspace.brain.graph.node_count > 0
+    ):
         hydrated_count = engine.hydrate_from_workspace(tiered_workspace)
+        engine.working_memory.symbolic_rule_planner.hydrate_from_workspace(tiered_workspace)
         if hydrated_count > 0:
             logger.info(
                 "Hydrated %d nodes into epistemic engine from persistent tier",

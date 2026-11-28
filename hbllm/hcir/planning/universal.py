@@ -1,0 +1,1658 @@
+"""Domain-Blind Universal Symbolic Planner & Bottom-Up Skill Synthesis.
+
+Operates strictly over abstract symbolic states (``facts: dict[str, Any]``),
+available action schemas (``ActionSchema``), goal specifications (``GoalSpec``),
+and empirical outcome signals. Contains zero assumptions about grids, pixels,
+backgrounds, walkable paths, barriers, or spatial coordinates.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import hashlib
+import heapq
+import json
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+from hbllm.hcir.graph import (
+    ActionNode,
+    BeliefNode,
+    GoalNode,
+    LearnedRuleNode,
+    NodeLifecycle,
+    SkillNode,
+)
+from hbllm.hcir.interpreter import HCIRInterpreter
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import Provenance
+
+_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+
+def execute_instruction_stream_sync(
+    stream: InstructionStream,
+    *,
+    workspace: Any | None = None,
+    services: Any | None = None,
+    initial_registers: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Execute an `InstructionStream` on the Layer-0 `HCIRInterpreter` VM synchronously."""
+    if workspace is None or services is None:
+        return None
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    ws = workspace.working_state if isinstance(workspace, TieredWorkspace) else workspace
+    interp = HCIRInterpreter(workspace=ws, services=services)
+
+    async def _run() -> Any:
+        return await interp.execute(stream, initial_registers=initial_registers)
+
+    try:
+        asyncio.get_running_loop()
+        res = _EXECUTOR.submit(asyncio.run, _run()).result(timeout=5.0)
+    except RuntimeError:
+        res = asyncio.run(_run())
+
+    events = getattr(res, "events", None) or ()
+    for evt in events:
+        if isinstance(evt, Mapping):
+            ret = evt.get("return_value")
+            if isinstance(ret, list) and ret and isinstance(ret[0], Mapping):
+                return dict(ret[0])
+            if isinstance(ret, Mapping):
+                return dict(ret)
+    return None
+
+
+_MAX_EXPERIENCE_RECORDS = 4096
+_MAX_TRANSITIONS = 4096
+_MAX_FAILED_PREFIXES = 2048
+_MAX_SKILLS = 512
+_MAX_RULES = 1024
+
+
+def canonical_state_signature(facts: Mapping[str, Any] | None) -> bytes:
+    """Compute a deterministic compact signature for any symbolic state mapping."""
+    if not facts:
+        return hashlib.blake2b(b"{}", digest_size=12).digest()
+    payload = json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.blake2b(payload.encode("utf-8"), digest_size=12).digest()
+
+
+def canonical_param_key(params: Mapping[str, Any] | None) -> str:
+    """Normalize arbitrary action parameters into a deterministic hashable key."""
+    if not params:
+        return ""
+    return json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def compute_fact_diff(
+    prev_facts: Mapping[str, Any],
+    curr_facts: Mapping[str, Any],
+) -> tuple[dict[str, tuple[Any, Any]], int]:
+    """Return `(changed_key -> (old_val, new_val), changed_count)` between symbolic states."""
+    deltas: dict[str, tuple[Any, Any]] = {}
+    all_keys = set(prev_facts.keys()) | set(curr_facts.keys())
+    for k in all_keys:
+        v_prev = prev_facts.get(k, "__MISSING__")
+        v_curr = curr_facts.get(k, "__MISSING__")
+        if v_prev != v_curr:
+            deltas[str(k)] = (v_prev, v_curr)
+    return deltas, len(deltas)
+
+
+@dataclass(frozen=True)
+class ActionSchema:
+    """Domain-agnostic declaration of an executable agent action."""
+
+    action_id: str | int
+    name: str = ""
+    action_type: str = "execute"
+    params_schema: dict[str, Any] = field(default_factory=dict)
+    preconditions: dict[str, Any] = field(default_factory=dict)
+    cost: float = 1.0
+    tags: tuple[str, ...] = ()
+
+    @classmethod
+    def from_action_node(cls, node: ActionNode) -> ActionSchema:
+        """Lift an HCIR `ActionNode` into a planner `ActionSchema`."""
+        props = node.properties or {}
+        raw_id = props.get("action_id", node.id)
+        return cls(
+            action_id=raw_id,
+            name=node.intent or node.action_type or str(raw_id),
+            action_type=node.action_type or "execute",
+            params_schema=dict(node.parameters or {}),
+            preconditions=dict(props.get("preconditions", {})),
+            cost=float(node.estimated_cost or 1.0),
+            tags=tuple(node.tags or ()),
+        )
+
+    def to_action_node(self) -> ActionNode:
+        """Serialize schema into a canonical HCIR `ActionNode`."""
+        return ActionNode(
+            id=f"action_{self.action_id}",
+            intent=self.name or str(self.action_id),
+            action_type=self.action_type,
+            estimated_cost=int(max(1, round(self.cost))),
+            parameters=dict(self.params_schema),
+            properties={
+                "action_id": self.action_id,
+                "preconditions": dict(self.preconditions),
+            },
+            tags=list(self.tags),
+        )
+
+
+@dataclass(frozen=True)
+class GoalSpec:
+    """Declarative domain-blind symbolic goal condition."""
+
+    goal_id: str
+    target_facts: dict[str, Any] = field(default_factory=dict)
+    absent_keys: tuple[str, ...] = ()
+    weight: float = 1.0
+    description: str = ""
+
+    def evaluate_distance(self, facts: Mapping[str, Any]) -> float:
+        """Return `0.0` when all goal conditions hold; positive distance otherwise."""
+        dist = 0.0
+        for key, desired in self.target_facts.items():
+            actual = facts.get(key)
+            if actual != desired:
+                if (
+                    isinstance(desired, (int, float))
+                    and not isinstance(desired, bool)
+                    and isinstance(actual, (int, float))
+                    and not isinstance(actual, bool)
+                ):
+                    dist += min(5.0, abs(float(desired) - float(actual)))
+                else:
+                    dist += 1.0
+        for key in self.absent_keys:
+            if key in facts and facts[key] not in (None, False, 0, ""):
+                dist += 1.0
+        return dist * self.weight
+
+    def is_satisfied(self, facts: Mapping[str, Any]) -> bool:
+        return self.evaluate_distance(facts) <= 1e-9
+
+    @classmethod
+    def from_goal_node(cls, node: GoalNode) -> GoalSpec | None:
+        props = node.properties or {}
+        target_facts = props.get("target_facts")
+        absent_keys = props.get("absent_keys", ())
+        if not isinstance(target_facts, dict) and not absent_keys:
+            return None
+        return cls(
+            goal_id=str(node.id),
+            target_facts=dict(target_facts or {}),
+            absent_keys=tuple(str(k) for k in absent_keys),
+            weight=float(props.get("weight", max(0.1, float(node.priority)))),
+            description=node.description,
+        )
+
+
+@dataclass
+class SymbolicObservation:
+    """Normalized observation consumed by Core from any connected adapter/agent."""
+
+    facts: dict[str, Any]
+    available_actions: tuple[ActionSchema | str | int, ...] = ()
+    candidate_bindings: tuple[tuple[str | int, dict[str, Any] | None], ...] = ()
+    goals: tuple[GoalSpec, ...] = ()
+    goal_distance: float | None = None
+    state_signature: bytes | None = None
+    context_id: str = "default"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def resolved_signature(self) -> bytes:
+        if self.state_signature is not None:
+            return self.state_signature
+        return canonical_state_signature(self.facts)
+
+    def resolved_action_ids(self) -> list[str | int]:
+        ids: list[str | int] = []
+        seen: set[str | int] = set()
+        for act in self.available_actions:
+            aid = act.action_id if isinstance(act, ActionSchema) else act
+            if aid not in seen:
+                seen.add(aid)
+                ids.append(aid)
+        return ids
+
+
+@dataclass
+class ExperienceRecord:
+    """Empirical outcomes for `(state_sig, action_id, param_key)` across attempts."""
+
+    attempts: int = 0
+    noop_count: int = 0
+    mutation_count: int = 0
+    fatal_count: int = 0
+    success_count: int = 0
+
+    @property
+    def is_proven_dead_end(self) -> bool:
+        """True if this exact `(state, action, params)` proved fatal or zero-effect."""
+        if self.success_count > 0:
+            return False
+        if self.fatal_count > 0:
+            return True
+        return self.noop_count >= 1 and self.mutation_count == 0
+
+
+@dataclass(frozen=True)
+class TransitionEdge:
+    """Empirical edge in the domain-blind state transition graph."""
+
+    next_sig: bytes
+    changed_count: int
+    is_failure: bool
+    is_success: bool
+
+
+def _is_wildcard_pattern(val: Any) -> bool:
+    return isinstance(val, str) and (val == "*" or val.startswith("?"))
+
+
+@dataclass
+class SymbolicTransitionRule:
+    """Bottom-up induced rule mapping `(action_id, preconditions) -> fact_deltas`."""
+
+    rule_id: str
+    action_id: str | int
+    param_pattern: dict[str, Any] = field(default_factory=dict)
+    preconditions: dict[str, Any] = field(default_factory=dict)
+    effects: dict[str, Any] = field(default_factory=dict)  # key -> desired/observed value
+    occurrences: int = 1
+    contradictions: int = 0
+
+    @property
+    def confidence(self) -> float:
+        return (self.occurrences + 1.0) / (self.occurrences + self.contradictions + 2.0)
+
+    def matches(self, facts: Mapping[str, Any]) -> bool:
+        for k, v in self.preconditions.items():
+            if _is_wildcard_pattern(v):
+                if k not in facts or facts[k] is None:
+                    return False
+            elif facts.get(k) != v:
+                return False
+        return True
+
+    def apply_to_facts(self, facts: Mapping[str, Any]) -> dict[str, Any] | None:
+        if not self.matches(facts) or not self.effects:
+            return None
+        out = dict(facts)
+        changed = False
+        for k, val in self.effects.items():
+            if val == "__MISSING__":
+                if k in out:
+                    out.pop(k, None)
+                    changed = True
+            elif out.get(k) != val:
+                out[k] = val
+                changed = True
+        return out if changed else None
+
+    def to_learned_rule_node(self) -> LearnedRuleNode:
+        return LearnedRuleNode(
+            id=f"learned_rule_{self.rule_id}",
+            condition=f"action={self.action_id}&pre={self.preconditions}",
+            prediction=f"effects={self.effects}",
+            confidence=self.confidence,
+            source_error_count=self.occurrences,
+            domain="universal_symbolic_planner",
+            parameters=[{"name": k, "value": v} for k, v in self.param_pattern.items()],
+            properties={
+                "rule_id": self.rule_id,
+                "action_id": self.action_id,
+                "param_pattern": dict(self.param_pattern),
+                "preconditions": dict(self.preconditions),
+                "effects": dict(self.effects),
+                "occurrences": self.occurrences,
+                "contradictions": self.contradictions,
+            },
+        )
+
+    @classmethod
+    def from_learned_rule_node(cls, node: LearnedRuleNode) -> SymbolicTransitionRule | None:
+        if node.domain != "universal_symbolic_planner":
+            return None
+        props = node.properties or {}
+        rule_id = str(props.get("rule_id") or "").strip()
+        if not rule_id or "action_id" not in props:
+            return None
+        return cls(
+            rule_id=rule_id,
+            action_id=props["action_id"],
+            param_pattern=dict(props.get("param_pattern") or {}),
+            preconditions=dict(props.get("preconditions") or {}),
+            effects=dict(props.get("effects") or {}),
+            occurrences=int(props.get("occurrences", 1)),
+            contradictions=int(props.get("contradictions", 0)),
+        )
+
+
+@dataclass
+class PlannedStep:
+    """Single domain-blind instruction step inside a `PlannedExecution`."""
+
+    action_id: str | int
+    params: dict[str, Any] | None = None
+    rule_id: str = "symbolic_step"
+    expected_effects: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PlannedExecution:
+    """Multi-step plan and executable ISA v2 `InstructionStream` emitted to the agent."""
+
+    steps: list[PlannedStep]
+    goal_id: str
+    instruction_stream: InstructionStream
+    branch: str = "universal_symbolic_plan"
+    source_skill_id: str | None = None
+    confidence: float = 0.85
+
+    def to_skill_node(self, skill_id: str | None = None) -> SkillNode:
+        """Promote this plan into an executable homoiconic `SkillNode`."""
+        steps_seq = [
+            {
+                "action_id": s.action_id,
+                "params": dict(s.params) if s.params else None,
+                "expected_effects": dict(s.expected_effects),
+            }
+            for s in self.steps
+        ]
+        sid = skill_id or self.source_skill_id
+        if not sid:
+            digest = hashlib.blake2b(repr(steps_seq).encode("utf-8"), digest_size=6).hexdigest()
+            sid = f"skill_plan_{digest}"
+        return SkillNode(
+            id=sid,
+            skill_name=f"plan_{self.goal_id}",
+            description=f"Universal {len(self.steps)}-step symbolic skill toward {self.goal_id}",
+            parameters=[{"name": "?params", "type": "dict"}],
+            precondition_pattern={"goal_id": self.goal_id, "step_count": len(self.steps)},
+            postcondition_pattern={"intent": self.goal_id, "goal_satisfied": True},
+            bytecode_stream=self.instruction_stream.model_dump(),
+            alpha_success=2.0,
+            beta_failure=1.0,
+            success_rate=max(0.5, min(0.99, self.confidence)),
+            lifecycle=NodeLifecycle.ACTIVE,
+            provenance=Provenance(created_by="universal_symbolic_planner"),
+            properties={"sequence": steps_seq, "goal_id": self.goal_id},
+            tags=["universal_skill", "multi_step_skill"],
+        )
+
+
+def compile_symbolic_plan_to_stream(
+    steps: Sequence[PlannedStep],
+    *,
+    goal_id: str,
+    author: str = "universal_symbolic_planner",
+) -> InstructionStream:
+    """Compile a multi-step symbolic plan into an executable ISA v2 `InstructionStream`."""
+    instructions: list[Instruction] = []
+    if steps:
+        instructions.append(
+            Instruction(
+                opcode=Opcode.UNIFY,
+                params={"pattern": {"id": f"learned_rule_{steps[0].rule_id}"}, "bind": "$r0"},
+                cost_estimate=1,
+            )
+        )
+    for idx, step in enumerate(steps):
+        instructions.append(
+            Instruction(
+                opcode=Opcode.EXECUTE,
+                params={
+                    "capability": "motor.interact",
+                    "params": {
+                        "step_index": idx,
+                        "action_id": step.action_id,
+                        "action_params": dict(step.params) if step.params else {},
+                    },
+                    "bind": "$r1",
+                },
+                cost_estimate=max(1, len(steps) - idx),
+            )
+        )
+    instructions.append(
+        Instruction(
+            opcode=Opcode.ASSERT,
+            params={
+                "node_data": {
+                    "id": f"symbolic_plan_{goal_id}",
+                    "node_type": "belief",
+                    "claim": f"Synthesized {len(steps)}-step plan toward {goal_id}",
+                    "properties": {"goal_id": goal_id, "step_count": len(steps)},
+                },
+                "author": author,
+                "bind": "$r2",
+            },
+            cost_estimate=1,
+        )
+    )
+    instructions.append(
+        Instruction(
+            opcode=Opcode.RETURN,
+            params={
+                "yield": [
+                    {
+                        "action_id": steps[0].action_id if steps else None,
+                        "params": dict(steps[0].params) if (steps and steps[0].params) else None,
+                        "step_count": len(steps),
+                    }
+                ]
+            },
+            cost_estimate=0,
+        )
+    )
+    return InstructionStream(
+        author=author,
+        description=f"Universal {len(steps)}-step plan toward {goal_id}",
+        instructions=instructions,
+    )
+
+
+class UniversalSymbolicPlanner:
+    """Task- and agent-agnostic bottom-up skill learner & multi-step symbolic planner."""
+
+    def __init__(self) -> None:
+        self.action_schemas: dict[str | int, ActionSchema] = {}
+        self.rules: dict[str, SymbolicTransitionRule] = {}
+        self.consolidated_skills: dict[str, SkillNode] = {}
+        self.goals: dict[str, GoalSpec] = {}
+        self.seeded_memories: dict[str, str] = {}
+        self.experience_ledger: dict[tuple[bytes, str | int, str], ExperienceRecord] = {}
+        self.transition_graph: dict[bytes, dict[tuple[str | int, str], TransitionEdge]] = {}
+        self._param_registry: dict[str, dict[str, Any] | None] = {"": None}
+        self.episode_trajectory: list[
+            tuple[bytes, str | int, str, bytes, int, float, dict[str, Any]]
+        ] = []
+        self.failed_prefixes: set[tuple[bytes, tuple[tuple[str | int, str], ...]]] = set()
+        self.active_skill_id: str | None = None
+        self.active_plan_queue: deque[PlannedStep] = deque()
+        self.subgoal_stack: list[GoalSpec] = []
+        self._best_goal_dist: float = float("inf")
+        self._prev_goal_dist: float = float("inf")
+        self._action_progress_bias: dict[tuple[str | int, str], float] = {}
+        self._state_visit_counts: dict[bytes, int] = {}
+        self._steps_without_progress: int = 0
+        self.conflict_level: float = 0.0
+        self.replan_count: int = 0
+        self._pending_expected_effects: dict[str, Any] = {}
+
+    @staticmethod
+    def _resolve_graph_workspace(workspace: Any | None) -> Any | None:
+        if workspace is None:
+            return None
+        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+        return workspace.brain if isinstance(workspace, TieredWorkspace) else workspace
+
+    def sync_to_workspace(
+        self,
+        workspace: Any | None,
+        *,
+        rule: SymbolicTransitionRule | None = None,
+        skill: SkillNode | None = None,
+    ) -> int:
+        """Persist induced rules and synthesized SkillNodes transactionally into HCIR."""
+        from hbllm.hcir.workspace import HCIRWorkspaceState
+        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+        target_ws = self._resolve_graph_workspace(workspace)
+        if not isinstance(target_ws, HCIRWorkspaceState):
+            return 0
+        ops: list[TransactionOperation] = []
+        if skill is not None:
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=skill.id, node_data=skill.model_dump()
+                )
+            )
+        elif rule is not None:
+            rn = rule.to_learned_rule_node()
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=rn.id, node_data=rn.model_dump()
+                )
+            )
+        else:
+            for r in self.rules.values():
+                rn = r.to_learned_rule_node()
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE, node_id=rn.id, node_data=rn.model_dump()
+                    )
+                )
+            for s in self.consolidated_skills.values():
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE, node_id=s.id, node_data=s.model_dump()
+                    )
+                )
+        if not ops:
+            return 0
+        grant = (
+            workspace.__dict__.get("_system_grant")
+            if isinstance(workspace, TieredWorkspace)
+            else None
+        )
+        res = target_ws.commit_operations(ops, author="universal_symbolic_planner", grant=grant)
+        return len(ops) if res.is_committed else 0
+
+    def hydrate_from_workspace(self, workspace: Any | None) -> int:
+        """Load seeded actions, knowledge rules, skills, memories, and goals from workspace."""
+        if workspace is None:
+            return 0
+        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+        graphs: list[Any] = []
+        if isinstance(workspace, TieredWorkspace):
+            for fr in workspace.active_task_frames:
+                graphs.append(fr.workspace.graph)
+            graphs.append(workspace.working_state.graph)
+            graphs.append(workspace.brain.graph)
+            graphs.append(workspace.persistent.graph)
+        elif getattr(workspace, "graph", None) is not None:
+            graphs.append(workspace.graph)
+
+        hydrated = 0
+        for g in graphs:
+            for node in g.nodes.values():
+                if isinstance(node, ActionNode):
+                    schema = ActionSchema.from_action_node(node)
+                    if schema.action_id not in self.action_schemas:
+                        self.action_schemas[schema.action_id] = schema
+                        hydrated += 1
+                elif isinstance(node, LearnedRuleNode):
+                    restored = SymbolicTransitionRule.from_learned_rule_node(node)
+                    if restored is not None and restored.rule_id not in self.rules:
+                        self.rules[restored.rule_id] = restored
+                        hydrated += 1
+                elif isinstance(node, SkillNode):
+                    existing = self.consolidated_skills.get(node.id)
+                    if existing is None or node.invocation_count > existing.invocation_count:
+                        self.consolidated_skills[node.id] = node
+                        hydrated += 1
+                elif isinstance(node, GoalNode):
+                    gs = GoalSpec.from_goal_node(node)
+                    if gs is not None and gs.goal_id not in self.goals:
+                        self.goals[gs.goal_id] = gs
+                        hydrated += 1
+                elif isinstance(node, BeliefNode) and node.claim:
+                    self.seeded_memories[node.id] = node.claim
+        return hydrated
+
+    def _register_skill_node(self, skill: SkillNode, workspace: Any | None = None) -> None:
+        existing = self.consolidated_skills.get(skill.id)
+        if existing is not None:
+            existing.alpha_success += 1.0
+            existing.invocation_count += 1
+            total = max(1e-6, existing.alpha_success + existing.beta_failure)
+            existing.success_rate = max(0.0, min(1.0, existing.alpha_success / total))
+            target = existing
+        else:
+            if len(self.consolidated_skills) >= _MAX_SKILLS:
+                weakest = min(
+                    self.consolidated_skills.values(),
+                    key=lambda s: (s.success_rate, s.invocation_count),
+                )
+                if not any(t in weakest.tags for t in ("core_prior", "plugin_seed")):
+                    self.consolidated_skills.pop(weakest.id, None)
+            self.consolidated_skills[skill.id] = skill
+            target = skill
+        if workspace is not None:
+            self.sync_to_workspace(workspace, skill=target)
+
+    def _compile_sequence_skill(
+        self,
+        *,
+        skill_id: str,
+        skill_name: str,
+        description: str,
+        seq: Sequence[tuple[str | int, dict[str, Any] | None, dict[str, Any]]],
+        goal_id: str,
+        alpha_init: float = 2.0,
+        tags: Sequence[str] = ("discovered_multi_step",),
+    ) -> SkillNode:
+        steps = [
+            PlannedStep(
+                action_id=aid,
+                params=dict(prm) if prm else None,
+                rule_id=f"step_{aid}_{idx}",
+                expected_effects=dict(eff),
+            )
+            for idx, (aid, prm, eff) in enumerate(seq)
+        ]
+        stream = compile_symbolic_plan_to_stream(
+            steps, goal_id=goal_id, author="bottom_up_induction"
+        )
+        first_pre = dict(seq[0][2]) if seq else {}
+        return SkillNode(
+            id=skill_id,
+            skill_name=skill_name,
+            description=description,
+            parameters=[{"name": "?params", "type": "dict"}],
+            precondition_pattern={
+                "goal_id": goal_id,
+                "action_id": seq[0][0],
+                "step_count": len(seq),
+            },
+            postcondition_pattern={"intent": goal_id, "effects": first_pre},
+            bytecode_stream=stream.model_dump(),
+            alpha_success=alpha_init,
+            beta_failure=1.0,
+            success_rate=alpha_init / (alpha_init + 1.0),
+            invocation_count=1,
+            lifecycle=NodeLifecycle.ACTIVE,
+            provenance=Provenance(created_by="bottom_up_induction"),
+            properties={
+                "sequence": [
+                    {
+                        "action_id": aid,
+                        "params": dict(prm) if prm else None,
+                        "preconditions": dict(pre),
+                    }
+                    for aid, prm, pre in seq
+                ],
+                "goal_id": goal_id,
+            },
+            tags=list(tags),
+        )
+
+    def _induce_leaf_rule(
+        self,
+        prev_facts: Mapping[str, Any],
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        deltas: Mapping[str, tuple[Any, Any]],
+        workspace: Any | None = None,
+    ) -> SymbolicTransitionRule | None:
+        if not deltas:
+            return None
+        effects = {k: new_v for k, (_, new_v) in deltas.items()}
+        pre: dict[str, Any] = {
+            k: old_v for k, (old_v, _) in deltas.items() if old_v != "__MISSING__"
+        }
+        if len(pre) < len(prev_facts):
+            extras = {
+                k: v
+                for k, v in prev_facts.items()
+                if k not in deltas and isinstance(v, (bool, int, str))
+            }
+            for ek in sorted(extras)[:2]:
+                pre.setdefault(ek, extras[ek])
+        p_dict = dict(params) if params else {}
+        sig_payload = (
+            f"{action_id}:{sorted(pre.items())}:{sorted(p_dict.items())}:{sorted(effects.keys())}"
+        )
+        rule_id = hashlib.blake2b(sig_payload.encode("utf-8"), digest_size=6).hexdigest()
+
+        existing = self.rules.get(rule_id)
+        if existing is not None:
+            existing.occurrences += 1
+            rule = existing
+        else:
+            if len(self.rules) >= _MAX_RULES:
+                weakest_id = min(self.rules, key=lambda rid: self.rules[rid].confidence)
+                self.rules.pop(weakest_id, None)
+            rule = SymbolicTransitionRule(
+                rule_id=rule_id,
+                action_id=action_id,
+                param_pattern=p_dict,
+                preconditions=pre,
+                effects=effects,
+            )
+            self.rules[rule_id] = rule
+
+        if workspace is not None:
+            self.sync_to_workspace(workspace, rule=rule)
+        return rule
+
+    def _record_skill_feedback(
+        self,
+        *,
+        changed_count: int,
+        is_failure: bool,
+        is_success: bool,
+        goal_improved: bool,
+    ) -> None:
+        if not self.active_skill_id:
+            return
+        skill = self.consolidated_skills.get(self.active_skill_id)
+        self.active_skill_id = None
+        if skill is None:
+            return
+        skill.invocation_count += 1
+        if is_success or goal_improved or (changed_count > 0 and not is_failure):
+            skill.alpha_success += 1.0
+        else:
+            skill.beta_failure += 1.0
+        total = max(1e-6, skill.alpha_success + skill.beta_failure)
+        skill.success_rate = max(0.0, min(1.0, skill.alpha_success / total))
+
+    def _record_failed_prefixes(self, curr_sig: bytes, *, is_failure: bool) -> None:
+        n_traj = len(self.episode_trajectory)
+        if n_traj < 2:
+            return
+        if is_failure:
+            for k in (2, 3):
+                if n_traj >= k:
+                    sub = self.episode_trajectory[-k:]
+                    seq = tuple((s[1], s[2]) for s in sub)
+                    if len(self.failed_prefixes) < _MAX_FAILED_PREFIXES:
+                        self.failed_prefixes.add((sub[0][0], seq))
+            return
+        lookback = max(0, n_traj - 7)
+        for idx in range(lookback, n_traj - 1):
+            if self.episode_trajectory[idx][0] == curr_sig:
+                sub = self.episode_trajectory[idx:]
+                if 2 <= len(sub) <= 4 and len(self.failed_prefixes) < _MAX_FAILED_PREFIXES:
+                    self.failed_prefixes.add((sub[0][0], tuple((s[1], s[2]) for s in sub)))
+                break
+
+    def _discover_prerequisite_skill(
+        self,
+        *,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        param_key: str,
+        changed_count: int,
+        is_success: bool,
+        curr_facts_snapshot: Mapping[str, Any],
+        workspace: Any | None = None,
+    ) -> SkillNode | None:
+        """Promote `A -> B` causal prerequisite chain when previously no-op `B` succeeds after `A`."""
+        if (changed_count <= 0 and not is_success) or len(self.episode_trajectory) < 3:
+            return None
+        traj = self.episode_trajectory
+        search_start = max(0, len(traj) - 12)
+        noop_idx: int | None = None
+        for idx in range(len(traj) - 2, search_start - 1, -1):
+            if traj[idx][4] == 0 and traj[idx][1] == action_id and traj[idx][2] == param_key:
+                noop_idx = idx
+                break
+        if noop_idx is None:
+            return None
+
+        enabler_step = None
+        for idx in range(len(traj) - 2, noop_idx, -1):
+            if traj[idx][4] > 0 and (traj[idx][1], traj[idx][2]) != (action_id, param_key):
+                enabler_step = traj[idx]
+                break
+        if enabler_step is None:
+            return None
+
+        e_act, e_pkey, e_pre_facts = enabler_step[1], enabler_step[2], enabler_step[6]
+        e_params = self._param_registry.get(e_pkey)
+        b_params = dict(params) if params else None
+        # Keep only compact scalar precondition keys
+        pre_a = {k: v for k, v in e_pre_facts.items() if isinstance(v, (bool, int, str))}
+        pre_b = {k: v for k, v in curr_facts_snapshot.items() if isinstance(v, (bool, int, str))}
+        digest = hashlib.blake2b(
+            f"{e_act}:{e_pkey}->{action_id}:{param_key}".encode(), digest_size=6
+        ).hexdigest()
+        skill = self._compile_sequence_skill(
+            skill_id=f"skill_chain_{digest}",
+            skill_name=f"prerequisite_{e_act}_then_{action_id}",
+            description=f"Causal prerequisite chain: {e_act} unlocks {action_id}",
+            seq=[(e_act, e_params, pre_a), (action_id, b_params, pre_b)],
+            goal_id="causal_prerequisite",
+            alpha_init=2.5,
+            tags=("discovered_chain", "multi_step_skill"),
+        )
+        self._register_skill_node(skill, workspace=workspace)
+        return skill
+
+    def _consolidate_trajectory_skill(
+        self,
+        *,
+        is_success: bool,
+        goal_improved: bool,
+        workspace: Any | None = None,
+    ) -> SkillNode | None:
+        if not (is_success or goal_improved):
+            return None
+        effective = [s for s in self.episode_trajectory[-8:] if s[4] > 0 or is_success]
+        if len(effective) < 2:
+            return None
+        seq = [
+            (
+                s_act,
+                self._param_registry.get(s_pkey),
+                {k: v for k, v in s_facts.items() if isinstance(v, (bool, int, str))},
+            )
+            for _, s_act, s_pkey, _, _, _, s_facts in effective[-6:]
+        ]
+        digest = hashlib.blake2b(repr(seq).encode("utf-8"), digest_size=6).hexdigest()
+        tag = "win_macro" if is_success else "progress_macro"
+        skill = self._compile_sequence_skill(
+            skill_id=f"skill_{tag}_{digest}",
+            skill_name=f"{tag}_{len(seq)}steps",
+            description=f"Bottom-up {len(seq)}-step {tag} consolidated from experience",
+            seq=seq,
+            goal_id=tag,
+            alpha_init=3.0 if is_success else 2.0,
+            tags=("discovered_multi_step", tag),
+        )
+        self._register_skill_node(skill, workspace=workspace)
+        return skill
+
+    def record_transition(
+        self,
+        *,
+        prev_facts: Mapping[str, Any],
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        curr_facts: Mapping[str, Any],
+        prev_sig: bytes | None = None,
+        curr_sig: bytes | None = None,
+        goals: Sequence[GoalSpec] = (),
+        goal_distance: float | None = None,
+        is_failure: bool = False,
+        is_success: bool = False,
+        workspace: Any | None = None,
+    ) -> ExperienceRecord:
+        """Record an empirical transition outcome and run bottom-up rule + skill induction."""
+        p_sig = prev_sig if prev_sig is not None else canonical_state_signature(prev_facts)
+        c_sig = curr_sig if curr_sig is not None else canonical_state_signature(curr_facts)
+        pkey = canonical_param_key(params)
+        if pkey not in self._param_registry and len(self._param_registry) < _MAX_EXPERIENCE_RECORDS:
+            self._param_registry[pkey] = dict(params) if params else None
+
+        exp_key = (p_sig, action_id, pkey)
+        rec = self.experience_ledger.get(exp_key)
+        if rec is None:
+            if len(self.experience_ledger) >= _MAX_EXPERIENCE_RECORDS:
+                self.experience_ledger.pop(next(iter(self.experience_ledger)), None)
+            rec = ExperienceRecord()
+            self.experience_ledger[exp_key] = rec
+
+        deltas, changed_count = compute_fact_diff(prev_facts, curr_facts)
+        rec.attempts += 1
+        if is_success:
+            rec.success_count += 1
+        if is_failure:
+            rec.fatal_count += 1
+        if changed_count > 0:
+            rec.mutation_count += 1
+        elif not is_success:
+            rec.noop_count += 1
+
+        if len(self.transition_graph) >= _MAX_TRANSITIONS and p_sig not in self.transition_graph:
+            self.transition_graph.pop(next(iter(self.transition_graph)), None)
+        self.transition_graph.setdefault(p_sig, {})[(action_id, pkey)] = TransitionEdge(
+            next_sig=c_sig,
+            changed_count=changed_count,
+            is_failure=bool(is_failure),
+            is_success=bool(is_success),
+        )
+
+        # Evaluate goal progress (caller distance or GoalSpec evaluation)
+        g_dist = float("inf")
+        if goal_distance is not None:
+            g_dist = float(goal_distance)
+        else:
+            active_goals = list(goals) or (
+                [self.subgoal_stack[-1]] if self.subgoal_stack else list(self.goals.values())
+            )
+            if active_goals:
+                g_dist = active_goals[0].evaluate_distance(curr_facts)
+        goal_improved = False
+        if g_dist < self._best_goal_dist - 1e-6:
+            goal_improved = self._best_goal_dist < float("inf")
+            self._best_goal_dist = g_dist
+
+        # Update domain-blind scalar progress bias per (action_id, param_key)
+        b_key = (action_id, pkey)
+        if is_failure:
+            self._action_progress_bias[b_key] = -10.0
+        elif changed_count == 0 and not is_success:
+            old_b = self._action_progress_bias.get(b_key, 0.0)
+            self._action_progress_bias[b_key] = min(old_b, -0.25)
+        elif g_dist < float("inf") and self._prev_goal_dist < float("inf"):
+            delta = self._prev_goal_dist - g_dist
+            old_b = self._action_progress_bias.get(b_key)
+            self._action_progress_bias[b_key] = (
+                delta if old_b is None else (0.5 * old_b + 0.5 * delta)
+            )
+        if g_dist < float("inf"):
+            self._prev_goal_dist = g_dist
+
+        # Note preconditions from prior snapshot (before this step changed them)
+        prev_snapshot = {k: v for k, v in prev_facts.items() if isinstance(v, (bool, int, str))}
+        self.episode_trajectory.append(
+            (p_sig, action_id, pkey, c_sig, changed_count, g_dist, prev_snapshot)
+        )
+        if len(self.episode_trajectory) > 256:
+            del self.episode_trajectory[: len(self.episode_trajectory) - 256]
+
+        self._update_rule_contradictions_and_divergence(
+            prev_facts=prev_facts,
+            action_id=action_id,
+            params=params,
+            curr_facts=curr_facts,
+            is_failure=is_failure,
+        )
+        # Induce L1 rule + L2 prerequisite + L2+ trajectory macro
+        if changed_count > 0 and not is_failure:
+            self._induce_leaf_rule(prev_facts, action_id, params, deltas, workspace=workspace)
+        self._record_skill_feedback(
+            changed_count=changed_count,
+            is_failure=is_failure,
+            is_success=is_success,
+            goal_improved=goal_improved,
+        )
+        self._update_conflict_state(
+            c_sig=c_sig,
+            is_failure=is_failure,
+            is_success=is_success,
+            goal_improved=goal_improved,
+        )
+        self._pop_satisfied_subgoals(curr_facts)
+        self._record_failed_prefixes(c_sig, is_failure=is_failure)
+        self._discover_prerequisite_skill(
+            action_id=action_id,
+            params=params,
+            param_key=pkey,
+            changed_count=changed_count,
+            is_success=is_success,
+            curr_facts_snapshot=prev_snapshot,
+            workspace=workspace,
+        )
+        self._consolidate_trajectory_skill(
+            is_success=is_success,
+            goal_improved=goal_improved,
+            workspace=workspace,
+        )
+        return rec
+
+    def _update_rule_contradictions_and_divergence(
+        self,
+        *,
+        prev_facts: Mapping[str, Any],
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        curr_facts: Mapping[str, Any],
+        is_failure: bool,
+    ) -> None:
+        """Detect mismatches between predicted effects and actual outcomes; replan on diverge."""
+        p_dict = dict(params) if params else {}
+        for rule in list(self.rules.values()):
+            if rule.action_id != action_id or rule.param_pattern != p_dict:
+                continue
+            if not rule.matches(prev_facts):
+                continue
+            matched_effects = all(
+                curr_facts.get(k, "__MISSING__") == ev for k, ev in rule.effects.items()
+            )
+            if not matched_effects:
+                rule.contradictions += 1
+
+        diverged = bool(is_failure and self.active_plan_queue)
+        if self._pending_expected_effects:
+            for k, exp_v in self._pending_expected_effects.items():
+                if curr_facts.get(k, "__MISSING__") != exp_v:
+                    diverged = True
+                    break
+        self._pending_expected_effects.clear()
+        if diverged and self.active_plan_queue:
+            self.active_plan_queue.clear()
+            self.replan_count += 1
+            if self.active_skill_id and (sk := self.consolidated_skills.get(self.active_skill_id)):
+                sk.beta_failure += 1.0
+                total = max(1e-6, sk.alpha_success + sk.beta_failure)
+                sk.success_rate = max(0.0, min(1.0, sk.alpha_success / total))
+            self.active_skill_id = None
+
+    def _update_conflict_state(
+        self,
+        *,
+        c_sig: bytes,
+        is_failure: bool,
+        is_success: bool,
+        goal_improved: bool,
+    ) -> None:
+        """Track domain-blind stagnation and failures to suppress misleading greedy biases."""
+        visits = self._state_visit_counts.get(c_sig, 0) + 1
+        if (
+            len(self._state_visit_counts) >= _MAX_TRANSITIONS
+            and c_sig not in self._state_visit_counts
+        ):
+            self._state_visit_counts.pop(next(iter(self._state_visit_counts)), None)
+        self._state_visit_counts[c_sig] = visits
+
+        if is_success or goal_improved:
+            self._steps_without_progress = 0
+            self.conflict_level = 0.0
+        elif is_failure or visits >= 3:
+            self._steps_without_progress += 1
+            delta = 0.25 if is_failure else 0.20
+            self.conflict_level = min(1.0, self.conflict_level + delta)
+
+    def _pop_satisfied_subgoals(self, curr_facts: Mapping[str, Any]) -> None:
+        while self.subgoal_stack and self.subgoal_stack[-1].is_satisfied(curr_facts):
+            self.subgoal_stack.pop()
+
+    def generalize_rules(self, workspace: Any | None = None) -> int:
+        """Abstract differing constant preconditions into `?var` patterns across matching rules."""
+        grouped: dict[tuple[Any, tuple[tuple[str, Any], ...]], list[SymbolicTransitionRule]] = {}
+        for r in self.rules.values():
+            if any(_is_wildcard_pattern(v) for v in r.preconditions.values()):
+                continue
+            eff_sig = tuple(sorted((k, repr(v)) for k, v in r.effects.items()))
+            grouped.setdefault((r.action_id, eff_sig), []).append(r)
+
+        promoted = 0
+        for (aid, eff_sig), bucket in grouped.items():
+            if len(bucket) < 2:
+                continue
+            shared_keys = set(bucket[0].preconditions.keys())
+            for r in bucket[1:]:
+                shared_keys &= set(r.preconditions.keys())
+            if not shared_keys:
+                continue
+            abstract_pre: dict[str, Any] = {}
+            has_wildcard = False
+            var_idx = 0
+            for k in sorted(shared_keys):
+                vals = {repr(r.preconditions[k]) for r in bucket}
+                if len(vals) == 1:
+                    abstract_pre[k] = bucket[0].preconditions[k]
+                else:
+                    abstract_pre[k] = f"?{k}_{var_idx}"
+                    var_idx += 1
+                    has_wildcard = True
+            if not has_wildcard:
+                continue
+            digest = hashlib.blake2b(
+                f"gen:{aid}:{sorted(abstract_pre.keys())}:{eff_sig}".encode(), digest_size=6
+            ).hexdigest()
+            rid = f"gen_{digest}"
+            if rid not in self.rules and len(self.rules) < _MAX_RULES:
+                gen_rule = SymbolicTransitionRule(
+                    rule_id=rid,
+                    action_id=aid,
+                    param_pattern=dict(bucket[0].param_pattern),
+                    preconditions=abstract_pre,
+                    effects=dict(bucket[0].effects),
+                    occurrences=sum(r.occurrences for r in bucket),
+                    contradictions=sum(r.contradictions for r in bucket),
+                )
+                self.rules[rid] = gen_rule
+                promoted += 1
+                if workspace is not None:
+                    self.sync_to_workspace(workspace, rule=gen_rule)
+        return promoted
+
+    def is_dead_end(
+        self,
+        state_sig: bytes,
+        action_id: str | int,
+        params: Mapping[str, Any] | None = None,
+    ) -> bool:
+        pkey = canonical_param_key(params)
+        rec = self.experience_ledger.get((state_sig, action_id, pkey))
+        return rec is not None and rec.is_proven_dead_end
+
+    def is_prefix_failed(
+        self,
+        state_sig: bytes,
+        action_id: str | int,
+        params: Mapping[str, Any] | None = None,
+        next_step: tuple[str | int, Mapping[str, Any] | None] | None = None,
+    ) -> bool:
+        if self.is_dead_end(state_sig, action_id, params):
+            return True
+        pkey = canonical_param_key(params)
+        tok = (action_id, pkey)
+        if (state_sig, (tok,)) in self.failed_prefixes:
+            return True
+        if next_step is not None:
+            nxt_tok = (next_step[0], canonical_param_key(next_step[1]))
+            if (state_sig, (tok, nxt_tok)) in self.failed_prefixes:
+                return True
+        edges = self.transition_graph.get(state_sig)
+        if edges and tok in edges:
+            edge = edges[tok]
+            if edge.is_failure and edge.changed_count == 0:
+                return True
+            nxt_edges = self.transition_graph.get(edge.next_sig, {})
+            if len(nxt_edges) >= 2 and all(e.is_failure for e in nxt_edges.values()):
+                return True
+        return False
+
+    def _plan_from_skills(
+        self,
+        observation: SymbolicObservation,
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        if not self.consolidated_skills:
+            return None
+        state_sig = observation.resolved_signature()
+        ranked = sorted(
+            self.consolidated_skills.values(),
+            key=lambda s: (
+                s.alpha_success / max(1.0, s.alpha_success + s.beta_failure),
+                s.invocation_count,
+            ),
+            reverse=True,
+        )
+        for skill in ranked:
+            if skill.alpha_success <= skill.beta_failure:
+                continue
+            seq = (skill.properties or {}).get("sequence")
+            if not isinstance(seq, list) or not seq:
+                continue
+            step0 = seq[0]
+            if not isinstance(step0, dict) or "action_id" not in step0:
+                continue
+            aid0 = step0["action_id"]
+            if aid0 not in avail_set:
+                continue
+            pre0 = step0.get("preconditions")
+            if isinstance(pre0, dict) and pre0:
+                # Match scalar preconditions present in observation.facts
+                mismatch = any(
+                    k in observation.facts and observation.facts[k] != v for k, v in pre0.items()
+                )
+                if mismatch:
+                    continue
+            prm0 = step0.get("params")
+            nxt_pair = None
+            if len(seq) >= 2 and isinstance(seq[1], dict) and "action_id" in seq[1]:
+                nxt_pair = (seq[1]["action_id"], seq[1].get("params"))
+            if self.is_prefix_failed(state_sig, aid0, prm0, next_step=nxt_pair):
+                continue
+            steps = [
+                PlannedStep(
+                    action_id=s["action_id"],
+                    params=dict(s["params"]) if isinstance(s.get("params"), dict) else None,
+                    rule_id=str(skill.id),
+                )
+                for s in seq
+                if isinstance(s, dict) and s.get("action_id") in avail_set
+            ]
+            if not steps:
+                continue
+            goal_label = str((skill.properties or {}).get("goal_id") or skill.skill_name)
+            stream = compile_symbolic_plan_to_stream(steps, goal_id=goal_label)
+            if execute_in_vm:
+                vm_out = execute_instruction_stream_sync(
+                    stream, workspace=workspace, services=services
+                )
+                if vm_out is not None and "action_id" in vm_out:
+                    steps[0].action_id = vm_out["action_id"]
+            self.active_skill_id = skill.id
+            self.active_plan_queue = deque(steps[1:])
+            return PlannedExecution(
+                steps=steps,
+                goal_id=goal_label,
+                instruction_stream=stream,
+                branch="consolidated_skill",
+                source_skill_id=skill.id,
+                confidence=float(skill.success_rate),
+            )
+        return None
+
+    def _plan_multi_step_rules(
+        self,
+        observation: SymbolicObservation,
+        avail_set: set[str | int],
+        *,
+        override_goals: Sequence[GoalSpec] | None = None,
+        max_depth: int = 5,
+        max_expansions: int = 128,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        goals = (
+            list(override_goals)
+            if override_goals is not None
+            else (list(observation.goals) or list(self.goals.values()))
+        )
+        if not goals or not self.rules:
+            return None
+        primary = goals[0]
+        d0 = primary.evaluate_distance(observation.facts)
+        if d0 <= 1e-9:
+            return None
+
+        start_sig = observation.resolved_signature()
+        active_rules = [
+            r for r in self.rules.values() if r.action_id in avail_set and r.confidence >= 0.45
+        ]
+        if not active_rules:
+            return None
+
+        counter = 0
+        pq: list[tuple[float, int, int, dict[str, Any], list[PlannedStep]]] = [
+            (d0, 0, 0, dict(observation.facts), [])
+        ]
+        visited: set[bytes] = {start_sig}
+        best_path: list[PlannedStep] | None = None
+        best_dist = d0
+        expansions = 0
+
+        while pq and expansions < max_expansions:
+            _, g_cost, _, cur_facts, path = heapq.heappop(pq)
+            expansions += 1
+            if len(path) >= max_depth:
+                continue
+            for rule in active_rules:
+                if len(path) == 0 and self.is_prefix_failed(
+                    start_sig, rule.action_id, rule.param_pattern
+                ):
+                    continue
+                nxt_facts = rule.apply_to_facts(cur_facts)
+                if nxt_facts is None:
+                    continue
+                nxt_sig = canonical_state_signature(nxt_facts)
+                if nxt_sig in visited:
+                    continue
+                visited.add(nxt_sig)
+                step = PlannedStep(
+                    action_id=rule.action_id,
+                    params=dict(rule.param_pattern) if rule.param_pattern else None,
+                    rule_id=rule.rule_id,
+                    expected_effects=dict(rule.effects),
+                )
+                nxt_path = [*path, step]
+                d_nxt = primary.evaluate_distance(nxt_facts)
+                if d_nxt < best_dist - 1e-6:
+                    best_dist = d_nxt
+                    best_path = nxt_path
+                if d_nxt <= 1e-9:
+                    best_path = nxt_path
+                    break
+                counter += 1
+                heapq.heappush(
+                    pq, (d_nxt + (g_cost + 1) * 0.25, g_cost + 1, counter, nxt_facts, nxt_path)
+                )
+            if best_path is not None and best_dist <= 1e-9:
+                break
+
+        if not best_path:
+            return None
+        stream = compile_symbolic_plan_to_stream(best_path, goal_id=primary.goal_id)
+        if execute_in_vm:
+            execute_instruction_stream_sync(stream, workspace=workspace, services=services)
+        self.active_plan_queue = deque(best_path[1:])
+        return PlannedExecution(
+            steps=best_path,
+            goal_id=primary.goal_id,
+            instruction_stream=stream,
+            branch="multi_step_symbolic_plan",
+            confidence=max(0.5, 1.0 - (best_dist / max(1.0, d0))),
+        )
+
+    def _plan_with_subgoal_stack(
+        self,
+        observation: SymbolicObservation,
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        """Backward-chain unmet rule preconditions onto `subgoal_stack` and plan subgoals."""
+        self._pop_satisfied_subgoals(observation.facts)
+        if self.subgoal_stack:
+            sub_exec = self._plan_multi_step_rules(
+                observation,
+                avail_set,
+                override_goals=[self.subgoal_stack[-1]],
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if sub_exec is not None:
+                return sub_exec
+
+        goals = list(observation.goals) or list(self.goals.values())
+        if not goals or not self.rules:
+            return None
+        primary = goals[0]
+        unmet_goal = {
+            k: v for k, v in primary.target_facts.items() if observation.facts.get(k) != v
+        }
+        if not unmet_goal:
+            return None
+
+        start_sig = observation.resolved_signature()
+        active_ids = {s.goal_id for s in self.subgoal_stack}
+        for rule in sorted(self.rules.values(), key=lambda r: -r.confidence):
+            if rule.action_id not in avail_set or rule.confidence < 0.45:
+                continue
+            if not any(rule.effects.get(k) == v for k, v in unmet_goal.items()):
+                continue
+            unmet_pre = {
+                pk: pv
+                for pk, pv in rule.preconditions.items()
+                if not _is_wildcard_pattern(pv) and observation.facts.get(pk) != pv
+            }
+            if not unmet_pre:
+                continue
+            sg_id = f"subgoal_{rule.rule_id}"
+            if sg_id not in active_ids and len(self.subgoal_stack) < 6:
+                self.subgoal_stack.append(
+                    GoalSpec(
+                        goal_id=sg_id,
+                        target_facts=unmet_pre,
+                        description=f"Satisfy preconditions for {rule.action_id}",
+                    )
+                )
+            sub_exec = self._plan_multi_step_rules(
+                observation,
+                avail_set,
+                override_goals=[self.subgoal_stack[-1]],
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if sub_exec is not None:
+                first_step = sub_exec.steps[0]
+                if not self.is_prefix_failed(start_sig, first_step.action_id, first_step.params):
+                    return sub_exec
+            if sg_id not in active_ids:
+                break
+        return None
+
+    def _score_candidate_exploration(
+        self,
+        observation: SymbolicObservation,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+    ) -> float:
+        """Compute Information Gain + conflict-modulated goal progress + novelty."""
+        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
+        pkey = canonical_param_key(params)
+        p_dict = dict(params) if params else {}
+        matching_rules = [
+            r
+            for r in self.rules.values()
+            if r.action_id == action_id and r.param_pattern == p_dict and r.confidence >= 0.25
+        ]
+        ig_bits = 0.0
+        if len(matching_rules) >= 2:
+            priors = {r.rule_id: max(0.05, r.confidence) for r in matching_rules}
+            outcomes_by_hyp: dict[str, dict[str, float]] = {}
+            for r in matching_rules:
+                if r.matches(observation.facts):
+                    eff_sig = canonical_state_signature(r.effects).hex()[:8]
+                    outcomes_by_hyp[r.rule_id] = {
+                        eff_sig: r.confidence,
+                        "no_change": 1.0 - r.confidence,
+                    }
+                else:
+                    outcomes_by_hyp[r.rule_id] = {"no_change": 0.9, "unexpected": 0.1}
+            ig_bits, _, _, _, _ = EpistemicExperimentSelector.compute_expected_information_gain(
+                priors, outcomes_by_hyp
+            )
+
+        matching_recs = [
+            rec
+            for (_, rec_aid, rec_pk), rec in self.experience_ledger.items()
+            if rec_aid == action_id and rec_pk == pkey
+        ]
+        global_attempts = sum(rec.attempts for rec in matching_recs)
+        global_mutations = sum(rec.mutation_count + rec.success_count for rec in matching_recs)
+        first_try_bonus = 0.02 if global_attempts == 0 else 0.0
+        inert_penalty = 0.10 if (global_attempts >= 1 and global_mutations == 0) else 0.0
+        progress_weight = max(0.0, 1.0 - self.conflict_level)
+        bias = self._action_progress_bias.get((action_id, pkey), 0.0)
+        return 0.65 * progress_weight * bias + 0.35 * ig_bits + first_try_bonus - inert_penalty
+
+    def _plan_frontier_discovery(
+        self,
+        observation: SymbolicObservation,
+        candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
+    ) -> PlannedExecution | None:
+        start_sig = observation.resolved_signature()
+        # First prefer untried safe candidate ranked by EES Information Gain + novelty + progress
+        edges0 = self.transition_graph.get(start_sig, {})
+        untried = [
+            (
+                self._score_candidate_exploration(observation, aid, prm),
+                idx,
+                aid,
+                prm,
+            )
+            for idx, (aid, prm) in enumerate(candidates)
+            if (aid, canonical_param_key(prm)) not in edges0
+            and not self.is_prefix_failed(start_sig, aid, prm)
+        ]
+        if untried:
+            untried.sort(key=lambda item: (-round(item[0], 6), item[1]))
+            _, _, best_aid, best_prm = untried[0]
+            step = PlannedStep(action_id=best_aid, params=best_prm, rule_id="explore_untried")
+            stream = compile_symbolic_plan_to_stream([step], goal_id="epistemic_discovery")
+            return PlannedExecution(
+                steps=[step],
+                goal_id="epistemic_discovery",
+                instruction_stream=stream,
+                branch="epistemic_untried",
+                confidence=0.6,
+            )
+
+        if not self.transition_graph:
+            return None
+        cand_map = {(aid, canonical_param_key(prm)): (aid, prm) for aid, prm in candidates}
+        cand_count = max(1, len(cand_map))
+        queue: deque[tuple[bytes, list[PlannedStep]]] = deque([(start_sig, [])])
+        visited: set[bytes] = {start_sig}
+        progress_w = max(0.0, 1.0 - self.conflict_level)
+        while queue and len(visited) < 512:
+            sig, path = queue.popleft()
+            if len(path) >= 12:
+                continue
+            out_edges = self.transition_graph.get(sig, {})
+            if sig != start_sig and len(out_edges) < cand_count and path:
+                first = path[0]
+                if not self.is_prefix_failed(start_sig, first.action_id, first.params):
+                    stream = compile_symbolic_plan_to_stream(path, goal_id="frontier_discovery")
+                    return PlannedExecution(
+                        steps=path,
+                        goal_id="frontier_discovery",
+                        instruction_stream=stream,
+                        branch="frontier_discovery",
+                        confidence=0.55,
+                    )
+            ordered_edges = sorted(
+                out_edges.items(),
+                key=lambda kv: (
+                    self._state_visit_counts.get(kv[1].next_sig, 0)
+                    if self.conflict_level >= 0.5
+                    else 0,
+                    -progress_w * self._action_progress_bias.get(kv[0], 0.0),
+                ),
+            )
+            for (aid, pkey), edge in ordered_edges:
+                if edge.is_failure or edge.changed_count <= 0 or edge.next_sig in visited:
+                    continue
+                if (sig, ((aid, pkey),)) in self.failed_prefixes:
+                    continue
+                visited.add(edge.next_sig)
+                prm = self._param_registry.get(pkey)
+                queue.append(
+                    (
+                        edge.next_sig,
+                        [*path, PlannedStep(action_id=aid, params=prm, rule_id="frontier_hop")],
+                    )
+                )
+        return None
+
+    def _finalize_execution(self, execution: PlannedExecution) -> PlannedExecution:
+        if execution.steps:
+            self._pending_expected_effects = dict(execution.steps[0].expected_effects)
+        return execution
+
+    def plan(
+        self,
+        observation: SymbolicObservation,
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        """Select the next multi-step `PlannedExecution` toward goals or unexplored knowledge."""
+        state_sig = observation.resolved_signature()
+        avail_ids = observation.resolved_action_ids()
+        if not avail_ids and self.action_schemas:
+            avail_ids = list(self.action_schemas.keys())
+        avail_set = set(avail_ids)
+        if not avail_set:
+            return None
+
+        # 0. Continue remaining validated steps of an active multi-step skill/plan
+        if self.active_plan_queue:
+            nxt = self.active_plan_queue[0]
+            if nxt.action_id in avail_set and not self.is_prefix_failed(
+                state_sig, nxt.action_id, nxt.params
+            ):
+                queued_steps = list(self.active_plan_queue)
+                self.active_plan_queue.popleft()
+                stream = compile_symbolic_plan_to_stream(queued_steps, goal_id="active_plan")
+                return self._finalize_execution(
+                    PlannedExecution(
+                        steps=queued_steps,
+                        goal_id="active_plan",
+                        instruction_stream=stream,
+                        branch="active_skill_queue",
+                        source_skill_id=self.active_skill_id,
+                        confidence=0.9,
+                    )
+                )
+            self.active_plan_queue.clear()
+
+        # 1. Rank & execute consolidated SkillNodes via Layer-0 ISA v2 VM
+        skill_exec = self._plan_from_skills(
+            observation,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if skill_exec is not None:
+            return self._finalize_execution(skill_exec)
+
+        # 2. Multi-step search over bottom-up induced SymbolicTransitionRules
+        rule_exec = self._plan_multi_step_rules(
+            observation,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if rule_exec is not None:
+            return self._finalize_execution(rule_exec)
+
+        # 2b. Generalized subgoal stack & backward-chaining over unmet rule preconditions
+        subgoal_exec = self._plan_with_subgoal_stack(
+            observation,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if subgoal_exec is not None:
+            return self._finalize_execution(subgoal_exec)
+
+        # 3. Domain-blind candidate pool for exploration & frontier discovery
+        candidates: list[tuple[str | int, dict[str, Any] | None]] = []
+        if observation.candidate_bindings:
+            candidates.extend(
+                (aid, dict(prm) if prm else None)
+                for aid, prm in observation.candidate_bindings
+                if aid in avail_set
+            )
+        for aid in avail_ids:
+            if not any(c_aid == aid for c_aid, _ in candidates):
+                candidates.append((aid, None))
+
+        front_exec = self._plan_frontier_discovery(observation, candidates)
+        if front_exec is not None:
+            return self._finalize_execution(front_exec)
+
+        # 4. Safe fallback avoiding dead-ends, self-loops, and high-conflict traps
+        edges_here = self.transition_graph.get(state_sig, {})
+        progress_w = max(0.0, 1.0 - self.conflict_level)
+        safe_ranked: list[tuple[int, int, float, int, str | int, dict[str, Any] | None]] = []
+        for idx, (aid, prm) in enumerate(candidates):
+            if self.is_dead_end(state_sig, aid, prm) or self.is_prefix_failed(state_sig, aid, prm):
+                continue
+            pkey = canonical_param_key(prm)
+            known_edge = edges_here.get((aid, pkey))
+            mutates = 0 if (known_edge is not None and known_edge.changed_count == 0) else 1
+            dest_visits = (
+                -self._state_visit_counts.get(known_edge.next_sig, 0)
+                if (known_edge is not None and self.conflict_level >= 0.5)
+                else 0
+            )
+            bias = progress_w * self._action_progress_bias.get((aid, pkey), 0.0)
+            safe_ranked.append((mutates, dest_visits, bias, -idx, aid, prm))
+        if safe_ranked:
+            safe_ranked.sort(reverse=True)
+            _, _, _, _, aid, prm = safe_ranked[0]
+            step = PlannedStep(action_id=aid, params=prm, rule_id="safe_fallback")
+            stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
+            return self._finalize_execution(
+                PlannedExecution(
+                    steps=[step],
+                    goal_id="fallback",
+                    instruction_stream=stream,
+                    branch="safe_fallback",
+                    confidence=0.35,
+                )
+            )
+
+        first_aid, first_prm = candidates[0]
+        step = PlannedStep(action_id=first_aid, params=first_prm, rule_id="exhausted_fallback")
+        stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
+        return self._finalize_execution(
+            PlannedExecution(
+                steps=[step],
+                goal_id="fallback",
+                instruction_stream=stream,
+                branch="exhausted_fallback",
+                confidence=0.1,
+            )
+        )
+
+    def reset_episode(self, *, retain_knowledge: bool = True) -> None:
+        """Reset transient episode buffers while keeping learned rules/skills/failures."""
+        self.episode_trajectory.clear()
+        self.active_skill_id = None
+        self.active_plan_queue.clear()
+        self.subgoal_stack.clear()
+        self._best_goal_dist = float("inf")
+        self._prev_goal_dist = float("inf")
+        self._action_progress_bias.clear()
+        self._state_visit_counts.clear()
+        self._steps_without_progress = 0
+        self.conflict_level = 0.0
+        self._pending_expected_effects.clear()
+        if not retain_knowledge:
+            self.rules.clear()
+            self.consolidated_skills.clear()
+            self.experience_ledger.clear()
+            self.transition_graph.clear()
+            self.failed_prefixes.clear()
+            self.replan_count = 0

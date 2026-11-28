@@ -132,7 +132,7 @@ def test_transition_kb_and_topology_ontology_free_ratchet() -> None:
     forbidden_literals = frozenset({"barrier", "walkable", "cargo", "receptacle", "key", "door"})
     ontology_free_files = (
         WORLD_DIR / "causal" / "transition_kb.py",
-        WORLD_DIR / "topological_graph_induction.py",
+        HCIR_DIR / "planning" / "universal.py",
     )
     for target in ontology_free_files:
         src = target.read_text(encoding="utf-8")

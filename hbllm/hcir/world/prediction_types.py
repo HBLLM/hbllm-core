@@ -1,7 +1,7 @@
-"""Prediction Types & Provenance — Structured Containers for Ensemble Predictions & Provenance (Facade)."""
+"""Prediction Types & Provenance."""
 
 from __future__ import annotations
 
-from hbllm.hcir.world.prediction.models import EnsemblePrediction, PredictionProvenance
+from hbllm.hcir.world.predictive_reality import EnsemblePrediction, PredictionProvenance
 
 __all__ = ["EnsemblePrediction", "PredictionProvenance"]

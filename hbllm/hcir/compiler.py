@@ -946,11 +946,4 @@ class HCIRCompiler:
         pred.causal_status = "HYPOTHESISED"
         if theory is not None and callable(getattr(theory, "record_causal_predicate", None)):
             theory.record_causal_predicate(pred)
-            if relation in ("requires", "unlocks", "clears"):
-                pf, ef = (
-                    self._resolve_feature_for_label(premise, theory),
-                    self._resolve_feature_for_label(effect, theory),
-                )
-                if pf is not None and ef is not None:
-                    theory.record_tool_barrier_affinity(ef, pf)
         return pred

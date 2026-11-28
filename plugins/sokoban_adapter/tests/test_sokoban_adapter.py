@@ -29,8 +29,7 @@ from sokoban_adapter import (
     make_sokoban_env,
     run_sokoban_tier,
 )
-
-from hbllm.hcir.world.predictors.physics import PhysicsPredictor
+from sokoban_adapter.action import _SokobanDeadlockHelper as PhysicsPredictor
 
 
 def test_plugin_manifest() -> None:

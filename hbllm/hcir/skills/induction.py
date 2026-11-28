@@ -137,3 +137,40 @@ class SkillInductionEngine:
         return self.induce_from_trajectory(
             actions, metadata=metadata, skill_name=skill_name
         ).to_skill_node(tenant_id=tenant_id)
+
+    def induce_from_symbolic_steps(
+        self,
+        steps: Sequence[tuple[str | int, dict[str, Any] | None]],
+        *,
+        goal_id: str = "symbolic_goal",
+        skill_name: str = "induced_symbolic_skill",
+        description: str = "",
+        tenant_id: str = "default",
+    ) -> SkillNode:
+        """Bottom-up induce a domain-blind executable SkillNode from symbolic `(action_id, params)` steps."""
+        from hbllm.hcir.planning.universal import PlannedStep, compile_symbolic_plan_to_stream
+        from hbllm.hcir.types import Provenance, Scope
+
+        planned = [
+            PlannedStep(action_id=aid, params=dict(prm) if prm else None, rule_id=f"s_{i}")
+            for i, (aid, prm) in enumerate(steps)
+        ]
+        stream = compile_symbolic_plan_to_stream(planned, goal_id=goal_id, author="skill_induction")
+        return SkillNode(
+            id=f"skill_ind_{skill_name}",
+            skill_name=skill_name,
+            description=description or f"Bottom-up symbolic skill ({len(planned)} steps)",
+            parameters=[{"name": "?params", "type": "dict"}],
+            precondition_pattern={"goal_id": goal_id, "step_count": len(planned)},
+            postcondition_pattern={"goal_id": goal_id, "completed": True},
+            bytecode_stream=stream.model_dump(),
+            provenance=Provenance(created_by="skill_induction"),
+            scope=Scope(tenant_id=tenant_id),
+            properties={
+                "sequence": [
+                    {"action_id": aid, "params": dict(prm) if prm else None} for aid, prm in steps
+                ],
+                "goal_id": goal_id,
+            },
+            tags=["induced_symbolic", "bottom_up"],
+        )

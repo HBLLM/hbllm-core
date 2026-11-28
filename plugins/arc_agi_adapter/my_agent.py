@@ -159,8 +159,6 @@ except ImportError:
 logging.getLogger("hbllm").setLevel(logging.ERROR)
 logging.getLogger("arc_agi").setLevel(logging.ERROR)
 
-from hbllm.hcir.world.cortex_perception import SensoryThalamus
-
 try:
     from plugins.arc_agi_adapter.constants import ARC_DEFAULT_ACTION_SCHEMAS
 except ImportError:
@@ -242,7 +240,17 @@ class MyAgent(Agent):
         self.enable_grounding: bool = kwargs.get("enable_grounding", True)
         self.enable_fuzzy_grounding: bool = kwargs.get("enable_fuzzy_grounding", True)
         self.enable_fuzzy_reasoning: bool = kwargs.get("enable_fuzzy_reasoning", True)
+        from pathlib import Path
+
         from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+        default_seed_file = (
+            Path(__file__).resolve().parent / "seeds" / "arc_training_priors.hcir.yaml"
+        )
+        plugin_seeds = kwargs.get("plugin_seed_paths")
+        if plugin_seeds is None:
+            plugin_seeds = (default_seed_file,) if default_seed_file.exists() else ()
+        self.plugin_seed_paths: tuple[Any, ...] = tuple(plugin_seeds)
 
         self.system = build_cognitive_system(
             CognitiveSystemConfig(
@@ -252,6 +260,7 @@ class MyAgent(Agent):
                 enable_grounding=self.enable_grounding,
                 enable_fuzzy_grounding=self.enable_fuzzy_grounding,
                 enable_fuzzy_reasoning=self.enable_fuzzy_reasoning,
+                plugin_seed_paths=self.plugin_seed_paths,
                 memory_dir=None,
             )
         )
@@ -506,7 +515,7 @@ class MyAgent(Agent):
             raise ValueError(
                 f"extracted grid is not 2D (shape={raw_arr.shape}) — frame layers must be 2D"
             )
-        return SensoryThalamus.normalize(raw_arr)
+        return np.asarray(raw_arr, dtype=int)
 
     def _extract_pre_transition_grid(
         self, latest_frame: Any, fallback_grid: np.ndarray
@@ -524,7 +533,7 @@ class MyAgent(Agent):
             try:
                 arr = np.asarray(pre_layer)
                 if arr.ndim == 2:
-                    norm = SensoryThalamus.normalize(arr)
+                    norm = np.asarray(arr, dtype=int)
                     if norm.shape == fallback_grid.shape:
                         return norm
             except (TypeError, ValueError):
@@ -551,8 +560,20 @@ class MyAgent(Agent):
 
         # Explicit ARC contract: NOT_PLAYED or GAME_OVER resets
         if state_obj is GameState.NOT_PLAYED or state_name == "NOT_PLAYED":
-            self.internal_agent.reset_episode(retain_dynamics=False)
-            self.last_grid = None
+            if self.current_game_id is not None:
+                self.consecutive_deaths_this_level = 0
+                self.level_action_counter = 0
+                self.action_counter = 0
+                self._is_marked_done = False
+                self._yield_reason = None
+                self._stagnation_grid_hash = None
+                self._stagnation_steps = 0
+                self.reset_episode(
+                    retain_dynamics=True, is_new_level=False, level=self.current_levels_completed
+                )
+            else:
+                self.internal_agent.reset_episode(retain_dynamics=False)
+                self.last_grid = None
             return GameAction.RESET
 
         if state_obj is GameState.GAME_OVER or state_name == "GAME_OVER":
@@ -567,11 +588,15 @@ class MyAgent(Agent):
                 )
             grid = self._extract_grid(latest_frame, frames)
             avail = self._extract_available_actions(latest_frame)
-            if (
-                hasattr(self.internal_engine, "assimilate_feedback")
-                and getattr(self.internal_engine, "prev_grid", None) is not None
-            ):
-                self.internal_engine.assimilate_feedback(grid, avail, is_failure=True)
+            if hasattr(self.internal_engine, "assimilate_feedback"):
+                adapter = getattr(self.internal_engine, "perception_adapter", None)
+                if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
+                    sym_fb = adapter.lift_to_symbolic_observation(
+                        grid, avail, context_id=str(self.current_game_id or "default")
+                    )
+                    self.internal_engine.assimilate_feedback(sym_fb, is_failure=True)
+                else:
+                    self.internal_engine.assimilate_feedback(grid, is_failure=True)
             # Per competition semantics with ONLY_RESET_LEVELS=true,
             # reset retries the same level: retain learned dynamics and lethal memories
             self.reset_episode(
@@ -580,12 +605,31 @@ class MyAgent(Agent):
             return GameAction.RESET
 
         if state_obj is GameState.WIN or state_name == "WIN":
+            grid = self._extract_grid(latest_frame, frames)
+            avail = self._extract_available_actions(latest_frame)
+            if hasattr(self.internal_engine, "assimilate_feedback"):
+                adapter = getattr(self.internal_engine, "perception_adapter", None)
+                if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
+                    sym_win = adapter.lift_to_symbolic_observation(
+                        grid, avail, context_id=str(self.current_game_id or "default")
+                    )
+                    self.internal_engine.assimilate_feedback(sym_win, is_success=True)
+                else:
+                    self.internal_engine.assimilate_feedback(grid, is_success=True)
+            srp = self.internal_engine.working_memory.symbolic_rule_planner
+            if self.internal_engine.tiered_workspace is not None:
+                srp.sync_to_workspace(self.internal_engine.tiered_workspace)
             return GameAction.RESET
 
         # Check full_reset signal from ARC-AGI environment
         if getattr(latest_frame, "full_reset", False):
-            self.internal_agent.reset_episode(retain_dynamics=False)
-            self.last_grid = None
+            if self.current_game_id is not None:
+                self.reset_episode(
+                    retain_dynamics=True, is_new_level=False, level=self.current_levels_completed
+                )
+            else:
+                self.internal_agent.reset_episode(retain_dynamics=False)
+                self.last_grid = None
 
         # Game ID extraction and internal cognitive management BEFORE planning
         raw_gid = getattr(latest_frame, "game_id", None) or getattr(self, "game_id", None)
@@ -615,6 +659,7 @@ class MyAgent(Agent):
                         enable_grounding=self.enable_grounding,
                         enable_fuzzy_grounding=self.enable_fuzzy_grounding,
                         enable_fuzzy_reasoning=self.enable_fuzzy_reasoning,
+                        plugin_seed_paths=self.plugin_seed_paths,
                         memory_dir=None,
                     )
                 )
@@ -643,14 +688,18 @@ class MyAgent(Agent):
                     f"[ARC] Level completed: {self.current_levels_completed} -> {lvl_completed} (game={self.current_game_id})",
                     flush=True,
                 )
-                if (
-                    hasattr(self.internal_engine, "assimilate_feedback")
-                    and getattr(self.internal_engine, "prev_grid", None) is not None
-                ):
+                if hasattr(self.internal_engine, "assimilate_feedback"):
                     pre_grid = self._extract_pre_transition_grid(latest_frame, grid)
-                    self.internal_engine.assimilate_feedback(
-                        pre_grid, available_actions, is_success=True
-                    )
+                    adapter = getattr(self.internal_engine, "perception_adapter", None)
+                    if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
+                        sym_win = adapter.lift_to_symbolic_observation(
+                            pre_grid,
+                            available_actions,
+                            context_id=str(self.current_game_id or "default"),
+                        )
+                        self.internal_engine.assimilate_feedback(sym_win, is_success=True)
+                    else:
+                        self.internal_engine.assimilate_feedback(pre_grid, is_success=True)
             else:
                 print(
                     f"[ARC] Game reset to level: {self.current_levels_completed} -> {lvl_completed} (game={self.current_game_id})",
@@ -701,9 +750,15 @@ class MyAgent(Agent):
 
         # Execute cognitive planning with resilient error recovery
         try:
-            _arc_schema = getattr(self, "action_schemas", None) or [
+            _base_schema = getattr(self, "action_schemas", None) or [
                 dict(s) for s in ARC_DEFAULT_ACTION_SCHEMAS
             ]
+            _avail_set = set(available_actions) if available_actions else None
+            _arc_schema = (
+                [s for s in _base_schema if s.get("action_id") in _avail_set]
+                if _avail_set is not None
+                else _base_schema
+            ) or _base_schema
             from hbllm.hcir.world.percept import (
                 ActuatorSchema,
                 EmbodiedObservation,
@@ -749,24 +804,45 @@ class MyAgent(Agent):
                 _meta["step_limit"] = self._step_limit
             if self._actuation_rejected:
                 _meta["actuation_rejected"] = True
-            obs = EmbodiedObservation(
-                lattice=grid,
-                available_actions=available_actions,
-                actuators=_actuators,
-                terminal=(
-                    TerminalSignal.SUCCESS
-                    if is_win
-                    else (TerminalSignal.FAILURE if is_lost else None)
-                ),
-                context_id=str(
-                    self.game_id or self.current_game_id or raw_gid or "default_context"
-                ),
-                episode_id=str(self.current_levels_completed),
-                metadata=_meta,
-            )
+            adapter = getattr(self.internal_engine, "perception_adapter", None)
+            if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
+                obs: Any = adapter.lift_to_symbolic_observation(
+                    grid,
+                    available_actions,
+                    context_id=str(
+                        self.game_id or self.current_game_id or raw_gid or "default_context"
+                    ),
+                    metadata=_meta,
+                )
+            else:
+                obs = EmbodiedObservation(
+                    lattice=grid,
+                    available_actions=available_actions,
+                    actuators=_actuators,
+                    terminal=(
+                        TerminalSignal.SUCCESS
+                        if is_win
+                        else (TerminalSignal.FAILURE if is_lost else None)
+                    ),
+                    context_id=str(
+                        self.game_id or self.current_game_id or raw_gid or "default_context"
+                    ),
+                    episode_id=str(self.current_levels_completed),
+                    metadata=_meta,
+                )
             _t0 = time.perf_counter()
-            action_id, action_data = self.internal_engine.step(obs)
+            action_id, step_meta = self.internal_engine.step(obs)
             self._decide_latency_ms = (time.perf_counter() - _t0) * 1000.0
+            action_data: dict[str, Any] | None = (
+                (step_meta.get("params") or step_meta.get("action_data"))
+                if isinstance(step_meta, dict)
+                and ("params" in step_meta or "action_data" in step_meta)
+                else (
+                    step_meta
+                    if isinstance(step_meta, dict) and ("x" in step_meta or "y" in step_meta)
+                    else None
+                )
+            )
             conf = 1.0
             # WP1: no-proposal sentinel (pipeline commit rejected) -> deterministic
             # nearest-legal fallback, surfaced via the action contract repair path.

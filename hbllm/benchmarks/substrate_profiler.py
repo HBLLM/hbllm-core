@@ -289,15 +289,15 @@ def benchmark_astar_geodesic(
                 if c != ((r * 3) % (width - 2) + 1):
                     barriers.append((r, c))
 
-    # Python implementation (from PhysicsPredictor)
-    from hbllm.hcir.world.predictors.physics import PhysicsPredictor
+    # Python implementation (from hcir.algorithms.geodesic)
+    from hbllm.hcir.algorithms.geodesic import compute_geodesic_path
 
     # Python path timing (using Python reference loop)
     t0 = time.perf_counter()
     py_path: list[tuple[int, int]] = []
     for _ in range(iterations):
         # Explicitly run python path by passing dummy offsets to avoid rust fast path
-        py_path = PhysicsPredictor.compute_geodesic_path(
+        py_path = compute_geodesic_path(
             start=start,
             goal=goal,
             barrier_cells=set(barriers),

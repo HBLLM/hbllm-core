@@ -79,6 +79,7 @@ class HCIRCommitter:
             return []
 
         eff_scope = self._effective_scope(scope)
+        ws = self._tx_manager.workspace
         operations: list[TransactionOperation] = []
         seen_ops: set[tuple[TransactionOp, str]] = set()
 
@@ -96,14 +97,15 @@ class HCIRCommitter:
 
             # 1. Ensure subject entity node exists
             subj_id = claim.subject_ref.id
-            subj_node = PhysicalEntityNode(id=subj_id, entity_name=subj_id, scope=eff_scope)
-            _add_op(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=subj_id,
-                    node_data=subj_node.model_dump(),
+            if ws is None or not ws.graph.has_node(subj_id):
+                subj_node = PhysicalEntityNode(id=subj_id, entity_name=subj_id, scope=eff_scope)
+                _add_op(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=subj_id,
+                        node_data=subj_node.model_dump(),
+                    )
                 )
-            )
 
             # 2. Handle object (entity vs literal)
             obj_ref = claim.object_ref
@@ -112,16 +114,17 @@ class HCIRCommitter:
 
             if isinstance(obj_ref, (GroundedEntityRef, EntityCandidateRef)):
                 target_node_id = obj_ref.id
-                obj_node = PhysicalEntityNode(
-                    id=target_node_id, entity_name=target_node_id, scope=eff_scope
-                )
-                _add_op(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE,
-                        node_id=target_node_id,
-                        node_data=obj_node.model_dump(),
+                if ws is None or not ws.graph.has_node(target_node_id):
+                    obj_node = PhysicalEntityNode(
+                        id=target_node_id, entity_name=target_node_id, scope=eff_scope
                     )
-                )
+                    _add_op(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=target_node_id,
+                            node_data=obj_node.model_dump(),
+                        )
+                    )
 
                 # Create typed relational edge with deterministic ID
                 edge_type = self._map_predicate_to_edge_type(claim.predicate_ref)
@@ -353,6 +356,126 @@ class HCIRCommitter:
             )
         return committed_tx
 
+    def commit_concept_promotions_batch(
+        self,
+        items: Sequence[tuple[ConceptPromotionProposal, GroundedConcept]],
+        author: str = "SGE_ConceptPromoter",
+        scope: Scope | None = None,
+    ) -> list[HCIRTransaction]:
+        """Batch-promote consolidated concepts into canonical CognitiveGraph."""
+        if not items:
+            return []
+        eff_scope = self._effective_scope(scope)
+        ws = self._tx_manager.workspace
+        operations: list[TransactionOperation] = []
+        seen_ops: set[tuple[TransactionOp, str]] = set()
+        promoted_concepts: list[GroundedConcept] = []
+
+        def _add_op(op: TransactionOperation) -> None:
+            key = (op.op, str(op.node_id or op.edge_id))
+            if key not in seen_ops:
+                seen_ops.add(key)
+                operations.append(op)
+
+        for proposal, concept in items:
+            concept_id = proposal.concept_ref.id
+            pred_util = max(0.0, min(1.0, float(proposal.quality_summary.predictive_utility)))
+            concept_node = GroundedConceptNode(
+                id=concept_id,
+                concept_name=concept_id,
+                scope=eff_scope,
+                feature_prototype=concept.prototypes[-1] if concept.prototypes else {},
+                behavioral_regularities=sorted(concept.affordances) or list(proposal.affordances),
+                causal_rule_ids=list(concept.predictive_models.keys()),
+                prediction_accuracy=pred_util,
+                confidence=pred_util,
+                exemplar_count=proposal.exemplar_count,
+                tags=["grounded_concept", "sge_promoted"],
+                properties={
+                    "feature_distributions": {
+                        k: [float(v[0]), float(v[1])]
+                        for k, v in concept.feature_distributions.items()
+                    },
+                    "concept_version": int(concept.concept_version),
+                    "affordances": sorted(concept.affordances),
+                },
+            )
+            _add_op(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=concept_id,
+                    node_data=concept_node.model_dump(),
+                )
+            )
+            if concept.feature_distributions:
+                amm_node = concept.to_adaptive_membership_model().to_node(scope=eff_scope)
+                _add_op(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=amm_node.id,
+                        node_data=amm_node.model_dump(),
+                    )
+                )
+            for exemplar_id in concept.exemplar_entity_ids:
+                if ws is None or not ws.graph.has_node(exemplar_id):
+                    exemplar_node = PhysicalEntityNode(
+                        id=exemplar_id, entity_name=exemplar_id, scope=eff_scope
+                    )
+                    _add_op(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=exemplar_id,
+                            node_data=exemplar_node.model_dump(),
+                        )
+                    )
+                inst_edge_id = f"edge_inst_{hashlib.blake2b(f'{exemplar_id}:{concept_id}'.encode(), digest_size=8).hexdigest()}"
+                inst_edge = HCIREdge(
+                    id=inst_edge_id,
+                    edge_type=HCIREdgeType.INSTANCE_OF,
+                    sources=[exemplar_id],
+                    targets=[concept_id],
+                    properties={"utility": pred_util},
+                    weight=pred_util,
+                )
+                _add_op(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_EDGE,
+                        edge_id=inst_edge.id,
+                        edge_data=inst_edge.model_dump(),
+                    )
+                )
+            promoted_concepts.append(concept)
+
+        if not operations:
+            return []
+        committed_txs: list[HCIRTransaction] = []
+        max_batch = 250
+        all_ok = True
+        for idx in range(0, len(operations), max_batch):
+            batch_ops = operations[idx : idx + max_batch]
+            tx_id = f"tx_concept_batch_{hashlib.blake2b(f'{len(batch_ops)}:{time.time()}:{idx}'.encode(), digest_size=8).hexdigest()}"
+            tx = HCIRTransaction(
+                id=tx_id,
+                author=author,
+                tenant_id=eff_scope.tenant_id,
+                operations=batch_ops,
+                metadata={
+                    "description": f"Batch concept promotions ({len(promoted_concepts)} concepts)"
+                },
+            )
+            ctx_tx = self._tx_manager.commit(tx)
+            committed_txs.append(ctx_tx)
+            if ctx_tx.status != TransactionStatus.COMMITTED:
+                all_ok = False
+        if all_ok:
+            last_id = committed_txs[-1].id if committed_txs else "batch"
+            for concept in promoted_concepts:
+                concept.transition_to(
+                    ConceptLifecycle.CANONICAL,
+                    reason=f"Committed to CognitiveGraph via batch tx {last_id}",
+                )
+        return committed_txs
+
     def commit_entity_reidentification(
         self,
         reid_op: EntityReidentificationOp,
@@ -480,6 +603,15 @@ class HCIRCommitter:
                     digest_size=8,
                 ).hexdigest()
             )
+            existing_edge = ws.graph.get_edge(rel_edge_id) if ws is not None else None
+            if existing_edge is not None:
+                prev_ver = existing_edge.properties.get("model_version")
+                if (
+                    prev_ver == int(fa.model_version)
+                    and abs(float(existing_edge.weight) - float(fa.degree)) < 0.05
+                    and posterior_by_assertion is None
+                ):
+                    continue
             posterior = (
                 float(posterior_by_assertion[fa.assertion_id])
                 if posterior_by_assertion and fa.assertion_id in posterior_by_assertion

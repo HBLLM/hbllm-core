@@ -10,8 +10,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
 from hbllm.hcir.world.causal_discovery import CausalPredicate
-from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
 from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
 
 logger = logging.getLogger(__name__)

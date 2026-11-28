@@ -20,7 +20,7 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
 if TYPE_CHECKING:
-    from hbllm.hcir.world.cortex_causal import ActionAffordance
+    from hbllm.hcir.world.causal import ActionAffordance
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ class ActiveInferenceCandidateResult:
 
     def to_affordance(self) -> ActionAffordance:
         """Synthesize action affordance corresponding to evaluated candidate."""
-        from hbllm.hcir.world.cortex_causal import ActionAffordance
+        from hbllm.hcir.world.causal import ActionAffordance
 
         return ActionAffordance(
             action_id=self.action.intent,
@@ -177,6 +177,81 @@ class ActiveInferenceEngine:
         """Export candidate utilities as declarative causal predicates."""
         evals = self.evaluate_candidates(candidate_actions, information_gain_map)
         return [e.to_causal_predicate() for e in evals]
+
+    @staticmethod
+    def compute_hypothesis_entropy(hypothesis_posteriors: dict[str, float] | Any) -> float:
+        """Compute Shannon entropy H(H) over active hypothesis posterior weights."""
+        from hbllm.hcir.world.epistemic_experiment import compute_posterior_entropy
+
+        return compute_posterior_entropy(hypothesis_posteriors)
+
+    @staticmethod
+    def compute_expected_information_gain(
+        hypothesis_posteriors: dict[str, float] | Any,
+        predicted_outcomes_by_hypothesis: dict[str, dict[str, float]] | Any,
+    ) -> tuple[float, float, float, dict[str, float], bool]:
+        """Compute IG(a) = H(H) - E[H(H | o, a)] with identical-prediction zero detection."""
+        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
+        return EpistemicExperimentSelector.compute_expected_information_gain(
+            hypothesis_posteriors=hypothesis_posteriors,
+            predicted_outcomes_by_hypothesis=predicted_outcomes_by_hypothesis,
+        )
+
+    def score_experiments(
+        self,
+        hypothesis_posteriors: Any,
+        candidates: Sequence[Any],
+        alpha: float | None = None,
+        beta: float | None = None,
+        gamma: float | None = None,
+        delta: float | None = None,
+        adaptive_weights: bool = True,
+        skip_zero_information: bool = False,
+    ) -> list[Any]:
+        """Evaluate candidate actions via U(a) = alpha*IG(a) + beta*Progress(a) - gamma*Risk(a) - delta*Cost(a)."""
+        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
+        eff_alpha = (
+            (0.55 if abs(self.w_info_gain - 0.25) < 1e-9 else self.w_info_gain)
+            if alpha is None
+            else alpha
+        )
+        eff_beta = (
+            (0.35 if abs(self.w_reward - 0.35) < 1e-9 else self.w_reward) if beta is None else beta
+        )
+        eff_gamma = (
+            (0.25 if abs(self.w_risk - 0.10) < 1e-9 else self.w_risk) if gamma is None else gamma
+        )
+        eff_delta = (
+            (0.08 if abs(self.w_cost - 0.10) < 1e-9 else self.w_cost) if delta is None else delta
+        )
+        selector = EpistemicExperimentSelector(
+            alpha=eff_alpha,
+            beta=eff_beta,
+            gamma=eff_gamma,
+            delta=eff_delta,
+            adaptive_weights=adaptive_weights,
+        )
+        return selector.score_experiments(
+            hypothesis_posteriors=hypothesis_posteriors,
+            candidates=candidates,
+            alpha=alpha,
+            beta=beta,
+            gamma=gamma,
+            delta=delta,
+            skip_zero_information=skip_zero_information,
+        )
+
+    def select_experiment(
+        self,
+        hypothesis_posteriors: Any,
+        candidates: Sequence[Any],
+        **kwargs: Any,
+    ) -> Any:
+        """Select optimal experiment balancing information gain, goal progress, risk, and cost."""
+        ranked = self.score_experiments(hypothesis_posteriors, candidates, **kwargs)
+        return ranked[0] if ranked else None
 
 
 # ═══════════════════════════════════════════════════════════════════════════

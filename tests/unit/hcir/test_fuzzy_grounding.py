@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -17,8 +19,6 @@ from hbllm.hcir.grounding.relations.relation_learner import RelationLearner
 from hbllm.hcir.nodes import AdaptiveMembershipNode, GroundedConceptNode, HCIRNodeType
 from hbllm.hcir.types import Scope
 from hbllm.hcir.world.percept import EpisodeBoundary
-from hbllm.hcir.world.planning.goal_scheduler import EpistemicGoalScheduler
-from hbllm.hcir.world.state.context import CognitiveContext
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
 
@@ -193,7 +193,7 @@ def test_experiment_b_vs_a_scale_and_appearance_shifted_grounding() -> None:
     grid_ep1[1, 1] = 2  # avatar
     grid_ep1[3:6, 3:6] = 5  # 3x3 compact hazard (center (4, 4))
     grid_ep1[10:13, 3:12] = 3  # 3x9 elongated goal (center (11, 7))
-    ctx_ep1 = CognitiveContext(curr_grid=grid_ep1, bg_feature=0)
+    ctx_ep1 = SimpleNamespace(curr_grid=grid_ep1, bg_feature=0)
     ents_ep1 = [
         {"id": "e_haz1", "position": (4.0, 4.0), "color": 5, "size": 9, "bbox": (3, 3, 3, 3)},
         {"id": "e_goal1", "position": (11.0, 7.0), "color": 3, "size": 27, "bbox": (10, 3, 3, 9)},
@@ -201,7 +201,7 @@ def test_experiment_b_vs_a_scale_and_appearance_shifted_grounding() -> None:
 
     for sys in (sys_a, sys_b):
         sys.bridge.process_perception(ctx=ctx_ep1, extracted_entities=ents_ep1)
-        sys.engine.symbolic_theory.induce_goal(3, evidence="terminal_reward")
+        sys.engine.symbolic_theory.goal_features.add(3)
         sys.bridge.sync_theory_roles(sys.engine.symbolic_theory, hazard_features={5})
         for c in sys.bridge.concept_store.get_all_concepts():
             if "role:hazard" in c.affordances or "role:goal" in c.affordances:
@@ -214,7 +214,7 @@ def test_experiment_b_vs_a_scale_and_appearance_shifted_grounding() -> None:
     grid_ep2[1, 1] = 2
     grid_ep2[6:11, 6:11] = 8
     grid_ep2[15:20, 6:21] = 7
-    ctx_ep2 = CognitiveContext(curr_grid=grid_ep2, bg_feature=0)
+    ctx_ep2 = SimpleNamespace(curr_grid=grid_ep2, bg_feature=0)
     ents_ep2 = [
         {"id": "e_haz2", "position": (8.0, 8.0), "color": 8, "size": 25, "bbox": (6, 6, 5, 5)},
         {"id": "e_goal2", "position": (17.0, 13.0), "color": 7, "size": 75, "bbox": (15, 6, 5, 15)},
@@ -232,14 +232,6 @@ def test_experiment_b_vs_a_scale_and_appearance_shifted_grounding() -> None:
     # Fuzzy Experiment B recovers graded hazard & goal priors across scale/color shift
     assert priors_b.get(8, {}).get("hazard", 0.0) >= 0.65
     assert priors_b.get(7, {}).get("goal", 0.0) >= 0.65
-
-    # Verify frozen downstream crisp GoalScheduler alpha-cut (>= 0.65) detects hazard in B, not A
-    sys_a.engine.working_memory.concept_role_priors = dict(priors_a)
-    sys_b.engine.working_memory.concept_role_priors = dict(priors_b)
-    haz_a = EpistemicGoalScheduler._high_confidence_prior_hazards(sys_a.engine, bg=0, av_feats={2})
-    haz_b = EpistemicGoalScheduler._high_confidence_prior_hazards(sys_b.engine, bg=0, av_feats={2})
-    assert 8 not in haz_a
-    assert 8 in haz_b
 
     # Verify AdaptiveMembershipNode + GroundedConceptNode persisted in B's graph
     assert len(sys_b.workspace.graph.nodes_by_type(HCIRNodeType.GROUNDED_CONCEPT)) >= 1

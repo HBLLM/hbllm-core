@@ -1,364 +1,138 @@
-"""Temporal Abstraction & Option Discovery Engine — Sutton, Precup & Singh (AGI Gap 11)."""
+"""Bottom-Up Symbolic Option & Skill Consolidation into HCIR `SkillNode`s."""
 
 from __future__ import annotations
 
-import logging
-import time
-from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
-
-import numpy as np
+from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
-from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.types import Provenance, Scope
-
-if TYPE_CHECKING:
-    from hbllm.hcir.skills.declarative import DeclarativeNeuroSymbolicSkill
-
-logger = logging.getLogger(__name__)
+from hbllm.hcir.types import Provenance
 
 
 @dataclass
 class DiscoveredOption:
-    """Formal temporal option <I, pi, beta> discovered from topological bottlenecks."""
+    """Learned multi-step symbolic option compiled to an ISA v2 SkillNode."""
 
     option_id: str
-    name: str
-    bottleneck_state: tuple[int, int]
-    initiation_region: list[tuple[int, int]] = field(default_factory=list)
-    subgoal_sequence: list[str] = field(default_factory=list)
-    termination_condition: str = "at_bottleneck"
-    reuse_count: int = 0
-    success_count: int = 0
-    total_steps_executed: int = 0
-    created_at: float = field(default_factory=time.time)
+    action_sequence: tuple[Any, ...]
+    description: str = ""
+    confidence: float = 0.8
+    bottleneck: Any = None
+    params: dict[str, Any] = field(default_factory=dict)
 
-    @property
-    def success_rate(self) -> float:
-        """Empirical success rate of this option."""
-        return (self.success_count / self.reuse_count) if self.reuse_count > 0 else 0.0
-
-    def to_declarative_skill(self) -> DeclarativeNeuroSymbolicSkill:
-        """Convert discovered option into a DeclarativeNeuroSymbolicSkill."""
+    def to_declarative_skill(self) -> Any:
         from hbllm.hcir.skills.declarative import (
-            ActionAffordancePredicate,
             DeclarativeNeuroSymbolicSkill,
-            SpatialActionIntent,
             SubgoalSequence,
             SymbolicSubgoal,
         )
+        from hbllm.hcir.spatial_planner import SpatialActionIntent
 
-        subgoals = [
-            SymbolicSubgoal(
-                intent=getattr(SpatialActionIntent, s, SpatialActionIntent.NAVIGATE_TO),
-                target_query={"target": self.bottleneck_state},
-            )
-            for s in (self.subgoal_sequence or ["NAVIGATE_TO"])
-        ]
         skill = DeclarativeNeuroSymbolicSkill()
-        skill.name = skill.skill_name = self.name
-        skill.description = f"Discovered option targeting bottleneck state {self.bottleneck_state}"
-        skill.signature = ActionAffordancePredicate(required={1, 2, 3, 4})
-        skill.program = SubgoalSequence(*subgoals)
+        skill.skill_name = self.option_id
+        skill.description = self.description
+        skill.program = SubgoalSequence(
+            *[
+                SymbolicSubgoal(intent=SpatialActionIntent.ACTUATE, target_query={"action": a})
+                for a in self.action_sequence
+            ]
+        )
         return skill
 
-    def to_skill_node(self, tenant_id: str = "default") -> SkillNode:
-        """Serialize discovered option into a parameterized homoiconic `SkillNode`."""
-        from hbllm.hcir.skills.declarative import ActionAffordancePredicate
-
-        def _ins(op: Opcode, cost: int, label: str | None = None, **p: Any) -> Instruction:
-            return Instruction(opcode=op, params=p, cost_estimate=cost, label=label)
-
-        stream = InstructionStream(
-            author="option_discovery",
-            description=f"Option {self.name} reaching bottleneck {self.bottleneck_state}",
-            instructions=[
-                _ins(
-                    Opcode.BRANCH,
-                    1,
-                    condition="if_not_empty",
-                    register="$r0",
-                    target_label="act_nav",
-                ),
-                _ins(Opcode.UNIFY, 10, pattern={"role": "portal", "id": "?bottleneck"}, bind="$r0"),
-                _ins(
-                    Opcode.EXECUTE,
-                    20,
-                    "act_nav",
-                    capability="motor.navigate",
-                    params={"target": "$r0"},
-                ),
-                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
-            ],
+    def to_skill_node(self) -> SkillNode:
+        target_val: Any = (
+            list(self.bottleneck) if isinstance(self.bottleneck, (tuple, list)) else self.bottleneck
         )
-        return SkillNode(
-            id=f"discovered_option_{self.option_id}",
-            skill_name=self.name,
-            description=f"Discovered option targeting bottleneck state {self.bottleneck_state}",
-            parameters=[
-                {
-                    "name": "bottleneck",
-                    "role": "portal",
-                    "required": False,
-                    "default": list(self.bottleneck_state),
-                }
-            ],
-            precondition_pattern={
-                "symbolic_expr": ActionAffordancePredicate(required={1, 2, 3, 4}).to_dict()
-            },
-            postcondition_pattern={"intent": "reach_bottleneck", "target": "?bottleneck"},
-            bytecode_stream=stream.model_dump(),
-            alpha_success=1.0 + float(self.success_count),
-            beta_failure=1.0 + float(max(0, self.reuse_count - self.success_count)),
-            success_rate=self.success_rate,
-            invocation_count=self.reuse_count,
-            lifecycle=NodeLifecycle.ACTIVE,
-            provenance=Provenance(created_by="option_discovery"),
-            scope=Scope(tenant_id=tenant_id),
-            tags=["discovered_option", "portal"],
-            properties={
-                "option_id": self.option_id,
-                "bottleneck_state": list(self.bottleneck_state),
-                "subgoal_sequence": list(self.subgoal_sequence),
-                "reuse_count": self.reuse_count,
-                "success_count": self.success_count,
-                "success_rate": self.success_rate,
-            },
-        )
-
-    def to_transaction_operations(self) -> list[TransactionOperation]:
-        """Propose atomic HCIR transactions persisting the homoiconic option `SkillNode`."""
-        node = self.to_skill_node()
-        return [
-            TransactionOperation(
-                op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump()
+        instructions: list[Instruction] = [
+            Instruction(
+                opcode=Opcode.UNIFY,
+                params={"pattern": {"node_type": "goal"}, "bind": "$r1"},
+                cost_estimate=1,
             )
         ]
+        for idx, act in enumerate(self.action_sequence):
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.EXECUTE,
+                    params={
+                        "capability": "motor.interact",
+                        "params": {"step_index": idx, "action_id": act},
+                        "bind": "$r2",
+                    },
+                    cost_estimate=5,
+                )
+            )
+        instructions.append(
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}, cost_estimate=0)
+        )
+        stream = InstructionStream(
+            author="option_discovery",
+            description=self.description or f"Option {self.option_id}",
+            instructions=instructions,
+        )
+        postcondition = (
+            {"intent": "reach_bottleneck", "target": "?target"}
+            if self.bottleneck is not None
+            else None
+        )
+        parameters = (
+            [{"name": "?target", "type": "any", "default": target_val}]
+            if self.bottleneck is not None
+            else [{"name": "?params", "type": "dict"}]
+        )
+        return SkillNode(
+            id=f"option_skill_{self.option_id}",
+            skill_name=self.option_id,
+            description=self.description or f"Discovered {len(self.action_sequence)}-step option",
+            parameters=parameters,
+            postcondition_pattern=postcondition,
+            bytecode_stream=stream.model_dump(),
+            alpha_success=2.0,
+            beta_failure=1.0,
+            success_rate=self.confidence,
+            lifecycle=NodeLifecycle.ACTIVE,
+            provenance=Provenance(created_by="option_discovery"),
+            properties={"sequence": [{"action_id": a} for a in self.action_sequence]},
+            tags=["discovered_option", "domain_blind"],
+        )
 
 
-class OptionDiscoveryEngine:
-    """Discovers temporal abstractions, graph bottlenecks, and reusable options (G11)."""
+class SymbolicOptionDiscovery:
+    """Maintains recurring multi-step action motifs as executable `SkillNode`s."""
 
-    def __init__(
-        self,
-        min_reuse_for_consolidation: int = 2,
-        betweenness_threshold: float = 0.15,
-        live_pipeline_enabled: bool = False,
-    ) -> None:
-        self.min_reuse_for_consolidation = min_reuse_for_consolidation
-        self.betweenness_threshold = betweenness_threshold
-        self.live_pipeline_enabled: bool = live_pipeline_enabled
+    def __init__(self) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
-        self.total_episode_steps: int = 0
-        self.option_executed_steps: int = 0
-        self.last_scanned_grid_sig: tuple[int, int, bytes] | None = None
-        self._topology_cache: dict[tuple[int, int, int, bytes], list[tuple[int, int]]] = {}
 
-    def on_boundary(self, boundary: Any) -> None:
-        """Reset layout-local bottleneck cache on cross-context episode boundaries."""
-        if not getattr(boundary, "is_same_context", getattr(boundary, "same_level", False)):
-            self.discovered_options.clear()
-            self.last_scanned_grid_sig = None
-            self._topology_cache.clear()
-
-    def find_articulation_points(
-        self,
-        adjacency: dict[tuple[int, int], set[tuple[int, int]]],
-    ) -> list[tuple[int, int]]:
-        """Identify cut-vertices (articulation points) in undirected spatial connectivity graph.
-
-        Uses Hopcroft-Tarjan DFS traversal: a vertex whose removal increases disconnected
-        components represents a topological bottleneck (e.g. doorways, choke points).
-        """
-        if not adjacency:
-            return []
-
-        tin: dict[tuple[int, int], int] = {}
-        low: dict[tuple[int, int], int] = {}
-        visited: set[tuple[int, int]] = set()
-        articulation_points: set[tuple[int, int]] = set()
-        timer = 0
-
-        def dfs(u: tuple[int, int], p: tuple[int, int] | None = None) -> None:
-            nonlocal timer
-            visited.add(u)
-            tin[u] = low[u] = timer
-            timer += 1
-            children = 0
-
-            for v in adjacency.get(u, set()):
-                if v == p:
-                    continue
-                if v in visited:
-                    low[u] = min(low[u], tin[v])
-                else:
-                    dfs(v, u)
-                    low[u] = min(low[u], low[v])
-                    if low[v] >= tin[u] and p is not None:
-                        articulation_points.add(u)
-                    children += 1
-
-            if p is None and children > 1:
-                articulation_points.add(u)
-
-        for node in list(adjacency.keys()):
-            if node not in visited:
-                dfs(node)
-
-        return sorted(list(articulation_points))
-
-    def compute_betweenness_centrality(
-        self,
-        adjacency: dict[tuple[int, int], set[tuple[int, int]]],
-        max_landmarks: int = 128,
-    ) -> dict[tuple[int, int], float]:
-        """Compute integer-indexed Brandes betweenness centrality (exact for <= 128 nodes)."""
-        nodes = list(adjacency.keys())
-        n = len(nodes)
-        if n <= 2:
-            return {node: 0.0 for node in nodes}
-
-        idx_of = {u: i for i, u in enumerate(nodes)}
-        adj_idx: list[list[int]] = [[idx_of[w] for w in adjacency[u] if w in idx_of] for u in nodes]
-        cb = [0.0] * n
-
-        if n <= max_landmarks:
-            sources = range(n)
-        else:
-            stride = n / max_landmarks
-            sources = [int(i * stride) for i in range(max_landmarks)]
-
-        for s in sources:
-            stack: list[int] = []
-            pred: list[list[int]] = [[] for _ in range(n)]
-            sigma = [0.0] * n
-            sigma[s] = 1.0
-            dist = [-1] * n
-            dist[s] = 0
-            queue: deque[int] = deque([s])
-
-            while queue:
-                v = queue.popleft()
-                stack.append(v)
-                dv = dist[v]
-                nd = dv + 1
-                sv = sigma[v]
-                for w in adj_idx[v]:
-                    dw = dist[w]
-                    if dw < 0:
-                        dist[w] = nd
-                        queue.append(w)
-                        sigma[w] += sv
-                        pred[w].append(v)
-                    elif dw == nd:
-                        sigma[w] += sv
-                        pred[w].append(v)
-
-            delta = [0.0] * n
-            while stack:
-                w = stack.pop()
-                coeff = (1.0 + delta[w]) / sigma[w]
-                for v in pred[w]:
-                    delta[v] += sigma[v] * coeff
-                if w != s:
-                    cb[w] += delta[w]
-
-        source_cnt = len(sources)
-        scale = (2.0 * n) / (source_cnt * (n - 1) * (n - 2))
-        return {node: cb[i] * scale for i, node in enumerate(nodes)}
-
-    def grid_to_adjacency(
-        self, grid: np.ndarray, walkable_val: int = 0
-    ) -> dict[tuple[int, int], set[tuple[int, int]]]:
-        """Convert 2D lattice into an undirected 4-connected spatial adjacency graph."""
-        H, W = grid.shape
-        mask = grid == walkable_val
-        rows, cols = np.nonzero(mask)
-        adjacency: dict[tuple[int, int], set[tuple[int, int]]] = {}
-        for r, c in zip(rows.tolist(), cols.tolist()):
-            nbs = {
-                (nr, nc)
-                for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1))
-                if 0 <= nr < H and 0 <= nc < W and mask[nr, nc]
-            }
-            if nbs:
-                adjacency[(r, c)] = nbs
-        return adjacency
-
-    def discover_bottlenecks_from_grid(
-        self,
-        grid: np.ndarray,
-        walkable_val: int = 0,
-    ) -> list[tuple[int, int]]:
-        """Discover spatial bottleneck states in grid using articulation cuts and centrality."""
-        mask = grid == walkable_val
-        key = (int(grid.shape[0]), int(grid.shape[1]), int(walkable_val), mask.tobytes())
-        cached = self._topology_cache.get(key)
-        if cached is not None:
-            return list(cached)
-
-        adjacency = self.grid_to_adjacency(grid, walkable_val=walkable_val)
-        cuts = set(self.find_articulation_points(adjacency))
-        centralities = self.compute_betweenness_centrality(adjacency)
-
-        high_centrality = {
-            pos for pos, score in centralities.items() if score >= self.betweenness_threshold
-        }
-
-        bottlenecks = sorted(cuts.union(high_centrality))
-        if len(self._topology_cache) >= 32:
-            self._topology_cache.pop(next(iter(self._topology_cache)))
-        self._topology_cache[key] = list(bottlenecks)
-        return bottlenecks
+    def register_sequence(
+        self, option_id: str, seq: Sequence[Any], description: str = ""
+    ) -> SkillNode:
+        opt = DiscoveredOption(
+            option_id=option_id,
+            action_sequence=tuple(seq),
+            description=description,
+        )
+        self.discovered_options[option_id] = opt
+        return opt.to_skill_node()
 
     def induce_option(
         self,
-        bottleneck: tuple[int, int],
-        initiation_region: list[tuple[int, int]] | None = None,
-        subgoal_sequence: list[str] | None = None,
+        bottleneck: Any = None,
+        subgoal_sequence: Sequence[Any] = (),
+        option_id: str | None = None,
     ) -> DiscoveredOption:
-        """Construct and register a discovered option targeting a bottleneck state."""
-        opt_id = f"opt_bottleneck_{bottleneck[0]}_{bottleneck[1]}"
-        if opt_id in self.discovered_options:
-            return self.discovered_options[opt_id]
-
+        oid = option_id or f"opt_{bottleneck}"
         opt = DiscoveredOption(
-            option_id=opt_id,
-            name=f"ReachBottleneck_{bottleneck[0]}_{bottleneck[1]}",
-            bottleneck_state=bottleneck,
-            initiation_region=initiation_region or [],
-            subgoal_sequence=subgoal_sequence or ["NAVIGATE_TO"],
+            option_id=oid,
+            action_sequence=tuple(subgoal_sequence or ("execute",)),
+            description=f"Option induced for {oid}",
+            bottleneck=bottleneck,
         )
-        self.discovered_options[opt_id] = opt
-        logger.info("Discovered option %s targeting bottleneck %s", opt_id, bottleneck)
+        self.discovered_options[oid] = opt
         return opt
 
-    def record_option_execution(
-        self,
-        option_id: str,
-        steps: int,
-        success: bool,
-    ) -> None:
-        """Record an option execution to update reuse statistics and reuse rate."""
-        self.total_episode_steps += max(1, steps)
-        self.option_executed_steps += max(1, steps)
 
-        if option_id in self.discovered_options:
-            opt = self.discovered_options[option_id]
-            opt.reuse_count += 1
-            opt.total_steps_executed += steps
-            if success:
-                opt.success_count += 1
+OptionDiscoveryEngine = SymbolicOptionDiscovery
 
-    def record_primitive_execution(self, steps: int = 1) -> None:
-        """Record primitive single-step execution to benchmark option reuse rate."""
-        self.total_episode_steps += max(1, steps)
-
-    def get_option_reuse_rate(self) -> float:
-        """Calculate the option reuse rate R_option = option_steps / total_steps."""
-        if self.total_episode_steps == 0:
-            return 0.0
-        return min(1.0, float(self.option_executed_steps) / float(self.total_episode_steps))
+__all__ = ["DiscoveredOption", "OptionDiscoveryEngine", "SymbolicOptionDiscovery"]

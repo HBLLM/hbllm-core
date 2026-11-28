@@ -5,8 +5,6 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-import numpy as np
-
 from hbllm.hcir.kernel.executive_runtime import ExecutiveRuntime
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.nodes import ConceptNode
@@ -21,8 +19,6 @@ from hbllm.hcir.workspace_tiers import (
     TierRetentionPolicy,
     WorkspaceTier,
 )
-from hbllm.hcir.world import AutonomousEpistemicEngine
-from hbllm.hcir.world.percept import EmbodiedObservation
 
 
 def _commit_concepts(ws: HCIRWorkspaceState, items: list[ConceptNode]) -> None:
@@ -207,23 +203,6 @@ def test_tiered_workspace_retention_policy_hygiene_and_auto_compaction() -> None
     assert tiered.persistent.event_store.event_count <= 12
 
 
-def test_bounded_episodic_cortex_archives() -> None:
-    """HippocampalEpisodicCortex caps multi-episode archives cleanly at max_episodes."""
-    from hbllm.hcir.world.cortex_episodic import HippocampalEpisodicCortex
-
-    cortex = HippocampalEpisodicCortex(max_episodes=4)
-    for ep in range(10):
-        cortex.record_transition(step=ep, avatar_pos=(1, 1), action=1, is_success=True)
-        cortex.trigger_sharp_wave_ripple_replay(is_success=True)
-    for ep in range(10):
-        cortex.record_transition(step=ep, avatar_pos=(1, 1), action=2, is_failure=True)
-        cortex.trigger_sharp_wave_ripple_replay(is_failure=True)
-
-    assert len(cortex.past_episodes) <= 4
-    assert len(cortex.successful_trajectories) <= 4
-    assert len(cortex.catastrophic_replays) <= 4
-
-
 def test_executive_runtime_consolidation_bounds_markers() -> None:
     """Repeated offline consolidation bounds stale consolidation_marker_* nodes."""
     tiered = TieredWorkspace()
@@ -239,34 +218,6 @@ def test_executive_runtime_consolidation_bounds_markers() -> None:
         if n.id.startswith("consolidation_marker_")
     ]
     assert len(markers) <= 5
-
-
-def test_cortical_pipeline_records_per_stage_timings() -> None:
-    """CorticalPipeline.run records per-stage latency telemetry cleanly without overhead regressions."""
-    grid = np.zeros((32, 32), dtype=np.int32)
-    grid[0, :] = 1
-    grid[-1, :] = 1
-    grid[:, 0] = 1
-    grid[:, -1] = 1
-    grid[2, 2] = 4
-    grid[28, 28] = 5
-
-    engine = AutonomousEpistemicEngine()
-    obs = EmbodiedObservation(
-        lattice=grid,
-        available_actions=[1, 2, 3, 4],
-        context_id="r8_timing",
-        episode_id="0",
-    )
-    engine.step(obs)
-    timings = engine.cortical_pipeline.last_stage_timings_ms
-    assert "perception_stage" in timings
-    assert "assimilation_stage" in timings
-    assert "simulation_stage" in timings
-    assert "deliberation_stage" in timings
-    assert "motor_stage" in timings
-    assert all(v >= 0.0 for v in timings.values())
-    assert engine.cortical_pipeline.last_duration_ms > 0.0
 
 
 def test_sqlite_auto_compaction_uses_hysteresis_without_thrashing(tmp_path: Path) -> None:

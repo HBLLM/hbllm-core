@@ -399,9 +399,91 @@ def _match_edges(
     return results
 
 
-def _extract_graph_items(source: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _is_dynamic_term(val: Any) -> bool:
+    return isinstance(val, str) and (is_register_ref(val) or is_symbolic_var(val))
+
+
+def _resolve_id_term(
+    val: str,
+    bindings: Mapping[str, Any],
+    registers: RegisterFile | None,
+) -> str:
+    if is_register_ref(val):
+        if registers is not None and registers.is_bound(val):
+            resolved = registers.get(val)
+            if resolved is not None:
+                return str(resolved)
+        return val
+    if is_symbolic_var(val):
+        resolved = bindings.get(normalize_var_name(val))
+        if resolved is not None:
+            return str(resolved)
+        return val
+    return val
+
+
+def _node_matches_fast_prefilter(
+    node: Any,
+    nps: Sequence[NodePattern],
+    bindings: Mapping[str, Any] | None = None,
+    registers: RegisterFile | None = None,
+) -> bool:
+    """Cheaply filter HCIR node objects before serializing via model_dump()."""
+    if not nps or isinstance(node, Mapping):
+        return True
+    nid = getattr(node, "id", None)
+    ntype = _enum_str(getattr(node, "node_type", None))
+    ntags = getattr(node, "tags", None)
+    ndom = getattr(node, "domain", None)
+    for np_pat in nps:
+        if np_pat.id is not None:
+            pid = _resolve_id_term(np_pat.id, bindings or {}, registers)
+            if not _is_dynamic_term(pid) and str(nid) != str(pid):
+                continue
+        if np_pat.node_type is not None and not _is_dynamic_term(np_pat.node_type):
+            if str(ntype) != str(_enum_str(np_pat.node_type)):
+                continue
+        if np_pat.tags and isinstance(ntags, (list, tuple, set)):
+            if not all(t in ntags for t in np_pat.tags):
+                continue
+        pat_dom = np_pat.attributes.get("domain")
+        if isinstance(pat_dom, str) and not _is_dynamic_term(pat_dom) and ndom is not None:
+            if str(ndom) != pat_dom:
+                continue
+        return True
+    return False
+
+
+def _extract_graph_items(
+    source: Any,
+    *,
+    pattern: GraphPattern | None = None,
+    bindings: Mapping[str, Any] | None = None,
+    registers: RegisterFile | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if hasattr(source, "nodes") and hasattr(source, "edges"):
-        raw_nodes, raw_edges = list(source.nodes.values()), list(source.edges.values())
+        nodes_map = source.nodes
+        if (
+            pattern is not None
+            and len(pattern.nodes) == 1
+            and not pattern.none_of
+            and pattern.nodes[0].id is not None
+        ):
+            pid = _resolve_id_term(pattern.nodes[0].id, bindings or {}, registers)
+            if not _is_dynamic_term(pid):
+                exact = nodes_map.get(str(pid)) if isinstance(nodes_map, Mapping) else None
+                raw_nodes = [exact] if exact is not None else []
+            else:
+                raw_nodes = list(nodes_map.values())
+        else:
+            raw_nodes = list(nodes_map.values())
+        if pattern is not None and pattern.nodes and not pattern.none_of:
+            raw_nodes = [
+                n
+                for n in raw_nodes
+                if _node_matches_fast_prefilter(n, pattern.nodes, bindings, registers)
+            ]
+        raw_edges = list(source.edges.values()) if (pattern is None or pattern.edges) else []
     elif isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
         raw_nodes, raw_edges = list(source), []
     elif isinstance(source, Mapping):
@@ -448,7 +530,9 @@ def unify_pattern_graded(
         merged.sort(key=lambda m: (-m.semantic_degree, str(m.bindings.get("__primary_id__", ""))))
         return merged[:limit]
 
-    node_maps, edge_maps = _extract_graph_items(source)
+    node_maps, edge_maps = _extract_graph_items(
+        source, pattern=pattern, bindings=base_b, registers=registers
+    )
     conf_by_id = {str(nm.get("id", "")): _node_conf(nm) for nm in node_maps}
     solutions: list[MatchResult] = []
 
@@ -552,7 +636,9 @@ def unify_pattern(
                     return merged
         return merged
 
-    node_maps, edge_maps = _extract_graph_items(source)
+    node_maps, edge_maps = _extract_graph_items(
+        source, pattern=pattern, bindings=base_b, registers=registers
+    )
     solutions: list[dict[str, Any]] = []
 
     def _bt_nodes(idx: int, used_ids: set[str], cur_b: dict[str, Any]) -> None:

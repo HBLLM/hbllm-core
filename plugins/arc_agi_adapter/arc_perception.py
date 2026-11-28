@@ -1,742 +1,251 @@
-from __future__ import annotations
+"""ARC-AGI Spatial Perception Adapter (Plugin Layer Only).
 
-"""ARC-AGI Sensory Perception Adapter.
-
-Implements domain-specific perceptual lifting for ARC-AGI 2D grid environments.
-Lifts raw 2D pixel matrices into formal HCIR PerceptionFrames (SpatialEntities,
-topological passability maps, candidate exits, and avatar anchors).
-
-All domain-specific visual heuristics (grid background estimation, perimeter
-notch detection, ARC palette symmetries, corridor manifold continuity) live here
-in the plugin layer, keeping the cognitive core 100% domain-agnostic.
+All 2D lattice inspection, background estimation, connected-component entity
+extraction, and click-target candidate generation live strictly here inside
+`plugins/arc_agi_adapter/`, keeping Core completely domain-blind.
 """
 
-import copy
-import logging
-from collections.abc import Sequence
+from __future__ import annotations
+
+import hashlib
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from hbllm.hcir.spatial_planner import EntityRole
-from hbllm.hcir.world.cortex_perception import PerceptionEngine
-from hbllm.hcir.world.macro_actions import ObjectSpec
-from hbllm.hcir.world.percept import BasePerceptionAdapter, PerceptionFrame
-
-logger = logging.getLogger(__name__)
-
-# Canonical Semantic Keyword Mapping (Domain-Agnostic Vocabulary)
-SEMANTIC_KEYWORD_ROLES: dict[str, str] = {
-    # Avatar / Controllable Agent
-    "avatar": "avatar",
-    "player": "avatar",
-    "agent": "avatar",
-    "hero": "avatar",
-    # Cargo / Movable Items
-    "cargo": "cargo",
-    "crate": "cargo",
-    "box": "cargo",
-    "block": "cargo",
-    "gem": "cargo",
-    "coin": "cargo",
-    "key": "cargo",
-    "item": "cargo",
-    "pickup": "cargo",
-    # Receptacles / Silhouette Sockets
-    "receptacle": "receptacle",
-    "silhouette": "receptacle",
-    "socket": "receptacle",
-    "slot": "receptacle",
-    "basket": "receptacle",
-    "bin": "receptacle",
-    # Goals / Exits
-    "goal": "goal",
-    "exit": "goal",
-    "target": "goal",
-    "portal": "goal",
-    "flag": "goal",
-    "finish": "goal",
-    # Manipulandum / Sliders
-    "manipulandum": "manipulandum",
-    "slider": "manipulandum",
-    "shape": "manipulandum",
-    "piece": "manipulandum",
-    # Switches / Buttons / Actuators
-    "switch": "switch",
-    "button": "switch",
-    "lever": "switch",
-    "valve": "switch",
-    "dial": "switch",
-    "actuator": "switch",
-    "click": "switch",
-    "sys_click": "switch",
-    # Dynamic Hazards / Enemies
-    "hazard": "hazard",
-    "enemy": "hazard",
-    "threat": "hazard",
-    "patrol": "hazard",
-    "collider": "hazard",
-    "spike": "hazard",
-    "lava": "hazard",
-    "danger": "hazard",
-    # Barriers / Impassable Structures
-    "barrier": "barrier",
-    "wall": "barrier",
-    "obstacle": "barrier",
-    "border": "barrier",
-    "blocker": "barrier",
-}
+from hbllm.hcir.planning.universal import SymbolicObservation
 
 
-def classify_tag_semantic_role(tags: Sequence[str] | None) -> str | None:
-    """Classify semantic role from string tags via canonical keyword & stem matching.
+class PerceptionRegistry:
+    """Plugin-side registry of sensory lifters keyed by adapter name."""
 
-    Decoupled from hardcoded environment hashes. Resolves any tag containing
-    domain-general stems ('portal_gate' -> 'goal', 'btn_actuator' -> 'switch').
-    """
-    if not tags:
-        return None
-    for raw_t in tags:
-        t = str(raw_t).strip().lower()
-        if not t:
-            continue
-        if t in SEMANTIC_KEYWORD_ROLES:
-            return SEMANTIC_KEYWORD_ROLES[t]
-        for kw, role in SEMANTIC_KEYWORD_ROLES.items():
-            if kw in t:
-                return role
-    return None
+    _adapters: dict[str, Any] = {}
+    _default: str | None = None
 
+    @classmethod
+    def register(cls, name: str, adapter: Any, *, set_default: bool = False) -> None:
+        cls._adapters[name] = adapter
+        if set_default or cls._default is None:
+            cls._default = name
 
-def _is_truthy_flag(val: Any) -> bool:
-    """Check boolean flag safely without being fooled by unconfigured MagicMocks."""
-    if val is None or val is False:
-        return False
-    if hasattr(val, "_mock_name"):
-        return False
-    return bool(val)
+    @classmethod
+    def get(cls, name: str | None = None) -> Any | None:
+        if name is None and cls._default is not None:
+            return cls._adapters.get(cls._default)
+        return cls._adapters.get(name) if name is not None else None
 
 
-class ARCPerceptionAdapter(BasePerceptionAdapter):
-    """Domain Sensory Adapter lifting ARC-AGI 2D grids into standardized PerceptionFrames."""
+@dataclass
+class ObjectSpec:
+    """Lightweight descriptor for segmented objects extracted in the ARC plugin."""
 
-    def __init__(self) -> None:
-        self._cached_key: Any = None
-        self._cached_frame: PerceptionFrame | None = None
+    object_id: str
+    feature: int
+    cells: list[tuple[int, int]] = field(default_factory=list)
+    centroid: tuple[int, int] = (0, 0)
+    size: int = 0
+    role: str = "entity"
+    bounding_box: tuple[int, int, int, int] = (0, 0, 0, 0)
 
-    def lift_percept(
-        self,
-        raw_observation: Any,
-        context: Any = None,
-        **kwargs: Any,
-    ) -> PerceptionFrame:
-        """Lift a raw ARC observation into a standardized PerceptionFrame."""
-        # 1. Normalize sensory array
-        grid: np.ndarray
-        if isinstance(raw_observation, np.ndarray):
-            grid = raw_observation[-1] if raw_observation.ndim == 3 else raw_observation
-        elif hasattr(raw_observation, "frame") and getattr(raw_observation, "frame"):
-            f = raw_observation.frame
-            grid = f[-1] if isinstance(f, np.ndarray) and f.ndim == 3 else np.asarray(f, dtype=int)
-        elif hasattr(raw_observation, "raw_data"):
-            rd = raw_observation.raw_data
-            grid = (
-                rd[-1] if isinstance(rd, np.ndarray) and rd.ndim == 3 else np.asarray(rd, dtype=int)
-            )
-        else:
-            try:
-                grid = np.asarray(raw_observation, dtype=int)
-                if grid.ndim == 3 and len(grid) > 0:
-                    grid = grid[-1]
-            except Exception as exc:
-                raise ValueError("ARC observation is not a lattice") from exc
 
-        H, W = grid.shape
+def _estimate_background(grid: np.ndarray) -> int:
+    if grid.size == 0:
+        return 0
+    if grid.ndim == 2 and grid.shape[0] >= 3 and grid.shape[1] >= 3:
+        border = np.concatenate([grid[0, :], grid[-1, :], grid[:, 0], grid[:, -1]])
+        counts = Counter(int(v) for v in border.tolist())
+        return counts.most_common(1)[0][0]
+    vals, cnts = np.unique(grid, return_counts=True)
+    return int(vals[int(np.argmax(cnts))])
 
-        # 2. Extract context attributes safely
-        bg = PerceptionEngine.estimate_background(grid)
-        av_pos = getattr(context, "avatar_pos", None) or kwargs.get("avatar_pos")
-        av_feature = getattr(context, "avatar_feature", None) or kwargs.get("avatar_feature")
-        av_feats = set(
-            getattr(context, "avatar_features", set()) or kwargs.get("avatar_features", set())
-        )
-        if av_feature is not None:
-            av_feats.add(av_feature)
 
-        symbolic_theory = getattr(context, "symbolic_theory", None)
-        barrier_features = set()
-        goal_features = set()
-        walkable_features = set()
-        if symbolic_theory is not None:
-            barrier_features.update(symbolic_theory.barrier_features)
-            goal_features.update(symbolic_theory.goal_features)
-            walkable_features.update(symbolic_theory.walkable_features)
-
-        learned_barriers = set(
-            getattr(context, "learned_barriers", set()) or kwargs.get("learned_barriers", set())
-        )
-        learned_goals = set(
-            getattr(context, "learned_goal_positions", set())
-            or kwargs.get("learned_goal_positions", set())
-        )
-        known_lethals = set(
-            getattr(
-                context,
-                "current_context_hazards",
-                getattr(context, "current_level_lethal_positions", set()),
-            )
-            or kwargs.get("lethal_cells", set())
-        )
-        if hasattr(context, "hazard_tracker") and hasattr(
-            context.hazard_tracker, "static_lethal_positions"
-        ):
-            known_lethals.update(context.hazard_tracker.static_lethal_positions)
-
-        known_lethal_features = set()
-        if hasattr(context, "hazard_tracker") and hasattr(
-            context.hazard_tracker, "known_lethal_features"
-        ):
-            known_lethal_features.update(context.hazard_tracker.known_lethal_features)
-
-        # 3. Detect structural exit and candidate goals FIRST to seed goal spatial priors
-        recent_pos = (
-            set(getattr(context, "recent_positions", set())) if context is not None else set()
-        )
-        candidate_goals: set[tuple[int, int]] = set(learned_goals)
-        candidate_goals.difference_update(recent_pos)
-        if av_pos is not None:
-            candidate_goals.discard(av_pos)
-
-        cache_key = (
-            hash(grid.tobytes()),
-            av_pos,
-            av_feature,
-            len(barrier_features),
-            len(goal_features),
-            len(walkable_features),
-            len(learned_barriers),
-            len(learned_goals),
-            len(known_lethals),
-        )
-        if cache_key == self._cached_key and self._cached_frame is not None:
-            diff = None
-            prev_grid = getattr(context, "prev_grid", None)
-            if prev_grid is None:
-                prev_grid = kwargs.get("prev_grid")
-            if (
-                prev_grid is not None
-                and isinstance(prev_grid, np.ndarray)
-                and prev_grid.shape == grid.shape
-            ):
-                diff = PerceptionEngine.compute_frame_diff(prev_grid, grid)
-            f = self._cached_frame
-            return PerceptionFrame(
-                entities=f.entities,
-                passable_topology=f.passable_topology,
-                avatar_pos=av_pos,
-                avatar_features=f.avatar_features,
-                candidate_goals=f.candidate_goals,
-                static_barriers=f.static_barriers,
-                lethal_cells=f.lethal_cells,
-                shape=f.shape,
-                diff=diff,
-                metadata=f.metadata,
-            )
-
-        structural_goals = PerceptionEngine.detect_structural_goals(
-            grid=grid,
-            bg=bg,
-            avatar_features=av_feats,
-            avatar_feature=av_feature,
-            barrier_features=barrier_features,
-            known_lethal_features=known_lethal_features,
-            avatar_pos=av_pos,
-        )
-        for sg in structural_goals:
-            pos = sg.get("position")
-            feat = sg.get("feature")
-            if feat is not None and (
-                feat in av_feats
-                or (context is not None and feat in getattr(context, "avatar_features", set()))
-                or (goal_features and feat not in goal_features)
-            ):
+def _extract_components(grid: np.ndarray, bg: int) -> list[ObjectSpec]:
+    if grid.ndim != 2 or grid.size == 0:
+        return []
+    H, W = grid.shape
+    visited = np.zeros((H, W), dtype=bool)
+    objs: list[ObjectSpec] = []
+    idx = 0
+    for r in range(H):
+        for c in range(W):
+            val = int(grid[r, c])
+            if visited[r, c] or val == bg:
                 continue
-            cells = sg.get("cells", [])
-            if cells:
-                for cp in cells:
-                    if cp not in recent_pos and (av_pos is None or cp != av_pos):
-                        candidate_goals.add(cp)
-            elif pos is not None and pos not in recent_pos and (av_pos is None or pos != av_pos):
-                candidate_goals.add(pos)
-
-        # 4. Extract segmented spatial entities informed by candidate goals
-        if hasattr(context, "extract_entities") and callable(context.extract_entities):
-            entities = context.extract_entities(grid, bg)
-        else:
-            entities = PerceptionEngine.extract_entities(
-                grid=grid,
-                bg=bg,
-                symbolic_theory=symbolic_theory,
-                avatar_features=av_feats,
-                state_mutations=getattr(context, "state_mutations", None),
-                learned_barriers=learned_barriers,
-                learned_goal_positions=candidate_goals,
-                avatar_pos=av_pos,
-            )
-
-        # 5. Synthesize Passable Topology Map
-        # 1 = traversable/walkable, 0 = impassable barrier/lethal
-        passable_topology = np.ones((H, W), dtype=bool)
-        static_barriers: set[tuple[int, int]] = set(learned_barriers)
-
-        # Mark static barrier features (vectorized; is_barrier resolved once
-        # per unique feature value instead of once per cell).
-        barrier_mask = (
-            np.isin(grid, list(barrier_features))
-            if barrier_features
-            else np.zeros((H, W), dtype=bool)
-        )
-        if symbolic_theory is not None:
-            bar_vals = {int(v) for v in np.unique(grid) if symbolic_theory.is_barrier(int(v))}
-            if bar_vals:
-                barrier_mask |= np.isin(grid, list(bar_vals))
-        if barrier_mask.any():
-            static_barriers.update((int(r), int(c)) for r, c in np.argwhere(barrier_mask))
-
-        # Corridor Manifold Continuity:
-        # If foreground features are explicitly walkable and the background is NOT walkable,
-        # treat background as impassable void (e.g. tu93 maze walls)
-        walkable_and_safe = set(walkable_features) | set(
-            getattr(context, "verified_safe_features", set()) or set()
-        )
-        if len(walkable_and_safe) > 0 and bg not in walkable_and_safe:
-            _bg_cells: set[tuple[int, int]] = {
-                (int(r), int(c)) for r, c in np.argwhere(grid == bg).tolist()
-            }
-            try:
-                static_barriers.update(_bg_cells - set(candidate_goals))
-            except TypeError:
-                # Unhashable goal entries: fall back to membership filtering.
-                static_barriers.update(c for c in _bg_cells if c not in candidate_goals)
-
-        impassable = np.zeros((H, W), dtype=bool)
-        for cells in (static_barriers, known_lethals):
-            if cells:
-                idx = np.array([(r, c) for r, c in cells if 0 <= r < H and 0 <= c < W])
-                if idx.size:
-                    impassable[idx[:, 0], idx[:, 1]] = True
-        passable_topology &= ~impassable
-
-        # Compute observation difference if previous grid is available
-        diff = None
-        prev_grid = getattr(context, "prev_grid", None)
-        if prev_grid is None:
-            prev_grid = kwargs.get("prev_grid")
-        if (
-            prev_grid is not None
-            and isinstance(prev_grid, np.ndarray)
-            and prev_grid.shape == grid.shape
-        ):
-            diff = PerceptionEngine.compute_frame_diff(prev_grid, grid)
-
-        frame = PerceptionFrame(
-            entities=entities,
-            passable_topology=passable_topology,
-            avatar_pos=av_pos,
-            avatar_features=av_feats,
-            candidate_goals=sorted(list(candidate_goals)),
-            static_barriers=static_barriers,
-            lethal_cells=known_lethals,
-            shape=(H, W),
-            diff=diff,
-            metadata={"bg": bg, "grid": grid},
-        )
-        self._cached_key = cache_key
-        self._cached_frame = frame
-        return frame
-
-
-def _attach_object_macro_tasks(
-    role: str,
-    pos: tuple[int, int],
-    feat: int = 0,
-    obj_id: str = "",
-    props: dict[str, Any] | None = None,
-) -> list[Any]:
-    """Break down the smallest atomic macro-tasks available for an object."""
-    from hbllm.hcir.world.macro_actions import (
-        DepositCargo,
-        ExploreObject,
-        InteractWith,
-        NavigateTo,
-        PickUpCargo,
-        PushObject,
-        SwitchFocus,
-        TranslateObject,
-        UseToolOnBarrier,
-    )
-
-    tasks: list[Any] = []
-    props = props or {}
-
-    if "cargo" in role or "box" in role or "key" in role or "crate" in role or "item" in role:
-        # Box / Cargo: PickUp is the primary atomic macro-task
-        tasks.append(
-            PickUpCargo(cargo_pos=pos, cargo_feature=feat, description=f"Pick up {role} at {pos}")
-        )
-        tasks.append(PushObject(target_pos=pos, description=f"Push {role} at {pos}"))
-    elif (
-        "switch" in role
-        or "button" in role
-        or "lever" in role
-        or "valve" in role
-        or "actuator" in role
-    ):
-        try:
-            from plugins.arc_agi_adapter.arc_macro_actions import ArcClickCell, ToggleSwitch
-
-            tasks.append(
-                ToggleSwitch(
-                    switch_pos=pos,
-                    switch_id=obj_id,
-                    switch_feature=feat,
-                    description=f"Toggle switch at {pos}",
+            q: deque[tuple[int, int]] = deque([(r, c)])
+            visited[r, c] = True
+            cells: list[tuple[int, int]] = []
+            while q:
+                cr, cc = q.popleft()
+                cells.append((cr, cc))
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = cr + dr, cc + dc
+                    if (
+                        0 <= nr < H
+                        and 0 <= nc < W
+                        and not visited[nr, nc]
+                        and int(grid[nr, nc]) == val
+                    ):
+                        visited[nr, nc] = True
+                        q.append((nr, nc))
+            rs = [p[0] for p in cells]
+            cs = [p[1] for p in cells]
+            cent = cells[len(cells) // 2]
+            objs.append(
+                ObjectSpec(
+                    object_id=f"arc_obj_{val}_{idx}",
+                    feature=val,
+                    cells=cells,
+                    centroid=cent,
+                    size=len(cells),
+                    bounding_box=(min(rs), min(cs), max(rs), max(cs)),
                 )
             )
-            tasks.append(ArcClickCell(cell_coord=pos, description=f"Click cell at {pos}"))
-        except Exception:
-            pass
-        tasks.append(InteractWith(target_coord=pos, description=f"Interact with {role} at {pos}"))
-    elif "goal" in role or "exit" in role:
-        tasks.append(NavigateTo(destination=pos, description=f"Navigate to goal at {pos}"))
-    elif "receptacle" in role or "door" in role or "silhouette" in role or "container" in role:
-        tasks.append(
-            DepositCargo(
-                receptacle_pos=pos,
-                cargo_feature=feat,
-                description=f"Deposit into receptacle at {pos}",
-            )
-        )
-        tasks.append(
-            UseToolOnBarrier(
-                barrier_pos=pos, tool_feature=feat, description=f"Unlock barrier at {pos}"
-            )
-        )
-    elif "manipulandum" in role or "shape" in role or "slider" in role:
-        tasks.append(TranslateObject(target_pos=pos, description=f"Translate {role} at {pos}"))
-        tasks.append(SwitchFocus(switch_action=5, description="Switch active manipulandum focus"))
-    elif "barrier" in role or "obstacle" in role:
-        tasks.append(
-            UseToolOnBarrier(
-                barrier_pos=pos, tool_feature=feat, description=f"Use tool on barrier at {pos}"
-            )
-        )
-    elif (
-        "avatar" in role
-        or "agent" in role
-        or "floor" in role
-        or "background" in role
-        or "passable" in role
-        or "void" in role
-        or "empty" in role
-    ):
-        return []
-    else:
-        tasks.append(
-            ExploreObject(
-                target_pos=pos, target_feature=feat, description=f"Explore entity at {pos}"
-            )
-        )
-        if "clickable" in role or props.get("is_clickable") or "clickable" in props.get("tags", []):
-            try:
-                from plugins.arc_agi_adapter.arc_macro_actions import ArcClickCell
-
-                tasks.append(ArcClickCell(cell_coord=pos, description=f"Click cell at {pos}"))
-            except Exception:
-                pass
-
-    return tasks
+            idx += 1
+    objs.sort(key=lambda o: (o.size, o.feature, o.centroid))
+    return objs
 
 
-_DEFAULT_ARC_ADAPTER = ARCPerceptionAdapter()
-_ARC_OBJECTS_CACHE: dict[Any, list[ObjectSpec]] = {}
-_ARC_OBJECTS_CACHE_MAX: int = 32
+def grid_state_digest(grid: np.ndarray) -> bytes:
+    """Hash interior grid state ignoring optional 1-cell border HUD."""
+    sub = (
+        grid[1:-1, 1:-1]
+        if (grid.ndim == 2 and grid.shape[0] >= 16 and grid.shape[1] >= 16)
+        else grid
+    )
+    return hashlib.blake2b(
+        np.ascontiguousarray(sub, dtype=np.int32).tobytes(), digest_size=12
+    ).digest()
+
+
+class ARCPerceptionAdapter:
+    """Plugin sensory lifter converting ARC 2D grids into domain-blind SymbolicObservations."""
+
+    def __init__(self) -> None:
+        self._prev_centroids: dict[str, dict[int, tuple[int, int]]] = {}
+        self._mover_feature: dict[str, int] = {}
+
+    def lift_percept(
+        self, raw_observation: Any, context: Any = None, **kwargs: Any
+    ) -> list[ObjectSpec]:
+        arr = np.asarray(raw_observation, dtype=int)
+        if arr.ndim == 3 and arr.shape[0] > 0:
+            arr = arr[-1]
+        bg = _estimate_background(arr)
+        return _extract_components(arr, bg)
+
+    def _estimate_goal_distance(
+        self, arr: np.ndarray, objs: list[ObjectSpec], context_id: str
+    ) -> float | None:
+        """Estimate scalar progress metric purely inside plugin without core spatial assumptions."""
+        if len(objs) < 2 or arr.ndim != 2 or arr.size == 0:
+            return None
+        max_entity_cells = max(4, arr.size // 4)
+        cur_cents: dict[int, tuple[int, int]] = {}
+        for o in objs:
+            if o.size <= max_entity_cells and o.feature not in cur_cents:
+                cur_cents[o.feature] = o.centroid
+
+        prev_cents = self._prev_centroids.get(context_id, {})
+        for feat, cent in cur_cents.items():
+            prev = prev_cents.get(feat)
+            if prev is not None and prev != cent:
+                self._mover_feature[context_id] = feat
+                break
+        if cur_cents:
+            self._prev_centroids[context_id] = cur_cents
+
+        mover_feat = self._mover_feature.get(context_id)
+        mover = next((o for o in objs if o.feature == mover_feat), None)
+        if mover is None:
+            mover = objs[0]
+        targets = [
+            o
+            for o in objs
+            if o is not mover
+            and o.feature != mover.feature
+            and o.size <= max(mover.size * 4, arr.size // 8)
+        ]
+        if not targets:
+            targets = [o for o in objs if o is not mover]
+        if not targets:
+            return None
+        mr, mc = mover.centroid
+        return float(min(abs(mr - t.centroid[0]) + abs(mc - t.centroid[1]) for t in targets))
+
+    def lift_to_symbolic_observation(
+        self,
+        grid: np.ndarray,
+        available_actions: list[int],
+        *,
+        context_id: str = "default",
+        metadata: dict[str, Any] | None = None,
+    ) -> SymbolicObservation:
+        """Lift a 2D ARC grid strictly inside the plugin into Core `SymbolicObservation`."""
+        arr = np.asarray(grid, dtype=int)
+        if arr.ndim == 3 and arr.shape[0] > 0:
+            arr = arr[-1]
+        bg = _estimate_background(arr)
+        objs = _extract_components(arr, bg)
+        sig = grid_state_digest(arr)
+        g_dist = self._estimate_goal_distance(arr, objs, context_id)
+
+        color_counts: dict[str, int] = {}
+        for o in objs[:24]:
+            key = f"feat_{o.feature}_count"
+            color_counts[key] = color_counts.get(key, 0) + 1
+
+        facts: dict[str, Any] = {
+            "state_hex": sig.hex()[:12],
+            "entity_count": len(objs),
+            "shape": f"{arr.shape[0]}x{arr.shape[1]}" if arr.ndim == 2 else str(arr.shape),
+            **color_counts,
+        }
+        if objs:
+            primary = objs[0]
+            facts["smallest_feat"] = int(primary.feature)
+            facts["smallest_anchor"] = f"{primary.centroid[0]},{primary.centroid[1]}"
+
+        bindings: list[tuple[int, dict[str, Any] | None]] = []
+        avail = [int(a) for a in available_actions]
+        for a in avail:
+            if a == 6:
+                seen_pts: set[tuple[int, int]] = set()
+                for o in objs[:24]:
+                    pt = o.centroid
+                    if pt not in seen_pts:
+                        seen_pts.add(pt)
+                        bindings.append((6, {"x": int(pt[1]), "y": int(pt[0])}))
+            else:
+                bindings.append((a, None))
+
+        return SymbolicObservation(
+            facts=facts,
+            available_actions=tuple(avail),
+            candidate_bindings=tuple(bindings),
+            goal_distance=g_dist,
+            state_signature=sig,
+            context_id=context_id,
+            metadata=dict(metadata or {}),
+        )
 
 
 def extract_arc_objects(
-    grid: Any,
+    grid: np.ndarray,
     engine: Any = None,
     game_obj: Any = None,
-    adapter: ARCPerceptionAdapter | None = None,
 ) -> list[ObjectSpec]:
-    """Domain perception lifting: transforms raw ARC-AGI 2D matrices into formal ObjectSpec instances.
+    """Read-only extraction helper preserving engine-owned state immutability."""
+    arr = np.asarray(grid, dtype=int)
+    if arr.ndim == 3 and arr.shape[0] > 0:
+        arr = arr[-1]
+    return _extract_components(arr, _estimate_background(arr))
 
-    Lifts:
-    1. Spatial entities segmented by PerceptionEngine (doors, keys, switches, barriers, hazards).
-    2. Candidate exit and gateway goals detected structurally.
-    3. Learned goals and receptacle memory anchors from engine.
-    4. Sprite tag metadata when running within ARC-AGI arcade environments.
 
-    Conforms strictly to AGENTS.md Rule 1.7 (domain-agnostic core): all ARC-specific visual
-    lifting, palette symmetries, and sprite tags remain decoupled in the plugin layer.
-    """
-    if isinstance(grid, np.ndarray):
-        g = grid[-1] if grid.ndim == 3 else grid
-    elif hasattr(grid, "frame") and getattr(grid, "frame") is not None:
-        f = grid.frame
-        g = f[-1] if isinstance(f, np.ndarray) and f.ndim == 3 else np.asarray(f, dtype=int)
-    elif hasattr(grid, "grid") and getattr(grid, "grid") is not None:
-        g = np.asarray(grid.grid, dtype=int)
-    else:
-        try:
-            g = np.asarray(grid, dtype=int)
-            if g.ndim == 3 and len(g) > 0:
-                g = g[-1]
-        except Exception:
-            return []
-
-    if not isinstance(g, np.ndarray) or g.ndim != 2:
-        return []
-
-    H, W = g.shape
-    seen_positions: set[tuple[int, int]] = set()
-    objects: list[ObjectSpec] = []
-
-    # Identify avatar features/pos to avoid lifting avatar as a target object
-    av_pos = getattr(engine, "avatar_pos", None)
-    av_feat = getattr(engine, "avatar_feature", None)
-    av_feats = set(getattr(engine, "avatar_features", set()) or set())
-    if av_feat is not None:
-        av_feats.add(av_feat)
-
-    # Ingest from symbolic theory if available
-    symbolic_theory = getattr(engine, "symbolic_theory", None)
-    goal_feats: set[int] = set()
-    candidate_goal_feats: set[int] = set()
-    cargo_feats: set[int] = set()
-    rec_feats: set[int] = set()
-    barrier_feats: set[int] = set()
-    actuator_feats: set[int] = set()
-
-    if symbolic_theory is not None:
-        goal_feats.update(getattr(symbolic_theory, "goal_features", set()))
-        candidate_goal_feats.update(getattr(symbolic_theory, "candidate_goal_features", set()))
-        cargo_feats.update(getattr(symbolic_theory, "cargo_features", set()))
-        rec_feats.update(getattr(symbolic_theory, "receptacle_features", set()))
-        barrier_feats.update(getattr(symbolic_theory, "barrier_features", set()))
-        actuator_feats.update(getattr(symbolic_theory, "actuator_features", set()))
-    if engine is not None:
-        goal_feats.update(getattr(engine, "learned_goal_features", set()))
-
-    obj_cache_key = (
-        hash(g.tobytes()),
-        av_pos,
-        len(goal_feats),
-        len(candidate_goal_feats),
-        len(cargo_feats),
-        len(rec_feats),
-        len(barrier_feats),
-        len(actuator_feats),
-    )
-    if obj_cache_key in _ARC_OBJECTS_CACHE:
-        return [copy.copy(obj) for obj in _ARC_OBJECTS_CACHE[obj_cache_key]]
-
-    # Lift standardized PerceptionFrame with pre-grounded avatar context
-    adapter = adapter or _DEFAULT_ARC_ADAPTER
-    try:
-        frame = adapter.lift_percept(g, context=engine)
-    except Exception as exc:
-        logger.debug("ARCPerceptionAdapter.lift_percept failed in extract_arc_objects: %s", exc)
-        frame = None
-
-    if frame is not None:
-        if frame.avatar_pos is not None and av_pos is None:
-            av_pos = frame.avatar_pos
-        if frame.avatar_features:
-            av_feats.update(frame.avatar_features)
-
-    # 2. Convert segmented SpatialEntity instances into ObjectSpec
-    if frame is not None and frame.entities:
-        for ent in frame.entities:
-            # Skip avatar
-            if ent.role == EntityRole.AGENT:
-                continue
-            pos = (int(ent.grid_pos[0]), int(ent.grid_pos[1]))
-            if pos == av_pos or pos in seen_positions:
-                continue
-
-            feat = int(
-                ent.properties.get(
-                    "feature_id", g[pos[0], pos[1]] if 0 <= pos[0] < H and 0 <= pos[1] < W else 0
-                )
-            )
-            if feat in av_feats:
-                continue
-
-            # Determine role: Prioritize learned symbolic theory ontology over heuristic visual defaults
-            role = "unknown"
-            if pos in getattr(engine, "learned_goal_positions", set()) or feat in goal_feats:
-                role = "goal"
-            elif feat in cargo_feats:
-                role = "cargo"
-            elif pos in getattr(engine, "learned_receptacle_positions", set()) or feat in rec_feats:
-                role = "receptacle"
-            elif feat in actuator_feats:
-                role = "switch"
-            elif (goal_feats and feat in goal_feats) or (
-                frame is not None
-                and pos in frame.candidate_goals
-                and goal_feats
-                and feat in goal_feats
-            ):
-                role = "goal"
-            elif ent.role == EntityRole.GOAL:
-                role = "goal"
-            elif ent.role in (EntityRole.MANIPULABLE, EntityRole.RESOURCE):
-                role = "cargo"
-            elif ent.role in (EntityRole.RECEPTACLE, EntityRole.PORTAL):
-                role = "receptacle"
-            elif ent.role == EntityRole.ACTUATOR:
-                role = "switch"
-            elif ent.role == EntityRole.OBSTACLE:
-                role = "barrier"
-            elif ent.role == EntityRole.DYNAMIC_HAZARD:
-                role = "hazard"
-            elif feat in candidate_goal_feats or (
-                frame is not None and pos in frame.candidate_goals
-            ):
-                role = "candidate_goal"
-            elif pos in frame.static_barriers or feat in barrier_feats:
-                role = "barrier"
-            elif pos in frame.lethal_cells:
-                role = "hazard"
-            else:
-                role = str(ent.role.value if hasattr(ent.role, "value") else ent.role).lower()
-
-            if role == "unknown":
-                if pos in getattr(engine, "learned_goal_positions", set()):
-                    role = "goal"
-                elif (frame is not None and feat == getattr(frame, "bg", None)) or (
-                    engine is not None
-                    and feat in getattr(engine.symbolic_theory, "walkable_features", set())
-                    and feat in getattr(engine, "verified_safe_features", set())
-                ):
-                    role = "floor"
-                elif (
-                    ent.role in (EntityRole.MANIPULABLE, EntityRole.RESOURCE) or feat in cargo_feats
-                ):
-                    role = "cargo"
-                elif ent.role == EntityRole.ACTUATOR or feat in actuator_feats:
-                    role = "switch"
-                else:
-                    role = "entity"
-            seen_positions.add(pos)
-            ent_id = ent.id or f"{role}_{pos[0]}_{pos[1]}"
-            ent_props = dict(ent.properties)
-            objects.append(
-                ObjectSpec(
-                    id=ent_id,
-                    pos=pos,
-                    feature_id=feat,
-                    role=role,
-                    properties=ent_props,
-                    macro_tasks=_attach_object_macro_tasks(role, pos, feat, ent_id, ent_props),
-                )
-            )
-
-    recent_positions = (
-        set(getattr(engine, "recent_positions", set())) if engine is not None else set()
-    )
-
-    # 3. Ingest Candidate Goals / Exits from PerceptionFrame
-    if frame is not None and frame.candidate_goals:
-        for gp in frame.candidate_goals:
-            pos = (int(gp[0]), int(gp[1]))
-            if (
-                0 <= pos[0] < H
-                and 0 <= pos[1] < W
-                and pos not in seen_positions
-                and pos != av_pos
-                and pos not in recent_positions
-            ):
-                cg_feat = int(g[pos[0], pos[1]])
-                if (
-                    cg_feat in av_feats
-                    or cg_feat in cargo_feats
-                    or cg_feat in actuator_feats
-                    or cg_feat in barrier_feats
-                ):
-                    continue
-                seen_positions.add(pos)
-                cg_id = f"exit_goal_{pos[0]}_{pos[1]}"
-                cg_props = {"source": "candidate_goal", "confirmed": False}
-                objects.append(
-                    ObjectSpec(
-                        id=cg_id,
-                        pos=pos,
-                        feature_id=cg_feat,
-                        role="candidate_goal",
-                        properties=cg_props,
-                        macro_tasks=_attach_object_macro_tasks(
-                            "goal", pos, cg_feat, cg_id, cg_props
-                        ),
-                    )
-                )
-
-    # 4. Ingest Learned Goal Positions from engine
-    if engine is not None and hasattr(engine, "learned_goal_positions"):
-        for gp in engine.learned_goal_positions:
-            pos = (int(gp[0]), int(gp[1]))
-            if (
-                0 <= pos[0] < H
-                and 0 <= pos[1] < W
-                and pos not in seen_positions
-                and pos != av_pos
-                and pos not in recent_positions
-            ):
-                lg_feat = int(g[pos[0], pos[1]])
-                if lg_feat in av_feats:
-                    continue
-                seen_positions.add(pos)
-                lg_id = f"learned_goal_{pos[0]}_{pos[1]}"
-                lg_props = {"source": "learned_goal"}
-                objects.append(
-                    ObjectSpec(
-                        id=lg_id,
-                        pos=pos,
-                        feature_id=lg_feat,
-                        role="goal",
-                        properties=lg_props,
-                        macro_tasks=_attach_object_macro_tasks(
-                            "goal", pos, lg_feat, lg_id, lg_props
-                        ),
-                    )
-                )
-
-    # 5. Ingest Learned Receptacle Positions from engine
-    if engine is not None and hasattr(engine, "learned_receptacle_positions"):
-        for rp in engine.learned_receptacle_positions:
-            pos = (int(rp[0]), int(rp[1]))
-            if 0 <= pos[0] < H and 0 <= pos[1] < W and pos not in seen_positions and pos != av_pos:
-                seen_positions.add(pos)
-                lr_id = f"learned_receptacle_{pos[0]}_{pos[1]}"
-                lr_feat = int(g[pos[0], pos[1]])
-                lr_props = {"source": "learned_receptacle"}
-                objects.append(
-                    ObjectSpec(
-                        id=lr_id,
-                        pos=pos,
-                        feature_id=lr_feat,
-                        role="receptacle",
-                        properties=lr_props,
-                        macro_tasks=_attach_object_macro_tasks(
-                            "receptacle", pos, lr_feat, lr_id, lr_props
-                        ),
-                    )
-                )
-
-    if len(_ARC_OBJECTS_CACHE) >= _ARC_OBJECTS_CACHE_MAX:
-        _ARC_OBJECTS_CACHE.pop(next(iter(_ARC_OBJECTS_CACHE)), None)
-    _ARC_OBJECTS_CACHE[obj_cache_key] = [copy.copy(obj) for obj in objects]
-
-    return objects
+__all__ = [
+    "ARCPerceptionAdapter",
+    "ObjectSpec",
+    "PerceptionRegistry",
+    "extract_arc_objects",
+    "grid_state_digest",
+]

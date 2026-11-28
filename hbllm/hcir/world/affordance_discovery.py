@@ -21,7 +21,7 @@ from hbllm.hcir.world.causal_discovery import (
 )
 
 if TYPE_CHECKING:
-    from hbllm.hcir.world.cortex_causal import ActionAffordance
+    from hbllm.hcir.world.causal import ActionAffordance
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ class AffordanceHypothesis:
 
     def to_affordance(self) -> ActionAffordance:
         """Synthesize action affordance corresponding to confirmed/evaluated hypothesis."""
-        from hbllm.hcir.world.cortex_causal import ActionAffordance
+        from hbllm.hcir.world.causal import ActionAffordance
 
         return ActionAffordance(
             action_id=self.action,

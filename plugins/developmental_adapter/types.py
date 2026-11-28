@@ -22,9 +22,16 @@ from hbllm.hcir.world.causal_discovery import (
 from hbllm.hcir.world.causal_discovery import (
     CausalHypothesis as CausalHypothesis,
 )
-from hbllm.hcir.world.spatial_containment import (
-    SpatialRelationFact as BaseSpatialRelationFact,
-)
+
+
+@dataclass
+class BaseSpatialRelationFact:
+    """Plugin-local spatial relation record between perceived entities."""
+
+    subject_id: str = ""
+    relation: str = ""
+    object_id: str = ""
+    confidence: float = 1.0
 
 
 class BabyObjectType(str, Enum):

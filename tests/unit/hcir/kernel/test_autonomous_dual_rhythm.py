@@ -95,7 +95,6 @@ async def test_offline_idle_consolidation_execution(tmp_path: Path) -> None:
 
     # Seed world theory with candidate features
     system.engine.symbolic_theory.induce_goal(2, evidence="terminal_reward")
-    system.engine.symbolic_theory.induce_walkable(0, evidence="traversal")
 
     # Execute consolidation directly
     tx = await runtime.run_offline_consolidation()
