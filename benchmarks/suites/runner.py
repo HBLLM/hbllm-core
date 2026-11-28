@@ -764,6 +764,126 @@ def _run_loop(
     return succ, step_count, lats, errs
 
 
+def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
+    """Benchmark-side perceptual lifter converting raw lattices into domain-blind SymbolicObservation."""
+    import hashlib
+    from collections import Counter, deque
+
+    import numpy as np
+
+    from hbllm.hcir.planning.universal import SymbolicObservation, canonical_state_signature
+
+    if isinstance(obs, SymbolicObservation):
+        return obs
+    lattice = getattr(obs, "lattice", None)
+    if lattice is None:
+        return obs
+    arr = np.asarray(lattice, dtype=int)
+    if arr.ndim == 3 and arr.shape[0] > 0:
+        arr = arr[-1]
+    avail = tuple(getattr(obs, "available_actions", ()) or ())
+    meta = dict(getattr(obs, "metadata", {}) or {})
+    sig = hashlib.blake2b(
+        np.ascontiguousarray(arr, dtype=np.int32).tobytes(), digest_size=12
+    ).digest()
+
+    if arr.ndim != 2 or arr.size == 0:
+        return SymbolicObservation(
+            facts={"state_hex": sig.hex()[:12]},
+            available_actions=avail,
+            state_signature=sig,
+            context_id=str(getattr(obs, "context_id", "bench")),
+            metadata={**meta, "terminal": getattr(obs, "terminal", None)},
+        )
+
+    vals, counts = np.unique(arr, return_counts=True)
+    bg = int(vals[int(np.argmax(counts))])
+    border_vals = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+    wall_val = Counter(int(v) for v in border_vals.tolist()).most_common(1)[0][0]
+    ignore_vals = {bg}
+    if wall_val != bg and int(np.sum(arr == wall_val)) > max(6, arr.shape[0]):
+        ignore_vals.add(wall_val)
+
+    H, W = arr.shape
+    visited = np.zeros((H, W), dtype=bool)
+    comps: list[tuple[int, int, tuple[float, float]]] = []  # (feat, size, centroid)
+    for r in range(H):
+        for c in range(W):
+            v = int(arr[r, c])
+            if visited[r, c] or v in ignore_vals:
+                continue
+            q: deque[tuple[int, int]] = deque([(r, c)])
+            visited[r, c] = True
+            cells: list[tuple[int, int]] = []
+            while q:
+                cr, cc = q.popleft()
+                cells.append((cr, cc))
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = cr + dr, cc + dc
+                    if (
+                        0 <= nr < H
+                        and 0 <= nc < W
+                        and not visited[nr, nc]
+                        and int(arr[nr, nc]) == v
+                    ):
+                        visited[nr, nc] = True
+                        q.append((nr, nc))
+            mr = sum(p[0] for p in cells) / len(cells)
+            mc = sum(p[1] for p in cells) / len(cells)
+            comps.append((v, len(cells), (mr, mc)))
+
+    feat_counts = Counter(f for f, _, _ in comps)
+    singletons: dict[int, tuple[float, float]] = {
+        f: cent for f, _, cent in comps if feat_counts[f] == 1
+    }
+    prev_pos: dict[int, tuple[float, float]] = lifter_state.setdefault("prev_pos", {})
+    for f, pos in singletons.items():
+        if f in prev_pos and prev_pos[f] != pos:
+            lifter_state["mover"] = f
+            break
+    lifter_state["prev_pos"] = dict(singletons)
+
+    mover = lifter_state.get("mover")
+    if mover not in singletons and singletons:
+        mover = min(singletons)
+    goal_dist: float | None = None
+    if mover is not None and mover in singletons:
+        mr, mc = singletons[mover]
+        targets = [cent for f, _, cent in comps if f != mover]
+        if targets:
+            goal_dist = float(min(abs(mr - tr) + abs(mc - tc) for tr, tc in targets))
+
+    facts: dict[str, Any] = {
+        "state_hex": sig.hex()[:12],
+        "distinct_features": len(feat_counts),
+        "component_count": len(comps),
+    }
+    if "agent_pos" in meta:
+        ap = np.asarray(meta["agent_pos"], dtype=float)
+        facts["agent_x"] = round(float(ap[0]) * 2.0) / 2.0
+        facts["agent_y"] = round(float(ap[1]) * 2.0) / 2.0
+        sig = canonical_state_signature(facts)
+        if mover is not None and mover in singletons:
+            targets_c = [cent for f, _, cent in comps if f != mover]
+            if targets_c:
+                tr, tc = targets_c[0]
+                gx, gy = tc + 0.5, 9.5 - tr
+                goal_dist = float(np.hypot(float(ap[0]) - gx, float(ap[1]) - gy))
+    for f, pos in sorted(singletons.items())[:8]:
+        facts[f"feat_{f}_r"] = int(round(pos[0]))
+        facts[f"feat_{f}_c"] = int(round(pos[1]))
+
+    terminal = getattr(obs, "terminal", None)
+    return SymbolicObservation(
+        facts=facts,
+        available_actions=avail,
+        goal_distance=goal_dist,
+        state_signature=sig,
+        context_id=str(getattr(obs, "context_id", "bench")),
+        metadata={**meta, **({"terminal": terminal} if terminal is not None else {})},
+    )
+
+
 def _run_loop_with_info(
     env: Any,
     obs: Any,
@@ -781,6 +901,7 @@ def _run_loop_with_info(
     rng = random.Random(seed)
     step_journal: list[dict[str, Any]] = []
     last_oracle_action: Any | None = None
+    lifter_state: dict[str, Any] = {}
 
     for step in range(max_budget):
         step_count = step + 1
@@ -822,14 +943,18 @@ def _run_loop_with_info(
                 action = engine.step(obs)
             elif baseline == "demonstration_oracle":
                 if engine is not None:
-                    raw_action = engine.step(obs, last_action=last_oracle_action)
+                    lifted = _lift_benchmark_observation(obs, lifter_state)
+                    raw_action = engine.step(lifted, last_action=last_oracle_action)
                     if isinstance(raw_action, tuple) and len(raw_action) > 1:
                         meta = raw_action[1]
                 action = env.get_oracle_action()
                 last_oracle_action = action
             else:
                 assert engine is not None
-                raw_action = engine.step(obs)
+                engine_obs = (
+                    _lift_benchmark_observation(obs, lifter_state) if baseline == "system" else obs
+                )
+                raw_action = engine.step(engine_obs)
                 if isinstance(raw_action, tuple) and len(raw_action) > 1:
                     action, meta = raw_action[0], raw_action[1]
                 else:
@@ -882,12 +1007,24 @@ def _run_loop_with_info(
                 "demonstration_oracle",
             ):
                 try:
-                    engine.step(
-                        obs,
-                        last_action=(
-                            last_oracle_action if baseline == "demonstration_oracle" else None
-                        ),
+                    term_obs = (
+                        _lift_benchmark_observation(obs, lifter_state)
+                        if baseline in ("system", "demonstration_oracle")
+                        else obs
                     )
+                    if hasattr(engine, "assimilate_feedback"):
+                        engine.assimilate_feedback(
+                            term_obs,
+                            is_failure=died,
+                            is_success=success,
+                        )
+                    else:
+                        engine.step(
+                            term_obs,
+                            last_action=(
+                                last_oracle_action if baseline == "demonstration_oracle" else None
+                            ),
+                        )
                 except Exception as e:
                     errors.append(f"Terminal feedback error at step {step_count}: {e}")
                     success = False

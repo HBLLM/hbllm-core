@@ -633,12 +633,29 @@ class UniversalSymbolicPlanner:
             ops.extend(self.to_transaction_operations())
         if not ops:
             return 0
+        eff_tenant = (
+            getattr(workspace, "tenant_id", None)
+            or getattr(target_ws, "tenant_id", None)
+            or "default"
+        )
+        for op in ops:
+            if isinstance(op.node_data, dict):
+                scope_d = op.node_data.get("scope")
+                if not isinstance(scope_d, dict):
+                    scope_d = {}
+                    op.node_data["scope"] = scope_d
+                scope_d["tenant_id"] = eff_tenant
         grant = (
             workspace.__dict__.get("_system_grant")
             if isinstance(workspace, TieredWorkspace)
             else None
         )
-        res = target_ws.commit_operations(ops, author="universal_symbolic_planner", grant=grant)
+        res = target_ws.commit_operations(
+            ops,
+            author="universal_symbolic_planner",
+            grant=grant,
+            tenant_id=eff_tenant,
+        )
         return len(ops) if res.is_committed else 0
 
     def hydrate_from_workspace(self, workspace: Any | None) -> int:
@@ -866,6 +883,7 @@ class UniversalSymbolicPlanner:
     def _record_skill_feedback(
         self,
         *,
+        curr_sig: bytes,
         changed_count: int,
         is_failure: bool,
         is_success: bool,
@@ -874,13 +892,15 @@ class UniversalSymbolicPlanner:
         if not self.active_skill_id:
             return
         skill = self.consolidated_skills.get(self.active_skill_id)
-        self.active_skill_id = None
+        if not self.active_plan_queue or is_failure or is_success:
+            self.active_skill_id = None
         if skill is None:
             return
         skill.invocation_count += 1
-        if is_success or goal_improved or (changed_count > 0 and not is_failure):
+        revisit_loop = self._state_visit_counts.get(curr_sig, 0) >= 2
+        if is_success or (goal_improved and not is_failure):
             skill.alpha_success += 1.0
-        else:
+        elif is_failure or revisit_loop or changed_count == 0:
             skill.beta_failure += 1.0
         total = max(1e-6, skill.alpha_success + skill.beta_failure)
         skill.success_rate = max(0.0, min(1.0, skill.alpha_success / total))
@@ -989,6 +1009,14 @@ class UniversalSymbolicPlanner:
         effective = [s for s in self.episode_trajectory[-8:] if s[4] > 0 or is_success]
         if len(effective) < 2:
             return None
+        # Reject loop trajectories whose start and end state signatures collide unless terminal win
+        if not is_success and effective[0][0] == effective[-1][3]:
+            return None
+        # Only consolidate progress macros when overall trajectory strictly reduced goal_distance
+        if not is_success:
+            g_start, g_end = effective[0][5], effective[-1][5]
+            if not (g_end < g_start - 1e-6):
+                return None
         seq = [
             (
                 s_act,
@@ -1111,6 +1139,7 @@ class UniversalSymbolicPlanner:
         if changed_count > 0 and not is_failure:
             self._induce_leaf_rule(prev_facts, action_id, params, deltas, workspace=workspace)
         self._record_skill_feedback(
+            curr_sig=c_sig,
             changed_count=changed_count,
             is_failure=is_failure,
             is_success=is_success,
@@ -1833,10 +1862,11 @@ class UniversalSymbolicPlanner:
         if front_exec is not None:
             return self._finalize_execution(front_exec)
 
-        # 4. Safe fallback avoiding dead-ends, self-loops, and high-conflict traps
+        # 4. Safe fallback avoiding dead-ends, self-loops, immediate reversals, and revisited states
         edges_here = self.transition_graph.get(state_sig, {})
+        prev_traj_sig = self.episode_trajectory[-1][0] if self.episode_trajectory else None
         progress_w = max(0.0, 1.0 - self.conflict_level)
-        safe_ranked: list[tuple[int, int, float, int, str | int, dict[str, Any] | None]] = []
+        safe_ranked: list[tuple[int, int, int, float, int, str | int, dict[str, Any] | None]] = []
         for idx, (aid, prm) in enumerate(candidates):
             if (
                 self.is_dead_end(state_sig, aid, prm)
@@ -1847,18 +1877,24 @@ class UniversalSymbolicPlanner:
             pkey = canonical_param_key(prm)
             known_edge = edges_here.get((aid, pkey))
             mutates = 0 if (known_edge is not None and known_edge.changed_count == 0) else 1
+            not_reversal = (
+                0 if (known_edge is not None and known_edge.next_sig == prev_traj_sig) else 1
+            )
+            not_reversal = (
+                0 if (known_edge is not None and known_edge.next_sig == prev_traj_sig) else 1
+            )
             dest_visits = (
                 -self._state_visit_counts.get(known_edge.next_sig, 0)
-                if (known_edge is not None and self.conflict_level >= 0.5)
+                if known_edge is not None
                 else 0
             )
             bias = progress_w * self._action_progress_bias.get(
                 (aid, pkey), 0.0
             ) + self._score_memory_prior(observation, aid, prm)
-            safe_ranked.append((mutates, dest_visits, bias, -idx, aid, prm))
+            safe_ranked.append((mutates, not_reversal, dest_visits, bias, -idx, aid, prm))
         if safe_ranked:
             safe_ranked.sort(reverse=True)
-            _, _, _, _, aid, prm = safe_ranked[0]
+            _, _, _, _, _, aid, prm = safe_ranked[0]
             step = PlannedStep(action_id=aid, params=prm, rule_id="safe_fallback")
             stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
             return self._finalize_execution(

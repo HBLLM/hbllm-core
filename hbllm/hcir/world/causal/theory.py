@@ -86,12 +86,26 @@ class HCIRSymbolicWorldTheory:
         ops = self.to_transaction_operations()
         if not ops or not hasattr(target_ws, "commit_operations"):
             return 0
+        eff_tenant = (
+            getattr(workspace, "tenant_id", None)
+            or getattr(target_ws, "tenant_id", None)
+            or "default"
+        )
+        for op in ops:
+            if isinstance(op.node_data, dict):
+                scope_d = op.node_data.get("scope")
+                if not isinstance(scope_d, dict):
+                    scope_d = {}
+                    op.node_data["scope"] = scope_d
+                scope_d["tenant_id"] = eff_tenant
         grant = (
             workspace.__dict__.get("_system_grant")
             if isinstance(workspace, TieredWorkspace)
             else None
         )
-        res = target_ws.commit_operations(ops, author="symbolic_world_theory", grant=grant)
+        res = target_ws.commit_operations(
+            ops, author="symbolic_world_theory", grant=grant, tenant_id=eff_tenant
+        )
         return len(ops) if res.is_committed else 0
 
     def hydrate_from_workspace(self, workspace: Any | None) -> int:

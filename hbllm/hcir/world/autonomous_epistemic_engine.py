@@ -251,6 +251,7 @@ class AutonomousEpistemicEngine:
             or getattr(observation, "terminal", None) == TerminalSignal.SUCCESS,
             workspace=self.tiered_workspace,
         )
+        eff_tenant = getattr(self.tiered_workspace, "tenant_id", None) or "default"
         if is_success:
             if (
                 self.last_execution is not None
@@ -259,7 +260,7 @@ class AutonomousEpistemicEngine:
                 self.library_learner.record_stream(
                     self.last_execution.instruction_stream,
                     success=True,
-                    tenant_id=self.world_id,
+                    tenant_id=eff_tenant,
                 )
             for sk in list(self.planner.consolidated_skills.values())[-2:]:
                 raw_stream = getattr(sk, "bytecode_stream", None)
@@ -269,7 +270,7 @@ class AutonomousEpistemicEngine:
                     self.library_learner.record_stream(
                         InstructionStream.model_validate(raw_stream),
                         success=True,
-                        tenant_id=self.world_id,
+                        tenant_id=eff_tenant,
                     )
         outcome = (
             TransitionOutcome.TERMINAL_WIN
@@ -284,11 +285,12 @@ class AutonomousEpistemicEngine:
 
     def consolidate_skills(self) -> dict[str, Any]:
         """Generalize recurring rules and anti-unify wake streams via `LibraryLearner`."""
+        eff_tenant = getattr(self.tiered_workspace, "tenant_id", None) or "default"
         generalized_rules = self.planner.generalize_rules(workspace=self.tiered_workspace)
         summary: dict[str, Any] = {"generalized_rules": generalized_rules, "promoted_count": 0}
         if len(self.library_learner.wake_traces) >= 2:
             lib_summary = self.library_learner.sleep_consolidation(
-                self.tiered_workspace, tenant_id=self.world_id
+                self.tiered_workspace, tenant_id=eff_tenant
             )
             for sid, skill in self.library_learner.promoted_skills.items():
                 self.planner.consolidated_skills[sid] = skill
