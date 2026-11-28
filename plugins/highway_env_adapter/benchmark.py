@@ -52,11 +52,16 @@ def evaluate_highway_env(
     """Run closed-loop HBLLM control on one `highway-env` scenario."""
     agent = HighwayHBLLMAgent(seed=base_seed)
     results: list[HighwayEpisodeMetrics] = []
-    render_mode = "human" if render else None
+    make_kwargs = {"render_mode": "human"} if render else {}
 
     for ep in range(episodes):
         seed = base_seed + ep
-        env = gym.make(env_id, render_mode=render_mode)
+        manual_render = False
+        try:
+            env = gym.make(env_id, **make_kwargs)
+        except TypeError:
+            env = gym.make(env_id)
+            manual_render = render
         obs, info = env.reset(seed=seed)
         agent.reset(env, retain_knowledge=(ep > 0))
 
@@ -71,6 +76,8 @@ def evaluate_highway_env(
         truncated = False
 
         while steps < max_steps and not (terminated or truncated):
+            if manual_render and hasattr(env, "render"):
+                env.render()
             t0 = time.perf_counter()
             act, meta = agent.act(
                 env,

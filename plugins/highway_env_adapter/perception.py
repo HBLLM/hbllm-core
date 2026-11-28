@@ -62,8 +62,8 @@ class HighwayPerceptionLifter:
             self._frame = HighwayEpisodeFrame(
                 origin_x=vx - 30.0,
                 origin_y=-40.0,
-                scale=0.25,
-                shape_hw=(40, 400),
+                scale=0.5,
+                shape_hw=(80, 800),
             )
             return
 
@@ -276,6 +276,7 @@ class HighwayPerceptionLifter:
                         "feat": 2,
                         "pos": (orr, occ),
                         "size": 2,
+                        "radius": round(max(1.2, 4.8 * frame.scale), 2),
                         "reachable": True,
                     }
                 )

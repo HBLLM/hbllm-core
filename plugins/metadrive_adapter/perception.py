@@ -110,34 +110,42 @@ class MetaDrivePerceptionLifter:
         return lanes
 
     def _resolve_goal_world(self, env: Any) -> tuple[float, float]:
-        """Compute ahead centerline waypoint `(gx, gy)` along navigation route."""
+        """Compute ahead centerline waypoint `(gx, gy)` strictly along the navigation route."""
         agent = env.agent
         ax, ay = float(agent.position[0]), float(agent.position[1])
         ah = float(agent.heading_theta)
         nav = getattr(agent, "navigation", None)
+        ref_lanes = list(getattr(nav, "current_ref_lanes", ()) or ()) if nav is not None else []
         cur_lane = getattr(nav, "current_lane", None) if nav is not None else None
-        ahead = max(12.0, min(self.lookahead_m, abs(float(agent.speed)) * 1.4 + 10.0))
+        # Prefer the route's reference lane so intersections/roundabouts never snap to cross-streets
+        track_lane = None
+        if ref_lanes:
+            if cur_lane in ref_lanes:
+                track_lane = cur_lane
+            else:
+                track_lane = min(
+                    ref_lanes,
+                    key=lambda ln: abs(float(ln.local_coordinates(agent.position)[1])),
+                )
+        else:
+            track_lane = cur_lane
 
-        if cur_lane is not None:
+        ahead = max(12.0, min(self.lookahead_m, abs(float(agent.speed)) * 1.3 + 10.0))
+        if track_lane is not None:
             try:
-                s_cur, _lat = cur_lane.local_coordinates(agent.position)
-                lane_len = float(getattr(cur_lane, "length", 0.0) or 0.0)
+                s_cur, _lat = track_lane.local_coordinates(agent.position)
+                lane_len = float(getattr(track_lane, "length", 0.0) or 0.0)
                 if float(s_cur) + ahead <= lane_len:
-                    pt = cur_lane.position(float(s_cur) + ahead, 0.0)
+                    pt = track_lane.position(float(s_cur) + ahead, 0.0)
                     return float(pt[0]), float(pt[1])
                 nxt_lanes = list(getattr(nav, "next_ref_lanes", ()) or ())
                 if nxt_lanes:
-                    # Pick middle/matching lane on next road block
-                    ref_lanes = list(getattr(nav, "current_ref_lanes", ()) or ())
-                    lane_idx = 0
-                    if cur_lane in ref_lanes:
-                        lane_idx = ref_lanes.index(cur_lane)
+                    lane_idx = ref_lanes.index(track_lane) if track_lane in ref_lanes else 0
                     nxt_lane = nxt_lanes[min(lane_idx, len(nxt_lanes) - 1)]
                     rem = max(0.0, float(s_cur) + ahead - lane_len)
                     nxt_len = float(getattr(nxt_lane, "length", rem) or rem)
                     pt = nxt_lane.position(min(rem, nxt_len), 0.0)
                     return float(pt[0]), float(pt[1])
-                # Fallback to MetaDrive's built-in navigation checkpoints
                 if hasattr(nav, "get_checkpoints"):
                     ck0, _ck1 = nav.get_checkpoints()
                     if len(ck0) >= 2:
@@ -240,6 +248,7 @@ class MetaDrivePerceptionLifter:
                         "feat": 2,
                         "pos": (orr, occ),
                         "size": 2,
+                        "radius": round(max(1.2, 4.8 * frame.scale), 2),
                         "reachable": True,
                     }
                 )

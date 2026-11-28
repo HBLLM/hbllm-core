@@ -64,6 +64,7 @@ class TrackedEntityState:
     size: int = 1
     shape: tuple[int, int] | None = None
     cells: tuple[tuple[int, int], ...] = ()
+    radius: float | None = None
     last_seen_step: int = 0
     occluded: bool = False
     reachable: bool = True
@@ -153,6 +154,7 @@ class DynamicEntityTracker:
                 bool,
                 int | None,
                 bool,
+                float | None,
             ]
         ] = []
         for ent in raw_entities:
@@ -162,6 +164,8 @@ class DynamicEntityTracker:
             feat = int(ent.get("feat", -1))
             fpos = (float(pos[0]), float(pos[1]))
             size = int(ent.get("size", 1))
+            raw_rad = ent.get("radius")
+            rad_f = float(raw_rad) if isinstance(raw_rad, (int, float)) else None
             raw_shp = ent.get("shape")
             shp = (
                 (int(raw_shp[0]), int(raw_shp[1]))
@@ -193,6 +197,7 @@ class DynamicEntityTracker:
                     bool(ent.get("reachable", True)),
                     int(ent["geo_dist"]) if ent.get("geo_dist") is not None else None,
                     bool(ent.get("paired", False)),
+                    rad_f,
                 )
             )
 
@@ -226,7 +231,9 @@ class DynamicEntityTracker:
             unmatched_obs.discard(obs_idx)
 
             prev = self.tracks[tid]
-            feat, fpos, size, shp, cells, explicit_vel, reach, gdist, paired = parsed[obs_idx]
+            feat, fpos, size, shp, cells, explicit_vel, reach, gdist, paired, rad_f = parsed[
+                obs_idx
+            ]
             dt = max(1, self._step - prev.last_seen_step)
             inst_vx = (fpos[0] - prev.pos[0]) / float(dt)
             inst_vy = (fpos[1] - prev.pos[1]) / float(dt)
@@ -247,6 +254,7 @@ class DynamicEntityTracker:
                 size=size,
                 shape=shp,
                 cells=cells,
+                radius=rad_f if rad_f is not None else prev.radius,
                 last_seen_step=self._step,
                 occluded=False,
                 reachable=reach,
@@ -257,7 +265,9 @@ class DynamicEntityTracker:
             )
 
         for obs_idx in sorted(unmatched_obs):
-            feat, fpos, size, shp, cells, explicit_vel, reach, gdist, paired = parsed[obs_idx]
+            feat, fpos, size, shp, cells, explicit_vel, reach, gdist, paired, rad_f = parsed[
+                obs_idx
+            ]
             tid = self._next_id
             self._next_id += 1
             is_fatal, is_goal = self._entity_fatal_or_goal(
@@ -271,6 +281,7 @@ class DynamicEntityTracker:
                 size=size,
                 shape=shp,
                 cells=cells,
+                radius=rad_f,
                 last_seen_step=self._step,
                 occluded=False,
                 reachable=reach,
@@ -390,9 +401,12 @@ class DynamicEntityTracker:
         fatal_shapes: set[tuple[int, int]],
         *,
         h_cells: int | None = None,
+        include_moving: bool = False,
+        goal_features: set[int] | None = None,
     ) -> list[tuple[float, float, float, float, float]]:
-        """Return Cartesian ``(x, y, vx, vy, radius)`` for moving/occluded metric hazards."""
+        """Return Cartesian ``(x, y, vx, vy, radius)`` for fatal or moving solid entities."""
         h_use = float(h_cells if h_cells is not None else self._last_shape_hw[0])
+        g_feats = goal_features or set()
         out: list[tuple[float, float, float, float, float]] = []
         for tr in self.tracks.values():
             fatal = (
@@ -400,13 +414,20 @@ class DynamicEntityTracker:
                 or tr.feat in fatal_features
                 or (tr.size >= 2 and tr.shape is not None and tr.shape in fatal_shapes)
             )
-            if not fatal:
+            moving_solid = (
+                include_moving
+                and not tr.is_goal
+                and tr.feat not in g_feats
+                and (math.hypot(tr.vel[0], tr.vel[1]) > 0.08 or tr.radius is not None)
+            )
+            if not (fatal or moving_solid):
                 continue
             tx = float(tr.pos[1]) + 0.5
             ty = (h_use - 0.5) - float(tr.pos[0])
             tvx = float(tr.vel[1])
             tvy = -float(tr.vel[0])
-            out.append((tx, ty, tvx, tvy, max(0.75, 0.5 * tr.size)))
+            rad = float(tr.radius) if tr.radius is not None else max(0.75, 0.5 * tr.size)
+            out.append((tx, ty, tvx, tvy, rad))
         return out
 
     def is_grid_step_safe(
@@ -663,6 +684,7 @@ class LinearJacobianModel:
     bilinear_speed: bool = False
     B: np.ndarray = field(init=False)
     P: np.ndarray = field(init=False)
+    last_u: np.ndarray = field(init=False)
     samples: int = 0
 
     def __post_init__(self) -> None:
@@ -674,6 +696,7 @@ class LinearJacobianModel:
             self.P = np.diag(diag)
         else:
             self.P = np.eye(dim, dtype=float) * 100.0
+        self.last_u = np.array([0.5 * (lo + hi) for lo, hi in self.bounds], dtype=float)
 
     def _features(self, u_vec: np.ndarray, speed: float) -> np.ndarray:
         if not self.bilinear_speed:
@@ -692,8 +715,12 @@ class LinearJacobianModel:
         k_gain = pu / denom
         err = delta_vec - (self.B @ phi)
         self.B = self.B + np.outer(err, k_gain)
-        forget = 0.95 if self.bilinear_speed else 0.98
+        # Bounded forgetting prevents covariance windup along unexcited axes during cruising
+        forget = 0.99 if self.bilinear_speed else 0.98
         self.P = (self.P - np.outer(k_gain, phi @ self.P)) / forget
+        self.P = np.clip(self.P, -150.0, 150.0)
+        np.fill_diagonal(self.P, np.clip(np.diag(self.P), 1e-4, 100.0))
+        self.last_u = u_raw
         self.samples += 1
 
     def predict_delta(self, u_vec: np.ndarray, *, speed: float = 0.0) -> np.ndarray:
@@ -848,9 +875,19 @@ class ContinuousControlSynthesizer:
                 u[axis] = float(np.clip(mids[axis] + step_delta, los[axis], his[axis]))
             return aid, {name: round(float(u[i]), 4) for i, name in enumerate(model.param_names)}
 
-        # Shooting MPC over uniform grid candidates for u in R^m over H_mpc=6 lookahead steps
-        levels = 7 if m <= 2 else (5 if m == 3 else 3)
-        grid_axes = [np.linspace(los[i], his[i], levels) for i in range(m)]
+        # Shooting MPC over smooth candidate grid in R^m
+        has_heading = p_th is not None
+        if m <= 2 and has_heading:
+            base_frac = np.array([-1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 1.0], dtype=float)
+            grid_axes = [
+                np.linspace(los[i], his[i], 7)
+                if abs(los[i] + his[i]) > 1e-4
+                else mids[i] + 0.5 * (his[i] - los[i]) * base_frac
+                for i in range(m)
+            ]
+        else:
+            levels = 7 if m <= 2 else (5 if m == 3 else 3)
+            grid_axes = [np.linspace(los[i], his[i], levels) for i in range(m)]
         mesh = np.meshgrid(*grid_axes, indexing="ij")
         candidates = np.stack([arr.ravel() for arr in mesh], axis=1)
 
@@ -860,13 +897,12 @@ class ContinuousControlSynthesizer:
         best_u = mids
         best_fallback: tuple[int, float] | None = None
         best_fallback_u = mids
-        horizon = 6
-        has_heading = p_th is not None
+        horizon = 10 if (has_heading and m <= 2) else 6
 
         for u_cand in candidates:
             cx, cy, cth, cspd = px, py, (p_th if p_th is not None else 0.0), p_spd
             collided = False
-            traj_cost = 0.0
+            traj_cost = 0.03 * float(np.sum((u_cand - model.last_u) ** 2))
             clear_steps = 0
             last_d_goal = math.hypot(gx - cx, gy - cy)
             for t in range(1, horizon + 1):
@@ -911,14 +947,16 @@ class ContinuousControlSynthesizer:
                 traj_cost += d_goal
                 if has_heading:
                     des_th = math.atan2(gy - cy, gx - cx)
+                    ang_err = abs(wrap_angle_rad(des_th - cth))
                     if goal_theta is not None:
                         blend = 1.0 / (1.0 + 0.25 * d_goal * d_goal)
-                        ang_err = abs(wrap_angle_rad(des_th - cth))
                         pose_err = abs(wrap_angle_rad(goal_theta - cth))
                         traj_cost += 0.35 * (1.0 - blend) * ang_err + 0.85 * blend * pose_err
                         traj_cost += (0.08 + 0.45 * blend) * abs(cspd) / (1.0 + d_goal)
                     else:
-                        traj_cost += 0.35 * abs(wrap_angle_rad(des_th - cth))
+                        traj_cost += 0.35 * ang_err
+                        if ang_err > 0.15:
+                            traj_cost += 0.35 * ang_err * abs(cspd)
                         traj_cost += 0.08 * abs(cspd) / (1.0 + d_goal)
             if collided:
                 fb_key = (-clear_steps, last_d_goal)

@@ -7,19 +7,24 @@ from typing import Any
 
 import numpy as np
 
-from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
+from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 from plugins.highway_env_adapter.perception import HighwayPerceptionLifter
 
 
 class HighwayHBLLMAgent:
-    """Connects `AutonomousEpistemicEngine` directly to any `highway-env` Gymnasium task."""
+    """Connects HBLLM Core (`build_cognitive_system`) to any `highway-env` Gymnasium task."""
 
     def __init__(self, *, seed: int = 0, lookahead_m: float = 18.0) -> None:
-        self.engine = AutonomousEpistemicEngine(
-            exploration_budget=100,
-            enable_logging=False,
-            seed=seed,
+        self.system = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="highway_env",
+                seed=seed,
+                exploration_budget=100,
+                enable_logging=False,
+                memory_dir=None,
+            )
         )
+        self.engine = self.system.engine
         self.lifter = HighwayPerceptionLifter(lookahead_m=lookahead_m)
         self._last_action_id: Any | None = None
         self._last_params: dict[str, Any] | None = None

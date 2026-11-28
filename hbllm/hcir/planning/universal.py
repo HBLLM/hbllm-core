@@ -1455,7 +1455,11 @@ class UniversalSymbolicPlanner:
                         if len(epos) != 2:
                             continue
                         sz = int(ent.get("size", 1))
-                        thresh = max(1.5, 0.85 * float(sz))
+                        raw_rad = ent.get("radius")
+                        rad_v = (
+                            float(raw_rad) if isinstance(raw_rad, (int, float)) else 0.9 * float(sz)
+                        )
+                        thresh = max(1.8, rad_v + 0.75)
                         er_f, ec_f = float(epos[0]), float(epos[1])
                         d_end = math.hypot(er_f - float(c_er), ec_f - float(c_ec))
                         d_seg = d_end
@@ -2998,7 +3002,11 @@ class UniversalSymbolicPlanner:
         if goal_xy is None:
             return None
         threats = self._entity_tracker.continuous_threats(
-            self._fatal_features, self._fatal_shapes, h_cells=bounds_hw[0]
+            self._fatal_features,
+            self._fatal_shapes,
+            h_cells=bounds_hw[0],
+            include_moving=bool(pg.get("continuous")) if isinstance(pg, Mapping) else False,
+            goal_features=self._terminal_success_features,
         )
 
         # 1. Continuous Box-bounded actuators (steering/throttle/velocity MPC)
