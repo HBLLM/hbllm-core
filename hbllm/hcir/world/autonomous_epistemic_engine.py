@@ -356,6 +356,7 @@ class AutonomousEpistemicEngine:
             if isinstance(g, (GoalSpec, Mapping))
         )
         bindings = tuple(getattr(observation, "candidate_bindings", ()) or ())
+        actuators = tuple(getattr(observation, "actuators", ()) or ())
         sym_obs = SymbolicObservation(
             facts=facts,
             available_actions=tuple(a if isinstance(a, ActionSchema) else a for a in avail),
@@ -365,6 +366,7 @@ class AutonomousEpistemicEngine:
             state_signature=sig,
             context_id=str(getattr(observation, "context_id", self.current_context_id)),
             metadata=dict(meta or {}),
+            actuators=actuators,
         )
 
         # Assimilate outcome from previous action automatically on sequential steps

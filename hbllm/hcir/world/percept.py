@@ -47,9 +47,10 @@ class ActuatorSchema:
     """Typed action/actuator description supplied by environment adapters."""
 
     actuator_id: str
-    kind: Literal["discrete", "point", "none", "structured"] = "discrete"
+    kind: Literal["discrete", "point", "none", "structured", "continuous"] = "discrete"
     params: Mapping[str, Any] = field(default_factory=dict)
     valid_targets: Sequence[Any] | None = None
+    bounds: Mapping[str, tuple[float, float]] = field(default_factory=dict)
 
 
 @runtime_checkable
