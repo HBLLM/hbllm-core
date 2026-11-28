@@ -236,6 +236,7 @@ def build_core_prior_operations(
                 claim=str(m.get("claim") or m.get("statement") or ""),
                 belief_type=str(m.get("belief_type", "factual")),
                 epistemic_confidence=float(m.get("confidence", 0.9)),
+                properties=dict(m.get("properties", {})),
                 tags=[seed_tag, "seeded_memory", *[str(t) for t in m.get("tags", ())]],
                 **kw,
             )

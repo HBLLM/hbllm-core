@@ -176,23 +176,8 @@ class AutonomousEpistemicEngine:
         return count
 
     def to_transaction_operations(self) -> list[Any]:
-        """Implement `Consolidatable` protocol over planner rules, skills, and causal theory."""
-        ops: list[Any] = []
-        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-
-        for r in self.planner.rules.values():
-            rn = r.to_learned_rule_node()
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE, node_id=rn.id, node_data=rn.model_dump()
-                )
-            )
-        for s in self.planner.consolidated_skills.values():
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE, node_id=s.id, node_data=s.model_dump()
-                )
-            )
+        """Implement `Consolidatable` protocol over planner memory and causal theory."""
+        ops: list[Any] = list(self.planner.to_transaction_operations())
         ops.extend(self.symbolic_theory.to_transaction_operations())
         return ops
 

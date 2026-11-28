@@ -383,3 +383,106 @@ def test_generalize_rules_and_library_learner_consolidation() -> None:
     plan_exec = engine.planner.plan(unseen_obs, execute_in_vm=False)
     assert plan_exec is not None
     assert plan_exec.steps[0].action_id == "deploy_svc"
+
+
+def test_lifelong_failure_and_transition_memory_survives_restart(tmp_path: Path) -> None:
+    """Failed prefixes, ExperienceRecords, and transition edges persist & rehydrate via SQLite."""
+    mem_dir = tmp_path / "lifelong_mem"
+    cfg = CognitiveSystemConfig(world_id="restart_mem", memory_dir=mem_dir, enable_grounding=False)
+    sys1 = build_cognitive_system(cfg)
+    s0 = {"stage": "init", "safe": True}
+    s_err = {"stage": "crashed", "safe": False}
+    s1 = {"stage": "ok", "safe": True}
+
+    sys1.engine.planner.record_transition(
+        prev_facts=s0,
+        action_id="unsafe_op",
+        params=None,
+        curr_facts=s_err,
+        is_failure=True,
+        workspace=sys1.tiered_workspace,
+    )
+    sys1.engine.planner.record_transition(
+        prev_facts=s0,
+        action_id="safe_op",
+        params=None,
+        curr_facts=s1,
+        workspace=sys1.tiered_workspace,
+    )
+    sys1.engine.persist_to_workspace()
+    sys1.tiered_workspace.promote_batch(
+        [n.id for n in sys1.tiered_workspace.brain.graph.all_nodes()],
+        sys1.tiered_workspace.brain.tier,
+        sys1.tiered_workspace.persistent.tier,
+    )
+
+    # Boot completely fresh instance from SQLite persistent store
+    sys2 = build_cognitive_system(cfg)
+    p2 = sys2.engine.planner
+    sig0 = canonical_state_signature(s0)
+    assert p2.is_dead_end(sig0, "unsafe_op", None)
+    assert len(p2.failed_prefixes) >= 1
+    assert sig0 in p2.transition_graph
+
+    plan_exec = p2.plan(
+        SymbolicObservation(facts=s0, available_actions=("unsafe_op", "explore_op")),
+        execute_in_vm=False,
+    )
+    assert plan_exec is not None
+    assert plan_exec.steps[0].action_id == "explore_op"
+
+
+def test_seeded_belief_and_constraint_memory_guides_initial_plan(tmp_path: Path) -> None:
+    """Structured BeliefNode memories & ConstraintNodes directly shape first-step planning."""
+    seed_file = tmp_path / "memory_seed.hcir.yaml"
+    seed_file.write_text(
+        """
+version: "2.0.0"
+actions:
+  - id: act_alpha
+    action_id: alpha
+    intent: try_alpha
+  - id: act_beta
+    action_id: beta
+    intent: try_beta
+  - id: act_gamma
+    action_id: gamma
+    intent: try_gamma
+memories:
+  - id: mem_avoid_alpha
+    claim: Avoid alpha when mode is strict
+    belief_type: warning
+    confidence: 0.95
+    properties:
+      action_id: alpha
+      preconditions:
+        mode: strict
+      bias: -0.9
+  - id: mem_prefer_gamma
+    claim: Prefer gamma when mode is strict
+    belief_type: strategic
+    confidence: 0.95
+    properties:
+      action_id: gamma
+      preconditions:
+        mode: strict
+      bias: 0.8
+""",
+        encoding="utf-8",
+    )
+
+    system = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="memory_guided",
+            memory_dir=None,
+            enable_grounding=False,
+            plugin_seed_paths=(seed_file,),
+        )
+    )
+    obs = SymbolicObservation(
+        facts={"mode": "strict"},
+        available_actions=("alpha", "beta", "gamma"),
+    )
+    plan_exec = system.engine.planner.plan(obs, execute_in_vm=False)
+    assert plan_exec is not None
+    assert plan_exec.steps[0].action_id == "gamma"

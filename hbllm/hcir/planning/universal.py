@@ -22,6 +22,7 @@ from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import (
     ActionNode,
     BeliefNode,
+    ConstraintNode,
     GoalNode,
     LearnedRuleNode,
     NodeLifecycle,
@@ -472,6 +473,8 @@ class UniversalSymbolicPlanner:
         self.consolidated_skills: dict[str, SkillNode] = {}
         self.goals: dict[str, GoalSpec] = {}
         self.seeded_memories: dict[str, str] = {}
+        self.memory_beliefs: dict[str, BeliefNode] = {}
+        self.memory_constraints: dict[str, ConstraintNode] = {}
         self.experience_ledger: dict[tuple[bytes, str | int, str], ExperienceRecord] = {}
         self.transition_graph: dict[bytes, dict[tuple[str | int, str], TransitionEdge]] = {}
         self._param_registry: dict[str, dict[str, Any] | None] = {"": None}
@@ -499,14 +502,105 @@ class UniversalSymbolicPlanner:
 
         return workspace.brain if isinstance(workspace, TieredWorkspace) else workspace
 
+    @staticmethod
+    def _failed_prefix_to_node(
+        state_sig: bytes,
+        seq: tuple[tuple[str | int, str], ...],
+    ) -> ConstraintNode:
+        digest = hashlib.blake2b(state_sig + repr(seq).encode("utf-8"), digest_size=8).hexdigest()
+        return ConstraintNode(
+            id=f"mem_fail_{digest}",
+            name="failed_prefix_constraint",
+            constraint_type="failed_prefix",
+            target=state_sig.hex(),
+            enforcement="HARD",
+            properties={
+                "state_hex": state_sig.hex(),
+                "seq": [[aid, pkey] for aid, pkey in seq],
+            },
+            tags=["universal_memory", "failed_prefix"],
+        )
+
+    def _edge_to_belief_node(
+        self,
+        prev_sig: bytes,
+        action_id: str | int,
+        pkey: str,
+        edge: TransitionEdge,
+    ) -> BeliefNode:
+        digest = hashlib.blake2b(
+            prev_sig + f":{action_id}:{pkey}".encode(), digest_size=8
+        ).hexdigest()
+        rec = self.experience_ledger.get((prev_sig, action_id, pkey))
+        return BeliefNode(
+            id=f"mem_edge_{digest}",
+            claim=f"transition:{prev_sig.hex()[:12]}:{action_id}->{edge.next_sig.hex()[:12]}",
+            belief_type="episodic_transition",
+            epistemic_confidence=0.95 if (edge.changed_count > 0 and not edge.is_failure) else 0.7,
+            properties={
+                "prev_hex": prev_sig.hex(),
+                "action_id": action_id,
+                "param_key": pkey,
+                "params": self._param_registry.get(pkey),
+                "next_hex": edge.next_sig.hex(),
+                "changed_count": edge.changed_count,
+                "is_failure": edge.is_failure,
+                "is_success": edge.is_success,
+                "attempts": rec.attempts if rec else 1,
+                "noop_count": rec.noop_count if rec else 0,
+                "mutation_count": rec.mutation_count if rec else 0,
+                "fatal_count": rec.fatal_count if rec else (1 if edge.is_failure else 0),
+                "success_count": rec.success_count if rec else (1 if edge.is_success else 0),
+            },
+            tags=["universal_memory", "episodic_transition"],
+        )
+
+    def to_transaction_operations(self) -> list[TransactionOperation]:
+        """Serialize learned rules, skills, failed prefixes, and episodic edges into HCIR ops."""
+        ops: list[TransactionOperation] = []
+        for r in self.rules.values():
+            rn = r.to_learned_rule_node()
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=rn.id, node_data=rn.model_dump()
+                )
+            )
+        for s in self.consolidated_skills.values():
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=s.id, node_data=s.model_dump()
+                )
+            )
+        for state_sig, seq in list(self.failed_prefixes)[-128:]:
+            cn = self._failed_prefix_to_node(state_sig, seq)
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=cn.id, node_data=cn.model_dump()
+                )
+            )
+        edge_items: list[tuple[bytes, str | int, str, TransitionEdge]] = [
+            (p_sig, aid, pk, edge)
+            for p_sig, out in self.transition_graph.items()
+            for (aid, pk), edge in out.items()
+        ]
+        for p_sig, aid, pk, edge in edge_items[-256:]:
+            bn = self._edge_to_belief_node(p_sig, aid, pk, edge)
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=bn.id, node_data=bn.model_dump()
+                )
+            )
+        return ops
+
     def sync_to_workspace(
         self,
         workspace: Any | None,
         *,
         rule: SymbolicTransitionRule | None = None,
         skill: SkillNode | None = None,
+        constraint: ConstraintNode | None = None,
     ) -> int:
-        """Persist induced rules and synthesized SkillNodes transactionally into HCIR."""
+        """Persist induced rules, skills, and failure/transition memory atomically into HCIR."""
         from hbllm.hcir.workspace import HCIRWorkspaceState
         from hbllm.hcir.workspace_tiers import TieredWorkspace
 
@@ -527,20 +621,16 @@ class UniversalSymbolicPlanner:
                     op=TransactionOp.UPSERT_NODE, node_id=rn.id, node_data=rn.model_dump()
                 )
             )
+        elif constraint is not None:
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=constraint.id,
+                    node_data=constraint.model_dump(),
+                )
+            )
         else:
-            for r in self.rules.values():
-                rn = r.to_learned_rule_node()
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE, node_id=rn.id, node_data=rn.model_dump()
-                    )
-                )
-            for s in self.consolidated_skills.values():
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE, node_id=s.id, node_data=s.model_dump()
-                    )
-                )
+            ops.extend(self.to_transaction_operations())
         if not ops:
             return 0
         grant = (
@@ -552,7 +642,7 @@ class UniversalSymbolicPlanner:
         return len(ops) if res.is_committed else 0
 
     def hydrate_from_workspace(self, workspace: Any | None) -> int:
-        """Load seeded actions, knowledge rules, skills, memories, and goals from workspace."""
+        """Load seeded actions, rules, skills, goals, and episodic/belief memory from workspace."""
         if workspace is None:
             return 0
         from hbllm.hcir.workspace_tiers import TieredWorkspace
@@ -590,9 +680,62 @@ class UniversalSymbolicPlanner:
                     if gs is not None and gs.goal_id not in self.goals:
                         self.goals[gs.goal_id] = gs
                         hydrated += 1
-                elif isinstance(node, BeliefNode) and node.claim:
-                    self.seeded_memories[node.id] = node.claim
+                elif isinstance(node, ConstraintNode):
+                    if node.constraint_type == "failed_prefix":
+                        props = node.properties or {}
+                        s_hex = str(props.get("state_hex") or "")
+                        raw_seq = props.get("seq") or ()
+                        if s_hex and raw_seq:
+                            seq = tuple(
+                                (item[0], str(item[1])) for item in raw_seq if len(item) == 2
+                            )
+                            if seq:
+                                self.failed_prefixes.add((bytes.fromhex(s_hex), seq))
+                                hydrated += 1
+                    elif node.id not in self.memory_constraints:
+                        self.memory_constraints[node.id] = node
+                        hydrated += 1
+                elif isinstance(node, BeliefNode):
+                    if node.belief_type == "episodic_transition":
+                        hydrated += self._hydrate_episodic_belief(node)
+                    else:
+                        if node.claim:
+                            self.seeded_memories[node.id] = node.claim
+                        if node.id not in self.memory_beliefs:
+                            self.memory_beliefs[node.id] = node
+                            hydrated += 1
         return hydrated
+
+    def _hydrate_episodic_belief(self, node: BeliefNode) -> int:
+        props = node.properties or {}
+        p_hex = str(props.get("prev_hex") or "")
+        n_hex = str(props.get("next_hex") or "")
+        if not p_hex or not n_hex or "action_id" not in props:
+            return 0
+        p_sig = bytes.fromhex(p_hex)
+        n_sig = bytes.fromhex(n_hex)
+        aid = props["action_id"]
+        pkey = str(props.get("param_key") or "")
+        prm = props.get("params")
+        if pkey not in self._param_registry and isinstance(prm, Mapping):
+            self._param_registry[pkey] = dict(prm)
+        edge = TransitionEdge(
+            next_sig=n_sig,
+            changed_count=int(props.get("changed_count", 0)),
+            is_failure=bool(props.get("is_failure", False)),
+            is_success=bool(props.get("is_success", False)),
+        )
+        self.transition_graph.setdefault(p_sig, {})[(aid, pkey)] = edge
+        exp_key = (p_sig, aid, pkey)
+        if exp_key not in self.experience_ledger:
+            self.experience_ledger[exp_key] = ExperienceRecord(
+                attempts=int(props.get("attempts", 1)),
+                noop_count=int(props.get("noop_count", 0)),
+                mutation_count=int(props.get("mutation_count", 0)),
+                fatal_count=int(props.get("fatal_count", 1 if edge.is_failure else 0)),
+                success_count=int(props.get("success_count", 1 if edge.is_success else 0)),
+            )
+        return 1
 
     def _register_skill_node(self, skill: SkillNode, workspace: Any | None = None) -> None:
         existing = self.consolidated_skills.get(skill.id)
@@ -742,17 +885,36 @@ class UniversalSymbolicPlanner:
         total = max(1e-6, skill.alpha_success + skill.beta_failure)
         skill.success_rate = max(0.0, min(1.0, skill.alpha_success / total))
 
-    def _record_failed_prefixes(self, curr_sig: bytes, *, is_failure: bool) -> None:
+    def _record_failed_prefixes(
+        self,
+        curr_sig: bytes,
+        *,
+        is_failure: bool,
+        workspace: Any | None = None,
+    ) -> None:
         n_traj = len(self.episode_trajectory)
-        if n_traj < 2:
+        if n_traj < 1:
             return
+        added: list[tuple[bytes, tuple[tuple[str | int, str], ...]]] = []
         if is_failure:
-            for k in (2, 3):
+            for k in (1, 2, 3):
                 if n_traj >= k:
                     sub = self.episode_trajectory[-k:]
                     seq = tuple((s[1], s[2]) for s in sub)
-                    if len(self.failed_prefixes) < _MAX_FAILED_PREFIXES:
-                        self.failed_prefixes.add((sub[0][0], seq))
+                    entry = (sub[0][0], seq)
+                    if (
+                        len(self.failed_prefixes) < _MAX_FAILED_PREFIXES
+                        and entry not in self.failed_prefixes
+                    ):
+                        self.failed_prefixes.add(entry)
+                        added.append(entry)
+            if workspace is not None:
+                for s_sig, seq in added:
+                    self.sync_to_workspace(
+                        workspace, constraint=self._failed_prefix_to_node(s_sig, seq)
+                    )
+            return
+        if n_traj < 2:
             return
         lookback = max(0, n_traj - 7)
         for idx in range(lookback, n_traj - 1):
@@ -961,7 +1123,7 @@ class UniversalSymbolicPlanner:
             goal_improved=goal_improved,
         )
         self._pop_satisfied_subgoals(curr_facts)
-        self._record_failed_prefixes(c_sig, is_failure=is_failure)
+        self._record_failed_prefixes(c_sig, is_failure=is_failure, workspace=workspace)
         self._discover_prerequisite_skill(
             action_id=action_id,
             params=params,
@@ -1374,13 +1536,85 @@ class UniversalSymbolicPlanner:
                 break
         return None
 
+    @staticmethod
+    def _facts_match_pattern(facts: Mapping[str, Any], pattern: Mapping[str, Any]) -> bool:
+        for k, v in pattern.items():
+            if _is_wildcard_pattern(v):
+                if k not in facts or facts[k] is None:
+                    return False
+            elif facts.get(k) != v:
+                return False
+        return True
+
+    def _is_memory_blocked(self, facts: Mapping[str, Any], action_id: str | int) -> bool:
+        """Return True if a persisted or seeded HARD `ConstraintNode` blocks this action."""
+        for node in self.memory_constraints.values():
+            if str(getattr(node, "enforcement", "HARD")).upper() != "HARD":
+                continue
+            props = node.properties or {}
+            if "action_id" not in props or props["action_id"] != action_id:
+                continue
+            pre = props.get("preconditions")
+            if not isinstance(pre, Mapping) or self._facts_match_pattern(facts, pre):
+                return True
+        return False
+
+    def _score_memory_prior(
+        self,
+        observation: SymbolicObservation,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+    ) -> float:
+        """Score seeded/persisted `BeliefNode` and SOFT `ConstraintNode` priors domain-blindly."""
+        score = 0.0
+        facts = observation.facts
+        aid_str = str(action_id).lower()
+        for cn in self.memory_constraints.values():
+            if str(getattr(cn, "enforcement", "HARD")).upper() == "HARD":
+                continue
+            props = cn.properties or {}
+            if props.get("action_id") == action_id:
+                pre = props.get("preconditions")
+                if not isinstance(pre, Mapping) or self._facts_match_pattern(facts, pre):
+                    score += float(props.get("bias", -0.5))
+
+        for bn in self.memory_beliefs.values():
+            conf = float(
+                bn.epistemic_confidence
+                if bn.epistemic_confidence is not None
+                else bn.uncertainty.confidence
+            )
+            props = bn.properties or {}
+            if "action_id" in props:
+                if props["action_id"] != action_id:
+                    continue
+                if isinstance(prm_req := props.get("params"), Mapping) and (params or {}) != dict(
+                    prm_req
+                ):
+                    continue
+                pre = props.get("preconditions")
+                if isinstance(pre, Mapping) and not self._facts_match_pattern(facts, pre):
+                    continue
+                if "bias" in props:
+                    score += float(props["bias"]) * conf
+                elif str(bn.belief_type).lower() in ("constraint", "warning", "negative"):
+                    score -= 0.6 * conf
+                else:
+                    score += 0.35 * conf
+            elif bn.claim and aid_str and aid_str in bn.claim.lower().split():
+                if str(bn.belief_type).lower() in ("constraint", "warning", "negative"):
+                    score -= 0.4 * conf
+                elif str(bn.belief_type).lower() in ("strategic", "preference", "procedural"):
+                    score += 0.25 * conf
+        return score
+
     def _score_candidate_exploration(
         self,
         observation: SymbolicObservation,
         action_id: str | int,
         params: Mapping[str, Any] | None,
     ) -> float:
-        """Compute Information Gain + conflict-modulated goal progress + novelty."""
+        """Compute EES Information Gain + memory prior + conflict-modulated progress + novelty."""
         from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
 
         pkey = canonical_param_key(params)
@@ -1418,7 +1652,14 @@ class UniversalSymbolicPlanner:
         inert_penalty = 0.10 if (global_attempts >= 1 and global_mutations == 0) else 0.0
         progress_weight = max(0.0, 1.0 - self.conflict_level)
         bias = self._action_progress_bias.get((action_id, pkey), 0.0)
-        return 0.65 * progress_weight * bias + 0.35 * ig_bits + first_try_bonus - inert_penalty
+        mem_prior = self._score_memory_prior(observation, action_id, params)
+        return (
+            0.65 * progress_weight * bias
+            + 0.35 * ig_bits
+            + mem_prior
+            + first_try_bonus
+            - inert_penalty
+        )
 
     def _plan_frontier_discovery(
         self,
@@ -1438,6 +1679,7 @@ class UniversalSymbolicPlanner:
             for idx, (aid, prm) in enumerate(candidates)
             if (aid, canonical_param_key(prm)) not in edges0
             and not self.is_prefix_failed(start_sig, aid, prm)
+            and not self._is_memory_blocked(observation.facts, aid)
         ]
         if untried:
             untried.sort(key=lambda item: (-round(item[0], 6), item[1]))
@@ -1596,7 +1838,11 @@ class UniversalSymbolicPlanner:
         progress_w = max(0.0, 1.0 - self.conflict_level)
         safe_ranked: list[tuple[int, int, float, int, str | int, dict[str, Any] | None]] = []
         for idx, (aid, prm) in enumerate(candidates):
-            if self.is_dead_end(state_sig, aid, prm) or self.is_prefix_failed(state_sig, aid, prm):
+            if (
+                self.is_dead_end(state_sig, aid, prm)
+                or self.is_prefix_failed(state_sig, aid, prm)
+                or self._is_memory_blocked(observation.facts, aid)
+            ):
                 continue
             pkey = canonical_param_key(prm)
             known_edge = edges_here.get((aid, pkey))
@@ -1606,7 +1852,9 @@ class UniversalSymbolicPlanner:
                 if (known_edge is not None and self.conflict_level >= 0.5)
                 else 0
             )
-            bias = progress_w * self._action_progress_bias.get((aid, pkey), 0.0)
+            bias = progress_w * self._action_progress_bias.get(
+                (aid, pkey), 0.0
+            ) + self._score_memory_prior(observation, aid, prm)
             safe_ranked.append((mutates, dest_visits, bias, -idx, aid, prm))
         if safe_ranked:
             safe_ranked.sort(reverse=True)
@@ -1652,6 +1900,8 @@ class UniversalSymbolicPlanner:
         if not retain_knowledge:
             self.rules.clear()
             self.consolidated_skills.clear()
+            self.memory_beliefs.clear()
+            self.memory_constraints.clear()
             self.experience_ledger.clear()
             self.transition_graph.clear()
             self.failed_prefixes.clear()
