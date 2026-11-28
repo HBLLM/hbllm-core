@@ -41,10 +41,12 @@ class MetaDrivePerceptionLifter:
         self.lookahead_m = float(lookahead_m)
         self._frame: MetaDriveEpisodeFrame | None = None
         self._on_road_cache: dict[tuple[int, int], bool] = {}
+        self._network_lanes: list[tuple[float, float, float, float, Any]] = []
 
     def reset(self, env: Any) -> None:
         """Build a fixed world-coordinate frame covering the scenario's road blocks."""
         self._on_road_cache.clear()
+        self._network_lanes.clear()
         agent = env.agent
         ax, ay = float(agent.position[0]), float(agent.position[1])
         xs = [ax]
@@ -60,13 +62,23 @@ class MetaDrivePerceptionLifter:
                 for lanes in out_edges.values():
                     for ln in lanes or ():
                         length = float(getattr(ln, "length", 0.0) or 0.0)
-                        for s in (0.0, 0.5 * length, length):
+                        lxs: list[float] = []
+                        lys: list[float] = []
+                        for s in np.linspace(0.0, length, 5):
                             try:
-                                pt = ln.position(s, 0.0)
-                                xs.append(float(pt[0]))
-                                ys.append(float(pt[1]))
+                                pt = ln.position(float(s), 0.0)
+                                px, py = float(pt[0]), float(pt[1])
+                                xs.append(px)
+                                ys.append(py)
+                                lxs.append(px)
+                                lys.append(py)
                             except Exception:
                                 continue
+                        if lxs and lys:
+                            pad = 6.0
+                            self._network_lanes.append(
+                                (min(lxs) - pad, max(lxs) + pad, min(lys) - pad, max(lys) + pad, ln)
+                            )
 
         min_x = min(xs) - 45.0
         max_x = max(xs) + 45.0
@@ -135,15 +147,26 @@ class MetaDrivePerceptionLifter:
 
         return ax + ahead * math.cos(ah), ay + ahead * math.sin(ah)
 
+    @staticmethod
+    def _point_near_lane(ln: Any, wx: float, wy: float) -> bool:
+        """Check lane interior with longitudinal seam overlap so block junctions stay traversable."""
+        try:
+            s, lat = ln.local_coordinates((wx, wy))
+            ln_len = float(getattr(ln, "length", 0.0) or 0.0)
+            half_w = 0.5 * float(ln.width_at(float(s)) if hasattr(ln, "width_at") else 3.5)
+            return (-1.0 <= float(s) <= ln_len + 1.0) and (abs(float(lat)) <= half_w + 0.15)
+        except Exception:
+            return bool(ln.point_on_lane((wx, wy))) if hasattr(ln, "point_on_lane") else False
+
     def _collect_local_barriers(
         self, env: Any, ego_wx: float, ego_wy: float
     ) -> list[tuple[int, int]]:
-        """Sample off-road boundary cells around ego with per-episode memoization."""
+        """Sample off-road boundary cells around ego with seam-tolerant per-episode caching."""
         frame = self._frame
         if frame is None:
             return []
-        lanes = self._all_ref_lanes(env)
-        if not lanes:
+        fallback_lanes = self._all_ref_lanes(env)
+        if not self._network_lanes and not fallback_lanes:
             return []
 
         barriers: set[tuple[int, int]] = set()
@@ -164,11 +187,14 @@ class MetaDrivePerceptionLifter:
                 on_rd = self._on_road_cache.get(key)
                 if on_rd is None:
                     wx = frame.origin_x + (float(cc) + 0.5) / frame.scale
-                    on_rd = any(
-                        bool(ln.point_on_lane((wx, wy)))
-                        for ln in lanes
-                        if hasattr(ln, "point_on_lane")
-                    )
+                    if self._network_lanes:
+                        on_rd = any(
+                            self._point_near_lane(ln, wx, wy)
+                            for x0, x1, y0, y1, ln in self._network_lanes
+                            if x0 <= wx <= x1 and y0 <= wy <= y1
+                        )
+                    else:
+                        on_rd = any(self._point_near_lane(ln, wx, wy) for ln in fallback_lanes)
                     self._on_road_cache[key] = on_rd
                 if not on_rd:
                     barriers.add(key)
