@@ -81,11 +81,13 @@ class DynamicEntityTracker:
         self.max_occlusion_ttl = max_occlusion_ttl
         self._next_id = 1
         self._step = 0
+        self._last_shape_hw: tuple[int, int] = (32, 32)
         self.tracks: dict[int, TrackedEntityState] = {}
 
     def clear(self) -> None:
         self._next_id = 1
         self._step = 0
+        self._last_shape_hw = (32, 32)
         self.tracks.clear()
 
     def reset_episode(self) -> None:
@@ -132,6 +134,12 @@ class DynamicEntityTracker:
         shape_hw = pg.get("shape") or (32, 32)
         h_lim = max(1, int(shape_hw[0]))
         w_lim = max(1, int(shape_hw[1]))
+        self._last_shape_hw = (h_lim, w_lim)
+        eff_assoc = (
+            max(self.max_assoc_dist, min(12.0, 0.15 * float(max(h_lim, w_lim))))
+            if pg.get("continuous")
+            else self.max_assoc_dist
+        )
 
         raw_entities = list(pg.get("entities") or ())
         parsed: list[
@@ -202,7 +210,7 @@ class DynamicEntityTracker:
                 dist_pred = math.hypot(fpos[0] - pred_r, fpos[1] - pred_c)
                 dist_raw = math.hypot(fpos[0] - tr.pos[0], fpos[1] - tr.pos[1])
                 dist = min(dist_pred, dist_raw)
-                if dist <= self.max_assoc_dist:
+                if dist <= eff_assoc:
                     pairs.append((dist, tid, obs_idx))
         pairs.sort(key=lambda item: item[0])
 
@@ -380,8 +388,11 @@ class DynamicEntityTracker:
         self,
         fatal_features: set[int],
         fatal_shapes: set[tuple[int, int]],
+        *,
+        h_cells: int | None = None,
     ) -> list[tuple[float, float, float, float, float]]:
-        """Return ``(x, y, vx, vy, radius)`` for moving/occluded metric hazards."""
+        """Return Cartesian ``(x, y, vx, vy, radius)`` for moving/occluded metric hazards."""
+        h_use = float(h_cells if h_cells is not None else self._last_shape_hw[0])
         out: list[tuple[float, float, float, float, float]] = []
         for tr in self.tracks.values():
             fatal = (
@@ -391,7 +402,11 @@ class DynamicEntityTracker:
             )
             if not fatal:
                 continue
-            out.append((tr.pos[0], tr.pos[1], tr.vel[0], tr.vel[1], max(0.75, 0.5 * tr.size)))
+            tx = float(tr.pos[1]) + 0.5
+            ty = (h_use - 0.5) - float(tr.pos[0])
+            tvx = float(tr.vel[1])
+            tvy = -float(tr.vel[0])
+            out.append((tx, ty, tvx, tvy, max(0.75, 0.5 * tr.size)))
         return out
 
     def is_grid_step_safe(
@@ -601,7 +616,12 @@ class SE2KinematicModel:
                 if (rr, cc) in obstacles:
                     continue
                 if any(
-                    math.hypot(nx - (tx + tvx * step_t), ny - (ty + tvy * step_t)) <= trad
+                    math.hypot(
+                        (0.5 * (cx + nx)) - (tx + tvx * (step_t - 0.5)),
+                        (0.5 * (cy + ny)) - (ty + tvy * (step_t - 0.5)),
+                    )
+                    <= trad
+                    or math.hypot(nx - (tx + tvx * step_t), ny - (ty + tvy * step_t)) <= trad
                     for tx, ty, tvx, tvy, trad in dynamic_threats
                 ):
                     continue
@@ -634,37 +654,51 @@ class SE2KinematicModel:
 
 @dataclass
 class LinearJacobianModel:
-    """Online RLS estimator for local state-delta Jacobian ``Δstate = B · u + bias``."""
+    """Online RLS estimator for local state-delta Jacobian ``Δstate = B · φ(u, speed)``."""
 
     action_id: str | int
     param_names: tuple[str, ...]
     bounds: tuple[tuple[float, float], ...]
     state_dim: int = 4  # [d_fwd, d_lat, d_theta, d_speed] or [dx, dy, 0, 0]
+    bilinear_speed: bool = False
     B: np.ndarray = field(init=False)
     P: np.ndarray = field(init=False)
     samples: int = 0
 
     def __post_init__(self) -> None:
-        m = len(self.param_names) + 1  # augment with bias term 1.0
-        self.B = np.zeros((self.state_dim, m), dtype=float)
-        self.P = np.eye(m, dtype=float) * 100.0
+        m_u = len(self.param_names)
+        dim = (2 * m_u + 2) if self.bilinear_speed else (m_u + 1)
+        self.B = np.zeros((self.state_dim, dim), dtype=float)
+        if self.bilinear_speed:
+            diag = [25.0] * m_u + [10.0] + [10.0] * m_u + [5.0]
+            self.P = np.diag(diag)
+        else:
+            self.P = np.eye(dim, dtype=float) * 100.0
 
-    def update(self, params: Mapping[str, Any], delta_vec: np.ndarray) -> None:
-        u = np.array(
-            [float(params.get(name, 0.0)) for name in self.param_names] + [1.0],
-            dtype=float,
+    def _features(self, u_vec: np.ndarray, speed: float) -> np.ndarray:
+        if not self.bilinear_speed:
+            return np.append(u_vec, 1.0)
+        return np.concatenate(
+            [u_vec, np.array([speed], dtype=float), speed * u_vec, np.array([1.0])]
         )
-        pu = self.P @ u
-        denom = 1.0 + float(u @ pu)
+
+    def update(
+        self, params: Mapping[str, Any], delta_vec: np.ndarray, *, speed: float = 0.0
+    ) -> None:
+        u_raw = np.array([float(params.get(name, 0.0)) for name in self.param_names], dtype=float)
+        phi = self._features(u_raw, float(speed))
+        pu = self.P @ phi
+        denom = 1.0 + float(phi @ pu)
         k_gain = pu / denom
-        err = delta_vec - (self.B @ u)
+        err = delta_vec - (self.B @ phi)
         self.B = self.B + np.outer(err, k_gain)
-        self.P = (self.P - np.outer(k_gain, u @ self.P)) / 0.98
+        forget = 0.95 if self.bilinear_speed else 0.98
+        self.P = (self.P - np.outer(k_gain, phi @ self.P)) / forget
         self.samples += 1
 
-    def predict_delta(self, u_vec: np.ndarray) -> np.ndarray:
-        u_aug = np.append(u_vec, 1.0)
-        return self.B @ u_aug
+    def predict_delta(self, u_vec: np.ndarray, *, speed: float = 0.0) -> np.ndarray:
+        phi = self._features(u_vec, float(speed))
+        return self.B @ phi
 
 
 class ContinuousControlSynthesizer:
@@ -723,6 +757,13 @@ class ContinuousControlSynthesizer:
     ) -> bool:
         if action_id not in bounds_map or not params:
             return False
+        p_pose = extract_continuous_pose(prev_facts)
+        c_pose = extract_continuous_pose(curr_facts)
+        if p_pose is None or c_pose is None:
+            return False
+        px, py, p_th, p_spd = p_pose
+        cx, cy, c_th, c_spd = c_pose
+
         b_dict = bounds_map[action_id]
         model = self.models.get(action_id)
         if model is None:
@@ -731,15 +772,10 @@ class ContinuousControlSynthesizer:
                 action_id=action_id,
                 param_names=names,
                 bounds=tuple(b_dict[n] for n in names),
+                bilinear_speed=(p_th is not None),
             )
             self.models[action_id] = model
 
-        p_pose = extract_continuous_pose(prev_facts)
-        c_pose = extract_continuous_pose(curr_facts)
-        if p_pose is None or c_pose is None:
-            return False
-        px, py, p_th, p_spd = p_pose
-        cx, cy, c_th, c_spd = c_pose
         dx = cx - px
         dy = cy - py
         if p_th is not None and c_th is not None:
@@ -750,7 +786,7 @@ class ContinuousControlSynthesizer:
             delta_vec = np.array([dfwd, dlat, dtheta, c_spd - p_spd], dtype=float)
         else:
             delta_vec = np.array([dx, dy, 0.0, c_spd - p_spd], dtype=float)
-        model.update(params, delta_vec)
+        model.update(params, delta_vec, speed=p_spd)
         return True
 
     def synthesize_action(
@@ -761,6 +797,7 @@ class ContinuousControlSynthesizer:
         obstacles: set[tuple[int, int]],
         bounds_hw: tuple[int, int],
         dynamic_threats: Sequence[tuple[float, float, float, float, float]] = (),
+        goal_theta: float | None = None,
     ) -> tuple[str | int, dict[str, float]] | None:
         """Choose continuous parameters via exploration probe or shooting MPC over learned ``B``."""
         bounds_map = self.extract_actuator_bounds(observation)
@@ -779,6 +816,7 @@ class ContinuousControlSynthesizer:
                 action_id=aid,
                 param_names=names,
                 bounds=tuple(b_dict[n] for n in names),
+                bilinear_speed=(p_th is not None),
             )
             self.models[aid] = model
 
@@ -787,20 +825,32 @@ class ContinuousControlSynthesizer:
         his = np.array([b[1] for b in model.bounds], dtype=float)
         mids = 0.5 * (los + his)
 
-        # System excitation phase: excite each axis orthogonally so RLS identifies B
+        # Gentle excitation phase: excite coupled axes cleanly while ensuring forward motion from rest
         if model.samples < max(3, m + 1):
             u = mids.copy()
-            axis = model.samples % max(1, m)
-            span = his[axis] - los[axis]
-            u[axis] = los[axis] + (0.85 if model.samples % 2 == 0 else 0.25) * span
-            if p_th is not None and m > 1 and axis == 0:
-                u[min(1, m - 1)] = (
-                    0.2 * (his[min(1, m - 1)] - los[min(1, m - 1)]) + mids[min(1, m - 1)] * 0.0
-                )
+            spans = his - los
+            if p_th is not None and m >= 2:
+                idx = model.samples
+                if idx == 0:
+                    u = np.clip(mids + 0.15 * spans, los, his)
+                elif idx == 1:
+                    u[0] = np.clip(mids[0] - 0.15 * spans[0], los[0], his[0])
+                    u[1:] = np.clip(mids[1:] + 0.15 * spans[1:], los[1:], his[1:])
+                elif idx == 2:
+                    u[0] = np.clip(mids[0] + 0.15 * spans[0], los[0], his[0])
+                    u[1:] = np.clip(mids[1:] - 0.15 * spans[1:], los[1:], his[1:])
+                else:
+                    axis = idx % m
+                    u[axis] = np.clip(mids[axis] + 0.25 * spans[axis], los[axis], his[axis])
+            else:
+                axis = model.samples % max(1, m)
+                step_delta = (0.15 if model.samples % 2 == 0 else -0.15) * spans[axis]
+                u[axis] = float(np.clip(mids[axis] + step_delta, los[axis], his[axis]))
             return aid, {name: round(float(u[i]), 4) for i, name in enumerate(model.param_names)}
 
-        # Shooting MPC over uniform grid candidates for u in R^m over H_mpc=4 lookahead steps
-        grid_axes = [np.linspace(los[i], his[i], 5 if m <= 2 else 3) for i in range(m)]
+        # Shooting MPC over uniform grid candidates for u in R^m over H_mpc=6 lookahead steps
+        levels = 7 if m <= 2 else (5 if m == 3 else 3)
+        grid_axes = [np.linspace(los[i], his[i], levels) for i in range(m)]
         mesh = np.meshgrid(*grid_axes, indexing="ij")
         candidates = np.stack([arr.ravel() for arr in mesh], axis=1)
 
@@ -808,22 +858,28 @@ class ContinuousControlSynthesizer:
         h_cells, w_cells = bounds_hw
         best_cost = float("inf")
         best_u = mids
-        horizon = 4
+        best_fallback: tuple[int, float] | None = None
+        best_fallback_u = mids
+        horizon = 6
         has_heading = p_th is not None
 
         for u_cand in candidates:
-            delta = model.predict_delta(u_cand)
             cx, cy, cth, cspd = px, py, (p_th if p_th is not None else 0.0), p_spd
             collided = False
             traj_cost = 0.0
+            clear_steps = 0
+            last_d_goal = math.hypot(gx - cx, gy - cy)
             for t in range(1, horizon + 1):
+                delta = model.predict_delta(u_cand, speed=cspd)
+                prev_cx, prev_cy = cx, cy
                 if has_heading:
                     dtheta = float(delta[2])
-                    dfwd = float(delta[0]) + (cspd * 0.05 if abs(cspd) > 1e-4 else 0.0)
+                    dfwd = float(delta[0])
                     dlat = float(delta[1])
+                    mid_th = wrap_angle_rad(cth + 0.5 * dtheta)
                     cth = wrap_angle_rad(cth + dtheta)
-                    cx += dfwd * math.cos(cth) - dlat * math.sin(cth)
-                    cy += dfwd * math.sin(cth) + dlat * math.cos(cth)
+                    cx += dfwd * math.cos(mid_th) - dlat * math.sin(mid_th)
+                    cy += dfwd * math.sin(mid_th) + dlat * math.cos(mid_th)
                     cspd += float(delta[3])
                 else:
                     cx += float(delta[0])
@@ -839,23 +895,43 @@ class ContinuousControlSynthesizer:
                     collided = True
                     break
                 if any(
-                    math.hypot(cx - (tx + tvx * t), cy - (ty + tvy * t)) <= trad
+                    math.hypot(
+                        (0.5 * (prev_cx + cx)) - (tx + tvx * (t - 0.5)),
+                        (0.5 * (prev_cy + cy)) - (ty + tvy * (t - 0.5)),
+                    )
+                    <= trad
+                    or math.hypot(cx - (tx + tvx * t), cy - (ty + tvy * t)) <= trad
                     for tx, ty, tvx, tvy, trad in dynamic_threats
                 ):
                     collided = True
                     break
+                clear_steps = t
                 d_goal = math.hypot(gx - cx, gy - cy)
+                last_d_goal = d_goal
                 traj_cost += d_goal
                 if has_heading:
                     des_th = math.atan2(gy - cy, gx - cx)
-                    traj_cost += 0.35 * abs(wrap_angle_rad(des_th - cth))
+                    if goal_theta is not None:
+                        blend = 1.0 / (1.0 + 0.25 * d_goal * d_goal)
+                        ang_err = abs(wrap_angle_rad(des_th - cth))
+                        pose_err = abs(wrap_angle_rad(goal_theta - cth))
+                        traj_cost += 0.35 * (1.0 - blend) * ang_err + 0.85 * blend * pose_err
+                        traj_cost += (0.08 + 0.45 * blend) * abs(cspd) / (1.0 + d_goal)
+                    else:
+                        traj_cost += 0.35 * abs(wrap_angle_rad(des_th - cth))
+                        traj_cost += 0.08 * abs(cspd) / (1.0 + d_goal)
             if collided:
+                fb_key = (-clear_steps, last_d_goal)
+                if best_fallback is None or fb_key < best_fallback:
+                    best_fallback = fb_key
+                    best_fallback_u = u_cand
                 continue
             if traj_cost < best_cost:
                 best_cost = traj_cost
                 best_u = u_cand
 
-        return aid, {name: round(float(best_u[i]), 4) for i, name in enumerate(model.param_names)}
+        chosen_u = best_u if best_cost < float("inf") else best_fallback_u
+        return aid, {name: round(float(chosen_u[i]), 4) for i, name in enumerate(model.param_names)}
 
 
 __all__ = [

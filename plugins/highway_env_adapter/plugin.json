@@ -1,0 +1,23 @@
+{
+  "name": "highway-env-adapter",
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "description": "Highway-Env autonomous driving perception and action adapter plugin for HBLLM Pure-HCIR SE(2) and Continuous Control",
+  "author": "hbllm-team",
+  "entry_point": "__init__.py",
+  "platform_version": ">=1.0.0",
+  "dependencies": ["numpy>=1.24.0", "gymnasium>=1.0.0", "highway-env>=1.10.0"],
+  "tags": ["eval", "benchmark", "highway-env", "autonomous-driving", "se2", "continuous-control", "hcir"],
+  "benchmark_category": "upstream_external_benchmark",
+  "upstream_package": "highway-env",
+  "supports_native_execution": true,
+  "supports_standalone_fallback": false,
+  "license": "MIT",
+  "capabilities": [
+    "highway_env_observe",
+    "highway_env_act",
+    "highway_env_step"
+  ],
+  "permissions": ["environment_simulation"]
+}
+

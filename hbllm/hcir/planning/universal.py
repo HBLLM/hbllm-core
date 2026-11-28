@@ -13,6 +13,7 @@ import concurrent.futures
 import hashlib
 import heapq
 import json
+import math
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1407,6 +1408,9 @@ class UniversalSymbolicPlanner:
                     hit_pos = (p_er + vec[0], p_ec + vec[1])
                 elif moved_grid and isinstance(c_er, int) and isinstance(c_ec, int):
                     hit_pos = (c_er, c_ec)
+                elif isinstance(c_er, int) and isinstance(c_ec, int):
+                    hit_pos = (c_er, c_ec)
+                matched_terminal = False
                 if hit_pos is not None:
                     for ent in p_entities:
                         ent_cells = {
@@ -1415,6 +1419,7 @@ class UniversalSymbolicPlanner:
                             if len(pt) == 2
                         }
                         if hit_pos in ent_cells:
+                            matched_terminal = True
                             ef = int(ent["feat"])
                             sz = int(ent.get("size", 1))
                             raw_shp = ent.get("shape")
@@ -1432,6 +1437,47 @@ class UniversalSymbolicPlanner:
                                 self._terminal_success_features.add(ef)
                                 if sz >= 2 and shp is not None:
                                     self._terminal_success_shapes.add(shp)
+                # Fallback for continuous / SE(2) trajectories where entities move or span >1 cell
+                if (
+                    not matched_terminal
+                    and is_failure
+                    and isinstance(c_er, int)
+                    and isinstance(c_ec, int)
+                ):
+                    seg_dx = float(c_ec - p_ec)
+                    seg_dy = float(c_er - p_er)
+                    seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy
+                    c_entities = (
+                        list(curr_pg.get("entities") or ()) if isinstance(curr_pg, Mapping) else []
+                    )
+                    for ent in c_entities or list(p_entities):
+                        epos = tuple(ent.get("pos", ()))
+                        if len(epos) != 2:
+                            continue
+                        sz = int(ent.get("size", 1))
+                        thresh = max(1.5, 0.85 * float(sz))
+                        er_f, ec_f = float(epos[0]), float(epos[1])
+                        d_end = math.hypot(er_f - float(c_er), ec_f - float(c_ec))
+                        d_seg = d_end
+                        if seg_len2 > 1e-6:
+                            t_proj = max(
+                                0.0,
+                                min(
+                                    1.0,
+                                    ((ec_f - float(p_ec)) * seg_dx + (er_f - float(p_er)) * seg_dy)
+                                    / seg_len2,
+                                ),
+                            )
+                            proj_r = float(p_er) + t_proj * seg_dy
+                            proj_c = float(p_ec) + t_proj * seg_dx
+                            d_seg = min(d_end, math.hypot(er_f - proj_r, ec_f - proj_c))
+                        if d_seg <= thresh:
+                            ef = int(ent["feat"])
+                            self._fatal_features.add(ef)
+                            if sz >= 2 and isinstance(ent.get("shape"), (list, tuple)):
+                                raw_shp = ent["shape"]
+                                if len(raw_shp) == 2:
+                                    self._fatal_shapes.add((int(raw_shp[0]), int(raw_shp[1])))
 
         # Track dynamic entity velocities & Spelke object permanence across frames
         has_dynamic_entity = False
@@ -2951,16 +2997,25 @@ class UniversalSymbolicPlanner:
         goal_xy = self._resolve_continuous_goal_xy(observation, pg)
         if goal_xy is None:
             return None
-        threats = self._entity_tracker.continuous_threats(self._fatal_features, self._fatal_shapes)
+        threats = self._entity_tracker.continuous_threats(
+            self._fatal_features, self._fatal_shapes, h_cells=bounds_hw[0]
+        )
 
         # 1. Continuous Box-bounded actuators (steering/throttle/velocity MPC)
         if self._actuator_bounds:
+            goal_theta: float | None = None
+            for g in list(observation.goals) + list(self.goals.values()):
+                gt = (getattr(g, "target_facts", None) or {}).get("agent_theta")
+                if isinstance(gt, (int, float)) and not isinstance(gt, bool):
+                    goal_theta = float(gt)
+                    break
             synth = self._continuous_ctrl.synthesize_action(
                 observation=observation,
                 goal_xy=goal_xy,
                 obstacles=obstacles,
                 bounds_hw=bounds_hw,
                 dynamic_threats=threats,
+                goal_theta=goal_theta,
             )
             if synth is not None and synth[0] in avail_set:
                 aid, p_dict = synth
