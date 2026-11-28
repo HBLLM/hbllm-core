@@ -188,7 +188,6 @@ def test_exploration_deaths_separated_from_total_deaths(tmp_path: Path):
 
     from benchmarks.suites.runner import _is_exploration_death
     from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
-    from hbllm.hcir.world.motor_calibration import ActionDynamicsModel
 
     protocol = EvaluationProtocol(reports_dir=tmp_path, git_sha="test_deaths_split")
     tasks = [
@@ -215,13 +214,16 @@ def test_exploration_deaths_separated_from_total_deaths(tmp_path: Path):
     class _DummyObs:
         def __init__(self, g: np.ndarray) -> None:
             self.visual_lattice = g
+            self.facts = {"ego_r": 2, "ego_c": 2}
+            self.metadata = {
+                "perceptual_graph": {
+                    "ego": (2, 2),
+                    "entities": [{"feat": 9, "pos": (2, 3), "count": 1, "reachable": True}],
+                }
+            }
 
     engine = AutonomousEpistemicEngine()
-    engine.avatar_feature = 1
-    engine.avatar_pos = (2, 2)
-    engine.action_dynamics[4] = ActionDynamicsModel(
-        action_id=4, delta_r=0, delta_c=1, confidence=1.0
-    )
+    engine.planner._motion_vectors[(4, "")] = (0, 1)
     grid = np.zeros((5, 5), dtype=int)
     grid[2, 2] = 1
     grid[2, 3] = 9
@@ -230,13 +232,13 @@ def test_exploration_deaths_separated_from_total_deaths(tmp_path: Path):
     assert _is_exploration_death(
         engine, _DummyObs(grid), 4, {"branch": "mental_plan"}, died=True, baseline="system"
     )
-    # Once feature 9 is already known lethal (or confirmed walkable goal), dying is not an exploration death
-    engine.hazard_tracker.known_lethal_features.add(9)
+    # Once feature 9 is already known lethal (or confirmed goal), dying is not an exploration death
+    engine.symbolic_theory.lethal_features.add(9)
     assert not _is_exploration_death(
         engine, _DummyObs(grid), 4, {"branch": "skill"}, died=True, baseline="system"
     )
-    engine.hazard_tracker.known_lethal_features.clear()
-    engine.symbolic_theory.induce_walkable(9, evidence="confirmed")
+    engine.symbolic_theory.lethal_features.clear()
+    engine.symbolic_theory.induce_goal(9, evidence="confirmed")
     assert not _is_exploration_death(
         engine, _DummyObs(grid), 4, {"branch": "skill"}, died=True, baseline="system"
     )

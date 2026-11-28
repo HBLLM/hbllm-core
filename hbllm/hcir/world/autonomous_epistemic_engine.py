@@ -111,6 +111,8 @@ class AutonomousEpistemicEngine:
         self.current_context_id: str = "0"
         self.prev_facts: dict[str, Any] | None = None
         self.prev_sig: bytes | None = None
+        self.prev_meta: dict[str, Any] | None = None
+        self.prev_lattice: Any | None = None
         self.last_action_id: Any | None = None
         self.last_action_params: dict[str, Any] | None = None
         self.last_execution: PlannedExecution | None = None
@@ -197,6 +199,7 @@ class AutonomousEpistemicEngine:
         is_success: bool = False,
         action: Any = None,
         action_data: Any = None,
+        raw_lattice: Any = None,
         **_: Any,
     ) -> None:
         """Record transition outcome from the last executed action and induce rules/skills."""
@@ -208,7 +211,7 @@ class AutonomousEpistemicEngine:
             return
         if not isinstance(observation, (SymbolicObservation, EmbodiedObservation)):
             observation = EmbodiedObservation(lattice=observation)
-        curr_facts, curr_sig, _, _ = _normalize_facts_and_sig(observation)
+        curr_facts, curr_sig, _, curr_meta = _normalize_facts_and_sig(observation)
         goals = tuple(
             g if isinstance(g, GoalSpec) else GoalSpec(goal_id="goal", target_facts=dict(g))
             for g in (getattr(observation, "goals", ()) or ())
@@ -236,6 +239,12 @@ class AutonomousEpistemicEngine:
             self.planner.active_plan_queue.clear()
             self.planner.replan_count += 1
 
+        eff_failure = bool(
+            is_failure or getattr(observation, "terminal", None) == TerminalSignal.FAILURE
+        )
+        eff_success = bool(
+            is_success or getattr(observation, "terminal", None) == TerminalSignal.SUCCESS
+        )
         self.planner.record_transition(
             prev_facts=self.prev_facts,
             action_id=self.last_action_id,
@@ -245,12 +254,47 @@ class AutonomousEpistemicEngine:
             curr_sig=curr_sig,
             goals=goals,
             goal_distance=getattr(observation, "goal_distance", None),
-            is_failure=is_failure
-            or getattr(observation, "terminal", None) == TerminalSignal.FAILURE,
-            is_success=is_success
-            or getattr(observation, "terminal", None) == TerminalSignal.SUCCESS,
+            is_failure=eff_failure,
+            is_success=eff_success,
+            prev_metadata=self.prev_meta,
+            curr_metadata=curr_meta,
             workspace=self.tiered_workspace,
         )
+        for sf in self.planner._terminal_success_features:
+            self.symbolic_theory.induce_goal(sf, evidence="terminal_success")
+        for ff in self.planner._fatal_features:
+            self.symbolic_theory.lethal_features.add(ff)
+        curr_lattice = (
+            raw_lattice if raw_lattice is not None else getattr(observation, "lattice", None)
+        )
+        if (
+            (eff_success or eff_failure)
+            and self.prev_lattice is not None
+            and curr_lattice is not None
+        ):
+            import numpy as np
+
+            p_arr = np.asarray(self.prev_lattice)
+            c_arr = np.asarray(curr_lattice)
+            if p_arr.shape == c_arr.shape and p_arr.size > 0:
+                p_vals, p_cnts = np.unique(p_arr, return_counts=True)
+                c_vals, c_cnts = np.unique(c_arr, return_counts=True)
+                p_map = {int(v): int(c) for v, c in zip(p_vals, p_cnts, strict=False)}
+                c_map = {int(v): int(c) for v, c in zip(c_vals, c_cnts, strict=False)}
+                bg_val = int(p_vals[int(np.argmax(p_cnts))])
+                # Feature value whose count dropped on terminal step (entered/consumed entity)
+                for fv, cnt in p_map.items():
+                    if fv != bg_val and c_map.get(fv, 0) < cnt:
+                        if eff_success:
+                            self.symbolic_theory.induce_goal(fv, evidence="terminal_diff")
+                            self.planner._terminal_success_features.add(fv)
+                if eff_failure:
+                    changed_mask = p_arr != c_arr
+                    for fv in np.unique(c_arr[changed_mask]):
+                        fi = int(fv)
+                        if fi != bg_val and p_map.get(fi, 0) > 0:
+                            self.symbolic_theory.lethal_features.add(fi)
+                            self.planner._fatal_features.add(fi)
         eff_tenant = getattr(self.tiered_workspace, "tenant_id", None) or "default"
         if is_success:
             if (
@@ -262,16 +306,6 @@ class AutonomousEpistemicEngine:
                     success=True,
                     tenant_id=eff_tenant,
                 )
-            for sk in list(self.planner.consolidated_skills.values())[-2:]:
-                raw_stream = getattr(sk, "bytecode_stream", None)
-                if raw_stream:
-                    from hbllm.hcir.bytecode import InstructionStream
-
-                    self.library_learner.record_stream(
-                        InstructionStream.model_validate(raw_stream),
-                        success=True,
-                        tenant_id=eff_tenant,
-                    )
         outcome = (
             TransitionOutcome.TERMINAL_WIN
             if is_success
@@ -289,10 +323,12 @@ class AutonomousEpistemicEngine:
         generalized_rules = self.planner.generalize_rules(workspace=self.tiered_workspace)
         summary: dict[str, Any] = {"generalized_rules": generalized_rules, "promoted_count": 0}
         if len(self.library_learner.wake_traces) >= 2:
+            if len(self.library_learner.wake_traces) > 16:
+                self.library_learner.wake_traces = self.library_learner.wake_traces[-16:]
             lib_summary = self.library_learner.sleep_consolidation(
                 self.tiered_workspace, tenant_id=eff_tenant
             )
-            for sid, skill in self.library_learner.promoted_skills.items():
+            for sid, skill in list(self.library_learner.promoted_skills.items())[-32:]:
                 self.planner.consolidated_skills[sid] = skill
             summary.update(lib_summary)
         return summary
@@ -333,11 +369,19 @@ class AutonomousEpistemicEngine:
 
         # Assimilate outcome from previous action automatically on sequential steps
         terminal = getattr(observation, "terminal", None)
+        if terminal is None and isinstance(meta, Mapping):
+            terminal = meta.get("terminal")
+        term_str = (
+            str(terminal.value if isinstance(terminal, TerminalSignal) else terminal).lower()
+            if terminal is not None
+            else ""
+        )
         if self.prev_facts is not None and self.last_action_id is not None:
             self.assimilate_feedback(
                 sym_obs,
-                is_failure=(terminal == TerminalSignal.FAILURE),
-                is_success=(terminal == TerminalSignal.SUCCESS),
+                is_failure=(terminal == TerminalSignal.FAILURE or term_str == "failure"),
+                is_success=(terminal == TerminalSignal.SUCCESS or term_str == "success"),
+                raw_lattice=getattr(observation, "lattice", None),
             )
 
         ws_for_vm = (
@@ -378,6 +422,9 @@ class AutonomousEpistemicEngine:
         )
         self.prev_facts = facts
         self.prev_sig = sig
+        self.prev_meta = dict(meta or {}) if meta else None
+        raw_lat = getattr(observation, "lattice", None)
+        self.prev_lattice = raw_lat.copy() if hasattr(raw_lat, "copy") else raw_lat
         self.last_action_id = chosen_id
         self.last_action_params = chosen_params
         self.last_execution = plan_exec
@@ -431,6 +478,8 @@ class AutonomousEpistemicEngine:
         self.planner.reset_episode(retain_knowledge=bool(retain_dyn))
         self.prev_facts = None
         self.prev_sig = None
+        self.prev_meta = None
+        self.prev_lattice = None
         self.last_action_id = None
         self.last_action_params = None
         self.last_execution = None
@@ -451,6 +500,8 @@ class AutonomousEpistemicEngine:
         self.planner.reset_episode(retain_knowledge=bool(keep))
         self.prev_facts = None
         self.prev_sig = None
+        self.prev_meta = None
+        self.prev_lattice = None
         self.last_action_id = None
         self.last_action_params = None
         self.last_execution = None

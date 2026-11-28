@@ -271,6 +271,7 @@ class SymbolicTransitionRule:
     param_pattern: dict[str, Any] = field(default_factory=dict)
     preconditions: dict[str, Any] = field(default_factory=dict)
     effects: dict[str, Any] = field(default_factory=dict)  # key -> desired/observed value
+    delta_effects: dict[str, float] = field(default_factory=dict)  # key -> numeric delta
     occurrences: int = 1
     contradictions: int = 0
 
@@ -288,7 +289,7 @@ class SymbolicTransitionRule:
         return True
 
     def apply_to_facts(self, facts: Mapping[str, Any]) -> dict[str, Any] | None:
-        if not self.matches(facts) or not self.effects:
+        if not self.matches(facts) or (not self.effects and not self.delta_effects):
             return None
         out = dict(facts)
         changed = False
@@ -300,13 +301,22 @@ class SymbolicTransitionRule:
             elif out.get(k) != val:
                 out[k] = val
                 changed = True
+        for k, dv in self.delta_effects.items():
+            cur_v = out.get(k)
+            if isinstance(cur_v, (int, float)) and not isinstance(cur_v, bool) and abs(dv) > 1e-9:
+                nxt_v = round(float(cur_v) + float(dv), 4)
+                if isinstance(cur_v, int) and abs(dv - round(dv)) < 1e-6:
+                    out[k] = int(round(nxt_v))
+                else:
+                    out[k] = nxt_v
+                changed = True
         return out if changed else None
 
     def to_learned_rule_node(self) -> LearnedRuleNode:
         return LearnedRuleNode(
             id=f"learned_rule_{self.rule_id}",
             condition=f"action={self.action_id}&pre={self.preconditions}",
-            prediction=f"effects={self.effects}",
+            prediction=f"effects={self.effects}&delta={self.delta_effects}",
             confidence=self.confidence,
             source_error_count=self.occurrences,
             domain="universal_symbolic_planner",
@@ -317,6 +327,7 @@ class SymbolicTransitionRule:
                 "param_pattern": dict(self.param_pattern),
                 "preconditions": dict(self.preconditions),
                 "effects": dict(self.effects),
+                "delta_effects": dict(self.delta_effects),
                 "occurrences": self.occurrences,
                 "contradictions": self.contradictions,
             },
@@ -330,12 +341,19 @@ class SymbolicTransitionRule:
         rule_id = str(props.get("rule_id") or "").strip()
         if not rule_id or "action_id" not in props:
             return None
+        raw_deltas = props.get("delta_effects") or {}
+        delta_effects = (
+            {str(k): float(v) for k, v in raw_deltas.items()}
+            if isinstance(raw_deltas, Mapping)
+            else {}
+        )
         return cls(
             rule_id=rule_id,
             action_id=props["action_id"],
             param_pattern=dict(props.get("param_pattern") or {}),
             preconditions=dict(props.get("preconditions") or {}),
             effects=dict(props.get("effects") or {}),
+            delta_effects=delta_effects,
             occurrences=int(props.get("occurrences", 1)),
             contradictions=int(props.get("contradictions", 0)),
         )
@@ -493,6 +511,30 @@ class UniversalSymbolicPlanner:
         self.conflict_level: float = 0.0
         self.replan_count: int = 0
         self._pending_expected_effects: dict[str, Any] = {}
+        # Empirically calibrated domain-blind kinematics, affordances & constraints
+        self._motion_vectors: dict[tuple[str | int, str], tuple[int, int]] = {}
+        self._metric_vectors: dict[tuple[str | int, str], tuple[float, float]] = {}
+        self._non_motion_actions: set[tuple[str | int, str]] = set()
+        self._zero_motion_trials: dict[tuple[str | int, str], int] = {}
+        self._coupled_features: set[int] = set()
+        self._fatal_features: set[int] = set()
+        self._terminal_success_features: set[int] = set()
+        self._fatal_shapes: set[tuple[int, int]] = set()
+        self._terminal_success_shapes: set[tuple[int, int]] = set()
+        self._fatal_positions: set[tuple[int, int]] = set()
+        self._probed_entity_actions: dict[
+            tuple[tuple[int, int], int], set[tuple[str | int, str]]
+        ] = {}
+        self._probed_feature_actions: dict[int, set[tuple[str | int, str]]] = {}
+        self._entity_probe_done: set[tuple[tuple[int, int], int]] = set()
+        self._step_blocked_targets: set[tuple[tuple[int, int], int]] = set()
+        self._dir_blocked_targets: set[tuple[tuple[int, int], int, tuple[int, int]]] = set()
+        self._coupled_unsolvable: set[tuple[int, int, int, int, tuple[int, int]]] = set()
+        self._separated_features: set[int] = set()
+        self._last_sep_count: int | None = None
+        self._last_non_ego_sig: tuple[Any, ...] | None = None
+        self._metric_step_blocked: dict[tuple[float, float], set[tuple[str | int, str]]] = {}
+        self._synced_op_versions: dict[tuple[int, str], str] = {}
 
     @staticmethod
     def _resolve_graph_workspace(workspace: Any | None) -> Any | None:
@@ -583,11 +625,61 @@ class UniversalSymbolicPlanner:
             for p_sig, out in self.transition_graph.items()
             for (aid, pk), edge in out.items()
         ]
-        for p_sig, aid, pk, edge in edge_items[-256:]:
+        for p_sig, aid, pk, edge in edge_items[-64:]:
             bn = self._edge_to_belief_node(p_sig, aid, pk, edge)
             ops.append(
                 TransactionOperation(
                     op=TransactionOp.UPSERT_NODE, node_id=bn.id, node_data=bn.model_dump()
+                )
+            )
+        for ff in sorted(self._fatal_features):
+            cn = ConstraintNode(
+                id=f"mem_fatal_feat_{ff}",
+                name="fatal_feature_constraint",
+                constraint_type="fatal_feature",
+                target=str(ff),
+                enforcement="HARD",
+                properties={"feature": int(ff)},
+                tags=["universal_memory", "fatal_feature"],
+            )
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=cn.id, node_data=cn.model_dump()
+                )
+            )
+        if (
+            self._motion_vectors
+            or self._metric_vectors
+            or self._coupled_features
+            or self._terminal_success_features
+        ):
+            kin_node = BeliefNode(
+                id="mem_kinematic_priors",
+                claim="Empirically calibrated domain-blind motion and affordance priors",
+                belief_type="kinematic_priors",
+                epistemic_confidence=0.95,
+                properties={
+                    "motion_vectors": [
+                        [aid, pk, dr, dc] for (aid, pk), (dr, dc) in self._motion_vectors.items()
+                    ],
+                    "metric_vectors": [
+                        [aid, pk, dx, dy] for (aid, pk), (dx, dy) in self._metric_vectors.items()
+                    ],
+                    "non_motion_actions": [[aid, pk] for aid, pk in self._non_motion_actions],
+                    "coupled_features": sorted(self._coupled_features),
+                    "terminal_success_features": sorted(self._terminal_success_features),
+                    "fatal_shapes": [list(s) for s in sorted(self._fatal_shapes)],
+                    "terminal_success_shapes": [
+                        list(s) for s in sorted(self._terminal_success_shapes)
+                    ],
+                },
+                tags=["universal_memory", "kinematic_priors"],
+            )
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=kin_node.id,
+                    node_data=kin_node.model_dump(),
                 )
             )
         return ops
@@ -633,6 +725,24 @@ class UniversalSymbolicPlanner:
             ops.extend(self.to_transaction_operations())
         if not ops:
             return 0
+        ws_key = id(target_ws)
+        dirty_ops: list[TransactionOperation] = []
+        pending_versions: dict[str, str] = {}
+        for op in ops:
+            nid = str(op.node_id or "")
+            ver_sig = hashlib.blake2b(
+                json.dumps(op.node_data, sort_keys=True, separators=(",", ":"), default=str).encode(
+                    "utf-8"
+                ),
+                digest_size=8,
+            ).hexdigest()
+            if self._synced_op_versions.get((ws_key, nid)) == ver_sig:
+                continue
+            dirty_ops.append(op)
+            pending_versions[nid] = ver_sig
+        if not dirty_ops:
+            return 0
+        ops = dirty_ops
         eff_tenant = (
             getattr(workspace, "tenant_id", None)
             or getattr(target_ws, "tenant_id", None)
@@ -656,7 +766,13 @@ class UniversalSymbolicPlanner:
             grant=grant,
             tenant_id=eff_tenant,
         )
-        return len(ops) if res.is_committed else 0
+        if res.is_committed:
+            for nid, ver_sig in pending_versions.items():
+                self._synced_op_versions[(ws_key, nid)] = ver_sig
+            if len(self._synced_op_versions) > 4096:
+                self._synced_op_versions.clear()
+            return len(ops)
+        return 0
 
     def hydrate_from_workspace(self, workspace: Any | None) -> int:
         """Load seeded actions, rules, skills, goals, and episodic/belief memory from workspace."""
@@ -709,12 +825,45 @@ class UniversalSymbolicPlanner:
                             if seq:
                                 self.failed_prefixes.add((bytes.fromhex(s_hex), seq))
                                 hydrated += 1
+                    elif node.constraint_type == "fatal_feature":
+                        props = node.properties or {}
+                        if "feature" in props:
+                            self._fatal_features.add(int(props["feature"]))
+                            hydrated += 1
                     elif node.id not in self.memory_constraints:
                         self.memory_constraints[node.id] = node
                         hydrated += 1
                 elif isinstance(node, BeliefNode):
                     if node.belief_type == "episodic_transition":
                         hydrated += self._hydrate_episodic_belief(node)
+                    elif node.belief_type == "kinematic_priors":
+                        props = node.properties or {}
+                        for row in props.get("motion_vectors") or ():
+                            if len(row) == 4:
+                                self._motion_vectors[(row[0], str(row[1]))] = (
+                                    int(row[2]),
+                                    int(row[3]),
+                                )
+                        for row in props.get("metric_vectors") or ():
+                            if len(row) == 4:
+                                self._metric_vectors[(row[0], str(row[1]))] = (
+                                    float(row[2]),
+                                    float(row[3]),
+                                )
+                        for row in props.get("non_motion_actions") or ():
+                            if len(row) == 2:
+                                self._non_motion_actions.add((row[0], str(row[1])))
+                        for f in props.get("coupled_features") or ():
+                            self._coupled_features.add(int(f))
+                        for f in props.get("terminal_success_features") or ():
+                            self._terminal_success_features.add(int(f))
+                        for row in props.get("fatal_shapes") or ():
+                            if len(row) == 2:
+                                self._fatal_shapes.add((int(row[0]), int(row[1])))
+                        for row in props.get("terminal_success_shapes") or ():
+                            if len(row) == 2:
+                                self._terminal_success_shapes.add((int(row[0]), int(row[1])))
+                        hydrated += 1
                     else:
                         if node.claim:
                             self.seeded_memories[node.id] = node.claim
@@ -1039,6 +1188,230 @@ class UniversalSymbolicPlanner:
         self._register_skill_node(skill, workspace=workspace)
         return skill
 
+    def _assimilate_empirical_dynamics(
+        self,
+        *,
+        prev_facts: Mapping[str, Any],
+        curr_facts: Mapping[str, Any],
+        action_id: str | int,
+        pkey: str,
+        changed_count: int,
+        is_failure: bool,
+        is_success: bool,
+        prev_metadata: Mapping[str, Any] | None = None,
+        curr_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Induce domain-blind motion vectors, coupled objects, and fatal/win features."""
+        b_key = (action_id, pkey)
+        p_er, p_ec = prev_facts.get("ego_r"), prev_facts.get("ego_c")
+        c_er, c_ec = curr_facts.get("ego_r"), curr_facts.get("ego_c")
+        moved_grid = False
+        dr_obs = 0
+        dc_obs = 0
+        if (
+            not is_failure
+            and not is_success
+            and isinstance(p_er, int)
+            and isinstance(p_ec, int)
+            and isinstance(c_er, int)
+            and isinstance(c_ec, int)
+        ):
+            dr_obs = c_er - p_er
+            dc_obs = c_ec - p_ec
+            if dr_obs != 0 or dc_obs != 0:
+                self._motion_vectors[b_key] = (int(dr_obs), int(dc_obs))
+                self._non_motion_actions.discard(b_key)
+                moved_grid = True
+
+        p_ax, p_ay = prev_facts.get("agent_x"), prev_facts.get("agent_y")
+        c_ax, c_ay = curr_facts.get("agent_x"), curr_facts.get("agent_y")
+        moved_metric = False
+        if (
+            not is_failure
+            and not is_success
+            and isinstance(p_ax, (int, float))
+            and isinstance(p_ay, (int, float))
+            and isinstance(c_ax, (int, float))
+            and isinstance(c_ay, (int, float))
+        ):
+            dx = round(float(c_ax) - float(p_ax), 3)
+            dy = round(float(c_ay) - float(p_ay), 3)
+            if abs(dx) > 1e-4 or abs(dy) > 1e-4:
+                self._metric_vectors[b_key] = (dx, dy)
+                self._non_motion_actions.discard(b_key)
+                moved_metric = True
+            elif changed_count == 0 and b_key in self._metric_vectors:
+                blocked_set = self._metric_step_blocked.setdefault(
+                    (round(float(p_ax), 2), round(float(p_ay), 2)), set()
+                )
+                blocked_set.add(b_key)
+
+        if (
+            not is_failure
+            and not is_success
+            and not moved_grid
+            and not moved_metric
+            and not pkey
+            and b_key not in self._motion_vectors
+        ):
+            # Classify as non-motion action if it changed world state without moving ego,
+            # or repeatedly produced zero ego displacement away from static boundary (-1).
+            adjacent_wall = any(prev_facts.get(f"nbr_{d}") == -1 for d in ("u", "d", "l", "r"))
+            if changed_count > 0:
+                self._non_motion_actions.add(b_key)
+            elif not adjacent_wall:
+                trials = self._zero_motion_trials.get(b_key, 0) + 1
+                self._zero_motion_trials[b_key] = trials
+                if trials >= 1:
+                    self._non_motion_actions.add(b_key)
+
+        # Empirical coupled displacement discovery: non-ego singleton shifts identically to ego
+        if moved_grid:
+            for fk, fv in prev_facts.items():
+                if not (fk.startswith("ent_") and fk.endswith("_r")):
+                    continue
+                mid = fk[4:-2]
+                if not mid.isdigit():
+                    continue
+                feat_id = int(mid)
+                p_fr, p_fc = fv, prev_facts.get(f"ent_{mid}_c")
+                c_fr, c_fc = curr_facts.get(fk), curr_facts.get(f"ent_{mid}_c")
+                if (
+                    isinstance(p_fr, int)
+                    and isinstance(p_fc, int)
+                    and isinstance(c_fr, int)
+                    and isinstance(c_fc, int)
+                ):
+                    if (
+                        (c_fr - p_fr) == dr_obs
+                        and (c_fc - p_fc) == dc_obs
+                        and p_er == (c_fr - dr_obs - dr_obs)
+                        and p_ec == (c_fc - dc_obs - dc_obs)
+                    ) or (
+                        (c_fr - p_fr) == dr_obs
+                        and (c_fc - p_fc) == dc_obs
+                        and isinstance(p_er, int)
+                        and isinstance(p_ec, int)
+                        and (p_er + dr_obs, p_ec + dc_obs) == (p_fr, p_fc)
+                    ):
+                        self._coupled_features.add(feat_id)
+
+        # Record action probe on adjacent entities in prev_perceptual_graph
+        prev_pg = (
+            prev_metadata.get("perceptual_graph") if isinstance(prev_metadata, Mapping) else None
+        )
+        curr_pg = (
+            curr_metadata.get("perceptual_graph") if isinstance(curr_metadata, Mapping) else None
+        )
+        non_ego_mutated = False
+        if isinstance(curr_pg, Mapping):
+            curr_non_ego = (
+                tuple(tuple(pt) for pt in (curr_pg.get("barriers") or ())),
+                tuple(
+                    (int(e.get("feat", -1)), tuple(e.get("pos", ())))
+                    for e in sorted(
+                        curr_pg.get("entities") or (),
+                        key=lambda x: (int(x.get("feat", -1)), tuple(x.get("pos", ()))),
+                    )
+                ),
+            )
+            if self._last_non_ego_sig is not None and curr_non_ego != self._last_non_ego_sig:
+                non_ego_mutated = True
+            self._last_non_ego_sig = curr_non_ego
+
+        if isinstance(prev_pg, Mapping) and isinstance(p_er, int) and isinstance(p_ec, int):
+            p_entities = prev_pg.get("entities") or ()
+            if not moved_grid and b_key in self._motion_vectors:
+                vr, vc = self._motion_vectors[b_key]
+                stepped_pos = (p_er + vr, p_ec + vc)
+                for ent in p_entities:
+                    ent_cells = {
+                        tuple(pt)
+                        for pt in (ent.get("cells") or (ent.get("pos", ()),))
+                        if len(pt) == 2
+                    }
+                    if stepped_pos in ent_cells:
+                        ef_b = int(ent["feat"])
+                        epos_b = tuple(ent.get("pos", stepped_pos))
+                        self._dir_blocked_targets.add((epos_b, ef_b, (vr, vc)))
+                        if all(
+                            (epos_b, ef_b, dvec) in self._dir_blocked_targets
+                            for dvec in set(self._motion_vectors.values())
+                        ):
+                            self._step_blocked_targets.add((epos_b, ef_b))
+            for ent in p_entities:
+                epos = tuple(ent.get("pos", ()))
+                ef = int(ent.get("feat", -1))
+                ent_cells = {tuple(pt) for pt in (ent.get("cells") or (epos,)) if len(pt) == 2}
+                if not ent.get("reachable") and ef >= 0:
+                    self._separated_features.add(ef)
+                if len(epos) != 2:
+                    continue
+                is_adj = any(abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells)
+                is_motion_act = b_key in self._motion_vectors
+                if is_motion_act:
+                    vr, vc = self._motion_vectors[b_key]
+                    if (p_er + vr, p_ec + vc) in ent_cells:
+                        self._probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
+                elif is_adj:
+                    self._probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
+                    if ef >= 0:
+                        self._probed_feature_actions.setdefault(ef, set()).add(b_key)
+                    if (not moved_grid) and non_ego_mutated:
+                        self._entity_probe_done.add((epos, ef))
+
+            # Terminal failure or terminal success feature & shape attribution
+            if is_failure or is_success:
+                vec = self._motion_vectors.get(b_key)
+                hit_pos: tuple[int, int] | None = None
+                if vec is not None:
+                    hit_pos = (p_er + vec[0], p_ec + vec[1])
+                elif moved_grid and isinstance(c_er, int) and isinstance(c_ec, int):
+                    hit_pos = (c_er, c_ec)
+                if hit_pos is not None:
+                    for ent in p_entities:
+                        ent_cells = {
+                            tuple(pt)
+                            for pt in (ent.get("cells") or (ent.get("pos", ()),))
+                            if len(pt) == 2
+                        }
+                        if hit_pos in ent_cells:
+                            ef = int(ent["feat"])
+                            sz = int(ent.get("size", 1))
+                            raw_shp = ent.get("shape")
+                            shp = (
+                                (int(raw_shp[0]), int(raw_shp[1]))
+                                if isinstance(raw_shp, (list, tuple)) and len(raw_shp) == 2
+                                else None
+                            )
+                            if is_failure:
+                                self._fatal_features.add(ef)
+                                self._fatal_positions.update(ent_cells)
+                                if sz >= 2 and shp is not None:
+                                    self._fatal_shapes.add(shp)
+                            elif is_success:
+                                self._terminal_success_features.add(ef)
+                                if sz >= 2 and shp is not None:
+                                    self._terminal_success_shapes.add(shp)
+
+        # Invalidate blocked target cache & stagnation when topological cut-set or non-ego state unlocks
+        c_sep = curr_facts.get("sep_count")
+        sep_unlocked = (
+            isinstance(c_sep, int)
+            and self._last_sep_count is not None
+            and c_sep < self._last_sep_count
+        )
+        if sep_unlocked or (non_ego_mutated and not moved_grid):
+            self._step_blocked_targets.clear()
+            self._dir_blocked_targets.clear()
+            self._probed_entity_actions = {
+                k: v for k, v in self._probed_entity_actions.items() if k in self._entity_probe_done
+            }
+            self.conflict_level = 0.0
+            self._steps_without_progress = 0
+        if isinstance(c_sep, int):
+            self._last_sep_count = c_sep
+
     def record_transition(
         self,
         *,
@@ -1052,6 +1425,8 @@ class UniversalSymbolicPlanner:
         goal_distance: float | None = None,
         is_failure: bool = False,
         is_success: bool = False,
+        prev_metadata: Mapping[str, Any] | None = None,
+        curr_metadata: Mapping[str, Any] | None = None,
         workspace: Any | None = None,
     ) -> ExperienceRecord:
         """Record an empirical transition outcome and run bottom-up rule + skill induction."""
@@ -1106,11 +1481,23 @@ class UniversalSymbolicPlanner:
 
         # Update domain-blind scalar progress bias per (action_id, param_key)
         b_key = (action_id, pkey)
+        self._assimilate_empirical_dynamics(
+            prev_facts=prev_facts,
+            curr_facts=curr_facts,
+            action_id=action_id,
+            pkey=pkey,
+            changed_count=changed_count,
+            is_failure=is_failure,
+            is_success=is_success,
+            prev_metadata=prev_metadata,
+            curr_metadata=curr_metadata,
+        )
         if is_failure:
             self._action_progress_bias[b_key] = -10.0
         elif changed_count == 0 and not is_success:
-            old_b = self._action_progress_bias.get(b_key, 0.0)
-            self._action_progress_bias[b_key] = min(old_b, -0.25)
+            if b_key not in self._motion_vectors and b_key not in self._metric_vectors:
+                old_b = self._action_progress_bias.get(b_key, 0.0)
+                self._action_progress_bias[b_key] = min(old_b, -0.25)
         elif g_dist < float("inf") and self._prev_goal_dist < float("inf"):
             delta = self._prev_goal_dist - g_dist
             old_b = self._action_progress_bias.get(b_key)
@@ -1344,8 +1731,13 @@ class UniversalSymbolicPlanner:
             ),
             reverse=True,
         )
+        has_pg = (
+            isinstance(observation.metadata, Mapping) and "perceptual_graph" in observation.metadata
+        )
         for skill in ranked:
             if skill.alpha_success <= skill.beta_failure:
+                continue
+            if has_pg and "win_macro" not in (skill.tags or ()):
                 continue
             seq = (skill.properties or {}).get("sequence")
             if not isinstance(seq, list) or not seq:
@@ -1368,7 +1760,9 @@ class UniversalSymbolicPlanner:
             nxt_pair = None
             if len(seq) >= 2 and isinstance(seq[1], dict) and "action_id" in seq[1]:
                 nxt_pair = (seq[1]["action_id"], seq[1].get("params"))
-            if self.is_prefix_failed(state_sig, aid0, prm0, next_step=nxt_pair):
+            if self.is_prefix_failed(
+                state_sig, aid0, prm0, next_step=nxt_pair
+            ) or self._is_fatal_step(observation, aid0, prm0):
                 continue
             steps = [
                 PlannedStep(
@@ -1677,10 +2071,38 @@ class UniversalSymbolicPlanner:
         ]
         global_attempts = sum(rec.attempts for rec in matching_recs)
         global_mutations = sum(rec.mutation_count + rec.success_count for rec in matching_recs)
-        first_try_bonus = 0.02 if global_attempts == 0 else 0.0
-        inert_penalty = 0.10 if (global_attempts >= 1 and global_mutations == 0) else 0.0
+        adj_feats = {
+            int(v)
+            for k, v in observation.facts.items()
+            if k.startswith("nbr_") and isinstance(v, int) and v > 0
+        }
+        b_key = (action_id, pkey)
+        unprobed_adj = any(
+            b_key not in self._probed_feature_actions.get(fv, set()) for fv in adj_feats
+        )
+        is_uncalibrated = (
+            not pkey
+            and b_key not in self._motion_vectors
+            and b_key not in self._metric_vectors
+            and b_key not in self._non_motion_actions
+        )
+        first_try_bonus = (
+            1.5
+            if is_uncalibrated
+            else (0.35 if unprobed_adj else (0.02 if global_attempts == 0 else 0.0))
+        )
+        inert_penalty = (
+            0.10
+            if (
+                not is_uncalibrated
+                and not unprobed_adj
+                and global_attempts >= 1
+                and global_mutations == 0
+            )
+            else 0.0
+        )
         progress_weight = max(0.0, 1.0 - self.conflict_level)
-        bias = self._action_progress_bias.get((action_id, pkey), 0.0)
+        bias = 0.0 if is_uncalibrated else self._action_progress_bias.get((action_id, pkey), 0.0)
         mem_prior = self._score_memory_prior(observation, action_id, params)
         return (
             0.65 * progress_weight * bias
@@ -1689,6 +2111,47 @@ class UniversalSymbolicPlanner:
             + first_try_bonus
             - inert_penalty
         )
+
+    def _is_fatal_step(
+        self,
+        observation: SymbolicObservation,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+    ) -> bool:
+        if not self._fatal_features and not self._fatal_positions and not self._fatal_shapes:
+            return False
+        pg = (
+            observation.metadata.get("perceptual_graph")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        if not isinstance(pg, Mapping):
+            return False
+        ego = pg.get("ego")
+        vec = self._motion_vectors.get((action_id, canonical_param_key(params)))
+        if not ego or vec is None:
+            return False
+        nxt = (int(ego[0]) + vec[0], int(ego[1]) + vec[1])
+        if nxt in self._fatal_positions:
+            return True
+        for ent in pg.get("entities") or ():
+            ef = int(ent.get("feat", -1))
+            sz = int(ent.get("size", 1))
+            raw_shp = ent.get("shape")
+            shp_hit = (
+                sz >= 2
+                and isinstance(raw_shp, (list, tuple))
+                and len(raw_shp) == 2
+                and (int(raw_shp[0]), int(raw_shp[1])) in self._fatal_shapes
+            )
+            if not (ef in self._fatal_features or shp_hit):
+                continue
+            ent_cells = {
+                tuple(pt) for pt in (ent.get("cells") or (ent.get("pos", ()),)) if len(pt) == 2
+            }
+            if nxt in ent_cells:
+                return True
+        return False
 
     def _plan_frontier_discovery(
         self,
@@ -1709,6 +2172,7 @@ class UniversalSymbolicPlanner:
             if (aid, canonical_param_key(prm)) not in edges0
             and not self.is_prefix_failed(start_sig, aid, prm)
             and not self._is_memory_blocked(observation.facts, aid)
+            and not self._is_fatal_step(observation, aid, prm)
         ]
         if untried:
             untried.sort(key=lambda item: (-round(item[0], 6), item[1]))
@@ -1770,6 +2234,549 @@ class UniversalSymbolicPlanner:
                 )
         return None
 
+    def _build_stream_execution(
+        self,
+        steps: list[PlannedStep],
+        *,
+        goal_id: str,
+        branch: str,
+        confidence: float,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution:
+        stream = compile_symbolic_plan_to_stream(steps, goal_id=goal_id)
+        if execute_in_vm:
+            execute_instruction_stream_sync(stream, workspace=workspace, services=services)
+        self.active_plan_queue = deque(steps[1:])
+        return PlannedExecution(
+            steps=steps,
+            goal_id=goal_id,
+            instruction_stream=stream,
+            branch=branch,
+            confidence=confidence,
+        )
+
+    def _plan_kinematic_detour(
+        self,
+        observation: SymbolicObservation,
+        pg: Mapping[str, Any],
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        ax = observation.facts.get("agent_x")
+        ay = observation.facts.get("agent_y")
+        if not isinstance(ax, (int, float)) or not isinstance(ay, (int, float)):
+            return None
+        metric_acts = [
+            (aid, self._param_registry.get(pk), vec)
+            for (aid, pk), vec in self._metric_vectors.items()
+            if aid in avail_set
+            and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
+        ]
+        if len(metric_acts) < 2:
+            return None
+        shape = pg.get("shape") or (10, 10)
+        H, W = int(shape[0]), int(shape[1])
+        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        entities = [
+            e
+            for e in (pg.get("entities") or ())
+            if int(e.get("feat", -1)) not in self._fatal_features
+        ]
+        targets = [e for e in entities if int(e.get("count", 0)) == 1 and e.get("reachable")]
+        if not targets:
+            targets = entities
+        if not targets:
+            return None
+        tr, tc = tuple(targets[0]["pos"])
+        gx, gy = float(tc) + 0.5, (float(H) - 0.5) - float(tr)
+        start = (round(float(ax), 2), round(float(ay), 2))
+        h0 = ((start[0] - gx) ** 2 + (start[1] - gy) ** 2) ** 0.5
+        pq: list[tuple[float, float, int, tuple[float, float], list[PlannedStep]]] = [
+            (h0, 0.0, 0, start, [])
+        ]
+        visited: set[tuple[float, float]] = {start}
+        best_path: list[PlannedStep] | None = None
+        best_h = h0
+        ctr = 0
+        expansions = 0
+        while pq and expansions < 420:
+            _, g_cost, _, (cx, cy), path = heapq.heappop(pq)
+            expansions += 1
+            cur_h = ((cx - gx) ** 2 + (cy - gy) ** 2) ** 0.5
+            if cur_h <= 0.7 and path:
+                best_path = path
+                break
+            if len(path) >= 28:
+                continue
+            blocked_here = self._metric_step_blocked.get((cx, cy), set())
+            for aid, prm, (dx, dy) in metric_acts:
+                pkey = canonical_param_key(prm)
+                if (aid, pkey) in blocked_here:
+                    continue
+                nx = round(cx + dx, 2)
+                ny = round(cy + dy, 2)
+                if not (0.5 <= nx <= float(W) - 0.5 and 0.5 <= ny <= float(H) - 0.5):
+                    continue
+                rr = max(0, min(H - 1, int(round((float(H) - 0.5) - ny))))
+                cc = max(0, min(W - 1, int(round(nx - 0.5))))
+                if (rr, cc) in obstacles:
+                    continue
+                nkey = (nx, ny)
+                if nkey in visited:
+                    continue
+                visited.add(nkey)
+                nh = ((nx - gx) ** 2 + (ny - gy) ** 2) ** 0.5
+                step = PlannedStep(action_id=aid, params=prm, rule_id="kinematic_detour")
+                nxt_path = [*path, step]
+                if nh < best_h - 1e-4:
+                    best_h = nh
+                    best_path = nxt_path
+                ctr += 1
+                step_cost = max(0.1, (dx * dx + dy * dy) ** 0.5)
+                heapq.heappush(
+                    pq, (g_cost + step_cost + nh, g_cost + step_cost, ctr, nkey, nxt_path)
+                )
+        if not best_path:
+            return None
+        return self._build_stream_execution(
+            best_path,
+            goal_id="kinematic_detour",
+            branch="kinematic_detour_plan",
+            confidence=0.85,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+
+    def _plan_coupled_transfer(
+        self,
+        pg: Mapping[str, Any],
+        move_acts: list[tuple[str | int, dict[str, Any] | None, tuple[int, int]]],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        if not self._coupled_features or not move_acts:
+            return None
+        ego = pg.get("ego")
+        shape = pg.get("shape")
+        if not ego or not shape:
+            return None
+        H, W = int(shape[0]), int(shape[1])
+        er0, ec0 = int(ego[0]), int(ego[1])
+        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        entities = list(pg.get("entities") or ())
+        movable = [
+            e
+            for e in entities
+            if int(e.get("feat", -1)) in self._coupled_features and e.get("reachable")
+        ]
+        if not movable:
+            return None
+        m_ent = movable[0]
+        m_feat = int(m_ent["feat"])
+        br0, bc0 = int(m_ent["pos"][0]), int(m_ent["pos"][1])
+        targets = [
+            e
+            for e in entities
+            if int(e.get("feat", -1)) != m_feat
+            and int(e.get("feat", -1)) not in self._fatal_features
+            and int(e.get("count", 0)) == 1
+            and e.get("reachable")
+        ]
+        if not targets:
+            return None
+        targets.sort(
+            key=lambda e: (
+                0 if int(e.get("feat", -1)) in self._terminal_success_features else 1,
+                abs(int(e["pos"][0]) - br0) + abs(int(e["pos"][1]) - bc0),
+            )
+        )
+        tpos = (int(targets[0]["pos"][0]), int(targets[0]["pos"][1]))
+        fatal_static = {
+            tuple(e["pos"]) for e in entities if int(e.get("feat", -1)) in self._fatal_features
+        } | self._fatal_positions
+
+        start = (br0, bc0, er0, ec0)
+        cache_key = (br0, bc0, er0, ec0, tpos)
+        if cache_key in self._coupled_unsolvable:
+            return None
+        h0 = abs(br0 - tpos[0]) + abs(bc0 - tpos[1])
+        pq: list[tuple[int, int, int, tuple[int, int, int, int], list[PlannedStep]]] = [
+            (h0, 0, 0, start, [])
+        ]
+        seen: set[tuple[int, int, int, int]] = {start}
+        ctr = 0
+        expansions = 0
+        while pq and expansions < 650:
+            _, g_cost, _, (br, bc, ar, ac), path = heapq.heappop(pq)
+            expansions += 1
+            if (br, bc) == tpos and path:
+                return self._build_stream_execution(
+                    path,
+                    goal_id="coupled_transfer",
+                    branch="coupled_transfer_plan",
+                    confidence=0.9,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
+                )
+            if len(path) >= 32:
+                continue
+            for aid, prm, (dr, dc) in move_acts:
+                nar, nac = ar + dr, ac + dc
+                if not (0 <= nar < H and 0 <= nac < W):
+                    continue
+                if (nar, nac) in obstacles or (nar, nac) in fatal_static:
+                    continue
+                if (nar, nac) == (br, bc):
+                    nbr, nbc = br + dr, bc + dc
+                    if not (0 <= nbr < H and 0 <= nbc < W):
+                        continue
+                    if (nbr, nbc) in obstacles or (nbr, nbc) in fatal_static:
+                        continue
+                    # Prune corner-locked displaced box states early unless at target
+                    if (nbr, nbc) != tpos:
+                        v_blk = (nbr - 1, nbc) in obstacles or (nbr + 1, nbc) in obstacles
+                        h_blk = (nbr, nbc - 1) in obstacles or (nbr, nbc + 1) in obstacles
+                        if v_blk and h_blk:
+                            continue
+                    nxt = (nbr, nbc, nar, nac)
+                else:
+                    nxt = (br, bc, nar, nac)
+                if nxt not in seen:
+                    seen.add(nxt)
+                    ctr += 1
+                    h_b = abs(nxt[0] - tpos[0]) + abs(nxt[1] - tpos[1])
+                    h_a = abs(nxt[2] - nxt[0]) + abs(nxt[3] - nxt[1])
+                    heapq.heappush(
+                        pq,
+                        (
+                            g_cost + 1 + 2 * h_b + (1 if h_a > 2 else 0),
+                            g_cost + 1,
+                            ctr,
+                            nxt,
+                            [*path, PlannedStep(action_id=aid, params=prm, rule_id="coupled_step")],
+                        ),
+                    )
+        self._coupled_unsolvable.add(cache_key)
+        return None
+
+    def _plan_entity_pursuit(
+        self,
+        observation: SymbolicObservation,
+        pg: Mapping[str, Any],
+        avail_set: set[str | int],
+        move_acts: list[tuple[str | int, dict[str, Any] | None, tuple[int, int]]],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        ego = pg.get("ego")
+        shape = pg.get("shape")
+        if not ego or not shape or not move_acts:
+            return None
+        H, W = int(shape[0]), int(shape[1])
+        mr, mc = int(ego[0]), int(ego[1])
+        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        entities = list(pg.get("entities") or ())
+        non_motion = [
+            (aid, self._param_registry.get(pk))
+            for (aid, pk) in sorted(self._non_motion_actions, key=lambda x: str(x[0]))
+            if aid in avail_set
+            and not self._is_memory_blocked(observation.facts, aid)
+            and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
+        ]
+
+        # 1. If already 4-adjacent to an un-probed reachable entity, test calibrated non-motion actions first
+        sep_count = int(observation.facts.get("sep_count", 0) or 0)
+        adj_entities = [
+            e
+            for e in entities
+            if int(e.get("feat", -1)) not in self._fatal_features
+            and abs(int(e["pos"][0]) - mr) + abs(int(e["pos"][1]) - mc) == 1
+        ]
+        adj_entities.sort(
+            key=lambda e: (
+                0 if int(e.get("feat", -1)) in self._terminal_success_features else 1,
+                0 if (sep_count > 0 and e.get("paired")) else 1,
+                0 if int(e.get("count", 0)) == 1 else 1,
+            )
+        )
+        for ent in adj_entities:
+            epos = (int(ent["pos"][0]), int(ent["pos"][1]))
+            ef = int(ent["feat"])
+            if (epos, ef) in self._entity_probe_done:
+                continue
+            probed = self._probed_entity_actions.get((epos, ef), set())
+            for nm_aid, nm_prm in non_motion:
+                nm_key = (nm_aid, canonical_param_key(nm_prm))
+                if nm_key not in probed:
+                    step = PlannedStep(action_id=nm_aid, params=nm_prm, rule_id="probe_entity_adj")
+                    return self._build_stream_execution(
+                        [step],
+                        goal_id="entity_probe",
+                        branch="epistemic_entity_probe",
+                        confidence=0.75,
+                        workspace=workspace,
+                        services=services,
+                        execute_in_vm=execute_in_vm,
+                    )
+
+        # 2. Rank reachable candidate target entities cleanly by Spelke priors + novelty
+        def _ent_cells(ent_obj: Mapping[str, Any]) -> set[tuple[int, int]]:
+            return {
+                (int(pt[0]), int(pt[1]))
+                for pt in (ent_obj.get("cells") or (ent_obj.get("pos", ()),))
+                if len(pt) == 2
+            }
+
+        def _is_fatal_ent(ent_obj: Mapping[str, Any]) -> bool:
+            ef_e = int(ent_obj.get("feat", -1))
+            sz_e = int(ent_obj.get("size", 1))
+            raw_shp = ent_obj.get("shape")
+            shp_hit = (
+                sz_e >= 2
+                and isinstance(raw_shp, (list, tuple))
+                and len(raw_shp) == 2
+                and (int(raw_shp[0]), int(raw_shp[1])) in self._fatal_shapes
+            )
+            return ef_e in self._fatal_features or shp_hit
+
+        def _is_success_ent(ent_obj: Mapping[str, Any]) -> bool:
+            ef_e = int(ent_obj.get("feat", -1))
+            sz_e = int(ent_obj.get("size", 1))
+            raw_shp = ent_obj.get("shape")
+            shp_hit = (
+                sz_e >= 2
+                and isinstance(raw_shp, (list, tuple))
+                and len(raw_shp) == 2
+                and (int(raw_shp[0]), int(raw_shp[1])) in self._terminal_success_shapes
+            )
+            return ef_e in self._terminal_success_features or shp_hit
+
+        fatal_cells: set[tuple[int, int]] = set(self._fatal_positions)
+        for e in entities:
+            if _is_fatal_ent(e):
+                fatal_cells.update(_ent_cells(e))
+        has_locked_or_sep = sep_count > 0 or bool(self._step_blocked_targets)
+        candidates: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
+        for ent in entities:
+            ef = int(ent.get("feat", -1))
+            if not ent.get("reachable") and ef >= 0:
+                self._separated_features.add(ef)
+            if _is_fatal_ent(ent) or not ent.get("reachable"):
+                continue
+            epos = (int(ent["pos"][0]), int(ent["pos"][1]))
+            ent_c = _ent_cells(ent)
+            if epos in self._fatal_positions or (ent_c and ent_c.issubset(self._fatal_positions)):
+                continue
+            step_blocked = (epos, ef) in self._step_blocked_targets
+            probed = self._probed_entity_actions.get((epos, ef), set())
+            unprobed_nm = (epos, ef) not in self._entity_probe_done and any(
+                (nm_aid, canonical_param_key(nm_prm)) not in probed for nm_aid, nm_prm in non_motion
+            )
+            already_stepped = any(
+                (aid, canonical_param_key(prm)) in probed for aid, prm, _ in move_acts
+            )
+            is_goal = _is_success_ent(ent)
+            if step_blocked and not unprobed_nm:
+                continue
+            if already_stepped and not unprobed_nm and not is_goal:
+                continue
+            if ef in self._coupled_features and any(
+                int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
+                for o in entities
+            ):
+                continue
+            is_goal_pri = 0 if is_goal else 1
+            unlocked_pri = 0 if ef in self._separated_features else 1
+            paired_pri = 0 if (has_locked_or_sep and ent.get("paired")) else 1
+            singleton_pri = 0 if int(ent.get("count", 0)) == 1 else 1
+            fresh_pri = 0 if not step_blocked else 1
+            gd = int(ent.get("geo_dist") if ent.get("geo_dist") is not None else 999)
+            candidates.append(
+                ((is_goal_pri, unlocked_pri, paired_pri, singleton_pri, fresh_pri, gd), ent)
+            )
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        other_non_win = set(fatal_cells)
+
+        for _, ent in candidates:
+            tpos = (int(ent["pos"][0]), int(ent["pos"][1]))
+            target_cells = _ent_cells(ent) or {tpos}
+            ef = int(ent["feat"])
+            adj_only = (tpos, ef) in self._step_blocked_targets
+            other_entities: set[tuple[int, int]] = set()
+            for e in entities:
+                if tuple(e["pos"]) != tpos:
+                    other_entities.update(_ent_cells(e))
+            pq: list[tuple[int, int, tuple[int, int], list[PlannedStep]]] = [(0, 0, (mr, mc), [])]
+            best_cost: dict[tuple[int, int], int] = {(mr, mc): 0}
+            found: list[PlannedStep] | None = None
+            ctr = 0
+            while pq and len(best_cost) < 600:
+                cost, _, (cr, cc), path = heapq.heappop(pq)
+                if (
+                    adj_only
+                    and any(abs(cr - tr) + abs(cc - tc) == 1 for tr, tc in target_cells)
+                    and path
+                ):
+                    found = path
+                    break
+                if not adj_only and (cr, cc) in target_cells and path:
+                    found = path
+                    break
+                for aid, prm, (dr, dc) in move_acts:
+                    nr, nc = cr + dr, cc + dc
+                    if not (0 <= nr < H and 0 <= nc < W):
+                        continue
+                    nxt = (nr, nc)
+                    if nxt in obstacles or nxt in fatal_cells or nxt in other_non_win:
+                        continue
+                    if nxt not in target_cells and nxt in other_entities:
+                        continue
+                    if not path and (
+                        self.is_prefix_failed(observation.resolved_signature(), aid, prm)
+                        or self._is_fatal_step(observation, aid, prm)
+                    ):
+                        if nxt in target_cells:
+                            self._dir_blocked_targets.add((tpos, ef, (dr, dc)))
+                        continue
+                    step_penalty = 1
+                    if nxt in target_cells:
+                        if (tpos, ef, (dr, dc)) in self._dir_blocked_targets:
+                            continue
+                        far = (tpos[0] + dr, tpos[1] + dc)
+                        far2 = (far[0] + dr, far[1] + dc)
+                        if far in obstacles:
+                            step_penalty = 80
+                        elif far2 in obstacles or (
+                            ((far[0] - 1, far[1]) in obstacles or (far[0] + 1, far[1]) in obstacles)
+                            and (
+                                (far[0], far[1] - 1) in obstacles
+                                or (far[0], far[1] + 1) in obstacles
+                            )
+                        ):
+                            step_penalty = 60
+                    new_cost = cost + step_penalty
+                    if new_cost < best_cost.get(nxt, 10**9):
+                        best_cost[nxt] = new_cost
+                        ctr += 1
+                        heapq.heappush(
+                            pq,
+                            (
+                                new_cost,
+                                ctr,
+                                nxt,
+                                [
+                                    *path,
+                                    PlannedStep(action_id=aid, params=prm, rule_id="pursuit_hop"),
+                                ],
+                            ),
+                        )
+            if found:
+                return self._build_stream_execution(
+                    found,
+                    goal_id=f"target_feat_{ef}",
+                    branch="topological_pursuit",
+                    confidence=0.82,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
+                )
+            elif not adj_only and abs(mr - tpos[0]) + abs(mc - tpos[1]) == 1:
+                self._step_blocked_targets.add((tpos, ef))
+        return None
+
+    def _plan_perceptual_topology(
+        self,
+        observation: SymbolicObservation,
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        pg = (
+            observation.metadata.get("perceptual_graph")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        if not isinstance(pg, Mapping):
+            return None
+
+        # Stage 0: Calibrate un-probed zero-parameter actions safely before topological pathing
+        zero_param_bindings = {aid for aid, prm in observation.candidate_bindings if prm is None}
+        has_point_bindings = any(prm is not None for _, prm in observation.candidate_bindings)
+        uncalibrated_zero = [
+            aid
+            for aid in sorted(avail_set, key=str)
+            if (not observation.candidate_bindings or aid in zero_param_bindings)
+            and (aid, "") not in self._motion_vectors
+            and (aid, "") not in self._metric_vectors
+            and (aid, "") not in self._non_motion_actions
+            and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
+        ]
+        if uncalibrated_zero and len(self.episode_trajectory) < 10:
+            return None
+
+        if pg.get("continuous"):
+            detour = self._plan_kinematic_detour(
+                observation,
+                pg,
+                avail_set,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if detour is not None:
+                return detour
+
+        move_acts = [
+            (aid, self._param_registry.get(pk), vec)
+            for (aid, pk), vec in sorted(self._motion_vectors.items(), key=lambda x: str(x[0]))
+            if aid in avail_set
+        ]
+        if not move_acts:
+            return None
+
+        coupled_exec = self._plan_coupled_transfer(
+            pg,
+            move_acts,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if coupled_exec is not None:
+            return coupled_exec
+
+        pursuit_exec = self._plan_entity_pursuit(
+            observation,
+            pg,
+            avail_set,
+            move_acts,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if pursuit_exec is not None:
+            return pursuit_exec
+
+        # Allow untried point-bindings (e.g., parameterized actuation) if entity pursuit exhausted
+        if has_point_bindings:
+            return None
+        return None
+
     def _finalize_execution(self, execution: PlannedExecution) -> PlannedExecution:
         if execution.steps:
             self._pending_expected_effects = dict(execution.steps[0].expected_effects)
@@ -1795,8 +2802,10 @@ class UniversalSymbolicPlanner:
         # 0. Continue remaining validated steps of an active multi-step skill/plan
         if self.active_plan_queue:
             nxt = self.active_plan_queue[0]
-            if nxt.action_id in avail_set and not self.is_prefix_failed(
-                state_sig, nxt.action_id, nxt.params
+            if (
+                nxt.action_id in avail_set
+                and not self.is_prefix_failed(state_sig, nxt.action_id, nxt.params)
+                and not self._is_fatal_step(observation, nxt.action_id, nxt.params)
             ):
                 queued_steps = list(self.active_plan_queue)
                 self.active_plan_queue.popleft()
@@ -1846,6 +2855,17 @@ class UniversalSymbolicPlanner:
         if subgoal_exec is not None:
             return self._finalize_execution(subgoal_exec)
 
+        # 2c. Domain-blind topological & empirical kinematic search
+        topo_exec = self._plan_perceptual_topology(
+            observation,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if topo_exec is not None:
+            return self._finalize_execution(topo_exec)
+
         # 3. Domain-blind candidate pool for exploration & frontier discovery
         candidates: list[tuple[str | int, dict[str, Any] | None]] = []
         if observation.candidate_bindings:
@@ -1872,14 +2892,12 @@ class UniversalSymbolicPlanner:
                 self.is_dead_end(state_sig, aid, prm)
                 or self.is_prefix_failed(state_sig, aid, prm)
                 or self._is_memory_blocked(observation.facts, aid)
+                or self._is_fatal_step(observation, aid, prm)
             ):
                 continue
             pkey = canonical_param_key(prm)
             known_edge = edges_here.get((aid, pkey))
             mutates = 0 if (known_edge is not None and known_edge.changed_count == 0) else 1
-            not_reversal = (
-                0 if (known_edge is not None and known_edge.next_sig == prev_traj_sig) else 1
-            )
             not_reversal = (
                 0 if (known_edge is not None and known_edge.next_sig == prev_traj_sig) else 1
             )
@@ -1933,6 +2951,16 @@ class UniversalSymbolicPlanner:
         self._steps_without_progress = 0
         self.conflict_level = 0.0
         self._pending_expected_effects.clear()
+        self._fatal_positions.clear()
+        self._probed_entity_actions.clear()
+        self._entity_probe_done.clear()
+        self._step_blocked_targets.clear()
+        self._dir_blocked_targets.clear()
+        self._coupled_unsolvable.clear()
+        self._separated_features.clear()
+        self._last_sep_count = None
+        self._last_non_ego_sig = None
+        self._metric_step_blocked.clear()
         if not retain_knowledge:
             self.rules.clear()
             self.consolidated_skills.clear()
@@ -1942,3 +2970,13 @@ class UniversalSymbolicPlanner:
             self.transition_graph.clear()
             self.failed_prefixes.clear()
             self.replan_count = 0
+            self._motion_vectors.clear()
+            self._metric_vectors.clear()
+            self._non_motion_actions.clear()
+            self._zero_motion_trials.clear()
+            self._coupled_features.clear()
+            self._fatal_features.clear()
+            self._terminal_success_features.clear()
+            self._fatal_shapes.clear()
+            self._terminal_success_shapes.clear()
+            self._probed_feature_actions.clear()

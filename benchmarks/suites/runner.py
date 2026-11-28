@@ -90,6 +90,28 @@ def _is_exploration_death(
     grid = getattr(pre_obs, "visual_lattice", None)
     if grid is None:
         grid = getattr(pre_obs, "grid", None)
+    if grid is None:
+        grid = getattr(pre_obs, "lattice", None)
+    planner = getattr(engine, "planner", None)
+    theory = getattr(engine, "symbolic_theory", None)
+    if planner is not None and grid is not None:
+        pg = (getattr(pre_obs, "metadata", None) or {}).get("perceptual_graph", {})
+        ego = pg.get("ego")
+        vec = getattr(planner, "_motion_vectors", {}).get((action, ""))
+        if ego is not None and vec is not None:
+            nr, nc = int(ego[0]) + int(vec[0]), int(ego[1]) + int(vec[1])
+            H, W = len(grid), len(grid[0]) if len(grid) > 0 else 0
+            if 0 <= nr < H and 0 <= nc < W:
+                cell_feat = int(grid[nr][nc])
+                known_lethal = set(getattr(planner, "_fatal_features", set())) | set(
+                    getattr(theory, "lethal_features", set())
+                )
+                known_goal = set(getattr(planner, "_terminal_success_features", set())) | set(
+                    getattr(theory, "goal_features", set())
+                )
+                if cell_feat in known_lethal or cell_feat in known_goal:
+                    return False
+                return True
     action_dynamics = getattr(engine, "action_dynamics", None)
     avatar_pos = getattr(engine, "avatar_pos", None)
     hazard_tracker = getattr(engine, "hazard_tracker", None)
@@ -800,17 +822,18 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
     bg = int(vals[int(np.argmax(counts))])
     border_vals = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
     wall_val = Counter(int(v) for v in border_vals.tolist()).most_common(1)[0][0]
-    ignore_vals = {bg}
-    if wall_val != bg and int(np.sum(arr == wall_val)) > max(6, arr.shape[0]):
-        ignore_vals.add(wall_val)
+    has_wall = wall_val != bg and int(np.sum(arr == wall_val)) > max(6, arr.shape[0])
 
     H, W = arr.shape
     visited = np.zeros((H, W), dtype=bool)
-    comps: list[tuple[int, int, tuple[float, float]]] = []  # (feat, size, centroid)
+    comps: list[tuple[int, int, tuple[int, int], tuple[int, int], list[tuple[int, int]]]] = []
+    barrier_cells: set[tuple[int, int]] = set()
     for r in range(H):
         for c in range(W):
             v = int(arr[r, c])
-            if visited[r, c] or v in ignore_vals:
+            if has_wall and v == wall_val:
+                barrier_cells.add((r, c))
+            if visited[r, c] or v == bg or (has_wall and v == wall_val):
                 continue
             q: deque[tuple[int, int]] = deque([(r, c)])
             visited[r, c] = True
@@ -828,59 +851,162 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
                     ):
                         visited[nr, nc] = True
                         q.append((nr, nc))
-            mr = sum(p[0] for p in cells) / len(cells)
-            mc = sum(p[1] for p in cells) / len(cells)
-            comps.append((v, len(cells), (mr, mc)))
+            anc = cells[len(cells) // 2]
+            rs = [p[0] for p in cells]
+            cs = [p[1] for p in cells]
+            shape = (max(rs) - min(rs) + 1, max(cs) - min(cs) + 1)
+            comps.append((v, len(cells), anc, shape, cells))
 
-    feat_counts = Counter(f for f, _, _ in comps)
-    singletons: dict[int, tuple[float, float]] = {
-        f: cent for f, _, cent in comps if feat_counts[f] == 1
+    feat_counts = Counter(f for f, _, _, _, _ in comps)
+    singletons: dict[int, tuple[int, int]] = {
+        f: pos for f, _, pos, _, _ in comps if feat_counts[f] == 1
     }
-    prev_pos: dict[int, tuple[float, float]] = lifter_state.setdefault("prev_pos", {})
-    for f, pos in singletons.items():
-        if f in prev_pos and prev_pos[f] != pos:
-            lifter_state["mover"] = f
-            break
+    prev_pos: dict[int, tuple[int, int]] = lifter_state.setdefault("prev_pos", {})
+    locked_mover = lifter_state.get("mover")
+    mover = locked_mover
+    if mover is None:
+        for f, pos in singletons.items():
+            if f in prev_pos and prev_pos[f] != pos:
+                mover = f
+                lifter_state["mover"] = f
+                break
+    elif mover not in singletons and getattr(obs, "terminal", None) is None:
+        for f, pos in singletons.items():
+            if f in prev_pos and prev_pos[f] != pos:
+                mover = f
+                lifter_state["mover"] = f
+                break
     lifter_state["prev_pos"] = dict(singletons)
+    if mover is None and singletons:
+        if "agent_pos" in meta:
+            ap0 = np.asarray(meta["agent_pos"], dtype=float)
+            guess_r = int(np.clip(round(9.5 - float(ap0[1])), 0, H - 1))
+            guess_c = int(np.clip(round(float(ap0[0]) - 0.5), 0, W - 1))
+            mover = min(
+                singletons,
+                key=lambda f: abs(singletons[f][0] - guess_r) + abs(singletons[f][1] - guess_c),
+            )
+        else:
+            mover = min(singletons)
 
-    mover = lifter_state.get("mover")
-    if mover not in singletons and singletons:
-        mover = min(singletons)
-    goal_dist: float | None = None
-    if mover is not None and mover in singletons:
-        mr, mc = singletons[mover]
-        targets = [cent for f, _, cent in comps if f != mover]
-        if targets:
-            goal_dist = float(min(abs(mr - tr) + abs(mc - tc) for tr, tc in targets))
+    mover_pos: tuple[int, int] | None = singletons.get(mover) if mover is not None else None
+    # Domain-blind topological BFS on passable background cells from mover
+    bfs_dist: dict[tuple[int, int], int] = {}
+    if mover_pos is not None:
+        bfs_dist[mover_pos] = 0
+        bq: deque[tuple[int, int]] = deque([mover_pos])
+        while bq:
+            cr, cc = bq.popleft()
+            cd = bfs_dist[(cr, cc)]
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = cr + dr, cc + dc
+                if not (0 <= nr < H and 0 <= nc < W) or (nr, nc) in bfs_dist:
+                    continue
+                if (nr, nc) in barrier_cells:
+                    continue
+                if int(arr[nr, nc]) == bg:
+                    bfs_dist[(nr, nc)] = cd + 1
+                    bq.append((nr, nc))
+
+    entities_meta: list[dict[str, Any]] = []
+    reach_count = 0
+    sep_count = 0
+    for f, size, (er, ec), shape, cells in comps:
+        if f == mover:
+            continue
+        adj_dists = [
+            bfs_dist[(cr + dr, cc + dc)] + 1
+            for cr, cc in cells
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+            if (cr + dr, cc + dc) in bfs_dist
+        ]
+        reachable = bool(adj_dists)
+        gd = min(adj_dists) if adj_dists else None
+        if reachable:
+            reach_count += 1
+        else:
+            sep_count += 1
+        entities_meta.append(
+            {
+                "feat": int(f),
+                "pos": (int(er), int(ec)),
+                "size": int(size),
+                "shape": shape,
+                "cells": list(cells),
+                "count": int(feat_counts[f]),
+                "reachable": reachable,
+                "geo_dist": int(gd) if gd is not None else None,
+                "paired": feat_counts[f] == 2,
+            }
+        )
+
+    def _cell_tok(rr: int, cc: int) -> int:
+        if not (0 <= rr < H and 0 <= cc < W):
+            return -1
+        val = int(arr[rr, cc])
+        if has_wall and val == wall_val:
+            return -1
+        return 0 if val == bg else val
 
     facts: dict[str, Any] = {
         "state_hex": sig.hex()[:12],
         "distinct_features": len(feat_counts),
         "component_count": len(comps),
+        "reach_count": reach_count,
+        "sep_count": sep_count,
     }
+    if mover_pos is not None:
+        mr, mc = mover_pos
+        facts["ego_r"] = int(mr)
+        facts["ego_c"] = int(mc)
+        for lbl, (dr, dc) in (
+            ("u", (-1, 0)),
+            ("d", (1, 0)),
+            ("l", (0, -1)),
+            ("r", (0, 1)),
+        ):
+            facts[f"nbr_{lbl}"] = _cell_tok(mr + dr, mc + dc)
+            facts[f"nbr2_{lbl}"] = _cell_tok(mr + 2 * dr, mc + 2 * dc)
+
+    for f, pos in sorted(singletons.items())[:8]:
+        facts[f"ent_{f}_r"] = int(pos[0])
+        facts[f"ent_{f}_c"] = int(pos[1])
+
+    goal_dist: float | None = None
     if "agent_pos" in meta:
         ap = np.asarray(meta["agent_pos"], dtype=float)
-        facts["agent_x"] = round(float(ap[0]) * 2.0) / 2.0
-        facts["agent_y"] = round(float(ap[1]) * 2.0) / 2.0
+        facts["agent_x"] = round(float(ap[0]), 2)
+        facts["agent_y"] = round(float(ap[1]), 2)
         sig = canonical_state_signature(facts)
-        if mover is not None and mover in singletons:
-            targets_c = [cent for f, _, cent in comps if f != mover]
-            if targets_c:
-                tr, tc = targets_c[0]
-                gx, gy = tc + 0.5, 9.5 - tr
-                goal_dist = float(np.hypot(float(ap[0]) - gx, float(ap[1]) - gy))
-    for f, pos in sorted(singletons.items())[:8]:
-        facts[f"feat_{f}_r"] = int(round(pos[0]))
-        facts[f"feat_{f}_c"] = int(round(pos[1]))
+        reach_singletons = [e for e in entities_meta if e["count"] == 1 and e["reachable"]]
+        if reach_singletons:
+            tr, tc = reach_singletons[0]["pos"]
+            gd_val = float(reach_singletons[0]["geo_dist"])
+            gx, gy = float(tc) + 0.5, 9.5 - float(tr)
+            euclid = float(np.hypot(float(ap[0]) - gx, float(ap[1]) - gy))
+            # Geodesic path avoids obstacle local minima while preserving sub-cell metric near target
+            goal_dist = euclid if gd_val <= 2.0 else gd_val + (euclid % 1.0) * 0.25
 
     terminal = getattr(obs, "terminal", None)
+    perceptual_graph = {
+        "shape": (H, W),
+        "ego": mover_pos,
+        "mover_feat": mover,
+        "barriers": sorted(barrier_cells),
+        "entities": entities_meta,
+        "continuous": "agent_pos" in meta,
+    }
     return SymbolicObservation(
         facts=facts,
         available_actions=avail,
         goal_distance=goal_dist,
         state_signature=sig,
         context_id=str(getattr(obs, "context_id", "bench")),
-        metadata={**meta, **({"terminal": terminal} if terminal is not None else {})},
+        metadata={
+            **meta,
+            "perceptual_graph": perceptual_graph,
+            **({"terminal": terminal} if terminal is not None else {}),
+        },
     )
 
 

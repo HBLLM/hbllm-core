@@ -147,11 +147,12 @@ class ARCPerceptionAdapter:
                 cur_cents[o.feature] = o.centroid
 
         prev_cents = self._prev_centroids.get(context_id, {})
-        for feat, cent in cur_cents.items():
-            prev = prev_cents.get(feat)
-            if prev is not None and prev != cent:
-                self._mover_feature[context_id] = feat
-                break
+        if self._mover_feature.get(context_id) not in cur_cents:
+            for feat, cent in cur_cents.items():
+                prev = prev_cents.get(feat)
+                if prev is not None and prev != cent:
+                    self._mover_feature[context_id] = feat
+                    break
         if cur_cents:
             self._prev_centroids[context_id] = cur_cents
 
@@ -185,22 +186,145 @@ class ARCPerceptionAdapter:
         arr = np.asarray(grid, dtype=int)
         if arr.ndim == 3 and arr.shape[0] > 0:
             arr = arr[-1]
-        bg = _estimate_background(arr)
+        border_px = (
+            np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+            if arr.ndim == 2 and arr.shape[0] >= 3 and arr.shape[1] >= 3
+            else np.array([], dtype=int)
+        )
+        bg = 0
+        if border_px.size > 0:
+            b_val, b_cnt = Counter(int(v) for v in border_px.tolist()).most_common(1)[0]
+            non_b = arr[arr != b_val]
+            if b_cnt >= int(0.7 * border_px.size) and non_b.size > 0:
+                nv, nc = np.unique(non_b, return_counts=True)
+                bg = int(nv[int(np.argmax(nc))])
+            else:
+                vals_full, cnts_full = np.unique(arr, return_counts=True)
+                bg = int(vals_full[int(np.argmax(cnts_full))])
+        elif arr.size > 0:
+            vals_full, cnts_full = np.unique(arr, return_counts=True)
+            bg = int(vals_full[int(np.argmax(cnts_full))])
         objs = _extract_components(arr, bg)
         sig = grid_state_digest(arr)
         g_dist = self._estimate_goal_distance(arr, objs, context_id)
+
+        # Infer uniform cell-upscaling stride strictly from compact component dimensions
+        compact = [o for o in objs if o.size <= max(4, arr.size // 8)]
+        unit = 1
+        if compact:
+            unit_candidates = [
+                min(
+                    max(1, o.bounding_box[2] - o.bounding_box[0] + 1),
+                    max(1, o.bounding_box[3] - o.bounding_box[1] + 1),
+                )
+                for o in compact
+            ]
+            unit = max(1, min(unit_candidates))
+        off = unit // 2
+        low_arr = arr[off::unit, off::unit] if unit > 1 and arr.ndim == 2 else arr
+        lH, lW = low_arr.shape if low_arr.ndim == 2 else (0, 0)
+        wall_val = bg
+        if lH >= 3 and lW >= 3:
+            border = np.concatenate([low_arr[0, :], low_arr[-1, :], low_arr[:, 0], low_arr[:, -1]])
+            wall_val = Counter(int(v) for v in border.tolist()).most_common(1)[0][0]
+        has_wall = wall_val != bg and int(np.sum(low_arr == wall_val)) > max(6, lH)
+        if has_wall:
+            compact = [o for o in compact if o.feature != wall_val]
+            objs = [o for o in objs if o.feature != wall_val] or objs
 
         color_counts: dict[str, int] = {}
         for o in objs[:24]:
             key = f"feat_{o.feature}_count"
             color_counts[key] = color_counts.get(key, 0) + 1
 
+        singletons = [o for o in compact if color_counts.get(f"feat_{o.feature}_count", 0) == 1]
+        mover_feat = self._mover_feature.get(context_id)
+        mover_obj = next((o for o in singletons if o.feature == mover_feat), None)
+        if mover_obj is None and singletons:
+            mover_obj = singletons[0]
+
+        mr = int(mover_obj.bounding_box[0] // unit) if mover_obj is not None else None
+        mc = int(mover_obj.bounding_box[1] // unit) if mover_obj is not None else None
+        barrier_cells: set[tuple[int, int]] = set()
+        if has_wall and lH > 0 and lW > 0:
+            for r in range(lH):
+                for c in range(lW):
+                    if int(low_arr[r, c]) == wall_val:
+                        barrier_cells.add((r, c))
+
+        bfs_dist: dict[tuple[int, int], int] = {}
+        if mr is not None and mc is not None and 0 <= mr < lH and 0 <= mc < lW:
+            bfs_dist[(mr, mc)] = 0
+            bq: deque[tuple[int, int]] = deque([(mr, mc)])
+            while bq:
+                cr, cc = bq.popleft()
+                cd = bfs_dist[(cr, cc)]
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = cr + dr, cc + dc
+                    if not (0 <= nr < lH and 0 <= nc < lW) or (nr, nc) in bfs_dist:
+                        continue
+                    if (nr, nc) in barrier_cells:
+                        continue
+                    if int(low_arr[nr, nc]) == bg:
+                        bfs_dist[(nr, nc)] = cd + 1
+                        bq.append((nr, nc))
+
+        entities_meta: list[dict[str, Any]] = []
+        reach_count = 0
+        sep_count = 0
+        for o in compact[:24]:
+            if mover_obj is not None and o.feature == mover_obj.feature and o is mover_obj:
+                continue
+            er = int(o.bounding_box[0] // unit)
+            ec = int(o.bounding_box[1] // unit)
+            adj_dists = [
+                bfs_dist[(er + dr, ec + dc)] + 1
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                if (er + dr, ec + dc) in bfs_dist
+            ]
+            reachable = bool(adj_dists)
+            if reachable:
+                reach_count += 1
+            else:
+                sep_count += 1
+            cnt = color_counts.get(f"feat_{o.feature}_count", 1)
+            entities_meta.append(
+                {
+                    "feat": int(o.feature),
+                    "pos": (er, ec),
+                    "size": int(max(1, o.size // (unit * unit))),
+                    "count": int(cnt),
+                    "reachable": reachable,
+                    "geo_dist": min(adj_dists) if adj_dists else None,
+                    "paired": cnt == 2,
+                }
+            )
+
+        def _cell_tok(rr: int, cc: int) -> int:
+            if not (0 <= rr < lH and 0 <= cc < lW):
+                return -1
+            val = int(low_arr[rr, cc])
+            if has_wall and val == wall_val:
+                return -1
+            return 0 if val == bg else val
+
         facts: dict[str, Any] = {
             "state_hex": sig.hex()[:12],
             "entity_count": len(objs),
+            "reach_count": reach_count,
+            "sep_count": sep_count,
             "shape": f"{arr.shape[0]}x{arr.shape[1]}" if arr.ndim == 2 else str(arr.shape),
             **color_counts,
         }
+        if mr is not None and mc is not None:
+            facts["ego_r"] = mr
+            facts["ego_c"] = mc
+            for lbl, (dr, dc) in (("u", (-1, 0)), ("d", (1, 0)), ("l", (0, -1)), ("r", (0, 1))):
+                facts[f"nbr_{lbl}"] = _cell_tok(mr + dr, mc + dc)
+                facts[f"nbr2_{lbl}"] = _cell_tok(mr + 2 * dr, mc + 2 * dc)
+        for o in singletons[:8]:
+            facts[f"ent_{o.feature}_r"] = int(o.bounding_box[0] // unit)
+            facts[f"ent_{o.feature}_c"] = int(o.bounding_box[1] // unit)
         if objs:
             primary = objs[0]
             facts["smallest_feat"] = int(primary.feature)
@@ -219,6 +343,14 @@ class ARCPerceptionAdapter:
             else:
                 bindings.append((a, None))
 
+        perceptual_graph = {
+            "shape": (lH, lW),
+            "ego": (mr, mc) if mr is not None and mc is not None else None,
+            "mover_feat": mover_obj.feature if mover_obj is not None else None,
+            "barriers": sorted(barrier_cells),
+            "entities": entities_meta,
+            "continuous": False,
+        }
         return SymbolicObservation(
             facts=facts,
             available_actions=tuple(avail),
@@ -226,7 +358,7 @@ class ARCPerceptionAdapter:
             goal_distance=g_dist,
             state_signature=sig,
             context_id=context_id,
-            metadata=dict(metadata or {}),
+            metadata={**dict(metadata or {}), "perceptual_graph": perceptual_graph},
         )
 
 
