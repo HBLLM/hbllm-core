@@ -546,6 +546,7 @@ class UniversalSymbolicPlanner:
         self._se2_model = SE2KinematicModel()
         self._continuous_ctrl = ContinuousControlSynthesizer()
         self._actuator_bounds: dict[str | int, dict[str, tuple[float, float]]] = {}
+        self._inert_param_vecs: dict[str | int, deque[dict[str, float]]] = {}
 
     @staticmethod
     def _resolve_graph_workspace(workspace: Any | None) -> Any | None:
@@ -1509,6 +1510,14 @@ class UniversalSymbolicPlanner:
             self.experience_ledger[exp_key] = rec
 
         deltas, changed_count = compute_fact_diff(prev_facts, curr_facts)
+        if (
+            isinstance(curr_metadata, Mapping)
+            and curr_metadata.get("actuation_rejected")
+            and not is_failure
+            and not is_success
+        ):
+            deltas = {}
+            changed_count = 0
         rec.attempts += 1
         if is_success:
             rec.success_count += 1
@@ -1518,6 +1527,18 @@ class UniversalSymbolicPlanner:
             rec.mutation_count += 1
         elif not is_success:
             rec.noop_count += 1
+            if pkey and isinstance(params, Mapping):
+                num_p = {
+                    str(k): float(v)
+                    for k, v in params.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                if num_p:
+                    q = self._inert_param_vecs.get(action_id)
+                    if q is None:
+                        q = deque(maxlen=32)
+                        self._inert_param_vecs[action_id] = q
+                    q.append(num_p)
 
         if len(self.transition_graph) >= _MAX_TRANSITIONS and p_sig not in self.transition_graph:
             self.transition_graph.pop(next(iter(self.transition_graph)), None)
@@ -2152,10 +2173,33 @@ class UniversalSymbolicPlanner:
             and b_key not in self._non_motion_actions
             and b_key not in self._se2_model.effects
         )
+        param_div_bonus = 0.0
+        if pkey and global_attempts == 0 and isinstance(params, Mapping):
+            num_here = {
+                str(k): float(v)
+                for k, v in params.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if num_here:
+                inert_q = self._inert_param_vecs.get(action_id)
+                if inert_q:
+                    min_d = min(
+                        sum((num_here[k] - float(r_prm[k])) ** 2 for k in num_here if k in r_prm)
+                        ** 0.5
+                        for r_prm in inert_q
+                    )
+                    param_div_bonus = 0.20 + min(0.25, 0.01 * min_d)
+                else:
+                    param_div_bonus = 0.20
+
         first_try_bonus = (
             1.5
             if is_uncalibrated
-            else (0.35 if unprobed_adj else (0.02 if global_attempts == 0 else 0.0))
+            else (
+                param_div_bonus
+                if param_div_bonus > 0.0
+                else (0.35 if unprobed_adj else (0.02 if global_attempts == 0 else 0.0))
+            )
         )
         inert_penalty = (
             0.10
@@ -3276,3 +3320,4 @@ class UniversalSymbolicPlanner:
             self._se2_model.clear()
             self._continuous_ctrl.clear()
             self._actuator_bounds.clear()
+            self._inert_param_vecs.clear()

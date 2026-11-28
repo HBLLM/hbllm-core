@@ -189,7 +189,7 @@ class MyAgent(Agent):
     # 5. Worker Concurrency Gating (max 4 concurrent games to eliminate GIL thrashing)
     # ─────────────────────────────────────────────────────────────────────────
     MAX_ACTIONS: int = 800
-    ACTIONS_PER_LEVEL: int = 300  # ~2.5x the largest human per-level baseline (123)
+    ACTIONS_PER_LEVEL: int = 450  # Headroom for deep multi-mechanic ARC-AGI-3 levels
     MAX_CONSECUTIVE_DEATHS: int = 5
     PER_GAME_MAX_SECONDS: float = 480.0  # 8 minutes max per game
     TOURNAMENT_MAX_SECONDS: float = (
@@ -275,6 +275,7 @@ class MyAgent(Agent):
         self.engine = self.internal_engine
         self.last_grid: np.ndarray | None = None
         self._last_decided_action: int | None = None
+        self._last_decided_params: dict[str, Any] | None = None
         self._grid_before_action: np.ndarray | None = None
         self._action_was_available: bool = True
         self._step_limit: int | None = None
@@ -307,7 +308,7 @@ class MyAgent(Agent):
         # Grid stagnation detection: bail out when agent makes no visible progress
         self._stagnation_grid_hash: int | None = None
         self._stagnation_steps: int = 0
-        self._MAX_STAGNATION_STEPS: int = 20  # 20 steps with identical grid → bail out
+        self._MAX_STAGNATION_STEPS: int = 45  # Allow broad class sweep before bailing out
 
     @property
     def current_level(self) -> int:
@@ -592,7 +593,10 @@ class MyAgent(Agent):
                 adapter = getattr(self.internal_engine, "perception_adapter", None)
                 if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
                     sym_fb = adapter.lift_to_symbolic_observation(
-                        grid, avail, context_id=str(self.current_game_id or "default")
+                        grid,
+                        avail,
+                        context_id=str(self.current_game_id or "default"),
+                        metadata={"is_terminal_frame": True},
                     )
                     self.internal_engine.assimilate_feedback(sym_fb, is_failure=True)
                 else:
@@ -611,7 +615,10 @@ class MyAgent(Agent):
                 adapter = getattr(self.internal_engine, "perception_adapter", None)
                 if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
                     sym_win = adapter.lift_to_symbolic_observation(
-                        grid, avail, context_id=str(self.current_game_id or "default")
+                        grid,
+                        avail,
+                        context_id=str(self.current_game_id or "default"),
+                        metadata={"is_terminal_frame": True},
                     )
                     self.internal_engine.assimilate_feedback(sym_win, is_success=True)
                 else:
@@ -716,10 +723,11 @@ class MyAgent(Agent):
         self.action_counter += 1
         self.level_action_counter += 1
 
-        # Grid stagnation tracking: detect when the observable state is not changing.
-        # Hash the interior only — an outermost 1-cell border may be a HUD /
-        # step-counter bar that ticks every step and would mask real stagnation.
-        _interior = grid[1:-1, 1:-1] if grid.ndim == 2 else grid
+        # Grid stagnation tracking: ignore thin border / corner HUD counters on 48x48+ grids
+        if grid.ndim == 2 and grid.shape[0] >= 48 and grid.shape[1] >= 48:
+            _interior = grid[3:-3, 3:-3]
+        else:
+            _interior = grid[1:-1, 1:-1] if grid.ndim == 2 else grid
         grid_hash = hash((_interior if _interior.size > 0 else grid).tobytes())
         if grid_hash == self._stagnation_grid_hash:
             self._stagnation_steps += 1
@@ -769,8 +777,8 @@ class MyAgent(Agent):
                 EffectKind,
             )
 
-            # C3: was the last actuation rejected by the env? (zero-motion
-            # sample must not teach dynamics — flagged into metadata)
+            # C3: was the last actuation rejected or zero-effect?
+            self._actuation_rejected = False
             if self._grid_before_action is not None and self._last_decided_action is not None:
                 _eff = ActionContract.reconcile(
                     self._grid_before_action,
@@ -778,7 +786,10 @@ class MyAgent(Agent):
                     self._last_decided_action,
                     action_was_available=self._action_was_available,
                 )
-                self._actuation_rejected = _eff.kind == EffectKind.ENV_REJECTED
+                self._actuation_rejected = _eff.kind in (
+                    EffectKind.ENV_REJECTED,
+                    EffectKind.UNCHANGED,
+                )
 
             is_win = bool(
                 getattr(latest_frame, "is_win", False)
@@ -804,6 +815,8 @@ class MyAgent(Agent):
                 _meta["step_limit"] = self._step_limit
             if self._actuation_rejected:
                 _meta["actuation_rejected"] = True
+                if isinstance(self._last_decided_params, dict):
+                    _meta["rejected_action_params"] = dict(self._last_decided_params)
             adapter = getattr(self.internal_engine, "perception_adapter", None)
             if adapter is not None and hasattr(adapter, "lift_to_symbolic_observation"):
                 obs: Any = adapter.lift_to_symbolic_observation(
@@ -932,6 +945,7 @@ class MyAgent(Agent):
             act_enum.data = coords
 
         self._last_decided_action = action_id
+        self._last_decided_params = dict(action_data) if isinstance(action_data, dict) else None
         self._grid_before_action = np.asarray(grid).copy()
         self._action_was_available = action_id in list(available_actions) or action_id == 0
         self.last_grid = np.asarray(grid).copy()
