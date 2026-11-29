@@ -59,11 +59,16 @@ def apply_event_to_graph(graph: CognitiveGraph, ev: GraphEvent) -> None:
         elif "node_id" in d and "changes" in d and graph.has_node(d["node_id"]):
             curr = graph.get_node(d["node_id"])
             if curr is not None:
+                changes: dict[str, Any] = {}
                 for k, v in d["changes"].items():
                     if k == "properties" and isinstance(v, dict):
-                        curr.properties.update(v)
-                    elif hasattr(curr, k):
-                        setattr(curr, k, v)
+                        merged = dict(curr.properties)
+                        merged.update(v)
+                        changes["properties"] = merged
+                    elif k in type(curr).model_fields:
+                        changes[k] = v
+                if changes:
+                    graph.upsert_node(curr.model_copy(update=changes))
     elif ev.event_type == EventType.NODE_REMOVED and "node_id" in d:
         graph.remove_node(d["node_id"])
     elif ev.event_type == EventType.EDGE_ADDED:

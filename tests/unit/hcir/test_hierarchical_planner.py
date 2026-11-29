@@ -341,3 +341,33 @@ def test_layer1_scheduler_drives_layer3_and_layer4_execution() -> None:
         or "tamp_bilevel_rrt_mpc" in branches_seen
     )
     assert math.hypot(assigned_goal[0] - x, assigned_goal[1] - y) <= 1.5
+
+
+def test_speed_limit_only_constraint_holds_at_start() -> None:
+    """A speed_limit-only tail constraint must still emit a hold plan at start_xy."""
+    from hbllm.hcir.planning.hierarchical import HierarchicalPlannerCoordinator
+    from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
+    from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner
+
+    coord = HierarchicalPlannerCoordinator()
+    obs = SymbolicObservation(
+        facts={"agent_x": 3.0, "agent_y": 4.0},
+        available_actions=(),
+        metadata={"speed_limit": 1.5},
+    )
+    decision = coord.plan_step(
+        observation=obs,
+        pg=None,
+        pose=(3.0, 4.0, 0.0, 0.0),
+        avail_ids=(),
+        avail_set=set(),
+        has_continuous_actuators=True,
+        scheduler=TemporalResourceScheduler(),
+        tamp_planner=BilevelTAMPPlanner(),
+        threats=(),
+        goal_xy=None,
+    )
+    assert decision is not None
+    assert decision.branch == "hierarchical_constrained_mpc"
+    assert decision.goal_xy == (3.0, 4.0)
+    assert decision.speed_limit == 1.5

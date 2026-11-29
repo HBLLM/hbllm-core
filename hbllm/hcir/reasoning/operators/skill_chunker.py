@@ -70,12 +70,12 @@ class MacroActionNode(ActionNode):
         """Advance the macro execution pointer and return next action."""
         if self.step_pointer < len(self.sub_actions):
             act = self.sub_actions[self.step_pointer]
-            self.step_pointer += 1
+            object.__setattr__(self, "step_pointer", self.step_pointer + 1)
             return act
         return None
 
     def reset(self) -> None:
-        self.step_pointer = 0
+        object.__setattr__(self, "step_pointer", 0)
 
 
 @dataclass
@@ -215,41 +215,48 @@ class SkillMacroChunker:
         self,
         macro: MacroActionNode,
         *,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         support_count: int = 2,
     ) -> SkillNode:
         """Compile a `MacroActionNode` into a parameterized homoiconic `SkillNode`."""
-        arg_memo: dict[str, str] = {}
-        params_meta: list[dict[str, Any]] = []
-        instructions: list[Instruction] = []
+        arg_order: list[str] = []
+        for act in macro.sub_actions:
+            _, raw_arg = _parse_intent(act.intent)
+            if raw_arg and raw_arg not in arg_order:
+                arg_order.append(raw_arg)
+        if len(arg_order) > 8:
+            raise ValueError(
+                f"Skill '{macro.intent}' needs {len(arg_order)} parameters (>8 registers)"
+            )
+        params_meta: list[dict[str, Any]] = [
+            {"name": f"target_{i}", "required": False, "default": None}
+            for i in range(len(arg_order))
+        ]
+        instructions: list[Instruction] = [
+            Instruction(
+                opcode=Opcode.UNIFY,
+                params={"pattern": {"id": f"?target_{i}"}, "bind": f"$r{i}"},
+                cost_estimate=5,
+            )
+            for i in range(len(arg_order))
+        ]
         for act in macro.sub_actions:
             verb, raw_arg = _parse_intent(act.intent)
-            if raw_arg:
-                var = arg_memo.setdefault(raw_arg, f"?target_{len(arg_memo)}")
-                if len(params_meta) < len(arg_memo):
-                    params_meta.append({"name": var[1:], "required": False, "default": None})
-            else:
-                var = "?target_0"
-            reg = f"$r{min(7, max(0, len(params_meta) - 1))}"
+            reg = f"$r{arg_order.index(raw_arg)}" if raw_arg else "$r0"
             cap = (
                 "motor.navigate" if act.modality == ActionModality.LOCOMOTION else "motor.interact"
             )
-            if not instructions:
-                instructions.append(
-                    Instruction(
-                        opcode=Opcode.UNIFY,
-                        params={"pattern": {"id": var}, "bind": reg},
-                        cost_estimate=5,
-                    )
-                )
             instructions.append(
                 Instruction(
                     opcode=Opcode.EXECUTE,
-                    params={"capability": cap, "params": {"target": var, "verb": verb}},
+                    params={"capability": cap, "params": {"target": reg, "verb": verb}},
                     cost_estimate=15,
                 )
             )
-        instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
+        yield_reg = f"$r{len(arg_order) - 1}" if arg_order else "$r0"
+        if not arg_order and instructions:
+            instructions[-1].params["bind"] = yield_reg
+        instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": [yield_reg]}))
         stream = InstructionStream(
             author="skill_chunker", description=macro.intent, instructions=instructions
         )
@@ -265,13 +272,13 @@ class SkillMacroChunker:
             beta_failure=1.0,
             invocation_count=support_count,
             provenance=Provenance(created_by="skill_chunker"),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["macro_chunker", macro.intent],
         )
         self.compiled_skill_nodes[node.id] = node
         return node
 
-    def discover_homoiconic_skills(self, tenant_id: str = "default") -> list[SkillNode]:
+    def discover_homoiconic_skills(self, tenant_id: str | None = None) -> list[SkillNode]:
         """Anti-unify repeated traces ignoring concrete entity args and return homoiconic SkillNodes."""
         grouped_traces: dict[tuple[str, ...], list[list[ActionNode]]] = {}
         for trace in self.recorded_traces:
@@ -284,13 +291,19 @@ class SkillMacroChunker:
             if len(group) < self.min_trace_occurrences or key in self.compiled_skill_nodes:
                 continue
             macro = self.compile_sequence(group[0], macro_name=f"Skill({verbs[0]}..{verbs[-1]})")
-            node = self.compile_to_skill_node(macro, tenant_id=tenant_id, support_count=len(group))
+            try:
+                node = self.compile_to_skill_node(
+                    macro, tenant_id=tenant_id, support_count=len(group)
+                )
+            except ValueError as exc:
+                logger.warning("Skipping skill '%s': %s", macro.intent, exc)
+                continue
             self.compiled_skill_nodes[key] = node
             discovered.append(node)
         return discovered
 
     def propose_skill_transactions(
-        self, skills: Sequence[SkillNode] | None = None, *, tenant_id: str = "default"
+        self, skills: Sequence[SkillNode] | None = None, *, tenant_id: str | None = None
     ) -> list[TransactionOperation]:
         """Emit atomic HCIR transactions for discovered homoiconic SkillNodes."""
         nodes = (

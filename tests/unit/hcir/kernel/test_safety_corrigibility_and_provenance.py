@@ -55,7 +55,7 @@ def test_value_uncertainty_high_variance_deferral() -> None:
     tx_ops = request.to_transaction_operations()
     assert len(tx_ops) == 1
     assert tx_ops[0].op == TransactionOp.UPSERT_NODE
-    assert tx_ops[0].node_data["deferral_reason"] == "high_value_variance"
+    assert tx_ops[0].node_data["properties"]["deferral_reason"] == "high_value_variance"
 
 
 def test_value_uncertainty_hazard_cone_deferral() -> None:

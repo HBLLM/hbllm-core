@@ -2,7 +2,6 @@
 
 from hbllm.hcir.abi import ExecutionMetrics
 from hbllm.hcir.compiler import IntentType
-from hbllm.hcir.compiler_llm import LLMCompilerFrontend
 from hbllm.hcir.context import HCIRExecutionContext
 from hbllm.hcir.kernel.capability_sandboxing import (
     CapabilityPermissions,
@@ -13,6 +12,7 @@ from hbllm.hcir.kernel.capability_sandboxing import (
 from hbllm.hcir.learning_loop import LearningLoopEngine
 from hbllm.hcir.receipt import ExecutionReceipt
 from hbllm.hcir.workspace import HCIRWorkspaceState
+from plugins.llm_scaffold.compiler_frontend import LLMCompilerFrontend
 
 # ═══════════════════════════════════════════════════════════════════════════
 # HCIRExecutionContext Tests

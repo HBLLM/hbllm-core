@@ -40,6 +40,6 @@ def native_of(graph: Any) -> Any | None:
     """Return the native accelerator attached to a graph object, if any.
 
     Algorithms dispatch to this adapter first when present; views and
-    plain Python graphs simply do not define ``_native_adapter``.
+    plain Python graphs simply do not define ``native_adapter``.
     """
-    return getattr(graph, "_native_adapter", None)
+    return getattr(graph, "native_adapter", None)

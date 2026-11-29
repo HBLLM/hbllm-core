@@ -20,7 +20,7 @@ def fundamental_cycle_basis(graph: Any) -> list[list[str]]:
     elif hasattr(graph, "all_node_ids"):
         all_nodes = list(graph.all_node_ids())
     else:
-        all_nodes = list(getattr(graph, "_nodes", {}).keys())
+        all_nodes = list(graph.nodes.keys())
 
     for root in all_nodes:
         if root in visited:
@@ -34,7 +34,7 @@ def fundamental_cycle_basis(graph: Any) -> list[list[str]]:
             nbrs = (
                 graph.neighbors(u)
                 if hasattr(graph, "neighbors")
-                else (graph._neighbors(u) if hasattr(graph, "_neighbors") else [])
+                else (graph.neighbors(u) if hasattr(graph, "neighbors") else [])
             )
             for v in nbrs:
                 if v == parent.get(u):
@@ -73,16 +73,14 @@ def feedback_arc_set(graph: Any) -> tuple[list[tuple[str, str]], list[str]]:
     elif hasattr(graph, "all_node_ids"):
         all_nodes = list(graph.all_node_ids())
     else:
-        all_nodes = list(getattr(graph, "_nodes", {}).keys())
+        all_nodes = list(graph.nodes.keys())
 
     all_nodes.sort()
     if not all_nodes:
         return [], []
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     adj_out: dict[str, set[str]] = {nid: set() for nid in all_nodes}
     adj_in: dict[str, set[str]] = {nid: set() for nid in all_nodes}
@@ -168,7 +166,7 @@ def feedback_vertex_set(graph: Any) -> set[str]:
     if hasattr(graph, "all_nodes"):
         all_nodes = {n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()}
     elif hasattr(graph, "_nodes"):
-        all_nodes = set(graph._nodes.keys())
+        all_nodes = set(graph.nodes.keys())
     else:
         all_nodes = set(getattr(graph, "nodes", set()))
 
@@ -176,9 +174,7 @@ def feedback_vertex_set(graph: Any) -> set[str]:
         return set()
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     directed_edges: set[tuple[str, str]] = set()

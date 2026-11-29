@@ -581,7 +581,11 @@ class HCIRCommitter:
             )
 
         for fa in relation_assertions:
-            assert fa.target_ref is not None
+            if fa.target_ref is None:
+                logger.warning(
+                    "Skipping relation assertion %s with missing target_ref", fa.assertion_id
+                )
+                continue
             for nid in (fa.subject_ref, fa.target_ref):
                 if nid not in seen_entity_upserts and (ws is None or not ws.graph.has_node(nid)):
                     seen_entity_upserts.add(nid)

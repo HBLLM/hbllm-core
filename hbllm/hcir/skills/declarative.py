@@ -18,7 +18,7 @@ from hbllm.hcir.fuzzy import FuzzyExpr, FuzzyProfileId, get_fuzzy_profile
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.primitives import EntityComponent, Grid, detect_background_color, segment_entities
 from hbllm.hcir.skills.base import BaseHierarchicalSkill
-from hbllm.hcir.spatial_planner import SpatialActionIntent
+from hbllm.hcir.spatial_entities import SpatialActionIntent
 from hbllm.hcir.types import Provenance, Scope
 
 logger = logging.getLogger(__name__)
@@ -655,7 +655,7 @@ def _subgoal_instructions(
                 "timeout": sg.timeout_steps,
             },
         }
-        ins.append(_ins(Opcode.ASSERT, 5, node_data=node_data, author=author, bind="$r1"))
+        ins.append(_ins(Opcode.ASSERT, 5, node_data=node_data, bind="$r1"))
     target = "$r0" if sg.target_query else fallback_target
     ins.append(
         _ins(
@@ -774,7 +774,7 @@ class DeclarativeNeuroSymbolicSkill(BaseHierarchicalSkill):
         self,
         *,
         skill_id: str | None = None,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         alpha_success: float = 2.0,
         beta_failure: float = 1.0,
     ) -> SkillNode:
@@ -830,7 +830,7 @@ class DeclarativeNeuroSymbolicSkill(BaseHierarchicalSkill):
             beta_failure=beta_failure,
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by="declarative_skill"),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["declarative_skill", self.skill_name],
         )
 

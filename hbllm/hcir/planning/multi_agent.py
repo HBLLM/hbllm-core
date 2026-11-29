@@ -12,6 +12,7 @@ Provides three domain-agnostic mechanisms that plug into ``HierarchicalPlannerCo
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,8 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspaceGeometry
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -132,9 +135,6 @@ def _agent_rank(agent_id: str, priority: int) -> tuple[int, str]:
 
 class MultiAgentCoordinator:
     """Coordinates multiple peer engines cleanly without domain-specific heuristics."""
-
-    def __init__(self) -> None:
-        self._last_step_by_agent: dict[str, int] = {}
 
     def collect_peers(
         self,
@@ -472,14 +472,16 @@ class MultiAgentCoordinator:
             if isinstance(bb, MultiAgentBlackboard):
                 bb.publish(intent)
         if workspace is not None and hasattr(workspace, "commit_operations"):
+            node_id = f"peer_intent_{intent.agent_id}"
             try:
                 from hbllm.hcir.nodes import ConceptNode
                 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                from hbllm.hcir.types import Scope
 
-                node_id = f"peer_intent_{intent.agent_id}"
                 node = ConceptNode(
                     id=node_id,
                     label=node_id,
+                    scope=Scope(tenant_id=getattr(workspace, "tenant_id", None) or "default"),
                     properties={
                         "agent_id": intent.agent_id,
                         "step": intent.step,
@@ -499,7 +501,8 @@ class MultiAgentCoordinator:
                     ],
                     author="multi_agent_coordinator",
                 )
-            except (ImportError, AttributeError, TypeError, ValueError):
+            except Exception as exc:
+                logger.warning("Failed to commit peer intent %s: %s", node_id, exc)
                 return
 
 

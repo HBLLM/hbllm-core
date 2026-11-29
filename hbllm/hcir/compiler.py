@@ -120,7 +120,7 @@ class HCIRCompiler:
 
     def __init__(
         self,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         optimizer: Any | None = None,
         concept_store: WorkingConceptStore | None = None,
         *,
@@ -193,7 +193,7 @@ class HCIRCompiler:
             self._tiered_workspace.brain.commit_operations(
                 ops,
                 author=author,
-                grant=self._tiered_workspace._system_grant,
+                grant=self._tiered_workspace.system_grant,
                 tenant_id=self._tenant_id,
             )
         elif self._workspace is not None:
@@ -370,7 +370,7 @@ class HCIRCompiler:
             context=ast.raw_text,
             domain="construction_grammar",
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=self._tenant_id),
+            scope=Scope(tenant_id=self._tenant_id) if self._tenant_id else Scope(),
         )
         matched_skill = self._find_skill_for_verb(verb)
         ops: list[TransactionOperation] = []
@@ -421,7 +421,7 @@ class HCIRCompiler:
                     compiled_hcir_template=tpl,
                     lifecycle=NodeLifecycle.ACTIVE,
                     provenance=Provenance(created_by="construction_resolver"),
-                    scope=Scope(tenant_id=self._tenant_id),
+                    scope=Scope(tenant_id=self._tenant_id) if self._tenant_id else Scope(),
                     tags=["learned_construction", verb],
                 )
                 ops.append(
@@ -462,7 +462,7 @@ class HCIRCompiler:
             author=author,
             description=f"Active Inquiry for unknown verb '{verb}'",
             instructions=[
-                _ins(Opcode.ASSERT, 5, node_data=unk_node.model_dump(), author=author, bind="$r0"),
+                _ins(Opcode.ASSERT, 5, node_data=unk_node.model_dump(), bind="$r0"),
                 _ins(Opcode.FORK, 10, branch_name="probe_unknown"),
                 _ins(
                     Opcode.QUERY,
@@ -474,7 +474,22 @@ class HCIRCompiler:
                     unresolved_ref=unk_id,
                 ),
                 _ins(Opcode.ROLLBACK, 5, branch_name="probe_unknown"),
-                _ins(Opcode.WAIT, 5, condition=f"evidence_resolved:{unk_id}", timeout_ms=5000),
+                # Resolved when lexicon acquisition commits the learned
+                # `cxn_<lang>_<verb>` ConstructionNode for this unknown verb.
+                _ins(
+                    Opcode.WAIT,
+                    5,
+                    pattern={
+                        "nodes": [
+                            {
+                                "var": "?ev",
+                                "node_type": "construction",
+                                "id": f"cxn_{self._language}_{verb.strip().lower()}",
+                            }
+                        ]
+                    },
+                    timeout_ms=5000,
+                ),
             ],
         )
 
@@ -595,10 +610,26 @@ class HCIRCompiler:
                     )
                 )
                 stream.append(
+                    # Resolved when grounding commits a concept node for the
+                    # unseen noun (GroundedConceptNode via the SGE committer,
+                    # or an ostensive/curiosity concept of the same name).
                     _ins(
                         Opcode.WAIT,
                         5,
-                        condition=f"evidence_resolved:{unres.placeholder_id}",
+                        pattern={
+                            "any_of": [
+                                {"nodes": [{"var": "?ev", "id": str(phrase)}]},
+                                {"nodes": [{"var": "?ev2", "id": str(unres.placeholder_id)}]},
+                                {
+                                    "nodes": [
+                                        {
+                                            "var": "?ev3",
+                                            "attributes": {"concept_name": str(phrase)},
+                                        }
+                                    ]
+                                },
+                            ]
+                        },
                         timeout_ms=5000,
                     )
                 )

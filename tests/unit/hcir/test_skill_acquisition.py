@@ -30,7 +30,7 @@ except (ImportError, AttributeError):
         allow_module_level=True,
     )
 
-from hbllm.hcir.spatial_planner import EntityRole, SpatialEntity
+from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
 from plugins.arc_agi_adapter.arc_skills import GF2LinearSolver
 
 # ─────────────────────────────────────────────────────────────────────────────

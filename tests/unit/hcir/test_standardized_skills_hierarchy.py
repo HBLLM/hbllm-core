@@ -24,7 +24,7 @@ from hbllm.hcir.skills.common_subskills import (
     RemoteActuator,
     TemporalSyncPlanner,
 )
-from hbllm.hcir.spatial_planner import SpatialActionIntent
+from hbllm.hcir.spatial_entities import SpatialActionIntent
 from plugins.arc_agi_adapter.arc_skills import BlockPushPlanner, GF2LinearSolver
 
 

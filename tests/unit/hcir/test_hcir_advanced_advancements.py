@@ -12,7 +12,7 @@ import pytest
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.skills.declarative import DeclarativeNeuroSymbolicSkill, SkillEvaluationContext
 from hbllm.hcir.skills.induction import SkillInductionEngine
-from hbllm.hcir.spatial_planner import SpatialActionIntent
+from hbllm.hcir.spatial_entities import SpatialActionIntent
 from hbllm.hcir.transactions import HCIRTransaction, TransactionOp, TransactionOperation
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine

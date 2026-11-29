@@ -60,7 +60,7 @@ class LLMCompilerFrontend:
         stream = frontend.compile_json(payload_json, author="qwen_llm")
     """
 
-    def __init__(self, tenant_id: str = "default") -> None:
+    def __init__(self, tenant_id: str | None = None) -> None:
         self._compiler = HCIRCompiler(tenant_id=tenant_id)
 
     def parse_payload(self, data: dict[str, Any] | str) -> StructuredIntentPayload:

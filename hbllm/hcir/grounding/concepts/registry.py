@@ -155,19 +155,18 @@ class GroundedConceptRegistry:
         if concept is None:
             return
 
-        updated = concept.model_copy(deep=True)
-        updated.prediction_count += 1
+        updates: dict[str, float | int] = {"prediction_count": concept.prediction_count + 1}
 
         # Update prediction accuracy (exponential moving average)
         alpha = 0.15
         outcome = 1.0 if correct else 0.0
-        updated.prediction_accuracy = updated.prediction_accuracy * (1 - alpha) + outcome * alpha
+        updates["prediction_accuracy"] = concept.prediction_accuracy * (1 - alpha) + outcome * alpha
 
         # Update confidence from prediction performance
         recent = self._prediction_history[concept_id][-20:]
         if len(recent) >= 3:
-            success_rate = sum(recent) / len(recent)
-            updated.confidence = success_rate
+            updates["confidence"] = sum(recent) / len(recent)
+        updated = concept.model_copy(deep=True, update=updates)
 
         self._workspace.commit_operations(
             [

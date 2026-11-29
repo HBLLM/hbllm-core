@@ -52,7 +52,7 @@ class MemoryOps:
         return InstructionStream(
             author=author,
             description="stdlib.memory.store",
-            instructions=[_ins(Opcode.ASSERT, 5, node_data=node_data, author=author, bind="$r0")],
+            instructions=[_ins(Opcode.ASSERT, 5, node_data=node_data, bind="$r0")],
         )
 
     @staticmethod
@@ -61,7 +61,7 @@ class MemoryOps:
         return InstructionStream(
             author=author,
             description=f"stdlib.memory.forget({node_id})",
-            instructions=[_ins(Opcode.RETRACT, 5, node_id=node_id, author=author)],
+            instructions=[_ins(Opcode.RETRACT, 5, node_id=node_id)],
         )
 
 
@@ -83,7 +83,7 @@ class ReasoningOps:
                 _ins(Opcode.QUERY, 10, text_contains=subject_a, bind="$r0"),
                 _ins(Opcode.QUERY, 10, text_contains=subject_b, bind="$r1"),
                 _ins(Opcode.UNIFY, 10, pattern={"var": "?a"}, source="$r0", bind="$r2"),
-                _ins(Opcode.ASSERT, 5, node_data=cmp_node, author=author, bind="$r3"),
+                _ins(Opcode.ASSERT, 5, node_data=cmp_node, bind="$r3"),
                 _ret("$r3"),
             ],
         )
@@ -107,7 +107,7 @@ class ReasoningOps:
                 _ins(
                     Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="eval_done"
                 ),
-                _ins(Opcode.ASSERT, 5, node_data=eval_node, author=author, bind="$r2"),
+                _ins(Opcode.ASSERT, 5, node_data=eval_node, bind="$r2"),
                 _ret("$r2", label="eval_done"),
             ],
         )
@@ -131,7 +131,7 @@ class PlanningOps:
             author=author,
             description=f"stdlib.planning.decompose({goal_description!r})",
             instructions=[
-                _ins(Opcode.ASSERT, 5, node_data=goal_data, author=author, bind="$r0"),
+                _ins(Opcode.ASSERT, 5, node_data=goal_data, bind="$r0"),
                 _ins(Opcode.QUERY, 10, node_type="constraint", bind="$r1"),
                 _ins(Opcode.UNIFY, 10, pattern={"node_type": "skill"}, bind="$r2"),
                 _ins(
@@ -187,7 +187,7 @@ class LearningOps:
             instructions=[
                 _ins(Opcode.QUERY, 10, text_contains=episode_id, node_type="episode", bind="$r0"),
                 _ins(Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="no_ep"),
-                _ins(Opcode.ASSERT, 10, node_data=skill_data, author=author, bind="$r1"),
+                _ins(Opcode.ASSERT, 10, node_data=skill_data, bind="$r1"),
                 _ret("$r1", label="no_ep"),
             ],
         )
@@ -210,7 +210,7 @@ class LearningOps:
             instructions=[
                 _ins(Opcode.QUERY, 20, node_type=query_node_type, category="memory", bind="$r0"),
                 _ins(Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="done"),
-                _ins(Opcode.ASSERT, 15, node_data=concept_data, author=author, bind="$r1"),
+                _ins(Opcode.ASSERT, 15, node_data=concept_data, bind="$r1"),
                 _ret("$r1", label="done"),
             ],
         )
@@ -225,7 +225,7 @@ def _sim_stream(claim: str, *, key: str, commit: bool, desc: str, author: str) -
         description=desc,
         instructions=[
             _ins(Opcode.FORK, 20, branch_name=branch),
-            _ins(Opcode.ASSERT, 5, node_data=node, author=author, branch_name=branch, bind="$r0"),
+            _ins(Opcode.ASSERT, 5, node_data=node, branch_name=branch, bind="$r0"),
             _ins(
                 Opcode.EXECUTE,
                 50,

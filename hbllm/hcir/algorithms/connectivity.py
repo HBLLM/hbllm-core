@@ -19,7 +19,7 @@ def connected_components(graph: Any) -> list[set[str]]:
     elif hasattr(graph, "all_node_ids"):
         all_ids = list(graph.all_node_ids())
     elif hasattr(graph, "_nodes"):
-        all_ids = list(graph._nodes.keys())
+        all_ids = list(graph.nodes.keys())
     else:
         all_ids = []
 
@@ -27,7 +27,7 @@ def connected_components(graph: Any) -> list[set[str]]:
     if hasattr(graph, "all_edges"):
         edges = list(graph.all_edges())
     elif hasattr(graph, "_edges"):
-        edges = list(graph._edges.values())
+        edges = list(graph.edges.values())
     else:
         edges = []
 
@@ -78,7 +78,7 @@ def articulation_points_and_bridges(graph: Any) -> tuple[set[str], list[tuple[st
     elif hasattr(graph, "all_node_ids"):
         all_ids = list(graph.all_node_ids())
     else:
-        all_ids = list(getattr(graph, "_nodes", {}).keys())
+        all_ids = list(graph.nodes.keys())
 
     def dfs(u: str, p: str | None = None) -> None:
         nonlocal timer
@@ -89,7 +89,7 @@ def articulation_points_and_bridges(graph: Any) -> tuple[set[str], list[tuple[st
         neighbors = (
             graph.neighbors(u)
             if hasattr(graph, "neighbors")
-            else (graph._neighbors(u) if hasattr(graph, "_neighbors") else [])
+            else (graph.neighbors(u) if hasattr(graph, "neighbors") else [])
         )
         for v in neighbors:
             if v == p:
@@ -139,7 +139,7 @@ def strongly_connected_components(graph: Any) -> list[set[str]]:
     if hasattr(graph, "all_nodes"):
         all_nodes = sorted([n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()])
     elif hasattr(graph, "_nodes"):
-        all_nodes = sorted(list(graph._nodes.keys()))
+        all_nodes = sorted(list(graph.nodes.keys()))
     else:
         all_nodes = sorted(list(getattr(graph, "nodes", [])))
 
@@ -147,9 +147,7 @@ def strongly_connected_components(graph: Any) -> list[set[str]]:
         return []
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     adj: dict[str, set[str]] = {nid: set() for nid in all_nodes}
@@ -234,9 +232,7 @@ def condense_scc_metagraph(
     metagraph_edges_set: set[tuple[int, int]] = set()
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     for edge in all_edges:

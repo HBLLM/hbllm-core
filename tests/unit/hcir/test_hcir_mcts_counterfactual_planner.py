@@ -19,6 +19,32 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
 
+class _StubWorldPredictExecutor:
+    """Minimal world.predict executor: streams EXECUTE it to score candidates."""
+
+    @property
+    def is_available(self) -> bool:
+        return True
+
+    async def execute(self, params: dict) -> dict:
+        return {"predicted": True, "params": params}
+
+
+def _resolver_with_world_predict() -> CapabilityResolver:
+    from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+
+    resolver = CapabilityResolver()
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="world.predict",
+            implementation_id="stub_world_predict",
+            executor=_StubWorldPredictExecutor(),
+            priority=10,
+        )
+    )
+    return resolver
+
+
 @pytest.fixture
 def hcir_setup() -> tuple[HCIRWorkspaceState, KernelServices]:
     """Create a workspace and kernel services for testing."""
@@ -26,7 +52,7 @@ def hcir_setup() -> tuple[HCIRWorkspaceState, KernelServices]:
     services = KernelServices(
         workspace=ws,
         transaction_manager=TransactionManager(ws),
-        capability_resolver=CapabilityResolver(),
+        capability_resolver=_resolver_with_world_predict(),
         scheduler=KernelInstructionScheduler(),
     )
     return ws, services

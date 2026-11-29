@@ -15,6 +15,7 @@ rather than independent early-return fallbacks:
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -53,16 +54,21 @@ class HierarchicalPlannerCoordinator:
         self._remembered_anchors: dict[str, tuple[float, float]] = {}
         self._multi_agent = MultiAgentCoordinator()
         self._shared_blackboard: MultiAgentBlackboard | None = None
-        self._last_xy: tuple[float, float] | None = None
+        self._motion_history: deque[tuple[float, float]] = deque(maxlen=2)
 
     def set_multi_agent_blackboard(self, blackboard: MultiAgentBlackboard | None) -> None:
         """Attach an optional shared in-memory blackboard across peer agents."""
         self._shared_blackboard = blackboard
 
+    @property
+    def shared_blackboard(self) -> MultiAgentBlackboard | None:
+        """Read-only handle to the shared multi-agent blackboard, if attached."""
+        return self._shared_blackboard
+
     def reset_episode(self, *, retain_knowledge: bool = False) -> None:
         """Reset transient spatial trail; optionally retain static workspace anchors."""
         self._visited_cells.clear()
-        self._last_xy = None
+        self._motion_history.clear()
         if not retain_knowledge:
             self._remembered_anchors.clear()
 
@@ -504,11 +510,17 @@ class HierarchicalPlannerCoordinator:
             facts.get("agent_vy"), (int, float)
         ):
             ego_vel = (float(facts["agent_vx"]), float(facts["agent_vy"]))
-        elif self._last_xy is not None:
-            ego_vel = (start_xy[0] - self._last_xy[0], start_xy[1] - self._last_xy[1])
+        elif isinstance(meta.get("agent_velocity"), Sequence) and not isinstance(
+            meta.get("agent_velocity"), (str, bytes)
+        ):
+            vel = meta["agent_velocity"]
+            ego_vel = (float(vel[0]), float(vel[1])) if len(vel) >= 2 else (0.0, 0.0)
+        elif self._motion_history:
+            prev_xy = self._motion_history[-1]
+            ego_vel = (start_xy[0] - prev_xy[0], start_xy[1] - prev_xy[1])
         else:
             ego_vel = (0.0, 0.0)
-        self._last_xy = start_xy
+        self._motion_history.append(start_xy)
 
         geom = ContinuousWorkspaceGeometry.from_observation(observation, pg)
         if isinstance(pg, Mapping) and pg.get("shape"):
@@ -774,15 +786,15 @@ class HierarchicalPlannerCoordinator:
                         workspace=workspace,
                     )
 
-        # Layer 1 goal, speed_limit, or multi-agent peer corridor constraint passed down
-        if (
-            (assigned_goal_xy is not None or speed_limit is not None or peers)
-            and has_continuous_actuators
-            and target_goal_xy is not None
+        # Layer 1 goal, speed_limit, or multi-agent peer corridor constraint passed down.
+        # With no target goal the constraint degenerates to a hold at start_xy.
+        eff_goal = target_goal_xy or start_xy
+        if (assigned_goal_xy is not None or speed_limit is not None or peers) and (
+            has_continuous_actuators
         ):
             return self._finalize_continuous_decision(
                 branch="hierarchical_multiagent_mpc" if peers else "hierarchical_constrained_mpc",
-                goal_xy=target_goal_xy,
+                goal_xy=eff_goal,
                 waypoints=macro_wps,
                 speed_limit=speed_limit,
                 geom=geom,
@@ -798,7 +810,7 @@ class HierarchicalPlannerCoordinator:
                 peers=peers,
                 tamp_planner=tamp_planner,
                 claimed_op_id=claimed_op_id,
-                claimed_target=target_goal_xy,
+                claimed_target=eff_goal,
                 assigned_frontier=None,
                 meta=meta,
                 workspace=workspace,

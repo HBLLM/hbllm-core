@@ -28,7 +28,7 @@ class DiscoveredOption:
             SubgoalSequence,
             SymbolicSubgoal,
         )
-        from hbllm.hcir.spatial_planner import SpatialActionIntent
+        from hbllm.hcir.spatial_entities import SpatialActionIntent
 
         skill = DeclarativeNeuroSymbolicSkill()
         skill.skill_name = self.option_id

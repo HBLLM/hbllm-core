@@ -37,15 +37,13 @@ def build_epistemic_phase_arbitration_program(
             _ins(
                 Opcode.BRANCH, 1, condition="if_empty", register="$r0", target_label="explore_phase"
             ),
-            _ins(Opcode.ASSERT, 5, node_data=goal_belief, author=author, bind="$r1"),
+            _ins(Opcode.ASSERT, 5, node_data=goal_belief, bind="$r1"),
             _ins(Opcode.RETURN, 0, **{"yield": ["$r1"]}),
-            _ins(
-                Opcode.ASSERT,
-                5,
-                node_data=explore_belief,
-                author=author,
-                bind="$r1",
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={"node_data": explore_belief, "bind": "$r1"},
                 label="explore_phase",
+                cost_estimate=5,
             ),
             _ins(Opcode.RETURN, 0, **{"yield": ["$r1"]}),
         ],

@@ -165,4 +165,4 @@ def test_latent_variable_causal_predicate_and_transaction_export() -> None:
     assert len(ops) == 1
     assert ops[0].op == TransactionOp.UPSERT_NODE
     assert ops[0].node_id == "latent_var_latent_alpha_01"
-    assert ops[0].node_data["confidence"] == 0.9
+    assert ops[0].node_data["properties"]["confidence"] == 0.9

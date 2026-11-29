@@ -179,7 +179,7 @@ class WakeTraceRecord:
     stream: InstructionStream
     success: bool = True
     episode_epoch: int = 0
-    tenant_id: str = "default"
+    tenant_id: str | None = None
     capabilities_used: list[str] = field(default_factory=list)
     sanitized_for_transfer: bool = False
 
@@ -199,7 +199,7 @@ class AntiUnifiedCandidate:
     compressed_cost: float
     mdl_gain: float
 
-    def to_skill_node(self, tenant_id: str = "default") -> SkillNode:
+    def to_skill_node(self, tenant_id: str | None = None) -> SkillNode:
         """Materialize candidate as a homoiconic executable `SkillNode`."""
         description = (
             f"Wake-sleep macro '{self.skill_name}' "
@@ -219,7 +219,7 @@ class AntiUnifiedCandidate:
             invocation_count=self.support_count,
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by="library_learner"),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["wake_sleep_macro", "anti_unified", self.skill_name],
             properties={
                 "candidate_id": self.candidate_id,
@@ -414,7 +414,7 @@ class LibraryLearner:
         self,
         *,
         tiered_workspace: Any | None = None,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         min_mdl_gain: float = 0.01,
     ) -> None:
         self._tiered_workspace = tiered_workspace
@@ -440,7 +440,7 @@ class LibraryLearner:
         *,
         success: bool = True,
         episode_epoch: int = 0,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         capabilities_used: Sequence[str] = (),
     ) -> None:
         """Buffer a wake-phase instruction stream for offline anti-unification."""
@@ -469,7 +469,7 @@ class LibraryLearner:
         source_stream: InstructionStream | None = None,
         *,
         episode_epoch: int = 0,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
     ) -> None:
         """Buffer a successful ExecutionReceipt + its InstructionStream from wake phase."""
         if receipt.success and source_stream is not None:
@@ -565,7 +565,7 @@ class LibraryLearner:
             self.sleep_consolidation(self._tiered_workspace, tenant_id=self._tenant_id)
 
     def sleep_consolidation(
-        self, tiered_workspace: Any | None, tenant_id: str = "default"
+        self, tiered_workspace: Any | None, tenant_id: str | None = None
     ) -> dict[str, Any]:
         """Anti-unify wake traces, gate by MDL compression, and commit SkillNodes transactionally."""
         self._sync_cortex()
@@ -621,7 +621,7 @@ class LibraryLearner:
             )
 
         if ops and tiered_workspace is not None:
-            grant = getattr(tiered_workspace, "_system_grant", None)
+            grant = tiered_workspace.system_grant
             brain = getattr(tiered_workspace, "brain", None)
             persistent = getattr(tiered_workspace, "persistent", None)
             targets = (
