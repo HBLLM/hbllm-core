@@ -30,6 +30,7 @@ from hbllm.hcir.kernel.governance.policies.policy_engine import (
     PolicyEngine,
     PolicyType,
 )
+from hbllm.hcir.kernel.verification import ScopeVerifier
 from hbllm.hcir.transactions import (
     HCIRTransaction,
     TransactionOp,
@@ -200,9 +201,11 @@ class TestConstitutionalKernelIsolationAndMultiTenantAttacks:
 
     def test_cross_tenant_mutation_attempt_is_rejected(self) -> None:
         """Tenant A attempting to mutate nodes belonging to Tenant B must be rejected by scope isolation."""
-        verifier = ConstitutionalVerifier(enforce_scope_isolation=True)
+        # Scope/tenant isolation is now the sole province of ScopeVerifier
+        # (A6): ConstitutionalVerifier no longer takes enforce_scope_isolation.
+        verifier = ScopeVerifier()
 
-        workspace = HCIRWorkspaceState()
+        workspace = HCIRWorkspaceState(tenant_id="tenant_b")
         # Existing node owned by tenant_b (e.g. Master Bedroom Sensor)
         node_b = HCIRNode(
             id="sensor_bedroom_b",
@@ -215,6 +218,7 @@ class TestConstitutionalKernelIsolationAndMultiTenantAttacks:
         # Transaction authored by tenant_a trying to mutate tenant_b's node
         tx = HCIRTransaction(
             author="tenant_a_agent",
+            tenant_id="tenant_a",
             provenance=Provenance(session_id="tenant_a"),
             operations=[
                 TransactionOperation(
@@ -227,7 +231,6 @@ class TestConstitutionalKernelIsolationAndMultiTenantAttacks:
 
         passed = verifier.verify(tx, workspace)
         assert not passed
-        assert verifier.rejections == 1
         assert any(
             "scope" in a.assertion.lower() or "tenant" in a.assertion.lower()
             for a in tx.annotations

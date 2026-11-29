@@ -18,22 +18,22 @@ def _make_graph_with_observations() -> CognitiveGraph:
     from hbllm.hcir.graph import VisualObservationNode
 
     visual_node = VisualObservationNode(
+        id="vis_obs_001",
         label="person detected",
         embedding_ref="emb_vis_001",
         embedding_model="siglip",
     )
-    visual_node.id = "vis_obs_001"
     graph.add_node(visual_node)
 
     # Add audio observation node
     from hbllm.hcir.graph import AudioObservationNode
 
     audio_node = AudioObservationNode(
+        id="aud_obs_001",
         label="footsteps",
         embedding_ref="emb_aud_001",
         embedding_model="yamnet",
     )
-    audio_node.id = "aud_obs_001"
     graph.add_node(audio_node)
 
     return graph
@@ -142,19 +142,19 @@ class TestContradiction:
         from hbllm.hcir.graph import AudioObservationNode, VisualObservationNode
 
         visual = VisualObservationNode(
+            id="vis_empty",
             label="empty room",
             embedding_ref="emb_empty",
             embedding_model="siglip",
         )
-        visual.id = "vis_empty"
         graph.add_node(visual)
 
         audio = AudioObservationNode(
+            id="aud_party",
             label="party noise",
             embedding_ref="emb_party",
             embedding_model="yamnet",
         )
-        audio.id = "aud_party"
         graph.add_node(audio)
 
         tx = CorrelationTransaction(graph=graph)

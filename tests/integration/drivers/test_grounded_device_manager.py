@@ -175,7 +175,7 @@ class TestCognitiveBlackboxGrounding:
 
         assert engine is not None
         assert engine.grounding_bridge is not None
-        assert engine.cortical_pipeline.grounding_bridge is engine.grounding_bridge
+        assert engine.grounding_bridge.services is engine.services
 
     def test_observe_grounds_driver_input_into_sge(self) -> None:
         cb = CognitiveBlackbox()

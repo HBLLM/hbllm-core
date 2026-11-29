@@ -261,8 +261,13 @@ class VisualPerceptionTransaction:
             # Update concept node
             concept_node = self.graph.get_node(concept_id)
             if isinstance(concept_node, VisualConceptNode):
-                concept_node.observation_count = self.memory.get_observation_count(concept_id)
-                concept_node.last_seen = time.time()
+                concept_node = concept_node.model_copy(
+                    update={
+                        "observation_count": self.memory.get_observation_count(concept_id),
+                        "last_seen": time.time(),
+                    }
+                )
+                self.graph.upsert_node(concept_node)
                 if obs_ref and obs_ref not in concept_node.exemplar_refs:
                     concept_node.exemplar_refs.append(obs_ref)
 
@@ -352,10 +357,15 @@ class VisualPerceptionTransaction:
             # Update concept
             concept_node = self.graph.get_node(best.concept_node_id)
             if isinstance(concept_node, VisualConceptNode):
-                concept_node.observation_count = self.memory.get_observation_count(
-                    best.concept_node_id
+                concept_node = concept_node.model_copy(
+                    update={
+                        "observation_count": self.memory.get_observation_count(
+                            best.concept_node_id
+                        ),
+                        "last_seen": time.time(),
+                    }
                 )
-                concept_node.last_seen = time.time()
+                self.graph.upsert_node(concept_node)
                 if obs_ref not in concept_node.exemplar_refs:
                     concept_node.exemplar_refs.append(obs_ref)
 

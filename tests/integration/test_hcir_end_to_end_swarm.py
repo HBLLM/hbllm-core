@@ -6,18 +6,20 @@ logger = logging.getLogger(__name__)
 
 from hbllm.hcir.adapters.sensor_adapter import SensorCapabilityAdapter, SensorReading
 from hbllm.hcir.adapters.snn_adapter import SNNCapabilityExecutor, SNNPopulationConfig
-from hbllm.hcir.compiler_llm import LLMCompilerFrontend
+from hbllm.hcir.capabilities.world_capabilities import WorldKernelCapabilityExecutor
 from hbllm.hcir.counterfactual_planner import CounterfactualPlanner
 from hbllm.hcir.delta_transport import DeltaTransportProtocol
 from hbllm.hcir.graph import ActionNode, GoalNode
 from hbllm.hcir.interpreter import HCIRInterpreter
-from hbllm.hcir.kernel.capability_resolver import CapabilityResolver
+from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation, CapabilityResolver
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.learning_loop import LearningLoopEngine
 from hbllm.hcir.optimizer import HCIROptimizer
 from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.hcir.world_kernel import WorldKernel
+from plugins.llm_scaffold.compiler_frontend import LLMCompilerFrontend
 
 
 class TestHCIREndToEndSwarm:
@@ -27,6 +29,21 @@ class TestHCIREndToEndSwarm:
         ws_a = HCIRWorkspaceState()
         tx_mgr_a = TransactionManager(ws_a)
         resolver_a = CapabilityResolver()
+        world_kernel_a = WorldKernel(ws_a)
+        for w_cap in ("world.predict", "world.predict_outcome"):
+            resolver_a.register(
+                CapabilityImplementation(
+                    capability_name=w_cap,
+                    implementation_id=f"swarm_{w_cap.replace('.', '_')}",
+                    executor=WorldKernelCapabilityExecutor(
+                        world_kernel_a, default_capability="world.predict_outcome"
+                    ),
+                    description="Kernel-governed live world.predict_outcome capability"
+                    if w_cap == "world.predict_outcome"
+                    else "Alias of world.predict_outcome",
+                    tags=["safe", "internal"] + (["alias"] if w_cap == "world.predict" else []),
+                )
+            )
         scheduler_a = KernelInstructionScheduler()
         services_a = KernelServices(
             workspace=ws_a,
@@ -95,8 +112,8 @@ class TestHCIREndToEndSwarm:
         assert skill_tx is not None
 
         # 9. Distributed Swarm Transport (Node A -> Node B sync)
-        transport_a = DeltaTransportProtocol(device_id="Node_A", secret_key="swarm_key")
-        transport_b = DeltaTransportProtocol(device_id="Node_B", secret_key="swarm_key")
+        transport_a = DeltaTransportProtocol(device_id="Node_A", secret_key="swarm_key_" + "0" * 32)
+        transport_b = DeltaTransportProtocol(device_id="Node_B", secret_key="swarm_key_" + "0" * 32)
 
         delta = snn_res.delta
         packet = transport_a.create_packet(delta, target_device_id="Node_B")

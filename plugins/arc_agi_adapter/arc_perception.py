@@ -589,6 +589,14 @@ class ARCPerceptionAdapter:
         if hud_only_rejected:
             out_meta["actuation_rejected"] = True
         out_meta["perceptual_graph"] = perceptual_graph
+        out_meta["entities"] = [
+            {
+                "position": tuple(e["pos"]),
+                "color": int(e["feat"]),
+                "role": "entity",
+            }
+            for e in entities_meta
+        ]
         return SymbolicObservation(
             facts=facts,
             available_actions=tuple(avail),

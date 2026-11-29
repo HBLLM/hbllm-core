@@ -10,7 +10,6 @@ from typing import Any
 _EXPORTS: dict[str, tuple[str, str]] = {
     "AudioInputNode": ("hbllm.perception.audio_in_node", "AudioInputNode"),
     "AudioOutputNode": ("hbllm.perception.audio_out_node", "AudioOutputNode"),
-    "EpistemicSpatialGrid": ("hbllm.perception.spatial_grid", "EpistemicSpatialGrid"),
     "EventLog": ("hbllm.perception.event_log", "EventLog"),
     "EventNormalizer": ("hbllm.perception.normalizer", "EventNormalizer"),
     "EventOrigin": ("hbllm.perception.reality_bus", "EventOrigin"),
@@ -27,7 +26,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "RealityEventBus": ("hbllm.perception.reality_bus", "RealityEventBus"),
     "SaccadicAttentionSystem": ("hbllm.perception.saccadic_attention", "SaccadicAttentionSystem"),
-    "SpatialCellPartition": ("hbllm.perception.spatial_grid", "SpatialCellPartition"),
     "VisionNode": ("hbllm.perception.vision_node", "VisionNode"),
     "MultimodalProjector": ("hbllm.perception.vector_projector", "MultimodalProjector"),
     "ReflexArc": ("hbllm.perception.reflex_arc", "ReflexArc"),

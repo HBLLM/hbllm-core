@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
+
 from hbllm.hcir.planning.universal import (
     ActionSchema,
     GoalSpec,
@@ -368,6 +370,27 @@ class AutonomousEpistemicEngine:
             metadata=dict(meta or {}),
             actuators=actuators,
         )
+
+        # Stage 1: route perception through the grounding bridge when attached
+        if self.grounding_bridge is not None:
+            try:
+                entities = list(getattr(observation, "entities", ()) or ())
+                obs_meta = getattr(observation, "metadata", None)
+                if not entities and isinstance(obs_meta, Mapping):
+                    entities = list(obs_meta.get("entities") or ())
+                if not entities:
+                    lattice = getattr(observation, "lattice", None)
+                    arr = np.asarray(lattice) if lattice is not None else None
+                    if arr is not None and arr.ndim == 2 and np.issubdtype(arr.dtype, np.number):
+                        from hbllm.hcir.primitives import segment_entities
+
+                        entities = list(segment_entities(arr))
+                self.grounding_bridge.process_perception(
+                    ctx=None,
+                    extracted_entities=entities,
+                )
+            except Exception:
+                logger.warning("grounding_bridge.process_perception failed", exc_info=True)
 
         # Assimilate outcome from previous action automatically on sequential steps
         terminal = getattr(observation, "terminal", None)

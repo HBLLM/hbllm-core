@@ -42,9 +42,11 @@ class TestCorticalGroundingIntegration:
         self, workspace: HCIRWorkspaceState, tx_manager: TransactionManager
     ) -> AutonomousEpistemicEngine:
         eng = AutonomousEpistemicEngine()
-        eng.workspace = workspace
-        eng.transaction_manager = tx_manager
-        eng.attach_grounding_bridge()
+        bridge = CorticalGroundingBridge(
+            workspace=workspace,
+            transaction_manager=tx_manager,
+        )
+        eng.attach_grounding_bridge(bridge)
         return eng
 
     def test_stage_1_perception_bus_and_entity_tracking(
@@ -136,7 +138,7 @@ class TestCorticalGroundingIntegration:
         current_obs = {"e_wall_1": {"position": (2.0, 2.0), "speed": 0.0}}
 
         res = bridge.process_assimilation(
-            ctx=engine.cortical_pipeline.stages[1].name,  # type: ignore[arg-type]
+            ctx="assimilation_stage",
             current_entity_states=current_obs,
         )
 

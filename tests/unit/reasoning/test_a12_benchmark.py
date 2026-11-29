@@ -166,9 +166,7 @@ def _apply_transaction(graph: CognitiveGraph, trace: OperatorTrace) -> int:
 
 def _belief(claim: str, confidence: float = 0.8) -> BeliefNode:
     """Shorthand for creating a BeliefNode."""
-    node = BeliefNode(claim=claim)
-    node.uncertainty = UncertaintyVector(confidence=confidence)
-    return node
+    return BeliefNode(claim=claim, uncertainty=UncertaintyVector(confidence=confidence))
 
 
 # ═══════════════════════════════════════════════════════════════════════════

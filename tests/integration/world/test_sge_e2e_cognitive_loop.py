@@ -48,9 +48,11 @@ class TestSGEEndToEndCognitiveLoop:
         self, workspace: HCIRWorkspaceState, tx_manager: TransactionManager
     ) -> AutonomousEpistemicEngine:
         eng = AutonomousEpistemicEngine()
-        eng.workspace = workspace
-        eng.transaction_manager = tx_manager
-        eng.attach_grounding_bridge()
+        bridge = CorticalGroundingBridge(
+            workspace=workspace,
+            transaction_manager=tx_manager,
+        )
+        eng.attach_grounding_bridge(bridge)
         return eng
 
     # ------------------------------------------------------------------
