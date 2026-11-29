@@ -573,6 +573,10 @@ class UniversalSymbolicPlanner:
         self._actuator_bounds: dict[str | int, dict[str, tuple[float, float]]] = {}
         self._inert_param_vecs: dict[str | int, deque[dict[str, float]]] = {}
 
+    def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
+        """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
+        self._hierarchical.set_multi_agent_blackboard(blackboard)
+
     @staticmethod
     def _resolve_graph_workspace(workspace: Any | None) -> Any | None:
         if workspace is None:
@@ -3435,6 +3439,10 @@ class UniversalSymbolicPlanner:
             or "speed_limit" in meta_plan
             or "symbolic_operators" in meta_plan
             or "continuous_obstacles" in meta_plan
+            or "peer_intents" in meta_plan
+            or "peer_agents" in meta_plan
+            or "multi_agent_blackboard" in meta_plan
+            or self._hierarchical._shared_blackboard is not None
         )
         if use_hier:
             pose_h = extract_continuous_pose(observation.facts)
@@ -3461,6 +3469,7 @@ class UniversalSymbolicPlanner:
                 tamp_planner=self._tamp_planner,
                 threats=tuple(threats_h),
                 goal_xy=goal_xy_h,
+                workspace=workspace,
             )
             if hier_dec is not None:
                 if hier_dec.mode in ("schedule_only", "discrete_wait", "symbolic_action"):

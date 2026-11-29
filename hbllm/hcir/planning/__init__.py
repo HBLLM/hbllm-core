@@ -16,6 +16,12 @@ from hbllm.hcir.planning.hierarchical import (
     HierarchicalPlanDecision,
     HierarchicalPlannerCoordinator,
 )
+from hbllm.hcir.planning.multi_agent import (
+    DeconflictionResult,
+    MultiAgentBlackboard,
+    MultiAgentCoordinator,
+    PeerIntentState,
+)
 from hbllm.hcir.planning.resource_scheduler import (
     SimpleTemporalNetwork,
     TemporalResourceScheduler,
@@ -68,6 +74,7 @@ __all__ = [
     "ContinuousControlSynthesizer",
     "ContinuousRRTStarPlanner",
     "ContinuousWorkspaceGeometry",
+    "DeconflictionResult",
     "DynamicEntityTracker",
     "ExperienceRecord",
     "GeneralMPCPlanner",
@@ -78,6 +85,9 @@ __all__ = [
     "IterativeLQRPlanner",
     "LinearJacobianModel",
     "LocalAffineDynamics",
+    "MultiAgentBlackboard",
+    "MultiAgentCoordinator",
+    "PeerIntentState",
     "PlannedExecution",
     "PlannedStep",
     "SE2ActionEffect",

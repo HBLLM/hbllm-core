@@ -19,6 +19,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from hbllm.hcir.planning.multi_agent import (
+    MultiAgentBlackboard,
+    MultiAgentCoordinator,
+    PeerIntentState,
+)
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspaceGeometry
 
@@ -46,10 +51,18 @@ class HierarchicalPlannerCoordinator:
     def __init__(self) -> None:
         self._visited_cells: set[tuple[int, int]] = set()
         self._remembered_anchors: dict[str, tuple[float, float]] = {}
+        self._multi_agent = MultiAgentCoordinator()
+        self._shared_blackboard: MultiAgentBlackboard | None = None
+        self._last_xy: tuple[float, float] | None = None
+
+    def set_multi_agent_blackboard(self, blackboard: MultiAgentBlackboard | None) -> None:
+        """Attach an optional shared in-memory blackboard across peer agents."""
+        self._shared_blackboard = blackboard
 
     def reset_episode(self, *, retain_knowledge: bool = False) -> None:
         """Reset transient spatial trail; optionally retain static workspace anchors."""
         self._visited_cells.clear()
+        self._last_xy = None
         if not retain_knowledge:
             self._remembered_anchors.clear()
 
@@ -249,6 +262,10 @@ class HierarchicalPlannerCoordinator:
         geom: ContinuousWorkspaceGeometry,
         meta: Mapping[str, Any],
         tamp_planner: BilevelTAMPPlanner,
+        *,
+        ego_id: str = "ego",
+        ego_priority: int = 0,
+        peers: Sequence[PeerIntentState] = (),
     ) -> tuple[tuple[float, float], list[tuple[float, float]]] | None:
         """Select the nearest reachable unexplored frontier coordinate and RRT* path."""
         candidates: list[tuple[float, float]] = []
@@ -270,7 +287,7 @@ class HierarchicalPlannerCoordinator:
                     gy += step
                 gx += step
 
-        scored: list[tuple[float, tuple[float, float]]] = []
+        free_cands: list[tuple[float, float]] = []
         for fx, fy in candidates:
             if not geom.point_free(fx, fy, clearance=0.15):
                 continue
@@ -280,12 +297,28 @@ class HierarchicalPlannerCoordinator:
             )
             if min_visit_d < 1.8:
                 continue
-            d_ego = math.hypot(fx - start_xy[0], fy - start_xy[1])
-            # Prefer nearby unvisited regions to minimize search time
-            score = d_ego - 0.45 * min(6.0, min_visit_d)
-            scored.append((score, (fx, fy)))
+            free_cands.append((fx, fy))
 
-        scored.sort(key=lambda item: item[0])
+        if peers and free_cands:
+            ordered = self._multi_agent.select_peer_deconflicted_frontier(
+                ego_id=ego_id,
+                ego_pos=start_xy,
+                ego_priority=ego_priority,
+                frontiers=free_cands,
+                peers=peers,
+            )
+            scored = [(float(idx), fxy) for idx, fxy in enumerate(ordered)]
+        else:
+            scored = []
+            for fx, fy in free_cands:
+                min_visit_d = min(
+                    (math.hypot(fx - vx, fy - vy) for vx, vy in self._visited_cells),
+                    default=10.0,
+                )
+                d_ego = math.hypot(fx - start_xy[0], fy - start_xy[1])
+                scored.append((d_ego - 0.45 * min(6.0, min_visit_d), (fx, fy)))
+            scored.sort(key=lambda item: item[0])
+
         for _, fxy in scored[:6]:
             path = tamp_planner._plan_cached(start_xy, fxy, geom, goal_tol=0.9)
             if path and len(path) >= 2:
@@ -309,6 +342,97 @@ class HierarchicalPlannerCoordinator:
                         obs.add((rr, cc))
         return obs
 
+    def _finalize_continuous_decision(
+        self,
+        *,
+        branch: str,
+        goal_xy: tuple[float, float],
+        waypoints: tuple[tuple[float, float], ...],
+        speed_limit: float | None,
+        geom: ContinuousWorkspaceGeometry,
+        base_obs: set[tuple[int, int]],
+        bounds_hw: tuple[int, int],
+        threats: tuple[tuple[float, float, float, float, float], ...],
+        confidence: float,
+        ego_id: str,
+        ego_priority: int,
+        ego_pos: tuple[float, float],
+        ego_vel: tuple[float, float],
+        step_now: int,
+        peers: Sequence[PeerIntentState],
+        tamp_planner: BilevelTAMPPlanner,
+        claimed_op_id: str | None,
+        claimed_target: tuple[float, float] | None,
+        assigned_frontier: tuple[float, float] | None,
+        meta: Mapping[str, Any],
+        workspace: Any | None,
+    ) -> HierarchicalPlanDecision:
+        fin_branch = branch
+        fin_goal = goal_xy
+        fin_wps = waypoints
+        fin_lim = speed_limit
+        fin_geom = geom
+        fin_threats = threats
+        fin_conf = confidence
+
+        if peers:
+            deconf = self._multi_agent.deconflict_corridor(
+                ego_id=ego_id,
+                ego_priority=ego_priority,
+                ego_pos=ego_pos,
+                ego_goal_xy=goal_xy,
+                ego_waypoints=waypoints,
+                geom=geom,
+                base_threats=threats,
+                peers=peers,
+                tamp_planner=tamp_planner,
+            )
+            fin_geom = deconf.geometry
+            fin_wps = deconf.waypoints
+            fin_threats = deconf.threats
+            if deconf.yielding:
+                if deconf.goal_override is not None:
+                    fin_goal = deconf.goal_override
+                    fin_branch = "hierarchical_multiagent_yield"
+                    fin_conf = 0.90
+                elif deconf.speed_limit is not None:
+                    fin_lim = (
+                        deconf.speed_limit if fin_lim is None else min(fin_lim, deconf.speed_limit)
+                    )
+                    fin_branch = "hierarchical_multiagent_yield_hold"
+                    fin_conf = 0.90
+
+        if peers or self._shared_blackboard is not None or "multi_agent_blackboard" in meta:
+            self._multi_agent.publish_intent(
+                intent=PeerIntentState(
+                    agent_id=ego_id,
+                    step=step_now,
+                    pos=ego_pos,
+                    vel=ego_vel,
+                    priority=ego_priority,
+                    waypoints=fin_wps[:5],
+                    claimed_op_id=claimed_op_id,
+                    claimed_target=claimed_target or fin_goal,
+                    assigned_frontier=assigned_frontier,
+                ),
+                shared_blackboard=self._shared_blackboard,
+                meta=meta,
+                workspace=workspace,
+            )
+
+        obs_grid = self._geometry_to_obstacles(fin_geom, base_obs, bounds_hw)
+        return HierarchicalPlanDecision(
+            mode="continuous_control",
+            branch=fin_branch,
+            goal_xy=fin_goal,
+            waypoints=fin_wps,
+            speed_limit=fin_lim,
+            obstacles=obs_grid,
+            bounds_hw=bounds_hw,
+            threats=fin_threats,
+            confidence=fin_conf,
+        )
+
     def plan_step(
         self,
         *,
@@ -320,15 +444,33 @@ class HierarchicalPlannerCoordinator:
         has_continuous_actuators: bool,
         scheduler: TemporalResourceScheduler,
         tamp_planner: BilevelTAMPPlanner,
-        threats: tuple[tuple[float, float, float, float, float], ...],
+        threats: Sequence[tuple[float, float, float, float, float]],
         goal_xy: tuple[float, float] | None,
+        workspace: Any | None = None,
     ) -> HierarchicalPlanDecision | None:
         """Execute coordinated Layer 1 -> Layer 2 -> Layer 3 composition for one tick."""
-        meta = getattr(observation, "metadata", None)
-        if not isinstance(meta, Mapping):
-            meta = {}
+        raw_meta = getattr(observation, "metadata", None)
+        meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+        facts = getattr(observation, "facts", {}) or {}
+        threats_t = tuple(threats)
 
         self.observe_environment(observation, pg, pose)
+
+        # Peer & cooperative context
+        ego_id = str(
+            meta.get("ego_unit_id")
+            or meta.get("agent_id")
+            or getattr(observation, "context_id", "ego")
+            or "ego"
+        )
+        ego_priority = int(meta.get("agent_priority", 0))
+        step_now = int(meta.get("step", facts.get("step", 0)) or 0)
+        peers = self._multi_agent.collect_peers(
+            ego_id,
+            meta,
+            current_step=step_now,
+            shared_blackboard=self._shared_blackboard,
+        )
 
         # ── Layer 1: Temporal STN + MILP / LP Allocation ──
         assigned_goal_xy: tuple[float, float] | None = None
@@ -358,6 +500,16 @@ class HierarchicalPlannerCoordinator:
             return None
 
         start_xy = (float(pose[0]), float(pose[1]))
+        if isinstance(facts.get("agent_vx"), (int, float)) and isinstance(
+            facts.get("agent_vy"), (int, float)
+        ):
+            ego_vel = (float(facts["agent_vx"]), float(facts["agent_vy"]))
+        elif self._last_xy is not None:
+            ego_vel = (start_xy[0] - self._last_xy[0], start_xy[1] - self._last_xy[1])
+        else:
+            ego_vel = (0.0, 0.0)
+        self._last_xy = start_xy
+
         geom = ContinuousWorkspaceGeometry.from_observation(observation, pg)
         if isinstance(pg, Mapping) and pg.get("shape"):
             shape = pg["shape"]
@@ -388,7 +540,6 @@ class HierarchicalPlannerCoordinator:
             p_blocked = float(gate.get("p_blocked", 0.0))
             thresh = float(gate.get("threshold", 0.35))
             d_gate = math.hypot(gx - start_xy[0], gy - start_xy[1])
-            # Only gate if uncertain zone sits ahead (near/along travel direction) and probability exceeds threshold
             ahead = True
             if pose[2] is not None and d_gate > 0.2:
                 ang_diff = abs(
@@ -418,26 +569,62 @@ class HierarchicalPlannerCoordinator:
                 clearance=geom.clearance,
             )
 
-        # If speed_limit == 0 and discrete hold/brake exists without continuous actuators, prefer hold
         if speed_limit is not None and speed_limit <= 0.05 and has_continuous_actuators:
-            # Let continuous controller brake cleanly to 0 speed at stop line while keeping gate blocked
-            obs_grid = self._geometry_to_obstacles(geom, base_obs, bounds_hw)
-            hold_goal = target_goal_xy or start_xy
-            return HierarchicalPlanDecision(
-                mode="continuous_control",
+            return self._finalize_continuous_decision(
                 branch="hierarchical_belief_stop_hold",
-                goal_xy=hold_goal,
+                goal_xy=target_goal_xy or start_xy,
                 waypoints=macro_wps,
                 speed_limit=0.0,
-                obstacles=obs_grid,
+                geom=geom,
+                base_obs=base_obs,
                 bounds_hw=bounds_hw,
-                threats=threats,
+                threats=threats_t,
                 confidence=0.90,
+                ego_id=ego_id,
+                ego_priority=ego_priority,
+                ego_pos=start_xy,
+                ego_vel=ego_vel,
+                step_now=step_now,
+                peers=peers,
+                tamp_planner=tamp_planner,
+                claimed_op_id=None,
+                claimed_target=target_goal_xy,
+                assigned_frontier=None,
+                meta=meta,
+                workspace=workspace,
             )
 
-        # ── Layer 3: Bilevel TAMP + Remembered Anchors + Frontier Localization + Macro/RRT* ──
+        # ── Layer 3: Cooperative Role Deconfliction + Bilevel TAMP + Frontier + Macro/RRT* ──
+        claimed_op_id: str | None = None
+        claimed_target: tuple[float, float] | None = None
+        obs_for_tamp = observation
+        raw_ops = meta.get("symbolic_operators")
+        if peers and isinstance(raw_ops, Sequence):
+            filtered_ops, claimed_op_id, claimed_target = (
+                self._multi_agent.assign_roles_and_filter_ops(
+                    ego_id=ego_id,
+                    ego_pos=start_xy,
+                    ego_priority=ego_priority,
+                    raw_ops=raw_ops,
+                    facts=facts,
+                    peers=peers,
+                )
+            )
+            if filtered_ops != list(raw_ops):
+
+                class _RoleObsProxy:
+                    def __init__(self, base: Any, f_ops: list[dict[str, Any]]) -> None:
+                        self.facts = base.facts
+                        self.goals = base.goals
+                        self.available_actions = base.available_actions
+                        self.actuators = getattr(base, "actuators", ())
+                        self.candidate_bindings = getattr(base, "candidate_bindings", ())
+                        self.metadata = {**meta, "symbolic_operators": f_ops}
+
+                obs_for_tamp = _RoleObsProxy(observation, filtered_ops)
+
         obs_proxy, needs_loc = self._resolve_remembered_operators(
-            observation,
+            obs_for_tamp,
             self._remembered_anchors,
             override_goal_xy=assigned_goal_xy,
         )
@@ -450,6 +637,25 @@ class HierarchicalPlannerCoordinator:
             )
             if tamp_cmd is not None:
                 if tamp_cmd["mode"] == "symbolic_action":
+                    if (
+                        peers
+                        or self._shared_blackboard is not None
+                        or "multi_agent_blackboard" in meta
+                    ):
+                        self._multi_agent.publish_intent(
+                            intent=PeerIntentState(
+                                agent_id=ego_id,
+                                step=step_now,
+                                pos=start_xy,
+                                vel=ego_vel,
+                                priority=ego_priority,
+                                claimed_op_id=claimed_op_id,
+                                claimed_target=claimed_target,
+                            ),
+                            shared_blackboard=self._shared_blackboard,
+                            meta=meta,
+                            workspace=workspace,
+                        )
                     return HierarchicalPlanDecision(
                         mode="symbolic_action",
                         branch=str(tamp_cmd.get("branch", "tamp_symbolic_action")),
@@ -459,51 +665,79 @@ class HierarchicalPlannerCoordinator:
                     )
                 if tamp_cmd["mode"] == "motion_waypoints" and has_continuous_actuators:
                     wps = tuple((float(p[0]), float(p[1])) for p in tamp_cmd["waypoints"])
-                    obs_grid = self._geometry_to_obstacles(geom, base_obs, bounds_hw)
-                    # Follow full RRT* waypoint chain (or subgoal near obstacle) with dynamic threats intact
                     sub_xy = (
                         wps[-1]
                         if len(wps) <= 2
                         else tuple(float(v) for v in tamp_cmd["subgoal_xy"][:2])
                     )
-                    return HierarchicalPlanDecision(
-                        mode="continuous_control",
+                    return self._finalize_continuous_decision(
                         branch=str(tamp_cmd.get("branch", "tamp_bilevel_rrt_mpc")),
                         goal_xy=(float(sub_xy[0]), float(sub_xy[1])),
                         waypoints=wps,
                         speed_limit=speed_limit,
-                        obstacles=obs_grid,
+                        geom=geom,
+                        base_obs=base_obs,
                         bounds_hw=bounds_hw,
-                        threats=threats,
+                        threats=threats_t,
                         confidence=0.89,
+                        ego_id=ego_id,
+                        ego_priority=ego_priority,
+                        ego_pos=start_xy,
+                        ego_vel=ego_vel,
+                        step_now=step_now,
+                        peers=peers,
+                        tamp_planner=tamp_planner,
+                        claimed_op_id=claimed_op_id,
+                        claimed_target=claimed_target or wps[-1],
+                        assigned_frontier=None,
+                        meta=meta,
+                        workspace=workspace,
                     )
 
             # TAMP could not locate a needed precondition item -> Active Frontier Localization
             if needs_loc and has_continuous_actuators:
-                f_res = self._select_frontier_target(start_xy, geom, meta, tamp_planner)
+                f_res = self._select_frontier_target(
+                    start_xy,
+                    geom,
+                    meta,
+                    tamp_planner,
+                    ego_id=ego_id,
+                    ego_priority=ego_priority,
+                    peers=peers,
+                )
                 if f_res is not None:
                     fxy, fpath = f_res
                     wps_f = tuple((float(p[0]), float(p[1])) for p in fpath)
-                    obs_grid = self._geometry_to_obstacles(geom, base_obs, bounds_hw)
-                    return HierarchicalPlanDecision(
-                        mode="continuous_control",
+                    return self._finalize_continuous_decision(
                         branch="hierarchical_frontier_localization",
                         goal_xy=wps_f[-1],
                         waypoints=wps_f,
                         speed_limit=speed_limit,
-                        obstacles=obs_grid,
+                        geom=geom,
+                        base_obs=base_obs,
                         bounds_hw=bounds_hw,
-                        threats=threats,
+                        threats=threats_t,
                         confidence=0.82,
+                        ego_id=ego_id,
+                        ego_priority=ego_priority,
+                        ego_pos=start_xy,
+                        ego_vel=ego_vel,
+                        step_now=step_now,
+                        peers=peers,
+                        tamp_planner=tamp_planner,
+                        claimed_op_id=claimed_op_id,
+                        claimed_target=fxy,
+                        assigned_frontier=fxy,
+                        meta=meta,
+                        workspace=workspace,
                     )
 
-        # Hybrid Macro Route + Local Obstacle RRT* Composition when both route waypoints and barriers/obstacles exist
+        # Hybrid Macro Route + Local Obstacle RRT* Composition
         if (
             macro_wps
             and has_continuous_actuators
-            and (geom.boxes or geom.spheres or assigned_goal_xy is not None)
+            and (geom.boxes or geom.spheres or assigned_goal_xy is not None or peers)
         ):
-            # Find first ahead waypoint along macro route not yet passed (> 1.0 unit away)
             ahead_idx = 0
             for idx, wp in enumerate(macro_wps):
                 if math.hypot(wp[0] - start_xy[0], wp[1] - start_xy[1]) > 1.25:
@@ -516,33 +750,58 @@ class HierarchicalPlannerCoordinator:
                 local_path = tamp_planner._plan_cached(start_xy, next_wp, geom, goal_tol=0.9)
                 if local_path and len(local_path) >= 2:
                     merged_wps = tuple(local_path) + tuple(macro_wps[ahead_idx + 1 :])
-                    obs_grid = self._geometry_to_obstacles(geom, base_obs, bounds_hw)
-                    return HierarchicalPlanDecision(
-                        mode="continuous_control",
+                    return self._finalize_continuous_decision(
                         branch="hierarchical_route_rrt_mpc",
                         goal_xy=merged_wps[-1],
                         waypoints=merged_wps,
                         speed_limit=speed_limit,
-                        obstacles=obs_grid,
+                        geom=geom,
+                        base_obs=base_obs,
                         bounds_hw=bounds_hw,
-                        threats=threats,
+                        threats=threats_t,
                         confidence=0.88,
+                        ego_id=ego_id,
+                        ego_priority=ego_priority,
+                        ego_pos=start_xy,
+                        ego_vel=ego_vel,
+                        step_now=step_now,
+                        peers=peers,
+                        tamp_planner=tamp_planner,
+                        claimed_op_id=claimed_op_id,
+                        claimed_target=merged_wps[-1],
+                        assigned_frontier=None,
+                        meta=meta,
+                        workspace=workspace,
                     )
 
-        # Layer 1 goal or speed_limit constraint passed down even without TAMP operators
-        if (assigned_goal_xy is not None or speed_limit is not None) and has_continuous_actuators:
-            eff_goal = target_goal_xy or start_xy
-            obs_grid = self._geometry_to_obstacles(geom, base_obs, bounds_hw)
-            return HierarchicalPlanDecision(
-                mode="continuous_control",
-                branch="hierarchical_constrained_mpc",
-                goal_xy=eff_goal,
+        # Layer 1 goal, speed_limit, or multi-agent peer corridor constraint passed down
+        if (
+            (assigned_goal_xy is not None or speed_limit is not None or peers)
+            and has_continuous_actuators
+            and target_goal_xy is not None
+        ):
+            return self._finalize_continuous_decision(
+                branch="hierarchical_multiagent_mpc" if peers else "hierarchical_constrained_mpc",
+                goal_xy=target_goal_xy,
                 waypoints=macro_wps,
                 speed_limit=speed_limit,
-                obstacles=obs_grid,
+                geom=geom,
+                base_obs=base_obs,
                 bounds_hw=bounds_hw,
-                threats=threats,
+                threats=threats_t,
                 confidence=0.87,
+                ego_id=ego_id,
+                ego_priority=ego_priority,
+                ego_pos=start_xy,
+                ego_vel=ego_vel,
+                step_now=step_now,
+                peers=peers,
+                tamp_planner=tamp_planner,
+                claimed_op_id=claimed_op_id,
+                claimed_target=target_goal_xy,
+                assigned_frontier=None,
+                meta=meta,
+                workspace=workspace,
             )
 
         return None
