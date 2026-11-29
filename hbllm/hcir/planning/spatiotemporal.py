@@ -955,8 +955,12 @@ class ContinuousControlSynthesizer:
                         traj_cost += (0.08 + 0.45 * blend) * abs(cspd) / (1.0 + d_goal)
                     else:
                         traj_cost += 0.35 * ang_err
-                        if ang_err > 0.15:
-                            traj_cost += 0.35 * ang_err * abs(cspd)
+                        if ang_err > 0.25 and abs(cspd) > 1.5:
+                            traj_cost += (
+                                (1.2 + 2.0 * ang_err) * (ang_err - 0.25) * (abs(cspd) - 1.5)
+                            )
+                        elif abs(cspd) > 6.5:
+                            traj_cost += 0.05 * ((abs(cspd) - 6.5) ** 2)
                         traj_cost += 0.08 * abs(cspd) / (1.0 + d_goal)
             if collided:
                 fb_key = (-clear_steps, last_d_goal)

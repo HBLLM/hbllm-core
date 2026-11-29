@@ -157,12 +157,12 @@ class MetaDrivePerceptionLifter:
 
     @staticmethod
     def _point_near_lane(ln: Any, wx: float, wy: float) -> bool:
-        """Check lane interior with longitudinal seam overlap so block junctions stay traversable."""
+        """Check lane interior with longitudinal seam overlap and crisp lateral curb margin."""
         try:
             s, lat = ln.local_coordinates((wx, wy))
             ln_len = float(getattr(ln, "length", 0.0) or 0.0)
             half_w = 0.5 * float(ln.width_at(float(s)) if hasattr(ln, "width_at") else 3.5)
-            return (-1.0 <= float(s) <= ln_len + 1.0) and (abs(float(lat)) <= half_w + 0.15)
+            return (-1.0 <= float(s) <= ln_len + 1.0) and (abs(float(lat)) <= half_w + 0.25)
         except Exception:
             return bool(ln.point_on_lane((wx, wy))) if hasattr(ln, "point_on_lane") else False
 
@@ -181,7 +181,7 @@ class MetaDrivePerceptionLifter:
         h_cells, w_cells = frame.shape_hw
         ego_cx, ego_cy = frame.world_to_xy(ego_wx, ego_wy)
         ego_r, ego_c = frame.xy_to_rc(ego_cx, ego_cy)
-        radius = 7
+        radius = 9
         for dr in range(-radius, radius + 1):
             rr = ego_r + dr
             if not (0 <= rr < h_cells):
