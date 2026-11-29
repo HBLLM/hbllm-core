@@ -14,6 +14,7 @@ import hashlib
 import heapq
 import json
 import math
+import threading
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,6 +41,17 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+_THREAD_LOOP = threading.local()
+
+
+def _run_coro_on_worker(coro_fn: Any) -> Any:
+    """Reuse one persistent asyncio event loop per worker thread to avoid per-step loop churn."""
+    loop = getattr(_THREAD_LOOP, "loop", None)
+    if loop is None or loop.is_closed():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        _THREAD_LOOP.loop = loop
+    return loop.run_until_complete(coro_fn())
 
 
 def execute_instruction_stream_sync(
@@ -60,11 +72,7 @@ def execute_instruction_stream_sync(
     async def _run() -> Any:
         return await interp.execute(stream, initial_registers=initial_registers)
 
-    try:
-        asyncio.get_running_loop()
-        res = _EXECUTOR.submit(asyncio.run, _run()).result(timeout=5.0)
-    except RuntimeError:
-        res = asyncio.run(_run())
+    res = _EXECUTOR.submit(_run_coro_on_worker, _run).result(timeout=5.0)
 
     events = getattr(res, "events", None) or ()
     for evt in events:
@@ -3017,6 +3025,14 @@ class UniversalSymbolicPlanner:
                 if isinstance(gt, (int, float)) and not isinstance(gt, bool):
                     goal_theta = float(gt)
                     break
+            raw_wps = pg.get("waypoints") if isinstance(pg, Mapping) else None
+            if not raw_wps and isinstance(observation.metadata, Mapping):
+                raw_wps = observation.metadata.get("waypoints")
+            waypoints: tuple[tuple[float, float], ...] = tuple(
+                (float(pt[0]), float(pt[1]))
+                for pt in (raw_wps or ())
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            )
             synth = self._continuous_ctrl.synthesize_action(
                 observation=observation,
                 goal_xy=goal_xy,
@@ -3024,6 +3040,7 @@ class UniversalSymbolicPlanner:
                 bounds_hw=bounds_hw,
                 dynamic_threats=threats,
                 goal_theta=goal_theta,
+                waypoints=waypoints,
             )
             if synth is not None and synth[0] in avail_set:
                 aid, p_dict = synth
@@ -3038,7 +3055,25 @@ class UniversalSymbolicPlanner:
                     execute_in_vm=execute_in_vm,
                 )
 
-        # 2. Discrete SE(2) non-holonomic hybrid A* when heading/rotation dynamics are active
+        # 2. Only delay SE(2) planning for un-probed actions if all learned actions currently decelerate
+        if (
+            not self._actuator_bounds
+            and self._se2_model.saw_heading
+            and self._se2_model.effects
+            and all(e.delta_speed < -0.05 for e in self._se2_model.effects.values())
+            and len(self.episode_trajectory) < max(6, len(avail_set))
+        ):
+            unprobed_se2 = [
+                aid
+                for aid in sorted(avail_set, key=str)
+                if (aid, "") not in self._se2_model.effects
+                and (aid, "") not in self._non_motion_actions
+                and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
+            ]
+            if unprobed_se2:
+                return None
+
+        # 3. Discrete SE(2) non-holonomic hybrid A* when heading/rotation dynamics are active
         if self._se2_model.is_active and pose[2] is not None:
             se2_path = self._se2_model.plan_hybrid_astar(
                 start_pose=(pose[0], pose[1], pose[2], pose[3]),
@@ -3052,7 +3087,7 @@ class UniversalSymbolicPlanner:
             if se2_path:
                 steps = [
                     PlannedStep(action_id=aid, params=prm, rule_id="se2_hybrid_astar")
-                    for aid, prm, _ in se2_path
+                    for aid, prm, _ in se2_path[: (1 if threats else len(se2_path))]
                 ]
                 return self._build_stream_execution(
                     steps,
@@ -3220,6 +3255,19 @@ class UniversalSymbolicPlanner:
         )
         if skill_exec is not None:
             return self._finalize_execution(skill_exec)
+
+        # 1b. Prioritize continuous actuator MPC directly when continuous bounds govern actions
+        if self._actuator_bounds:
+            cont_fast = self._plan_continuous_or_se2(
+                observation,
+                pg_here,
+                avail_set,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if cont_fast is not None:
+                return self._finalize_execution(cont_fast)
 
         # 2. Multi-step search over bottom-up induced SymbolicTransitionRules
         rule_exec = self._plan_multi_step_rules(

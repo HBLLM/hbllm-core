@@ -486,15 +486,27 @@ class SE2ActionEffect:
     fwd_disp: float = 0.0
     lat_disp: float = 0.0
     delta_speed: float = 0.0
+    mean_speed: float = 0.0
+    min_speed: float = 0.0
     samples: int = 0
 
-    def update(self, dtheta: float, dfwd: float, dlat: float, dspeed: float) -> None:
+    def update(
+        self,
+        dtheta: float,
+        dfwd: float,
+        dlat: float,
+        dspeed: float,
+        *,
+        prev_speed: float = 0.0,
+    ) -> None:
         n = self.samples
         w = 1.0 / float(n + 1) if n < 4 else 0.35
         self.delta_theta = wrap_angle_rad((1.0 - w) * self.delta_theta + w * dtheta)
         self.fwd_disp = (1.0 - w) * self.fwd_disp + w * dfwd
         self.lat_disp = (1.0 - w) * self.lat_disp + w * dlat
         self.delta_speed = (1.0 - w) * self.delta_speed + w * dspeed
+        self.mean_speed = (1.0 - w) * self.mean_speed + w * prev_speed
+        self.min_speed = prev_speed if n == 0 else min(self.min_speed, prev_speed)
         self.samples += 1
 
     def predict(
@@ -504,9 +516,17 @@ class SE2ActionEffect:
         mid_theta = wrap_angle_rad(theta + 0.5 * self.delta_theta)
         cos_t = math.cos(mid_theta)
         sin_t = math.sin(mid_theta)
-        nxt_x = x + self.fwd_disp * cos_t - self.lat_disp * sin_t
-        nxt_y = y + self.fwd_disp * sin_t + self.lat_disp * cos_t
-        return nxt_x, nxt_y, nxt_theta, speed + self.delta_speed
+        # Scale longitudinal displacement smoothly by speed when speed-varying actions exist
+        eff_fwd = self.fwd_disp
+        if self.mean_speed > 0.25 and abs(self.delta_speed) > 0.05:
+            ratio = max(0.0, min(2.0, (speed + 0.5 * self.delta_speed) / self.mean_speed))
+            eff_fwd = self.fwd_disp * ratio
+        nxt_x = x + eff_fwd * cos_t - self.lat_disp * sin_t
+        nxt_y = y + eff_fwd * sin_t + self.lat_disp * cos_t
+        nxt_speed = speed + self.delta_speed
+        if self.min_speed >= -1e-4 and self.delta_speed <= 0.0:
+            nxt_speed = max(0.0, nxt_speed)
+        return nxt_x, nxt_y, nxt_theta, nxt_speed
 
 
 class SE2KinematicModel:
@@ -564,7 +584,7 @@ class SE2KinematicModel:
         if abs(dtheta) > 1e-4 or abs(dfwd) > 1e-4 or abs(dlat) > 1e-4 or abs(dspeed) > 1e-4:
             key = (action_id, pkey)
             eff = self.effects.setdefault(key, SE2ActionEffect())
-            eff.update(dtheta, dfwd, dlat, dspeed)
+            eff.update(dtheta, dfwd, dlat, dspeed, prev_speed=p_spd)
             return True
         return False
 
@@ -715,11 +735,12 @@ class LinearJacobianModel:
         k_gain = pu / denom
         err = delta_vec - (self.B @ phi)
         self.B = self.B + np.outer(err, k_gain)
-        # Bounded forgetting prevents covariance windup along unexcited axes during cruising
+        # Trace-bounded forgetting preserves symmetry and positive-definiteness (PSD) forever
         forget = 0.99 if self.bilinear_speed else 0.98
-        self.P = (self.P - np.outer(k_gain, phi @ self.P)) / forget
-        self.P = np.clip(self.P, -150.0, 150.0)
-        np.fill_diagonal(self.P, np.clip(np.diag(self.P), 1e-4, 100.0))
+        p_new = self.P - np.outer(k_gain, phi @ self.P)
+        if float(np.trace(p_new)) < 180.0:
+            p_new = p_new / forget
+        self.P = 0.5 * (p_new + p_new.T) + 1e-4 * np.eye(self.P.shape[0], dtype=float)
         self.last_u = u_raw
         self.samples += 1
 
@@ -727,15 +748,28 @@ class LinearJacobianModel:
         phi = self._features(u_vec, float(speed))
         return self.B @ phi
 
+    def predict_delta_batch(self, u_mat: np.ndarray, speeds: np.ndarray) -> np.ndarray:
+        """Vectorized ``Δstate`` prediction for a batch of controls ``(N, m)`` and speeds ``(N,)``."""
+        n = int(u_mat.shape[0])
+        ones = np.ones((n, 1), dtype=float)
+        if not self.bilinear_speed:
+            phi = np.hstack([u_mat, ones])
+        else:
+            s_col = speeds.reshape(n, 1)
+            phi = np.hstack([u_mat, s_col, u_mat * s_col, ones])
+        return phi @ self.B.T
+
 
 class ContinuousControlSynthesizer:
     """Empirical Box-bounded continuous control identifier & trajectory shooting MPC."""
 
     def __init__(self) -> None:
         self.models: dict[str | int, LinearJacobianModel] = {}
+        self._stall_steps: dict[str | int, int] = {}
 
     def clear(self) -> None:
         self.models.clear()
+        self._stall_steps.clear()
 
     @staticmethod
     def extract_actuator_bounds(
@@ -813,6 +847,12 @@ class ContinuousControlSynthesizer:
             delta_vec = np.array([dfwd, dlat, dtheta, c_spd - p_spd], dtype=float)
         else:
             delta_vec = np.array([dx, dy, 0.0, c_spd - p_spd], dtype=float)
+        if abs(dx) < 1e-4 and abs(dy) < 1e-4 and abs(c_spd) < 0.02:
+            self._stall_steps[action_id] = self._stall_steps.get(action_id, 0) + 1
+            if self._stall_steps[action_id] >= 3:
+                model.P = model.P + 5.0 * np.eye(model.P.shape[0], dtype=float)
+        else:
+            self._stall_steps[action_id] = 0
         model.update(params, delta_vec, speed=p_spd)
         return True
 
@@ -825,8 +865,9 @@ class ContinuousControlSynthesizer:
         bounds_hw: tuple[int, int],
         dynamic_threats: Sequence[tuple[float, float, float, float, float]] = (),
         goal_theta: float | None = None,
+        waypoints: Sequence[tuple[float, float]] = (),
     ) -> tuple[str | int, dict[str, float]] | None:
-        """Choose continuous parameters via exploration probe or shooting MPC over learned ``B``."""
+        """Choose continuous parameters via exploration probe or vectorized 2-stage MPC."""
         bounds_map = self.extract_actuator_bounds(observation)
         if not bounds_map:
             return None
@@ -852,11 +893,30 @@ class ContinuousControlSynthesizer:
         his = np.array([b[1] for b in model.bounds], dtype=float)
         mids = 0.5 * (los + his)
 
-        # Gentle excitation phase: excite coupled axes cleanly while ensuring forward motion from rest
-        if model.samples < max(3, m + 1):
+        # Gentle excitation phase (or unstick stall recovery when stationary after retained model)
+        stalled = self._stall_steps.get(aid, 0) >= 3 and abs(p_spd) < 0.05
+        if model.samples < max(3, m + 1) or stalled:
             u = mids.copy()
             spans = his - los
-            if p_th is not None and m >= 2:
+            if stalled:
+                for ax in range(m):
+                    if abs(los[ax] + his[ax]) > 1e-4:
+                        u[ax] = float(np.clip(mids[ax] + 0.35 * spans[ax], los[ax], his[ax]))
+                # Probe gentle asymmetric-plus excitation on stalled step
+                idx_s = self._stall_steps.get(aid, 0)
+                if p_th is not None and m >= 2:
+                    for ax in range(m):
+                        if abs(los[ax] + his[ax]) <= 1e-4:
+                            u[ax] = float(
+                                np.clip(
+                                    mids[ax] + (0.15 if idx_s % 2 == 0 else -0.15) * spans[ax],
+                                    los[ax],
+                                    his[ax],
+                                )
+                            )
+                        else:
+                            u[ax] = float(np.clip(his[ax] * 0.8 + mids[ax] * 0.2, los[ax], his[ax]))
+            elif p_th is not None and m >= 2:
                 idx = model.samples
                 if idx == 0:
                     u = np.clip(mids + 0.15 * spans, los, his)
@@ -875,14 +935,24 @@ class ContinuousControlSynthesizer:
                 u[axis] = float(np.clip(mids[axis] + step_delta, los[axis], his[axis]))
             return aid, {name: round(float(u[i]), 4) for i, name in enumerate(model.param_names)}
 
-        # Shooting MPC over smooth candidate grid in R^m
+        # Vectorized shooting MPC over candidate grid + 2-stage piecewise sequence refinement
         has_heading = p_th is not None
-        if m <= 2 and has_heading:
-            base_frac = np.array([-1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 1.0], dtype=float)
+        if m == 1 and has_heading:
+            fine_frac = np.array(
+                [-1.0, -0.6, -0.35, -0.2, -0.1, -0.04, 0.0, 0.04, 0.1, 0.2, 0.35, 0.6, 1.0],
+                dtype=float,
+            )
             grid_axes = [
-                np.linspace(los[i], his[i], 7)
-                if abs(los[i] + his[i]) > 1e-4
-                else mids[i] + 0.5 * (his[i] - los[i]) * base_frac
+                np.linspace(los[0], his[0], 13)
+                if abs(los[0] + his[0]) > 1e-4
+                else mids[0] + 0.5 * (his[0] - los[0]) * fine_frac
+            ]
+        elif m <= 2 and has_heading:
+            sym_frac = np.array([-1.0, -0.6, -0.3, -0.12, 0.0, 0.12, 0.3, 0.6, 1.0], dtype=float)
+            asym_frac = np.array([-1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 1.0], dtype=float)
+            grid_axes = [
+                mids[i]
+                + 0.5 * (his[i] - los[i]) * (asym_frac if abs(los[i] + his[i]) > 1e-4 else sym_frac)
                 for i in range(m)
             ]
         else:
@@ -893,86 +963,253 @@ class ContinuousControlSynthesizer:
 
         gx, gy = goal_xy
         h_cells, w_cells = bounds_hw
-        best_cost = float("inf")
-        best_u = mids
-        best_fallback: tuple[int, float] | None = None
-        best_fallback_u = mids
-        horizon = 10 if (has_heading and m <= 2) else 6
+        obs_mask = np.zeros((h_cells, w_cells), dtype=bool)
+        if obstacles:
+            for r_obs, c_obs in obstacles:
+                if 0 <= r_obs < h_cells and 0 <= c_obs < w_cells:
+                    obs_mask[r_obs, c_obs] = True
 
-        for u_cand in candidates:
-            cx, cy, cth, cspd = px, py, (p_th if p_th is not None else 0.0), p_spd
-            collided = False
-            traj_cost = 0.03 * float(np.sum((u_cand - model.last_u) ** 2))
-            clear_steps = 0
-            last_d_goal = math.hypot(gx - cx, gy - cy)
-            for t in range(1, horizon + 1):
-                delta = model.predict_delta(u_cand, speed=cspd)
-                prev_cx, prev_cy = cx, cy
+        threat_arr = (
+            np.asarray(dynamic_threats, dtype=float).reshape(-1, 5)
+            if dynamic_threats
+            else np.empty((0, 5), dtype=float)
+        )
+
+        wp_arr = (
+            np.asarray(waypoints, dtype=float).reshape(-1, 2)
+            if len(waypoints) >= 2
+            else np.empty((0, 2), dtype=float)
+        )
+        curve_ahead = 0.0
+        if wp_arr.shape[0] >= 2:
+            segs = np.diff(wp_arr, axis=0)
+            seg_lens = np.hypot(segs[:, 0], segs[:, 1])
+            valid_seg = seg_lens > 1e-4
+            if np.count_nonzero(valid_seg) >= 2:
+                seg_dirs = np.arctan2(segs[valid_seg, 1], segs[valid_seg, 0])
+                d_angs = np.abs((np.diff(seg_dirs) + math.pi) % (2.0 * math.pi) - math.pi)
+                curve_ahead = float(np.max(d_angs))
+                if has_heading and p_th is not None:
+                    entry_turn = abs(wrap_angle_rad(float(seg_dirs[0]) - float(p_th)))
+                    curve_ahead = max(curve_ahead, 0.7 * entry_turn)
+            segs_ab = segs
+            seg_ab_len2 = np.maximum(1e-8, np.sum(segs_ab * segs_ab, axis=1))
+        else:
+            segs_ab = np.empty((0, 2), dtype=float)
+            seg_ab_len2 = np.empty((0,), dtype=float)
+
+        horizon = 12 if (has_heading and m <= 2) else 6
+        start_th = float(p_th) if p_th is not None else 0.0
+
+        def _rollout_batch(
+            u_seq: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            n_cand, h_steps, _ = u_seq.shape
+            cx = np.full(n_cand, px, dtype=float)
+            cy = np.full(n_cand, py, dtype=float)
+            cth = np.full(n_cand, start_th, dtype=float)
+            cspd = np.full(n_cand, p_spd, dtype=float)
+            alive = np.ones(n_cand, dtype=bool)
+            clear_steps = np.zeros(n_cand, dtype=int)
+            last_d_goal = np.full(n_cand, math.hypot(gx - px, gy - py), dtype=float)
+
+            # Penalize abrupt initial step change + high-frequency piecewise jumps
+            traj_cost = 0.03 * np.sum((u_seq[:, 0, :] - model.last_u[None, :]) ** 2, axis=1)
+            if h_steps > 1:
+                du = np.diff(u_seq, axis=1)
+                traj_cost += 0.015 * np.sum(du * du, axis=(1, 2))
+
+            has_wps = wp_arr.shape[0] >= 2
+            has_threats = threat_arr.shape[0] > 0
+
+            for t in range(1, h_steps + 1):
+                if not np.any(alive):
+                    break
+                delta = model.predict_delta_batch(u_seq[:, t - 1, :], cspd)
+                prev_cx = cx.copy()
+                prev_cy = cy.copy()
                 if has_heading:
-                    dtheta = float(delta[2])
-                    dfwd = float(delta[0])
-                    dlat = float(delta[1])
-                    mid_th = wrap_angle_rad(cth + 0.5 * dtheta)
-                    cth = wrap_angle_rad(cth + dtheta)
-                    cx += dfwd * math.cos(mid_th) - dlat * math.sin(mid_th)
-                    cy += dfwd * math.sin(mid_th) + dlat * math.cos(mid_th)
-                    cspd += float(delta[3])
+                    dtheta = delta[:, 2]
+                    dfwd = delta[:, 0]
+                    dlat = delta[:, 1]
+                    mid_th = (cth + 0.5 * dtheta + math.pi) % (2.0 * math.pi) - math.pi
+                    cth = (cth + dtheta + math.pi) % (2.0 * math.pi) - math.pi
+                    cos_m = np.cos(mid_th)
+                    sin_m = np.sin(mid_th)
+                    cx = cx + dfwd * cos_m - dlat * sin_m
+                    cy = cy + dfwd * sin_m + dlat * cos_m
+                    cspd = cspd + delta[:, 3]
                 else:
-                    cx += float(delta[0])
-                    cy += float(delta[1])
-                if not (
-                    0.25 <= cx <= float(w_cells) - 0.25 and 0.25 <= cy <= float(h_cells) - 0.25
-                ):
-                    collided = True
-                    break
-                rr = max(0, min(h_cells - 1, int(round((float(h_cells) - 0.5) - cy))))
-                cc = max(0, min(w_cells - 1, int(round(cx - 0.5))))
-                if (rr, cc) in obstacles:
-                    collided = True
-                    break
-                if any(
-                    math.hypot(
-                        (0.5 * (prev_cx + cx)) - (tx + tvx * (t - 0.5)),
-                        (0.5 * (prev_cy + cy)) - (ty + tvy * (t - 0.5)),
+                    cx = cx + delta[:, 0]
+                    cy = cy + delta[:, 1]
+
+                in_bounds = (
+                    (cx >= 0.25)
+                    & (cx <= float(w_cells) - 0.25)
+                    & (cy >= 0.25)
+                    & (cy <= float(h_cells) - 0.25)
+                )
+                rr = np.clip(np.rint((float(h_cells) - 0.5) - cy).astype(int), 0, h_cells - 1)
+                cc = np.clip(np.rint(cx - 0.5).astype(int), 0, w_cells - 1)
+                safe = alive & in_bounds & (~obs_mask[rr, cc])
+
+                if has_threats and np.any(safe):
+                    s_idx = np.flatnonzero(safe)
+                    tx_mid = threat_arr[:, 0] + threat_arr[:, 2] * (t - 0.5)
+                    ty_mid = threat_arr[:, 1] + threat_arr[:, 3] * (t - 0.5)
+                    tx_end = threat_arr[:, 0] + threat_arr[:, 2] * t
+                    ty_end = threat_arr[:, 1] + threat_arr[:, 3] * t
+                    trad = threat_arr[:, 4][None, :]
+                    mid_x = 0.5 * (prev_cx[s_idx] + cx[s_idx])
+                    mid_y = 0.5 * (prev_cy[s_idx] + cy[s_idx])
+                    d_mid = np.hypot(
+                        mid_x[:, None] - tx_mid[None, :], mid_y[:, None] - ty_mid[None, :]
                     )
-                    <= trad
-                    or math.hypot(cx - (tx + tvx * t), cy - (ty + tvy * t)) <= trad
-                    for tx, ty, tvx, tvy, trad in dynamic_threats
-                ):
-                    collided = True
+                    d_end = np.hypot(
+                        cx[s_idx, None] - tx_end[None, :], cy[s_idx, None] - ty_end[None, :]
+                    )
+                    hit = np.any((d_mid <= trad) | (d_end <= trad), axis=1)
+                    safe[s_idx[hit]] = False
+
+                alive = safe
+                if not np.any(alive):
                     break
-                clear_steps = t
-                d_goal = math.hypot(gx - cx, gy - cy)
-                last_d_goal = d_goal
-                traj_cost += d_goal
+
+                clear_steps[alive] = t
+                d_goal = np.hypot(gx - cx, gy - cy)
+                last_d_goal = np.where(alive, d_goal, last_d_goal)
+                step_cost = d_goal.copy()
+
+                if has_wps:
+                    a = wp_arr[:-1]
+                    ap_x = cx[:, None] - a[None, :, 0]
+                    ap_y = cy[:, None] - a[None, :, 1]
+                    proj = np.clip(
+                        (ap_x * segs_ab[None, :, 0] + ap_y * segs_ab[None, :, 1])
+                        / seg_ab_len2[None, :],
+                        0.0,
+                        1.0,
+                    )
+                    dx_seg = ap_x - proj * segs_ab[None, :, 0]
+                    dy_seg = ap_y - proj * segs_ab[None, :, 1]
+                    cte = np.sqrt(np.min(dx_seg * dx_seg + dy_seg * dy_seg, axis=1))
+                    step_cost = step_cost + 1.8 * cte
+
                 if has_heading:
-                    des_th = math.atan2(gy - cy, gx - cx)
-                    ang_err = abs(wrap_angle_rad(des_th - cth))
+                    des_th = np.arctan2(gy - cy, gx - cx)
+                    ang_err = np.abs((des_th - cth + math.pi) % (2.0 * math.pi) - math.pi)
                     if goal_theta is not None:
                         blend = 1.0 / (1.0 + 0.25 * d_goal * d_goal)
-                        pose_err = abs(wrap_angle_rad(goal_theta - cth))
-                        traj_cost += 0.35 * (1.0 - blend) * ang_err + 0.85 * blend * pose_err
-                        traj_cost += (0.08 + 0.45 * blend) * abs(cspd) / (1.0 + d_goal)
+                        pose_err = np.abs((goal_theta - cth + math.pi) % (2.0 * math.pi) - math.pi)
+                        step_cost = (
+                            step_cost + 0.35 * (1.0 - blend) * ang_err + 0.85 * blend * pose_err
+                        )
+                        step_cost = step_cost + (0.08 + 0.45 * blend) * np.abs(cspd) / (
+                            1.0 + d_goal
+                        )
                     else:
-                        traj_cost += 0.35 * ang_err
-                        if ang_err > 0.25 and abs(cspd) > 1.5:
-                            traj_cost += (
-                                (1.2 + 2.0 * ang_err) * (ang_err - 0.25) * (abs(cspd) - 1.5)
-                            )
-                        elif abs(cspd) > 6.5:
-                            traj_cost += 0.05 * ((abs(cspd) - 6.5) ** 2)
-                        traj_cost += 0.08 * abs(cspd) / (1.0 + d_goal)
-            if collided:
-                fb_key = (-clear_steps, last_d_goal)
-                if best_fallback is None or fb_key < best_fallback:
-                    best_fallback = fb_key
-                    best_fallback_u = u_cand
-                continue
-            if traj_cost < best_cost:
-                best_cost = traj_cost
-                best_u = u_cand
+                        step_cost = step_cost + 0.35 * ang_err
+                        eff_turn = np.maximum(ang_err, 0.55 * curve_ahead) if has_wps else ang_err
+                        abs_spd = np.abs(cspd)
+                        brake_mask = (eff_turn > 0.25) & (abs_spd > 1.5)
+                        step_cost = step_cost + np.where(
+                            brake_mask,
+                            (1.2 + 2.0 * eff_turn) * (eff_turn - 0.25) * (abs_spd - 1.5),
+                            0.0,
+                        )
+                        spd_cap = 4.2 if (has_wps and curve_ahead > 0.40) else 5.8
+                        cap_mask = (~brake_mask) & (abs_spd > spd_cap)
+                        step_cost = step_cost + np.where(
+                            cap_mask, 0.65 * ((abs_spd - spd_cap) ** 2), 0.0
+                        )
+                        step_cost = step_cost + 0.08 * abs_spd / (1.0 + d_goal)
 
-        chosen_u = best_u if best_cost < float("inf") else best_fallback_u
+                traj_cost = np.where(alive, traj_cost + step_cost, traj_cost)
+
+            return alive, traj_cost, clear_steps, last_d_goal
+
+        # Stage 1: Evaluate all constant-control trajectories vectorized
+        u_seq1 = np.broadcast_to(candidates[:, None, :], (candidates.shape[0], horizon, m)).copy()
+        alive1, cost1, clear1, dlast1 = _rollout_batch(u_seq1)
+
+        best_u = mids
+        best_cost = float("inf")
+        best_fb_key: tuple[int, float] | None = None
+        best_fb_u = mids
+
+        if np.any(alive1):
+            surv_idx = np.flatnonzero(alive1)
+            win = surv_idx[int(np.argmin(cost1[surv_idx]))]
+            best_cost = float(cost1[win])
+            best_u = candidates[win]
+        else:
+            order_fb = np.lexsort((dlast1, -clear1))
+            fb = int(order_fb[0])
+            best_fb_key = (-int(clear1[fb]), float(dlast1[fb]))
+            best_fb_u = candidates[fb]
+
+        # Stage 2: 2-phase piecewise refinement [(u_0 for t=1..split), (u_1 for t=split+1..H)]
+        if horizon >= 6 and m >= 1:
+            split_t = max(2, horizon // 3)
+            rank_score = np.where(alive1, cost1, 1e6 - 1e3 * clear1 + dlast1)
+            top_k = np.argsort(rank_score)[: min(8, candidates.shape[0])]
+
+            # Compact second-stage policies: hold, straighten, counter-steer, moderate/brake
+            u1_list: list[np.ndarray] = []
+            for idx_k in top_k:
+                u0 = candidates[idx_k]
+                u1_vars = [u0.copy()]
+                u_zero = u0.copy()
+                for ax in range(m):
+                    if abs(los[ax] + his[ax]) <= 1e-4:
+                        u_zero[ax] = mids[ax]
+                u1_vars.append(u_zero)
+                # Reverse symmetric axes (e.g., S-curve counter-steer / opposite curvature)
+                for mult in (-0.6, -1.0):
+                    u_rev = u0.copy()
+                    for ax in range(m):
+                        if abs(los[ax] + his[ax]) <= 1e-4:
+                            u_rev[ax] = float(
+                                np.clip(mids[ax] + mult * (u0[ax] - mids[ax]), los[ax], his[ax])
+                            )
+                    u1_vars.append(u_rev)
+                # Decelerate / modulate asymmetric or second axis if present
+                if m >= 2:
+                    for ax in range(m):
+                        if abs(los[ax] + his[ax]) <= 1e-4:
+                            continue
+                        for frac in (0.0, 0.35, -0.5):
+                            u_mod = u_zero.copy()
+                            u_mod[ax] = float(
+                                np.clip(
+                                    mids[ax] + 0.5 * (his[ax] - los[ax]) * frac, los[ax], his[ax]
+                                )
+                            )
+                            u1_vars.append(u_mod)
+                # Build piecewise horizon tensor rows
+                for u1 in u1_vars:
+                    row = np.empty((horizon, m), dtype=float)
+                    row[:split_t, :] = u0
+                    row[split_t:, :] = u1
+                    u1_list.append(row)
+
+            if u1_list:
+                u_seq2 = np.stack(u1_list, axis=0)
+                alive2, cost2, clear2, dlast2 = _rollout_batch(u_seq2)
+                if np.any(alive2):
+                    surv2 = np.flatnonzero(alive2)
+                    win2 = surv2[int(np.argmin(cost2[surv2]))]
+                    if float(cost2[win2]) < best_cost:
+                        best_cost = float(cost2[win2])
+                        best_u = u_seq2[win2, 0, :]
+                elif best_cost == float("inf"):
+                    order_fb2 = np.lexsort((dlast2, -clear2))
+                    fb2 = int(order_fb2[0])
+                    fb_key2 = (-int(clear2[fb2]), float(dlast2[fb2]))
+                    if best_fb_key is None or fb_key2 < best_fb_key:
+                        best_fb_u = u_seq2[fb2, 0, :]
+
+        chosen_u = best_u if best_cost < float("inf") else best_fb_u
         return aid, {name: round(float(chosen_u[i]), 4) for i, name in enumerate(model.param_names)}
 
 

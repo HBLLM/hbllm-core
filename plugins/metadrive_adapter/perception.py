@@ -109,8 +109,8 @@ class MetaDrivePerceptionLifter:
                 lanes.append(nav.current_lane)
         return lanes
 
-    def _resolve_goal_world(self, env: Any) -> tuple[float, float]:
-        """Compute ahead centerline waypoint `(gx, gy)` strictly along the navigation route."""
+    def _resolve_waypoints_world(self, env: Any) -> list[tuple[float, float]]:
+        """Sample ordered centerline waypoints ``[+6, +12, +18, +26, +34]m`` along route."""
         agent = env.agent
         ax, ay = float(agent.position[0]), float(agent.position[1])
         ah = float(agent.heading_theta)
@@ -130,30 +130,44 @@ class MetaDrivePerceptionLifter:
         else:
             track_lane = cur_lane
 
-        ahead = max(12.0, min(self.lookahead_m, abs(float(agent.speed)) * 1.3 + 10.0))
+        spd = abs(float(agent.speed))
+        base_ahead = max(12.0, min(self.lookahead_m, spd * 1.3 + 10.0))
+        offsets = (6.0, 12.0, base_ahead, max(base_ahead + 8.0, 26.0), max(base_ahead + 16.0, 34.0))
         if track_lane is not None:
             try:
                 s_cur, _lat = track_lane.local_coordinates(agent.position)
                 lane_len = float(getattr(track_lane, "length", 0.0) or 0.0)
-                if float(s_cur) + ahead <= lane_len:
-                    pt = track_lane.position(float(s_cur) + ahead, 0.0)
-                    return float(pt[0]), float(pt[1])
-                nxt_lanes = list(getattr(nav, "next_ref_lanes", ()) or ())
-                if nxt_lanes:
-                    lane_idx = ref_lanes.index(track_lane) if track_lane in ref_lanes else 0
-                    nxt_lane = nxt_lanes[min(lane_idx, len(nxt_lanes) - 1)]
-                    rem = max(0.0, float(s_cur) + ahead - lane_len)
-                    nxt_len = float(getattr(nxt_lane, "length", rem) or rem)
-                    pt = nxt_lane.position(min(rem, nxt_len), 0.0)
-                    return float(pt[0]), float(pt[1])
-                if hasattr(nav, "get_checkpoints"):
+                nxt_lanes = (
+                    list(getattr(nav, "next_ref_lanes", ()) or ()) if nav is not None else []
+                )
+                lane_idx = ref_lanes.index(track_lane) if track_lane in ref_lanes else 0
+                nxt_lane = nxt_lanes[min(lane_idx, len(nxt_lanes) - 1)] if nxt_lanes else None
+                nxt_len = float(getattr(nxt_lane, "length", 0.0) or 0.0) if nxt_lane else 0.0
+                pts: list[tuple[float, float]] = []
+                for dist in offsets:
+                    s_tgt = float(s_cur) + dist
+                    if s_tgt <= lane_len:
+                        pt = track_lane.position(s_tgt, 0.0)
+                        pts.append((float(pt[0]), float(pt[1])))
+                    elif nxt_lane is not None and nxt_len > 0.0:
+                        rem = max(0.0, s_tgt - lane_len)
+                        pt = nxt_lane.position(min(rem, nxt_len), 0.0)
+                        pts.append((float(pt[0]), float(pt[1])))
+                if not pts and nav is not None and hasattr(nav, "get_checkpoints"):
                     ck0, _ck1 = nav.get_checkpoints()
                     if len(ck0) >= 2:
-                        return float(ck0[0]), float(ck0[1])
+                        pts.append((float(ck0[0]), float(ck0[1])))
+                if pts:
+                    return pts
             except Exception:
                 pass
 
-        return ax + ahead * math.cos(ah), ay + ahead * math.sin(ah)
+        return [(ax + d * math.cos(ah), ay + d * math.sin(ah)) for d in offsets]
+
+    def _resolve_goal_world(self, env: Any) -> tuple[float, float]:
+        """Return primary lookahead waypoint `(gx, gy)` strictly along navigation route."""
+        pts = self._resolve_waypoints_world(env)
+        return pts[min(2, len(pts) - 1)]
 
     @staticmethod
     def _point_near_lane(ln: Any, wx: float, wy: float) -> bool:
@@ -181,7 +195,7 @@ class MetaDrivePerceptionLifter:
         h_cells, w_cells = frame.shape_hw
         ego_cx, ego_cy = frame.world_to_xy(ego_wx, ego_wy)
         ego_r, ego_c = frame.xy_to_rc(ego_cx, ego_cy)
-        radius = 9
+        radius = 12
         for dr in range(-radius, radius + 1):
             rr = ego_r + dr
             if not (0 <= rr < h_cells):
@@ -230,8 +244,13 @@ class MetaDrivePerceptionLifter:
         ego_cx, ego_cy = frame.world_to_xy(ego_wx, ego_wy)
         ego_r, ego_c = frame.xy_to_rc(ego_cx, ego_cy)
 
-        g_wx, g_wy = self._resolve_goal_world(env)
+        wp_world = self._resolve_waypoints_world(env)
+        g_wx, g_wy = wp_world[min(2, len(wp_world) - 1)]
         g_cx, g_cy = frame.world_to_xy(g_wx, g_wy)
+        waypoints = [
+            (round(wx_c, 4), round(wy_c, 4))
+            for wx_c, wy_c in (frame.world_to_xy(px, py) for px, py in wp_world)
+        ]
 
         entities: list[dict[str, Any]] = []
         objs = env.engine.get_objects() if getattr(env, "engine", None) is not None else {}
@@ -305,7 +324,9 @@ class MetaDrivePerceptionLifter:
                 "barriers": barriers,
                 "entities": entities,
                 "continuous": True,
+                "waypoints": waypoints,
             },
+            "waypoints": waypoints,
             "step": int(step_index),
             "world_dist": round(dist_world, 3),
         }

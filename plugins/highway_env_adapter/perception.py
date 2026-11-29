@@ -93,8 +93,10 @@ class HighwayPerceptionLifter:
             shape_hw=(h_cells, w_cells),
         )
 
-    def _resolve_goal_world(self, env: Any, raw_obs: Any) -> tuple[float, float, float | None]:
-        """Compute target `(goal_wx, goal_wy, goal_heading)` from parking goal or ahead road lane."""
+    def _resolve_waypoints_world(
+        self, env: Any, raw_obs: Any
+    ) -> tuple[list[tuple[float, float]], float | None]:
+        """Compute ordered `(wx, wy)` route waypoints and optional terminal heading."""
         uw = env.unwrapped
         veh = uw.vehicle
         vx, vy = float(veh.position[0]), float(veh.position[1])
@@ -109,26 +111,20 @@ class HighwayPerceptionLifter:
             gh: float | None = None
             if len(dg) >= 6 and (abs(float(dg[4])) > 1e-6 or abs(float(dg[5])) > 1e-6):
                 gh = math.atan2(float(dg[5]), float(dg[4]))
-            return gx, gy, gh
+            return [(gx, gy)], gh
 
         lane = getattr(veh, "lane", None)
         road = getattr(uw, "road", None)
         network = getattr(road, "network", None) if road is not None else None
+        ahead = max(10.0, min(self.lookahead_m, abs(float(veh.speed)) * 1.4 + 8.0))
+        offsets = (5.0, 10.0, ahead, max(ahead + 6.0, 22.0), max(ahead + 12.0, 28.0))
         if lane is not None:
             try:
                 s_cur, _lat = lane.local_coordinates(veh.position)
-                ahead = max(10.0, min(self.lookahead_m, abs(float(veh.speed)) * 1.4 + 8.0))
-                s_tgt = float(s_cur) + ahead
                 lane_len = float(getattr(lane, "length", 0.0) or 0.0)
-                if s_tgt <= lane_len or network is None:
-                    pt = lane.position(min(s_tgt, lane_len if lane_len > 0 else s_tgt), 0.0)
-                    hd = float(lane.heading_at(min(s_tgt, lane_len if lane_len > 0 else s_tgt)))
-                    return float(pt[0]), float(pt[1]), hd
-
-                # Step into successor lane when nearing the end of the current road segment
                 cur_idx = getattr(veh, "lane_index", None)
-                rem = s_tgt - lane_len
-                if cur_idx is not None and len(cur_idx) >= 2:
+                nxt_lane = None
+                if network is not None and cur_idx is not None and len(cur_idx) >= 2:
                     next_map = network.graph.get(cur_idx[1], {})
                     if next_map:
                         nxt_to = next(iter(next_map.keys()))
@@ -140,14 +136,33 @@ class HighwayPerceptionLifter:
                                 else 0
                             )
                             nxt_lane = cand_lanes[max(0, preferred_id)]
-                            nxt_s = min(rem, float(getattr(nxt_lane, "length", rem)))
-                            pt = nxt_lane.position(nxt_s, 0.0)
-                            hd = float(nxt_lane.heading_at(nxt_s))
-                            return float(pt[0]), float(pt[1]), hd
+                nxt_len = float(getattr(nxt_lane, "length", 0.0) or 0.0) if nxt_lane else 0.0
+                pts: list[tuple[float, float]] = []
+                last_hd = vh
+                for dist in offsets:
+                    s_tgt = float(s_cur) + dist
+                    if s_tgt <= lane_len or network is None:
+                        s_clamp = min(s_tgt, lane_len if lane_len > 0 else s_tgt)
+                        pt = lane.position(s_clamp, 0.0)
+                        pts.append((float(pt[0]), float(pt[1])))
+                        last_hd = float(lane.heading_at(s_clamp))
+                    elif nxt_lane is not None and nxt_len > 0.0:
+                        rem = min(s_tgt - lane_len, nxt_len)
+                        pt = nxt_lane.position(rem, 0.0)
+                        pts.append((float(pt[0]), float(pt[1])))
+                        last_hd = float(nxt_lane.heading_at(rem))
+                if pts:
+                    return pts, last_hd
             except Exception:
                 pass
 
-        return vx + 15.0 * math.cos(vh), vy + 15.0 * math.sin(vh), vh
+        return [(vx + 15.0 * math.cos(vh), vy + 15.0 * math.sin(vh))], vh
+
+    def _resolve_goal_world(self, env: Any, raw_obs: Any) -> tuple[float, float, float | None]:
+        """Compute target `(goal_wx, goal_wy, goal_heading)` from parking goal or ahead road lane."""
+        pts, hd = self._resolve_waypoints_world(env, raw_obs)
+        gx, gy = pts[min(2, len(pts) - 1)]
+        return gx, gy, hd
 
     def _collect_local_barriers(
         self, env: Any, ego_wx: float, ego_wy: float
@@ -260,8 +275,13 @@ class HighwayPerceptionLifter:
         ego_cx, ego_cy = frame.world_to_xy(ego_wx, ego_wy)
         ego_r, ego_c = frame.xy_to_rc(ego_cx, ego_cy)
 
-        g_wx, g_wy, _g_hd = self._resolve_goal_world(env, raw_obs)
+        wp_world, _g_hd = self._resolve_waypoints_world(env, raw_obs)
+        g_wx, g_wy = wp_world[min(2, len(wp_world) - 1)]
         g_cx, g_cy = frame.world_to_xy(g_wx, g_wy)
+        waypoints = [
+            (round(wx_c, 4), round(wy_c, 4))
+            for wx_c, wy_c in (frame.world_to_xy(px, py) for px, py in wp_world)
+        ]
 
         road = getattr(uw, "road", None)
         other_vehicles = [v for v in (getattr(road, "vehicles", ()) or ()) if v is not veh]
@@ -316,7 +336,9 @@ class HighwayPerceptionLifter:
                 "barriers": barriers,
                 "entities": entities,
                 "continuous": True,
+                "waypoints": waypoints,
             },
+            "waypoints": waypoints,
             "step": int(step_index),
             "world_dist": round(dist_world, 3),
             "fatal_features": [2],
