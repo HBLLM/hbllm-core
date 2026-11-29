@@ -33,6 +33,7 @@ MATH_CAPABILITIES: tuple[str, ...] = (
     "math.topology_cuts",
     "math.symmetry_score",
     "math.set_cardinality",
+    "math.cardinality_propagate",
     "math.geodesic_field",
     "math.bellman_risk_backup",
     "math.collision_cone",
@@ -153,6 +154,85 @@ def compute_set_cardinality(
         "equals": sa == sb,
         "subset": sa.issubset(sb),
         "disjoint": sa.isdisjoint(sb),
+    }
+
+
+def compute_cardinality_propagation(
+    constraints: Sequence[Mapping[str, Any]],
+    *,
+    known_safe: Sequence[Any] = (),
+    known_hazard: Sequence[Any] = (),
+    max_rounds: int = 64,
+) -> dict[str, Any]:
+    """Cardinality-constraint propagation ALU (arc-consistency, domain-blind).
+
+    Each constraint is `{"cells": [hashable ids], "count": int}` meaning exactly
+    `count` of those ids are hazards. Ids are opaque: cell lists are converted to
+    tuples so composite ids (e.g. coordinate lists) work; no spatial logic is applied.
+
+    Unit propagation to a bounded fixpoint:
+    - remove known ids from each constraint and subtract known hazards from count;
+    - count == 0 marks all remaining ids safe;
+    - count == len(remaining) marks all remaining ids hazards;
+    - subset rule: when constraint A's cells ⊂ B's cells, derive (B−A, countB−countA).
+
+    Returns {"safe": [...], "hazard": [...], "consistent": bool}, with ids sorted
+    by repr for mixed types. consistent=False on contradiction.
+    """
+
+    def _norm_id(cell: Any) -> Any:
+        return tuple(cell) if isinstance(cell, list) else cell
+
+    safe: set[Any] = {_norm_id(c) for c in known_safe}
+    hazard: set[Any] = {_norm_id(c) for c in known_hazard}
+    work: list[tuple[frozenset[Any], int]] = [
+        (frozenset(_norm_id(c) for c in con.get("cells", ())), int(con.get("count", 0)))
+        for con in constraints
+    ]
+
+    consistent = True
+    for _round in range(max(1, int(max_rounds))):
+        changed = False
+        reduced: list[tuple[frozenset[Any], int]] = []
+        for cells, count in work:
+            remaining = cells - safe - hazard
+            needed = count - len(cells & hazard)
+            if needed < 0 or needed > len(remaining):
+                consistent = False
+            if needed == 0:
+                new_safe = remaining - safe
+                if new_safe:
+                    safe |= remaining
+                    changed = True
+            elif len(remaining) > 0 and needed == len(remaining):
+                new_haz = remaining - hazard
+                if new_haz:
+                    hazard |= remaining
+                    changed = True
+            reduced.append((cells, count))
+        work = reduced
+
+        # Subset rule: derive (B−A, countB−countA) when A ⊂ B
+        snapshot = list(work)
+        derived: set[tuple[frozenset[Any], int]] = set(snapshot)
+        for a_cells, a_count in snapshot:
+            for b_cells, b_count in snapshot:
+                if a_cells < b_cells:
+                    cand = (b_cells - a_cells, b_count - a_count)
+                    if cand not in derived:
+                        derived.add(cand)
+                        changed = True
+        work = list(derived)
+
+        if not changed or not consistent:
+            break
+
+    if safe & hazard:
+        consistent = False
+    return {
+        "safe": sorted(safe, key=repr),
+        "hazard": sorted(hazard, key=repr),
+        "consistent": consistent,
     }
 
 
@@ -300,6 +380,12 @@ class MathCapabilityExecutor:
             )
         if cap == "math.set_cardinality":
             return compute_set_cardinality(params.get("items_a", ()), params.get("items_b"))
+        if cap == "math.cardinality_propagate":
+            return compute_cardinality_propagation(
+                params.get("constraints", ()),
+                known_safe=params.get("known_safe", ()),
+                known_hazard=params.get("known_hazard", ()),
+            )
         if cap == "math.geodesic_field":
             return compute_geodesic_field(
                 params.get("grid"),
@@ -387,6 +473,7 @@ __all__ = [
     "MathCapabilityExecutor",
     "compute_bayesian_posterior_update",
     "compute_bellman_risk_backup",
+    "compute_cardinality_propagation",
     "compute_collision_cone",
     "compute_connected_components",
     "compute_fuzzy_bipolar",

@@ -39,7 +39,7 @@ When `KernelServices.create_default()` boots, it registers capabilities across s
 | `planning_capabilities.py` | `PlanningCapabilityExecutor` | `planning.generate_candidates`, `planning.validate`, `planning.expand` | Least-privilege in-memory (`IN_PROCESS`) |
 | `routing_capabilities.py` | `RoutingCapabilityExecutor` | `routing.resolve_route`, `execution.sandbox_run` | `execution.sandbox_run` enforces `IsolationMode.SUBPROCESS` |
 | `world_capabilities.py` | `WorldKernelCapabilityExecutor` | World state inspection, prediction (`world_prediction`), & simulation capabilities | Least-privilege in-memory (`IN_PROCESS`) |
-| `math_capabilities.py` | `MathCapabilityExecutor` | Connected components, topology cuts, symmetry, geodesic/Bellman/Bayesian ALUs, and `math.fuzzy.{membership,eval,compose,hedge,bipolar}` | Stateless Layer-0 ALU (`IN_PROCESS`) |
+| `math_capabilities.py` | `MathCapabilityExecutor` | Connected components, topology cuts, symmetry, cardinality & cardinality-propagation, geodesic/Bellman/Bayesian ALUs, and `math.fuzzy.{membership,eval,compose,hedge,bipolar}` | Stateless Layer-0 ALU (`IN_PROCESS`) |
 
 ---
 

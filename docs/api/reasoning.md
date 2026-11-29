@@ -47,7 +47,7 @@ The **Cognitive Execution Runtime** provides formal execution semantics and comp
 | `EmbodiedCausalOperator` | `operators.embodied_causal` | `PLANNING`, `CAUSAL`, `SPATIAL` |
 | `SNNReasoningOperator` | `operators.snn_reasoning` | `CAUSAL`, `EXPLANATION`, `DIAGNOSIS`, `PREDICTION` |
 
-> **Auxiliary Schema & Verification Engines:** `RelationalSchemaInducer` (`operators.relational_schema`), `SkillMacroChunker` (`operators.skill_chunker`), `TemporalVelocityModel` (`operators.temporal_dynamics`), and `SourceVerifier` (`source_verifier`).
+> **Auxiliary Schema & Verification Engines:** `RelationalSchemaInducer` (`operators.relational_schema`), `SkillMacroChunker` (`operators.skill_chunker`), `TemporalVelocityModel` (`operators.temporal_dynamics`).
 
 ---
 

@@ -76,6 +76,7 @@ class CognitiveSystemConfig:
     enable_grounding: bool = True
     enable_fuzzy_grounding: bool = False
     enable_fuzzy_reasoning: bool = False
+    enable_concept_predictions: bool = False
     perception_mode: str = "handcrafted"  # handcrafted | snn | learned
     enable_brain_llm: bool = False
     enable_autonomous_curiosity: bool = False
@@ -266,7 +267,10 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     from hbllm.hcir.snn.neuromodulation import NeuromodulationEngine
 
     reasoning_rt = UnifiedReasoningRuntime(
-        create_default_operator_registry(enable_fuzzy_reasoning=cfg.enable_fuzzy_reasoning)
+        create_default_operator_registry(
+            enable_fuzzy_reasoning=cfg.enable_fuzzy_reasoning,
+            enable_concept_predictions=cfg.enable_concept_predictions,
+        )
     )
     neuromod = NeuromodulationEngine()
     lex_acq = LexiconAcquisitionLoop(workspace.graph)

@@ -24,6 +24,11 @@ from hbllm.hcir.graph import (
     ObservationNode,
     PredictionNode,
 )
+from hbllm.hcir.grounding.concepts.bridge import (
+    ConceptPredictionBridge,
+    ConceptPredictionSpec,
+)
+from hbllm.hcir.grounding.concepts.registry import GroundedConceptRegistry
 from hbllm.hcir.reasoning.operators.base import (
     CognitiveContext,
     CognitiveResult,
@@ -48,8 +53,9 @@ class PredictionOperator:
     as proposed PredictionNodes.
     """
 
-    def __init__(self, order: int = 3) -> None:
+    def __init__(self, order: int = 3, *, use_concept_priors: bool = False) -> None:
         self._order = order
+        self._use_concept_priors = use_concept_priors
 
     @property
     def operator_id(self) -> str:
@@ -106,16 +112,68 @@ class PredictionOperator:
         start = time.time()
         view = context.graph_view
 
+        # ── Concept priors (A15 → A12 adapter, read-only) ────────────
+        concept_specs: list[ConceptPredictionSpec] = []
+        if self._use_concept_priors:
+            # Read-only: the registry's mutating methods need a workspace, so
+            # pass the frozen view itself — any attempted write would fail
+            # loudly rather than mutate state, preserving operator purity.
+            registry = GroundedConceptRegistry(view, workspace=view)
+            bridge = ConceptPredictionBridge(registry)
+            concept_specs = bridge.generate_predictions()
+
         # ── Extract event sequence (sorted by timestamp) ─────────────
         events = self._extract_sequence(view)
 
-        if len(events) < 2:
+        if len(events) < 2 and not concept_specs:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
                 operator_id=self.operator_id,
                 metadata={"reason": "Insufficient event sequence"},
                 resource_cost=ResourceCost(
                     wall_clock_ms=(time.time() - start) * 1000,
+                    nodes_read=view.node_count,
+                ),
+            )
+
+        # ── Concept-prior predictions alone yield a result ───────────
+        if len(events) < 2:
+            concept_ops = [self._concept_prior_op(spec) for spec in concept_specs]
+            concept_chains = [
+                ProvenanceChain(
+                    conclusion=(
+                        f"Concept prior: {spec.predicted_behavior} on {spec.target_entity_id}"
+                    ),
+                    operator_id=self.operator_id,
+                    reasoning_steps=[
+                        f"Concept {spec.concept_name} ({spec.concept_id})",
+                        f"Regularity: {spec.predicted_behavior}",
+                    ],
+                    confidence=spec.confidence,
+                )
+                for spec in concept_specs
+            ]
+            elapsed_ms = (time.time() - start) * 1000
+            return CognitiveResult(
+                status=ResultStatus.SUCCESS,
+                conclusions={
+                    "concept_predictions": [
+                        {
+                            "entity": spec.target_entity_id,
+                            "behavior": spec.predicted_behavior,
+                            "confidence": spec.confidence,
+                        }
+                        for spec in concept_specs
+                    ],
+                    "sequence_length": 0,
+                },
+                confidence=max((spec.confidence for spec in concept_specs), default=0.0),
+                assumptions=["Concept priors: behavioral regularities transfer to members"],
+                proposed_transitions=concept_ops,
+                provenance_chains=concept_chains,
+                operator_id=self.operator_id,
+                resource_cost=ResourceCost(
+                    wall_clock_ms=elapsed_ms,
                     nodes_read=view.node_count,
                 ),
             )
@@ -178,6 +236,22 @@ class PredictionOperator:
                 )
             )
 
+        for spec in concept_specs:
+            proposed_ops.append(self._concept_prior_op(spec))
+            provenance_chains.append(
+                ProvenanceChain(
+                    conclusion=(
+                        f"Concept prior: {spec.predicted_behavior} on {spec.target_entity_id}"
+                    ),
+                    operator_id=self.operator_id,
+                    reasoning_steps=[
+                        f"Concept {spec.concept_name} ({spec.concept_id})",
+                        f"Regularity: {spec.predicted_behavior}",
+                    ],
+                    confidence=spec.confidence,
+                )
+            )
+
         elapsed_ms = (time.time() - start) * 1000
 
         return CognitiveResult(
@@ -199,6 +273,35 @@ class PredictionOperator:
         )
 
     # ── Internal ─────────────────────────────────────────────────────
+
+    def _concept_prior_op(self, spec: ConceptPredictionSpec) -> TransactionOperation:
+        """Build a typed PredictionNode op for one concept-prior spec."""
+        pred_node = PredictionNode(
+            claim=(f"Concept prior: {spec.target_entity_id} exhibits {spec.predicted_behavior}"),
+            predicted_outcome=spec.predicted_behavior,
+            hypothesis_id=spec.concept_id,
+            provenance=Provenance(
+                created_by="concept_prior",
+                source_type="inferred",
+                reason=(
+                    f"Concept {spec.concept_name} ({spec.concept_id}) "
+                    f"regularity applied to member {spec.target_entity_id}"
+                ),
+            ),
+            properties={
+                "source": "concept_prior",
+                "concept_id": spec.concept_id,
+                "concept_name": spec.concept_name,
+                "target_entity_id": spec.target_entity_id,
+                "predicted_behavior": spec.predicted_behavior,
+                "domain": spec.domain,
+            },
+        )
+        pred_node.uncertainty.confidence = spec.confidence
+        return TransactionOperation(
+            op=TransactionOp.ADD_NODE,
+            node_data=pred_node.model_dump(),
+        )
 
     @staticmethod
     def _extract_sequence(view: Any) -> list[str]:

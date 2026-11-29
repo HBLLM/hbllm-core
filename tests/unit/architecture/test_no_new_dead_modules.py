@@ -1,9 +1,9 @@
-"""Ratchet: no new dead modules under hbllm/hcir.
+"""Ratchet: no dead modules under hbllm/hcir.
 
 Fails if a Python module under ``hbllm/hcir`` has zero importers anywhere in
-``hbllm/``, ``plugins/``, ``benchmarks/``, or ``tests/``.  The allowlist below
-captures the modules already known to be dead at the time of the audit; they
-await a deletion decision and must not grow.
+``hbllm/``, ``plugins/``, ``benchmarks/``, or ``tests/``.  There is no
+allowlist: every hcir module must be wired into the runtime, a plugin, or a
+test — otherwise it is dead code and must be moved or deleted.
 """
 
 from __future__ import annotations
@@ -13,26 +13,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SEARCH_ROOTS = ("hbllm", "plugins", "benchmarks", "tests")
-
-# Known-dead modules (await deletion decision — do not add new entries).
-KNOWN_DEAD: frozenset[str] = frozenset(
-    {
-        "hbllm.hcir.reasoning.contradiction_detector",
-        "hbllm.hcir.reasoning.belief_store",
-        "hbllm.hcir.reasoning.reality_graph",
-        "hbllm.hcir.reasoning.source_verifier",
-        "hbllm.hcir.reasoning.evidence",
-        "hbllm.hcir.reasoning.context_window",
-        "hbllm.hcir.world.counterfactual_simulation",
-        "hbllm.hcir.world.prediction_lifecycle",
-        "hbllm.hcir.world.symbolic_constraints",
-        # Additionally found dead at ratchet time; same deletion-decision status.
-        "hbllm.hcir.grounding.concepts.bridge",
-        # Re-export shim retained for the Phase-11 prediction API; last
-        # importer removed when the stale integration test was updated.
-        "hbllm.hcir.world.prediction_types",
-    }
-)
 
 _IMPORT_RE = re.compile(
     r"^\s*(?:from\s+([\w.]+)\s+import\s+([^\n()]+|\([^)]*\))|import\s+([^\n]+))",
@@ -101,9 +81,7 @@ def test_no_new_dead_modules() -> None:
         # directly or as a parent package of an imported symbol.
         if not any(imp == mod or imp.startswith(mod + ".") for imp in imported):
             dead.append(mod)
-    unexpected = sorted(set(dead) - KNOWN_DEAD)
-    assert not unexpected, (
-        "New dead modules under hbllm/hcir with zero importers "
-        "(wire them in, move them to plugins/, or get a deletion decision): "
-        + ", ".join(unexpected)
+    assert not dead, (
+        "Dead modules under hbllm/hcir with zero importers "
+        "(wire them in, move them to plugins/, or delete them): " + ", ".join(sorted(dead))
     )

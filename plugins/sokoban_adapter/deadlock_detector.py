@@ -1,15 +1,12 @@
-"""Orbitofrontal Cortex (OFC) Counterfactual Simulation & Deadlock Detector.
+"""Topological Deadlock Detector for Sokoban push dynamics.
 
-Modeled on primate orbitofrontal cortex and hippocampal preplay (CA3 sharp-wave ripples):
-1. Counterfactual Regret Simulation: Mentally simulates the downstream physical state
-   of an object before committing motor actions to it.
-2. Topological Deadlock Pruning: Identifies irreversible absorbing states in push/Sokoban dynamics:
-   - Corner Deadlock: Block with two orthogonal impassable barriers, not on a goal.
-   - Interior Wall Deadlock: Block against a continuous barrier wall with no goals on the segment.
-   - 2x2 Square Deadlock: Block part of an immovable 2x2 cluster of barriers/blocks.
-   - Line Freeze Deadlock: Two contiguous blocks along a wall segment without goal receptors.
-3. Negative Valence Assignment: Assigns extreme negative valence (-inf) to prune hopeless
-   branches from the mental simulation tree before issuing physical efference copies.
+Identifies irreversible absorbing states:
+- Corner Deadlock: Box with two orthogonal impassable barriers, not on a target.
+- Wall Freeze Deadlock: Box against a continuous barrier wall segment containing no targets.
+- 2x2 Square Deadlock: Box part of an immovable 2x2 cluster of barriers/boxes.
+- Line Freeze Deadlock: Two contiguous boxes along a wall segment without target receptors.
+
+Pure detection logic only — the plugin calls this after each environment step.
 """
 
 from __future__ import annotations
@@ -17,51 +14,21 @@ from __future__ import annotations
 import logging
 from typing import NamedTuple
 
-from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.world.causal_discovery import CausalPredicate
+from plugins.sokoban_adapter.types import SokobanDeadlockType
 
 logger = logging.getLogger(__name__)
 
 
 class DeadlockEvaluation(NamedTuple):
-    """Result of an OFC counterfactual deadlock evaluation."""
+    """Result of a counterfactual deadlock evaluation."""
 
     is_deadlock: bool
-    deadlock_type: str
+    deadlock_type: SokobanDeadlockType
     description: str
-
-    def to_causal_predicate(self) -> CausalPredicate:
-        """Export deadlock evaluation as a declarative causal predicate."""
-        return CausalPredicate(
-            variable="deadlock_evaluation",
-            operator="==",
-            value=self.is_deadlock,
-            relation=self.deadlock_type,
-            target_entity=self.description,
-        )
-
-    def to_transaction_operations(self) -> list[TransactionOperation]:
-        """Propose atomic HCIR transaction recording deadlock state if deadlock detected."""
-        if not self.is_deadlock:
-            return []
-        return [
-            TransactionOperation(
-                op=TransactionOp.ADD_NODE,
-                node_id=f"deadlock_{self.deadlock_type}",
-                node_data={
-                    "id": f"deadlock_{self.deadlock_type}",
-                    "node_type": "hypothesis",
-                    "category": "epistemology",
-                    "is_deadlock": self.is_deadlock,
-                    "deadlock_type": self.deadlock_type,
-                    "description": self.description,
-                },
-            )
-        ]
 
 
 class CounterfactualDeadlockDetector:
-    """Orbitofrontal counterfactual simulator evaluating topological irreversibility and deadlocks."""
+    """Counterfactual simulator evaluating topological irreversibility and deadlocks."""
 
     @staticmethod
     def is_corner_deadlock(
@@ -70,7 +37,7 @@ class CounterfactualDeadlockDetector:
         static_barriers: set[tuple[int, int]],
         grid_shape: tuple[int, int],
     ) -> bool:
-        """Check whether a cargo block is trapped in a corner formed by two orthogonal barriers."""
+        """Check whether a box is trapped in a corner formed by two orthogonal barriers."""
         if pos in goals:
             return False
 
@@ -91,7 +58,7 @@ class CounterfactualDeadlockDetector:
         all_blocks: set[tuple[int, int]],
         grid_shape: tuple[int, int],
     ) -> bool:
-        """Check whether a cargo block is part of an immovable 2x2 block/barrier square cluster."""
+        """Check whether a box is part of an immovable 2x2 box/barrier square cluster."""
         H, W = grid_shape
         r, c = pos
         solid_obstacles = static_barriers | all_blocks
@@ -109,10 +76,10 @@ class CounterfactualDeadlockDetector:
                 continue
 
             window = [(tr, tc), (tr, tc + 1), (tr + 1, tc), (tr + 1, tc + 1)]
-            # If all 4 cells in the 2x2 window are obstacles (either static barriers or blocks)
+            # If all 4 cells in the 2x2 window are obstacles (either static barriers or boxes)
             if all(w in solid_obstacles for w in window):
                 blocks_in_win = [w for w in window if w in all_blocks]
-                # If there are blocks in this 2x2, check if any of them is NOT on a goal
+                # If there are boxes in this 2x2, check if any of them is NOT on a goal
                 if blocks_in_win and any(b not in goals for b in blocks_in_win):
                     return True
 
@@ -125,7 +92,7 @@ class CounterfactualDeadlockDetector:
         static_barriers: set[tuple[int, int]],
         grid_shape: tuple[int, int],
     ) -> bool:
-        """Check whether a block is against a barrier wall segment that contains no goals."""
+        """Check whether a box is against a barrier wall segment that contains no targets."""
         if pos in goals:
             return False
 
@@ -222,14 +189,14 @@ class CounterfactualDeadlockDetector:
         all_blocks: set[tuple[int, int]],
         grid_shape: tuple[int, int],
     ) -> bool:
-        """Check whether two adjacent blocks are trapped against a wall side-by-side."""
+        """Check whether two adjacent boxes are trapped against a wall side-by-side."""
         if pos in goals:
             return False
 
         H, W = grid_shape
         r, c = pos
 
-        # Check horizontal neighbor block
+        # Check horizontal neighbor box
         for dc in (-1, 1):
             nbr = (r, c + dc)
             if nbr in all_blocks and nbr not in goals:
@@ -241,7 +208,7 @@ class CounterfactualDeadlockDetector:
                     ):
                         return True
 
-        # Check vertical neighbor block
+        # Check vertical neighbor box
         for dr in (-1, 1):
             nbr = (r + dr, c)
             if nbr in all_blocks and nbr not in goals:
@@ -264,43 +231,56 @@ class CounterfactualDeadlockDetector:
         all_blocks: set[tuple[int, int]],
         grid_shape: tuple[int, int],
     ) -> DeadlockEvaluation:
-        """Run comprehensive OFC counterfactual evaluation on a target block position."""
+        """Run comprehensive counterfactual evaluation on a target box position."""
         if pos in goals:
-            return DeadlockEvaluation(False, "none", "Block is in goal receptacle")
+            return DeadlockEvaluation(
+                False, SokobanDeadlockType.NONE, "Box is in target receptacle"
+            )
 
         if cls.is_corner_deadlock(pos, goals, static_barriers, grid_shape):
             return DeadlockEvaluation(
-                True, "corner", f"Block at {pos} trapped in an orthogonal corner"
+                True,
+                SokobanDeadlockType.CORNER,
+                f"Box at {pos} trapped in an orthogonal corner",
             )
 
         if cls.is_square_deadlock(pos, goals, static_barriers, all_blocks, grid_shape):
             return DeadlockEvaluation(
-                True, "square_2x2", f"Block at {pos} frozen in a 2x2 solid obstacle square"
+                True,
+                SokobanDeadlockType.SQUARE_2X2,
+                f"Box at {pos} frozen in a 2x2 solid obstacle square",
             )
 
         if cls.is_line_freeze_deadlock(pos, goals, static_barriers, all_blocks, grid_shape):
             return DeadlockEvaluation(
-                True, "line_freeze", f"Block at {pos} frozen against wall with adjacent block"
+                True,
+                SokobanDeadlockType.LINE_FREEZE,
+                f"Box at {pos} frozen against wall with adjacent box",
             )
 
         if cls.is_wall_deadlock(pos, goals, static_barriers, grid_shape):
             return DeadlockEvaluation(
                 True,
-                "interior_wall",
-                f"Block at {pos} trapped against continuous dead wall segment",
+                SokobanDeadlockType.WALL_FREEZE,
+                f"Box at {pos} trapped against continuous dead wall segment",
             )
 
-        return DeadlockEvaluation(False, "none", "State is reversible")
+        return DeadlockEvaluation(False, SokobanDeadlockType.NONE, "State is reversible")
 
     @classmethod
-    def evaluate_and_transact(
+    def detect(
         cls,
-        pos: tuple[int, int],
-        goals: set[tuple[int, int]],
-        static_barriers: set[tuple[int, int]],
-        all_blocks: set[tuple[int, int]],
+        boxes: set[tuple[int, int]] | list[tuple[int, int]],
+        goals: set[tuple[int, int]] | list[tuple[int, int]],
+        static_barriers: set[tuple[int, int]] | list[tuple[int, int]],
         grid_shape: tuple[int, int],
-    ) -> tuple[DeadlockEvaluation, list[TransactionOperation]]:
-        """Run deadlock evaluation and propose atomic state transaction if deadlock detected."""
-        eval_res = cls.evaluate_deadlock(pos, goals, static_barriers, all_blocks, grid_shape)
-        return eval_res, eval_res.to_transaction_operations()
+    ) -> DeadlockEvaluation:
+        """Evaluate all boxes; return the first detected deadlock (or NONE)."""
+        goals_set = set(goals)
+        barriers_set = set(static_barriers)
+        blocks_set = set(boxes)
+        for pos in sorted(blocks_set):
+            evaluation = cls.evaluate_deadlock(pos, goals_set, barriers_set, blocks_set, grid_shape)
+            if evaluation.is_deadlock:
+                return evaluation
+        return DeadlockEvaluation(False, SokobanDeadlockType.NONE, "No deadlocked boxes")
