@@ -1,0 +1,8 @@
+{
+  "name": "tamp-robotics-adapter",
+  "version": "1.0.0",
+  "description": "Cluttered multi-room continuous task-and-motion planning simulator adapter for HBLLM Core",
+  "author": "HBLLM",
+  "entry_point": "agent.py"
+}
+

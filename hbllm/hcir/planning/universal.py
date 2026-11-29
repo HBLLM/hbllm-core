@@ -31,12 +31,21 @@ from hbllm.hcir.graph import (
     SkillNode,
 )
 from hbllm.hcir.interpreter import HCIRInterpreter
+from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
+from hbllm.hcir.planning.general_mpc import GeneralMPCPlanner
+from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.spatiotemporal import (
     ContinuousControlSynthesizer,
     DynamicEntityTracker,
     SE2KinematicModel,
     extract_continuous_pose,
 )
+from hbllm.hcir.planning.stabilization_ilqr import (
+    IterativeLQRPlanner,
+    extract_se3_pose,
+    prefers_ilqr_stabilization,
+)
+from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspaceGeometry
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance
 
@@ -554,6 +563,11 @@ class UniversalSymbolicPlanner:
         self._entity_tracker = DynamicEntityTracker()
         self._se2_model = SE2KinematicModel()
         self._continuous_ctrl = ContinuousControlSynthesizer()
+        self._general_mpc = GeneralMPCPlanner()
+        self._ilqr_planner = IterativeLQRPlanner()
+        self._belief_tree = BeliefTreePlanner()
+        self._tamp_planner = BilevelTAMPPlanner()
+        self._scheduler = TemporalResourceScheduler()
         self._actuator_bounds: dict[str | int, dict[str, tuple[float, float]]] = {}
         self._inert_param_vecs: dict[str | int, deque[dict[str, float]]] = {}
 
@@ -1176,6 +1190,10 @@ class UniversalSymbolicPlanner:
     ) -> SkillNode | None:
         if not (is_success or goal_improved):
             return None
+        if self._actuator_bounds and any(
+            s[1] in self._actuator_bounds for s in self.episode_trajectory[-4:]
+        ):
+            return None
         effective = [s for s in self.episode_trajectory[-8:] if s[4] > 0 or is_success]
         if len(effective) < 2:
             return None
@@ -1257,13 +1275,45 @@ class UniversalSymbolicPlanner:
             if se2_moved:
                 self._non_motion_actions.discard(b_key)
             if self._actuator_bounds and params:
-                cont_moved = self._continuous_ctrl.assimilate(
-                    prev_facts=prev_facts,
-                    curr_facts=curr_facts,
-                    action_id=action_id,
-                    params=params,
-                    bounds_map=self._actuator_bounds,
+                b_act = self._actuator_bounds.get(action_id, {})
+                has_se3 = extract_se3_pose(curr_facts) is not None
+                use_general = (
+                    "state_vec" in curr_facts
+                    or len(b_act) >= 3
+                    or extract_continuous_pose(curr_facts) is None
                 )
+                if has_se3:
+                    cont_moved = self._ilqr_planner.assimilate(
+                        prev_facts=prev_facts,
+                        curr_facts=curr_facts,
+                        action_id=action_id,
+                        params=params,
+                        bounds_map=self._actuator_bounds,
+                    )
+                elif use_general:
+                    cont_moved = self._general_mpc.assimilate(
+                        prev_facts=prev_facts,
+                        curr_facts=curr_facts,
+                        action_id=action_id,
+                        params=params,
+                        bounds_map=self._actuator_bounds,
+                    )
+                    if self._ilqr_planner.assimilate(
+                        prev_facts=prev_facts,
+                        curr_facts=curr_facts,
+                        action_id=action_id,
+                        params=params,
+                        bounds_map=self._actuator_bounds,
+                    ):
+                        cont_moved = True
+                else:
+                    cont_moved = self._continuous_ctrl.assimilate(
+                        prev_facts=prev_facts,
+                        curr_facts=curr_facts,
+                        action_id=action_id,
+                        params=params,
+                        bounds_map=self._actuator_bounds,
+                    )
                 if cont_moved:
                     self._non_motion_actions.discard(b_key)
 
@@ -1647,6 +1697,22 @@ class UniversalSymbolicPlanner:
             old_b = self._action_progress_bias.get(b_key)
             self._action_progress_bias[b_key] = (
                 delta if old_b is None else (0.5 * old_b + 0.5 * delta)
+            )
+        if not self._actuator_bounds:
+            step_rew = (
+                max(-1.0, min(2.0, self._prev_goal_dist - g_dist))
+                if (g_dist < float("inf") and self._prev_goal_dist < float("inf"))
+                else 0.0
+            )
+            self._belief_tree.model.record(
+                prev_sig=p_sig,
+                action_id=action_id,
+                pkey=pkey,
+                curr_sig=c_sig,
+                curr_facts=curr_facts,
+                step_reward=step_rew,
+                is_success=is_success,
+                is_failure=is_failure,
             )
         if g_dist < float("inf"):
             self._prev_goal_dist = g_dist
@@ -2999,8 +3065,111 @@ class UniversalSymbolicPlanner:
         execute_in_vm: bool = True,
     ) -> PlannedExecution | None:
         pose = extract_continuous_pose(observation.facts)
+        # 0. Stabilizing iLQR / SE(3) feedback control for unstable equilibria & 3D flight
+        if self._actuator_bounds and prefers_ilqr_stabilization(
+            observation, observation.facts, has_continuous_actuators=True
+        ):
+            ilqr_synth = self._ilqr_planner.synthesize_action(observation=observation)
+            if ilqr_synth is not None and ilqr_synth[0] in avail_set:
+                aid, p_dict = ilqr_synth
+                step = PlannedStep(action_id=aid, params=p_dict, rule_id="ilqr_stabilization")
+                return self._build_stream_execution(
+                    [step],
+                    goal_id="ilqr_stabilization",
+                    branch="ilqr_feedback_stabilization",
+                    confidence=0.88,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
+                )
+
+        # 0b. Generalized R^n / R^m CEM+MPPI continuous optimizer when state_vec, m>=3, or non-SE(2)
+        if self._actuator_bounds:
+            use_general = (
+                "state_vec" in observation.facts
+                or pose is None
+                or any(len(b) >= 3 for b in self._actuator_bounds.values())
+            )
+            if use_general:
+                gen_synth = self._general_mpc.synthesize_action(observation=observation)
+                if gen_synth is not None and gen_synth[0] in avail_set:
+                    aid, p_dict = gen_synth
+                    step = PlannedStep(action_id=aid, params=p_dict, rule_id="general_mppi_cem")
+                    return self._build_stream_execution(
+                        [step],
+                        goal_id="general_mppi_cem",
+                        branch="general_mppi_cem_control",
+                        confidence=0.86,
+                        workspace=workspace,
+                        services=services,
+                        execute_in_vm=execute_in_vm,
+                    )
+
         if pose is None:
             return None
+
+        # 0c. Bilevel TAMP + sampling RRT* corridor planning for hybrid symbolic/geometric worlds
+        meta_obs = observation.metadata if isinstance(observation.metadata, Mapping) else {}
+        if "continuous_obstacles" in meta_obs or "symbolic_operators" in meta_obs:
+            geom = ContinuousWorkspaceGeometry.from_observation(observation, pg)
+            tamp_cmd = self._tamp_planner.plan_task_and_motion(
+                observation=observation,
+                start_xy=(pose[0], pose[1]),
+                geom=geom,
+                avail_set=avail_set,
+            )
+            if tamp_cmd is not None:
+                if tamp_cmd["mode"] == "symbolic_action":
+                    return self._build_stream_execution(
+                        [
+                            PlannedStep(
+                                action_id=tamp_cmd["action_id"],
+                                params=tamp_cmd.get("params"),
+                                rule_id="tamp_symbolic",
+                            )
+                        ],
+                        goal_id="tamp_symbolic",
+                        branch=str(tamp_cmd.get("branch", "tamp_symbolic_action")),
+                        confidence=0.90,
+                        workspace=workspace,
+                        services=services,
+                        execute_in_vm=execute_in_vm,
+                    )
+                if tamp_cmd["mode"] == "motion_waypoints" and self._actuator_bounds:
+                    x0, y0, x1, y1 = geom.bounds_xy
+                    b_hw = (max(4, int(math.ceil(y1 - y0))), max(4, int(math.ceil(x1 - x0))))
+                    tamp_obs: set[tuple[int, int]] = set()
+                    if b_hw[0] <= 64 and b_hw[1] <= 64:
+                        for rr in range(b_hw[0]):
+                            cy_c = (float(b_hw[0]) - 0.5) - float(rr)
+                            for cc in range(b_hw[1]):
+                                cx_c = float(cc) + 0.5
+                                if not geom.point_free(cx_c, cy_c, clearance=0.2):
+                                    tamp_obs.add((rr, cc))
+                    wps = tuple(tamp_cmd["waypoints"])
+                    sg_xy = wps[-1] if len(wps) <= 2 else tuple(tamp_cmd["subgoal_xy"])
+                    synth_t = self._continuous_ctrl.synthesize_action(
+                        observation=observation,
+                        goal_xy=(float(sg_xy[0]), float(sg_xy[1])),
+                        obstacles=tamp_obs,
+                        bounds_hw=b_hw,
+                        waypoints=wps,
+                    )
+                    if synth_t is not None and synth_t[0] in avail_set:
+                        return self._build_stream_execution(
+                            [
+                                PlannedStep(
+                                    action_id=synth_t[0], params=synth_t[1], rule_id="tamp_rrt_mpc"
+                                )
+                            ],
+                            goal_id="tamp_rrt_mpc",
+                            branch="tamp_bilevel_rrt_mpc",
+                            confidence=0.88,
+                            workspace=workspace,
+                            services=services,
+                            execute_in_vm=execute_in_vm,
+                        )
+
         shape = (pg.get("shape") if isinstance(pg, Mapping) else None) or (64, 64)
         bounds_hw = (max(4, int(shape[0])), max(4, int(shape[1])))
         obstacles = (
@@ -3222,11 +3391,49 @@ class UniversalSymbolicPlanner:
                 goal_shapes=self._terminal_success_shapes,
             )
 
-        # 0. Continue remaining validated steps of an active multi-step skill/plan
+        # -1. Temporal STN + MILP/LP resource scheduler when structured scheduling/flow problem is supplied
+        if isinstance(observation.metadata, Mapping) and (
+            "scheduling_problem" in observation.metadata or "resource_flow" in observation.metadata
+        ):
+            sched_res = self._scheduler.plan(observation)
+            if sched_res is not None and avail_ids:
+                return self._finalize_execution(
+                    self._build_stream_execution(
+                        [
+                            PlannedStep(
+                                action_id=avail_ids[0],
+                                params=sched_res["solution"],
+                                rule_id="temporal_milp_scheduler",
+                            )
+                        ],
+                        goal_id="temporal_milp_scheduler",
+                        branch="temporal_milp_scheduler",
+                        confidence=0.92,
+                        workspace=workspace,
+                        services=services,
+                        execute_in_vm=execute_in_vm,
+                    )
+                )
+
+        # 0. Prioritize continuous actuator MPC over discrete skill/rule macros when active
+        if self._actuator_bounds:
+            cont_fast = self._plan_continuous_or_se2(
+                observation,
+                pg_here,
+                avail_set,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if cont_fast is not None:
+                return self._finalize_execution(cont_fast)
+
+        # 0b. Continue remaining validated steps of an active multi-step skill/plan
         if self.active_plan_queue:
             nxt = self.active_plan_queue[0]
             if (
                 nxt.action_id in avail_set
+                and (nxt.action_id not in self._actuator_bounds or bool(nxt.params))
                 and not self.is_prefix_failed(state_sig, nxt.action_id, nxt.params)
                 and not self._is_fatal_step(observation, nxt.action_id, nxt.params)
             ):
@@ -3256,18 +3463,45 @@ class UniversalSymbolicPlanner:
         if skill_exec is not None:
             return self._finalize_execution(skill_exec)
 
-        # 1b. Prioritize continuous actuator MPC directly when continuous bounds govern actions
-        if self._actuator_bounds:
-            cont_fast = self._plan_continuous_or_se2(
-                observation,
-                pg_here,
-                avail_set,
-                workspace=workspace,
-                services=services,
-                execute_in_vm=execute_in_vm,
+        # 1b. Stochastic POMCP / MCTS belief-tree search when transition uncertainty is active
+        is_stoch_obs = self._belief_tree.model.is_stochastic and not self._actuator_bounds
+        if is_stoch_obs:
+            mcts_cands: list[tuple[str | int, dict[str, Any] | None, str]] = []
+            if observation.candidate_bindings:
+                for aid, prm in observation.candidate_bindings:
+                    if aid in avail_set:
+                        p_d = dict(prm) if prm else None
+                        mcts_cands.append((aid, p_d, canonical_param_key(p_d)))
+            for aid in avail_ids:
+                if not any(c[0] == aid for c in mcts_cands):
+                    mcts_cands.append((aid, None, ""))
+            raw_parts = (
+                observation.metadata.get("belief_particles")
+                if isinstance(observation.metadata, Mapping)
+                else None
             )
-            if cont_fast is not None:
-                return self._finalize_execution(cont_fast)
+            particles = tuple(p for p in (raw_parts or ()) if isinstance(p, bytes))
+            g_list = list(observation.goals) or list(self.goals.values())
+            g_eval = g_list[0].evaluate_distance if g_list else None
+            mcts_res = self._belief_tree.plan(
+                state_sig=state_sig,
+                candidates=mcts_cands,
+                belief_particles=particles,
+                goal_evaluator=g_eval,
+            )
+            if mcts_res is not None:
+                m_aid, m_prm, m_conf = mcts_res
+                return self._finalize_execution(
+                    self._build_stream_execution(
+                        [PlannedStep(action_id=m_aid, params=m_prm, rule_id="belief_mcts_pomcp")],
+                        goal_id="belief_mcts_pomcp",
+                        branch="belief_mcts_pomcp",
+                        confidence=m_conf,
+                        workspace=workspace,
+                        services=services,
+                        execute_in_vm=execute_in_vm,
+                    )
+                )
 
         # 2. Multi-step search over bottom-up induced SymbolicTransitionRules
         rule_exec = self._plan_multi_step_rules(
@@ -3409,6 +3643,10 @@ class UniversalSymbolicPlanner:
         self._last_non_ego_sig = None
         self._metric_step_blocked.clear()
         self._entity_tracker.reset_episode()
+        self._general_mpc.reset_episode(retain_knowledge=retain_knowledge)
+        self._ilqr_planner.reset_episode(retain_knowledge=retain_knowledge)
+        if not retain_knowledge:
+            self._belief_tree.clear()
         if not retain_knowledge:
             self.rules.clear()
             self.consolidated_skills.clear()

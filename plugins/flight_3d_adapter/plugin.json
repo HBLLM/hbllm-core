@@ -1,0 +1,8 @@
+{
+  "name": "flight-3d-adapter",
+  "version": "1.0.0",
+  "description": "6-DoF SE(3) rigid-body quadrotor hover and waypoint flight simulator adapter for HBLLM Core",
+  "author": "HBLLM",
+  "entry_point": "agent.py"
+}
+

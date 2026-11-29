@@ -1,0 +1,8 @@
+{
+  "name": "resource-scheduler-adapter",
+  "version": "1.0.0",
+  "description": "Multi-unit temporal dispatch (STN + MILP) and continuous flow conservation (LP) simulator adapter for HBLLM Core",
+  "author": "HBLLM",
+  "entry_point": "agent.py"
+}
+

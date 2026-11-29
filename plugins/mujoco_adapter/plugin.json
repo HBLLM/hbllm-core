@@ -1,0 +1,8 @@
+{
+  "name": "mujoco-adapter",
+  "version": "1.0.0",
+  "description": "Domain-agnostic HBLLM Core adapter for MuJoCo and Gymnasium continuous control simulators",
+  "author": "HBLLM",
+  "entry_point": "agent.py"
+}
+

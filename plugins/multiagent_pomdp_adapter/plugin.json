@@ -1,0 +1,8 @@
+{
+  "name": "multiagent-pomdp-adapter",
+  "version": "1.0.0",
+  "description": "Multi-agent MPE2 and stochastic POMDP simulator adapter for HBLLM Core",
+  "author": "HBLLM",
+  "entry_point": "agent.py"
+}
+

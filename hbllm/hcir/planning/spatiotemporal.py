@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from hbllm.hcir.capabilities.cortical_alus import compute_collision_cone
+from hbllm.hcir.planning.belief_tree import InteractiveAgentPredictor
 
 
 def wrap_angle_rad(angle: float) -> float:
@@ -84,15 +85,18 @@ class DynamicEntityTracker:
         self._step = 0
         self._last_shape_hw: tuple[int, int] = (32, 32)
         self.tracks: dict[int, TrackedEntityState] = {}
+        self.intent_predictor = InteractiveAgentPredictor()
 
     def clear(self) -> None:
         self._next_id = 1
         self._step = 0
         self._last_shape_hw = (32, 32)
         self.tracks.clear()
+        self.intent_predictor.clear()
 
     def reset_episode(self) -> None:
         self.tracks.clear()
+        self.intent_predictor.clear()
         self._step = 0
 
     @staticmethod
@@ -328,6 +332,9 @@ class DynamicEntityTracker:
             )
 
         self.tracks = updated
+        for tid, tr in self.tracks.items():
+            if not tr.occluded:
+                self.intent_predictor.observe(tid, tr.pos, tr.vel, ego_pos=ego_pos)
 
     def has_moving_or_occluded_fatal(
         self,
@@ -427,6 +434,10 @@ class DynamicEntityTracker:
             tvx = float(tr.vel[1])
             tvy = -float(tr.vel[0])
             rad = float(tr.radius) if tr.radius is not None else max(0.75, 0.5 * tr.size)
+            if moving_solid:
+                tx, ty, tvx, tvy, rad = self.intent_predictor.project_threat(
+                    tr.track_id, tx, ty, tvx, tvy, rad
+                )
             out.append((tx, ty, tvx, tvy, rad))
         return out
 
