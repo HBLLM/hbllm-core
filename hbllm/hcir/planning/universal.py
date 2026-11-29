@@ -33,6 +33,7 @@ from hbllm.hcir.graph import (
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
 from hbllm.hcir.planning.general_mpc import GeneralMPCPlanner
+from hbllm.hcir.planning.hierarchical import HierarchicalPlannerCoordinator
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.spatiotemporal import (
     ContinuousControlSynthesizer,
@@ -568,6 +569,7 @@ class UniversalSymbolicPlanner:
         self._belief_tree = BeliefTreePlanner()
         self._tamp_planner = BilevelTAMPPlanner()
         self._scheduler = TemporalResourceScheduler()
+        self._hierarchical = HierarchicalPlannerCoordinator()
         self._actuator_bounds: dict[str | int, dict[str, tuple[float, float]]] = {}
         self._inert_param_vecs: dict[str | int, deque[dict[str, float]]] = {}
 
@@ -1279,8 +1281,8 @@ class UniversalSymbolicPlanner:
                 has_se3 = extract_se3_pose(curr_facts) is not None
                 use_general = (
                     "state_vec" in curr_facts
-                    or len(b_act) >= 3
                     or extract_continuous_pose(curr_facts) is None
+                    or ("agent_theta" not in curr_facts and len(b_act) >= 3)
                 )
                 if has_se3:
                     cont_moved = self._ilqr_planner.assimilate(
@@ -3083,15 +3085,37 @@ class UniversalSymbolicPlanner:
                     execute_in_vm=execute_in_vm,
                 )
 
-        # 0b. Generalized R^n / R^m CEM+MPPI continuous optimizer when state_vec, m>=3, or non-SE(2)
+        # 0b. Generalized R^n / R^m CEM+MPPI continuous optimizer when state_vec, non-pose, or holonomic m>=3
         if self._actuator_bounds:
             use_general = (
                 "state_vec" in observation.facts
                 or pose is None
-                or any(len(b) >= 3 for b in self._actuator_bounds.values())
+                or (
+                    "agent_theta" not in observation.facts
+                    and any(len(b) >= 3 for b in self._actuator_bounds.values())
+                )
             )
             if use_general:
-                gen_synth = self._general_mpc.synthesize_action(observation=observation)
+                shape_g = (pg.get("shape") if isinstance(pg, Mapping) else None) or (32, 32)
+                b_hw_g = (max(4, int(shape_g[0])), max(4, int(shape_g[1])))
+                obs_g = (
+                    {tuple(pt) for pt in (pg.get("barriers") or ())}
+                    if isinstance(pg, Mapping)
+                    else set()
+                )
+                thr_g = self._entity_tracker.continuous_threats(
+                    self._fatal_features,
+                    self._fatal_shapes,
+                    h_cells=b_hw_g[0],
+                    include_moving=bool(pg.get("continuous")) if isinstance(pg, Mapping) else False,
+                    goal_features=self._terminal_success_features,
+                )
+                gen_synth = self._general_mpc.synthesize_action(
+                    observation=observation,
+                    obstacles=obs_g,
+                    bounds_hw=b_hw_g,
+                    dynamic_threats=thr_g,
+                )
                 if gen_synth is not None and gen_synth[0] in avail_set:
                     aid, p_dict = gen_synth
                     step = PlannedStep(action_id=aid, params=p_dict, rule_id="general_mppi_cem")
@@ -3148,11 +3172,21 @@ class UniversalSymbolicPlanner:
                                     tamp_obs.add((rr, cc))
                     wps = tuple(tamp_cmd["waypoints"])
                     sg_xy = wps[-1] if len(wps) <= 2 else tuple(tamp_cmd["subgoal_xy"])
+                    tamp_threats = self._entity_tracker.continuous_threats(
+                        self._fatal_features,
+                        self._fatal_shapes,
+                        h_cells=b_hw[0],
+                        include_moving=bool(pg.get("continuous"))
+                        if isinstance(pg, Mapping)
+                        else False,
+                        goal_features=self._terminal_success_features,
+                    )
                     synth_t = self._continuous_ctrl.synthesize_action(
                         observation=observation,
                         goal_xy=(float(sg_xy[0]), float(sg_xy[1])),
                         obstacles=tamp_obs,
                         bounds_hw=b_hw,
+                        dynamic_threats=tamp_threats,
                         waypoints=wps,
                     )
                     if synth_t is not None and synth_t[0] in avail_set:
@@ -3391,29 +3425,113 @@ class UniversalSymbolicPlanner:
                 goal_shapes=self._terminal_success_shapes,
             )
 
-        # -1. Temporal STN + MILP/LP resource scheduler when structured scheduling/flow problem is supplied
-        if isinstance(observation.metadata, Mapping) and (
-            "scheduling_problem" in observation.metadata or "resource_flow" in observation.metadata
-        ):
-            sched_res = self._scheduler.plan(observation)
-            if sched_res is not None and avail_ids:
-                return self._finalize_execution(
-                    self._build_stream_execution(
-                        [
-                            PlannedStep(
-                                action_id=avail_ids[0],
-                                params=sched_res["solution"],
-                                rule_id="temporal_milp_scheduler",
+        # -1. Unified 4-layer Hierarchical Coordinator (STN+MILP -> Belief/Frontier -> TAMP+RRT* -> MPC)
+        meta_plan = observation.metadata if isinstance(observation.metadata, Mapping) else {}
+        use_hier = (
+            "scheduling_problem" in meta_plan
+            or "resource_flow" in meta_plan
+            or "uncertain_gates" in meta_plan
+            or "stochastic_gates" in meta_plan
+            or "speed_limit" in meta_plan
+            or "symbolic_operators" in meta_plan
+            or "continuous_obstacles" in meta_plan
+        )
+        if use_hier:
+            pose_h = extract_continuous_pose(observation.facts)
+            shape_h = (pg_here.get("shape") if isinstance(pg_here, Mapping) else None) or (32, 32)
+            h_cells_h = max(4, int(shape_h[0]))
+            threats_h = self._entity_tracker.continuous_threats(
+                self._fatal_features,
+                self._fatal_shapes,
+                h_cells=h_cells_h,
+                include_moving=bool(pg_here.get("continuous"))
+                if isinstance(pg_here, Mapping)
+                else False,
+                goal_features=self._terminal_success_features,
+            )
+            goal_xy_h = self._resolve_continuous_goal_xy(observation, pg_here)
+            hier_dec = self._hierarchical.plan_step(
+                observation=observation,
+                pg=pg_here,
+                pose=pose_h,
+                avail_ids=avail_ids,
+                avail_set=avail_set,
+                has_continuous_actuators=bool(self._actuator_bounds),
+                scheduler=self._scheduler,
+                tamp_planner=self._tamp_planner,
+                threats=tuple(threats_h),
+                goal_xy=goal_xy_h,
+            )
+            if hier_dec is not None:
+                if hier_dec.mode in ("schedule_only", "discrete_wait", "symbolic_action"):
+                    if hier_dec.action_id in avail_set:
+                        return self._finalize_execution(
+                            self._build_stream_execution(
+                                [
+                                    PlannedStep(
+                                        action_id=hier_dec.action_id,
+                                        params=hier_dec.params,
+                                        rule_id=hier_dec.branch,
+                                    )
+                                ],
+                                goal_id=hier_dec.branch,
+                                branch=hier_dec.branch,
+                                confidence=hier_dec.confidence,
+                                workspace=workspace,
+                                services=services,
+                                execute_in_vm=execute_in_vm,
                             )
-                        ],
-                        goal_id="temporal_milp_scheduler",
-                        branch="temporal_milp_scheduler",
-                        confidence=0.92,
-                        workspace=workspace,
-                        services=services,
-                        execute_in_vm=execute_in_vm,
+                        )
+                elif (
+                    hier_dec.mode == "continuous_control"
+                    and hier_dec.goal_xy is not None
+                    and self._actuator_bounds
+                ):
+                    use_gen_h = (
+                        "state_vec" in observation.facts
+                        or pose_h is None
+                        or (
+                            "agent_theta" not in observation.facts
+                            and any(len(b) >= 3 for b in self._actuator_bounds.values())
+                        )
                     )
-                )
+                    synth_h = (
+                        self._general_mpc.synthesize_action(
+                            observation=observation,
+                            obstacles=hier_dec.obstacles,
+                            bounds_hw=hier_dec.bounds_hw,
+                            dynamic_threats=hier_dec.threats,
+                            max_speed=hier_dec.speed_limit,
+                        )
+                        if use_gen_h
+                        else self._continuous_ctrl.synthesize_action(
+                            observation=observation,
+                            goal_xy=hier_dec.goal_xy,
+                            obstacles=hier_dec.obstacles,
+                            bounds_hw=hier_dec.bounds_hw,
+                            dynamic_threats=hier_dec.threats,
+                            waypoints=hier_dec.waypoints,
+                            max_speed=hier_dec.speed_limit,
+                        )
+                    )
+                    if synth_h is not None and synth_h[0] in avail_set:
+                        return self._finalize_execution(
+                            self._build_stream_execution(
+                                [
+                                    PlannedStep(
+                                        action_id=synth_h[0],
+                                        params=synth_h[1],
+                                        rule_id=hier_dec.branch,
+                                    )
+                                ],
+                                goal_id=hier_dec.branch,
+                                branch=hier_dec.branch,
+                                confidence=hier_dec.confidence,
+                                workspace=workspace,
+                                services=services,
+                                execute_in_vm=execute_in_vm,
+                            )
+                        )
 
         # 0. Prioritize continuous actuator MPC over discrete skill/rule macros when active
         if self._actuator_bounds:
@@ -3645,6 +3763,7 @@ class UniversalSymbolicPlanner:
         self._entity_tracker.reset_episode()
         self._general_mpc.reset_episode(retain_knowledge=retain_knowledge)
         self._ilqr_planner.reset_episode(retain_knowledge=retain_knowledge)
+        self._hierarchical.reset_episode(retain_knowledge=retain_knowledge)
         if not retain_knowledge:
             self._belief_tree.clear()
         if not retain_knowledge:

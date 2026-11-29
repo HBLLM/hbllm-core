@@ -300,6 +300,10 @@ class GeneralMPCPlanner:
         num_samples: int = 192,
         num_elites: int = 28,
         cem_iters: int = 2,
+        obstacles: set[tuple[int, int]] | None = None,
+        bounds_hw: tuple[int, int] | None = None,
+        dynamic_threats: Sequence[tuple[float, float, float, float, float]] = (),
+        max_speed: float | None = None,
     ) -> tuple[str | int, dict[str, float]] | None:
         """Plan next continuous control via excitation probe or warm-started CEM/MPPI."""
         bounds_map = self.extract_actuator_bounds(observation)
@@ -359,6 +363,25 @@ class GeneralMPCPlanner:
         n_broad = max(8, k_samples // 4)
         n_local = k_samples - n_broad
 
+        xy_cols: tuple[int, int] | None = (
+            (key_order.index("agent_x"), key_order.index("agent_y"))
+            if "agent_x" in key_order and "agent_y" in key_order
+            else None
+        )
+        spd_col: int | None = key_order.index("speed") if "speed" in key_order else None
+        h_cells, w_cells = bounds_hw if bounds_hw is not None else (32, 32)
+        obs_mask = None
+        if obstacles and xy_cols is not None:
+            obs_mask = np.zeros((h_cells, w_cells), dtype=bool)
+            for r_o, c_o in obstacles:
+                if 0 <= r_o < h_cells and 0 <= c_o < w_cells:
+                    obs_mask[r_o, c_o] = True
+        threat_arr = (
+            np.asarray(dynamic_threats, dtype=float).reshape(-1, 5)
+            if (dynamic_threats and xy_cols is not None)
+            else np.empty((0, 5), dtype=float)
+        )
+
         for it in range(max(1, int(cem_iters))):
             eps_local = self._rng.normal(0.0, 1.0, size=(n_local, h_steps, m))
             # Correlated temporal noise yields smoother trajectories in higher-DoF systems
@@ -402,6 +425,30 @@ class GeneralMPCPlanner:
                     )
                 if obj.linear_weights is not None:
                     step_c = step_c - weight_mult * (x_cur @ obj.linear_weights)
+                if obs_mask is not None and xy_cols is not None:
+                    px_c = x_cur[:, xy_cols[0]]
+                    py_c = x_cur[:, xy_cols[1]]
+                    rr = np.clip(np.rint((float(h_cells) - 0.5) - py_c).astype(int), 0, h_cells - 1)
+                    cc = np.clip(np.rint(px_c - 0.5).astype(int), 0, w_cells - 1)
+                    hit_obs = obs_mask[rr, cc] | (
+                        (px_c < 0.25)
+                        | (px_c > float(w_cells) - 0.25)
+                        | (py_c < 0.25)
+                        | (py_c > float(h_cells) - 0.25)
+                    )
+                    step_c = step_c + np.where(hit_obs, 400.0, 0.0)
+                if threat_arr.shape[0] > 0 and xy_cols is not None:
+                    tx_t = threat_arr[:, 0] + threat_arr[:, 2] * (t + 1)
+                    ty_t = threat_arr[:, 1] + threat_arr[:, 3] * (t + 1)
+                    d_thr = np.hypot(
+                        x_cur[:, xy_cols[0], None] - tx_t[None, :],
+                        x_cur[:, xy_cols[1], None] - ty_t[None, :],
+                    )
+                    hit_thr = np.any(d_thr <= threat_arr[:, 4][None, :], axis=1)
+                    step_c = step_c + np.where(hit_thr, 350.0, 0.0)
+                if max_speed is not None and spd_col is not None:
+                    over = np.maximum(0.0, np.abs(x_cur[:, spd_col]) - max(0.0, float(max_speed)))
+                    step_c = step_c + 24.0 * (over * over + 0.5 * over)
                 costs = costs + step_c
                 discount *= 0.96
 

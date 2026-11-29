@@ -12,6 +12,10 @@ from hbllm.hcir.planning.general_mpc import (
     LocalAffineDynamics,
     extract_numeric_state_vector,
 )
+from hbllm.hcir.planning.hierarchical import (
+    HierarchicalPlanDecision,
+    HierarchicalPlannerCoordinator,
+)
 from hbllm.hcir.planning.resource_scheduler import (
     SimpleTemporalNetwork,
     TemporalResourceScheduler,
@@ -68,6 +72,8 @@ __all__ = [
     "ExperienceRecord",
     "GeneralMPCPlanner",
     "GoalSpec",
+    "HierarchicalPlanDecision",
+    "HierarchicalPlannerCoordinator",
     "InteractiveAgentPredictor",
     "IterativeLQRPlanner",
     "LinearJacobianModel",

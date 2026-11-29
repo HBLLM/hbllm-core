@@ -289,6 +289,7 @@ class SymbolicOperatorSpec:
     effects: dict[str, Any] = field(default_factory=dict)
     anchor_xy: tuple[float, float] | None = None
     anchor_radius: float = 1.0
+    requires_anchor: bool = False
 
 
 class BilevelTAMPPlanner:
@@ -360,6 +361,7 @@ class BilevelTAMPPlanner:
                     effects=dict(item.get("effects") or {}),
                     anchor_xy=anchor,
                     anchor_radius=float(item.get("anchor_radius", 1.0)),
+                    requires_anchor=bool(item.get("requires_anchor", False)),
                 )
             )
         return specs
@@ -433,6 +435,8 @@ class BilevelTAMPPlanner:
                 if len(seq) >= 6:
                     continue
                 for op in ops:
+                    if op.requires_anchor and op.anchor_xy is None:
+                        continue
                     if not all(cur_f.get(k) == v for k, v in op.preconditions.items()):
                         continue
                     nxt_f = dict(cur_f)
@@ -481,7 +485,11 @@ class BilevelTAMPPlanner:
                     }
 
         # Case B: Pure geometric goal with continuous obstacles -> RRT* corridor to goal_xy
-        if goal_xy_t is not None and (geom.spheres or geom.boxes):
+        # Skip Case B if unmet symbolic goals require symbolic operators that are currently unlocated/blocked.
+        has_unmet_symbolic = bool(
+            ops and symbolic_keys and not self._goal_satisfied(facts, target_facts)
+        )
+        if goal_xy_t is not None and (geom.spheres or geom.boxes) and not has_unmet_symbolic:
             if math.hypot(goal_xy_t[0] - start_xy[0], goal_xy_t[1] - start_xy[1]) > 0.35:
                 wp_path = self._plan_cached(start_xy, goal_xy_t, geom)
                 if wp_path and len(wp_path) >= 2:

@@ -877,6 +877,7 @@ class ContinuousControlSynthesizer:
         dynamic_threats: Sequence[tuple[float, float, float, float, float]] = (),
         goal_theta: float | None = None,
         waypoints: Sequence[tuple[float, float]] = (),
+        max_speed: float | None = None,
     ) -> tuple[str | int, dict[str, float]] | None:
         """Choose continuous parameters via exploration probe or vectorized 2-stage MPC."""
         bounds_map = self.extract_actuator_bounds(observation)
@@ -904,16 +905,41 @@ class ContinuousControlSynthesizer:
         his = np.array([b[1] for b in model.bounds], dtype=float)
         mids = 0.5 * (los + his)
 
-        # Gentle excitation phase (or unstick stall recovery when stationary after retained model)
+        # Unipolar actuators (e.g., [0, 1] thrust/throttle/brake) can oppose each other if excited together.
+        spans = his - los
+        is_unipolar = (los >= -1e-6) | (np.abs(los + his) > 1e-4)
+        multi_unipolar = int(np.count_nonzero(is_unipolar)) >= 2
+        neutral = np.where(is_unipolar, los + 0.04 * spans, mids)
+
+        # Gentle excitation phase (or unstick stall recovery)
         stalled = self._stall_steps.get(aid, 0) >= 3 and abs(p_spd) < 0.05
-        if model.samples < max(3, m + 1) or stalled:
+        req_samples = max(3, m + 2) if multi_unipolar else max(3, m + 1)
+        if model.samples < req_samples or stalled:
+            if multi_unipolar:
+                u = neutral.copy()
+                idx = (self._stall_steps.get(aid, 0) + model.samples) if stalled else model.samples
+                axis = idx % m
+                if not bool(is_unipolar[axis]):
+                    sign = 1.0 if (idx // m) % 2 == 0 else -1.0
+                    u[axis] = float(
+                        np.clip(
+                            neutral[axis] + sign * (0.28 if stalled else 0.18) * spans[axis],
+                            los[axis],
+                            his[axis],
+                        )
+                    )
+                else:
+                    frac = 0.72 if stalled else 0.45
+                    u[axis] = float(np.clip(los[axis] + frac * spans[axis], los[axis], his[axis]))
+                return aid, {
+                    name: round(float(u[i]), 4) for i, name in enumerate(model.param_names)
+                }
+
             u = mids.copy()
-            spans = his - los
             if stalled:
                 for ax in range(m):
                     if abs(los[ax] + his[ax]) > 1e-4:
                         u[ax] = float(np.clip(mids[ax] + 0.35 * spans[ax], los[ax], his[ax]))
-                # Probe gentle asymmetric-plus excitation on stalled step
                 idx_s = self._stall_steps.get(aid, 0)
                 if p_th is not None and m >= 2:
                     for ax in range(m):
@@ -1134,6 +1160,15 @@ class ContinuousControlSynthesizer:
                             cap_mask, 0.65 * ((abs_spd - spd_cap) ** 2), 0.0
                         )
                         step_cost = step_cost + 0.08 * abs_spd / (1.0 + d_goal)
+
+                if max_speed is not None:
+                    abs_spd_lim = np.abs(cspd)
+                    lim_val = max(0.0, float(max_speed))
+                    over = np.maximum(0.0, abs_spd_lim - lim_val)
+                    step_cost = step_cost + 24.0 * (over * over + 0.5 * over)
+                    if lim_val <= 0.05:
+                        # Strongly hold stationary position rather than creeping through stop zone
+                        step_cost = step_cost + 14.0 * np.hypot(cx - px, cy - py)
 
                 traj_cost = np.where(alive, traj_cost + step_cost, traj_cost)
 
