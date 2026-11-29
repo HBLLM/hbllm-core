@@ -54,6 +54,7 @@ class ExecutionResult:
     metrics: ExecutionMetrics = field(default_factory=ExecutionMetrics)
     success: bool = True
     error: str | None = None
+    errors: list[str] = field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

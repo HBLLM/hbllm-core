@@ -45,6 +45,7 @@ except ImportError:  # pragma: no cover
         return np.array(matched_rows, dtype=np.int64), np.array(matched_cols, dtype=np.int64)
 
 
+from hbllm.hcir.nodes import FactNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.inferotemporal_segmentation import (
@@ -149,10 +150,13 @@ class ObjectGraph:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id="object_graph_summary",
-                node_data={
-                    "node_count": len(self.nodes),
-                    "edge_count": len(self.edges),
-                },
+                node_data=FactNode(
+                    id="object_graph_summary",
+                    properties={
+                        "node_count": len(self.nodes),
+                        "edge_count": len(self.edges),
+                    },
+                ).model_dump(mode="json"),
             )
         ]
         for edge in self.edges:

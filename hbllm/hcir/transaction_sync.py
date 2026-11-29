@@ -28,12 +28,19 @@ Usage::
 
 from __future__ import annotations
 
-import hashlib
+import hmac
 import logging
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from hbllm.hcir.delta_transport import (
+    _check_timestamp,
+    _NonceCache,
+    _require_secret,
+    _sign_payload,
+)
 from hbllm.hcir.identity import HCIRObjectID
 from hbllm.hcir.transactions import (
     HCIRTransaction,
@@ -69,11 +76,28 @@ class TransactionEnvelope:
     annotations: list[dict[str, Any]] = field(default_factory=list)
     provenance: dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    nonce: str = field(default_factory=lambda: secrets.token_hex(16))
     signature: str = ""
 
-    def compute_signature(self, secret_key: str = "hcir_federation_key") -> str:
-        payload = f"{self.envelope_id}:{self.source_device_id}:{self.transaction_id}:{len(self.operations)}:{secret_key}"
-        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+    def _signing_payload(self) -> dict[str, Any]:
+        """Canonical signing base: the entire envelope except the signature."""
+        return {
+            "envelope_id": self.envelope_id,
+            "source_device_id": self.source_device_id,
+            "target_device_id": self.target_device_id,
+            "tenant_id": self.tenant_id,
+            "transaction_id": self.transaction_id,
+            "transaction_author": self.transaction_author,
+            "operations": self.operations,
+            "annotations": self.annotations,
+            "provenance": self.provenance,
+            "timestamp": self.timestamp,
+            "nonce": self.nonce,
+        }
+
+    def compute_signature(self, secret_key: str | bytes) -> str:
+        """HMAC-SHA256 over the canonical full envelope (all operations included)."""
+        return _sign_payload(_require_secret(secret_key), self._signing_payload())
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -187,11 +211,12 @@ class TransactionSyncProtocol:
     def __init__(
         self,
         device_id: str = "local",
-        secret_key: str = "hcir_federation_key",
+        secret_key: str | bytes | None = None,
     ) -> None:
         self._device_id = device_id
-        self._secret_key = secret_key
+        self._secret = _require_secret(secret_key)
         self._synced_tx_ids: set[str] = set()
+        self._nonces = _NonceCache()
         self._conflict_count: int = 0
 
     @property
@@ -210,7 +235,7 @@ class TransactionSyncProtocol:
         self,
         transaction: HCIRTransaction,
         target_device_id: str = "broadcast",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
     ) -> TransactionEnvelope:
         """Export a committed transaction as a signed envelope.
 
@@ -219,14 +244,14 @@ class TransactionSyncProtocol:
         envelope = TransactionEnvelope(
             source_device_id=self._device_id,
             target_device_id=target_device_id,
-            tenant_id=tenant_id,
+            tenant_id=tenant_id or transaction.tenant_id or "default",
             transaction_id=transaction.id,
             transaction_author=transaction.author,
             operations=[op.model_dump() for op in transaction.operations],
             annotations=[a.model_dump() for a in transaction.annotations],
             provenance=transaction.provenance.model_dump(),
         )
-        envelope.signature = envelope.compute_signature(self._secret_key)
+        envelope.signature = envelope.compute_signature(self._secret)
         return envelope
 
     def import_transaction(
@@ -236,12 +261,33 @@ class TransactionSyncProtocol:
     ) -> bool:
         """Import and apply a remote transaction envelope.
 
-        Verifies signature, deduplicates, and commits.
+        Verifies HMAC signature, timestamp freshness, nonce replay, tenant
+        match, deduplicates, and commits through the target workspace's own
+        ``transaction_manager``.
         """
-        # Verify signature
-        expected_sig = envelope.compute_signature(self._secret_key)
-        if envelope.signature != expected_sig:
+        # Verify signature (constant-time comparison)
+        expected_sig = envelope.compute_signature(self._secret)
+        if not hmac.compare_digest(envelope.signature, expected_sig):
             logger.warning("Envelope %s signature mismatch", envelope.envelope_id)
+            return False
+
+        # Freshness: bounded clock skew + replayed-nonce rejection
+        if not _check_timestamp(envelope.timestamp):
+            logger.warning("Envelope %s rejected: stale/future timestamp", envelope.envelope_id)
+            return False
+        if not self._nonces.check_and_add(envelope.nonce):
+            logger.warning("Envelope %s rejected: replayed nonce", envelope.envelope_id)
+            return False
+
+        # Tenant boundary: a tenant-bound workspace only accepts its tenant
+        ws_tenant = target_workspace.tenant_id
+        if ws_tenant and envelope.tenant_id != ws_tenant:
+            logger.warning(
+                "Envelope %s rejected: tenant %s != workspace tenant %s",
+                envelope.envelope_id,
+                envelope.tenant_id,
+                ws_tenant,
+            )
             return False
 
         # Deduplicate
@@ -254,12 +300,11 @@ class TransactionSyncProtocol:
         for op_data in envelope.operations:
             ops.append(TransactionOperation.model_validate(op_data))
 
-        # Commit via TransactionManager
-        from hbllm.hcir.kernel.transaction_manager import TransactionManager
-
-        tx_mgr = TransactionManager(target_workspace)
+        # Commit through the target workspace's own commit authority
+        tx_mgr = target_workspace.transaction_manager
         tx = HCIRTransaction(
             author=f"sync:{envelope.source_device_id}:{envelope.transaction_author}",
+            tenant_id=envelope.tenant_id,
             operations=ops,
             provenance=Provenance(
                 created_by=f"federation:{envelope.source_device_id}",

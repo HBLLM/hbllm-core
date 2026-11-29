@@ -201,6 +201,26 @@ class HCIRWorkspaceState:
             self._transaction_manager = TransactionManager(self)
         return self._transaction_manager
 
+    def provision_transaction_manager(
+        self,
+        verification_stages: list[Any],
+        event_bus: Any | None = None,
+    ) -> Any:
+        """Attach a governed commit authority built from ``verification_stages``.
+
+        Single construction point for callers that need a workspace-bound
+        manager with an explicit pipeline (e.g. tiered-workspace authority
+        wiring); the kernel stays the only place ``TransactionManager`` is
+        instantiated.
+        """
+        from hbllm.hcir.kernel.transaction_manager import TransactionManager
+
+        manager = TransactionManager(
+            self, verification_stages=list(verification_stages), event_bus=event_bus
+        )
+        self.attach_transaction_manager(manager, replace=True)
+        return manager
+
     @property
     def tier(self) -> WorkspaceTier:
         """The workspace's tier (read-only; set at construction)."""
@@ -213,6 +233,7 @@ class HCIRWorkspaceState:
         metadata: dict[str, Any] | None = None,
         grant: Any = None,
         tenant_id: str | None = None,
+        allow_chunking: bool = False,
     ) -> HCIRTransaction:
         """Propose and commit a batch of operations through the commit authority.
 
@@ -220,6 +241,11 @@ class HCIRWorkspaceState:
         reference but no ``KernelServices`` (adapters, tier promotion, world kernel).
         ``grant`` is a :class:`CommitGrant` issued by the kernel's
         CommitAuthorityRegistry for gated tiers (WP6.4).
+
+        By default the whole batch is ONE atomic transaction. Chunking is an
+        explicit opt-in (``allow_chunking=True``): the batch is split into
+        400-operation transactions committed in order; the first rejected
+        chunk aborts the sequence and is returned.
         """
         meta = dict(metadata or {})
         if grant is not None:
@@ -228,12 +254,15 @@ class HCIRWorkspaceState:
         if tenant_id is not None:
             tx_kwargs["tenant_id"] = tenant_id
         ops_list = list(operations)
-        if len(ops_list) > 400:
-            last_committed = None
+        if allow_chunking and len(ops_list) > 400:
+            last_tx: HCIRTransaction | None = None
             for i in range(0, len(ops_list), 400):
-                sub_tx = HCIRTransaction(operations=ops_list[i : i + 400], **tx_kwargs)
-                last_committed = self.transaction_manager.commit(sub_tx)
-            return last_committed  # type: ignore[return-value]
+                last_tx = self.transaction_manager.commit(
+                    HCIRTransaction(operations=ops_list[i : i + 400], **tx_kwargs)
+                )
+                if not last_tx.is_committed:
+                    return last_tx
+            return last_tx  # type: ignore[return-value]
         tx = HCIRTransaction(operations=ops_list, **tx_kwargs)
         return self.transaction_manager.commit(tx)
 
@@ -473,14 +502,13 @@ class HCIRWorkspaceState:
             }
             if world_id is not None:
                 summary_props["world_id"] = world_id
-            eff_tenant = self._tenant_id or "default"
             summary_node = ConceptNode(
                 id=summary_id,
                 label=f"consolidated_{world_id or self._tier.value}",
                 definition=f"Consolidated {total_consolidated} lower-salience nodes under budget {limit}",
                 domain="cognitive_compaction",
                 properties=summary_props,
-                scope=Scope(tenant_id=eff_tenant),
+                scope=Scope(tenant_id=self._tenant_id) if self._tenant_id else Scope(),
             )
             ops.append(
                 TransactionOperation(
@@ -489,11 +517,8 @@ class HCIRWorkspaceState:
                     node_data=summary_node.model_dump(),
                 )
             )
-        eff_tenant = self._tenant_id or "default"
-        for i in range(0, len(ops), 400):
-            self.commit_operations(
-                ops[i : i + 400], author=author, grant=grant, tenant_id=eff_tenant
-            )
+        # Single atomic transaction; the kernel stamps the workspace tenant.
+        self.commit_operations(ops, author=author, grant=grant, tenant_id=self._tenant_id)
         return evicted_ids
 
     # ── Snapshot & Branching ─────────────────────────────────────────
@@ -537,6 +562,12 @@ class HCIRWorkspaceState:
             for k, v in self._resources.items()
         }
 
+        # Inherit the parent's commit authority: branch commits run through a
+        # sibling manager sharing the verification pipeline and event bus.
+        if self._transaction_manager is not None:
+            spawn = getattr(self._transaction_manager, "spawn_for", None)
+            if callable(spawn):
+                forked.attach_transaction_manager(spawn(forked))
         self._branches[branch_name] = forked
         logger.info(
             "Forked workspace branch '%s' (nodes=%d, edges=%d)",
@@ -697,7 +728,7 @@ class HCIRWorkspaceState:
         if ops:
             tx = HCIRTransaction(
                 author=author,
-                tenant_id=self._tenant_id or "default",
+                tenant_id=self._tenant_id,
                 operations=ops,
                 metadata={"merge_branch": branch_name},
             )

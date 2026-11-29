@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from hbllm.hcir.nodes import HypothesisNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import (
     BeliefTransitionEvent,
@@ -79,15 +80,18 @@ class AffordanceHypothesis:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"aff_hyp_{self.hypothesis_id}",
-                node_data={
-                    "hypothesis_id": self.hypothesis_id,
-                    "action": act_val,
-                    "entity_shape": self.entity_shape,
-                    "affordance_label": self.affordance_label,
-                    "confidence": self.confidence,
-                    "confirmed": self.confirmed,
-                    "falsified": self.falsified,
-                },
+                node_data=HypothesisNode(
+                    id=f"aff_hyp_{self.hypothesis_id}",
+                    properties={
+                        "hypothesis_id": self.hypothesis_id,
+                        "action": act_val,
+                        "entity_shape": self.entity_shape,
+                        "affordance_label": self.affordance_label,
+                        "confidence": self.confidence,
+                        "confirmed": self.confirmed,
+                        "falsified": self.falsified,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

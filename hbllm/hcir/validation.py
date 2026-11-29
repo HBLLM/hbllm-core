@@ -89,6 +89,117 @@ class GraphValidator:
                 print(f"[{issue.severity}] {issue.code}: {issue.message}")
     """
 
+    def validate_operations(self, ops: list, workspace) -> list[ValidationIssue]:
+        """Incremental validation of a proposed transaction's operations.
+
+        Only checks the edges touched by ``ops`` (truth/utility separation,
+        cross-tenant endpoints, dangling endpoints) — no whole-graph scans.
+        Endpoint nodes may come from the workspace or from node_data added
+        earlier in the same transaction.
+        """
+        from hbllm.hcir.transactions import TransactionOp
+        from hbllm.hcir.types import SecurityLevel
+
+        issues: list[ValidationIssue] = []
+
+        # Index node scope/type for endpoints resolvable from this tx or the ws.
+        truth_types = {HCIRNodeType.BELIEF, HCIRNodeType.FACT, HCIRNodeType.OBSERVATION}
+        decision_types = {HCIRNodeType.VALUE, HCIRNodeType.GOAL}
+
+        pending: dict[str, dict] = {}
+        for op in ops:
+            if op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE) and op.node_data:
+                nid = op.node_data.get("id") or op.node_id
+                if nid:
+                    pending[str(nid)] = op.node_data
+
+        def _node_info(nid: str) -> tuple | None:
+            """→ (node_type, tenant_id, security_level) or None if missing."""
+            data = pending.get(nid)
+            if data is not None:
+                scope = data.get("scope") or {}
+                try:
+                    nt = (
+                        HCIRNodeType(data["node_type"])
+                        if data.get("node_type") is not None
+                        else None
+                    )
+                except (ValueError, TypeError):
+                    nt = None
+                return (
+                    nt,
+                    scope.get("tenant_id") or "default",
+                    scope.get("security_level", "tenant"),
+                )
+            node = workspace.get_node(nid)
+            if node is None:
+                return None
+            return (node.node_type, node.scope.tenant_id, node.scope.security_level)
+
+        def _check_edge(edge_data: dict, edge_id: str | None) -> None:
+            sources = edge_data.get("sources") or []
+            targets = edge_data.get("targets") or []
+            try:
+                edge_type = (
+                    HCIREdgeType(edge_data["edge_type"])
+                    if edge_data.get("edge_type") is not None
+                    else None
+                )
+            except (ValueError, TypeError):
+                edge_type = None
+            scopes: set[str] = set()
+            has_decision_src = False
+            has_truth_tgt = False
+            for nid in [*sources, *targets]:
+                info = _node_info(str(nid))
+                if info is None:
+                    issues.append(
+                        ValidationIssue(
+                            severity=ValidationSeverity.ERROR,
+                            code="DANGLING_EDGE_ENDPOINT",
+                            message=f"Edge '{edge_id}' endpoint '{nid}' not found.",
+                            edge_id=edge_id,
+                        )
+                    )
+                    continue
+                node_type, tenant, security = info
+                if security != SecurityLevel.SYSTEM:
+                    scopes.add(str(tenant))
+                if nid in sources and node_type in decision_types:
+                    has_decision_src = True
+                if nid in targets and node_type in truth_types:
+                    has_truth_tgt = True
+            if len(scopes) > 1:
+                issues.append(
+                    ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        code="CROSS_TENANT_EDGE",
+                        message=f"Edge '{edge_id}' crosses tenant boundaries: {scopes}.",
+                        edge_id=edge_id,
+                    )
+                )
+            if (
+                edge_type in (HCIREdgeType.CAUSES, HCIREdgeType.DERIVED_FROM)
+                and has_decision_src
+                and has_truth_tgt
+            ):
+                issues.append(
+                    ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        code="TRUTH_UTILITY_CORRUPTION",
+                        message=(
+                            f"Edge '{edge_id}' allows Decision/Value node to directly "
+                            f"drive Truth node via {edge_type}."
+                        ),
+                        edge_id=edge_id,
+                    )
+                )
+
+        for op in ops:
+            if op.op in (TransactionOp.ADD_EDGE, TransactionOp.UPSERT_EDGE) and op.edge_data:
+                _check_edge(op.edge_data, op.edge_data.get("id") or op.edge_id)
+        return issues
+
     def validate(self, graph: CognitiveGraph, check_orphans: bool = False) -> ValidationReport:
         """Run all validation checks and return a report.
 

@@ -58,7 +58,7 @@ All physical reasoning, causal discovery, and subgoal planning reside universall
 2. **Backward-Chaining Causal Reasoning (`hbllm.hcir.reasoning.operators.embodied_causal`):**
    - `EmbodiedCausalOperator` inspects unsatisfied `GoalNode` conditions on an immutable `FrozenGraphView`, matches candidate `ActionNode` `produces`/`requirements` edges, resolves prerequisite subgoals recursively, and returns a `CognitiveResult` with full `ProvenanceChain`.
 3. **Governed Kernel Sandboxing (`hbllm.hcir.kernel.capability_sandboxing`):**
-   - Real-world tool and subprocess actions (`fs.*`, `code.python_ast`, `git.status`, `shell.exec`, `execution.sandbox_run`) are checked by `CapabilitySandboxManager` against `CapabilityPermissions` and executed in isolated subprocesses when untrusted (see [Sandboxing](sandboxing.md)).
+   - Real-world tool and subprocess actions (`fs.*`, `code.python_ast`, `git.status`, `execution.sandbox_run`) are checked by `CapabilitySandboxManager` against `CapabilityPermissions` and executed in isolated subprocesses when untrusted (see [Sandboxing](sandboxing.md)).
 
 ---
 

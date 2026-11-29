@@ -9,9 +9,12 @@ This is enforcement, not observation.
 
 Checks:
     1. Safety: no operations violate safety constraints
-    2. Scope isolation: tenant boundaries are respected
-    3. Budget: resource limits are not exceeded
-    4. Integrity: graph invariants are maintained
+    2. Operation count: per-transaction DoS limits are respected
+    3. Provenance: every transaction carries an author
+    4. Tier authority: gated tiers require a kernel commit grant
+
+Tenant/scope isolation is enforced separately by ``ScopeVerifier`` —
+the single scope authority in the verification pipeline.
 
 Usage::
 
@@ -51,7 +54,6 @@ class ConstitutionalVerifier:
         - ``max_operations_per_tx``: Maximum operations in a single transaction
         - ``forbidden_node_types``: Node types that cannot be created/modified
         - ``require_provenance``: Require non-empty provenance on every transaction
-        - ``enforce_scope_isolation``: Check tenant scope on every node
 
     Usage::
 
@@ -64,16 +66,14 @@ class ConstitutionalVerifier:
 
     def __init__(
         self,
-        max_operations_per_tx: int = 500,
+        max_operations_per_tx: int = 5000,
         forbidden_node_types: list[str] | None = None,
         require_provenance: bool = True,
-        enforce_scope_isolation: bool = True,
         authority_registry: Any | None = None,
     ) -> None:
         self._max_operations = max_operations_per_tx
         self._forbidden_types = set(forbidden_node_types or [])
         self._require_provenance = require_provenance
-        self._enforce_scope = enforce_scope_isolation
         self.authority_registry = authority_registry
         self._evaluations: int = 0
         self._approvals: int = 0
@@ -125,11 +125,6 @@ class ConstitutionalVerifier:
 
         # Check 3: Forbidden node types
         if not self._check_forbidden_types(transaction):
-            self._rejections += 1
-            return False
-
-        # Check 4: Scope isolation
-        if not self._check_scope_isolation(transaction, workspace):
             self._rejections += 1
             return False
 
@@ -216,143 +211,6 @@ class ConstitutionalVerifier:
                     )
                     return False
         return True
-
-    def _check_scope_isolation(
-        self,
-        transaction: HCIRTransaction,
-        workspace: HCIRWorkspaceState,
-    ) -> bool:
-        """Verify tenant scope isolation across workspace boundary and operations."""
-        if not self._enforce_scope:
-            return True
-
-        ws_tenant = getattr(workspace, "tenant_id", None)
-        tx_tenant = self._transaction_tenant(transaction)
-        author = str(getattr(transaction, "author", "") or "")
-        is_internal_kernel_author = (
-            author == "system"
-            or author.startswith(("kernel", "world_", "hcir", "node_budget", "memory_"))
-            or author
-            in (
-                "grounding_resolver",
-                "grounded_concept_registry",
-                "command_dispatcher",
-                "belief_revision",
-                "epistemic_curiosity",
-                "web_ingestion",
-                "t4_reading_curriculum",
-                "discourse_expository",
-                "event_compactor",
-                "executive_runtime",
-                "offline_consolidation",
-                "interpreter",
-                "tiered_workspace",
-                "cortical_pipeline",
-                "assimilator",
-                "assimilation_stage",
-                "deliberation",
-                "motor_stage",
-                "episodic_cortex",
-                "AutonomousEpistemicEngine",
-                "subgoal_exec",
-                "reasoning_runtime",
-                "macro_actions",
-                "macro_action_planner",
-                "cortex_motor",
-                "episode_boundary",
-                "record_learned_barrier",
-                "record_learned_goal",
-                "HippocampalReplayConsolidator",
-                "hierarchical_goal_decomposer",
-                "HCIRSpatialEntityPlanner",
-            )
-        )
-
-        # Enforce structural tenant boundary when workspace is bound to a tenant
-        if ws_tenant:
-            if tx_tenant and tx_tenant != ws_tenant:
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="ConstitutionalVerifier",
-                        assertion=(
-                            f"Scope isolation violation: tx tenant={tx_tenant} "
-                            f"vs workspace tenant={ws_tenant}"
-                        ),
-                        severity="error",
-                    )
-                )
-                return False
-            if not tx_tenant and not is_internal_kernel_author:
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="ConstitutionalVerifier",
-                        assertion=(
-                            f"Scope isolation violation: unscoped transaction by '{author}' "
-                            f"into tenant workspace={ws_tenant}"
-                        ),
-                        severity="error",
-                    )
-                )
-                return False
-
-        if not tx_tenant and not ws_tenant:
-            # Unscoped kernel/unit tests without workspace tenant binding
-            return True
-
-        effective_tenant = tx_tenant or ws_tenant
-        for op in transaction.operations:
-            node_tenant: str | None = None
-            if op.op in (TransactionOp.MODIFY_NODE, TransactionOp.REMOVE_NODE):
-                if op.node_id:
-                    existing = workspace.get_node(op.node_id)
-                    if existing is not None:
-                        node_tenant = existing.scope.tenant_id
-            elif op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE):
-                scope = (op.node_data or {}).get("scope") or getattr(op.node, "scope", None)
-                if isinstance(scope, dict):
-                    node_tenant = scope.get("tenant_id")
-                else:
-                    node_tenant = getattr(scope, "tenant_id", None)
-                target_id = (
-                    (op.node_data or {}).get("id") or op.node_id or getattr(op.node, "id", None)
-                )
-                existing = workspace.get_node(target_id) if target_id else None
-                if existing is not None and existing.scope.tenant_id != "default":
-                    # Overwriting an existing node is governed by the node's current owner
-                    node_tenant = existing.scope.tenant_id
-
-            if (
-                node_tenant
-                and node_tenant != "default"
-                and effective_tenant
-                and effective_tenant != node_tenant
-            ):
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="ConstitutionalVerifier",
-                        assertion=(
-                            f"Scope isolation violation: tx tenant={effective_tenant} "
-                            f"vs node tenant={node_tenant}"
-                        ),
-                        severity="error",
-                    )
-                )
-                return False
-        return True
-
-    @staticmethod
-    def _transaction_tenant(transaction: HCIRTransaction) -> str | None:
-        tx_tenant = getattr(transaction, "tenant_id", None)
-        if not tx_tenant:
-            tx_metadata = getattr(transaction, "metadata", None)
-            tx_tenant = tx_metadata.get("tenant_id") if isinstance(tx_metadata, dict) else None
-        if not tx_tenant and getattr(transaction, "provenance", None):
-            tx_tenant = (
-                getattr(getattr(transaction.provenance, "scope", None), "tenant_id", None)
-                or transaction.provenance.session_id
-                or None
-            )
-        return tx_tenant
 
     def _check_safety(
         self,

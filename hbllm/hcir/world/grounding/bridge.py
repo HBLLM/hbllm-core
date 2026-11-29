@@ -113,7 +113,7 @@ class CorticalGroundingBridge:
         self.tx_manager = (
             transaction_manager
             or (services.transaction_manager if services is not None else None)
-            or TransactionManager(self.workspace)
+            or self.workspace.transaction_manager
         )
         self.symbolic_theory = symbolic_theory
         self.surprise_engine = surprise_engine

@@ -65,7 +65,7 @@ class MemoryAdapter:
         summary: str,
         outcome: str = "",
         reward: float = 0.0,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "memory_adapter",
     ) -> EpisodeNode:
         """Import an episodic memory into the HCIR graph."""
@@ -76,7 +76,7 @@ class MemoryAdapter:
             reward=reward,
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["episodic", "imported"],
         )
         _upsert(workspace, node, author)
@@ -91,7 +91,7 @@ class MemoryAdapter:
         definition: str = "",
         domain: str = "",
         confidence: float = 0.8,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "memory_adapter",
     ) -> ConceptNode:
         """Import a semantic memory concept into the HCIR graph."""
@@ -104,7 +104,7 @@ class MemoryAdapter:
             lifecycle=NodeLifecycle.ACTIVE,
             uncertainty=UncertaintyVector(confidence=confidence),
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["semantic", "imported", domain] if domain else ["semantic", "imported"],
         )
         _upsert(workspace, node, author)
@@ -118,7 +118,7 @@ class MemoryAdapter:
         description: str = "",
         success_rate: float = 0.0,
         invocation_count: int = 0,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "memory_adapter",
     ) -> SkillNode:
         """Import a procedural skill into the HCIR graph."""
@@ -131,7 +131,7 @@ class MemoryAdapter:
             invocation_count=invocation_count,
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["procedural", "imported"],
         )
         _upsert(workspace, node, author)
@@ -143,7 +143,7 @@ class MemoryAdapter:
         workspace: HCIRWorkspaceState,
         dimension: str,
         weight: float = 0.5,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "memory_adapter",
     ) -> ValueNode:
         """Import a value/alignment preference into the HCIR graph."""
@@ -154,7 +154,7 @@ class MemoryAdapter:
             weight=weight,
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["value", "imported"],
         )
         _upsert(workspace, node, author)
@@ -168,7 +168,7 @@ class MemoryAdapter:
         relation: str,
         obj: str,
         confidence: float = 0.8,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "memory_adapter",
     ) -> tuple[BeliefNode, BeliefNode, HCIREdge]:
         """Import a knowledge graph triple as HCIR nodes + edge.
@@ -185,7 +185,7 @@ class MemoryAdapter:
             lifecycle=NodeLifecycle.ACTIVE,
             uncertainty=UncertaintyVector(confidence=confidence),
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["knowledge_graph", "imported"],
         )
         _upsert(workspace, subj_node, author)
@@ -196,7 +196,7 @@ class MemoryAdapter:
             lifecycle=NodeLifecycle.ACTIVE,
             uncertainty=UncertaintyVector(confidence=confidence),
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["knowledge_graph", "imported"],
         )
         _upsert(workspace, obj_node, author)

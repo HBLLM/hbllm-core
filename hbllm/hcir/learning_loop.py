@@ -36,7 +36,7 @@ class SkillCompiler:
         receipt: ExecutionReceipt,
         skill_name: str,
         description: str = "",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         source_stream: InstructionStream | None = None,
     ) -> SkillNode:
         """Compile a receipt into a parameterized `SkillNode` with executable `bytecode_stream`."""
@@ -49,6 +49,10 @@ class SkillCompiler:
                 ins.model_copy(deep=True)
                 for ins in source_stream.instructions
                 if ins.opcode != Opcode.RETURN
+                and (
+                    ins.opcode != Opcode.EXECUTE
+                    or allowlist.classify(str(ins.params.get("capability", ""))) == "allowed"
+                )
             ]
         else:
             body = [
@@ -93,7 +97,7 @@ class SkillCompiler:
             provenance=Provenance(
                 created_by="skill_compiler", reasoning_step=receipt.final_snapshot_version
             ),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["compiled_skill", skill_name],
         )
 
@@ -107,10 +111,8 @@ class LearningLoopEngine:
         transaction_manager: Any | None = None,
         library_learner: Any | None = None,
     ) -> None:
-        from hbllm.hcir.kernel.transaction_manager import TransactionManager
-
         self._workspace = workspace
-        self._tx_manager = transaction_manager or TransactionManager(workspace)
+        self._tx_manager = transaction_manager or workspace.transaction_manager
         self._skill_compiler = SkillCompiler()
         self._library_learner = library_learner
         self._history: list[CognitiveReflectionOutcome] = []
@@ -163,7 +165,7 @@ class LearningLoopEngine:
         if not outcome.should_extract_skill:
             return None
 
-        eff_tenant = receipt.author or "default"
+        eff_tenant = self._workspace.tenant_id
         skill_node = self._skill_compiler.compile_receipt_to_skill(
             receipt=receipt,
             skill_name=outcome.learned_skill_name,

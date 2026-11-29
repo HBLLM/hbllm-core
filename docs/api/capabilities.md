@@ -99,7 +99,7 @@ if curiosity.should_research("thermodynamics", uncertainty=0.9):
 
 ## Capability Executors
 
-- **`ToolCapabilityExecutor`** (`hbllm.hcir.capabilities.tool_capabilities`): Sandboxed `fs.read`, `fs.list`, `fs.search`, `code.python_ast`, `git.status`, `shell.exec`.
+- **`ToolCapabilityExecutor`** (`hbllm.hcir.capabilities.tool_capabilities`): Sandboxed `fs.read`, `fs.list`, `fs.search`, `code.python_ast`, `git.status`.
 - **`WebCapabilityExecutor`** (`hbllm.hcir.capabilities.web_capabilities`): Network-sandboxed `web.search` and `web.fetch` protected by `is_safe_url()` SSRF checks.
 - **`MemoryCapabilityExecutor`** (`hbllm.hcir.capabilities.memory_capabilities`): `memory.store`, `memory.recall`, `memory.forget`, `knowledge.ingest`, `knowledge.explain`, `knowledge.explain_why`, `knowledge.explain_how`.
 - **`PlanningCapabilityExecutor`** (`hbllm.hcir.capabilities.planning_capabilities`): `planning.generate_candidates`, `planning.validate`, `planning.expand`.

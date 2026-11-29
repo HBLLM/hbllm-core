@@ -17,33 +17,38 @@ from plugins.llm_scaffold import (
 
 
 @pytest.mark.asyncio
-async def test_governed_tool_capabilities_registered_and_sandboxed(tmp_path: Path) -> None:
+async def test_governed_tool_capabilities_registered_and_sandboxed(
+    tmp_path: Path, monkeypatch
+) -> None:
     sample = tmp_path / "hello.py"
     sample.write_text("import os\n\ndef greet(name: str) -> str:\n    return name\n")
 
+    # A2: the fs sandbox root is server-configured (cwd at service creation);
+    # a caller-supplied root_dir param is ignored.
+    monkeypatch.chdir(tmp_path)
     ws = HCIRWorkspaceState()
     services = KernelServices.create_default(ws)
     resolver = services.capability_resolver
 
     read_impl = await resolver.resolve("fs.read")
     assert read_impl is not None
-    read_res = await read_impl.execute({"root_dir": str(tmp_path), "path": "hello.py"})
+    read_res = await read_impl.execute({"root_dir": "/", "path": "hello.py"})
     assert read_res["ok"] is True
     assert "def greet" in read_res["content"]
 
-    traversal_res = await read_impl.execute({"root_dir": str(tmp_path), "path": "../secret.txt"})
+    traversal_res = await read_impl.execute({"root_dir": "/", "path": "../secret.txt"})
     assert traversal_res["ok"] is False
     assert "traversal" in traversal_res["error"].lower()
 
     list_impl = await resolver.resolve("fs.list")
     assert list_impl is not None
-    list_res = await list_impl.execute({"root_dir": str(tmp_path), "path": "."})
+    list_res = await list_impl.execute({"root_dir": "/", "path": "."})
     assert list_res["ok"] is True
     assert any(entry["name"] == "hello.py" for entry in list_res["entries"])
 
     ast_impl = await resolver.resolve("code.python_ast")
     assert ast_impl is not None
-    ast_res = await ast_impl.execute({"root_dir": str(tmp_path), "path": "hello.py"})
+    ast_res = await ast_impl.execute({"root_dir": "/", "path": "hello.py"})
     assert ast_res["ok"] is True
     assert "greet" in ast_res["functions"]
     assert "os" in ast_res["imports"]

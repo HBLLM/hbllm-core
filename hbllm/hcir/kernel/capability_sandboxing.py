@@ -348,9 +348,17 @@ class SandboxedExecutor:
         timeout = self.resource_limits.timeout_seconds or 5.0
         loop = asyncio.get_running_loop()
         try:
-            result = await loop.run_in_executor(
-                None, lambda: _await_child(proc, parent_conn, timeout)
+            # Enforce the wall-clock timeout at the parent level regardless of
+            # RLIMIT availability or executor-thread scheduling delays.
+            result = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: _await_child(proc, parent_conn, timeout)),
+                timeout=timeout + 5.0,
             )
+        except (TimeoutError, asyncio.TimeoutError):
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(1)
+            raise TimeoutError(f"sandboxed executor exceeded {timeout}s wall-clock") from None
         finally:
             parent_conn.close()
         kind, *rest = result
@@ -417,6 +425,12 @@ def _sandboxed_child_main(
     workdir = os.path.realpath(workdir)  # /var -> /private/var on macOS
     os.environ["HBLLM_SANDBOX"] = "1"
 
+    # Scrub inherited secrets/credentials from the child environment.
+    _secret_markers = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL")
+    for env_name in list(os.environ):
+        if any(marker in env_name.upper() for marker in _secret_markers):
+            os.environ.pop(env_name, None)
+
     try:
         cpu = max(1, int(resource_limits.max_cpu_seconds))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
@@ -432,7 +446,35 @@ def _sandboxed_child_main(
     allow_sub = permissions.allow_subprocess
     allow_fs = permissions.allow_filesystem
 
+    def _allowed_read_prefixes() -> tuple[str, ...]:
+        import site
+
+        roots = {
+            workdir,
+            "/dev",
+            os.path.realpath(sys.prefix),
+            os.path.realpath(sys.base_prefix),
+        }
+        try:
+            for p in site.getsitepackages():
+                roots.add(os.path.realpath(p))
+        except (AttributeError, OSError):
+            pass
+        try:
+            import hbllm
+
+            roots.add(os.path.realpath(os.path.dirname(hbllm.__file__)))
+        except (ImportError, AttributeError, OSError):
+            pass
+        return tuple(roots)
+
+    read_roots = _allowed_read_prefixes() if not allow_fs else ()
+
     def _audit(event: str, args: tuple) -> None:
+        if event == "import":
+            module_name = str(args[0]).split(".", 1)[0] if args else ""
+            if module_name in {"ctypes", "_ctypes", "cffi"}:
+                raise PermissionError(f"sandbox denied FFI import: {module_name}")
         if not allow_net and event in {
             "socket.connect",
             "socket.connect_ex",
@@ -452,9 +494,12 @@ def _sandboxed_child_main(
             raise PermissionError(f"sandbox denied subprocess operation: {event}")
         if not allow_fs and event == "open":
             path, mode = args[0], (args[1] if len(args) > 1 else "r")
+            resolved = os.path.realpath(str(path))
             if any(m in str(mode) for m in ("w", "a", "x", "+")):
-                if not os.path.realpath(str(path)).startswith(workdir):
+                if not resolved.startswith(workdir):
                     raise PermissionError(f"sandbox denied filesystem write: {path}")
+            elif not resolved.startswith(read_roots):
+                raise PermissionError(f"sandbox denied filesystem read: {path}")
 
     sys.addaudithook(_audit)
 

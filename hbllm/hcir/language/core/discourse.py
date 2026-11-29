@@ -199,9 +199,9 @@ class ExpositoryProseProcessor:
             tiered_workspace.persistent if tiered_workspace is not None else workspace
         ) or workspace
         grant = (
-            tiered_workspace._system_grant
+            tiered_workspace.system_grant
             if tiered_workspace is not None
-            else getattr(workspace, "_system_grant", None)
+            else getattr(workspace, "system_grant", None)
         )
         proc_committed = commit_procedural_definitions(
             text, target_ws, grant=grant, author="discourse_expository", source_label=source_label

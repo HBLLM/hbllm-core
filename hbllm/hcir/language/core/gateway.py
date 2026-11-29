@@ -79,7 +79,7 @@ class HCIRGateway:
                 )
             ],
             author="hcir_language_gateway",
-            tenant_id=tenant_id,
+            tenant_id=self._workspace.tenant_id,
         )
 
     # ── Assertion: Language as Evidence ───────────────────────────────
@@ -163,7 +163,7 @@ class HCIRGateway:
                         )
                     ],
                     author="hcir_language_gateway",
-                    tenant_id=getattr(self._workspace, "tenant_id", None) or "default",
+                    tenant_id=self._workspace.tenant_id,
                 )
 
         # Create spatial edge if both subject and object are grounded entities
@@ -195,7 +195,7 @@ class HCIRGateway:
                             )
                         ],
                         author="hcir_language_gateway",
-                        tenant_id=getattr(self._workspace, "tenant_id", None) or "default",
+                        tenant_id=self._workspace.tenant_id,
                     )
                     logger.debug(
                         "HCIRGateway: Created %s edge %s → %s",
@@ -248,7 +248,7 @@ class HCIRGateway:
             try:
                 p_ws = getattr(self._tiered_workspace, "persistent", None) or self._workspace
                 if p_ws is not None and hasattr(p_ws, "commit_operations"):
-                    grant = getattr(self._tiered_workspace, "_system_grant", None)
+                    grant = self._tiered_workspace.system_grant
                     raw_sent = getattr(frame.metadata, "raw_text", "") or claim_str
                     is_negated = not getattr(frame.metadata, "polarity", True)
                     from hbllm.hcir.language.english.morphology import singularize_noun

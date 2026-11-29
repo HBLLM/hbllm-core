@@ -84,10 +84,9 @@ class ReplayDebugger:
     ) -> list[ReplayStepResult]:
         """Replay an instruction stream step-by-step in an isolated REPLAY branch."""
         replay_ws = self._services.workspace.fork(branch_name, mode=BranchMode.REPLAY)
-        from hbllm.hcir.kernel.transaction_manager import TransactionManager
-
-        stages = list(getattr(self._services.transaction_manager, "_verification_stages", []))
-        replay_tx_mgr = TransactionManager(replay_ws, verification_stages=stages)
+        # fork() attaches a spawned sibling manager sharing the parent's
+        # verification pipeline and event bus.
+        replay_tx_mgr = replay_ws.transaction_manager
         replay_services = KernelServices(
             workspace=replay_ws,
             transaction_manager=replay_tx_mgr,
@@ -134,7 +133,9 @@ class ReplayDebugger:
             return True
 
         try:
-            await interpreter.execute(stream, step_hook=_on_step)
+            # Replay must reproduce the original partial effects of a failed
+            # stream faithfully rather than atomically undoing them.
+            await interpreter.execute(stream, step_hook=_on_step, atomic=False)
         finally:
             self._services.workspace.drop_branch(branch_name)
 

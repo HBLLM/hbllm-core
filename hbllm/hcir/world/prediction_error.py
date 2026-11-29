@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from hbllm.hcir.nodes import PredictionErrorNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
@@ -45,19 +46,23 @@ class WorldPredictionError:
         )
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
+        node = PredictionErrorNode(
+            id=f"error_{self.error_id}",
+            properties={
+                "error_id": self.error_id,
+                "prediction_id": self.prediction_id,
+                "prediction_source": self.prediction_source,
+                "typology": self.typology.value,
+                "error_variance": self.error_variance,
+                "expected_state": dict(self.expected_state),
+                "actual_state": dict(self.actual_state),
+            },
+        )
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id=f"error_{self.error_id}",
-                node_data={
-                    "error_id": self.error_id,
-                    "prediction_id": self.prediction_id,
-                    "prediction_source": self.prediction_source,
-                    "typology": self.typology.value,
-                    "error_variance": self.error_variance,
-                    "expected_state": dict(self.expected_state),
-                    "actual_state": dict(self.actual_state),
-                },
+                node_id=node.id,
+                node_data=node.model_dump(mode="json"),
             )
         ]
 

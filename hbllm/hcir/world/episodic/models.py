@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from hbllm.hcir.nodes import EpisodeNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.percept import TerminalSignal
 
@@ -65,15 +66,19 @@ class TDReplaySummary:
     q_updates: int = 0
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
+        node = EpisodeNode(
+            id="td_replay_summary",
+            properties={
+                "episodes_replayed": self.episodes_replayed,
+                "mean_td_error": self.mean_td_error,
+                "q_updates": self.q_updates,
+            },
+        )
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id="td_replay_summary",
-                node_data={
-                    "episodes_replayed": self.episodes_replayed,
-                    "mean_td_error": self.mean_td_error,
-                    "q_updates": self.q_updates,
-                },
+                node_id=node.id,
+                node_data=node.model_dump(mode="json"),
             )
         ]
 

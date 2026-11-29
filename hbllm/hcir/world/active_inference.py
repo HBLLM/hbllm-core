@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from hbllm.hcir.graph import ActionNode
+from hbllm.hcir.nodes import ActionNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
@@ -68,16 +69,19 @@ class ActiveInferenceCandidateResult:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"act_cand_{self.action.id}",
-                node_data={
-                    "action_id": self.action.id,
-                    "action_intent": self.action.intent,
-                    "utility_score": self.utility_score,
-                    "expected_reward": self.expected_reward,
-                    "information_gain": self.information_gain,
-                    "future_value": self.future_value,
-                    "risk_penalty": self.risk_penalty,
-                    "resource_cost": self.resource_cost,
-                },
+                node_data=ActionNode(
+                    id=f"act_cand_{self.action.id}",
+                    properties={
+                        "action_id": self.action.id,
+                        "action_intent": self.action.intent,
+                        "utility_score": self.utility_score,
+                        "expected_reward": self.expected_reward,
+                        "information_gain": self.information_gain,
+                        "future_value": self.future_value,
+                        "risk_penalty": self.risk_penalty,
+                        "resource_cost": self.resource_cost,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 
@@ -318,18 +322,21 @@ class HierarchicalInferenceCandidateResult:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"hfe_eval_{self.action.id}",
-                node_data={
-                    "action_id": self.action.id,
-                    "action_intent": self.action.intent,
-                    "total_free_energy": self.free_energy,
-                    "expected_free_energy_g": self.expected_free_energy_g,
-                    "sensory_f0": self.decomposition.sensory_free_energy_f0,
-                    "dynamic_f1": self.decomposition.dynamic_free_energy_f1,
-                    "epistemic_gain": self.decomposition.epistemic_information_gain,
-                    "extrinsic_val": self.decomposition.extrinsic_goal_value,
-                    "sensory_precision": self.decomposition.sensory_precision,
-                    "dynamic_precision": self.decomposition.dynamic_precision,
-                },
+                node_data=ActionNode(
+                    id=f"hfe_eval_{self.action.id}",
+                    properties={
+                        "action_id": self.action.id,
+                        "action_intent": self.action.intent,
+                        "total_free_energy": self.free_energy,
+                        "expected_free_energy_g": self.expected_free_energy_g,
+                        "sensory_f0": self.decomposition.sensory_free_energy_f0,
+                        "dynamic_f1": self.decomposition.dynamic_free_energy_f1,
+                        "epistemic_gain": self.decomposition.epistemic_information_gain,
+                        "extrinsic_val": self.decomposition.extrinsic_goal_value,
+                        "sensory_precision": self.decomposition.sensory_precision,
+                        "dynamic_precision": self.decomposition.dynamic_precision,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

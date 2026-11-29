@@ -9,11 +9,13 @@ from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import BeliefNode, GoalNode, HCIREdge, HCIREdgeType
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.kernel.capability_resolver import CapabilityResolver
+from hbllm.hcir.kernel.commit_authority import CommitAuthorityRegistry
 from hbllm.hcir.kernel.event_bus import KernelEventBus
 from hbllm.hcir.kernel.governance.constitutional_verifier import ConstitutionalVerifier
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
+from hbllm.hcir.kernel.verification import ScopeVerifier
 from hbllm.hcir.stores import EventType
 from hbllm.hcir.transactions import HCIRTransaction, TransactionOp, TransactionOperation
 from hbllm.hcir.types import Scope
@@ -148,7 +150,19 @@ class TestVerifierSinglePass:
 class TestScopeIsolationOnAdd:
     def test_tenant_cannot_add_node_into_foreign_scope(self):
         ws = HCIRWorkspaceState()
-        mgr = TransactionManager(ws, verification_stages=[ConstitutionalVerifier()])
+        # A6: scope isolation is enforced by ScopeVerifier (grant model), not
+        # the old author-string check inside ConstitutionalVerifier.
+        registry = CommitAuthorityRegistry()
+        mgr = TransactionManager(
+            ws,
+            verification_stages=[
+                ScopeVerifier(
+                    default_scope=Scope(tenant_id="tenant_a"),
+                    authority_registry=registry,
+                ),
+                ConstitutionalVerifier(),
+            ],
+        )
         node = GoalNode(id="g_b", description="x", scope=Scope(tenant_id="tenant_b"))
         tx = HCIRTransaction(
             author="t", operations=[_add(node)], metadata={"tenant_id": "tenant_a"}
@@ -237,7 +251,8 @@ class TestIsaMergeRollback:
         )
         res = await interp.execute(
             InstructionStream(
-                instructions=[Instruction(opcode=Opcode.MERGE, params={"branch_name": "sim"})]
+                author="merge",
+                instructions=[Instruction(opcode=Opcode.MERGE, params={"branch_name": "sim"})],
             )
         )
         assert res.success
@@ -270,7 +285,8 @@ class TestIsaMergeRollback:
         )
         res = await interp.execute(
             InstructionStream(
-                instructions=[Instruction(opcode=Opcode.MERGE, params={"branch_name": "sim"})]
+                author="merge",
+                instructions=[Instruction(opcode=Opcode.MERGE, params={"branch_name": "sim"})],
             )
         )
         out = res.events[0]["results"][0]
@@ -314,7 +330,7 @@ class TestIsaMergeRollback:
         assert ws.get_node("g2") is None
         g1 = ws.get_node("g1")
         assert g1 is not None and g1.description == "v1"
-        assert out["transactions_reverted"] == 2
+        assert out["transactions_reverted"] == 1  # single atomic restore tx (A12)
 
 
 class TestBoundedLogs:

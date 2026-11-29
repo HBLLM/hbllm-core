@@ -105,19 +105,45 @@ class HCIRMemoryBackend:
         migration_phase: MigrationPhase = MigrationPhase.READ_THROUGH,
         *,
         workspace: Any | None = None,
+        tenant_id: str,
     ) -> None:
+        if not tenant_id:
+            raise ValueError("HCIRMemoryBackend requires a non-empty tenant_id")
+        self._tenant_id = tenant_id
+        # Per-tenant workspace registry: each tenant gets an isolated
+        # TieredWorkspace bound to its tenant id.
+        self._tenant_workspaces: dict[str, TieredWorkspace] = {}
         # Accept either TieredWorkspace directly or an HCIRWorkspaceState
         if tiered_workspace is not None:
-            self._workspace = tiered_workspace
+            self._tenant_workspaces[tenant_id] = tiered_workspace
         elif workspace is not None:
             # Wrap bare HCIRWorkspaceState → TieredWorkspace
-            tw = TieredWorkspace()
+            tw = TieredWorkspace(tenant_id=tenant_id)
             tw.persistent = workspace
-            self._workspace = tw
+            self._tenant_workspaces[tenant_id] = tw
         else:
-            self._workspace = TieredWorkspace()
+            self._tenant_workspaces[tenant_id] = TieredWorkspace(tenant_id=tenant_id)
         self._migration_phase = migration_phase
         self._divergence_count: int = 0
+
+    def _resolve_tenant(self, tenant_id: str | None) -> str:
+        if tenant_id == "":
+            raise ValueError("tenant_id must be non-empty")
+        return tenant_id or self._tenant_id
+
+    def _workspace_for(self, tenant_id: str | None) -> TieredWorkspace:
+        """Return the per-tenant TieredWorkspace, creating it on first use."""
+        tenant = self._resolve_tenant(tenant_id)
+        ws = self._tenant_workspaces.get(tenant)
+        if ws is None:
+            ws = TieredWorkspace(tenant_id=tenant)
+            self._tenant_workspaces[tenant] = ws
+        return ws
+
+    @property
+    def tenant_id(self) -> str:
+        """Default tenant this backend writes under when none is specified."""
+        return self._tenant_id
 
     @property
     def migration_phase(self) -> MigrationPhase:
@@ -146,13 +172,15 @@ class HCIRMemoryBackend:
         operations: list[TransactionOperation],
         *,
         author: str = "hcir_memory_backend",
+        tenant_id: str | None = None,
     ) -> Any:
         """Commit operations to persistent tier with system grant if available."""
-        grant = getattr(self._workspace, "_system_grant", None)
-        return self._workspace.persistent.commit_operations(
+        ws = self._workspace_for(tenant_id)
+        return ws.persistent.commit_operations(
             operations,
             author=author,
-            grant=grant,
+            grant=ws.system_grant,
+            tenant_id=self._resolve_tenant(tenant_id),
         )
 
     # ── Episodic Memory ──────────────────────────────────────────────
@@ -162,7 +190,7 @@ class HCIRMemoryBackend:
         summary: str,
         outcome: str = "",
         reward: float = 0.0,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         session_id: str = "",
         goal_id: str = "",
         **kwargs: Any,
@@ -171,6 +199,7 @@ class HCIRMemoryBackend:
 
         Maps to: ``EpisodeNode`` in persistent tier.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
         node_id = f"ep_{uuid.uuid4().hex[:10]}"
         node = EpisodeNode(
             id=node_id,
@@ -195,6 +224,7 @@ class HCIRMemoryBackend:
                 )
             ],
             author="hcir_memory_backend",
+            tenant_id=tenant_id,
         )
         logger.debug("Stored episode %s: %s", node_id, summary[:50])
         return node_id
@@ -202,7 +232,7 @@ class HCIRMemoryBackend:
     async def recall_episodes(
         self,
         query: str = "",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         limit: int = 10,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
@@ -211,13 +241,15 @@ class HCIRMemoryBackend:
         Queries ``EpisodeNode`` entries in the persistent tier,
         optionally filtered by text content.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
+        ws = self._workspace_for(tenant_id)
         graph_query = GraphQuery(
             node_type=HCIRNodeType.EPISODE,
             scope_tenant=tenant_id,
             text_contains=query if query else None,
             limit=limit,
         )
-        result = self._workspace.persistent.query(graph_query)
+        result = ws.persistent.query(graph_query)
         return [
             {
                 "id": node.id,
@@ -235,13 +267,14 @@ class HCIRMemoryBackend:
         label: str,
         definition: str = "",
         domain: str = "",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         **kwargs: Any,
     ) -> str:
         """Store a concept in the persistent workspace.
 
         Maps to: ``ConceptNode`` in persistent tier.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
         node_id = f"sem_{uuid.uuid4().hex[:10]}"
         node = ConceptNode(
             id=node_id,
@@ -264,24 +297,27 @@ class HCIRMemoryBackend:
                 )
             ],
             author="hcir_memory_backend",
+            tenant_id=tenant_id,
         )
         return node_id
 
     async def recall_concepts(
         self,
         query: str = "",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         limit: int = 10,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Recall concepts from the persistent workspace."""
+        tenant_id = self._resolve_tenant(tenant_id)
+        ws = self._workspace_for(tenant_id)
         graph_query = GraphQuery(
             node_type=HCIRNodeType.CONCEPT,
             scope_tenant=tenant_id,
             text_contains=query if query else None,
             limit=limit,
         )
-        result = self._workspace.persistent.query(graph_query)
+        result = ws.persistent.query(graph_query)
         return [
             {
                 "id": node.id,
@@ -299,13 +335,14 @@ class HCIRMemoryBackend:
         skill_name: str,
         description: str = "",
         success_rate: float = 0.5,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         **kwargs: Any,
     ) -> str:
         """Store a skill in the persistent workspace.
 
         Maps to: ``SkillNode`` in persistent tier.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
         node_id = f"skill_{uuid.uuid4().hex[:10]}"
         node = SkillNode(
             id=node_id,
@@ -328,24 +365,27 @@ class HCIRMemoryBackend:
                 )
             ],
             author="hcir_memory_backend",
+            tenant_id=tenant_id,
         )
         return node_id
 
     async def recall_skills(
         self,
         query: str = "",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         limit: int = 10,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Recall skills from the persistent workspace."""
+        tenant_id = self._resolve_tenant(tenant_id)
+        ws = self._workspace_for(tenant_id)
         graph_query = GraphQuery(
             node_type=HCIRNodeType.SKILL,
             scope_tenant=tenant_id,
             text_contains=query if query else None,
             limit=limit,
         )
-        result = self._workspace.persistent.query(graph_query)
+        result = ws.persistent.query(graph_query)
         return [
             {
                 "id": node.id,
@@ -362,13 +402,14 @@ class HCIRMemoryBackend:
         self,
         dimension: str,
         weight: float = 0.5,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         **kwargs: Any,
     ) -> str:
         """Store a value alignment marker in the persistent workspace.
 
         Maps to: ``ValueNode`` in persistent tier.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
         node_id = f"val_{uuid.uuid4().hex[:10]}"
         node = ValueNode(
             id=node_id,
@@ -390,6 +431,7 @@ class HCIRMemoryBackend:
                 )
             ],
             author="hcir_memory_backend",
+            tenant_id=tenant_id,
         )
         return node_id
 
@@ -400,13 +442,14 @@ class HCIRMemoryBackend:
         claim: str,
         belief_type: str = "factual",
         evidence_sources: list[str] | None = None,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         **kwargs: Any,
     ) -> str:
         """Store a belief with evidence in the persistent workspace.
 
         Maps to: ``BeliefNode`` in persistent tier.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
         node_id = f"belief_{uuid.uuid4().hex[:10]}"
         node = BeliefNode(
             id=node_id,
@@ -429,6 +472,7 @@ class HCIRMemoryBackend:
                 )
             ],
             author="hcir_memory_backend",
+            tenant_id=tenant_id,
         )
         return node_id
 
@@ -437,9 +481,10 @@ class HCIRMemoryBackend:
         source_id: str,
         target_id: str,
         edge_type: HCIREdgeType = HCIREdgeType.SUPPORTS,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
     ) -> str:
         """Create a typed edge between two belief nodes."""
+        tenant_id = self._resolve_tenant(tenant_id)
         edge_id = f"e_{uuid.uuid4().hex[:8]}"
         edge = HCIREdge(
             id=edge_id,
@@ -456,6 +501,7 @@ class HCIRMemoryBackend:
                 )
             ],
             author="hcir_memory_backend",
+            tenant_id=tenant_id,
         )
         return edge_id
 
@@ -464,7 +510,7 @@ class HCIRMemoryBackend:
     async def search_across_memory_types(
         self,
         query: str,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Search across all memory types using a single graph query.
@@ -472,13 +518,15 @@ class HCIRMemoryBackend:
         This is the primary advantage of HCIR-backed memory: one graph,
         one query engine, cross-memory-type results.
         """
+        tenant_id = self._resolve_tenant(tenant_id)
+        ws = self._workspace_for(tenant_id)
         # Query across all tiers for text matching
         graph_query = GraphQuery(
             scope_tenant=tenant_id,
             text_contains=query,
             limit=limit,
         )
-        result = self._workspace.query_across_tiers(
+        result = ws.query_across_tiers(
             graph_query,
             tiers=[WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN],
         )
@@ -528,9 +576,10 @@ class HCIRMemoryBackend:
             type(legacy_result).__name__,
         )
 
-    async def stats(self, tenant_id: str = "default") -> dict[str, Any]:
+    async def stats(self, tenant_id: str | None = None) -> dict[str, Any]:
         """Get HCIR memory statistics."""
-        persistent = self._workspace.persistent
+        tenant_id = self._resolve_tenant(tenant_id)
+        persistent = self._workspace_for(tenant_id).persistent
 
         def _count_type(node_type: HCIRNodeType) -> int:
             q = GraphQuery(node_type=node_type, scope_tenant=tenant_id)

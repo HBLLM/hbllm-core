@@ -300,9 +300,9 @@ class TestT5Enhancements:
         for verb in ("search", "find", "locate", "grep"):
             assert VERB_CAPABILITY_MAP[verb] == "fs.search"
 
-    def test_verb_map_has_shell_verbs(self) -> None:
-        for verb in ("run", "execute", "start", "launch"):
-            assert VERB_CAPABILITY_MAP[verb] == "shell.exec"
+    def test_verb_map_has_no_shell_escape(self) -> None:
+        # A1: shell.exec was removed; no verb may route to arbitrary subprocess.
+        assert "shell.exec" not in VERB_CAPABILITY_MAP.values()
 
     def test_verb_count_at_least_31(self) -> None:
         assert len(VERB_CAPABILITY_MAP) >= 31
@@ -311,7 +311,7 @@ class TestT5Enhancements:
         from hbllm.hcir.capabilities.tool_capabilities import TOOL_CAPABILITIES
 
         assert "fs.search" in TOOL_CAPABILITIES
-        assert "shell.exec" in TOOL_CAPABILITIES
+        assert "shell.exec" not in TOOL_CAPABILITIES
 
     @pytest.mark.asyncio
     async def test_fs_search_executor(self, tmp_path) -> None:
@@ -330,28 +330,10 @@ class TestT5Enhancements:
         assert any("foo.py" in n for n in names)
 
     @pytest.mark.asyncio
-    async def test_shell_exec_echo(self, tmp_path) -> None:
+    async def test_shell_exec_capability_rejected(self, tmp_path) -> None:
+        # A1: the executor no longer honours a shell.exec capability at all.
         from hbllm.hcir.capabilities.tool_capabilities import ToolCapabilityExecutor
 
         executor = ToolCapabilityExecutor(default_capability="shell.exec", root_dir=tmp_path)
-        result = await executor.execute({"command": "echo hello"})
-        assert result["ok"] is True
-        assert "hello" in result["stdout"]
-
-    @pytest.mark.asyncio
-    async def test_shell_exec_timeout(self, tmp_path) -> None:
-        from hbllm.hcir.capabilities.tool_capabilities import ToolCapabilityExecutor
-
-        executor = ToolCapabilityExecutor(default_capability="shell.exec", root_dir=tmp_path)
-        result = await executor.execute({"command": "sleep 60", "timeout": 0.1})
+        result = await executor.execute({"capability": "shell.exec", "command": "echo hi"})
         assert result["ok"] is False
-        assert "timed out" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_shell_exec_missing_command(self, tmp_path) -> None:
-        from hbllm.hcir.capabilities.tool_capabilities import ToolCapabilityExecutor
-
-        executor = ToolCapabilityExecutor(default_capability="shell.exec", root_dir=tmp_path)
-        result = await executor.execute({})
-        assert result["ok"] is False
-        assert "requires" in result["error"]

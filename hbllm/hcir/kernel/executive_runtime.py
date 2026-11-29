@@ -369,7 +369,7 @@ class ExecutiveRuntime:
         tiered = self._services.tiered_workspace
         if tiered is not None:
             dest_ws = tiered.persistent
-            grant = getattr(tiered, "_system_grant", None)
+            grant = tiered.system_grant
         else:
             dest_ws = self._services.workspace
 

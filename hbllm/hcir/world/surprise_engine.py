@@ -5,8 +5,10 @@ Surprise Engine — Computes Confidence-Scaled Surprise & Attention Salience Boo
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass
 
+from hbllm.hcir.nodes import PredictionErrorNode, PredictiveModelNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.prediction_error import PredictionErrorTypology, WorldPredictionError
@@ -36,21 +38,23 @@ class SurpriseEvaluation:
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
         """Propose atomic HCIR transaction recording surprise evaluation."""
+        node = PredictionErrorNode(
+            id=f"surprise_eval_{uuid.uuid4().hex[:12]}",
+            properties={
+                "surprise_score": self.surprise_score,
+                "is_surprising": self.is_surprising,
+                "salience_boost": self.salience_boost,
+                "is_persistent": self.is_persistent,
+                "prediction_error_id": (
+                    self.prediction_error_node.prediction_id if self.prediction_error_node else None
+                ),
+            },
+        )
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id=f"surprise_eval_{hash(self.surprise_score) & 0xFFFFFFFF}",
-                node_data={
-                    "surprise_score": self.surprise_score,
-                    "is_surprising": self.is_surprising,
-                    "salience_boost": self.salience_boost,
-                    "is_persistent": self.is_persistent,
-                    "prediction_error_id": (
-                        self.prediction_error_node.prediction_id
-                        if self.prediction_error_node
-                        else None
-                    ),
-                },
+                node_id=node.id,
+                node_data=node.model_dump(mode="json"),
             )
         ]
 
@@ -249,14 +253,18 @@ class SurpriseEngine:
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
         """Propose atomic HCIR transaction recording surprise engine ledger."""
+        node = PredictiveModelNode(
+            id="surprise_engine_summary",
+            properties={
+                "surprise_threshold": self.surprise_threshold,
+                "persistent_surprise_threshold": self.persistent_surprise_threshold,
+                "ledger_entries_count": len(self._surprise_ledger),
+            },
+        )
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id="surprise_engine_summary",
-                node_data={
-                    "surprise_threshold": self.surprise_threshold,
-                    "persistent_surprise_threshold": self.persistent_surprise_threshold,
-                    "ledger_entries_count": len(self._surprise_ledger),
-                },
+                node_id=node.id,
+                node_data=node.model_dump(mode="json"),
             )
         ]

@@ -185,11 +185,15 @@ class TransactionManager:
             if unsafe_allow_unverified:
                 self._verification_stages = []
             else:
-                from hbllm.hcir.kernel.governance.constitutional_verifier import (
-                    ConstitutionalVerifier,
-                )
+                from hbllm.hcir.kernel.verification import create_default_pipeline
+                from hbllm.hcir.types import Scope
 
-                self._verification_stages = [ConstitutionalVerifier()]
+                default_scope = (
+                    Scope(tenant_id=workspace.tenant_id) if workspace.tenant_id else None
+                )
+                self._verification_stages = list(
+                    create_default_pipeline(default_scope=default_scope)
+                )
         else:
             self._verification_stages = list(verification_stages)
 
@@ -209,7 +213,10 @@ class TransactionManager:
         self._rejected_log: deque[HCIRTransaction] = deque(maxlen=self._max_log_size)
         self._undo_logs: dict[str, list[dict[str, Any]]] = {}
         self._tx_versions: dict[str, int] = {}
+        self._max_evicted_version: int = 0
         self._lock = threading.RLock()
+        self._local = threading.local()
+        self._event_queue: list[KernelEvent] = []
         attach = getattr(workspace, "attach_transaction_manager", None)
         if callable(attach):
             attach(self)
@@ -225,6 +232,23 @@ class TransactionManager:
     @event_bus.setter
     def event_bus(self, bus: KernelEventBus | None) -> None:
         self._event_bus = bus
+
+    @property
+    def verification_stages(self) -> tuple[IVerificationStage, ...]:
+        """The verification pipeline this manager enforces (read-only)."""
+        return tuple(self._verification_stages)
+
+    def spawn_for(self, workspace: HCIRWorkspaceState) -> TransactionManager:
+        """Create a sibling commit authority for a related workspace
+        (simulation branch, replay, or tier workspace) sharing this
+        manager's verification pipeline and event bus."""
+        return TransactionManager(
+            workspace,
+            verification_stages=list(self._verification_stages),
+            validator=self._validator,
+            event_bus=self._event_bus,
+            unsafe_allow_unverified=self.unverified,
+        )
 
     @property
     def committed_count(self) -> int:
@@ -267,16 +291,62 @@ class TransactionManager:
     ) -> HCIRTransaction:
         """Process a transaction through the verification pipeline and commit.
 
-        Returns the transaction with updated status.
+        Returns the transaction with updated status. Kernel bus events are
+        published only after the transaction lock is released so handlers
+        never run under the manager's ``RLock``.
         """
         with self._lock:
-            return self._commit(transaction, context, self._verification_stages)
+            depth = getattr(self._local, "commit_depth", 0)
+            self._local.commit_depth = depth + 1
+            try:
+                result = self._commit(transaction, context, self._verification_stages)
+            finally:
+                self._local.commit_depth = depth
+        if getattr(self._local, "commit_depth", 0) == 0:
+            self._drain_events()
+        return result
+
+    def _normalize(self, transaction: HCIRTransaction) -> None:
+        """Canonicalize a proposed transaction before verification.
+
+        This is the ONLY stage that may mutate a proposal:
+          - stamp ``tx.tenant_id`` from the bound workspace tenant,
+          - stamp node scope tenants for unscoped/default scopes,
+          - fill ``node_data["id"]`` from ``op.node_id``,
+          - resolve ``NODE_TYPE_ALIASES`` to canonical node types.
+        Verifiers must observe (never mutate) the normalized proposal.
+        """
+        from hbllm.hcir.kernel.verification import NODE_TYPE_ALIASES
+
+        ws_tenant = self._workspace.tenant_id
+        if transaction.tenant_id is None and ws_tenant:
+            transaction.tenant_id = ws_tenant
+            if isinstance(transaction.metadata, dict):
+                transaction.metadata["tenant_id"] = ws_tenant
+        effective = transaction.tenant_id or ws_tenant or "default"
+        for op in transaction.operations:
+            if (
+                op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE)
+                and op.node_data is not None
+            ):
+                nd = op.node_data
+                if not nd.get("id") and op.node_id:
+                    nd["id"] = op.node_id
+                node_type_str = nd.get("node_type")
+                if node_type_str in NODE_TYPE_ALIASES:
+                    nd["node_type"] = NODE_TYPE_ALIASES[node_type_str].value
+                scope = nd.get("scope")
+                if isinstance(scope, dict) and effective != "default":
+                    if scope.get("tenant_id") in (None, "default"):
+                        scope["tenant_id"] = effective
 
     def _commit(
         self,
         transaction: HCIRTransaction,
         context: Any,
         stages: list[IVerificationStage],
+        *,
+        normalize: bool = True,
     ) -> HCIRTransaction:
         # Invariant #1: don't re-process committed/rejected transactions
         if transaction.status in (TransactionStatus.COMMITTED, TransactionStatus.REJECTED):
@@ -284,8 +354,25 @@ class TransactionManager:
             return transaction
 
         self._annotate_context(transaction, context)
+        if normalize:
+            self._normalize(transaction)
 
         if not self._verify(transaction, stages):
+            return transaction
+
+        # Incremental graph validation: reject transactions whose touched
+        # edges/nodes violate structural invariants.
+        issues = self._validator.validate_operations(transaction.operations, self._workspace)
+        errors = [i for i in issues if getattr(i.severity, "value", i.severity) == "error"]
+        if errors:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="GraphValidator",
+                    assertion=f"Incremental validation failed: {errors[0].message}",
+                    severity="error",
+                )
+            )
+            self._mark_rejected(transaction, "GraphValidator")
             return transaction
 
         transaction.status = TransactionStatus.VALIDATED
@@ -294,23 +381,32 @@ class TransactionManager:
         event_store = getattr(self._workspace, "_event_store", None)
         batch_fn = getattr(event_store, "batch", None)
         batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
+        undo_entries: list[dict[str, Any]] | None = None
         try:
             with batch_cm:
                 undo_entries = self._apply_operations(transaction)
                 transaction.status = TransactionStatus.COMMITTED
-                self._record_committed(transaction, undo_entries)
-
-                snap = self._workspace.create_snapshot()
-                self._tx_versions[transaction.id] = snap.version
-
-                self._workspace.snapshot_manager.record_kernel_event(
-                    EventType.TRANSACTION_COMMITTED,
-                    {
-                        "tx_id": transaction.id,
-                        "author": transaction.author,
-                        "op_count": transaction.operation_count,
-                    },
-                )
+                try:
+                    snap = self._workspace.create_snapshot()
+                    self._tx_versions[transaction.id] = snap.version
+                    self._workspace.snapshot_manager.record_kernel_event(
+                        EventType.TRANSACTION_COMMITTED,
+                        {
+                            "tx_id": transaction.id,
+                            "author": transaction.author,
+                            "op_count": transaction.operation_count,
+                        },
+                    )
+                    self._record_committed(transaction, undo_entries)
+                except Exception:
+                    # Post-apply failure: revert applied ops and purge any
+                    # partially recorded commit state for full atomicity.
+                    self._revert_in_flight(undo_entries)
+                    self._undo_logs.pop(transaction.id, None)
+                    self._tx_versions.pop(transaction.id, None)
+                    if transaction in self._committed_log:
+                        self._committed_log.remove(transaction)
+                    raise
         except Exception as exc:
             transaction.status = TransactionStatus.REJECTED
             transaction.annotations.append(
@@ -342,25 +438,44 @@ class TransactionManager:
         )
         return transaction
 
+    def _mark_rejected(self, transaction: HCIRTransaction, stage_name: str) -> bool:
+        transaction.status = TransactionStatus.REJECTED
+        self._rejected_log.append(transaction)
+        self._workspace.snapshot_manager.record_kernel_event(
+            EventType.TRANSACTION_REJECTED,
+            {"tx_id": transaction.id, "author": transaction.author},
+        )
+        self._publish(
+            KernelEventType.TRANSACTION_REJECTED,
+            {
+                "tx_id": transaction.id,
+                "author": transaction.author,
+                "stage": stage_name,
+            },
+        )
+        logger.info("Transaction %s rejected by %s", transaction.id, stage_name)
+        return False
+
     def _verify(self, transaction: HCIRTransaction, stages: list[IVerificationStage]) -> bool:
         for stage in stages:
-            if not stage.verify(transaction, self._workspace):
-                transaction.status = TransactionStatus.REJECTED
-                self._rejected_log.append(transaction)
-                self._workspace.snapshot_manager.record_kernel_event(
-                    EventType.TRANSACTION_REJECTED,
-                    {"tx_id": transaction.id, "author": transaction.author},
+            stage_name = type(stage).__name__
+            try:
+                passed = stage.verify(transaction, self._workspace)
+            except Exception as exc:
+                # Fail closed: a verification stage that raises rejects the tx.
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="TransactionManager",
+                        assertion=f"Verification stage {stage_name} raised: {exc}",
+                        severity="error",
+                    )
                 )
-                self._publish(
-                    KernelEventType.TRANSACTION_REJECTED,
-                    {
-                        "tx_id": transaction.id,
-                        "author": transaction.author,
-                        "stage": type(stage).__name__,
-                    },
+                logger.error(
+                    "Verification stage %s raised on tx %s: %s", stage_name, transaction.id, exc
                 )
-                logger.info("Transaction %s rejected by %s", transaction.id, type(stage).__name__)
-                return False
+                return self._mark_rejected(transaction, stage_name)
+            if not passed:
+                return self._mark_rejected(transaction, stage_name)
         return True
 
     @staticmethod
@@ -400,16 +515,24 @@ class TransactionManager:
         if len(self._committed_log) == self._committed_log.maxlen:
             evicted = self._committed_log[0]
             self._undo_logs.pop(evicted.id, None)
-            self._tx_versions.pop(evicted.id, None)
+            evicted_version = self._tx_versions.pop(evicted.id, 0)
+            self._max_evicted_version = max(self._max_evicted_version, evicted_version)
         self._committed_log.append(transaction)
         self._undo_logs[transaction.id] = undo_entries
 
     def _publish(self, event_type: KernelEventType, data: dict[str, Any]) -> None:
-        if self._event_bus is None:
-            return
-        self._event_bus.publish(
+        """Queue a kernel event; flushed by ``_drain_events`` post-lock."""
+        self._event_queue.append(
             KernelEvent(event_type=event_type.value, source=KERNEL_AUTHOR, data=data)
         )
+
+    def _drain_events(self) -> None:
+        """Publish queued kernel events (called only after lock release)."""
+        if self._event_bus is None:
+            self._event_queue.clear()
+            return
+        while self._event_queue:
+            self._event_bus.publish(self._event_queue.pop(0))
 
     def commit_with_verification(
         self,
@@ -435,18 +558,27 @@ class TransactionManager:
         if verifiers:
             all_stages.extend(verifiers)
 
+        # ``_commit`` is fail-closed (verification exceptions and post-apply
+        # failures already revert + mark REJECTED), so this path cannot raise.
+        res = self._commit_guarded(transaction, context, all_stages)
+        return res.is_committed, res, None
+
+    def _commit_guarded(
+        self,
+        transaction: HCIRTransaction,
+        context: Any,
+        stages: list[IVerificationStage],
+    ) -> HCIRTransaction:
         with self._lock:
+            depth = getattr(self._local, "commit_depth", 0)
+            self._local.commit_depth = depth + 1
             try:
-                res = self._commit(transaction, context, all_stages)
-                return res.is_committed, res, None
-            except Exception as exc:
-                logger.error(
-                    "Phase 2 commit failed for tx %s: %s; initiating compensating rollback",
-                    transaction.id,
-                    exc,
-                )
-                comp_tx = self.compensate(transaction.id, reason=f"phase_2_failure: {exc}")
-                return False, transaction, comp_tx
+                res = self._commit(transaction, context, stages)
+            finally:
+                self._local.commit_depth = depth
+        if getattr(self._local, "commit_depth", 0) == 0:
+            self._drain_events()
+        return res
 
     def commit_delta(self, delta: HCIRDelta, author: str) -> HCIRTransaction:
         """Wrap an HCIRDelta in a transaction and commit it.
@@ -548,21 +680,26 @@ class TransactionManager:
             logger.warning("rollback: transaction %s not found", original_tx_id)
             return None
 
-        undo_records = self._undo_logs.get(original_tx_id, [])
+        undo_records = self._undo_logs.get(original_tx_id)
         if not undo_records:
-            # Fall back to compensate if no undo log captured
-            return self.compensate(original_tx_id, reason=reason)
+            logger.warning(
+                "rollback: transaction %s has no undo log; refusing to mutate",
+                original_tx_id,
+            )
+            return None
 
         inverse = self._inverse_from_undo(undo_records)
         if not inverse:
             return None
 
-        return self.commit(
+        return self._commit_guarded(
             self._kernel_transaction(
                 inverse,
                 reason=f"Rollback tx {original_tx_id}: {reason}",
                 assertion=f"Rollback transaction for {original_tx_id}: {reason}",
-            )
+            ),
+            None,
+            [],
         )
 
     def rollback_to_version(
@@ -572,11 +709,12 @@ class TransactionManager:
     ) -> list[HCIRTransaction]:
         """Restore the workspace to the state it had at snapshot ``target_version``.
 
-        Every transaction committed after the target version (including prior
-        rollback/compensation transactions) is reverted in reverse order using
-        its exact undo log, so the result is the precise before-image.
-
-        Returns the list of committed rollback transactions (newest first).
+        Fail-closed: first verifies every transaction committed after the
+        target is still reversible (present in the log with an undo log, and
+        no newer transaction was evicted). If any is irreversible the
+        workspace is left untouched and an empty list is returned.
+        Otherwise all inverse operations are applied as ONE kernel-granted
+        restore transaction, so the rollback itself is atomic.
         """
         with self._lock:
             to_revert = [
@@ -584,20 +722,64 @@ class TransactionManager:
                 for tx in reversed(list(self._committed_log))
                 if self._tx_versions.get(tx.id, 0) > target_version
             ]
-            reverted: list[HCIRTransaction] = []
+
+            irreversible = self._max_evicted_version > target_version
+            missing_undo = not irreversible and any(
+                tx.id not in self._undo_logs or not self._undo_logs[tx.id] for tx in to_revert
+            )
+            if irreversible:
+                logger.error(
+                    "rollback_to_version(%d): a newer committed transaction was "
+                    "evicted (max evicted version=%d) — refusing to mutate",
+                    target_version,
+                    self._max_evicted_version,
+                )
+                return []
+            if missing_undo:
+                logger.error(
+                    "rollback_to_version(%d): a target transaction lacks an undo "
+                    "log — refusing to mutate",
+                    target_version,
+                )
+                return []
+
+            inverse: list[TransactionOperation] = []
             for tx in to_revert:
-                rb = self.rollback(tx.id, reason=reason)
-                if rb is not None and rb.is_committed:
-                    reverted.append(rb)
+                inverse.extend(self._inverse_from_undo(self._undo_logs[tx.id]))
+
+            if not inverse:
+                self._workspace.snapshot_manager.record_kernel_event(
+                    EventType.ROLLBACK,
+                    {
+                        "target_version": target_version,
+                        "transactions_reverted": 0,
+                        "reason": reason,
+                    },
+                )
+                return []
+
+            restore = self._commit(
+                self._kernel_transaction(
+                    inverse,
+                    reason=f"Rollback to version {target_version}: {reason}",
+                    assertion=f"Atomic rollback of {len(to_revert)} transaction(s) "
+                    f"to version {target_version}: {reason}",
+                ),
+                None,
+                [],
+                normalize=False,
+            )
             self._workspace.snapshot_manager.record_kernel_event(
                 EventType.ROLLBACK,
                 {
                     "target_version": target_version,
-                    "transactions_reverted": len(to_revert),
+                    "transactions_reverted": len(to_revert) if restore.is_committed else 0,
                     "reason": reason,
                 },
             )
-            return reverted
+            committed = restore.is_committed
+        self._drain_events()
+        return [restore] if committed else []
 
     @staticmethod
     def _kernel_transaction(
@@ -838,19 +1020,9 @@ class TransactionManager:
         """Deserialize a node dict into the correct typed subclass."""
         node_type_str = data.get("node_type", "")
         if not node_type_str:
-            from hbllm.hcir.graph import ConceptNode
-
-            nid = data.get("id") or "node_untyped"
-            known_fields = {"id", "category", "lifecycle", "tags", "confidence", "properties"}
-            props = {k: v for k, v in data.items() if k not in known_fields}
-            if "properties" in data and isinstance(data["properties"], dict):
-                props.update(data["properties"])
-            return ConceptNode(
-                id=nid,
-                label=str(data.get("role") or data.get("variable") or nid),
-                definition=str(props),
-                domain="cognitive_state",
-                properties=props,
+            raise ValueError(
+                f"Cannot deserialize untyped node data (id={data.get('id')!r}): "
+                "node_type is required"
             )
 
         from hbllm.hcir.kernel.verification import NODE_TYPE_ALIASES

@@ -201,7 +201,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
 
         innate_priors_count = hydrate_core_priors(
             tiered_workspace,
-            grant=getattr(tiered_workspace, "_system_grant", None),
+            grant=tiered_workspace.system_grant,
             tenant_id=cfg.tenant_id,
         )
     if cfg.plugin_seed_paths:
@@ -214,7 +214,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             innate_priors_count += hydrate_hcir_seed(
                 tiered_workspace,
                 p_seed,
-                grant=getattr(tiered_workspace, "_system_grant", None),
+                grant=tiered_workspace.system_grant,
                 tenant_id=cfg.tenant_id,
             )
 

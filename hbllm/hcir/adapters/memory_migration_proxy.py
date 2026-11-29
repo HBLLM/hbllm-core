@@ -105,7 +105,7 @@ class MemoryMigrationProxy:
         memory_type: MemoryType,
         data: Any,
         *,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         session_id: str = "",
         **kwargs: Any,
     ) -> str:
@@ -171,7 +171,7 @@ class MemoryMigrationProxy:
         memory_type: MemoryType,
         query: str = "",
         *,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         limit: int = 10,
         **kwargs: Any,
     ) -> list[Any]:
@@ -226,7 +226,7 @@ class MemoryMigrationProxy:
     async def search_all(
         self,
         query: str,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Cross-memory-type search — uses HCIR when it's authoritative."""
@@ -297,7 +297,9 @@ class MemoryMigrationProxy:
 
     # ── Private: Cache Warming ────────────────────────────────────────
 
-    async def _warm_hcir(self, memory_type: MemoryType, results: list[Any], tenant_id: str) -> None:
+    async def _warm_hcir(
+        self, memory_type: MemoryType, results: list[Any], tenant_id: str | None
+    ) -> None:
         """Populate HCIR from legacy recall results (read-through warming)."""
         try:
             for item in results[:5]:  # Cap warming to avoid overload

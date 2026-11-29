@@ -212,12 +212,13 @@ class MemoryCapabilityExecutor:
                 rev_report = resolver.evaluate_belief(probe_belief, p_graph)
                 if rev_report.has_conflicts:
                     contradiction_count = len(rev_report.conflicts)
-                    grant = getattr(p_ws, "_system_grant", None)
+                    grant = getattr(p_ws, "system_grant", None)
                     if rev_report.operations:
                         p_ws.commit_operations(
                             rev_report.operations,
                             author="belief_revision",
                             grant=grant,
+                            tenant_id=getattr(backend, "tenant_id", None),
                         )
                     first_c = rev_report.conflicts[0]
                     conflicts_summary = (
@@ -386,7 +387,10 @@ class MemoryCapabilityExecutor:
         if self._tiered_workspace is not None:
             from hbllm.hcir.adapters.hcir_memory_backend import HCIRMemoryBackend
 
-            self._memory_backend = HCIRMemoryBackend(tiered_workspace=self._tiered_workspace)
+            tenant = getattr(self._tiered_workspace, "tenant_id", None) or "hcir"
+            self._memory_backend = HCIRMemoryBackend(
+                tiered_workspace=self._tiered_workspace, tenant_id=tenant
+            )
             return self._memory_backend
         return None
 

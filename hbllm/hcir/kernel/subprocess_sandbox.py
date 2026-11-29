@@ -69,7 +69,37 @@ def _check_unshare() -> bool:
         return False
 
 
-_HAS_UNSHARE = _check_unshare()
+_HAS_UNSHARE: bool | None = None
+
+
+def _has_unshare() -> bool:
+    """Lazily probe ``unshare`` support once (no subprocess at import)."""
+    global _HAS_UNSHARE
+    if _HAS_UNSHARE is None:
+        _HAS_UNSHARE = _check_unshare()
+    return _HAS_UNSHARE
+
+
+_SANDBOX_EXEC_DENY_NET = "(version 1)(allow default)(deny network*)"
+_SECRET_ENV_MARKERS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL")
+
+
+def _clean_env(allowed_env_keys: Sequence[str]) -> dict[str, str]:
+    """Build a minimal environment; drop any allowed var that still looks secret."""
+    return {
+        k: os.environ[k]
+        for k in allowed_env_keys
+        if k in os.environ and not any(m in k.upper() for m in _SECRET_ENV_MARKERS)
+    }
+
+
+def _maybe_wrap_darwin_net(cmd: list[str], allow_network: bool) -> list[str]:
+    """On macOS, deny network via ``sandbox-exec`` when available."""
+    if allow_network or sys.platform != "darwin":
+        return cmd
+    if shutil.which("sandbox-exec") is None:
+        return cmd
+    return ["sandbox-exec", "-p", _SANDBOX_EXEC_DENY_NET, *cmd]
 
 
 async def run_sandboxed_python(
@@ -123,7 +153,7 @@ async def run_sandboxed_python(
     """)
 
     # Minimal clean environment — strip API keys, tokens, credentials
-    clean_env = {k: os.environ[k] for k in allowed_env_keys if k in os.environ}
+    clean_env = _clean_env(allowed_env_keys)
     clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
     clean_env["PYTHONNOUSERSITE"] = "1"
 
@@ -133,8 +163,9 @@ async def run_sandboxed_python(
             f.write(wrapped)
 
         cmd = [sys.executable, "-I", script_path]
-        if not allow_network and _HAS_UNSHARE:
+        if not allow_network and _has_unshare():
             cmd = ["unshare", "--user", "--net", "--"] + cmd
+        cmd = _maybe_wrap_darwin_net(cmd, allow_network)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -243,7 +274,7 @@ async def run_sandboxed_command(
         return SandboxResult(success=False, stdout="", stderr="Empty argv", exit_code=-1)
 
     cwd_path = Path(cwd).resolve()
-    clean_env = {k: os.environ[k] for k in allowed_env_keys if k in os.environ}
+    clean_env = _clean_env(allowed_env_keys)
     raw_exe = argv[0]
     if "/" in raw_exe:
         cand = Path(raw_exe) if Path(raw_exe).is_absolute() else (cwd_path / raw_exe).resolve()
@@ -264,8 +295,9 @@ async def run_sandboxed_command(
         }
     )
     cmd = [sys.executable, "-I", "-c", _CMD_EXEC_SHIM, limit_cfg, resolved_exe, *argv]
-    if not allow_network and _HAS_UNSHARE:
+    if not allow_network and _has_unshare():
         cmd = ["unshare", "--user", "--net", "--"] + cmd
+    cmd = _maybe_wrap_darwin_net(cmd, allow_network)
 
     proc = await asyncio.create_subprocess_exec(  # nosec B603
         *cmd,

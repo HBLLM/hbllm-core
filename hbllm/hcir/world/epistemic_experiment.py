@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from hbllm.hcir.nodes import ExperimentNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
@@ -71,23 +72,27 @@ class EpistemicExperimentEvaluation:
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
         """Propose atomic HCIR transaction recording experiment selection telemetry."""
+        node = ExperimentNode(
+            id=f"ees_eval_{self.action_id}",
+            properties={
+                "action_id": self.action_id,
+                "information_gain": round(self.information_gain, 6),
+                "prior_entropy": round(self.prior_entropy, 6),
+                "expected_posterior_entropy": round(self.expected_posterior_entropy, 6),
+                "goal_progress": round(self.goal_progress, 6),
+                "risk_penalty": round(self.risk_penalty, 6),
+                "cost_penalty": round(self.cost_penalty, 6),
+                "utility_score": round(self.utility_score, 6),
+                "is_zero_information": self.is_zero_information,
+                "dominant_predicted_outcome": self.dominant_predicted_outcome,
+                "group_id": self.group_id,
+            },
+        )
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id=f"ees_eval_{self.action_id}",
-                node_data={
-                    "action_id": self.action_id,
-                    "information_gain": round(self.information_gain, 6),
-                    "prior_entropy": round(self.prior_entropy, 6),
-                    "expected_posterior_entropy": round(self.expected_posterior_entropy, 6),
-                    "goal_progress": round(self.goal_progress, 6),
-                    "risk_penalty": round(self.risk_penalty, 6),
-                    "cost_penalty": round(self.cost_penalty, 6),
-                    "utility_score": round(self.utility_score, 6),
-                    "is_zero_information": self.is_zero_information,
-                    "dominant_predicted_outcome": self.dominant_predicted_outcome,
-                    "group_id": self.group_id,
-                },
+                node_id=node.id,
+                node_data=node.model_dump(mode="json"),
             )
         ]
 

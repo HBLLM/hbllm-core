@@ -30,7 +30,7 @@ class TestPhase5LegacyNone(TestCase):
 
     def setUp(self) -> None:
         self.tiered = TieredWorkspace()
-        self.hcir = HCIRMemoryBackend(self.tiered, MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(self.tiered, MigrationPhase.LEGACY_REMOVED, tenant_id="test")
         self.proxy = MemoryMigrationProxy(
             legacy=None,
             hcir=self.hcir,
@@ -51,7 +51,9 @@ class TestPhase5EpisodicMemory(TestCase):
     """Episodic memory works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -98,7 +100,9 @@ class TestPhase5SemanticMemory(TestCase):
     """Semantic memory works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -124,7 +128,9 @@ class TestPhase5ProceduralMemory(TestCase):
     """Procedural memory works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -146,7 +152,9 @@ class TestPhase5ValueMemory(TestCase):
     """Value memory works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -160,7 +168,9 @@ class TestPhase5KnowledgeGraph(TestCase):
     """Knowledge graph works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -180,7 +190,9 @@ class TestPhase5CrossMemorySearch(TestCase):
     """Cross-memory-type search works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -211,7 +223,9 @@ class TestPhase5TenantIsolation(TestCase):
     """Multi-tenant isolation works without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )
@@ -242,7 +256,9 @@ class TestPhase5Stats(TestCase):
     """Stats and monitoring work without legacy."""
 
     def setUp(self) -> None:
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=None, hcir=self.hcir, phase=MigrationPhase.LEGACY_REMOVED
         )

@@ -120,7 +120,7 @@ class CognitiveStateAdapter:
     def snapshot_to_nodes(
         self,
         snapshot: CognitiveStateSnapshot,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "cognitive_state_adapter",
     ) -> list[ObservationNode]:
         """Convert a CognitiveStateSnapshot into HCIR ObservationNodes.
@@ -145,7 +145,7 @@ class CognitiveStateAdapter:
                 uncertainty=UncertaintyVector(
                     confidence=0.95,  # High confidence — direct internal state
                 ),
-                scope=Scope(tenant_id=tenant_id),
+                scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
                 tags=["cognitive_state", field_name],
             )
             nodes.append(node)
@@ -159,7 +159,7 @@ class CognitiveStateAdapter:
                     payload={"variable": "focus_target", "value": snapshot.focus_target},
                     sensor_source="cognitive_state",
                     provenance=Provenance(created_by=author),
-                    scope=Scope(tenant_id=tenant_id),
+                    scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
                     tags=["cognitive_state", "focus_target"],
                 )
             )
@@ -170,7 +170,7 @@ class CognitiveStateAdapter:
         self,
         snapshot: CognitiveStateSnapshot,
         workspace: HCIRWorkspaceState,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
         author: str = "cognitive_state_adapter",
     ) -> None:
         """Sync a CognitiveStateSnapshot into the HCIR workspace.
@@ -195,7 +195,7 @@ class CognitiveStateAdapter:
     def delta_to_transaction(
         self,
         delta: CognitiveStateDelta,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
     ) -> HCIRTransaction:
         """Convert a CognitiveStateDelta into an HCIRTransaction.
 
@@ -223,7 +223,7 @@ class CognitiveStateAdapter:
                         provenance=Provenance(
                             created_by=delta.source_node,
                         ),
-                        scope=Scope(tenant_id=tenant_id),
+                        scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
                         tags=["cognitive_state", field_name],
                     ).model_dump(),
                 )

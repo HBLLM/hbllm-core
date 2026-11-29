@@ -31,7 +31,7 @@ class TestMigrationPhase:
 
     def test_is_hcir_authoritative(self) -> None:
         ws = TieredWorkspace()
-        backend = HCIRMemoryBackend(ws, MigrationPhase.READ_THROUGH)
+        backend = HCIRMemoryBackend(ws, MigrationPhase.READ_THROUGH, tenant_id="test")
         assert not backend.is_hcir_authoritative
 
         backend.migration_phase = MigrationPhase.DUAL_WRITE
@@ -54,7 +54,7 @@ class TestEpisodicMemory:
 
     def setup_method(self) -> None:
         self.workspace = TieredWorkspace()
-        self.backend = HCIRMemoryBackend(self.workspace)
+        self.backend = HCIRMemoryBackend(self.workspace, tenant_id="test")
 
     @pytest.mark.asyncio
     async def test_store_episode(self) -> None:
@@ -66,8 +66,8 @@ class TestEpisodicMemory:
         )
         assert entry_id.startswith("ep_")
 
-        # Verify node exists in persistent workspace
-        node = self.workspace.persistent.get_node(entry_id)
+        # Tenant "tenant_1" gets an isolated persistent workspace
+        node = self.backend._workspace_for("tenant_1").persistent.get_node(entry_id)
         assert node is not None
         assert isinstance(node, EpisodeNode)
         assert node.summary == "User asked about weather"
@@ -103,7 +103,7 @@ class TestSemanticMemory:
 
     def setup_method(self) -> None:
         self.workspace = TieredWorkspace()
-        self.backend = HCIRMemoryBackend(self.workspace)
+        self.backend = HCIRMemoryBackend(self.workspace, tenant_id="test")
 
     @pytest.mark.asyncio
     async def test_store_concept(self) -> None:
@@ -139,7 +139,7 @@ class TestProceduralMemory:
 
     def setup_method(self) -> None:
         self.workspace = TieredWorkspace()
-        self.backend = HCIRMemoryBackend(self.workspace)
+        self.backend = HCIRMemoryBackend(self.workspace, tenant_id="test")
 
     @pytest.mark.asyncio
     async def test_store_skill(self) -> None:
@@ -177,7 +177,7 @@ class TestKnowledgeGraph:
 
     def setup_method(self) -> None:
         self.workspace = TieredWorkspace()
-        self.backend = HCIRMemoryBackend(self.workspace)
+        self.backend = HCIRMemoryBackend(self.workspace, tenant_id="test")
 
     @pytest.mark.asyncio
     async def test_store_belief(self) -> None:
@@ -217,7 +217,7 @@ class TestCrossMemoryQueries:
 
     def setup_method(self) -> None:
         self.workspace = TieredWorkspace()
-        self.backend = HCIRMemoryBackend(self.workspace)
+        self.backend = HCIRMemoryBackend(self.workspace, tenant_id="test")
 
     @pytest.mark.asyncio
     async def test_search_across_memory_types(self) -> None:
@@ -246,7 +246,7 @@ class TestStats:
 
     def setup_method(self) -> None:
         self.workspace = TieredWorkspace()
-        self.backend = HCIRMemoryBackend(self.workspace)
+        self.backend = HCIRMemoryBackend(self.workspace, tenant_id="test")
 
     @pytest.mark.asyncio
     async def test_stats(self) -> None:

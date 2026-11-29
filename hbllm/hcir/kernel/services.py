@@ -163,12 +163,11 @@ class KernelServices:
     # Extension point for future services
     extensions: dict[str, Any] = field(default_factory=dict)
     require_verified: bool = False
+    allow_unverified: bool = False
 
     def __post_init__(self) -> None:
-        import os
-
         if getattr(self.transaction_manager, "unverified", False):
-            if self.require_verified or not os.environ.get("PYTEST_CURRENT_TEST"):
+            if self.require_verified or not self.allow_unverified:
                 raise AssertionError(
                     "KernelServices cannot be initialized with an unverified TransactionManager"
                 )
@@ -188,12 +187,17 @@ class KernelServices:
 
             if self.commit_authority_registry is None:
                 self.commit_authority_registry = CommitAuthorityRegistry()
-            stages = list(getattr(self.transaction_manager, "_verification_stages", []))
+            from hbllm.hcir.kernel.verification import ScopeVerifier
+
+            stages = list(self.transaction_manager.verification_stages)
             for stage in stages:
-                if isinstance(stage, ConstitutionalVerifier):
+                if isinstance(stage, (ConstitutionalVerifier, ScopeVerifier)):
                     stage.authority_registry = self.commit_authority_registry
             self.tiered_workspace.attach_authorities(
-                stages, self.event_bus, self.commit_authority_registry
+                stages,
+                self.event_bus,
+                self.commit_authority_registry,
+                base_manager=self.transaction_manager,
             )
         # Surface graph substrate health via telemetry (WP4).
         ws = getattr(self, "workspace", None)
@@ -278,6 +282,7 @@ class KernelServices:
             iso: IsolationMode = IsolationMode.IN_PROCESS,
             prio: int = 5,
             impl_id: str | None = None,
+            trust: TrustLevel = TrustLevel.SYSTEM,
         ) -> None:
             pid = impl_id or f"kernel_{cap}"
             r_perms = set(req or ())
@@ -296,7 +301,7 @@ class KernelServices:
                 SandboxedCapabilityPolicy(
                     capability_name=cap,
                     provider_id=pid,
-                    trust_level=TrustLevel.SYSTEM,
+                    trust_level=trust,
                     isolation_mode=iso,
                     permissions=perms,
                     required_permissions=r_perms,
@@ -343,7 +348,10 @@ class KernelServices:
                 ),
             )
         for t_cap in TOOL_CAPABILITIES:
-            needs_sub = t_cap in ("git.status", "shell.exec")
+            # fs.* / code.python_ast stay in-process read-only against the fixed
+            # sandbox root. git.status runs a real subprocess, so it is VERIFIED
+            # trust + SUBPROCESS isolation (dispatched via SandboxedExecutor).
+            needs_sub = t_cap == "git.status"
             _reg(
                 t_cap,
                 ToolCapabilityExecutor(default_capability=t_cap),
@@ -356,6 +364,8 @@ class KernelServices:
                     allow_subprocess=needs_sub,
                     allow_db_write=False,
                 ),
+                iso=IsolationMode.SUBPROCESS if needs_sub else IsolationMode.IN_PROCESS,
+                trust=TrustLevel.VERIFIED if needs_sub else TrustLevel.SYSTEM,
             )
 
         from hbllm.hcir.language.ontology_store import DEFAULT_ONTOLOGY_DB, LexicalOntologyStore

@@ -480,7 +480,6 @@ def compile_symbolic_plan_to_stream(
                     "claim": f"Synthesized {len(steps)}-step plan toward {goal_id}",
                     "properties": {"goal_id": goal_id, "step_count": len(steps)},
                 },
-                "author": author,
                 "bind": "$r2",
             },
             cost_estimate=1,
@@ -797,7 +796,7 @@ class UniversalSymbolicPlanner:
                     op.node_data["scope"] = scope_d
                 scope_d["tenant_id"] = eff_tenant
         grant = (
-            workspace.__dict__.get("_system_grant")
+            getattr(workspace, "system_grant", None)
             if isinstance(workspace, TieredWorkspace)
             else None
         )
@@ -947,10 +946,15 @@ class UniversalSymbolicPlanner:
     def _register_skill_node(self, skill: SkillNode, workspace: Any | None = None) -> None:
         existing = self.consolidated_skills.get(skill.id)
         if existing is not None:
-            existing.alpha_success += 1.0
-            existing.invocation_count += 1
+            # Frozen SkillNode: update performance counters on the registry entry.
+            object.__setattr__(existing, "alpha_success", existing.alpha_success + 1.0)
+            object.__setattr__(existing, "invocation_count", existing.invocation_count + 1)
             total = max(1e-6, existing.alpha_success + existing.beta_failure)
-            existing.success_rate = max(0.0, min(1.0, existing.alpha_success / total))
+            object.__setattr__(
+                existing,
+                "success_rate",
+                max(0.0, min(1.0, existing.alpha_success / total)),
+            )
             target = existing
         else:
             if len(self.consolidated_skills) >= _MAX_SKILLS:
@@ -1086,14 +1090,16 @@ class UniversalSymbolicPlanner:
             self.active_skill_id = None
         if skill is None:
             return
-        skill.invocation_count += 1
+        # SkillNode is frozen; update the in-memory performance counters on the
+        # live registry entry (persisted separately via skill store commits).
+        object.__setattr__(skill, "invocation_count", skill.invocation_count + 1)
         revisit_loop = self._state_visit_counts.get(curr_sig, 0) >= 2
         if is_success or (goal_improved and not is_failure):
-            skill.alpha_success += 1.0
+            object.__setattr__(skill, "alpha_success", skill.alpha_success + 1.0)
         elif is_failure or revisit_loop or changed_count == 0:
-            skill.beta_failure += 1.0
+            object.__setattr__(skill, "beta_failure", skill.beta_failure + 1.0)
         total = max(1e-6, skill.alpha_success + skill.beta_failure)
-        skill.success_rate = max(0.0, min(1.0, skill.alpha_success / total))
+        object.__setattr__(skill, "success_rate", max(0.0, min(1.0, skill.alpha_success / total)))
 
     def _record_failed_prefixes(
         self,
@@ -1805,9 +1811,9 @@ class UniversalSymbolicPlanner:
             self.active_plan_queue.clear()
             self.replan_count += 1
             if self.active_skill_id and (sk := self.consolidated_skills.get(self.active_skill_id)):
-                sk.beta_failure += 1.0
+                object.__setattr__(sk, "beta_failure", sk.beta_failure + 1.0)
                 total = max(1e-6, sk.alpha_success + sk.beta_failure)
-                sk.success_rate = max(0.0, min(1.0, sk.alpha_success / total))
+                object.__setattr__(sk, "success_rate", max(0.0, min(1.0, sk.alpha_success / total)))
             self.active_skill_id = None
 
     def _update_conflict_state(
@@ -3442,7 +3448,7 @@ class UniversalSymbolicPlanner:
             or "peer_intents" in meta_plan
             or "peer_agents" in meta_plan
             or "multi_agent_blackboard" in meta_plan
-            or self._hierarchical._shared_blackboard is not None
+            or self._hierarchical.shared_blackboard is not None
         )
         if use_hier:
             pose_h = extract_continuous_pose(observation.facts)

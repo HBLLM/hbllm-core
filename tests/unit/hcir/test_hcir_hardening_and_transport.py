@@ -112,18 +112,18 @@ class TestReplayDebugger:
 
 class TestDeltaTransport:
     def test_create_and_sign_packet(self):
-        transport = DeltaTransportProtocol(device_id="robot_01")
+        transport = DeltaTransportProtocol(device_id="robot_01", secret_key="k" * 40)
         delta = HCIRDelta(nodes_to_add=[GoalNode(id="g_remote", description="remote goal")])
 
         packet = transport.create_packet(delta, target_device_id="server_node")
 
         assert packet.source_device_id == "robot_01"
         assert packet.target_device_id == "server_node"
-        assert len(packet.signature) == 16
+        assert len(packet.signature) == 64
 
     def test_verify_and_apply_remote_packet(self):
-        transport_src = DeltaTransportProtocol(device_id="robot_01", secret_key="shared_secret")
-        transport_tgt = DeltaTransportProtocol(device_id="server_node", secret_key="shared_secret")
+        transport_src = DeltaTransportProtocol(device_id="robot_01", secret_key="s" * 40)
+        transport_tgt = DeltaTransportProtocol(device_id="server_node", secret_key="s" * 40)
 
         delta = HCIRDelta(nodes_to_add=[GoalNode(id="g_shared", description="shared goal")])
         packet = transport_src.create_packet(delta)

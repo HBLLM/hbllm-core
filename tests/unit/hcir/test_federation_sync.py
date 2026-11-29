@@ -125,8 +125,8 @@ class TestTransactionSyncProtocol:
     def setup_method(self) -> None:
         self.source_ws = HCIRWorkspaceState()
         self.target_ws = HCIRWorkspaceState()
-        self.sync_a = TransactionSyncProtocol(device_id="node_a")
-        self.sync_b = TransactionSyncProtocol(device_id="node_b")
+        self.sync_a = TransactionSyncProtocol(device_id="node_a", secret_key="a" * 40)
+        self.sync_b = TransactionSyncProtocol(device_id="node_b", secret_key="a" * 40)
 
     def test_export_transaction(self) -> None:
         tx = HCIRTransaction(

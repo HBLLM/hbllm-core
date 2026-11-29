@@ -218,9 +218,9 @@ class WorkingWorkspace:
         self._tenant_id = tenant_id
         self._interruption_stack: list[InterruptionCheckpoint] = []
         # Set by TieredWorkspace.attach_authorities (WP6.4) — when present, new
-        # frames get a dedicated TransactionManager sharing these stages/bus.
-        self._tm_stages: list[Any] | None = None
-        self._tm_bus: Any | None = None
+        # frames spawn a TransactionManager from this template sharing the
+        # kernel verification pipeline and event bus.
+        self._tm_template: Any | None = None
 
     @property
     def interruption_stack(self) -> list[InterruptionCheckpoint]:
@@ -344,15 +344,9 @@ class WorkingWorkspace:
         self._frames[frame.frame_id] = frame
         # Attach a dedicated TM when kernel authorities have been provisioned
         # (WP6.4) so future frames are governed like the tier workspaces.
-        if self._tm_stages is not None:
-            from hbllm.hcir.kernel.transaction_manager import TransactionManager
-
+        if self._tm_template is not None:
             frame.workspace.attach_transaction_manager(
-                TransactionManager(
-                    frame.workspace,
-                    verification_stages=list(self._tm_stages),
-                    event_bus=self._tm_bus,
-                ),
+                self._tm_template.spawn_for(frame.workspace),
                 replace=True,
             )
         logger.info(
@@ -489,6 +483,13 @@ class TieredWorkspace:
         self._snapshot_interval = snapshot_interval
         self._commits_since_snapshot: int = 0
         self._default_working_frame: TaskFrame | None = None
+        self._system_grant: Any | None = None
+        self._authority_registry: Any | None = None
+
+    @property
+    def system_grant(self) -> Any | None:
+        """Kernel-issued system-scope commit grant (None until attach_authorities)."""
+        return self._system_grant
 
     def get_retention_policy(self, tier: WorkspaceTier) -> TierRetentionPolicy:
         """Return the active retention and capacity policy for ``tier``."""
@@ -603,38 +604,31 @@ class TieredWorkspace:
         verification_stages: list[Any],
         event_bus: Any,
         registry: Any,
+        base_manager: Any | None = None,
     ) -> None:
         """Attach a per-tier TransactionManager and issue the system grant (WP6.4).
 
         Each tier workspace (brain/persistent/meta) and every task frame —
-        present and future — gets its own TM sharing ``event_bus`` and
-        ``verification_stages``. The kernel-issued system grant authorizes
-        tier-internal moves (promote/demote/archive).
+        present and future — gets a TM spawned from ``base_manager`` (the
+        workspace commit authority) sharing its verification pipeline and
+        event bus. The kernel-issued system grant authorizes tier-internal
+        moves (promote/demote/archive) and SYSTEM-scope writes.
         """
-        from hbllm.hcir.kernel.transaction_manager import TransactionManager
-
         self._authority_registry = registry
         self._system_grant = registry.issue(
             "tiered_workspace",
             {WorkspaceTier.BRAIN, WorkspaceTier.PERSISTENT, WorkspaceTier.META},
+            system_scope=True,
         )
-        self._tm_stages = list(verification_stages)
-        self._tm_bus = event_bus
-        # propagate to WorkingWorkspace so future frames attach TMs too
-        self.working._tm_stages = self._tm_stages
-        self.working._tm_bus = event_bus
+        base = base_manager or self.brain.provision_transaction_manager(
+            verification_stages, event_bus
+        )
+        self.working._tm_template = base
         for ws in (self.brain, self.persistent, self.meta):
-            ws.attach_transaction_manager(
-                TransactionManager(ws, verification_stages=self._tm_stages, event_bus=event_bus),
-                replace=True,
-            )
+            ws.attach_transaction_manager(base.spawn_for(ws), replace=True)
         for frame in self.working._frames.values():
             frame.workspace.attach_transaction_manager(
-                TransactionManager(
-                    frame.workspace,
-                    verification_stages=self._tm_stages,
-                    event_bus=event_bus,
-                ),
+                base.spawn_for(frame.workspace),
                 replace=True,
             )
 
@@ -677,7 +671,7 @@ class TieredWorkspace:
                 )
             ],
             author=f"promotion:{from_tier}→{to_tier}",
-            grant=getattr(self, "_system_grant", None),
+            grant=self.system_grant,
             metadata={"tier_transfer": "promote", "from": str(from_tier), "to": str(to_tier)},
         )
         if not result.is_committed:
@@ -733,7 +727,7 @@ class TieredWorkspace:
 
         promoted_count = 0
         chunk_lim = max(1, int(batch_size))
-        grant = getattr(self, "_system_grant", None)
+        grant = self.system_grant
         author = f"promotion:{from_tier}→{to_tier}"
         meta = {"tier_transfer": "promote", "from": str(from_tier), "to": str(to_tier)}
         for i in range(0, len(ops), chunk_lim):
@@ -783,7 +777,7 @@ class TieredWorkspace:
                 )
             ],
             author=author,
-            grant=getattr(self, "_system_grant", None),
+            grant=self.system_grant,
             metadata={"tier_transfer": "demote", "from": str(from_tier), "to": str(to_tier)},
         )
         if not moved.is_committed:
@@ -802,7 +796,7 @@ class TieredWorkspace:
             comp = dest_ws.commit_operations(
                 [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
                 author=f"{author}:compensate",
-                grant=getattr(self, "_system_grant", None),
+                grant=self.system_grant,
             )
             if not comp.is_committed:
                 logger.error(
@@ -901,7 +895,7 @@ class TieredWorkspace:
                 result = self.persistent.commit_operations(
                     ops[i : i + batch_size],
                     author="archive:brain→persistent",
-                    grant=getattr(self, "_system_grant", None),
+                    grant=self.system_grant,
                     metadata={"tier_transfer": "archive"},
                 )
                 if not result.is_committed:
@@ -965,8 +959,7 @@ class TieredWorkspace:
             else:
                 updated_props = dict(props)
                 updated_props["activation_energy"] = current_energy
-                copied = node.model_copy(deep=True)
-                copied.properties = updated_props
+                copied = node.model_copy(deep=True, update={"properties": updated_props})
                 decay_ops.append(
                     TransactionOperation(
                         op=TransactionOp.UPSERT_NODE,
@@ -975,7 +968,7 @@ class TieredWorkspace:
                     )
                 )
 
-        grant = getattr(self, "_system_grant", None)
+        grant = self.system_grant
         if decay_ops:
             for i in range(0, len(decay_ops), 400):
                 target_ws.commit_operations(
@@ -1076,7 +1069,7 @@ class TieredWorkspace:
                         pruned_ids.append(loser.id)
 
         if remove_ops:
-            grant = getattr(self, "_system_grant", None)
+            grant = self.system_grant
             for i in range(0, len(remove_ops), 400):
                 target_ws.commit_operations(
                     remove_ops[i : i + 400],
@@ -1095,7 +1088,7 @@ class TieredWorkspace:
         max_nodes_per_world: int | None = None,
     ) -> dict[str, int]:
         """Enforce per-world and per-tier node caps via low-salience consolidation."""
-        grant = getattr(self, "_system_grant", None)
+        grant = self.system_grant
         evicted: dict[str, int] = {}
         for tier in (WorkspaceTier.BRAIN, WorkspaceTier.PERSISTENT, WorkspaceTier.META):
             ws = self.get_tier(tier)
