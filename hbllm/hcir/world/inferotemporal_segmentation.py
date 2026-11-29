@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.ndimage import label
 
-from hbllm.hcir.spatial_planner import EntityRole, SpatialEntity
+from hbllm.hcir.nodes import EventNode, VisualConceptNode
+from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
@@ -78,17 +79,20 @@ class VentralObjectToken:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"ventral_token_{self.feature_id}_{self.object_id}",
-                node_data={
-                    "object_id": self.object_id,
-                    "feature_id": self.feature_id,
-                    "area": self.area,
-                    "centroid": self.centroid,
-                    "anchor_coord": self.anchor_coord,
-                    "bounding_box": self.bounding_box,
-                    "aspect_ratio": self.aspect_ratio,
-                    "is_compact": self.is_compact,
-                    "salience_score": self.salience_score,
-                },
+                node_data=VisualConceptNode(
+                    id=f"ventral_token_{self.feature_id}_{self.object_id}",
+                    properties={
+                        "object_id": self.object_id,
+                        "feature_id": self.feature_id,
+                        "area": self.area,
+                        "centroid": self.centroid,
+                        "anchor_coord": self.anchor_coord,
+                        "bounding_box": self.bounding_box,
+                        "aspect_ratio": self.aspect_ratio,
+                        "is_compact": self.is_compact,
+                        "salience_score": self.salience_score,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 
@@ -305,9 +309,12 @@ class InferotemporalSegmentationEngine:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id="it_segmentation_engine",
-                node_data={
-                    "faculty": "inferotemporal_segmentation",
-                    "status": "ACTIVE",
-                },
+                node_data=EventNode(
+                    id="it_segmentation_engine",
+                    properties={
+                        "faculty": "inferotemporal_segmentation",
+                        "status": "ACTIVE",
+                    },
+                ).model_dump(mode="json"),
             )
         ]

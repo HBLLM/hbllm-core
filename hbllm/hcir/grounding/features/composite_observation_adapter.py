@@ -27,11 +27,11 @@ from hbllm.hcir.grounding.features.feature_extractor import (
     FeatureExtractorRegistry,
     PerceptualFeatureVector,
 )
-from hbllm.hcir.spatial_planner import EntityRole, SpatialEntity
+from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
 
 
 class GridObservationAdapter:
-    """Converts numpy grid arrays (e.g. ARC-AGI, Sokoban) into observation
+    """Converts 2D lattice observation arrays into observation
     envelopes and perceptual feature vectors via spatial grid extraction."""
 
     def __init__(

@@ -26,12 +26,7 @@ from hbllm.hcir.registers import (
     SymbolicVar,
 )
 from hbllm.hcir.replay_debugger import CognitiveBreakpoint, ReplayDebugger
-from hbllm.hcir.spatial_planner import (
-    EntityGraph,
-    EntityRole,
-    HCIRSpatialEntityPlanner,
-    SpatialEntity,
-)
+from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
 from hbllm.hcir.subgoal_decomposer import HierarchicalGoalDecomposer
 from hbllm.hcir.transactions import HCIRTransaction, TransactionOp, TransactionOperation
 from hbllm.hcir.types import (
@@ -96,8 +91,6 @@ __all__ = [
     # --- Cognitive Planners ---
     "CounterfactualPlanner",
     "HierarchicalGoalDecomposer",
-    "HCIRSpatialEntityPlanner",
-    "EntityGraph",
     "SpatialEntity",
     "EntityRole",
     # --- World Kernel & Debugging ---
@@ -108,14 +101,6 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name in ("LLMCompilerFrontend", "StructuredIntentPayload"):
-        from hbllm.hcir.compiler_llm import LLMCompilerFrontend, StructuredIntentPayload
-
-        return {
-            "LLMCompilerFrontend": LLMCompilerFrontend,
-            "StructuredIntentPayload": StructuredIntentPayload,
-        }[name]
-
     _DEPRECATED_ALIASES = {
         "AVATAR": EntityRole.AGENT,
         "BARRIER": EntityRole.OBSTACLE,

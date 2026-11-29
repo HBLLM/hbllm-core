@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from hbllm.hcir.spatial_planner import (
-    EntityRole,
-    HCIRSpatialEntityPlanner,
-    SpatialEntity,
-)
+from hbllm.drivers.spatial_planner import HCIRSpatialEntityPlanner
+from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
 

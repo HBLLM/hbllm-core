@@ -101,9 +101,7 @@ def _commit_seed_ops(
     from hbllm.hcir.workspace_tiers import TieredWorkspace
 
     ws = target.brain if isinstance(target, TieredWorkspace) else target
-    resolved_grant = grant or (
-        target._system_grant if isinstance(target, TieredWorkspace) else None
-    )
+    resolved_grant = grant or (target.system_grant if isinstance(target, TieredWorkspace) else None)
     filtered = [
         op
         for op in ops

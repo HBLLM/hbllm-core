@@ -59,11 +59,10 @@ constructions:
             action: "{action}"
             target_ref: "{target_ref}"
             priority: "{priority}"
-          author: "{author}"
       - opcode: EXECUTE
         cost_estimate: 50
         params:
-          capability: "motor_{action}"
+          capability: "motor.{action}"
           target_entity_id: "{target_ref}"
           target_ref: "{target_ref}"
           params:
@@ -92,11 +91,10 @@ constructions:
             node_type: belief
             claim: "{subject}"
             belief_type: learned
-          author: "{author}"
       - opcode: EXECUTE
         cost_estimate: 50
         params:
-          capability: skill_extraction
+          capability: world.synthesize_skills
           params:
             subject: "{subject}"
 

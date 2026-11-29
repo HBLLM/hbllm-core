@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from hbllm.hcir.spatial_planner import SpatialActionIntent
+from hbllm.hcir.spatial_entities import SpatialActionIntent
 
 if TYPE_CHECKING:
     from hbllm.drivers.base import DriverAction
@@ -69,6 +69,7 @@ class BaseHierarchicalSkill(ABC):
         grid: np.ndarray,
         current_level: int = 0,
         metadata: dict[str, Any] | None = None,
+        interact_action_ids: frozenset[int] = frozenset(),
     ) -> list[DriverAction]:
         """Synthesize a plan and normalize all outputs to standard DriverAction objects.
 
@@ -84,7 +85,7 @@ class BaseHierarchicalSkill(ABC):
                 act_id, params = item
                 intent = (
                     SpatialActionIntent.INTERACT
-                    if act_id in (5, 6, 7) or bool(params)
+                    if act_id in interact_action_ids or bool(params)
                     else self.semantic_intent
                 )
                 driver_actions.append(
@@ -97,7 +98,9 @@ class BaseHierarchicalSkill(ABC):
             elif isinstance(item, (int, np.integer)):
                 act_id = int(item)
                 intent = (
-                    SpatialActionIntent.INTERACT if act_id in (5, 6, 7) else self.semantic_intent
+                    SpatialActionIntent.INTERACT
+                    if act_id in interact_action_ids
+                    else self.semantic_intent
                 )
                 driver_actions.append(
                     DriverAction(

@@ -40,6 +40,12 @@ from hbllm.drivers.base import (
     DriverInput,
     DriverModality,
 )
+from hbllm.drivers.spatial_planner import (
+    EntityGraph,
+    HCIRSpatialEntityPlanner,
+    ObjectAffordanceRule,
+    SequencePlanStep,
+)
 from hbllm.hcir.graph import (
     ActionNode,
     GoalNode,
@@ -49,15 +55,7 @@ from hbllm.hcir.learning_loop import LearningLoopEngine
 from hbllm.hcir.receipt import ExecutionReceipt
 from hbllm.hcir.skills.base import BaseHierarchicalSkill
 from hbllm.hcir.skills.common_subskills import LatticeQuantizer
-from hbllm.hcir.spatial_planner import (
-    EntityGraph,
-    EntityRole,
-    HCIRSpatialEntityPlanner,
-    ObjectAffordanceRule,
-    SequencePlanStep,
-    SpatialActionIntent,
-    SpatialEntity,
-)
+from hbllm.hcir.spatial_entities import EntityRole, SpatialActionIntent, SpatialEntity
 from hbllm.hcir.subgoal_decomposer import (
     EpistemicFrontierDetector,
     HCIRSkill,
@@ -916,15 +914,12 @@ class CognitiveBlackbox:
         if source_id in self._epistemic_engines:
             ee = self._epistemic_engines[source_id]
             if hasattr(ee, "symbolic_theory"):
-                state.learned_target_features.update(ee.symbolic_theory.target_features)
-                state.learned_obstacle_features.update(ee.symbolic_theory.barrier_features)
-                state.learned_traversable_features.update(ee.symbolic_theory.walkable_features)
+                state.learned_target_features.update(ee.symbolic_theory.goal_features)
+                state.learned_obstacle_features.update(ee.symbolic_theory.lethal_features)
                 for tg in state.learned_target_features:
-                    ee.symbolic_theory.induce_candidate_goal(tg, evidence="blackbox_state")
+                    ee.symbolic_theory.induce_goal(tg, evidence="blackbox_state")
                 for ob in state.learned_obstacle_features:
-                    ee.symbolic_theory.induce_barrier(ob, evidence="blackbox_state")
-                for tr in state.learned_traversable_features:
-                    ee.symbolic_theory.induce_walkable(tr, evidence="blackbox_state")
+                    ee.symbolic_theory.lethal_features.add(ob)
 
         # Learned target features
         if state.learned_target_features:
@@ -1367,6 +1362,7 @@ class CognitiveBlackbox:
                             plan = skill.plan_as_driver_actions(
                                 raw_grid,
                                 current_level=getattr(state, "current_level", 0),
+                                interact_action_ids=frozenset({5, 6, 7}),
                             )
                             if plan:
                                 state.active_skill_queue = list(plan)
@@ -1395,7 +1391,8 @@ class CognitiveBlackbox:
             and act_ids
         ):
             epistemic_engine = self.get_epistemic_engine(source_id)
-            sim_plan = epistemic_engine.simulate_in_mind(raw_grid, act_ids)
+            simulate_in_mind = getattr(epistemic_engine, "simulate_in_mind", None)
+            sim_plan = simulate_in_mind(raw_grid, act_ids) if simulate_in_mind else None
             if sim_plan:
                 state.active_skill_queue = [
                     DriverAction(
