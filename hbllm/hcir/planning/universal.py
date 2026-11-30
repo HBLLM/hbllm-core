@@ -571,6 +571,8 @@ class UniversalSymbolicPlanner:
         self._hierarchical = HierarchicalPlannerCoordinator()
         self._actuator_bounds: dict[str | int, dict[str, tuple[float, float]]] = {}
         self._inert_param_vecs: dict[str | int, deque[dict[str, float]]] = {}
+        # Domain-blind attribute-class affordance generalization: (action_id, attr_sig) -> [attempts, mutations, goal_delta_sum]
+        self._lifted_class_stats: dict[tuple[str | int, bytes], list[float]] = {}
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
         """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
@@ -1726,6 +1728,14 @@ class UniversalSymbolicPlanner:
                 is_success=is_success,
                 is_failure=is_failure,
             )
+        attr_sig = self._extract_binding_attr_sig(action_id, params, prev_metadata)
+        if attr_sig is not None:
+            st = self._lifted_class_stats.setdefault((action_id, attr_sig), [0.0, 0.0, 0.0])
+            st[0] += 1.0
+            if changed_count > 0 or is_success:
+                st[1] += 1.0
+            if g_dist < float("inf") and self._prev_goal_dist < float("inf"):
+                st[2] += max(-1.0, min(2.0, self._prev_goal_dist - g_dist))
         if g_dist < float("inf"):
             self._prev_goal_dist = g_dist
 
@@ -2253,6 +2263,24 @@ class UniversalSymbolicPlanner:
                     score += 0.25 * conf
         return score
 
+    @staticmethod
+    def _extract_binding_attr_sig(
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        metadata: Mapping[str, Any] | None,
+    ) -> bytes | None:
+        """Extract canonical structural attribute signature for a parameterized binding."""
+        if not params or not isinstance(metadata, Mapping):
+            return None
+        b_attrs = metadata.get("binding_attributes")
+        if not isinstance(b_attrs, Mapping):
+            return None
+        pkey = canonical_param_key(params)
+        raw = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
+        if isinstance(raw, Mapping) and raw:
+            return canonical_state_signature(raw)
+        return None
+
     def _score_candidate_exploration(
         self,
         observation: SymbolicObservation,
@@ -2350,11 +2378,23 @@ class UniversalSymbolicPlanner:
         progress_weight = max(0.0, 1.0 - self.conflict_level)
         bias = 0.0 if is_uncalibrated else self._action_progress_bias.get((action_id, pkey), 0.0)
         mem_prior = self._score_memory_prior(observation, action_id, params)
+        lifted_bonus = 0.0
+        attr_sig = self._extract_binding_attr_sig(action_id, params, observation.metadata)
+        if attr_sig is not None:
+            lstats = self._lifted_class_stats.get((action_id, attr_sig))
+            if lstats is not None and lstats[0] >= 1.0:
+                mut_rate = lstats[1] / lstats[0]
+                mean_gd = lstats[2] / lstats[0]
+                if lstats[0] >= 2.0 and lstats[1] == 0.0:
+                    lifted_bonus = -0.45
+                elif mut_rate > 0.0:
+                    lifted_bonus = 0.28 * mut_rate + 0.35 * max(0.0, mean_gd)
         return (
             0.65 * progress_weight * bias
             + 0.35 * ig_bits
             + mem_prior
             + first_try_bonus
+            + lifted_bonus
             - inert_penalty
         )
 
@@ -3804,3 +3844,4 @@ class UniversalSymbolicPlanner:
             self._continuous_ctrl.clear()
             self._actuator_bounds.clear()
             self._inert_param_vecs.clear()
+            self._lifted_class_stats.clear()

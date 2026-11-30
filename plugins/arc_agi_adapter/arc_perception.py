@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from hbllm.hcir.planning.universal import SymbolicObservation
+from hbllm.hcir.planning.universal import GoalSpec, SymbolicObservation, canonical_param_key
 
 
 class PerceptionRegistry:
@@ -525,9 +525,30 @@ class ARCPerceptionAdapter:
 
         # Diverse round-robin candidate bindings for parameterized point actions (ACTION=6)
         bindings: list[tuple[int, dict[str, Any] | None]] = []
+        binding_attrs: dict[str, dict[str, Any]] = {}
         avail = [int(a) for a in available_actions]
         miss_counts = self._inert_click_counts.get(context_id, {})
         dead_coords = self._inert_click_coords.get(context_id, set())
+
+        def _register_click(gx: int, gy: int, *, obj_ref: ObjectSpec | None = None) -> None:
+            prm = {"x": int(gx), "y": int(gy)}
+            bindings.append((6, prm))
+            feat_px = (
+                int(obj_ref.feature)
+                if obj_ref is not None
+                else (int(arr[gy, gx]) if 0 <= gy < H and 0 <= gx < W else int(bg))
+            )
+            sz_b = min(4, int(math.log2(max(1, obj_ref.size)))) if obj_ref is not None else 0
+            cnt_val = color_counts.get(f"feat_{feat_px}_count", 1)
+            cnt_b = "single" if cnt_val == 1 else ("pair" if cnt_val == 2 else "many")
+            is_int = bool(3 <= gy < max(4, H - 3) and 3 <= gx < max(4, W - 3))
+            binding_attrs[canonical_param_key(prm)] = {
+                "feat": feat_px,
+                "size_b": sz_b,
+                "count_b": cnt_b,
+                "interior": is_int,
+            }
+
         for a in avail:
             if a == 6:
                 seen_pts: set[tuple[int, int]] = set()
@@ -556,7 +577,7 @@ class ARCPerceptionAdapter:
                         pt = (int(cy_pt[1]), int(cy_pt[0]))
                         if pt not in seen_pts and pt not in dead_coords:
                             seen_pts.add(pt)
-                            bindings.append((6, {"x": pt[0], "y": pt[1]}))
+                            _register_click(pt[0], pt[1], obj_ref=o)
                             if len(seen_pts) >= 24:
                                 break
                 # Supplement with interior lattice points so large regions (e.g., halves/grids) get probed
@@ -567,15 +588,65 @@ class ARCPerceptionAdapter:
                             pt = (int(gx), int(gy))
                             if pt not in seen_pts and pt not in dead_coords:
                                 seen_pts.add(pt)
-                                bindings.append((6, {"x": pt[0], "y": pt[1]}))
+                                _register_click(pt[0], pt[1], obj_ref=None)
                                 if len(seen_pts) >= 24:
                                     break
                         if len(seen_pts) >= 24:
                             break
                 if not seen_pts and H > 0 and W > 0:
-                    bindings.append((6, {"x": W // 2, "y": H // 2}))
+                    _register_click(W // 2, H // 2, obj_ref=None)
             else:
                 bindings.append((a, None))
+
+        # Visual GoalSpec inference: equal-shape template pair mismatch OR unique navigation target
+        inferred_goals: list[GoalSpec] = []
+        # 1. Dual-panel / template comparison on interior components
+        panel_cands = [
+            o
+            for o in objs
+            if (o.bounding_box[2] - o.bounding_box[0] + 1) >= 3
+            and (o.bounding_box[3] - o.bounding_box[1] + 1) >= 3
+        ]
+        found_template_diff: int | None = None
+        for ia in range(min(6, len(panel_cands))):
+            oa = panel_cands[ia]
+            ha = oa.bounding_box[2] - oa.bounding_box[0] + 1
+            wa = oa.bounding_box[3] - oa.bounding_box[1] + 1
+            if ha * wa >= (arr.size // 2):
+                continue
+            for ib in range(ia + 1, min(8, len(panel_cands))):
+                ob = panel_cands[ib]
+                hb = ob.bounding_box[2] - ob.bounding_box[0] + 1
+                wb = ob.bounding_box[3] - ob.bounding_box[1] + 1
+                if (ha, wa) == (hb, wb):
+                    patch_a = arr[
+                        oa.bounding_box[0] : oa.bounding_box[2] + 1,
+                        oa.bounding_box[1] : oa.bounding_box[3] + 1,
+                    ]
+                    patch_b = arr[
+                        ob.bounding_box[0] : ob.bounding_box[2] + 1,
+                        ob.bounding_box[1] : ob.bounding_box[3] + 1,
+                    ]
+                    found_template_diff = int(np.sum((patch_a != bg) != (patch_b != bg)))
+                    break
+            if found_template_diff is not None:
+                break
+
+        if found_template_diff is not None:
+            facts["template_diff"] = found_template_diff
+            inferred_goals.append(
+                GoalSpec(goal_id="arc_match_template", target_facts={"template_diff": 0})
+            )
+            if g_dist is None or found_template_diff > 0:
+                g_dist = float(found_template_diff)
+        elif mr is not None and mc is not None and mover_obj is not None and len(singletons) == 2:
+            other_singles = [o for o in singletons if o is not mover_obj]
+            if len(other_singles) == 1:
+                tr = max(0, min(lH - 1, int(other_singles[0].centroid[0] // unit)))
+                tc = max(0, min(lW - 1, int(other_singles[0].centroid[1] // unit)))
+                inferred_goals.append(
+                    GoalSpec(goal_id="arc_reach_target", target_facts={"ego_r": tr, "ego_c": tc})
+                )
 
         perceptual_graph = {
             "shape": (lH, lW),
@@ -589,6 +660,8 @@ class ARCPerceptionAdapter:
         if hud_only_rejected:
             out_meta["actuation_rejected"] = True
         out_meta["perceptual_graph"] = perceptual_graph
+        if binding_attrs:
+            out_meta["binding_attributes"] = binding_attrs
         out_meta["entities"] = [
             {
                 "position": tuple(e["pos"]),
@@ -601,6 +674,7 @@ class ARCPerceptionAdapter:
             facts=facts,
             available_actions=tuple(avail),
             candidate_bindings=tuple(bindings),
+            goals=tuple(inferred_goals),
             goal_distance=g_dist,
             state_signature=sig,
             context_id=context_id,
