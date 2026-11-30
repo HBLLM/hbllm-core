@@ -1272,7 +1272,7 @@ class UniversalSymbolicPlanner:
         ):
             dr_obs = c_er - p_er
             dc_obs = c_ec - p_ec
-            if dr_obs != 0 or dc_obs != 0:
+            if (dr_obs != 0 or dc_obs != 0) and not pkey:
                 self._motion_vectors[b_key] = (int(dr_obs), int(dc_obs))
                 self._non_motion_actions.discard(b_key)
                 moved_grid = True
@@ -2445,11 +2445,11 @@ class UniversalSymbolicPlanner:
         if pkey and self.episode_trajectory:
             recent_same = sum(
                 1
-                for item in self.episode_trajectory[-8:]
+                for item in self.episode_trajectory[-16:]
                 if item[1] == action_id and item[2] == pkey
             )
             if recent_same >= 2:
-                recency_penalty = 0.70 * float(recent_same - 1)
+                recency_penalty = 0.55 * float(recent_same - 1)
         lifted_bonus = 0.0
         attr_sig = self._extract_binding_attr_sig(action_id, params, observation.metadata)
         if attr_sig is not None:
@@ -2927,13 +2927,14 @@ class UniversalSymbolicPlanner:
             and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
         ]
 
-        # 1. If already 4-adjacent to an un-probed reachable entity, test calibrated non-motion actions first
+        step_stride = max(1, max((abs(dr) + abs(dc) for _, _, (dr, dc) in move_acts), default=1))
+        # 1. If already adjacent to an un-probed reachable entity, test calibrated non-motion actions first
         sep_count = int(observation.facts.get("sep_count", 0) or 0)
         adj_entities = [
             e
             for e in entities
             if int(e.get("feat", -1)) not in self._fatal_features
-            and abs(int(e["pos"][0]) - mr) + abs(int(e["pos"][1]) - mc) == 1
+            and 1 <= abs(int(e["pos"][0]) - mr) + abs(int(e["pos"][1]) - mc) <= step_stride
         ]
         adj_entities.sort(
             key=lambda e: (
@@ -3060,7 +3061,9 @@ class UniversalSymbolicPlanner:
                 cost, _, (cr, cc), path = heapq.heappop(pq)
                 if (
                     adj_only
-                    and any(abs(cr - tr) + abs(cc - tc) == 1 for tr, tc in target_cells)
+                    and any(
+                        1 <= abs(cr - tr) + abs(cc - tc) <= step_stride for tr, tc in target_cells
+                    )
                     and path
                 ):
                     found = path
@@ -3080,6 +3083,11 @@ class UniversalSymbolicPlanner:
                     if not path and (
                         self.is_prefix_failed(observation.resolved_signature(), aid, prm)
                         or self._is_fatal_step(observation, aid, prm)
+                        or self._is_oscillating_partial_step(
+                            observation.resolved_signature(),
+                            PlannedStep(action_id=aid, params=prm, rule_id="pursuit_hop"),
+                            reaches_top_goal=False,
+                        )
                     ):
                         if nxt in target_cells:
                             self._dir_blocked_targets.add((tpos, ef, (dr, dc)))

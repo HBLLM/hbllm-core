@@ -574,10 +574,22 @@ class ARCPerceptionAdapter:
                 continue
             bh = max(1, (o.bounding_box[2] - o.bounding_box[0]) // unit + 1)
             bw = max(1, (o.bounding_box[3] - o.bounding_box[1]) // unit + 1)
+            low_cells = sorted(
+                {
+                    (
+                        max(0, min(lH - 1, int(cr // unit))),
+                        max(0, min(lW - 1, int(cc // unit))),
+                    )
+                    for cr, cc in o.cells
+                }
+            )[:16]
+            if not low_cells:
+                low_cells = [(er, ec)]
             adj_dists = [
-                bfs_dist[(er + dr, ec + dc)] + 1
+                bfs_dist[(lr + dr, lc + dc)] + 1
+                for lr, lc in low_cells
                 for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
-                if (er + dr, ec + dc) in bfs_dist
+                if (lr + dr, lc + dc) in bfs_dist
             ]
             reachable = bool(adj_dists)
             if reachable:
@@ -589,6 +601,7 @@ class ARCPerceptionAdapter:
                 {
                     "feat": int(o.feature),
                     "pos": (er, ec),
+                    "cells": low_cells,
                     "size": int(max(1, o.size // (unit * unit))),
                     "shape": (bh, bw),
                     "count": int(cnt),
@@ -798,12 +811,14 @@ class ARCPerceptionAdapter:
                         ob.bounding_box[0] : ob.bounding_box[2] + 1,
                         ob.bounding_box[1] : ob.bounding_box[3] + 1,
                     ]
-                    found_template_diff = int(np.sum((patch_a != bg) != (patch_b != bg)))
-                    break
+                    td = int(np.sum((patch_a != bg) != (patch_b != bg)))
+                    if td > 0:
+                        found_template_diff = td
+                        break
             if found_template_diff is not None:
                 break
 
-        if found_template_diff is not None:
+        if found_template_diff is not None and found_template_diff > 0:
             facts["template_diff"] = found_template_diff
             inferred_goals.append(
                 GoalSpec(goal_id="arc_match_template", target_facts={"template_diff": 0})
