@@ -258,3 +258,110 @@ def test_experiment_b_vs_a_scale_and_appearance_shifted_grounding() -> None:
         haz_fv_ep2, graph=sys_b.workspace.graph
     )
     assert graph_priors.get("hazard", 0.0) >= 0.65
+
+
+def test_commit_perception_batch_coalesces_and_skips_unchanged() -> None:
+    """Coalesced batch commits promotion + fuzzy assertion in one tx and skips unchanged edges."""
+    from hbllm.hcir.grounding.concepts.lifecycle import ConceptPromotionProposal
+
+    sys = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="f1_batch_commit_test",
+            memory_dir=None,
+            tenant_id="tenant_f1_batch",
+            enable_grounding=True,
+            enable_fuzzy_grounding=True,
+        )
+    )
+    assert sys.bridge is not None
+    rl = sys.bridge.relation_learner
+    dyad = SpatialDyad(subject_id="e_box", object_id="e_pad", distance=1.8, dx=1.8, dy=0.0)
+    near_fa = next(
+        fa
+        for fa in rl.evaluate_fuzzy_relations(dyad, subject_extent=0.5, object_extent=0.5)
+        if fa.semantics == "relation:NEAR"
+    )
+
+    concept = GroundedConcept(
+        concept_ref=GroundedConceptRef(id="C-BATCH-1"),
+        affordances={"role:goal"},
+        grounding_quality=GroundingQuality.balanced(0.92),
+        lifecycle_state=ConceptLifecycle.CONSOLIDATED,
+    )
+    proposal = ConceptPromotionProposal(
+        proposal_id="prop_batch_1",
+        concept_ref=concept.concept_ref,
+        concept_version=1,
+        quality_summary=concept.grounding_quality,
+        exemplar_count=3,
+        affordances=("role:goal",),
+        linguistic_aliases={"goal": 1.0},
+        rationale="batch promotion test",
+    )
+
+    txs, promoted = sys.bridge.committer.commit_perception_batch(
+        fuzzy_assertions=[near_fa],
+        concept_promotions=[(proposal, concept)],
+        scope=Scope(tenant_id="tenant_f1_batch"),
+    )
+    assert len(txs) == 1
+    assert txs[0].is_committed
+    assert len(promoted) == 1
+    assert promoted[0].lifecycle_state == ConceptLifecycle.CANONICAL
+    assert sys.workspace.graph.has_node("C-BATCH-1")
+    assert any(e.id.startswith("edge_frel_") for e in sys.workspace.graph.edges.values())
+
+    # Repeating the identical fuzzy assertion without changes should skip committing.
+    txs_noop, promoted_noop = sys.bridge.committer.commit_perception_batch(
+        fuzzy_assertions=[near_fa],
+        scope=Scope(tenant_id="tenant_f1_batch"),
+    )
+    assert txs_noop == []
+    assert promoted_noop == []
+
+
+def test_bridge_unidentified_entities_bound_tracklet_growth() -> None:
+    """Entities without explicit IDs across frames must not leak tracklets or duplicate candidates."""
+    sys = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="sge_tracklet_bound_test",
+            memory_dir=None,
+            tenant_id="tenant_trk",
+            enable_grounding=True,
+            enable_fuzzy_grounding=False,
+        )
+    )
+    assert sys.bridge is not None
+    grid = np.zeros((24, 24), dtype=np.int32)
+    ctx = SimpleNamespace(curr_grid=grid, bg_feature=0)
+
+    # Simulate 20 steps with 8 same-color moving entities (step delta 1.0 <= 1.5 threshold)
+    for step_idx in range(20):
+        ents = [
+            {
+                "position": (2.0 + i * 2.5, float(4 + (step_idx % 2))),
+                "color": 5,
+                "size": 1,
+                "bbox": (2 + i * 2, 4 + (step_idx % 2), 1, 1),
+            }
+            for i in range(8)
+        ]
+        sys.bridge.process_perception(ctx=ctx, extracted_entities=ents)
+
+    assert len(sys.bridge.tracker.get_active_candidates()) == 8
+    assert len(sys.bridge.tracker._tracklets) <= 12
+
+    # When half the entities disappear for >= 4 steps, only 4 remain active
+    for step_idx in range(20, 26):
+        ents = [
+            {
+                "position": (2.0 + i * 2.5, float(4 + (step_idx % 2))),
+                "color": 5,
+                "size": 1,
+                "bbox": (2 + i * 2, 4 + (step_idx % 2), 1, 1),
+            }
+            for i in range(4)
+        ]
+        sys.bridge.process_perception(ctx=ctx, extracted_entities=ents)
+
+    assert len(sys.bridge.tracker.get_active_candidates()) == 4

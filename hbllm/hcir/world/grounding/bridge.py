@@ -314,7 +314,6 @@ class CorticalGroundingBridge:
                 tracklet_id = TrackletRef(f"trk_{ent_id}")
             else:
                 best_trk_id: str | None = None
-                best_cand_id: str | None = None
                 best_dist = float("inf")
                 cand_pool = list(cands_by_color.get(int(color), ()))
                 if uncolored_cands:
@@ -334,9 +333,6 @@ class CorticalGroundingBridge:
                             prev_coords = last_p
                             if c.associated_tracklet_ids:
                                 best_trk_id = next(iter(c.associated_tracklet_ids))
-                                best_cand_id = cid
-                if best_cand_id is not None:
-                    matched_cand_ids.add(best_cand_id)
 
                 if best_trk_id is not None:
                     tracklet_id = TrackletRef(best_trk_id)
@@ -349,11 +345,16 @@ class CorticalGroundingBridge:
                 spatial_coords=pos,
                 metadata={"color": color, "role": role, "bbox": bbox},
             )
-            cand = self.tracker.auto_associate(tracklet_id, spatial_coords=pos)
+            cand = self.tracker.auto_associate(
+                tracklet_id,
+                spatial_coords=pos,
+                excluded_candidate_ids=matched_cand_ids,
+            )
             matched_cand_ids.add(cand.id)
             cand_state = self.tracker.get_candidate(cand.id)
             if cand_state is not None:
                 cand_state.properties["color"] = int(color)
+                cand_state.properties["_last_step"] = step
             if (
                 prev_coords is None
                 and cand_state is not None
@@ -376,6 +377,21 @@ class CorticalGroundingBridge:
                 "moved": moved,
                 "role": role,
             }
+
+        for prev_cand in active_cands:
+            prev_cid = prev_cand.candidate_ref.id
+            if prev_cid in matched_cand_ids:
+                continue
+            last_seen = int(prev_cand.properties.setdefault("_last_step", step))
+            if (step - last_seen) >= 4:
+                self.tracker.deactivate_candidate(prev_cid)
+                self.state.cached_entity_features.pop(prev_cid, None)
+                self.state.cached_entity_concepts.pop(prev_cid, None)
+                self.state.cached_entity_priors.pop(prev_cid, None)
+                self.state.cached_entity_multi_concepts.pop(prev_cid, None)
+
+        if len(self.tracker._tracklets) > 256:
+            self.tracker.prune_inactive(max_tracklets=256)
 
         scene_sig = tuple(
             (
@@ -431,7 +447,7 @@ class CorticalGroundingBridge:
                 p1 = entity_states.get(pk[1], {}).get("position", (0.0, 0.0))
                 return (float(p0[0]) - float(p1[0])) ** 2 + (float(p0[1]) - float(p1[1])) ** 2
 
-            max_pairs = 18 if step == 0 else 12
+            max_pairs = 10 if step == 0 else 6
             if len(moved_pairs) > max_pairs:
                 moved_pairs = set(
                     sorted(moved_pairs, key=lambda pk: (_pair_dist_sq(pk), pk))[:max_pairs]
@@ -537,13 +553,6 @@ class CorticalGroundingBridge:
                     decision.posterior_belief,
                 )
                 committed_claims.append(claim.claim_id)
-
-        if to_commit:
-            try:
-                eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
-                self.committer.commit_decisions(to_commit, scope=eff_scope)
-            except Exception as exc:
-                logger.debug("Failed to commit batch claims: %s", exc)
 
         active_cands = self.tracker.get_active_candidates()
 
@@ -657,16 +666,6 @@ class CorticalGroundingBridge:
             except Exception as exc:
                 logger.debug("ConceptLearner.learn failed for %s: %s", fv.feature_id, exc)
 
-        if fuzzy_assertions_to_commit:
-            try:
-                eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
-                self.committer.commit_fuzzy_assertions(
-                    fuzzy_assertions_to_commit,
-                    scope=eff_scope,
-                )
-            except Exception as exc:
-                logger.debug("Failed to commit batched fuzzy assertions: %s", exc)
-
         # Run concept maintenance (split/merge detection) periodically
         split_count = 0
         merge_count = 0
@@ -699,18 +698,53 @@ class CorticalGroundingBridge:
                     proposal_id=prop_id,
                 )
                 pending_promotions.append((proposal, concept))
-        if pending_promotions:
+        batch_fn = getattr(self.committer, "commit_perception_batch", None)
+        non_empty_batches = (
+            int(bool(to_commit))
+            + int(bool(fuzzy_assertions_to_commit))
+            + int(bool(pending_promotions))
+        )
+        if non_empty_batches >= 2 and callable(batch_fn):
             try:
-                txs = self.committer.commit_concept_promotions_batch(
-                    pending_promotions, scope=eff_scope
+                txs, committed_promos = batch_fn(
+                    decisions=to_commit,
+                    fuzzy_assertions=fuzzy_assertions_to_commit,
+                    concept_promotions=pending_promotions,
+                    scope=eff_scope,
                 )
                 if txs and all(t.is_committed for t in txs):
-                    for _, concept in pending_promotions:
+                    for concept in committed_promos:
                         cid = concept.concept_ref.id
                         promoted_concepts.append(cid)
                         self.state.promoted_concept_ids.add(cid)
             except Exception as exc:
-                logger.debug("Failed to commit batched concept promotions: %s", exc)
+                logger.debug("Failed to commit coalesced SGE batch: %s", exc)
+        else:
+            if to_commit:
+                try:
+                    self.committer.commit_decisions(to_commit, scope=eff_scope)
+                except Exception as exc:
+                    logger.debug("Failed to commit batch claims: %s", exc)
+            if fuzzy_assertions_to_commit:
+                try:
+                    self.committer.commit_fuzzy_assertions(
+                        fuzzy_assertions_to_commit,
+                        scope=eff_scope,
+                    )
+                except Exception as exc:
+                    logger.debug("Failed to commit batched fuzzy assertions: %s", exc)
+            if pending_promotions:
+                try:
+                    txs = self.committer.commit_concept_promotions_batch(
+                        pending_promotions, scope=eff_scope
+                    )
+                    if txs and all(t.is_committed for t in txs):
+                        for _, concept in pending_promotions:
+                            cid = concept.concept_ref.id
+                            promoted_concepts.append(cid)
+                            self.state.promoted_concept_ids.add(cid)
+                except Exception as exc:
+                    logger.debug("Failed to commit batched concept promotions: %s", exc)
 
         self.state.last_feature_vectors = feature_vectors
         self.state.last_concept_assignments = concept_assignments

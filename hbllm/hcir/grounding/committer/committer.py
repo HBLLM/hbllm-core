@@ -68,20 +68,65 @@ class HCIRCommitter:
         ws_tid = ws.tenant_id if ws is not None else None
         return Scope(tenant_id=ws_tid or "default")
 
-    def commit_decisions(
+    def _commit_operations_in_batches(
         self,
-        items: list[tuple[GroundingDecision, GroundingClaim, BeliefState | None]],
-        author: str = "SGE_Committer",
-        scope: Scope | None = None,
+        operations: Sequence[TransactionOperation],
+        *,
+        author: str,
+        tenant_id: str,
+        tx_prefix: str,
+        description_fn: Mapping[int, str] | None = None,
+        single_description: str | None = None,
+        max_batch: int = 200,
     ) -> list[HCIRTransaction]:
-        """Translates multiple accepted GroundingDecisions and claims into an atomic HCIRTransaction."""
-        if not items:
+        """Commit a non-empty operation list through TransactionManager in bounded chunks."""
+        if not operations:
             return []
+        committed_txs: list[HCIRTransaction] = []
+        op_list = list(operations)
+        total = len(op_list)
+        for i in range(0, total, max_batch):
+            batch_ops = op_list[i : i + max_batch]
+            tx_id = f"{tx_prefix}_{hashlib.blake2b(f'{len(batch_ops)}:{time.time()}:{i}'.encode(), digest_size=8).hexdigest()}"
+            desc = (
+                single_description
+                if single_description is not None and i == 0 and total <= max_batch
+                else (
+                    description_fn.get(i // max_batch, f"Batched commit ({len(batch_ops)} ops)")
+                    if description_fn is not None
+                    else f"Batched commit chunk {i // max_batch + 1} ({len(batch_ops)} ops)"
+                )
+            )
+            tx = HCIRTransaction(
+                id=tx_id,
+                author=author,
+                tenant_id=tenant_id,
+                operations=batch_ops,
+                metadata={"description": desc},
+            )
+            committed_tx = self._tx_manager.commit(tx)
+            if committed_tx.status != TransactionStatus.COMMITTED:
+                logger.error(
+                    "Failed to commit grounding transaction (%s): %s", author, committed_tx.status
+                )
+            committed_txs.append(committed_tx)
+        return committed_txs
 
+    def build_decision_operations(
+        self,
+        items: Sequence[tuple[GroundingDecision, GroundingClaim, BeliefState | None]],
+        *,
+        scope: Scope | None = None,
+    ) -> tuple[list[TransactionOperation], list[str]]:
+        """Build deduplicated operations for accepted claims, skipping unchanged nodes/edges."""
+        if not items:
+            return [], []
         eff_scope = self._effective_scope(scope)
         ws = self._tx_manager.workspace
+        graph = ws.graph if ws is not None else None
         operations: list[TransactionOperation] = []
         seen_ops: set[tuple[TransactionOp, str]] = set()
+        statements: list[str] = []
 
         def _add_op(op: TransactionOperation) -> None:
             key = (op.op, str(op.node_id or op.edge_id))
@@ -89,15 +134,12 @@ class HCIRCommitter:
                 seen_ops.add(key)
                 operations.append(op)
 
-        statements: list[str] = []
-
         for decision, claim, belief in items:
             if decision.outcome != DecisionOutcome.ACCEPT:
                 continue
 
-            # 1. Ensure subject entity node exists
             subj_id = claim.subject_ref.id
-            if ws is None or not ws.graph.has_node(subj_id):
+            if graph is None or not graph.has_node(subj_id):
                 subj_node = PhysicalEntityNode(id=subj_id, entity_name=subj_id, scope=eff_scope)
                 _add_op(
                     TransactionOperation(
@@ -107,14 +149,13 @@ class HCIRCommitter:
                     )
                 )
 
-            # 2. Handle object (entity vs literal)
             obj_ref = claim.object_ref
             target_node_id: str | None = None
             statement = f"{claim.predicate_ref}({subj_id}, {obj_ref})"
 
             if isinstance(obj_ref, (GroundedEntityRef, EntityCandidateRef)):
                 target_node_id = obj_ref.id
-                if ws is None or not ws.graph.has_node(target_node_id):
+                if graph is None or not graph.has_node(target_node_id):
                     obj_node = PhysicalEntityNode(
                         id=target_node_id, entity_name=target_node_id, scope=eff_scope
                     )
@@ -126,7 +167,6 @@ class HCIRCommitter:
                         )
                     )
 
-                # Create typed relational edge with deterministic ID
                 edge_type = self._map_predicate_to_edge_type(claim.predicate_ref)
                 pred_str = str(
                     claim.predicate_ref.name
@@ -138,106 +178,134 @@ class HCIRCommitter:
                     )
                 )
                 rel_edge_id = f"edge_rel_{hashlib.blake2b(f'{subj_id}:{pred_str}:{target_node_id}'.encode(), digest_size=8).hexdigest()}"
-                rel_edge = HCIREdge(
-                    id=rel_edge_id,
-                    edge_type=edge_type,
-                    sources=[subj_id],
-                    targets=[target_node_id],
-                    properties={
-                        "predicate": pred_str,
-                        "polarity": claim.polarity.value,
-                        "confidence": decision.posterior_belief,
-                    },
-                    weight=decision.posterior_belief,
-                )
-                _add_op(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_EDGE,
-                        edge_id=rel_edge.id,
-                        edge_data=rel_edge.model_dump(),
+                existing_rel = graph.get_edge(rel_edge_id) if graph is not None else None
+                if (
+                    existing_rel is None
+                    or existing_rel.properties.get("polarity") != claim.polarity.value
+                    or abs(float(existing_rel.weight) - float(decision.posterior_belief)) >= 0.05
+                ):
+                    rel_edge = HCIREdge(
+                        id=rel_edge_id,
+                        edge_type=edge_type,
+                        sources=[subj_id],
+                        targets=[target_node_id],
+                        properties={
+                            "predicate": pred_str,
+                            "polarity": claim.polarity.value,
+                            "confidence": decision.posterior_belief,
+                        },
+                        weight=decision.posterior_belief,
                     )
-                )
-
+                    _add_op(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_EDGE,
+                            edge_id=rel_edge.id,
+                            edge_data=rel_edge.model_dump(),
+                        )
+                    )
             elif isinstance(obj_ref, LiteralValueRef):
-                # Property assertion stored on subject entity or belief
                 statement = (
                     f"{claim.predicate_ref}({subj_id}) = {obj_ref.value} {obj_ref.unit}".strip()
                 )
 
             statements.append(statement)
 
-            # 3. Create BeliefNode with deterministic ID for epistemic auditability
             belief_id = (
                 belief.belief_id
                 if (belief and belief.belief_id)
                 else f"belief_{hashlib.blake2b(f'{subj_id}:{claim.predicate_ref}:{obj_ref}:{claim.polarity.value}'.encode(), digest_size=8).hexdigest()}"
             )
-            belief_node = BeliefNode(
-                id=belief_id,
-                statement=statement,
-                claim=statement,
-                epistemic_confidence=decision.posterior_belief,
-                evidence_sources=list(decision.supporting_evidence_ids),
-                scope=eff_scope,
-            )
-            _add_op(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=belief_id,
-                    node_data=belief_node.model_dump(),
+            existing_belief = graph.get_node(belief_id) if graph is not None else None
+            if (
+                not isinstance(existing_belief, BeliefNode)
+                or existing_belief.epistemic_confidence is None
+                or abs(
+                    float(existing_belief.epistemic_confidence) - float(decision.posterior_belief)
                 )
-            )
+                >= 0.05
+            ):
+                belief_node = BeliefNode(
+                    id=belief_id,
+                    statement=statement,
+                    claim=statement,
+                    epistemic_confidence=decision.posterior_belief,
+                    evidence_sources=list(decision.supporting_evidence_ids),
+                    scope=eff_scope,
+                )
+                _add_op(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=belief_id,
+                        node_data=belief_node.model_dump(),
+                    )
+                )
 
-            # Edge from Belief to Subject with deterministic ID
             target_str = target_node_id or ""
             support_edge_id = f"edge_sup_{hashlib.blake2b(f'{belief_id}:{subj_id}:{target_str}'.encode(), digest_size=8).hexdigest()}"
-            support_edge = HCIREdge(
-                id=support_edge_id,
-                edge_type=HCIREdgeType.SUPPORTS,
-                sources=[belief_id],
-                targets=[subj_id] if not target_node_id else [subj_id, target_node_id],
-                properties={"posterior": decision.posterior_belief},
-                weight=decision.posterior_belief,
-            )
-            _add_op(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_EDGE,
-                    edge_id=support_edge.id,
-                    edge_data=support_edge.model_dump(),
+            existing_sup = graph.get_edge(support_edge_id) if graph is not None else None
+            if (
+                existing_sup is None
+                or abs(float(existing_sup.weight) - float(decision.posterior_belief)) >= 0.05
+            ):
+                support_edge = HCIREdge(
+                    id=support_edge_id,
+                    edge_type=HCIREdgeType.SUPPORTS,
+                    sources=[belief_id],
+                    targets=[subj_id] if not target_node_id else [subj_id, target_node_id],
+                    properties={"posterior": decision.posterior_belief},
+                    weight=decision.posterior_belief,
                 )
-            )
+                _add_op(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_EDGE,
+                        edge_id=support_edge.id,
+                        edge_data=support_edge.model_dump(),
+                    )
+                )
 
+        return operations, statements
+
+    def commit_decisions(
+        self,
+        items: list[tuple[GroundingDecision, GroundingClaim, BeliefState | None]],
+        author: str = "SGE_Committer",
+        scope: Scope | None = None,
+    ) -> list[HCIRTransaction]:
+        """Translates multiple accepted GroundingDecisions and claims into an atomic HCIRTransaction."""
+        if not items:
+            return []
+        eff_scope = self._effective_scope(scope)
+        operations, statements = self.build_decision_operations(items, scope=eff_scope)
         if not operations:
             return []
 
-        committed_txs: list[HCIRTransaction] = []
         max_batch = 200
-        for i in range(0, len(operations), max_batch):
-            batch_ops = operations[i : i + max_batch]
-            tx_id = (
-                items[0][0].transaction_proposal_id
-                if len(items) == 1
-                and len(operations) <= max_batch
-                and items[0][0].transaction_proposal_id
-                else f"tx_grounding_batch_{hashlib.blake2b(f'{len(batch_ops)}:{time.time()}:{i}'.encode(), digest_size=8).hexdigest()}"
-            )
-            desc = (
-                f"Grounded state assertion: {statements[0]}"
-                if len(statements) == 1 and len(operations) <= max_batch
-                else f"Grounded state assertions batch ({len(items)} claims, chunk {i // max_batch + 1})"
-            )
+        if len(items) == 1 and len(operations) <= max_batch and items[0][0].transaction_proposal_id:
             tx = HCIRTransaction(
-                id=tx_id,
+                id=items[0][0].transaction_proposal_id,
                 author=author,
                 tenant_id=eff_scope.tenant_id,
-                operations=batch_ops,
-                metadata={"description": desc},
+                operations=operations,
+                metadata={"description": f"Grounded state assertion: {statements[0]}"},
             )
             committed_tx = self._tx_manager.commit(tx)
             if committed_tx.status != TransactionStatus.COMMITTED:
                 logger.error("Failed to commit grounding transaction: %s", committed_tx.status)
-            committed_txs.append(committed_tx)
-        return committed_txs
+            return [committed_tx]
+
+        single_desc = (
+            f"Grounded state assertion: {statements[0]}"
+            if len(statements) == 1 and len(operations) <= max_batch
+            else f"Grounded state assertions batch ({len(items)} claims, chunk 1)"
+        )
+        return self._commit_operations_in_batches(
+            operations,
+            author=author,
+            tenant_id=eff_scope.tenant_id,
+            tx_prefix="tx_grounding_batch",
+            single_description=single_desc,
+            max_batch=max_batch,
+        )
 
     def commit_decision(
         self,
@@ -356,15 +424,15 @@ class HCIRCommitter:
             )
         return committed_tx
 
-    def commit_concept_promotions_batch(
+    def build_concept_promotion_operations(
         self,
         items: Sequence[tuple[ConceptPromotionProposal, GroundedConcept]],
-        author: str = "SGE_ConceptPromoter",
+        *,
         scope: Scope | None = None,
-    ) -> list[HCIRTransaction]:
-        """Batch-promote consolidated concepts into canonical CognitiveGraph."""
+    ) -> tuple[list[TransactionOperation], list[GroundedConcept]]:
+        """Build deduplicated operations for promoting concepts to Canonical CognitiveGraph."""
         if not items:
-            return []
+            return [], []
         eff_scope = self._effective_scope(scope)
         ws = self._tx_manager.workspace
         operations: list[TransactionOperation] = []
@@ -446,29 +514,33 @@ class HCIRCommitter:
                 )
             promoted_concepts.append(concept)
 
+        return operations, promoted_concepts
+
+    def commit_concept_promotions_batch(
+        self,
+        items: Sequence[tuple[ConceptPromotionProposal, GroundedConcept]],
+        author: str = "SGE_ConceptPromoter",
+        scope: Scope | None = None,
+    ) -> list[HCIRTransaction]:
+        """Batch-promote consolidated concepts into canonical CognitiveGraph."""
+        if not items:
+            return []
+        eff_scope = self._effective_scope(scope)
+        operations, promoted_concepts = self.build_concept_promotion_operations(
+            items, scope=eff_scope
+        )
         if not operations:
             return []
-        committed_txs: list[HCIRTransaction] = []
-        max_batch = 250
-        all_ok = True
-        for idx in range(0, len(operations), max_batch):
-            batch_ops = operations[idx : idx + max_batch]
-            tx_id = f"tx_concept_batch_{hashlib.blake2b(f'{len(batch_ops)}:{time.time()}:{idx}'.encode(), digest_size=8).hexdigest()}"
-            tx = HCIRTransaction(
-                id=tx_id,
-                author=author,
-                tenant_id=eff_scope.tenant_id,
-                operations=batch_ops,
-                metadata={
-                    "description": f"Batch concept promotions ({len(promoted_concepts)} concepts)"
-                },
-            )
-            ctx_tx = self._tx_manager.commit(tx)
-            committed_txs.append(ctx_tx)
-            if ctx_tx.status != TransactionStatus.COMMITTED:
-                all_ok = False
-        if all_ok:
-            last_id = committed_txs[-1].id if committed_txs else "batch"
+        committed_txs = self._commit_operations_in_batches(
+            operations,
+            author=author,
+            tenant_id=eff_scope.tenant_id,
+            tx_prefix="tx_concept_batch",
+            single_description=f"Batch concept promotions ({len(promoted_concepts)} concepts)",
+            max_batch=250,
+        )
+        if committed_txs and all(tx.status == TransactionStatus.COMMITTED for tx in committed_txs):
+            last_id = committed_txs[-1].id
             for concept in promoted_concepts:
                 concept.transition_to(
                     ConceptLifecycle.CANONICAL,
@@ -527,21 +599,18 @@ class HCIRCommitter:
 
         return self._tx_manager.commit(tx)
 
-    def commit_fuzzy_assertions(
+    def build_fuzzy_assertion_operations(
         self,
         assertions: Sequence[FuzzyAssertion],
         *,
         posterior_by_assertion: Mapping[str, float] | None = None,
         adaptive_ops: Sequence[TransactionOperation] = (),
         scope: Scope | None = None,
-        author: str = "SGE_FuzzyCommitter",
-    ) -> list[HCIRTransaction]:
-        """Persist FuzzyAssertions and AdaptiveMembership ops without collapsing epistemic beliefs."""
+    ) -> list[TransactionOperation]:
+        """Build deduplicated node and edge operations for FuzzyAssertions and adaptive models."""
         if not assertions and not adaptive_ops:
             return []
-
         eff_scope = self._effective_scope(scope)
-        tenant_id = eff_scope.tenant_id
         ws = self._tx_manager.workspace
         node_ops: list[TransactionOperation] = []
         edge_ops: list[TransactionOperation] = []
@@ -561,8 +630,10 @@ class HCIRCommitter:
             if ws is not None:
                 existing_node = ws.graph.get_node(subj_id)
                 if isinstance(existing_node, PhysicalEntityNode):
+                    prev_fm = existing_node.properties.get("fuzzy_memberships")
+                    if self._fuzzy_memberships_unchanged(prev_fm, memb_map):
+                        continue
                     merged_props = dict(existing_node.properties)
-                    prev_fm = merged_props.get("fuzzy_memberships")
                     combined_fm = dict(prev_fm) if isinstance(prev_fm, Mapping) else {}
                     combined_fm.update(memb_map)
                     merged_props["fuzzy_memberships"] = combined_fm
@@ -648,32 +719,121 @@ class HCIRCommitter:
                 )
             )
 
-        operations: list[TransactionOperation] = list(adaptive_ops) + node_ops + edge_ops
+        return list(adaptive_ops) + node_ops + edge_ops
 
-        if not operations:
+    def commit_fuzzy_assertions(
+        self,
+        assertions: Sequence[FuzzyAssertion],
+        *,
+        posterior_by_assertion: Mapping[str, float] | None = None,
+        adaptive_ops: Sequence[TransactionOperation] = (),
+        scope: Scope | None = None,
+        author: str = "SGE_FuzzyCommitter",
+    ) -> list[HCIRTransaction]:
+        """Persist FuzzyAssertions and AdaptiveMembership ops without collapsing epistemic beliefs."""
+        if not assertions and not adaptive_ops:
             return []
+        eff_scope = self._effective_scope(scope)
+        operations = self.build_fuzzy_assertion_operations(
+            assertions,
+            posterior_by_assertion=posterior_by_assertion,
+            adaptive_ops=adaptive_ops,
+            scope=eff_scope,
+        )
+        return self._commit_operations_in_batches(
+            operations,
+            author=author,
+            tenant_id=eff_scope.tenant_id,
+            tx_prefix="tx_fuzzy_batch",
+            single_description=f"Fuzzy grounding assertions batch ({len(assertions)} assertions)",
+            max_batch=200,
+        )
 
-        committed_txs: list[HCIRTransaction] = []
-        max_batch = 200
-        for i in range(0, len(operations), max_batch):
-            batch_ops = operations[i : i + max_batch]
-            tx_id = (
-                "tx_fuzzy_batch_"
-                + hashlib.blake2b(
-                    f"{len(batch_ops)}:{time.time()}:{i}".encode(), digest_size=8
-                ).hexdigest()
-            )
-            tx = HCIRTransaction(
-                id=tx_id,
-                author=author,
-                tenant_id=tenant_id,
-                operations=batch_ops,
-                metadata={
-                    "description": f"Fuzzy grounding assertions batch ({len(assertions)} assertions)"
-                },
-            )
-            committed_txs.append(self._tx_manager.commit(tx))
-        return committed_txs
+    def commit_perception_batch(
+        self,
+        *,
+        decisions: Sequence[tuple[GroundingDecision, GroundingClaim, BeliefState | None]] = (),
+        fuzzy_assertions: Sequence[FuzzyAssertion] = (),
+        concept_promotions: Sequence[tuple[ConceptPromotionProposal, GroundedConcept]] = (),
+        posterior_by_assertion: Mapping[str, float] | None = None,
+        adaptive_ops: Sequence[TransactionOperation] = (),
+        scope: Scope | None = None,
+        author: str = "SGE_PerceptionBatch",
+    ) -> tuple[list[HCIRTransaction], list[GroundedConcept]]:
+        """Coalesce claim decisions, fuzzy assertions, and concept promotions into one commit."""
+        eff_scope = self._effective_scope(scope)
+        dec_ops, _ = self.build_decision_operations(decisions, scope=eff_scope)
+        promo_ops, promoted_concepts = self.build_concept_promotion_operations(
+            concept_promotions, scope=eff_scope
+        )
+        fuzzy_ops = self.build_fuzzy_assertion_operations(
+            fuzzy_assertions,
+            posterior_by_assertion=posterior_by_assertion,
+            adaptive_ops=adaptive_ops,
+            scope=eff_scope,
+        )
+
+        # Merge operations with node ops ordered before edge ops and last-write-wins enrichment.
+        node_map: dict[str, TransactionOperation] = {}
+        edge_map: dict[str, TransactionOperation] = {}
+        other_ops: list[TransactionOperation] = []
+        for op in (*dec_ops, *promo_ops, *fuzzy_ops):
+            if op.op == TransactionOp.UPSERT_NODE and op.node_id is not None:
+                node_map[op.node_id] = op
+            elif op.op == TransactionOp.UPSERT_EDGE and op.edge_id is not None:
+                edge_map[op.edge_id] = op
+            else:
+                other_ops.append(op)
+
+        operations = [*other_ops, *node_map.values(), *edge_map.values()]
+        if not operations:
+            return [], []
+
+        committed_txs = self._commit_operations_in_batches(
+            operations,
+            author=author,
+            tenant_id=eff_scope.tenant_id,
+            tx_prefix="tx_sge_step",
+            single_description=(
+                f"Coalesced SGE step ({len(decisions)} claims, {len(fuzzy_assertions)} fuzzy, "
+                f"{len(concept_promotions)} promotions)"
+            ),
+            max_batch=250,
+        )
+        if (
+            promoted_concepts
+            and committed_txs
+            and all(tx.status == TransactionStatus.COMMITTED for tx in committed_txs)
+        ):
+            last_id = committed_txs[-1].id
+            for concept in promoted_concepts:
+                concept.transition_to(
+                    ConceptLifecycle.CANONICAL,
+                    reason=f"Committed to CognitiveGraph via batch tx {last_id}",
+                )
+        return committed_txs, promoted_concepts
+
+    @staticmethod
+    def _fuzzy_memberships_unchanged(
+        prev_fm: object,
+        memb_map: Mapping[str, Mapping[str, object]],
+    ) -> bool:
+        """Return True when all incoming entity fuzzy memberships match stored values."""
+        if not isinstance(prev_fm, Mapping):
+            return False
+        for sem, fa_dict in memb_map.items():
+            prev_entry = prev_fm.get(sem)
+            if not isinstance(prev_entry, Mapping):
+                return False
+            if prev_entry.get("model_version") != fa_dict.get("model_version"):
+                return False
+            prev_deg = prev_entry.get("degree", 0.0)
+            new_deg = fa_dict.get("degree", 0.0)
+            if not isinstance(prev_deg, (int, float)) or not isinstance(new_deg, (int, float)):
+                return False
+            if abs(float(prev_deg) - float(new_deg)) >= 0.05:
+                return False
+        return True
 
     @staticmethod
     def _map_predicate_to_edge_type(
