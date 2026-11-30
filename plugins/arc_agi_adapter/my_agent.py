@@ -798,10 +798,16 @@ class MyAgent(Agent):
                 interior_unchanged = grid_state_digest(
                     self._grid_before_action
                 ) == grid_state_digest(grid)
-                self._actuation_rejected = _eff.kind in (
-                    EffectKind.ENV_REJECTED,
-                    EffectKind.UNCHANGED,
-                ) or (self._last_decided_action == 6 and interior_unchanged)
+                diff_px = int(np.sum(grid != self._grid_before_action))
+                self._actuation_rejected = (
+                    _eff.kind
+                    in (
+                        EffectKind.ENV_REJECTED,
+                        EffectKind.UNCHANGED,
+                    )
+                    or (self._last_decided_action == 6 and interior_unchanged)
+                    or (interior_unchanged and diff_px <= 6)
+                )
 
             is_win = bool(
                 getattr(latest_frame, "is_win", False)

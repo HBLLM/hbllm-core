@@ -2371,6 +2371,19 @@ class UniversalSymbolicPlanner:
         ]
         global_attempts = sum(rec.attempts for rec in matching_recs)
         global_mutations = sum(rec.mutation_count + rec.success_count for rec in matching_recs)
+        aid_inert_penalty = 0.0
+        aid_globally_inert = False
+        if pkey and len(observation.resolved_action_ids()) > 1:
+            aid_recs = [
+                rec
+                for (_, rec_aid, _), rec in self.experience_ledger.items()
+                if rec_aid == action_id
+            ]
+            aid_attempts = sum(rec.attempts for rec in aid_recs)
+            aid_mutations = sum(rec.mutation_count + rec.success_count for rec in aid_recs)
+            if aid_attempts >= 6 and aid_mutations == 0:
+                aid_globally_inert = True
+                aid_inert_penalty = 1.25
         adj_feats = {
             int(v)
             for k, v in observation.facts.items()
@@ -2453,9 +2466,10 @@ class UniversalSymbolicPlanner:
             0.65 * progress_weight * bias
             + 0.35 * ig_bits
             + mem_prior
-            + first_try_bonus
+            + (0.0 if aid_globally_inert else first_try_bonus)
             + lifted_bonus
             - inert_penalty
+            - aid_inert_penalty
             - recency_penalty
         )
 
@@ -2542,23 +2556,51 @@ class UniversalSymbolicPlanner:
             and not self._is_memory_blocked(observation.facts, aid)
             and not self._is_fatal_step(observation, aid, prm)
         ]
+        stalled_param_aid: str | int | None = None
+        fallback_untried: PlannedExecution | None = None
         if untried:
             untried.sort(key=lambda item: (-round(item[0], 6), item[1]))
-            _, _, best_aid, best_prm = untried[0]
+            best_score, _, best_aid, best_prm = untried[0]
+            multi_action = len(observation.resolved_action_ids()) > 1
+            recent_noop_param = bool(
+                multi_action
+                and best_prm is not None
+                and len(self.episode_trajectory) >= 4
+                and all(
+                    t[1] == best_aid and t[2] != "" and t[4] == 0
+                    for t in self.episode_trajectory[-4:]
+                )
+            )
             step = PlannedStep(action_id=best_aid, params=best_prm, rule_id="explore_untried")
             stream = compile_symbolic_plan_to_stream([step], goal_id="epistemic_discovery")
-            return PlannedExecution(
+            cand_exec = PlannedExecution(
                 steps=[step],
                 goal_id="epistemic_discovery",
                 instruction_stream=stream,
                 branch="epistemic_untried",
                 confidence=0.6,
             )
+            if multi_action and best_prm is not None and (recent_noop_param or best_score < -0.5):
+                stalled_param_aid = best_aid
+                fallback_untried = cand_exec
+            else:
+                return cand_exec
 
         if not self.transition_graph:
-            return None
+            return fallback_untried
         cand_map = {(aid, canonical_param_key(prm)): (aid, prm) for aid, prm in candidates}
-        cand_count = max(1, len(cand_map))
+        active_cand_count = max(
+            1,
+            sum(
+                1
+                for (aid_c, _), (_, prm_c) in cand_map.items()
+                if not (
+                    stalled_param_aid is not None
+                    and aid_c == stalled_param_aid
+                    and prm_c is not None
+                )
+            ),
+        )
         queue: deque[tuple[bytes, list[PlannedStep]]] = deque([(start_sig, [])])
         visited: set[bytes] = {start_sig}
         progress_w = max(0.0, 1.0 - self.conflict_level)
@@ -2567,7 +2609,20 @@ class UniversalSymbolicPlanner:
             if len(path) >= 12:
                 continue
             out_edges = self.transition_graph.get(sig, {})
-            if sig != start_sig and len(out_edges) < cand_count and path:
+            has_unexplored = (
+                any(
+                    (aid_c, pk_c) not in out_edges
+                    and not (
+                        stalled_param_aid is not None
+                        and aid_c == stalled_param_aid
+                        and prm_c is not None
+                    )
+                    for (aid_c, pk_c), (_, prm_c) in cand_map.items()
+                )
+                if stalled_param_aid is not None
+                else len(out_edges) < active_cand_count
+            )
+            if sig != start_sig and has_unexplored and path:
                 first = path[0]
                 if not self.is_prefix_failed(start_sig, first.action_id, first.params):
                     stream = compile_symbolic_plan_to_stream(path, goal_id="frontier_discovery")
@@ -2600,7 +2655,7 @@ class UniversalSymbolicPlanner:
                         [*path, PlannedStep(action_id=aid, params=prm, rule_id="frontier_hop")],
                     )
                 )
-        return None
+        return fallback_untried
 
     def _build_stream_execution(
         self,

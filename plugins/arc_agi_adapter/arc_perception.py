@@ -349,23 +349,23 @@ class ARCPerceptionAdapter:
         pts_new = np.argwhere(fg_now)
         pts_old = np.argwhere(fg_old)
         # Only track pure sprite translation when one compact blob moved axially
-        if 4 <= len(pts_new) <= 80 and 4 <= len(pts_old) <= 80:
-            span_new = max(
-                int(pts_new[:, 0].max() - pts_new[:, 0].min()),
-                int(pts_new[:, 1].max() - pts_new[:, 1].min()),
-            )
-            span_old = max(
-                int(pts_old[:, 0].max() - pts_old[:, 0].min()),
-                int(pts_old[:, 1].max() - pts_old[:, 1].min()),
-            )
-            if span_new <= 12 and span_old <= 12:
+        n_new, n_old = len(pts_new), len(pts_old)
+        if 4 <= n_new <= 200 and 4 <= n_old <= 200 and max(n_new, n_old) <= 2.5 * min(n_new, n_old):
+            span_new_h = int(pts_new[:, 0].max() - pts_new[:, 0].min())
+            span_new_w = int(pts_new[:, 1].max() - pts_new[:, 1].min())
+            span_old_h = int(pts_old[:, 0].max() - pts_old[:, 0].min())
+            span_old_w = int(pts_old[:, 1].max() - pts_old[:, 1].min())
+            span_new = max(span_new_h, span_new_w)
+            span_old = max(span_old_h, span_old_w)
+            min_dim_ok = min(span_new_h, span_new_w) <= 24 and min(span_old_h, span_old_w) <= 24
+            if span_new <= 36 and span_old <= 36 and min_dim_ok:
                 nr = int(round(float(pts_new[:, 0].mean())))
                 nc = int(round(float(pts_new[:, 1].mean())))
                 or_ = int(round(float(pts_old[:, 0].mean())))
                 oc = int(round(float(pts_old[:, 1].mean())))
                 dr, dc = nr - or_, nc - oc
                 step_span = max(abs(dr), abs(dc))
-                if 2 <= step_span <= 16 and (dr == 0 or dc == 0):
+                if 2 <= step_span <= 32 and (dr == 0 or dc == 0):
                     self._observed_stride[context_id] = step_span
                     self._mover_pos_px[context_id] = (nr, nc)
                     vals_m, cnts_m = np.unique(arr[fg_now], return_counts=True)
@@ -724,6 +724,7 @@ class ARCPerceptionAdapter:
                     step_g = max(3, min(H, W) // 10)
                     fg_lat: list[tuple[int, int]] = []
                     bg_lat: list[tuple[int, int]] = []
+                    bg_miss_cap = 2 if has_directional else 3
                     for gy in range(max(3, step_g), H - 3, step_g):
                         for gx in range(max(3, step_g), W - 3, step_g):
                             pt = (int(gx), int(gy))
@@ -731,7 +732,9 @@ class ARCPerceptionAdapter:
                                 continue
                             px_val = int(arr[gy, gx])
                             if px_val == bg or (has_wall and px_val == wall_val):
-                                if miss_counts.get(px_val, 0) < 3:
+                                if miss_counts.get(px_val, 0) < bg_miss_cap and not (
+                                    has_directional and seen_pts
+                                ):
                                     bg_lat.append(pt)
                             elif miss_counts.get(px_val, 0) < 3:
                                 fg_lat.insert(0, pt)
