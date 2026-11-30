@@ -160,6 +160,18 @@ rules:
         saccade_visit_step: 8.0
 
 skills:
+  - id: prior_query_cause
+    skill_name: upstream_causal_evidence
+    bytecode_stream:
+      author: core_priors
+      instructions:
+        - opcode: QUERY
+          params:
+            edge_projection: incoming
+            anchors: "$r0"
+            match_relation: causes
+            exclude_type: contradicts
+            limit: 1
   - id: prior_skill_count_entities
     skill_name: innate_count_entities
     description: Count connected entities and measure background distribution via Layer-0 ALU.

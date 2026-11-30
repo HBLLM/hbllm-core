@@ -912,6 +912,12 @@ async def lifespan(app: FastAPI) -> Any:
     yield
 
     # Cleanup
+    _cog_registry = _state.get("cognitive_registry")
+    if _cog_registry is not None:
+        try:
+            _cog_registry.close_all()
+        except Exception as exc:
+            logger.warning("Cognitive registry close_all failed: %s", exc)
     if "vector_store" in _state:
         _state["vector_store"].close()
     if "usage_tracker" in _state:
@@ -1487,14 +1493,17 @@ async def _try_pure_hcir_chat(
             hcir_result = await registry.process_dialogue(tenant_id, text, session_id=session_id)
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
+        if str(getattr(hcir_result, "error_type", "") or "") == "persistence_failed":
+            raise HTTPException(status_code=503, detail="persistence_unavailable")
         if hcir_ok and hcir_text:
             conf = float(getattr(hcir_result, "confidence", 1.0) or 1.0)
             return hcir_text, conf
         logger.debug(
-            "HCIR fallback to brain pipeline: %s — %s",
+            "HCIR fallback to brain pipeline: %s",
             getattr(hcir_result, "error_type", type(hcir_result).__name__),
-            text[:80],
         )
+    except HTTPException:
+        raise
     except Exception:
         fallbacks = registry.record_fallback()
         logger.warning(

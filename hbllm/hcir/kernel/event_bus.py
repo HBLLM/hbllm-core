@@ -53,6 +53,9 @@ class KernelEventType(StrEnum):
     TRANSACTION_COMMITTED = "transaction.committed"
     TRANSACTION_REJECTED = "transaction.rejected"
 
+    # Storage maintenance
+    STORE_COMPACTION_FAILED = "store.compaction_failed"
+
     # Capability lifecycle
     CAPABILITY_REGISTERED = "capability.registered"
     CAPABILITY_BOUND = "capability.bound"

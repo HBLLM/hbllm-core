@@ -8,6 +8,7 @@ this container through the ABI ``execute()`` contract.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -105,6 +106,61 @@ class DefaultMotorExecutor:
         }
 
 
+class _ServiceExtensions(MutableMapping[str, Any]):
+    """Expose typed services under their historical extension names."""
+
+    aliases = (
+        "reasoning_runtime",
+        "neuromodulation",
+        "lexicon_acquisition",
+        "epistemic_curiosity",
+        "ontology_store",
+        "command_dispatcher",
+        "language_runtime",
+        "autonomy_metrics",
+    )
+
+    def __init__(self, services: KernelServices, entries: MutableMapping[str, Any]) -> None:
+        self.services = services
+        self.extra: dict[str, Any] = {}
+        for key, value in entries.items():
+            if key not in self.aliases or getattr(services, key) is None:
+                self[key] = value
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.aliases:
+            value = getattr(self.services, key)
+            if value is None:
+                raise KeyError(key)
+            return value
+        return self.extra[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key in self.aliases:
+            setattr(self.services, key, value)
+        else:
+            self.extra[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        if key in self.aliases:
+            self[key]
+            setattr(self.services, key, None)
+        else:
+            del self.extra[key]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self.extra
+        yield from (key for key in self.aliases if getattr(self.services, key) is not None)
+
+    def __len__(self) -> int:
+        return len(self.extra) + sum(
+            getattr(self.services, key) is not None for key in self.aliases
+        )
+
+    def copy(self) -> dict[str, Any]:
+        return dict(self)
+
+
 @dataclass
 class KernelServices:
     """Dependency container for all kernel services.
@@ -161,11 +217,12 @@ class KernelServices:
     lexicon_acquisition: Any | None = None
 
     # Extension point for future services
-    extensions: dict[str, Any] = field(default_factory=dict)
+    extensions: MutableMapping[str, Any] = field(default_factory=dict)
     require_verified: bool = False
     allow_unverified: bool = False
 
     def __post_init__(self) -> None:
+        self.extensions = _ServiceExtensions(self, self.extensions)
         if getattr(self.transaction_manager, "unverified", False):
             if self.require_verified or not self.allow_unverified:
                 raise AssertionError(
@@ -258,6 +315,14 @@ class KernelServices:
         pipeline = verification_pipeline or create_default_pipeline(
             constitutional_verifier=verifier
         )
+        from hbllm.hcir.kernel.verification import ScopeVerifier
+
+        for required_stage in (ScopeVerifier, ConstitutionalVerifier):
+            if not any(isinstance(stage, required_stage) for stage in pipeline):
+                raise ValueError(f"Kernel pipeline requires {required_stage.__name__}")
+        for stage in pipeline:
+            if isinstance(stage, (ScopeVerifier, ConstitutionalVerifier)):
+                stage.authority_registry = registry
         event_bus = KernelEventBus()
         tx_mgr = TransactionManager(workspace, verification_stages=pipeline, event_bus=event_bus)
         sandbox_mgr = CapabilitySandboxManager()

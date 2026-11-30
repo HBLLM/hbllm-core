@@ -318,9 +318,6 @@ class SQLiteEventStore(IEventStore):
                 self._batch_saved_state = None
         finally:
             self._batch_depth -= 1
-            if self._batch_depth == 0 and self._max_events is not None:
-                if self.event_count > self._max_events:
-                    self.compact(max_events=self._max_events)
 
     def append(self, event: GraphEvent) -> None:
         """Append an event with full-envelope hash chaining."""
@@ -358,12 +355,24 @@ class SQLiteEventStore(IEventStore):
             self._conn.commit()
         self._last_hash = content_hash
         self._sequence = max(self._sequence, event.sequence)
-        if (
-            self._batch_depth == 0
-            and self._max_events is not None
-            and self.event_count > self._max_events
-        ):
-            self.compact(max_events=self._max_events)
+
+    def maybe_compact(self) -> bool:
+        """Compact the event log when idle and over ``max_events``.
+
+        The SQLite commit inside :meth:`batch` is the single durable commit
+        point; compaction runs only after that commit completes.  Called by
+        the TransactionManager after a successful commit, and by hygiene
+        callers that previously relied on automatic compaction.
+
+        Returns True when a compaction ran.  Raises on failure — callers
+        decide how to handle it (a committed transaction stays committed).
+        """
+        if self._batch_depth != 0:
+            return False
+        if self._max_events is None or self.event_count <= self._max_events:
+            return False
+        self.compact(max_events=self._max_events)
+        return True
 
     def compact(
         self,

@@ -185,6 +185,17 @@ async def sys_query(
     ins: Instruction, workspace: HCIRWorkspaceState, services: KernelServices
 ) -> dict[str, Any]:
     """QUERY: retrieve nodes matching structural constraints."""
+    if "edge_projection" in ins.params:
+        from hbllm.hcir.edge_projection import project_endpoints
+
+        anchors = ins.params["anchors"]
+        matches = project_endpoints(
+            workspace.graph,
+            [anchors] if isinstance(anchors, str) else anchors,
+            ins.params,
+            workspace.tenant_id,
+        )
+        return {"matches": matches, "total": len(matches)}
     query = GraphQuery(
         node_type=HCIRNodeType(ins.params["node_type"]) if ins.params.get("node_type") else None,
         category=CognitiveCategory(ins.params["category"]) if ins.params.get("category") else None,

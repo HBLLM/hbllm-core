@@ -9,6 +9,7 @@ Connects Language SemanticFrames to HCIR cognitive operations:
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import Any
 
 from hbllm.hcir.graph import (
@@ -19,6 +20,7 @@ from hbllm.hcir.graph import (
     HCIRNodeType,
     PhysicalEntityNode,
 )
+from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
 from hbllm.hcir.language.core.semantic_frame import (
     GroundedSemanticFrame,
@@ -27,6 +29,18 @@ from hbllm.hcir.language.core.semantic_frame import (
 from hbllm.hcir.nodes import HCIREdgeType
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _standalone_cause_program() -> dict[str, Any]:
+    """Use the shipped program when a standalone gateway has no seed tier."""
+    from hbllm.hcir.seed.loader import load_core_priors_spec
+
+    return next(
+        s["bytecode_stream"]
+        for s in load_core_priors_spec()["skills"]
+        if s["id"] == "prior_query_cause"
+    )
 
 
 class HCIRGateway:
@@ -61,6 +75,38 @@ class HCIRGateway:
         self._ontology_store = ontology_store
         self._tiered_workspace = tiered_workspace
 
+    # ── Commit result checking ────────────────────────────────────────
+
+    @staticmethod
+    def _check_commit(tx: Any, *, persistent: bool) -> None:
+        """Surface durable-commit failures.
+
+        A persistent-tier REJECTED transaction (or one that raised) becomes
+        :class:`HCIRPersistenceError`; a working-memory-only rejection stays
+        non-fatal and is logged at warning.
+        """
+        if getattr(tx, "is_committed", False):
+            return
+        reason = getattr(tx, "rejection_reason", None) or "transaction rejected"
+        if persistent:
+            from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+            raise HCIRPersistenceError(str(getattr(tx, "id", "") or ""), str(reason))
+        logger.warning("HCIRGateway: working-tier commit rejected: %s", reason)
+
+    def _persistent_commit(self, p_ws: Any, ops: list[Any], *, grant: Any = None) -> Any:
+        """Commit to a persistent-tier workspace, raising ``HCIRPersistenceError`` on failure."""
+        from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+        try:
+            tx = p_ws.commit_operations(ops, author="hcir_language_gateway", grant=grant)
+        except HCIRPersistenceError:
+            raise
+        except Exception as exc:
+            raise HCIRPersistenceError("", f"persistent commit raised: {exc}") from exc
+        self._check_commit(tx, persistent=True)
+        return tx
+
     def _commit_node(self, node: EvidenceNode | GoalNode) -> None:
         from hbllm.hcir.transactions import TransactionOp, TransactionOperation
         from hbllm.hcir.types import Scope
@@ -70,17 +116,23 @@ class HCIRGateway:
         if getattr(getattr(node, "scope", None), "tenant_id", "default") != tenant_id:
             node_to_commit = node.model_copy(update={"scope": Scope(tenant_id=tenant_id)})
 
-        self._workspace.commit_operations(
-            [
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=node_to_commit.id,
-                    node_data=node_to_commit.model_dump(),
-                )
-            ],
-            author="hcir_language_gateway",
-            tenant_id=self._workspace.tenant_id,
-        )
+        try:
+            tx = self._workspace.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=node_to_commit.id,
+                        node_data=node_to_commit.model_dump(),
+                    )
+                ],
+                author="hcir_language_gateway",
+                tenant_id=self._workspace.tenant_id,
+            )
+        except Exception as exc:
+            from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+            raise HCIRPersistenceError("", f"evidence commit raised: {exc}") from exc
+        self._check_commit(tx, persistent=False)
 
     # ── Assertion: Language as Evidence ───────────────────────────────
 
@@ -154,17 +206,21 @@ class HCIRGateway:
                     target_dict.update(subject_ref.properties)
                 if object_ref and object_ref.properties:
                     target_dict.update(object_ref.properties)
-                self._workspace.commit_operations(
-                    [
-                        TransactionOperation(
-                            op=TransactionOp.UPSERT_NODE,
-                            node_id=ent_copy.id,
-                            node_data=ent_copy.model_dump(),
-                        )
-                    ],
-                    author="hcir_language_gateway",
-                    tenant_id=self._workspace.tenant_id,
-                )
+                try:
+                    tx = self._workspace.commit_operations(
+                        [
+                            TransactionOperation(
+                                op=TransactionOp.UPSERT_NODE,
+                                node_id=ent_copy.id,
+                                node_data=ent_copy.model_dump(),
+                            )
+                        ],
+                        author="hcir_language_gateway",
+                        tenant_id=self._workspace.tenant_id,
+                    )
+                except Exception as exc:
+                    raise HCIRPersistenceError("", f"entity update commit raised: {exc}") from exc
+                self._check_commit(tx, persistent=False)
 
         # Create spatial edge if both subject and object are grounded entities
         location_entity_id = grounded.grounded_entities.get(
@@ -186,17 +242,23 @@ class HCIRGateway:
                 # Check for duplicate edges
                 existing_edges = {e.id for e in self._graph.edges_from(target_entity_id)}
                 if edge.id not in existing_edges:
-                    self._workspace.commit_operations(
-                        [
-                            TransactionOperation(
-                                op=TransactionOp.UPSERT_EDGE,
-                                edge_id=edge.id,
-                                edge_data=edge.model_dump(),
-                            )
-                        ],
-                        author="hcir_language_gateway",
-                        tenant_id=self._workspace.tenant_id,
-                    )
+                    try:
+                        tx = self._workspace.commit_operations(
+                            [
+                                TransactionOperation(
+                                    op=TransactionOp.UPSERT_EDGE,
+                                    edge_id=edge.id,
+                                    edge_data=edge.model_dump(),
+                                )
+                            ],
+                            author="hcir_language_gateway",
+                            tenant_id=self._workspace.tenant_id,
+                        )
+                    except Exception as exc:
+                        raise HCIRPersistenceError(
+                            "", f"spatial edge commit raised: {exc}"
+                        ) from exc
+                    self._check_commit(tx, persistent=False)
                     logger.debug(
                         "HCIRGateway: Created %s edge %s → %s",
                         edge_type.value,
@@ -349,11 +411,7 @@ class HCIRGateway:
                                     )
                                 )
                             if retract_ops:
-                                p_ws.commit_operations(
-                                    retract_ops,
-                                    author="hcir_language_gateway",
-                                    grant=grant,
-                                )
+                                self._persistent_commit(p_ws, retract_ops, grant=grant)
 
                         from hbllm.hcir.language.reading_curriculum import (
                             ExtractedProposition,
@@ -396,13 +454,21 @@ class HCIRGateway:
                                 )
                             )
 
-                        commit_propositions(
-                            props_to_commit,
-                            p_ws,
-                            ontology_store=self._ontology_store,
-                            grant=grant,
-                            author="hcir_language_gateway",
-                        )
+                        try:
+                            commit_propositions(
+                                props_to_commit,
+                                p_ws,
+                                ontology_store=self._ontology_store,
+                                grant=grant,
+                                author="hcir_language_gateway",
+                                strict=True,
+                            )
+                        except HCIRPersistenceError:
+                            raise
+                        except Exception as exc:
+                            raise HCIRPersistenceError(
+                                "", f"proposition commit failed: {exc}"
+                            ) from exc
                     else:
                         from hbllm.hcir.graph import BeliefNode, ConceptNode, HCIREdge
                         from hbllm.hcir.nodes import HCIREdgeType
@@ -508,7 +574,9 @@ class HCIRGateway:
                             )
                         )
 
-                        p_ws.commit_operations(tx_ops, author="hcir_language_gateway", grant=grant)
+                        self._persistent_commit(p_ws, tx_ops, grant=grant)
+            except HCIRPersistenceError:
+                raise
             except Exception as exc:
                 logger.debug("HCIRGateway: conceptual proposition commit skipped: %s", exc)
 
@@ -706,77 +774,6 @@ class HCIRGateway:
                 target_subject=subject_name,
                 is_known=False,
             )
-
-        # 3. Verification / Yes-No Query ("Is the ball on the table?")
-        elif frame.query_target == "verification":
-            object_role = (
-                ThematicRole.LOCATION
-                if ThematicRole.LOCATION in grounded.grounded_entities
-                else ThematicRole.PATIENT
-            )
-            object_id = grounded.grounded_entities.get(object_role)
-            object_ref = frame.get_role(object_role)
-            expected_object_name = object_ref.concept_name if object_ref else ""
-
-            # Check if matching edge exists
-            is_connected = False
-            matched_deg: float | None = None
-            matched_post = 0.96
-            for edge in self._graph.edges_from(entity_id):
-                eprops = edge.properties if isinstance(edge.properties, dict) else {}
-                has_deg = isinstance(eprops.get("semantic_degree"), (int, float))
-                epost = (
-                    float(eprops["posterior_belief"])
-                    if isinstance(eprops.get("posterior_belief"), (int, float))
-                    else 0.96
-                )
-                if object_id and object_id in edge.targets:
-                    is_connected = True
-                    matched_deg = float(eprops["semantic_degree"]) if has_deg else None
-                    matched_post = epost
-                    break
-                for target_id in edge.targets:
-                    target_node = self._graph.get_node(target_id)
-                    if (
-                        isinstance(target_node, PhysicalEntityNode)
-                        and target_node.entity_type == expected_object_name
-                    ):
-                        is_connected = True
-                        matched_deg = float(eprops["semantic_degree"]) if has_deg else None
-                        matched_post = epost
-                        break
-                if is_connected:
-                    break
-
-            # Also check properties
-            if not is_connected and expected_object_name:
-                if str(ent_props.get("location", "")).lower() == expected_object_name.lower():
-                    is_connected = True
-
-            if is_connected:
-                return CognitiveEpistemicState(
-                    target_predicate=frame.predicate or "located_on",
-                    target_subject=subject_name,
-                    target_object=expected_object_name,
-                    confidence=matched_post,
-                    uncertainty=max(0.0, 1.0 - matched_post),
-                    support_count=3,
-                    is_known=True,
-                    raw_belief_value=True,
-                    semantic_degree=matched_deg,
-                )
-            else:
-                return CognitiveEpistemicState(
-                    target_predicate=frame.predicate or "located_on",
-                    target_subject=subject_name,
-                    target_object=expected_object_name,
-                    confidence=0.92,
-                    uncertainty=0.08,
-                    support_count=2,
-                    contradiction_count=0,
-                    is_known=True,
-                    raw_belief_value=False,
-                )
 
         # ── General fallback: consult epistemic priors before giving up ──
         prior = self._lookup_epistemic_prior(subject_name)
@@ -1316,21 +1313,26 @@ class HCIRGateway:
         graphs = [g for g in (p_graph, self._graph) if g is not None]
         pat_ids = self._find_concept_ids(patient_name)
 
-        cause_found: str | None = None
-        for g in graphs:
-            for pid in pat_ids:
-                for edge in g.edges_to(pid):
-                    if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
-                        continue
-                    rel = str(edge.properties.get("relation", "")).lower()
-                    etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
-                    if etype == "causes" or rel == "causes":
-                        if edge.sources:
-                            cause_found = self._label_for_node_id(g, edge.sources[0])
-                            break
-                if cause_found:
-                    break
-            if cause_found:
+        from hbllm.hcir.bytecode import InstructionStream, Opcode
+        from hbllm.hcir.edge_projection import project_endpoints
+
+        brain = getattr(self._tiered_workspace, "brain", None)
+        skill = brain.graph.get_node("prior_query_cause") if brain is not None else None
+        program = InstructionStream.model_validate(
+            skill.bytecode_stream if skill is not None else _standalone_cause_program()
+        )
+        if len(program.instructions) != 1 or program.instructions[0].opcode != Opcode.QUERY:
+            raise ValueError("A synchronous graph projection requires a single QUERY instruction")
+        from hbllm.hcir.registers import RegisterFile, resolve_operands
+
+        params = resolve_operands(
+            program.instructions[0].params, RegisterFile({"$r0": sorted(pat_ids)})
+        )
+        cause_found = None
+        for graph in graphs:
+            matches = project_endpoints(graph, params["anchors"], params, self._workspace.tenant_id)
+            if matches:
+                cause_found = self._label_for_node_id(graph, matches[0])
                 break
 
         if cause_found:

@@ -377,37 +377,32 @@ class TransactionManager:
 
         transaction.status = TransactionStatus.VALIDATED
 
-        # Apply operations atomically: on any failure, revert the partial effects.
+        # Apply operations atomically inside ONE store batch: the SQLite
+        # commit on ``with`` exit is the single durable commit point.  Any
+        # failure — apply, snapshot, event recording, or the commit itself —
+        # reverts the live mutation and marks the transaction REJECTED.
         event_store = getattr(self._workspace, "_event_store", None)
         batch_fn = getattr(event_store, "batch", None)
         batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
         undo_entries: list[dict[str, Any]] | None = None
+        snap: Any = None
         try:
             with batch_cm:
                 undo_entries = self._apply_operations(transaction)
-                transaction.status = TransactionStatus.COMMITTED
-                try:
-                    snap = self._workspace.create_snapshot()
-                    self._tx_versions[transaction.id] = snap.version
-                    self._workspace.snapshot_manager.record_kernel_event(
-                        EventType.TRANSACTION_COMMITTED,
-                        {
-                            "tx_id": transaction.id,
-                            "author": transaction.author,
-                            "op_count": transaction.operation_count,
-                        },
-                    )
-                    self._record_committed(transaction, undo_entries)
-                except Exception:
-                    # Post-apply failure: revert applied ops and purge any
-                    # partially recorded commit state for full atomicity.
-                    self._revert_in_flight(undo_entries)
-                    self._undo_logs.pop(transaction.id, None)
-                    self._tx_versions.pop(transaction.id, None)
-                    if transaction in self._committed_log:
-                        self._committed_log.remove(transaction)
-                    raise
+                snap = self._workspace.create_snapshot()
+                self._workspace.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_COMMITTED,
+                    {
+                        "tx_id": transaction.id,
+                        "author": transaction.author,
+                        "op_count": transaction.operation_count,
+                    },
+                )
         except Exception as exc:
+            if undo_entries:
+                self._revert_in_flight(undo_entries)
+            self._undo_logs.pop(transaction.id, None)
+            self._tx_versions.pop(transaction.id, None)
             transaction.status = TransactionStatus.REJECTED
             transaction.annotations.append(
                 TransactionAnnotation(
@@ -424,6 +419,11 @@ class TransactionManager:
             logger.error("Transaction %s apply failed, reverted: %s", transaction.id, exc)
             return transaction
 
+        # The durable commit succeeded — only now record the commit.
+        self._tx_versions[transaction.id] = snap.version
+        transaction.status = TransactionStatus.COMMITTED
+        self._record_committed(transaction, undo_entries or [])
+
         self._publish(
             KernelEventType.TRANSACTION_COMMITTED,
             {
@@ -433,6 +433,35 @@ class TransactionManager:
                 "version": snap.version,
             },
         )
+
+        # Post-commit maintenance: a compaction failure must NEVER roll the
+        # committed transaction back — annotate, log, and publish instead.
+        maybe_compact = getattr(event_store, "maybe_compact", None)
+        if callable(maybe_compact):
+            try:
+                maybe_compact()
+            except Exception as exc:
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="TransactionManager",
+                        assertion=f"Event-store compaction failed after commit: {exc}",
+                        severity="warning",
+                    )
+                )
+                self._publish(
+                    KernelEventType.STORE_COMPACTION_FAILED,
+                    {
+                        "tx_id": transaction.id,
+                        "author": transaction.author,
+                        "reason": str(exc),
+                    },
+                )
+                logger.error(
+                    "Event-store compaction failed after commit of %s: %s",
+                    transaction.id,
+                    exc,
+                )
+
         logger.debug(
             "Transaction %s committed (%d ops)", transaction.id, transaction.operation_count
         )
@@ -940,10 +969,9 @@ class TransactionManager:
             target_id = raw_data.get("id") or op.node_id
             existing = ws.get_node(target_id) if target_id else None
             node = self._deserialize_node(raw_data)
-            if op.op == TransactionOp.ADD_NODE:
-                ws._add_node(node, author=author)
-            else:
-                ws._upsert_node(node, author=author)
+            # Capture the undo entry BEFORE the mutation: ``ws._add_node``
+            # mutates the live graph first and records the durable event
+            # second, so a mid-op failure must still be revertible.
             undo_entries.append(
                 {
                     "op": op.op,
@@ -951,6 +979,10 @@ class TransactionManager:
                     "previous_node": existing.model_dump() if existing else None,
                 }
             )
+            if op.op == TransactionOp.ADD_NODE:
+                ws._add_node(node, author=author)
+            else:
+                ws._upsert_node(node, author=author)
 
         elif op.op == TransactionOp.MODIFY_NODE:
             changes = op.changes or op.node_data
@@ -961,7 +993,6 @@ class TransactionManager:
                 updated_data = existing.model_dump()
                 updated_data.update(changes)
                 updated = type(existing).model_validate(updated_data)
-                ws._upsert_node(updated, author=author)
                 undo_entries.append(
                     {
                         "op": op.op,
@@ -969,6 +1000,7 @@ class TransactionManager:
                         "previous_node": existing.model_dump(),
                     }
                 )
+                ws._upsert_node(updated, author=author)
 
         elif op.op == TransactionOp.REMOVE_NODE:
             if op.node_id:
@@ -980,7 +1012,6 @@ class TransactionManager:
                         for e in [*ws.graph.edges_from(op.node_id), *ws.graph.edges_to(op.node_id)]
                     }
                     cascaded = [e.model_dump() for e in touched.values()]
-                ws._remove_node(op.node_id, author=author)
                 undo_entries.append(
                     {
                         "op": op.op,
@@ -989,14 +1020,15 @@ class TransactionManager:
                         "cascaded_edges": cascaded,
                     }
                 )
+                ws._remove_node(op.node_id, author=author)
 
         elif op.op == TransactionOp.ADD_EDGE:
             raw_edge = dict(op.edge_data or {})
             if "id" not in raw_edge and op.edge_id:
                 raw_edge["id"] = op.edge_id
             edge = HCIREdge.model_validate(raw_edge)
-            ws._add_edge(edge, author=author)
             undo_entries.append({"op": op.op, "edge_id": edge.id, "previous_edge": None})
+            ws._add_edge(edge, author=author)
 
         elif op.op == TransactionOp.UPSERT_EDGE:
             raw_edge = dict(op.edge_data or {})
@@ -1004,16 +1036,16 @@ class TransactionManager:
                 raw_edge["id"] = op.edge_id
             edge = HCIREdge.model_validate(raw_edge)
             prev_edge = self._edge_snapshot(edge.id)
-            ws._upsert_edge(edge, author=author)
             undo_entries.append({"op": op.op, "edge_id": edge.id, "previous_edge": prev_edge})
+            ws._upsert_edge(edge, author=author)
 
         elif op.op == TransactionOp.REMOVE_EDGE:
             if op.edge_id:
                 prev_edge = self._edge_snapshot(op.edge_id)
-                ws._remove_edge(op.edge_id, author=author)
                 undo_entries.append(
                     {"op": op.op, "edge_id": op.edge_id, "previous_edge": prev_edge}
                 )
+                ws._remove_edge(op.edge_id, author=author)
 
     @staticmethod
     def _deserialize_node(data: dict[str, Any]) -> HCIRNode:

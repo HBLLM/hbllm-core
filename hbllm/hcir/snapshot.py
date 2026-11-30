@@ -139,6 +139,17 @@ class SnapshotManager:
     def branches(self) -> dict[str, int]:
         return dict(self._branches)
 
+    def _maybe_compact(self) -> None:
+        """Compact the event log when it is idle and over budget.
+
+        Auto-compaction no longer runs inside ``SQLiteEventStore.append``; the
+        snapshot manager is the non-transactional caller responsible for
+        keeping the log bounded for direct ``record_*`` paths.
+        """
+        maybe_compact = getattr(self._event_store, "maybe_compact", None)
+        if callable(maybe_compact):
+            maybe_compact()
+
     def record_node_added(self, node: HCIRNode, author: str = "system") -> None:
         """Record a node addition event."""
         seq = self._event_store.latest_sequence() + 1
@@ -155,6 +166,7 @@ class SnapshotManager:
                 },
             )
         )
+        self._maybe_compact()
 
     def record_node_modified(
         self,
@@ -182,6 +194,7 @@ class SnapshotManager:
                 data=data,
             )
         )
+        self._maybe_compact()
 
     def record_node_removed(self, node_id: str, author: str = "system") -> None:
         """Record a node removal event."""
@@ -195,6 +208,7 @@ class SnapshotManager:
                 data={"node_id": node_id},
             )
         )
+        self._maybe_compact()
 
     def record_edge_added(self, edge: HCIREdge, author: str = "system") -> None:
         """Record an edge addition event."""
@@ -208,6 +222,7 @@ class SnapshotManager:
                 data={"edge_id": edge.id, "edge_data": edge.model_dump()},
             )
         )
+        self._maybe_compact()
 
     def record_edge_removed(self, edge_id: str, author: str = "system") -> None:
         """Record an edge removal event."""
@@ -221,6 +236,7 @@ class SnapshotManager:
                 data={"edge_id": edge_id},
             )
         )
+        self._maybe_compact()
 
     def record_kernel_event(
         self, event_type: EventType, data: dict, author: str = "kernel"
@@ -236,6 +252,7 @@ class SnapshotManager:
                 data=data,
             )
         )
+        self._maybe_compact()
 
     def create_snapshot(self, graph: CognitiveGraph, branch: str = "main") -> Snapshot:
         """Create a snapshot bookmark at the current event log position."""

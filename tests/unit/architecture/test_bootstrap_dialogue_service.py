@@ -30,3 +30,15 @@ def test_bootstrap_concise_and_wires_typed_services() -> None:
     assert turn.is_success
     assert sys_obj.services.language_runtime is not None
     assert sys_obj.services.ontology_store is not None
+
+
+def test_extension_aliases_follow_replacement_in_either_direction() -> None:
+    services = build_cognitive_system(CognitiveSystemConfig(memory_dir=None)).services
+    replacement = object()
+    services.reasoning_runtime = replacement
+    assert services.extensions["reasoning_runtime"] is replacement
+    services.extensions["reasoning_runtime"] = object()
+    assert services.reasoning_runtime is services.extensions["reasoning_runtime"]
+    del services.extensions["reasoning_runtime"]
+    assert services.reasoning_runtime is None
+    assert "reasoning_runtime" not in services.extensions

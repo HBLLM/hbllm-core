@@ -1,7 +1,7 @@
 # HBLLM Core — Helm Values
 # Override these in values-staging.yaml or values-production.yaml
 
-replicaCount: 2
+replicaCount: 1
 
 image:
   repository: ghcr.io/hbllm/core
@@ -36,7 +36,7 @@ resources:
     memory: 4Gi
 
 autoscaling:
-  enabled: true
+  enabled: false
   minReplicas: 2
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
@@ -76,6 +76,7 @@ persistence:
   size: 10Gi
   storageClass: ""
   mountPath: /app/data
+  existingClaim: ""
 
 serviceAccount:
   create: true

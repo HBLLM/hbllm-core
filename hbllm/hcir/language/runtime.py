@@ -406,7 +406,22 @@ class MultilingualLanguageRuntime:
         # 3. HCIR Operations based on FrameType
         # A. ASSERTION -> Ingest as EvidenceNode
         if frame.frame_type == FrameType.ASSERTION:
-            evidence_node = self._gateway.process_assertion(grounded, speaker=speaker)
+            from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+            try:
+                evidence_node = self._gateway.process_assertion(grounded, speaker=speaker)
+            except HCIRPersistenceError as exc:
+                logger.error("Language assertion persistence failed: %s", exc)
+                return LanguageTurnResult(
+                    raw_input=text,
+                    language=language,
+                    semantic_frame=frame,
+                    grounded_frame=grounded,
+                    is_success=False,
+                    error_type=LanguageErrorType.PERSISTENCE_FAILED,
+                    error_detail=str(exc),
+                    response_text="I could not store that in memory right now.",
+                )
             from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
             from hbllm.hcir.language.core.semantic_frame import ThematicRole
 

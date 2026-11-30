@@ -1,7 +1,7 @@
 # HBLLM Core — Staging Values Override
 # Applied via: helm upgrade --values helm/hbllm/values-staging.yaml
 
-replicaCount: 2
+replicaCount: 1
 
 image:
   tag: "latest"  # CI auto-deploys SHA tag
@@ -30,7 +30,7 @@ resources:
     memory: 2Gi
 
 autoscaling:
-  enabled: true
+  enabled: false
   minReplicas: 2
   maxReplicas: 4
   targetCPUUtilizationPercentage: 75

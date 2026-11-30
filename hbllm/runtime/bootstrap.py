@@ -101,6 +101,7 @@ class CognitiveSystem:
     hydrated_count: int = 0
     innate_priors_count: int = 0
     dialogue_service: DialogueService = field(init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.dialogue_service = DialogueService(
@@ -134,6 +135,33 @@ class CognitiveSystem:
     def consolidated_skills_count(self) -> int:
         """Return total distinct consolidated skills stored across TieredWorkspace and engine."""
         return count_consolidated_skills(self)
+
+    def close(self) -> None:
+        """Release OS resources held by this system (idempotent).
+
+        Closes the persistent ``SQLiteEventStore`` and the per-system
+        ``LexicalOntologyStore`` connection.  A fresh system built on the
+        same ``memory_dir`` afterwards reopens cleanly.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        store = getattr(getattr(self.tiered_workspace, "persistent", None), "event_store", None)
+        close_fn = getattr(store, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.warning("CognitiveSystem.close: persistent store close failed: %s", exc)
+        ont = getattr(self.services, "ontology_store", None) or self.services.extensions.get(
+            "ontology_store"
+        )
+        ont_close = getattr(ont, "close", None)
+        if callable(ont_close):
+            try:
+                ont_close()
+            except Exception as exc:
+                logger.warning("CognitiveSystem.close: ontology store close failed: %s", exc)
 
 
 def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> CognitiveSystem:
@@ -182,10 +210,12 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     authority_registry = CommitAuthorityRegistry()
     verifier = ConstitutionalVerifier(authority_registry=authority_registry)
     default_scope = Scope(tenant_id=cfg.tenant_id) if cfg.tenant_id else None
-    pipeline = cfg.custom_verification_stages or create_default_pipeline(
+    pipeline = create_default_pipeline(
         default_scope=default_scope,
         constitutional_verifier=verifier,
     )
+
+    pipeline.extend(cfg.custom_verification_stages or ())
 
     # 3. Provision kernel services container (Single composition root)
     services = KernelServices.create_default(
@@ -278,9 +308,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     services.neuromodulation = neuromod
     services.lexicon_acquisition = lex_acq
     services.extensions["enable_fuzzy_reasoning"] = bool(cfg.enable_fuzzy_reasoning)
-    services.extensions["reasoning_runtime"] = reasoning_rt
-    services.extensions["neuromodulation"] = neuromod
-    services.extensions["lexicon_acquisition"] = lex_acq
 
     if cfg.enable_autonomous_curiosity:
         from hbllm.hcir.capabilities.epistemic_curiosity import EpistemicCuriosityController
@@ -291,7 +318,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         )
         services.curiosity_controller = curiosity_ctrl
         services.epistemic_curiosity = curiosity_ctrl
-        services.extensions["epistemic_curiosity"] = curiosity_ctrl
         for cap_name in ("knowledge.explain", "knowledge.explain_why", "knowledge.explain_how"):
             for impl in services.capability_resolver.list_implementations(cap_name):
                 if hasattr(impl.executor, "_curiosity_controller"):
