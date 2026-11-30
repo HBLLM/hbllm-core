@@ -13,7 +13,6 @@ import concurrent.futures
 import hashlib
 import heapq
 import json
-import math
 import threading
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -32,6 +31,28 @@ from hbllm.hcir.graph import (
 )
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
+from hbllm.hcir.planning.control_synergies import (
+    assimilate_continuous_controller,
+    build_exploration_candidates,
+    extract_goal_heading_and_waypoints,
+    extract_grid_obstacles_and_bounds,
+    extract_tamp_grid_obstacles,
+    has_hierarchical_metadata,
+    should_delay_se2_for_deceleration,
+    should_use_general_mpc,
+    verify_or_evade_trajectory,
+)
+from hbllm.hcir.planning.dynamics_synergies import (
+    assimilate_metric_displacement,
+    attribute_terminal_collision,
+    calibrate_grid_displacement,
+    classify_unparameterized_non_motion,
+    compute_non_ego_signature,
+    discover_coupled_entity_features,
+    invalidate_unlocked_obstacles,
+    resolve_tracker_ego_point,
+    update_entity_probe_state,
+)
 from hbllm.hcir.planning.general_mpc import GeneralMPCPlanner
 from hbllm.hcir.planning.hierarchical import HierarchicalPlannerCoordinator
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
@@ -43,7 +64,6 @@ from hbllm.hcir.planning.spatiotemporal import (
 )
 from hbllm.hcir.planning.stabilization_ilqr import (
     IterativeLQRPlanner,
-    extract_se3_pose,
     prefers_ilqr_stabilization,
 )
 from hbllm.hcir.planning.synergies import (
@@ -1271,156 +1291,73 @@ class UniversalSymbolicPlanner:
         b_key = (action_id, pkey)
         p_er, p_ec = prev_facts.get("ego_r"), prev_facts.get("ego_c")
         c_er, c_ec = curr_facts.get("ego_r"), curr_facts.get("ego_c")
-        moved_grid = False
-        dr_obs = 0
-        dc_obs = 0
-        if (
-            not is_failure
-            and not is_success
-            and isinstance(p_er, int)
-            and isinstance(p_ec, int)
-            and isinstance(c_er, int)
-            and isinstance(c_ec, int)
-        ):
-            dr_obs = c_er - p_er
-            dc_obs = c_ec - p_ec
-            if (dr_obs != 0 or dc_obs != 0) and not pkey:
-                self._motion_vectors[b_key] = (int(dr_obs), int(dc_obs))
-                self._non_motion_actions.discard(b_key)
-                moved_grid = True
+        moved_grid, dr_obs, dc_obs = calibrate_grid_displacement(
+            prev_facts=prev_facts,
+            curr_facts=curr_facts,
+            b_key=b_key,
+            pkey=pkey,
+            is_failure=is_failure,
+            is_success=is_success,
+            motion_vectors=self._motion_vectors,
+            non_motion_actions=self._non_motion_actions,
+        )
 
         se2_moved = False
         cont_moved = False
         if not is_failure and not is_success:
             se2_moved = self._se2_model.assimilate(
-                prev_facts=prev_facts,
-                curr_facts=curr_facts,
-                action_id=action_id,
-                pkey=pkey,
+                prev_facts=prev_facts, curr_facts=curr_facts, action_id=action_id, pkey=pkey
             )
             if se2_moved:
                 self._non_motion_actions.discard(b_key)
-            if self._actuator_bounds and params:
-                b_act = self._actuator_bounds.get(action_id, {})
-                has_se3 = extract_se3_pose(curr_facts) is not None
-                use_general = (
-                    "state_vec" in curr_facts
-                    or extract_continuous_pose(curr_facts) is None
-                    or ("agent_theta" not in curr_facts and len(b_act) >= 3)
-                )
-                if has_se3:
-                    cont_moved = self._ilqr_planner.assimilate(
-                        prev_facts=prev_facts,
-                        curr_facts=curr_facts,
-                        action_id=action_id,
-                        params=params,
-                        bounds_map=self._actuator_bounds,
-                    )
-                elif use_general:
-                    cont_moved = self._general_mpc.assimilate(
-                        prev_facts=prev_facts,
-                        curr_facts=curr_facts,
-                        action_id=action_id,
-                        params=params,
-                        bounds_map=self._actuator_bounds,
-                    )
-                    if self._ilqr_planner.assimilate(
-                        prev_facts=prev_facts,
-                        curr_facts=curr_facts,
-                        action_id=action_id,
-                        params=params,
-                        bounds_map=self._actuator_bounds,
-                    ):
-                        cont_moved = True
-                else:
-                    cont_moved = self._continuous_ctrl.assimilate(
-                        prev_facts=prev_facts,
-                        curr_facts=curr_facts,
-                        action_id=action_id,
-                        params=params,
-                        bounds_map=self._actuator_bounds,
-                    )
-                if cont_moved:
-                    self._non_motion_actions.discard(b_key)
-
-        p_ax, p_ay = prev_facts.get("agent_x"), prev_facts.get("agent_y")
-        c_ax, c_ay = curr_facts.get("agent_x"), curr_facts.get("agent_y")
-        moved_metric = False
-        if (
-            not is_failure
-            and not is_success
-            and not self._se2_model.saw_rotation
-            and isinstance(p_ax, (int, float))
-            and isinstance(p_ay, (int, float))
-            and isinstance(c_ax, (int, float))
-            and isinstance(c_ay, (int, float))
-        ):
-            dx = round(float(c_ax) - float(p_ax), 3)
-            dy = round(float(c_ay) - float(p_ay), 3)
-            if abs(dx) > 1e-4 or abs(dy) > 1e-4:
-                self._metric_vectors[b_key] = (dx, dy)
+            cont_moved = assimilate_continuous_controller(
+                prev_facts=prev_facts,
+                curr_facts=curr_facts,
+                action_id=action_id,
+                params=params,
+                actuator_bounds=self._actuator_bounds,
+                ilqr_planner=self._ilqr_planner,
+                general_mpc=self._general_mpc,
+                continuous_ctrl=self._continuous_ctrl,
+            )
+            if cont_moved:
                 self._non_motion_actions.discard(b_key)
-                moved_metric = True
-            elif changed_count == 0 and b_key in self._metric_vectors:
-                blocked_set = self._metric_step_blocked.setdefault(
-                    (round(float(p_ax), 2), round(float(p_ay), 2)), set()
-                )
-                blocked_set.add(b_key)
 
-        if (
-            not is_failure
-            and not is_success
-            and not moved_grid
-            and not moved_metric
-            and not se2_moved
-            and not cont_moved
-            and not pkey
-            and b_key not in self._motion_vectors
-            and action_id not in self._actuator_bounds
-        ):
-            # Classify as non-motion action if it changed world state without moving ego,
-            # or repeatedly produced zero ego displacement away from static boundary (-1).
-            adjacent_wall = any(prev_facts.get(f"nbr_{d}") == -1 for d in ("u", "d", "l", "r"))
-            if changed_count > 0:
-                self._non_motion_actions.add(b_key)
-            elif not adjacent_wall:
-                trials = self._zero_motion_trials.get(b_key, 0) + 1
-                self._zero_motion_trials[b_key] = trials
-                if trials >= 1:
-                    self._non_motion_actions.add(b_key)
-
-        # Empirical coupled displacement discovery: non-ego singleton shifts identically to ego
+        moved_metric = assimilate_metric_displacement(
+            prev_facts=prev_facts,
+            curr_facts=curr_facts,
+            b_key=b_key,
+            changed_count=changed_count,
+            is_failure=is_failure,
+            is_success=is_success,
+            saw_rotation=self._se2_model.saw_rotation,
+            metric_vectors=self._metric_vectors,
+            metric_step_blocked=self._metric_step_blocked,
+            non_motion_actions=self._non_motion_actions,
+        )
+        classify_unparameterized_non_motion(
+            prev_facts=prev_facts,
+            action_id=action_id,
+            b_key=b_key,
+            pkey=pkey,
+            changed_count=changed_count,
+            is_failure=is_failure,
+            is_success=is_success,
+            moved_any=(moved_grid or moved_metric or se2_moved or cont_moved),
+            motion_vectors=self._motion_vectors,
+            actuator_bounds=self._actuator_bounds,
+            zero_motion_trials=self._zero_motion_trials,
+            non_motion_actions=self._non_motion_actions,
+        )
         if moved_grid:
-            for fk, fv in prev_facts.items():
-                if not (fk.startswith("ent_") and fk.endswith("_r")):
-                    continue
-                mid = fk[4:-2]
-                if not mid.isdigit():
-                    continue
-                feat_id = int(mid)
-                p_fr, p_fc = fv, prev_facts.get(f"ent_{mid}_c")
-                c_fr, c_fc = curr_facts.get(fk), curr_facts.get(f"ent_{mid}_c")
-                if (
-                    isinstance(p_fr, int)
-                    and isinstance(p_fc, int)
-                    and isinstance(c_fr, int)
-                    and isinstance(c_fc, int)
-                ):
-                    if (
-                        (c_fr - p_fr) == dr_obs
-                        and (c_fc - p_fc) == dc_obs
-                        and p_er == (c_fr - dr_obs - dr_obs)
-                        and p_ec == (c_fc - dc_obs - dc_obs)
-                    ) or (
-                        (c_fr - p_fr) == dr_obs
-                        and (c_fc - p_fc) == dc_obs
-                        and isinstance(p_er, int)
-                        and isinstance(p_ec, int)
-                        and (p_er + dr_obs, p_ec + dc_obs) == (p_fr, p_fc)
-                    ):
-                        self._coupled_features.add(feat_id)
+            discover_coupled_entity_features(
+                prev_facts=prev_facts,
+                curr_facts=curr_facts,
+                dr_obs=dr_obs,
+                dc_obs=dc_obs,
+                coupled_features=self._coupled_features,
+            )
 
-        # Record action probe on adjacent entities in prev_perceptual_graph
         prev_pg = (
             prev_metadata.get("perceptual_graph") if isinstance(prev_metadata, Mapping) else None
         )
@@ -1429,156 +1366,50 @@ class UniversalSymbolicPlanner:
         )
         non_ego_mutated = False
         if isinstance(curr_pg, Mapping):
-            curr_non_ego = (
-                tuple(tuple(pt) for pt in (curr_pg.get("barriers") or ())),
-                tuple(
-                    (int(e.get("feat", -1)), tuple(e.get("pos", ())))
-                    for e in sorted(
-                        curr_pg.get("entities") or (),
-                        key=lambda x: (int(x.get("feat", -1)), tuple(x.get("pos", ()))),
-                    )
-                ),
-            )
+            curr_non_ego = compute_non_ego_signature(curr_pg)
             if self._last_non_ego_sig is not None and curr_non_ego != self._last_non_ego_sig:
                 non_ego_mutated = True
             self._last_non_ego_sig = curr_non_ego
 
         if isinstance(prev_pg, Mapping) and isinstance(p_er, int) and isinstance(p_ec, int):
             p_entities = prev_pg.get("entities") or ()
-            if not moved_grid and b_key in self._motion_vectors:
-                vr, vc = self._motion_vectors[b_key]
-                stepped_pos = (p_er + vr, p_ec + vc)
-                for ent in p_entities:
-                    ent_cells = {
-                        tuple(pt)
-                        for pt in (ent.get("cells") or (ent.get("pos", ()),))
-                        if len(pt) == 2
-                    }
-                    if stepped_pos in ent_cells:
-                        ef_b = int(ent["feat"])
-                        epos_b = tuple(ent.get("pos", stepped_pos))
-                        self._dir_blocked_targets.add((epos_b, ef_b, (vr, vc)))
-                        if all(
-                            (epos_b, ef_b, dvec) in self._dir_blocked_targets
-                            for dvec in set(self._motion_vectors.values())
-                        ):
-                            self._step_blocked_targets.add((epos_b, ef_b))
-            for ent in p_entities:
-                epos = tuple(ent.get("pos", ()))
-                ef = int(ent.get("feat", -1))
-                ent_cells = {tuple(pt) for pt in (ent.get("cells") or (epos,)) if len(pt) == 2}
-                if not ent.get("reachable") and ef >= 0:
-                    self._separated_features.add(ef)
-                if len(epos) != 2:
-                    continue
-                is_adj = any(abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells)
-                is_motion_act = b_key in self._motion_vectors
-                if is_motion_act:
-                    vr, vc = self._motion_vectors[b_key]
-                    if (p_er + vr, p_ec + vc) in ent_cells:
-                        self._probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
-                elif is_adj:
-                    self._probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
-                    if ef >= 0:
-                        self._probed_feature_actions.setdefault(ef, set()).add(b_key)
-                    if (not moved_grid) and non_ego_mutated:
-                        self._entity_probe_done.add((epos, ef))
+            update_entity_probe_state(
+                p_entities=p_entities,
+                p_er=p_er,
+                p_ec=p_ec,
+                b_key=b_key,
+                moved_grid=moved_grid,
+                non_ego_mutated=non_ego_mutated,
+                motion_vectors=self._motion_vectors,
+                dir_blocked_targets=self._dir_blocked_targets,
+                step_blocked_targets=self._step_blocked_targets,
+                probed_entity_actions=self._probed_entity_actions,
+                probed_feature_actions=self._probed_feature_actions,
+                entity_probe_done=self._entity_probe_done,
+                separated_features=self._separated_features,
+            )
+            attribute_terminal_collision(
+                p_entities=p_entities,
+                curr_pg=curr_pg if isinstance(curr_pg, Mapping) else None,
+                p_er=p_er,
+                p_ec=p_ec,
+                c_er=c_er,
+                c_ec=c_ec,
+                b_key=b_key,
+                is_failure=is_failure,
+                is_success=is_success,
+                motion_vectors=self._motion_vectors,
+                fatal_features=self._fatal_features,
+                fatal_positions=self._fatal_positions,
+                fatal_shapes=self._fatal_shapes,
+                terminal_success_features=self._terminal_success_features,
+                terminal_success_shapes=self._terminal_success_shapes,
+            )
 
-            # Terminal failure or terminal success feature & shape attribution
-            if is_failure or is_success:
-                vec = self._motion_vectors.get(b_key)
-                hit_pos: tuple[int, int] | None = None
-                if vec is not None:
-                    hit_pos = (p_er + vec[0], p_ec + vec[1])
-                elif moved_grid and isinstance(c_er, int) and isinstance(c_ec, int):
-                    hit_pos = (c_er, c_ec)
-                elif isinstance(c_er, int) and isinstance(c_ec, int):
-                    hit_pos = (c_er, c_ec)
-                matched_terminal = False
-                if hit_pos is not None:
-                    for ent in p_entities:
-                        ent_cells = {
-                            tuple(pt)
-                            for pt in (ent.get("cells") or (ent.get("pos", ()),))
-                            if len(pt) == 2
-                        }
-                        if hit_pos in ent_cells:
-                            matched_terminal = True
-                            ef = int(ent["feat"])
-                            sz = int(ent.get("size", 1))
-                            raw_shp = ent.get("shape")
-                            shp = (
-                                (int(raw_shp[0]), int(raw_shp[1]))
-                                if isinstance(raw_shp, (list, tuple)) and len(raw_shp) == 2
-                                else None
-                            )
-                            if is_failure:
-                                self._fatal_features.add(ef)
-                                self._fatal_positions.update(ent_cells)
-                                if sz >= 2 and shp is not None:
-                                    self._fatal_shapes.add(shp)
-                            elif is_success:
-                                self._terminal_success_features.add(ef)
-                                if sz >= 2 and shp is not None:
-                                    self._terminal_success_shapes.add(shp)
-                # Fallback for continuous / SE(2) trajectories where entities move or span >1 cell
-                if (
-                    not matched_terminal
-                    and is_failure
-                    and isinstance(c_er, int)
-                    and isinstance(c_ec, int)
-                ):
-                    seg_dx = float(c_ec - p_ec)
-                    seg_dy = float(c_er - p_er)
-                    seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy
-                    c_entities = (
-                        list(curr_pg.get("entities") or ()) if isinstance(curr_pg, Mapping) else []
-                    )
-                    for ent in c_entities or list(p_entities):
-                        epos = tuple(ent.get("pos", ()))
-                        if len(epos) != 2:
-                            continue
-                        sz = int(ent.get("size", 1))
-                        raw_rad = ent.get("radius")
-                        rad_v = (
-                            float(raw_rad) if isinstance(raw_rad, (int, float)) else 0.9 * float(sz)
-                        )
-                        thresh = max(1.8, rad_v + 0.75)
-                        er_f, ec_f = float(epos[0]), float(epos[1])
-                        d_end = math.hypot(er_f - float(c_er), ec_f - float(c_ec))
-                        d_seg = d_end
-                        if seg_len2 > 1e-6:
-                            t_proj = max(
-                                0.0,
-                                min(
-                                    1.0,
-                                    ((ec_f - float(p_ec)) * seg_dx + (er_f - float(p_er)) * seg_dy)
-                                    / seg_len2,
-                                ),
-                            )
-                            proj_r = float(p_er) + t_proj * seg_dy
-                            proj_c = float(p_ec) + t_proj * seg_dx
-                            d_seg = min(d_end, math.hypot(er_f - proj_r, ec_f - proj_c))
-                        if d_seg <= thresh:
-                            ef = int(ent["feat"])
-                            self._fatal_features.add(ef)
-                            if sz >= 2 and isinstance(ent.get("shape"), (list, tuple)):
-                                raw_shp = ent["shape"]
-                                if len(raw_shp) == 2:
-                                    self._fatal_shapes.add((int(raw_shp[0]), int(raw_shp[1])))
-
-        # Track dynamic entity velocities & Spelke object permanence across frames
         has_dynamic_entity = False
         if isinstance(curr_pg, Mapping) and not is_failure and not is_success:
-            ego_c = curr_pg.get("ego")
-            ego_pt = (
-                (float(ego_c[0]), float(ego_c[1]))
-                if ego_c
-                else (
-                    (float(c_ax), float(c_ay))
-                    if isinstance(c_ax, (int, float)) and isinstance(c_ay, (int, float))
-                    else None
-                )
+            ego_pt = resolve_tracker_ego_point(
+                curr_pg, curr_facts.get("agent_x"), curr_facts.get("agent_y")
             )
             self._entity_tracker.observe(
                 curr_pg,
@@ -1593,23 +1424,22 @@ class UniversalSymbolicPlanner:
                 for tr in self._entity_tracker.tracks.values()
             )
 
-        # Invalidate blocked target cache & stagnation when topological cut-set or non-ego state unlocks
-        c_sep = curr_facts.get("sep_count")
-        sep_unlocked = (
-            isinstance(c_sep, int)
-            and self._last_sep_count is not None
-            and c_sep < self._last_sep_count
-        )
-        if sep_unlocked or (non_ego_mutated and not moved_grid and not has_dynamic_entity):
-            self._step_blocked_targets.clear()
-            self._dir_blocked_targets.clear()
-            self._probed_entity_actions = {
-                k: v for k, v in self._probed_entity_actions.items() if k in self._entity_probe_done
-            }
+        def _reset_unlock_conflict() -> None:
             self.conflict_level = 0.0
             self._steps_without_progress = 0
-        if isinstance(c_sep, int):
-            self._last_sep_count = c_sep
+
+        self._last_sep_count = invalidate_unlocked_obstacles(
+            curr_facts=curr_facts,
+            last_sep_count=self._last_sep_count,
+            non_ego_mutated=non_ego_mutated,
+            moved_grid=moved_grid,
+            has_dynamic_entity=has_dynamic_entity,
+            step_blocked_targets=self._step_blocked_targets,
+            dir_blocked_targets=self._dir_blocked_targets,
+            probed_entity_actions=self._probed_entity_actions,
+            entity_probe_done=self._entity_probe_done,
+            on_unlock_fn=_reset_unlock_conflict,
+        )
 
     def record_transition(
         self,
@@ -2969,61 +2799,39 @@ class UniversalSymbolicPlanner:
                 else None
             )
             if found and has_dynamic_fatal:
-                traj_pts = [(mr, mc)]
-                tr_r, tr_c = mr, mc
-                for st_p in found:
-                    v_p = self._motion_vectors.get(
-                        (st_p.action_id, canonical_param_key(st_p.params))
-                    )
-                    if v_p is None:
-                        break
-                    tr_r += v_p[0]
-                    tr_c += v_p[1]
-                    traj_pts.append((tr_r, tr_c))
-                if not self._entity_tracker.is_grid_trajectory_safe(
-                    (H, W),
-                    traj_pts,
-                    blocked_cells=obstacles,
-                    fatal_features=self._fatal_features,
-                    fatal_shapes=self._fatal_shapes,
-                ):
-                    safe_move = next(
-                        (
-                            (aid_s, prm_s)
-                            for aid_s, prm_s, (dr_s, dc_s) in move_acts
-                            if 0 <= mr + dr_s < H
-                            and 0 <= mc + dc_s < W
-                            and (mr + dr_s, mc + dc_s) not in obstacles
-                            and (mr + dr_s, mc + dc_s) not in fatal_cells
-                            and self._entity_tracker.is_grid_step_safe(
-                                (H, W),
-                                (mr, mc),
-                                (mr + dr_s, mc + dc_s),
-                                blocked_cells=obstacles,
-                                fatal_features=self._fatal_features,
-                                fatal_shapes=self._fatal_shapes,
-                            )
-                        ),
-                        None,
-                    )
-                    if safe_move is not None:
-                        found = [
-                            PlannedStep(
-                                action_id=safe_move[0],
-                                params=safe_move[1],
-                                rule_id="cone_evade",
-                            )
-                        ]
-                    elif non_motion:
-                        found = [
-                            PlannedStep(
-                                action_id=non_motion[0][0],
-                                params=non_motion[0][1],
-                                rule_id="cone_wait",
-                            )
-                        ]
-                    else:
-                        found = None
+                safe_hops = verify_or_evade_trajectory(
+                    hops=[(st.action_id, st.params, st.rule_id) for st in found],
+                    ego=(mr, mc),
+                    shape=(H, W),
+                    move_acts=move_acts,
+                    non_motion=non_motion,
+                    obstacles=obstacles,
+                    fatal_cells=fatal_cells,
+                    motion_vectors=self._motion_vectors,
+                    param_key_fn=canonical_param_key,
+                    is_trajectory_safe_fn=lambda shp, pts: (
+                        self._entity_tracker.is_grid_trajectory_safe(
+                            shp,
+                            pts,
+                            blocked_cells=obstacles,
+                            fatal_features=self._fatal_features,
+                            fatal_shapes=self._fatal_shapes,
+                        )
+                    ),
+                    is_step_safe_fn=lambda shp, p0, p1: self._entity_tracker.is_grid_step_safe(
+                        shp,
+                        p0,
+                        p1,
+                        blocked_cells=obstacles,
+                        fatal_features=self._fatal_features,
+                        fatal_shapes=self._fatal_shapes,
+                    ),
+                )
+                found = (
+                    [PlannedStep(action_id=a, params=p, rule_id=r) for a, p, r in safe_hops]
+                    if safe_hops
+                    else None
+                )
             if found:
                 # Bind reach + probe into a coordinated Option synergy when approaching an un-probed target
                 if found[0].rule_id == "pursuit_hop" and reach_hops is not None:
@@ -3089,6 +2897,73 @@ class UniversalSymbolicPlanner:
                 return float(tc) + 0.5, (float(h_cells) - 0.5) - float(tr)
         return None
 
+    def _plan_bilevel_tamp(
+        self,
+        observation: SymbolicObservation,
+        pg: Mapping[str, Any] | None,
+        pose: tuple[float, float, float | None, float],
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        meta_obs = observation.metadata if isinstance(observation.metadata, Mapping) else {}
+        if "continuous_obstacles" not in meta_obs and "symbolic_operators" not in meta_obs:
+            return None
+        geom = ContinuousWorkspaceGeometry.from_observation(observation, pg)
+        tamp_cmd = self._tamp_planner.plan_task_and_motion(
+            observation=observation, start_xy=(pose[0], pose[1]), geom=geom, avail_set=avail_set
+        )
+        if tamp_cmd is None:
+            return None
+        if tamp_cmd["mode"] == "symbolic_action":
+            return self._build_stream_execution(
+                [
+                    PlannedStep(
+                        action_id=tamp_cmd["action_id"],
+                        params=tamp_cmd.get("params"),
+                        rule_id="tamp_symbolic",
+                    )
+                ],
+                goal_id="tamp_symbolic",
+                branch=str(tamp_cmd.get("branch", "tamp_symbolic_action")),
+                confidence=0.90,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+        if tamp_cmd["mode"] == "motion_waypoints" and self._actuator_bounds:
+            b_hw, tamp_obs = extract_tamp_grid_obstacles(geom)
+            wps = tuple(tamp_cmd["waypoints"])
+            sg_xy = wps[-1] if len(wps) <= 2 else tuple(tamp_cmd["subgoal_xy"])
+            tamp_threats = self._entity_tracker.continuous_threats(
+                self._fatal_features,
+                self._fatal_shapes,
+                h_cells=b_hw[0],
+                include_moving=bool(pg.get("continuous")) if isinstance(pg, Mapping) else False,
+                goal_features=self._terminal_success_features,
+            )
+            synth_t = self._continuous_ctrl.synthesize_action(
+                observation=observation,
+                goal_xy=(float(sg_xy[0]), float(sg_xy[1])),
+                obstacles=tamp_obs,
+                bounds_hw=b_hw,
+                dynamic_threats=tamp_threats,
+                waypoints=wps,
+            )
+            if synth_t is not None and synth_t[0] in avail_set:
+                return self._build_stream_execution(
+                    [PlannedStep(action_id=synth_t[0], params=synth_t[1], rule_id="tamp_rrt_mpc")],
+                    goal_id="tamp_rrt_mpc",
+                    branch="tamp_bilevel_rrt_mpc",
+                    confidence=0.88,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
+                )
+        return None
+
     def _plan_continuous_or_se2(
         self,
         observation: SymbolicObservation,
@@ -3107,9 +2982,8 @@ class UniversalSymbolicPlanner:
             ilqr_synth = self._ilqr_planner.synthesize_action(observation=observation)
             if ilqr_synth is not None and ilqr_synth[0] in avail_set:
                 aid, p_dict = ilqr_synth
-                step = PlannedStep(action_id=aid, params=p_dict, rule_id="ilqr_stabilization")
                 return self._build_stream_execution(
-                    [step],
+                    [PlannedStep(action_id=aid, params=p_dict, rule_id="ilqr_stabilization")],
                     goal_id="ilqr_stabilization",
                     branch="ilqr_feedback_stabilization",
                     confidence=0.88,
@@ -3119,128 +2993,50 @@ class UniversalSymbolicPlanner:
                 )
 
         # 0b. Generalized R^n / R^m CEM+MPPI continuous optimizer when state_vec, non-pose, or holonomic m>=3
-        if self._actuator_bounds:
-            use_general = (
-                "state_vec" in observation.facts
-                or pose is None
-                or (
-                    "agent_theta" not in observation.facts
-                    and any(len(b) >= 3 for b in self._actuator_bounds.values())
-                )
+        if self._actuator_bounds and should_use_general_mpc(
+            observation.facts, self._actuator_bounds
+        ):
+            b_hw_g, obs_g, incl_mv_g = extract_grid_obstacles_and_bounds(pg, default_shape=(32, 32))
+            thr_g = self._entity_tracker.continuous_threats(
+                self._fatal_features,
+                self._fatal_shapes,
+                h_cells=b_hw_g[0],
+                include_moving=incl_mv_g,
+                goal_features=self._terminal_success_features,
             )
-            if use_general:
-                shape_g = (pg.get("shape") if isinstance(pg, Mapping) else None) or (32, 32)
-                b_hw_g = (max(4, int(shape_g[0])), max(4, int(shape_g[1])))
-                obs_g = (
-                    {tuple(pt) for pt in (pg.get("barriers") or ())}
-                    if isinstance(pg, Mapping)
-                    else set()
+            gen_synth = self._general_mpc.synthesize_action(
+                observation=observation, obstacles=obs_g, bounds_hw=b_hw_g, dynamic_threats=thr_g
+            )
+            if gen_synth is not None and gen_synth[0] in avail_set:
+                aid, p_dict = gen_synth
+                return self._build_stream_execution(
+                    [PlannedStep(action_id=aid, params=p_dict, rule_id="general_mppi_cem")],
+                    goal_id="general_mppi_cem",
+                    branch="general_mppi_cem_control",
+                    confidence=0.86,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
                 )
-                thr_g = self._entity_tracker.continuous_threats(
-                    self._fatal_features,
-                    self._fatal_shapes,
-                    h_cells=b_hw_g[0],
-                    include_moving=bool(pg.get("continuous")) if isinstance(pg, Mapping) else False,
-                    goal_features=self._terminal_success_features,
-                )
-                gen_synth = self._general_mpc.synthesize_action(
-                    observation=observation,
-                    obstacles=obs_g,
-                    bounds_hw=b_hw_g,
-                    dynamic_threats=thr_g,
-                )
-                if gen_synth is not None and gen_synth[0] in avail_set:
-                    aid, p_dict = gen_synth
-                    step = PlannedStep(action_id=aid, params=p_dict, rule_id="general_mppi_cem")
-                    return self._build_stream_execution(
-                        [step],
-                        goal_id="general_mppi_cem",
-                        branch="general_mppi_cem_control",
-                        confidence=0.86,
-                        workspace=workspace,
-                        services=services,
-                        execute_in_vm=execute_in_vm,
-                    )
 
         if pose is None:
             return None
 
         # 0c. Bilevel TAMP + sampling RRT* corridor planning for hybrid symbolic/geometric worlds
-        meta_obs = observation.metadata if isinstance(observation.metadata, Mapping) else {}
-        if "continuous_obstacles" in meta_obs or "symbolic_operators" in meta_obs:
-            geom = ContinuousWorkspaceGeometry.from_observation(observation, pg)
-            tamp_cmd = self._tamp_planner.plan_task_and_motion(
-                observation=observation,
-                start_xy=(pose[0], pose[1]),
-                geom=geom,
-                avail_set=avail_set,
-            )
-            if tamp_cmd is not None:
-                if tamp_cmd["mode"] == "symbolic_action":
-                    return self._build_stream_execution(
-                        [
-                            PlannedStep(
-                                action_id=tamp_cmd["action_id"],
-                                params=tamp_cmd.get("params"),
-                                rule_id="tamp_symbolic",
-                            )
-                        ],
-                        goal_id="tamp_symbolic",
-                        branch=str(tamp_cmd.get("branch", "tamp_symbolic_action")),
-                        confidence=0.90,
-                        workspace=workspace,
-                        services=services,
-                        execute_in_vm=execute_in_vm,
-                    )
-                if tamp_cmd["mode"] == "motion_waypoints" and self._actuator_bounds:
-                    x0, y0, x1, y1 = geom.bounds_xy
-                    b_hw = (max(4, int(math.ceil(y1 - y0))), max(4, int(math.ceil(x1 - x0))))
-                    tamp_obs: set[tuple[int, int]] = set()
-                    if b_hw[0] <= 64 and b_hw[1] <= 64:
-                        for rr in range(b_hw[0]):
-                            cy_c = (float(b_hw[0]) - 0.5) - float(rr)
-                            for cc in range(b_hw[1]):
-                                cx_c = float(cc) + 0.5
-                                if not geom.point_free(cx_c, cy_c, clearance=0.2):
-                                    tamp_obs.add((rr, cc))
-                    wps = tuple(tamp_cmd["waypoints"])
-                    sg_xy = wps[-1] if len(wps) <= 2 else tuple(tamp_cmd["subgoal_xy"])
-                    tamp_threats = self._entity_tracker.continuous_threats(
-                        self._fatal_features,
-                        self._fatal_shapes,
-                        h_cells=b_hw[0],
-                        include_moving=bool(pg.get("continuous"))
-                        if isinstance(pg, Mapping)
-                        else False,
-                        goal_features=self._terminal_success_features,
-                    )
-                    synth_t = self._continuous_ctrl.synthesize_action(
-                        observation=observation,
-                        goal_xy=(float(sg_xy[0]), float(sg_xy[1])),
-                        obstacles=tamp_obs,
-                        bounds_hw=b_hw,
-                        dynamic_threats=tamp_threats,
-                        waypoints=wps,
-                    )
-                    if synth_t is not None and synth_t[0] in avail_set:
-                        return self._build_stream_execution(
-                            [
-                                PlannedStep(
-                                    action_id=synth_t[0], params=synth_t[1], rule_id="tamp_rrt_mpc"
-                                )
-                            ],
-                            goal_id="tamp_rrt_mpc",
-                            branch="tamp_bilevel_rrt_mpc",
-                            confidence=0.88,
-                            workspace=workspace,
-                            services=services,
-                            execute_in_vm=execute_in_vm,
-                        )
+        tamp_exec = self._plan_bilevel_tamp(
+            observation,
+            pg,
+            pose,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+        if tamp_exec is not None:
+            return tamp_exec
 
-        shape = (pg.get("shape") if isinstance(pg, Mapping) else None) or (64, 64)
-        bounds_hw = (max(4, int(shape[0])), max(4, int(shape[1])))
-        obstacles = (
-            {tuple(pt) for pt in (pg.get("barriers") or ())} if isinstance(pg, Mapping) else set()
+        bounds_hw, obstacles, incl_mv = extract_grid_obstacles_and_bounds(
+            pg, default_shape=(64, 64)
         )
         goal_xy = self._resolve_continuous_goal_xy(observation, pg)
         if goal_xy is None:
@@ -3249,25 +3045,16 @@ class UniversalSymbolicPlanner:
             self._fatal_features,
             self._fatal_shapes,
             h_cells=bounds_hw[0],
-            include_moving=bool(pg.get("continuous")) if isinstance(pg, Mapping) else False,
+            include_moving=incl_mv,
             goal_features=self._terminal_success_features,
         )
 
         # 1. Continuous Box-bounded actuators (steering/throttle/velocity MPC)
         if self._actuator_bounds:
-            goal_theta: float | None = None
-            for g in list(observation.goals) + list(self.goals.values()):
-                gt = (getattr(g, "target_facts", None) or {}).get("agent_theta")
-                if isinstance(gt, (int, float)) and not isinstance(gt, bool):
-                    goal_theta = float(gt)
-                    break
-            raw_wps = pg.get("waypoints") if isinstance(pg, Mapping) else None
-            if not raw_wps and isinstance(observation.metadata, Mapping):
-                raw_wps = observation.metadata.get("waypoints")
-            waypoints: tuple[tuple[float, float], ...] = tuple(
-                (float(pt[0]), float(pt[1]))
-                for pt in (raw_wps or ())
-                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            goal_theta, waypoints = extract_goal_heading_and_waypoints(
+                list(observation.goals) + list(self.goals.values()),
+                observation.metadata,
+                pg,
             )
             synth = self._continuous_ctrl.synthesize_action(
                 observation=observation,
@@ -3280,9 +3067,8 @@ class UniversalSymbolicPlanner:
             )
             if synth is not None and synth[0] in avail_set:
                 aid, p_dict = synth
-                step = PlannedStep(action_id=aid, params=p_dict, rule_id="continuous_mpc")
                 return self._build_stream_execution(
-                    [step],
+                    [PlannedStep(action_id=aid, params=p_dict, rule_id="continuous_mpc")],
                     goal_id="continuous_mpc",
                     branch="continuous_mpc_control",
                     confidence=0.86,
@@ -3292,22 +3078,17 @@ class UniversalSymbolicPlanner:
                 )
 
         # 2. Only delay SE(2) planning for un-probed actions if all learned actions currently decelerate
-        if (
-            not self._actuator_bounds
-            and self._se2_model.saw_heading
-            and self._se2_model.effects
-            and all(e.delta_speed < -0.05 for e in self._se2_model.effects.values())
-            and len(self.episode_trajectory) < max(6, len(avail_set))
+        if should_delay_se2_for_deceleration(
+            actuator_bounds=self._actuator_bounds,
+            se2_saw_heading=self._se2_model.saw_heading,
+            se2_effects=self._se2_model.effects,
+            trajectory_len=len(self.episode_trajectory),
+            avail_set=avail_set,
+            non_motion_actions=self._non_motion_actions,
+            prefix_failed_fn=self.is_prefix_failed,
+            state_sig=observation.resolved_signature(),
         ):
-            unprobed_se2 = [
-                aid
-                for aid in sorted(avail_set, key=str)
-                if (aid, "") not in self._se2_model.effects
-                and (aid, "") not in self._non_motion_actions
-                and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
-            ]
-            if unprobed_se2:
-                return None
+            return None
 
         # 3. Discrete SE(2) non-holonomic hybrid A* when heading/rotation dynamics are active
         if self._se2_model.is_active and pose[2] is not None:
@@ -3421,6 +3202,165 @@ class UniversalSymbolicPlanner:
             self._pending_expected_effects = dict(execution.steps[0].expected_effects)
         return execution
 
+    def _plan_hierarchical_step(
+        self,
+        observation: SymbolicObservation,
+        pg_here: Mapping[str, Any] | None,
+        avail_ids: Sequence[str | int],
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        """Dispatch hierarchical STN+MILP / multi-agent / TAMP coordinator decisions."""
+        meta_plan = observation.metadata if isinstance(observation.metadata, Mapping) else {}
+        if not has_hierarchical_metadata(meta_plan, self._hierarchical.shared_blackboard):
+            return None
+        pose_h = extract_continuous_pose(observation.facts)
+        b_hw_h, _, incl_mv_h = extract_grid_obstacles_and_bounds(pg_here, default_shape=(32, 32))
+        threats_h = self._entity_tracker.continuous_threats(
+            self._fatal_features,
+            self._fatal_shapes,
+            h_cells=b_hw_h[0],
+            include_moving=incl_mv_h,
+            goal_features=self._terminal_success_features,
+        )
+        hier_dec = self._hierarchical.plan_step(
+            observation=observation,
+            pg=pg_here,
+            pose=pose_h,
+            avail_ids=list(avail_ids),
+            avail_set=avail_set,
+            has_continuous_actuators=bool(self._actuator_bounds),
+            scheduler=self._scheduler,
+            tamp_planner=self._tamp_planner,
+            threats=tuple(threats_h),
+            goal_xy=self._resolve_continuous_goal_xy(observation, pg_here),
+            workspace=workspace,
+        )
+        if hier_dec is None:
+            return None
+        if (
+            hier_dec.mode in ("schedule_only", "discrete_wait", "symbolic_action")
+            and hier_dec.action_id in avail_set
+        ):
+            return self._build_stream_execution(
+                [
+                    PlannedStep(
+                        action_id=hier_dec.action_id,
+                        params=hier_dec.params,
+                        rule_id=hier_dec.branch,
+                    )
+                ],
+                goal_id=hier_dec.branch,
+                branch=hier_dec.branch,
+                confidence=hier_dec.confidence,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+        if (
+            hier_dec.mode == "continuous_control"
+            and hier_dec.goal_xy is not None
+            and self._actuator_bounds
+        ):
+            synth_h = (
+                self._general_mpc.synthesize_action(
+                    observation=observation,
+                    obstacles=hier_dec.obstacles,
+                    bounds_hw=hier_dec.bounds_hw,
+                    dynamic_threats=hier_dec.threats,
+                    max_speed=hier_dec.speed_limit,
+                )
+                if should_use_general_mpc(observation.facts, self._actuator_bounds)
+                else self._continuous_ctrl.synthesize_action(
+                    observation=observation,
+                    goal_xy=hier_dec.goal_xy,
+                    obstacles=hier_dec.obstacles,
+                    bounds_hw=hier_dec.bounds_hw,
+                    dynamic_threats=hier_dec.threats,
+                    waypoints=hier_dec.waypoints,
+                    max_speed=hier_dec.speed_limit,
+                )
+            )
+            if synth_h is not None and synth_h[0] in avail_set:
+                return self._build_stream_execution(
+                    [PlannedStep(action_id=synth_h[0], params=synth_h[1], rule_id=hier_dec.branch)],
+                    goal_id=hier_dec.branch,
+                    branch=hier_dec.branch,
+                    confidence=hier_dec.confidence,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
+                )
+        return None
+
+    def _plan_belief_mcts_step(
+        self,
+        observation: SymbolicObservation,
+        state_sig: bytes,
+        avail_ids: Sequence[str | int],
+        avail_set: set[str | int],
+        *,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        """Run stochastic POMCP / MCTS belief-tree search only when belief particles or branching exist."""
+        raw_parts = (
+            observation.metadata.get("belief_particles")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        particles = tuple(p for p in (raw_parts or ()) if isinstance(p, bytes))
+        local_branching = any(
+            k[0] == state_sig and len(b) >= 2 for k, b in self._belief_tree.model.outcomes.items()
+        )
+        if not (
+            self._belief_tree.model.is_stochastic
+            and (bool(particles) or local_branching)
+            and not self._actuator_bounds
+        ):
+            return None
+        mcts_cands = filter_stochastic_mcts_candidates(
+            state_sig=state_sig,
+            avail_ids=avail_ids,
+            avail_set=avail_set,
+            candidate_bindings=observation.candidate_bindings,
+            edges_here=self.transition_graph.get(state_sig, {}),
+            outcomes=self._belief_tree.model.outcomes,
+            unsafe_fn=lambda sg, aid, prm: (
+                self.is_dead_end(sg, aid, prm)
+                or self.is_prefix_failed(sg, aid, prm)
+                or self._is_memory_blocked(observation.facts, aid)
+                or self._is_fatal_step(observation, aid, prm)
+            ),
+            param_key_fn=canonical_param_key,
+        )
+        if not mcts_cands:
+            return None
+        g_list = list(observation.goals) or list(self.goals.values())
+        g_eval = g_list[0].evaluate_distance if g_list else None
+        mcts_res = self._belief_tree.plan(
+            state_sig=state_sig,
+            candidates=mcts_cands,
+            belief_particles=particles,
+            goal_evaluator=g_eval,
+        )
+        if mcts_res is None:
+            return None
+        m_aid, m_prm, m_conf = mcts_res
+        return self._build_stream_execution(
+            [PlannedStep(action_id=m_aid, params=m_prm, rule_id="belief_mcts_pomcp")],
+            goal_id="belief_mcts_pomcp",
+            branch="belief_mcts_pomcp",
+            confidence=m_conf,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
+        )
+
     def plan(
         self,
         observation: SymbolicObservation,
@@ -3459,117 +3399,17 @@ class UniversalSymbolicPlanner:
             )
 
         # -1. Unified 4-layer Hierarchical Coordinator (STN+MILP -> Belief/Frontier -> TAMP+RRT* -> MPC)
-        meta_plan = observation.metadata if isinstance(observation.metadata, Mapping) else {}
-        use_hier = (
-            "scheduling_problem" in meta_plan
-            or "resource_flow" in meta_plan
-            or "uncertain_gates" in meta_plan
-            or "stochastic_gates" in meta_plan
-            or "speed_limit" in meta_plan
-            or "symbolic_operators" in meta_plan
-            or "continuous_obstacles" in meta_plan
-            or "peer_intents" in meta_plan
-            or "peer_agents" in meta_plan
-            or "multi_agent_blackboard" in meta_plan
-            or self._hierarchical.shared_blackboard is not None
+        hier_exec = self._plan_hierarchical_step(
+            observation,
+            pg_here,
+            avail_ids,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
         )
-        if use_hier:
-            pose_h = extract_continuous_pose(observation.facts)
-            shape_h = (pg_here.get("shape") if isinstance(pg_here, Mapping) else None) or (32, 32)
-            h_cells_h = max(4, int(shape_h[0]))
-            threats_h = self._entity_tracker.continuous_threats(
-                self._fatal_features,
-                self._fatal_shapes,
-                h_cells=h_cells_h,
-                include_moving=bool(pg_here.get("continuous"))
-                if isinstance(pg_here, Mapping)
-                else False,
-                goal_features=self._terminal_success_features,
-            )
-            goal_xy_h = self._resolve_continuous_goal_xy(observation, pg_here)
-            hier_dec = self._hierarchical.plan_step(
-                observation=observation,
-                pg=pg_here,
-                pose=pose_h,
-                avail_ids=avail_ids,
-                avail_set=avail_set,
-                has_continuous_actuators=bool(self._actuator_bounds),
-                scheduler=self._scheduler,
-                tamp_planner=self._tamp_planner,
-                threats=tuple(threats_h),
-                goal_xy=goal_xy_h,
-                workspace=workspace,
-            )
-            if hier_dec is not None:
-                if hier_dec.mode in ("schedule_only", "discrete_wait", "symbolic_action"):
-                    if hier_dec.action_id in avail_set:
-                        return self._finalize_execution(
-                            self._build_stream_execution(
-                                [
-                                    PlannedStep(
-                                        action_id=hier_dec.action_id,
-                                        params=hier_dec.params,
-                                        rule_id=hier_dec.branch,
-                                    )
-                                ],
-                                goal_id=hier_dec.branch,
-                                branch=hier_dec.branch,
-                                confidence=hier_dec.confidence,
-                                workspace=workspace,
-                                services=services,
-                                execute_in_vm=execute_in_vm,
-                            )
-                        )
-                elif (
-                    hier_dec.mode == "continuous_control"
-                    and hier_dec.goal_xy is not None
-                    and self._actuator_bounds
-                ):
-                    use_gen_h = (
-                        "state_vec" in observation.facts
-                        or pose_h is None
-                        or (
-                            "agent_theta" not in observation.facts
-                            and any(len(b) >= 3 for b in self._actuator_bounds.values())
-                        )
-                    )
-                    synth_h = (
-                        self._general_mpc.synthesize_action(
-                            observation=observation,
-                            obstacles=hier_dec.obstacles,
-                            bounds_hw=hier_dec.bounds_hw,
-                            dynamic_threats=hier_dec.threats,
-                            max_speed=hier_dec.speed_limit,
-                        )
-                        if use_gen_h
-                        else self._continuous_ctrl.synthesize_action(
-                            observation=observation,
-                            goal_xy=hier_dec.goal_xy,
-                            obstacles=hier_dec.obstacles,
-                            bounds_hw=hier_dec.bounds_hw,
-                            dynamic_threats=hier_dec.threats,
-                            waypoints=hier_dec.waypoints,
-                            max_speed=hier_dec.speed_limit,
-                        )
-                    )
-                    if synth_h is not None and synth_h[0] in avail_set:
-                        return self._finalize_execution(
-                            self._build_stream_execution(
-                                [
-                                    PlannedStep(
-                                        action_id=synth_h[0],
-                                        params=synth_h[1],
-                                        rule_id=hier_dec.branch,
-                                    )
-                                ],
-                                goal_id=hier_dec.branch,
-                                branch=hier_dec.branch,
-                                confidence=hier_dec.confidence,
-                                workspace=workspace,
-                                services=services,
-                                execute_in_vm=execute_in_vm,
-                            )
-                        )
+        if hier_exec is not None:
+            return self._finalize_execution(hier_exec)
 
         # 0. Prioritize continuous actuator MPC over discrete skill/rule macros when active
         if self._actuator_bounds:
@@ -3619,64 +3459,18 @@ class UniversalSymbolicPlanner:
         if skill_exec is not None:
             return self._finalize_execution(skill_exec)
 
-        # 1b. Stochastic POMCP / MCTS belief-tree search only when active belief particles
-        # or local stochastic branching exist at the current state (never hijack deterministic paths).
-        raw_parts = (
-            observation.metadata.get("belief_particles")
-            if isinstance(observation.metadata, Mapping)
-            else None
+        # 1b. Stochastic POMCP / MCTS belief-tree search
+        mcts_exec = self._plan_belief_mcts_step(
+            observation,
+            state_sig,
+            avail_ids,
+            avail_set,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
         )
-        particles = tuple(p for p in (raw_parts or ()) if isinstance(p, bytes))
-        edges_here = self.transition_graph.get(state_sig, {})
-        local_branching = any(
-            k[0] == state_sig and len(b) >= 2 for k, b in self._belief_tree.model.outcomes.items()
-        )
-        is_stoch_obs = (
-            self._belief_tree.model.is_stochastic
-            and (bool(particles) or local_branching)
-            and not self._actuator_bounds
-        )
-        if is_stoch_obs:
-            mcts_cands = filter_stochastic_mcts_candidates(
-                state_sig=state_sig,
-                avail_ids=avail_ids,
-                avail_set=avail_set,
-                candidate_bindings=observation.candidate_bindings,
-                edges_here=edges_here,
-                outcomes=self._belief_tree.model.outcomes,
-                unsafe_fn=lambda sg, aid, prm: (
-                    self.is_dead_end(sg, aid, prm)
-                    or self.is_prefix_failed(sg, aid, prm)
-                    or self._is_memory_blocked(observation.facts, aid)
-                    or self._is_fatal_step(observation, aid, prm)
-                ),
-                param_key_fn=canonical_param_key,
-            )
-            g_list = list(observation.goals) or list(self.goals.values())
-            g_eval = g_list[0].evaluate_distance if g_list else None
-            mcts_res = (
-                self._belief_tree.plan(
-                    state_sig=state_sig,
-                    candidates=mcts_cands,
-                    belief_particles=particles,
-                    goal_evaluator=g_eval,
-                )
-                if mcts_cands
-                else None
-            )
-            if mcts_res is not None:
-                m_aid, m_prm, m_conf = mcts_res
-                return self._finalize_execution(
-                    self._build_stream_execution(
-                        [PlannedStep(action_id=m_aid, params=m_prm, rule_id="belief_mcts_pomcp")],
-                        goal_id="belief_mcts_pomcp",
-                        branch="belief_mcts_pomcp",
-                        confidence=m_conf,
-                        workspace=workspace,
-                        services=services,
-                        execute_in_vm=execute_in_vm,
-                    )
-                )
+        if mcts_exec is not None:
+            return self._finalize_execution(mcts_exec)
 
         # 2. Multi-step search over bottom-up induced SymbolicTransitionRules
         rule_exec = self._plan_multi_step_rules(
@@ -3723,16 +3517,9 @@ class UniversalSymbolicPlanner:
             return self._finalize_execution(topo_exec)
 
         # 3. Domain-blind candidate pool for exploration & frontier discovery
-        candidates: list[tuple[str | int, dict[str, Any] | None]] = []
-        if observation.candidate_bindings:
-            candidates.extend(
-                (aid, dict(prm) if prm else None)
-                for aid, prm in observation.candidate_bindings
-                if aid in avail_set
-            )
-        for aid in avail_ids:
-            if not any(c_aid == aid for c_aid, _ in candidates):
-                candidates.append((aid, None))
+        candidates = build_exploration_candidates(
+            observation.candidate_bindings, avail_ids, avail_set
+        )
 
         front_exec = self._plan_frontier_discovery(observation, candidates)
         if front_exec is not None:

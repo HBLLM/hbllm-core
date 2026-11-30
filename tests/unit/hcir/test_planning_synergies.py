@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from hbllm.hcir.planning.control_synergies import (
+    build_exploration_candidates,
+    should_use_general_mpc,
+    verify_or_evade_trajectory,
+)
+from hbllm.hcir.planning.dynamics_synergies import (
+    calibrate_grid_displacement,
+    discover_coupled_entity_features,
+)
 from hbllm.hcir.planning.synergies import (
     compose_reach_and_probe_synergy,
     compute_motion_stride,
@@ -99,3 +108,67 @@ def test_axial_stride_and_centroid_anchor_ignore_diagonal_outliers() -> None:
     assert is_axial_adjacent((5, 5), (5, 7), stride=2)
     assert not is_axial_adjacent((5, 5), (6, 6), stride=2)
     assert extract_entity_cells({"pos": (4, 5), "cells": [(3, 4), (4, 5), (5, 6)]}) == {(4, 5)}
+
+
+def test_calibrate_grid_displacement_and_coupled_motion() -> None:
+    """Unparameterized ego moves calibrate motion vectors while parameterized clicks do not."""
+    motion_vectors: dict[tuple[str | int, str], tuple[int, int]] = {}
+    non_motion: set[tuple[str | int, str]] = {(1, "")}
+    moved, dr, dc = calibrate_grid_displacement(
+        prev_facts={"ego_r": 4, "ego_c": 4},
+        curr_facts={"ego_r": 3, "ego_c": 4},
+        b_key=(1, ""),
+        pkey="",
+        is_failure=False,
+        is_success=False,
+        motion_vectors=motion_vectors,
+        non_motion_actions=non_motion,
+    )
+    assert (moved, dr, dc) == (True, -1, 0)
+    assert motion_vectors[(1, "")] == (-1, 0)
+    assert (1, "") not in non_motion
+
+    moved_param, _, _ = calibrate_grid_displacement(
+        prev_facts={"ego_r": 3, "ego_c": 4},
+        curr_facts={"ego_r": 7, "ego_c": 8},
+        b_key=(6, "x=7,y=8"),
+        pkey="x=7,y=8",
+        is_failure=False,
+        is_success=False,
+        motion_vectors=motion_vectors,
+        non_motion_actions=non_motion,
+    )
+    assert not moved_param
+    assert (6, "x=7,y=8") not in motion_vectors
+
+    coupled: set[int] = set()
+    discover_coupled_entity_features(
+        prev_facts={"ego_r": 4, "ego_c": 4, "ent_7_r": 3, "ent_7_c": 4},
+        curr_facts={"ego_r": 3, "ego_c": 4, "ent_7_r": 2, "ent_7_c": 4},
+        dr_obs=-1,
+        dc_obs=0,
+        coupled_features=coupled,
+    )
+    assert coupled == {7}
+
+
+def test_verify_or_evade_trajectory_and_control_helpers() -> None:
+    """Dynamic-threat verification substitutes safe evade/wait steps and general MPC flags."""
+    hops = [(4, None, "pursuit_hop")]
+    evade = verify_or_evade_trajectory(
+        hops=hops,
+        ego=(2, 2),
+        shape=(5, 5),
+        move_acts=[(1, None, (-1, 0)), (4, None, (0, 1))],
+        non_motion=[(5, None)],
+        obstacles=set(),
+        fatal_cells=set(),
+        motion_vectors={(4, ""): (0, 1), (1, ""): (-1, 0)},
+        param_key_fn=canonical_param_key,
+        is_trajectory_safe_fn=lambda _s, _pts: False,
+        is_step_safe_fn=lambda _s, _p0, p1: p1 == (1, 2),
+    )
+    assert evade == [(1, None, "cone_evade")]
+    assert should_use_general_mpc({"state_vec": [0.0, 1.0]}, {1: {"u": (-1.0, 1.0)}})
+    cands = build_exploration_candidates([(6, {"x": 2, "y": 3})], [1, 6], {1, 6})
+    assert cands == [(6, {"x": 2, "y": 3}), (1, None)]
