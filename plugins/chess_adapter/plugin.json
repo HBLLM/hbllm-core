@@ -1,0 +1,21 @@
+{
+  "name": "chess-adapter",
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "description": "Experience-first FIDE Chess plugin and tactical Alpha-Beta opponent for HBLLM",
+  "author": "hbllm-team",
+  "entry_point": "__init__.py",
+  "platform_version": ">=1.0.0",
+  "dependencies": ["numpy>=1.24.0"],
+  "tags": ["eval", "benchmark", "chess", "adversarial", "experience-first", "hcir"],
+  "benchmark_category": "adversarial_board_game",
+  "supports_native_execution": true,
+  "license": "MIT",
+  "capabilities": [
+    "chess_observe",
+    "chess_act",
+    "chess_tactical_opponent"
+  ],
+  "permissions": ["environment_simulation"]
+}
+

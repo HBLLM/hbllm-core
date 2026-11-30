@@ -1,0 +1,149 @@
+"""Domain-blind unit tests for TurnBasedKinematicModel and AdversarialSearchPlanner."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from hbllm.hcir.planning.adversarial_kinematics import TurnBasedKinematicModel
+from hbllm.hcir.planning.universal import (
+    GoalSpec,
+    SymbolicObservation,
+    UniversalSymbolicPlanner,
+)
+
+
+def test_kinematic_model_learns_asymmetric_and_slider_classes_from_trials() -> None:
+    """Opaque positive/negative tokens induce distinct step-limited vs sliding classes."""
+    model = TurnBasedKinematicModel()
+    g0 = np.zeros((6, 6), dtype=np.int16)
+    g0[4, 2] = 1  # asymmetric foot token
+    g0[5, 0] = 4  # axial slider token
+    g0[0, 5] = -9  # opponent token (triggers top-vs-bottom calibration)
+    model.calibrate_orientation(g0)
+    assert model.team_forward_sign[1] == -1
+
+    # Class 1 moves forward (1, 0) step=1, rejected moving sideways (0, 1) twice
+    g1 = g0.copy()
+    g1[4, 2], g1[3, 2] = 0, 1
+    model.observe_trial(
+        prev_grid=g0,
+        action_params={"fr": 4, "fc": 2, "tr": 3, "tc": 2},
+        curr_grid=g1,
+        rejected=False,
+    )
+    for _ in range(2):
+        model.observe_trial(
+            prev_grid=g1,
+            action_params={"fr": 3, "fc": 2, "tr": 3, "tc": 3},
+            curr_grid=g1,
+            rejected=True,
+        )
+
+    # Class 4 moves 3 squares sideways -> generalized to axial slider + higher value
+    g2 = g1.copy()
+    g2[5, 0], g2[5, 3] = 0, 4
+    model.observe_trial(
+        prev_grid=g1,
+        action_params={"fr": 5, "fc": 0, "tr": 5, "tc": 3},
+        curr_grid=g2,
+        rejected=False,
+    )
+
+    assert (1, 0) in model._allowed_directions(model.classes[1], is_capture=False)
+    assert (0, 1) not in model._allowed_directions(model.classes[1], is_capture=False)
+    allowed_4 = model._allowed_directions(model.classes[4], is_capture=False)
+    assert allowed_4[(0, 1)][0] >= 7
+    assert model.estimated_class_value(4) > model.estimated_class_value(1)
+
+
+def test_displacement_capture_does_not_pollute_quiet_modes() -> None:
+    """Captures landing on an empty cell when an enemy disappears must stay capture-only."""
+    model = TurnBasedKinematicModel()
+    g0 = np.zeros((6, 6), dtype=np.int16)
+    g0[3, 2] = 1
+    g0[3, 3] = -1
+    g0[0, 0] = -9
+    model.calibrate_orientation(g0)
+
+    mid = g0.copy()
+    mid[3, 2] = 0
+    mid[3, 3] = 0
+    mid[2, 3] = 1  # diagonal landing on previously empty (2, 3) while removing (3, 3)
+
+    model.observe_trial(
+        prev_grid=g0,
+        action_params={"fr": 3, "fc": 2, "tr": 2, "tc": 3},
+        curr_grid=mid,
+        mid_grid=mid,
+        rejected=False,
+    )
+    m1 = model.classes[1]
+    assert "diag" not in m1.confirmed_quiet_axes
+    assert (1, 1) not in m1.quiet_modes or m1.quiet_modes[(1, 1)].accepts == 0
+
+
+def test_universal_planner_routes_turn_based_grid_and_finds_mate_equivalent() -> None:
+    """UniversalSymbolicPlanner handles turn_based_grid metadata end-to-end."""
+    planner = UniversalSymbolicPlanner()
+    grid = np.zeros((5, 5), dtype=np.int16)
+    grid[4, 2] = 6  # ego singleton critical token
+    grid[4, 0] = 4  # ego axial slider
+    grid[0, 4] = -6  # enemy critical singleton
+    grid[1, 3] = -1  # shield blocking diagonal escape
+    grid[1, 4] = -1  # shield blocking forward escape
+
+    tk = planner._turn_kinematics
+    tk.team_forward_sign = {1: -1, -1: 1}
+    tk.calibrated_forward = True
+    tk.max_class_count = {6: 1, 4: 1, 1: 2}
+    tk.critical_scores[6] = 6.0
+
+    # Teach class 6 single-step axial/diag and slider 4 axial motion
+    g_crit = np.zeros((5, 5), dtype=np.int16)
+    g_crit[4, 2] = 6
+    g_crit[0, 4] = -6
+    for dr, dc in ((-1, 0), (-1, 1)):
+        g_c_nxt = g_crit.copy()
+        g_c_nxt[4, 2], g_c_nxt[4 + dr, 2 + dc] = 0, 6
+        tk.observe_trial(
+            prev_grid=g_crit,
+            action_params={"fr": 4, "fc": 2, "tr": 4 + dr, "tc": 2 + dc},
+            curr_grid=g_c_nxt,
+            rejected=False,
+        )
+        # Ensure step=2 is refuted for singleton 6
+        tk.observe_trial(
+            prev_grid=g_crit,
+            action_params={"fr": 4, "fc": 2, "tr": 4 + 2 * dr, "tc": 2 + 2 * dc},
+            curr_grid=g_crit,
+            rejected=True,
+        )
+
+    g_slider = np.zeros((5, 5), dtype=np.int16)
+    g_slider[4, 0] = 4
+    g_slider[0, 4] = -6
+    g_after = g_slider.copy()
+    g_after[4, 0], g_after[1, 0] = 0, 4
+    tk.observe_trial(
+        prev_grid=g_slider,
+        action_params={"fr": 4, "fc": 0, "tr": 1, "tc": 0},
+        curr_grid=g_after,
+        rejected=False,
+    )
+
+    obs = SymbolicObservation(
+        facts={},
+        available_actions=("move",),
+        goals=(GoalSpec(goal_id="win_turn_game", target_facts={"outcome": 1}),),
+        metadata={
+            "turn_based_grid": True,
+            "turn_grid": grid.tolist(),
+            "search_depth": 2,
+            "search_budget_ms": 80.0,
+        },
+    )
+    result = planner.plan(obs)
+    assert result.steps
+    params = result.steps[0].params
+    # Slider moves to top rank (tr=0, tc=0) to deliver inescapable check on enemy critical (0, 4)
+    assert (params["fr"], params["fc"], params["tr"], params["tc"]) == (4, 0, 0, 0)

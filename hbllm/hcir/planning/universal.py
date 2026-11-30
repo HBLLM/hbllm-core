@@ -30,6 +30,10 @@ from hbllm.hcir.graph import (
     SkillNode,
 )
 from hbllm.hcir.interpreter import HCIRInterpreter
+from hbllm.hcir.planning.adversarial_kinematics import (
+    AdversarialSearchPlanner,
+    TurnBasedKinematicModel,
+)
 from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
 from hbllm.hcir.planning.control_synergies import (
     assimilate_continuous_controller,
@@ -605,6 +609,10 @@ class UniversalSymbolicPlanner:
         self._inert_param_vecs: dict[str | int, deque[dict[str, float]]] = {}
         # Domain-blind attribute-class affordance generalization: (action_id, attr_sig) -> [attempts, mutations, goal_delta_sum]
         self._lifted_class_stats: dict[tuple[str | int, bytes], list[float]] = {}
+        self._turn_kinematics = TurnBasedKinematicModel()
+        self._adversarial_search = AdversarialSearchPlanner(self._turn_kinematics)
+        self._turn_blocked_moves: dict[bytes, set[tuple[int, int, int, int]]] = {}
+        self._turn_history_hashes: set[bytes] = set()
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
         """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
@@ -1461,6 +1469,37 @@ class UniversalSymbolicPlanner:
         """Record an empirical transition outcome and run bottom-up rule + skill induction."""
         p_sig = prev_sig if prev_sig is not None else canonical_state_signature(prev_facts)
         c_sig = curr_sig if curr_sig is not None else canonical_state_signature(curr_facts)
+        if (
+            isinstance(prev_metadata, Mapping)
+            and prev_metadata.get("turn_based_grid")
+            and "turn_grid" in prev_metadata
+            and isinstance(curr_metadata, Mapping)
+            and "turn_grid" in curr_metadata
+            and isinstance(params, Mapping)
+        ):
+            import numpy as _np
+
+            p_g = _np.asarray(prev_metadata["turn_grid"], dtype=_np.int16)
+            c_g = _np.asarray(curr_metadata["turn_grid"], dtype=_np.int16)
+            mid_raw = curr_metadata.get("mid_lattice")
+            m_g = _np.asarray(mid_raw, dtype=_np.int16) if mid_raw is not None else None
+            if m_g is not None:
+                self._turn_history_hashes.add(bytes(int(x) + 8 for x in m_g.ravel().tolist()))
+            rej = bool(curr_metadata.get("actuation_rejected")) or _np.array_equal(p_g, c_g)
+            if rej and all(k in params for k in ("fr", "fc", "tr", "tc")):
+                self._turn_blocked_moves.setdefault(p_sig, set()).add(
+                    (int(params["fr"]), int(params["fc"]), int(params["tr"]), int(params["tc"]))
+                )
+            term_out = "win" if is_success else ("loss" if is_failure else None)
+            self._turn_kinematics.observe_trial(
+                prev_grid=p_g,
+                action_params=params,
+                curr_grid=c_g,
+                rejected=rej,
+                mid_grid=m_g,
+                terminal_outcome=term_out,
+            )
+
         pkey = canonical_param_key(params)
         if pkey not in self._param_registry and len(self._param_registry) < _MAX_EXPERIENCE_RECORDS:
             self._param_registry[pkey] = dict(params) if params else None
@@ -3442,6 +3481,45 @@ class UniversalSymbolicPlanner:
         if not avail_set:
             return None
 
+        if (
+            isinstance(observation.metadata, Mapping)
+            and observation.metadata.get("turn_based_grid")
+            and "turn_grid" in observation.metadata
+        ):
+            import numpy as _np
+
+            t_grid = _np.asarray(observation.metadata["turn_grid"], dtype=_np.int16)
+            self._turn_kinematics.calibrate_orientation(t_grid)
+            self._turn_history_hashes.add(bytes(int(x) + 8 for x in t_grid.ravel().tolist()))
+            blocked = self._turn_blocked_moves.get(state_sig, set())
+            max_depth = int(observation.metadata.get("search_depth", 3))
+            budget_ms = float(observation.metadata.get("search_budget_ms", 40.0))
+            sel = self._adversarial_search.select_move(
+                t_grid,
+                blocked_moves=blocked,
+                history_hashes=self._turn_history_hashes,
+                max_depth=max_depth,
+                time_budget_ms=budget_ms,
+            )
+            if sel is not None:
+                (fr, fc, tr, tc), _score, br = sel
+                step_p = PlannedStep(
+                    action_id=avail_ids[0],
+                    params={"fr": fr, "fc": fc, "tr": tr, "tc": tc},
+                    rule_id=br,
+                )
+                return self._finalize_execution(
+                    self._build_stream_execution(
+                        [step_p],
+                        goal_id="adversarial_turn",
+                        branch=br,
+                        confidence=0.85,
+                        workspace=workspace,
+                        services=services,
+                        execute_in_vm=execute_in_vm,
+                    )
+                )
+
         bounds_map = self._continuous_ctrl.extract_actuator_bounds(observation)
         if bounds_map:
             self._actuator_bounds.update(bounds_map)
@@ -3661,8 +3739,13 @@ class UniversalSymbolicPlanner:
         self._general_mpc.reset_episode(retain_knowledge=retain_knowledge)
         self._ilqr_planner.reset_episode(retain_knowledge=retain_knowledge)
         self._hierarchical.reset_episode(retain_knowledge=retain_knowledge)
+        self._turn_blocked_moves.clear()
+        self._turn_history_hashes.clear()
+        self._turn_kinematics.reset_episode_counters()
         if not retain_knowledge:
             self._belief_tree.clear()
+            self._turn_kinematics = TurnBasedKinematicModel()
+            self._adversarial_search = AdversarialSearchPlanner(self._turn_kinematics)
         if not retain_knowledge:
             self.rules.clear()
             self.consolidated_skills.clear()
