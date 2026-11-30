@@ -134,8 +134,10 @@ async def test_busy_tenant_eviction_and_cold_build_leave_loop_responsive(monkeyp
     cold_started = threading.Event()
     release = threading.Event()
     events = []
+    workers = set()
 
     def build(config):
+        workers.add(threading.get_ident())
         tenant = config.tenant_id
         events.append((tenant, "open"))
         if tenant == "cold":
@@ -150,10 +152,12 @@ async def test_busy_tenant_eviction_and_cold_build_leave_loop_responsive(monkeyp
     try:
         cold = asyncio.create_task(registry.process_dialogue("cold", "first"))
         assert await asyncio.to_thread(cold_started.wait, 2)
-        await asyncio.wait_for(registry.process_dialogue("warm", "second"), 2)
+        warm = asyncio.create_task(registry.process_dialogue("warm", "second"))
+        await asyncio.sleep(0)
+        assert not warm.done()
         reopened = asyncio.create_task(registry.process_dialogue("cold", "third"))
         release.set()
-        await asyncio.gather(cold, reopened)
+        await asyncio.gather(cold, warm, reopened)
         assert [event for tenant, event in events if tenant == "cold"] == [
             "open",
             "first",
@@ -161,6 +165,7 @@ async def test_busy_tenant_eviction_and_cold_build_leave_loop_responsive(monkeyp
             "open",
             "third",
         ]
+        assert len(workers) == 1
         for tenant in ("a", "b", "c"):
             registry.record_session_turn(tenant, "s", "user", tenant)
         assert registry.get_session_turns("a", "s") == []
@@ -169,3 +174,29 @@ async def test_busy_tenant_eviction_and_cold_build_leave_loop_responsive(monkeyp
         release.set()
         registry.close_all()
     assert not registry._retiring
+
+
+@pytest.mark.asyncio
+async def test_live_tenant_backup_restores_acknowledged_fact(tmp_path: Path) -> None:
+    from hbllm.backup import BackupManager
+
+    data_dir = tmp_path / "data"
+    backup = BackupManager(data_dir, tmp_path / "backups")
+    with pytest.raises(FileNotFoundError):
+        backup.create_backup()
+
+    registry = _mk_registry(data_dir / "tenants")
+    try:
+        result = await registry.process_dialogue("acme", "A robin is not a mammal.")
+        assert result.is_success
+        archive = await asyncio.to_thread(backup.create_backup)
+    finally:
+        registry.close_all()
+
+    restored = tmp_path / "restored"
+    backup.restore(archive, restored)
+    system = _reopen(restored / "tenants", "acme")
+    try:
+        assert any("robin" in text for text in _persisted_node_texts(system))
+    finally:
+        system.close()

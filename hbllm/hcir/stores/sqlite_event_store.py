@@ -305,17 +305,16 @@ class SQLiteEventStore(IEventStore):
         self._batch_depth += 1
         try:
             yield
-        except Exception:
+            if self._batch_depth == 1:
+                self._conn.commit()
+                self._batch_saved_state = None
+        except BaseException:
             if self._batch_depth == 1:
                 self._conn.rollback()
                 if self._batch_saved_state is not None:
                     self._last_hash, self._sequence, self._event_count = self._batch_saved_state
                 self._batch_saved_state = None
             raise
-        else:
-            if self._batch_depth == 1:
-                self._conn.commit()
-                self._batch_saved_state = None
         finally:
             self._batch_depth -= 1
 

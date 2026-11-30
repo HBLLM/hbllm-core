@@ -106,7 +106,8 @@ class TestDurableCommitPoint:
             def commit(self) -> None:
                 raise sqlite3.OperationalError("disk is gone")
 
-        monkeypatch.setattr(store, "_conn", _BoomConn(store._conn))
+        connection = store._conn
+        monkeypatch.setattr(store, "_conn", _BoomConn(connection))
         tx = mgr.commit(_tx())
         assert manager.current_version == version
         assert manager.branches["main"] == head
@@ -114,9 +115,16 @@ class TestDurableCommitPoint:
         assert tx.status == TransactionStatus.REJECTED
         assert ws.graph.content_hash() == before
         assert ws.get_node("g_fault") is None
+        assert not connection.in_transaction
+        monkeypatch.setattr(store, "_conn", connection)
+        retry = mgr.commit(_tx("g_retry"))
+        assert retry.is_committed
         store.close()
         reopened = _reopen(tmp_path)
         assert all(tx.id not in str(e.data) for e in reopened.get_events())
+        replay = HCIRWorkspaceState(event_store=reopened)
+        assert replay.get_node("g_fault") is None
+        assert replay.get_node("g_retry") is not None
         reopened.close()
 
     def test_compaction_failure_keeps_commit(self, tmp_path, monkeypatch) -> None:

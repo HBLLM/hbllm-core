@@ -48,11 +48,8 @@ class _TenantRuntime:
         return operation(self.ready.result())
 
     def close(self) -> None:
-        try:
-            if self.ready.exception() is None:
-                self.ready.result().close()
-        finally:
-            self.executor.shutdown(wait=False)
+        if self.ready.exception() is None:
+            self.ready.result().close()
 
 
 class CognitiveSystemRegistry:
@@ -69,6 +66,7 @@ class CognitiveSystemRegistry:
         self._lock = threading.RLock()
         self._systems: OrderedDict[str, _TenantRuntime] = OrderedDict()
         self._retiring: dict[str, Future[None]] = {}
+        self._closing = False
         self._max_sessions = max(1, max_sessions)
         self._session_turns: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
         self._max_tenants = max(1, max_tenants)
@@ -123,18 +121,27 @@ class CognitiveSystemRegistry:
         if not isinstance(tenant_id, str) or not tenant_id:
             raise ValueError("tenant_id must be a non-empty string")
         with self._lock:
+            if self._closing:
+                raise RuntimeError("Tenant registry is draining")
             rt = self._systems.get(tenant_id)
-            if rt is not None and rt.ready.done() and rt.ready.exception() is not None:
-                self._retire(tenant_id, self._systems.pop(tenant_id))
-                rt = None
-            if rt is None:
-                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hcir-tenant")
+            if rt is None or (rt.ready.done() and rt.ready.exception() is not None):
+                if rt is not None:
+                    old_key, old = tenant_id, self._systems.pop(tenant_id)
+                elif len(self._systems) >= self._max_tenants:
+                    old_key, old = self._systems.popitem(last=False)
+                else:
+                    old_key, old = tenant_id, None
+                if old is None:
+                    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hcir-tenant")
+                else:
+                    # FIFO on the same worker drains accepted work and closes its
+                    # SQLite connection before starting the next tenant.
+                    executor = old.executor
+                    self._retire(old_key, old)
                 ready = executor.submit(self._build, tenant_id, self._retiring.get(tenant_id))
                 rt = _TenantRuntime(ready, executor)
                 self._systems[tenant_id] = rt
             self._systems.move_to_end(tenant_id)
-            if len(self._systems) > self._max_tenants:
-                self._retire(*self._systems.popitem(last=False))
             return rt.executor.submit(rt.run, operation)
 
     async def run_on_tenant(self, tenant_id: str, operation: Callable[[Any], Any]) -> Any:
@@ -227,11 +234,21 @@ class CognitiveSystemRegistry:
     def close_all(self) -> None:
         """Close every tenant system on its own executor and wait for completion."""
         with self._lock:
+            if self._closing:
+                raise RuntimeError("Tenant registry is already draining")
+            self._closing = True
+            executors = [rt.executor for rt in self._systems.values()]
             while self._systems:
                 self._retire(*self._systems.popitem())
             futures = list(self._retiring.values())
-        for future in futures:
-            future.result()
+        try:
+            for future in futures:
+                future.result()
+        finally:
+            for executor in executors:
+                executor.shutdown(wait=True)
+            with self._lock:
+                self._closing = False
 
     def clear(self) -> None:
         """Drop all cached per-tenant runtimes (primarily for test isolation)."""

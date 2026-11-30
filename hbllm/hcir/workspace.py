@@ -275,10 +275,14 @@ class HCIRWorkspaceState:
         self._graph.add_node(node)
         self._snapshot_manager.record_node_added(node, author)
 
-    def _upsert_node(self, node: HCIRNode, author: str = "system") -> None:
+    def _upsert_node(
+        self, node: HCIRNode, author: str = "system", *, record_event: bool = True
+    ) -> None:
         """Add or replace a node and record the event (kernel-internal)."""
         existing = self._graph.get_node(node.id)
         self._graph.upsert_node(node)
+        if not record_event:
+            return
         if existing:
             self._snapshot_manager.record_node_modified(
                 node.id, {"replaced": True}, author, node=node
@@ -286,10 +290,12 @@ class HCIRWorkspaceState:
         else:
             self._snapshot_manager.record_node_added(node, author)
 
-    def _remove_node(self, node_id: str, author: str = "system") -> HCIRNode | None:
+    def _remove_node(
+        self, node_id: str, author: str = "system", *, record_event: bool = True
+    ) -> HCIRNode | None:
         """Remove a node and record the event (kernel-internal)."""
         node = self._graph.remove_node(node_id)
-        if node is not None:
+        if record_event and node is not None:
             self._snapshot_manager.record_node_removed(node_id, author)
         return node
 
@@ -298,18 +304,24 @@ class HCIRWorkspaceState:
         self._graph.add_edge(edge)
         self._snapshot_manager.record_edge_added(edge, author)
 
-    def _upsert_edge(self, edge: HCIREdge, author: str = "system") -> None:
+    def _upsert_edge(
+        self, edge: HCIREdge, author: str = "system", *, record_event: bool = True
+    ) -> None:
         """Add or update an edge and record the event (kernel-internal)."""
         if self._graph.has_edge(edge.id):
             self._graph.remove_edge(edge.id)
-            self._snapshot_manager.record_edge_removed(edge.id, author)
+            if record_event:
+                self._snapshot_manager.record_edge_removed(edge.id, author)
         self._graph.add_edge(edge)
-        self._snapshot_manager.record_edge_added(edge, author)
+        if record_event:
+            self._snapshot_manager.record_edge_added(edge, author)
 
-    def _remove_edge(self, edge_id: str, author: str = "system") -> HCIREdge | None:
+    def _remove_edge(
+        self, edge_id: str, author: str = "system", *, record_event: bool = True
+    ) -> HCIREdge | None:
         """Remove an edge and record the event (kernel-internal)."""
         edge = self._graph.remove_edge(edge_id)
-        if edge is not None:
+        if record_event and edge is not None:
             self._snapshot_manager.record_edge_removed(edge_id, author)
         return edge
 

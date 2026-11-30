@@ -40,6 +40,7 @@ import logging
 import shutil
 import tarfile
 import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -132,7 +133,7 @@ class BackupManager:
         Returns:
             Path to the created backup archive
         """
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_id = f"backup_{timestamp}"
         if label:
             backup_id = f"{backup_id}_{label}"
@@ -154,46 +155,55 @@ class BackupManager:
                 if path.is_file():
                     file_paths.append(path)
 
-        if not file_paths:
-            logger.warning("No files found to backup in %s", self.data_dir)
-            return archive_path
+        tenant_files = sorted(self.data_dir.glob("tenants/*/persistent.db"))
+        if not file_paths and not tenant_files:
+            raise FileNotFoundError(f"No files found to back up in {self.data_dir}")
 
-        # Checkpoint all SQLite databases before computing manifest checksums
         self._checkpoint_databases(file_paths)
+        # Stage online SQLite backups so WAL-backed tenant data and its
+        # manifest checksum both describe the same committed snapshot.
+        with tempfile.TemporaryDirectory(dir=self.backup_dir) as tmp:
+            staging = Path(tmp)
+            sources = {path.relative_to(self.data_dir): path for path in file_paths}
+            for path in tenant_files:
+                relative = path.relative_to(self.data_dir)
+                snapshot = staging / relative
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                with (
+                    closing(open_connection(str(path))) as source,
+                    closing(open_connection(str(snapshot))) as destination,
+                ):
+                    source.backup(destination)
+                sources[relative] = snapshot
 
-        files_info = []
-        for path in file_paths:
-            rel = path.relative_to(self.data_dir)
-            files_info.append(
+            files_info = [
                 {
-                    "name": str(rel),
+                    "name": str(relative),
                     "size": path.stat().st_size,
                     "checksum": self._file_checksum(path),
                 }
-            )
+                for relative, path in sources.items()
+            ]
+            total_size = sum(cast(int, f["size"]) for f in files_info)
+            pending = staging / "archive.tar.gz"
+            with tarfile.open(pending, "w:gz") as tar:
+                for relative, path in sources.items():
+                    tar.add(path, arcname=str(relative))
+                manifest = BackupManifest(
+                    backup_id=backup_id,
+                    created_at=datetime.now().isoformat(),
+                    data_dir=str(self.data_dir),
+                    files=files_info,
+                    total_size=total_size,
+                    checksum="",
+                )
+                import io
 
-        # Create compressed archive
-        total_size = sum(cast(int, f["size"]) for f in files_info)
-        with tarfile.open(archive_path, "w:gz") as tar:
-            for path in file_paths:
-                arcname = path.relative_to(self.data_dir)
-                tar.add(str(path), arcname=str(arcname))
-
-            # Write manifest into archive
-            manifest = BackupManifest(
-                backup_id=backup_id,
-                created_at=datetime.now().isoformat(),
-                data_dir=str(self.data_dir),
-                files=files_info,
-                total_size=total_size,
-                checksum=self._file_checksum(archive_path) if archive_path.exists() else "",
-            )
-            manifest_data = manifest.to_json().encode()
-            import io
-
-            info = tarfile.TarInfo(name="manifest.json")
-            info.size = len(manifest_data)
-            tar.addfile(info, io.BytesIO(manifest_data))
+                manifest_data = manifest.to_json().encode()
+                info = tarfile.TarInfo(name="manifest.json")
+                info.size = len(manifest_data)
+                tar.addfile(info, io.BytesIO(manifest_data))
+            pending.replace(archive_path)
 
         compressed_size = archive_path.stat().st_size
         ratio = (1 - compressed_size / total_size) * 100 if total_size > 0 else 0
@@ -201,7 +211,7 @@ class BackupManager:
         logger.info(
             "Backup created: %s (%d files, %.1f KB → %.1f KB, %.0f%% compression)",
             archive_path.name,
-            len(file_paths),
+            len(files_info),
             total_size / 1024,
             compressed_size / 1024,
             ratio,

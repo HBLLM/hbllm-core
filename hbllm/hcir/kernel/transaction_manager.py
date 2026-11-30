@@ -400,7 +400,7 @@ class TransactionManager:
                 )
         except Exception as exc:
             if undo_entries:
-                self._revert_in_flight(undo_entries)
+                self._revert_in_flight(undo_entries, record_events=not callable(batch_fn))
             self._undo_logs.pop(transaction.id, None)
             self._tx_versions.pop(transaction.id, None)
             transaction.status = TransactionStatus.REJECTED
@@ -940,16 +940,40 @@ class TransactionManager:
                 self._apply_one(op, transaction.author, undo_entries)
         except Exception:
             if undo_entries:
-                self._revert_in_flight(undo_entries)
+                self._revert_in_flight(
+                    undo_entries,
+                    record_events=not callable(
+                        getattr(self._workspace._event_store, "batch", None)
+                    ),
+                )
             raise
         return undo_entries
 
-    def _revert_in_flight(self, undo_entries: list[dict[str, Any]]) -> None:
+    def _revert_in_flight(self, undo_entries: list[dict[str, Any]], *, record_events: bool) -> None:
         inverse = self._inverse_from_undo(undo_entries)
+        ws = self._workspace
         scratch: list[dict[str, Any]] = []
         for op in inverse:
             try:
-                self._apply_one(op, KERNEL_AUTHOR, scratch)
+                # The event store rolls back the batch independently.
+                if record_events:
+                    self._apply_one(op, KERNEL_AUTHOR, scratch)
+                elif op.op == TransactionOp.UPSERT_NODE:
+                    ws._upsert_node(
+                        self._deserialize_node(op.node_data or {}),
+                        author=KERNEL_AUTHOR,
+                        record_event=False,
+                    )
+                elif op.op == TransactionOp.REMOVE_NODE and op.node_id:
+                    ws._remove_node(op.node_id, author=KERNEL_AUTHOR, record_event=False)
+                elif op.op in (TransactionOp.ADD_EDGE, TransactionOp.UPSERT_EDGE):
+                    ws._upsert_edge(
+                        HCIREdge.model_validate(op.edge_data),
+                        author=KERNEL_AUTHOR,
+                        record_event=False,
+                    )
+                elif op.op == TransactionOp.REMOVE_EDGE and op.edge_id:
+                    ws._remove_edge(op.edge_id, author=KERNEL_AUTHOR, record_event=False)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.critical("In-flight revert failed for %s: %s", op.op, exc)
 
