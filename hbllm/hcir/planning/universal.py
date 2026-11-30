@@ -46,6 +46,18 @@ from hbllm.hcir.planning.stabilization_ilqr import (
     extract_se3_pose,
     prefers_ilqr_stabilization,
 )
+from hbllm.hcir.planning.synergies import (
+    compose_reach_and_probe_synergy,
+    compute_motion_stride,
+    detect_oscillating_partial_step,
+    extract_entity_cells,
+    filter_stochastic_mcts_candidates,
+    find_unprobed_adjacent_action,
+    plan_frontier_bfs,
+    plan_geodesic_reach,
+    rank_pursuit_targets,
+    rank_safe_fallback,
+)
 from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspaceGeometry
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance
@@ -2035,30 +2047,15 @@ class UniversalSymbolicPlanner:
         reaches_top_goal: bool,
     ) -> bool:
         """Reject non-terminal heuristic/subgoal steps that ping-pong over recently visited states."""
-        if reaches_top_goal or not self.transition_graph:
-            return False
-        pkey = canonical_param_key(first_step.params)
-        edge = self.transition_graph.get(start_sig, {}).get((first_step.action_id, pkey))
-        if edge is None:
-            return False
-        if edge.next_sig == start_sig or edge.changed_count == 0:
-            return True
-        if not self.episode_trajectory:
-            return False
-        prev_traj_sig = self.episode_trajectory[-1][0]
-        recent_sigs = [t[0] for t in self.episode_trajectory[-6:]]
-        if edge.next_sig == prev_traj_sig and (
-            self._state_visit_counts.get(edge.next_sig, 0) >= 2
-            or (len(recent_sigs) >= 3 and len(set(recent_sigs[-4:])) <= 2)
-        ):
-            return True
-        if (
-            len(recent_sigs) >= 4
-            and self._state_visit_counts.get(edge.next_sig, 0) >= 3
-            and edge.next_sig in recent_sigs
-        ):
-            return True
-        return False
+        return detect_oscillating_partial_step(
+            transition_graph=self.transition_graph,
+            episode_trajectory=self.episode_trajectory,
+            state_visit_counts=self._state_visit_counts,
+            start_sig=start_sig,
+            action_id=first_step.action_id,
+            param_key=canonical_param_key(first_step.params),
+            reaches_top_goal=reaches_top_goal,
+        )
 
     def _plan_multi_step_rules(
         self,
@@ -2588,73 +2585,29 @@ class UniversalSymbolicPlanner:
 
         if not self.transition_graph:
             return fallback_untried
-        cand_map = {(aid, canonical_param_key(prm)): (aid, prm) for aid, prm in candidates}
-        active_cand_count = max(
-            1,
-            sum(
-                1
-                for (aid_c, _), (_, prm_c) in cand_map.items()
-                if not (
-                    stalled_param_aid is not None
-                    and aid_c == stalled_param_aid
-                    and prm_c is not None
-                )
-            ),
+        hops = plan_frontier_bfs(
+            start_sig=start_sig,
+            transition_graph=self.transition_graph,
+            candidates=candidates,
+            stalled_param_aid=stalled_param_aid,
+            conflict_level=self.conflict_level,
+            state_visit_counts=self._state_visit_counts,
+            action_progress_bias=self._action_progress_bias,
+            failed_prefixes=self.failed_prefixes,
+            prefix_failed_fn=self.is_prefix_failed,
+            param_registry=self._param_registry,
+            param_key_fn=canonical_param_key,
         )
-        queue: deque[tuple[bytes, list[PlannedStep]]] = deque([(start_sig, [])])
-        visited: set[bytes] = {start_sig}
-        progress_w = max(0.0, 1.0 - self.conflict_level)
-        while queue and len(visited) < 512:
-            sig, path = queue.popleft()
-            if len(path) >= 12:
-                continue
-            out_edges = self.transition_graph.get(sig, {})
-            has_unexplored = (
-                any(
-                    (aid_c, pk_c) not in out_edges
-                    and not (
-                        stalled_param_aid is not None
-                        and aid_c == stalled_param_aid
-                        and prm_c is not None
-                    )
-                    for (aid_c, pk_c), (_, prm_c) in cand_map.items()
-                )
-                if stalled_param_aid is not None
-                else len(out_edges) < active_cand_count
+        if hops:
+            steps = [PlannedStep(action_id=aid, params=prm, rule_id=rid) for aid, prm, rid in hops]
+            stream = compile_symbolic_plan_to_stream(steps, goal_id="frontier_discovery")
+            return PlannedExecution(
+                steps=steps,
+                goal_id="frontier_discovery",
+                instruction_stream=stream,
+                branch="frontier_discovery",
+                confidence=0.55,
             )
-            if sig != start_sig and has_unexplored and path:
-                first = path[0]
-                if not self.is_prefix_failed(start_sig, first.action_id, first.params):
-                    stream = compile_symbolic_plan_to_stream(path, goal_id="frontier_discovery")
-                    return PlannedExecution(
-                        steps=path,
-                        goal_id="frontier_discovery",
-                        instruction_stream=stream,
-                        branch="frontier_discovery",
-                        confidence=0.55,
-                    )
-            ordered_edges = sorted(
-                out_edges.items(),
-                key=lambda kv: (
-                    self._state_visit_counts.get(kv[1].next_sig, 0)
-                    if self.conflict_level >= 0.5
-                    else 0,
-                    -progress_w * self._action_progress_bias.get(kv[0], 0.0),
-                ),
-            )
-            for (aid, pkey), edge in ordered_edges:
-                if edge.is_failure or edge.changed_count <= 0 or edge.next_sig in visited:
-                    continue
-                if (sig, ((aid, pkey),)) in self.failed_prefixes:
-                    continue
-                visited.add(edge.next_sig)
-                prm = self._param_registry.get(pkey)
-                queue.append(
-                    (
-                        edge.next_sig,
-                        [*path, PlannedStep(action_id=aid, params=prm, rule_id="frontier_hop")],
-                    )
-                )
         return fallback_untried
 
     def _build_stream_execution(
@@ -2926,204 +2879,95 @@ class UniversalSymbolicPlanner:
             and not self._is_memory_blocked(observation.facts, aid)
             and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
         ]
-
-        step_stride = max(1, max((abs(dr) + abs(dc) for _, _, (dr, dc) in move_acts), default=1))
-        # 1. If already adjacent to an un-probed reachable entity, test calibrated non-motion actions first
+        step_stride = compute_motion_stride(move_acts)
         sep_count = int(observation.facts.get("sep_count", 0) or 0)
-        adj_entities = [
-            e
-            for e in entities
-            if int(e.get("feat", -1)) not in self._fatal_features
-            and 1 <= abs(int(e["pos"][0]) - mr) + abs(int(e["pos"][1]) - mc) <= step_stride
-        ]
-        adj_entities.sort(
-            key=lambda e: (
-                0 if int(e.get("feat", -1)) in self._terminal_success_features else 1,
-                0 if (sep_count > 0 and e.get("paired")) else 1,
-                0 if int(e.get("count", 0)) == 1 else 1,
-            )
+
+        # 1. Adjacent Probe Primitive: interact when already within one stride of an un-probed entity
+        probe_hop = find_unprobed_adjacent_action(
+            entities=entities,
+            ego=(mr, mc),
+            step_stride=step_stride,
+            non_motion=non_motion,
+            fatal_features=self._fatal_features,
+            terminal_success_features=self._terminal_success_features,
+            sep_count=sep_count,
+            entity_probe_done=self._entity_probe_done,
+            probed_entity_actions=self._probed_entity_actions,
+            param_key_fn=canonical_param_key,
         )
-        for ent in adj_entities:
-            epos = (int(ent["pos"][0]), int(ent["pos"][1]))
-            ef = int(ent["feat"])
-            if (epos, ef) in self._entity_probe_done:
-                continue
-            probed = self._probed_entity_actions.get((epos, ef), set())
-            for nm_aid, nm_prm in non_motion:
-                nm_key = (nm_aid, canonical_param_key(nm_prm))
-                if nm_key not in probed:
-                    step = PlannedStep(action_id=nm_aid, params=nm_prm, rule_id="probe_entity_adj")
-                    return self._build_stream_execution(
-                        [step],
-                        goal_id="entity_probe",
-                        branch="epistemic_entity_probe",
-                        confidence=0.75,
-                        workspace=workspace,
-                        services=services,
-                        execute_in_vm=execute_in_vm,
-                    )
-
-        # 2. Rank reachable candidate target entities cleanly by Spelke priors + novelty
-        def _ent_cells(ent_obj: Mapping[str, Any]) -> set[tuple[int, int]]:
-            return {
-                (int(pt[0]), int(pt[1]))
-                for pt in (ent_obj.get("cells") or (ent_obj.get("pos", ()),))
-                if len(pt) == 2
-            }
-
-        def _is_fatal_ent(ent_obj: Mapping[str, Any]) -> bool:
-            ef_e = int(ent_obj.get("feat", -1))
-            sz_e = int(ent_obj.get("size", 1))
-            raw_shp = ent_obj.get("shape")
-            shp_hit = (
-                sz_e >= 2
-                and isinstance(raw_shp, (list, tuple))
-                and len(raw_shp) == 2
-                and (int(raw_shp[0]), int(raw_shp[1])) in self._fatal_shapes
-            )
-            return ef_e in self._fatal_features or shp_hit
-
-        def _is_success_ent(ent_obj: Mapping[str, Any]) -> bool:
-            ef_e = int(ent_obj.get("feat", -1))
-            sz_e = int(ent_obj.get("size", 1))
-            raw_shp = ent_obj.get("shape")
-            shp_hit = (
-                sz_e >= 2
-                and isinstance(raw_shp, (list, tuple))
-                and len(raw_shp) == 2
-                and (int(raw_shp[0]), int(raw_shp[1])) in self._terminal_success_shapes
-            )
-            return ef_e in self._terminal_success_features or shp_hit
-
-        fatal_cells: set[tuple[int, int]] = set(self._fatal_positions)
-        for e in entities:
-            if _is_fatal_ent(e):
-                fatal_cells.update(_ent_cells(e))
-        has_locked_or_sep = sep_count > 0 or bool(self._step_blocked_targets)
-        candidates: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
-        for ent in entities:
-            ef = int(ent.get("feat", -1))
-            if not ent.get("reachable") and ef >= 0:
-                self._separated_features.add(ef)
-            if _is_fatal_ent(ent) or not ent.get("reachable"):
-                continue
-            epos = (int(ent["pos"][0]), int(ent["pos"][1]))
-            ent_c = _ent_cells(ent)
-            if epos in self._fatal_positions or (ent_c and ent_c.issubset(self._fatal_positions)):
-                continue
-            step_blocked = (epos, ef) in self._step_blocked_targets
-            probed = self._probed_entity_actions.get((epos, ef), set())
-            unprobed_nm = (epos, ef) not in self._entity_probe_done and any(
-                (nm_aid, canonical_param_key(nm_prm)) not in probed for nm_aid, nm_prm in non_motion
-            )
-            already_stepped = any(
-                (aid, canonical_param_key(prm)) in probed for aid, prm, _ in move_acts
-            )
-            is_goal = _is_success_ent(ent)
-            if step_blocked and not unprobed_nm:
-                continue
-            if already_stepped and not unprobed_nm and not is_goal:
-                continue
-            if ef in self._coupled_features and any(
-                int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
-                for o in entities
-            ):
-                continue
-            is_goal_pri = 0 if is_goal else 1
-            unlocked_pri = 0 if ef in self._separated_features else 1
-            paired_pri = 0 if (has_locked_or_sep and ent.get("paired")) else 1
-            singleton_pri = 0 if int(ent.get("count", 0)) == 1 else 1
-            fresh_pri = 0 if not step_blocked else 1
-            gd = int(ent.get("geo_dist") if ent.get("geo_dist") is not None else 999)
-            candidates.append(
-                ((is_goal_pri, unlocked_pri, paired_pri, singleton_pri, fresh_pri, gd), ent)
+        if probe_hop is not None:
+            p_aid, p_prm, p_rid = probe_hop
+            return self._build_stream_execution(
+                [PlannedStep(action_id=p_aid, params=p_prm, rule_id=p_rid)],
+                goal_id="entity_probe",
+                branch="epistemic_entity_probe",
+                confidence=0.75,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
             )
 
+        # 2. Rank reachable candidate targets via Spelke priors & compose approach+interact synergies
+        candidates, fatal_cells = rank_pursuit_targets(
+            entities=entities,
+            move_acts=move_acts,
+            non_motion=non_motion,
+            fatal_features=self._fatal_features,
+            fatal_shapes=self._fatal_shapes,
+            terminal_success_features=self._terminal_success_features,
+            terminal_success_shapes=self._terminal_success_shapes,
+            fatal_positions=self._fatal_positions,
+            step_blocked_targets=self._step_blocked_targets,
+            entity_probe_done=self._entity_probe_done,
+            probed_entity_actions=self._probed_entity_actions,
+            separated_features=self._separated_features,
+            coupled_features=self._coupled_features,
+            sep_count=sep_count,
+            param_key_fn=canonical_param_key,
+        )
         if not candidates:
             return None
-        candidates.sort(key=lambda item: item[0])
-        other_non_win = set(fatal_cells)
+
+        start_sig = observation.resolved_signature()
+        entity_anchors = {
+            (int(e["pos"][0]), int(e["pos"][1])) for e in entities if len(e.get("pos", ())) == 2
+        }
+
+        def _first_step_blocked(aid: str | int, prm: dict[str, Any] | None) -> bool:
+            return self.is_prefix_failed(start_sig, aid, prm) or self._is_fatal_step(
+                observation, aid, prm
+            )
 
         for _, ent in candidates:
             tpos = (int(ent["pos"][0]), int(ent["pos"][1]))
-            target_cells = _ent_cells(ent) or {tpos}
+            target_cells = extract_entity_cells(ent) or {tpos}
             ef = int(ent["feat"])
             adj_only = (tpos, ef) in self._step_blocked_targets
-            other_entities: set[tuple[int, int]] = set()
-            for e in entities:
-                if tuple(e["pos"]) != tpos:
-                    other_entities.update(_ent_cells(e))
-            pq: list[tuple[int, int, tuple[int, int], list[PlannedStep]]] = [(0, 0, (mr, mc), [])]
-            best_cost: dict[tuple[int, int], int] = {(mr, mc): 0}
-            found: list[PlannedStep] | None = None
-            ctr = 0
-            while pq and len(best_cost) < 600:
-                cost, _, (cr, cc), path = heapq.heappop(pq)
-                if (
-                    adj_only
-                    and any(
-                        1 <= abs(cr - tr) + abs(cc - tc) <= step_stride for tr, tc in target_cells
-                    )
-                    and path
-                ):
-                    found = path
-                    break
-                if not adj_only and (cr, cc) in target_cells and path:
-                    found = path
-                    break
-                for aid, prm, (dr, dc) in move_acts:
-                    nr, nc = cr + dr, cc + dc
-                    if not (0 <= nr < H and 0 <= nc < W):
-                        continue
-                    nxt = (nr, nc)
-                    if nxt in obstacles or nxt in fatal_cells or nxt in other_non_win:
-                        continue
-                    if nxt not in target_cells and nxt in other_entities:
-                        continue
-                    if not path and (
-                        self.is_prefix_failed(observation.resolved_signature(), aid, prm)
-                        or self._is_fatal_step(observation, aid, prm)
-                        or self._is_oscillating_partial_step(
-                            observation.resolved_signature(),
-                            PlannedStep(action_id=aid, params=prm, rule_id="pursuit_hop"),
-                            reaches_top_goal=False,
-                        )
-                    ):
-                        if nxt in target_cells:
-                            self._dir_blocked_targets.add((tpos, ef, (dr, dc)))
-                        continue
-                    step_penalty = 1
-                    if nxt in target_cells:
-                        if (tpos, ef, (dr, dc)) in self._dir_blocked_targets:
-                            continue
-                        far = (tpos[0] + dr, tpos[1] + dc)
-                        far2 = (far[0] + dr, far[1] + dc)
-                        if far in obstacles:
-                            step_penalty = 80
-                        elif far2 in obstacles or (
-                            ((far[0] - 1, far[1]) in obstacles or (far[0] + 1, far[1]) in obstacles)
-                            and (
-                                (far[0], far[1] - 1) in obstacles
-                                or (far[0], far[1] + 1) in obstacles
-                            )
-                        ):
-                            step_penalty = 60
-                    new_cost = cost + step_penalty
-                    if new_cost < best_cost.get(nxt, 10**9):
-                        best_cost[nxt] = new_cost
-                        ctr += 1
-                        heapq.heappush(
-                            pq,
-                            (
-                                new_cost,
-                                ctr,
-                                nxt,
-                                [
-                                    *path,
-                                    PlannedStep(action_id=aid, params=prm, rule_id="pursuit_hop"),
-                                ],
-                            ),
-                        )
+            other_entities = entity_anchors - {tpos}
+
+            reach_hops = plan_geodesic_reach(
+                start=(mr, mc),
+                target_pos=tpos,
+                target_feat=ef,
+                target_cells=target_cells,
+                shape=(H, W),
+                move_acts=move_acts,
+                obstacles=obstacles,
+                fatal_cells=fatal_cells,
+                other_entities=other_entities,
+                dir_blocked_targets=self._dir_blocked_targets,
+                first_step_blocked_fn=_first_step_blocked,
+                adj_only=adj_only,
+                step_stride=step_stride,
+            )
+            found: list[PlannedStep] | None = (
+                [
+                    PlannedStep(action_id=aid, params=prm, rule_id=rid)
+                    for aid, prm, rid in reach_hops
+                ]
+                if reach_hops
+                else None
+            )
             if found and has_dynamic_fatal:
                 traj_pts = [(mr, mc)]
                 tr_r, tr_c = mr, mc
@@ -3143,7 +2987,6 @@ class UniversalSymbolicPlanner:
                     fatal_features=self._fatal_features,
                     fatal_shapes=self._fatal_shapes,
                 ):
-                    # Try safest 1-step dodge or wait action when shortest trajectory intersects cone
                     safe_move = next(
                         (
                             (aid_s, prm_s)
@@ -3182,6 +3025,22 @@ class UniversalSymbolicPlanner:
                     else:
                         found = None
             if found:
+                # Bind reach + probe into a coordinated Option synergy when approaching an un-probed target
+                if found[0].rule_id == "pursuit_hop" and reach_hops is not None:
+                    bound_hops = compose_reach_and_probe_synergy(
+                        reach_hops=reach_hops,
+                        target_pos=tpos,
+                        target_feat=ef,
+                        adj_only=adj_only,
+                        non_motion=non_motion,
+                        entity_probe_done=self._entity_probe_done,
+                        probed_entity_actions=self._probed_entity_actions,
+                        param_key_fn=canonical_param_key,
+                    )
+                    found = [
+                        PlannedStep(action_id=aid, params=prm, rule_id=rid)
+                        for aid, prm, rid in bound_hops
+                    ]
                 return self._build_stream_execution(
                     found,
                     goal_id=f"target_feat_{ef}",
@@ -3191,7 +3050,7 @@ class UniversalSymbolicPlanner:
                     services=services,
                     execute_in_vm=execute_in_vm,
                 )
-            elif not adj_only and abs(mr - tpos[0]) + abs(mc - tpos[1]) == 1:
+            elif not adj_only and 1 <= abs(mr - tpos[0]) + abs(mc - tpos[1]) <= step_stride:
                 self._step_blocked_targets.add((tpos, ef))
         return None
 
@@ -3778,50 +3637,21 @@ class UniversalSymbolicPlanner:
             and not self._actuator_bounds
         )
         if is_stoch_obs:
-            mcts_cands: list[tuple[str | int, dict[str, Any] | None, str]] = []
-            if observation.candidate_bindings:
-                for aid, prm in observation.candidate_bindings:
-                    if aid in avail_set:
-                        p_d = dict(prm) if prm else None
-                        pk = canonical_param_key(p_d)
-                        te = edges_here.get((aid, pk))
-                        has_branch_k = (
-                            len(self._belief_tree.model.outcomes.get((state_sig, aid, pk), {})) >= 2
-                        )
-                        if (
-                            self.is_dead_end(state_sig, aid, p_d)
-                            or self.is_prefix_failed(state_sig, aid, p_d)
-                            or self._is_memory_blocked(observation.facts, aid)
-                            or self._is_fatal_step(observation, aid, p_d)
-                            or (
-                                te is not None
-                                and te.next_sig == state_sig
-                                and te.changed_count == 0
-                                and not has_branch_k
-                            )
-                        ):
-                            continue
-                        mcts_cands.append((aid, p_d, pk))
-            for aid in avail_ids:
-                if not any(c[0] == aid for c in mcts_cands):
-                    te = edges_here.get((aid, ""))
-                    has_branch_k = (
-                        len(self._belief_tree.model.outcomes.get((state_sig, aid, ""), {})) >= 2
-                    )
-                    if (
-                        self.is_dead_end(state_sig, aid, None)
-                        or self.is_prefix_failed(state_sig, aid, None)
-                        or self._is_memory_blocked(observation.facts, aid)
-                        or self._is_fatal_step(observation, aid, None)
-                        or (
-                            te is not None
-                            and te.next_sig == state_sig
-                            and te.changed_count == 0
-                            and not has_branch_k
-                        )
-                    ):
-                        continue
-                    mcts_cands.append((aid, None, ""))
+            mcts_cands = filter_stochastic_mcts_candidates(
+                state_sig=state_sig,
+                avail_ids=avail_ids,
+                avail_set=avail_set,
+                candidate_bindings=observation.candidate_bindings,
+                edges_here=edges_here,
+                outcomes=self._belief_tree.model.outcomes,
+                unsafe_fn=lambda sg, aid, prm: (
+                    self.is_dead_end(sg, aid, prm)
+                    or self.is_prefix_failed(sg, aid, prm)
+                    or self._is_memory_blocked(observation.facts, aid)
+                    or self._is_fatal_step(observation, aid, prm)
+                ),
+                param_key_fn=canonical_param_key,
+            )
             g_list = list(observation.goals) or list(self.goals.values())
             g_eval = g_list[0].evaluate_distance if g_list else None
             mcts_res = (
@@ -3909,37 +3739,26 @@ class UniversalSymbolicPlanner:
             return self._finalize_execution(front_exec)
 
         # 4. Safe fallback avoiding dead-ends, self-loops, immediate reversals, and revisited states
-        edges_here = self.transition_graph.get(state_sig, {})
-        prev_traj_sig = self.episode_trajectory[-1][0] if self.episode_trajectory else None
-        progress_w = max(0.0, 1.0 - self.conflict_level)
-        safe_ranked: list[tuple[int, int, int, float, int, str | int, dict[str, Any] | None]] = []
-        for idx, (aid, prm) in enumerate(candidates):
-            if (
-                self.is_dead_end(state_sig, aid, prm)
-                or self.is_prefix_failed(state_sig, aid, prm)
+        safe_hop = rank_safe_fallback(
+            state_sig=state_sig,
+            candidates=candidates,
+            edges_here=self.transition_graph.get(state_sig, {}),
+            prev_traj_sig=self.episode_trajectory[-1][0] if self.episode_trajectory else None,
+            conflict_level=self.conflict_level,
+            state_visit_counts=self._state_visit_counts,
+            action_progress_bias=self._action_progress_bias,
+            memory_prior_fn=lambda aid, prm: self._score_memory_prior(observation, aid, prm),
+            unsafe_fn=lambda sg, aid, prm: (
+                self.is_dead_end(sg, aid, prm)
+                or self.is_prefix_failed(sg, aid, prm)
                 or self._is_memory_blocked(observation.facts, aid)
                 or self._is_fatal_step(observation, aid, prm)
-            ):
-                continue
-            pkey = canonical_param_key(prm)
-            known_edge = edges_here.get((aid, pkey))
-            mutates = 0 if (known_edge is not None and known_edge.changed_count == 0) else 1
-            not_reversal = (
-                0 if (known_edge is not None and known_edge.next_sig == prev_traj_sig) else 1
-            )
-            dest_visits = (
-                -self._state_visit_counts.get(known_edge.next_sig, 0)
-                if known_edge is not None
-                else 0
-            )
-            bias = progress_w * self._action_progress_bias.get(
-                (aid, pkey), 0.0
-            ) + self._score_memory_prior(observation, aid, prm)
-            safe_ranked.append((mutates, not_reversal, dest_visits, bias, -idx, aid, prm))
-        if safe_ranked:
-            safe_ranked.sort(reverse=True)
-            _, _, _, _, _, aid, prm = safe_ranked[0]
-            step = PlannedStep(action_id=aid, params=prm, rule_id="safe_fallback")
+            ),
+            param_key_fn=canonical_param_key,
+        )
+        if safe_hop is not None:
+            aid, prm, rid = safe_hop
+            step = PlannedStep(action_id=aid, params=prm, rule_id=rid)
             stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
             return self._finalize_execution(
                 PlannedExecution(

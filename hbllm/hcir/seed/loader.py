@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import re
 from collections.abc import Mapping, Sequence
@@ -44,25 +45,33 @@ def _assert_domain_purity(raw_text: str) -> None:
         )
 
 
-def load_hcir_seed_spec(path: Path | str) -> dict[str, Any]:
-    """Load and validate a plugin or external declarative `.hcir` / `.hcir.yaml` seed."""
-    seed_path = Path(path)
-    raw_text = seed_path.read_text(encoding="utf-8")
+@functools.lru_cache(maxsize=16)
+def _load_cached_yaml_mapping(
+    path_str: str,
+    mtime_ns: int,
+    check_purity: bool,
+) -> dict[str, Any]:
+    raw_text = Path(path_str).read_text(encoding="utf-8")
+    if check_purity:
+        _assert_domain_purity(raw_text)
     loaded = yaml.safe_load(raw_text)
     if not isinstance(loaded, Mapping):
-        raise ValueError(f"Invalid seed format in {seed_path}: expected mapping")
+        raise ValueError(f"Invalid seed format in {path_str}: expected mapping")
     return dict(loaded)
+
+
+def load_hcir_seed_spec(path: Path | str) -> dict[str, Any]:
+    """Load and validate a plugin or external declarative `.hcir` / `.hcir.yaml` seed."""
+    seed_path = Path(path).resolve()
+    cached = _load_cached_yaml_mapping(str(seed_path), seed_path.stat().st_mtime_ns, False)
+    return copy.deepcopy(cached)
 
 
 def load_core_priors_spec(path: Path | None = None) -> dict[str, Any]:
     """Load and validate the declarative `.hcir` Spelke/active-inference seed YAML."""
-    seed_path = Path(path) if path is not None else DEFAULT_CORE_PRIORS_PATH
-    raw_text = seed_path.read_text(encoding="utf-8")
-    _assert_domain_purity(raw_text)
-    loaded = yaml.safe_load(raw_text)
-    if not isinstance(loaded, Mapping):
-        raise ValueError(f"Invalid seed format in {seed_path}: expected mapping")
-    return dict(loaded)
+    seed_path = (Path(path) if path is not None else DEFAULT_CORE_PRIORS_PATH).resolve()
+    cached = _load_cached_yaml_mapping(str(seed_path), seed_path.stat().st_mtime_ns, True)
+    return copy.deepcopy(cached)
 
 
 @functools.lru_cache(maxsize=8)
