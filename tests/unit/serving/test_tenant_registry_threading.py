@@ -123,3 +123,49 @@ async def test_eviction_closes_store_and_rebuild_recovers_data(
         assert "jay" in texts
     finally:
         sys_a2.close()
+
+
+@pytest.mark.asyncio
+async def test_busy_tenant_eviction_and_cold_build_leave_loop_responsive(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    registry = CognitiveSystemRegistry(None, max_tenants=1, max_sessions=2)
+    cold_started = threading.Event()
+    release = threading.Event()
+    events = []
+
+    def build(config):
+        tenant = config.tenant_id
+        events.append((tenant, "open"))
+        if tenant == "cold":
+            cold_started.set()
+            assert release.wait(5)
+        return SimpleNamespace(
+            process_dialogue=lambda text, **kw: events.append((tenant, text)),
+            close=lambda: events.append((tenant, "close")),
+        )
+
+    monkeypatch.setattr("hbllm.runtime.bootstrap.build_cognitive_system", build)
+    try:
+        cold = asyncio.create_task(registry.process_dialogue("cold", "first"))
+        assert await asyncio.to_thread(cold_started.wait, 2)
+        await asyncio.wait_for(registry.process_dialogue("warm", "second"), 2)
+        reopened = asyncio.create_task(registry.process_dialogue("cold", "third"))
+        release.set()
+        await asyncio.gather(cold, reopened)
+        assert [event for tenant, event in events if tenant == "cold"] == [
+            "open",
+            "first",
+            "close",
+            "open",
+            "third",
+        ]
+        for tenant in ("a", "b", "c"):
+            registry.record_session_turn(tenant, "s", "user", tenant)
+        assert registry.get_session_turns("a", "s") == []
+        assert registry.get_session_turns("c", "s")[0]["content"] == "c"
+    finally:
+        release.set()
+        registry.close_all()
+    assert not registry._retiring

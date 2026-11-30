@@ -15,8 +15,9 @@ checks and branch identification.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from hbllm.hcir.graph import CognitiveGraph, HCIREdge, HCIRNode
@@ -128,6 +129,7 @@ class SnapshotManager:
     def __init__(self, event_store: IEventStore) -> None:
         self._event_store = event_store
         self._snapshots: dict[int, Snapshot] = {}
+        self._publish_lock = threading.Lock()
         self._current_version = 0
         self._branches: dict[str, int] = {"main": 0}  # branch → latest version
 
@@ -254,23 +256,37 @@ class SnapshotManager:
         )
         self._maybe_compact()
 
-    def create_snapshot(self, graph: CognitiveGraph, branch: str = "main") -> Snapshot:
+    def create_snapshot(
+        self, graph: CognitiveGraph, branch: str = "main", *, publish: bool = True
+    ) -> Snapshot:
         """Create a snapshot bookmark at the current event log position."""
-        self._current_version += 1
         content_hash = self._hash_graph(graph)
         parent = self._branches.get(branch)
 
         snap = Snapshot(
-            version=self._current_version,
+            version=self._current_version + 1,
             sequence=self._event_store.latest_sequence(),
             content_hash=content_hash,
             timestamp=time.time(),
             branch=branch,
             parent_version=parent,
         )
-        self._snapshots[snap.version] = snap
-        self._branches[branch] = snap.version
+        if publish:
+            return self.publish_snapshot(snap)
         return snap
+
+    def publish_snapshot(self, snap: Snapshot) -> Snapshot:
+        """Advance the branch head after the event-store batch commits."""
+        with self._publish_lock:
+            published = replace(
+                snap,
+                version=self._current_version + 1,
+                parent_version=self._branches.get(snap.branch),
+            )
+            self._snapshots[published.version] = published
+            self._branches[published.branch] = published.version
+            self._current_version = published.version
+            return published
 
     def get_snapshot(self, version: int) -> Snapshot | None:
         return self._snapshots.get(version)

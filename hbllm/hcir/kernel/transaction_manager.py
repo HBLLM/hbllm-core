@@ -389,7 +389,7 @@ class TransactionManager:
         try:
             with batch_cm:
                 undo_entries = self._apply_operations(transaction)
-                snap = self._workspace.create_snapshot()
+                snap = self._workspace.create_snapshot(publish=False)
                 self._workspace.snapshot_manager.record_kernel_event(
                     EventType.TRANSACTION_COMMITTED,
                     {
@@ -420,6 +420,7 @@ class TransactionManager:
             return transaction
 
         # The durable commit succeeded — only now record the commit.
+        snap = self._workspace.snapshot_manager.publish_snapshot(snap)
         self._tx_versions[transaction.id] = snap.version
         transaction.status = TransactionStatus.COMMITTED
         self._record_committed(transaction, undo_entries or [])

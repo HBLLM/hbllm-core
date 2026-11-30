@@ -523,9 +523,9 @@ class HCIRWorkspaceState:
 
     # ── Snapshot & Branching ─────────────────────────────────────────
 
-    def create_snapshot(self, branch: str = "main") -> Snapshot:
+    def create_snapshot(self, branch: str = "main", *, publish: bool = True) -> Snapshot:
         """Create a version snapshot at the current state."""
-        return self._snapshot_manager.create_snapshot(self._graph, branch)
+        return self._snapshot_manager.create_snapshot(self._graph, branch, publish=publish)
 
     def fork(
         self,

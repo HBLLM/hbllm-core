@@ -18,9 +18,9 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,26 +41,16 @@ def _sanitize_tenant_slug(tenant_id: str) -> str:
 class _TenantRuntime:
     """A tenant's system plus the single thread that owns its resources."""
 
-    system: Any
+    ready: Future[Any]
     executor: ThreadPoolExecutor
 
-    def close_async(self) -> None:
-        """Queue ``system.close()`` behind any pending turns, then retire the executor."""
+    def run(self, operation: Callable[[Any], Any]) -> Any:
+        return operation(self.ready.result())
+
+    def close(self) -> None:
         try:
-            future = self.executor.submit(self._close_and_shutdown)
-        except RuntimeError:  # executor already shut down
-            return
-
-        def _log_close_failure(fut: Any) -> None:
-            exc = fut.exception()
-            if exc is not None:
-                logger.warning("Tenant system close failed: %s", exc)
-
-        future.add_done_callback(_log_close_failure)
-
-    def _close_and_shutdown(self) -> None:
-        try:
-            self.system.close()
+            if self.ready.exception() is None:
+                self.ready.result().close()
         finally:
             self.executor.shutdown(wait=False)
 
@@ -74,11 +64,13 @@ class CognitiveSystemRegistry:
         *,
         max_tenants: int = 64,
         enable_grounding: bool = True,
+        max_sessions: int = 1024,
     ) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._systems: OrderedDict[str, _TenantRuntime] = OrderedDict()
-        self._creation_guards: dict[str, threading.Lock] = {}
-        self._session_turns: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._retiring: dict[str, Future[None]] = {}
+        self._max_sessions = max(1, max_sessions)
+        self._session_turns: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
         self._max_tenants = max(1, max_tenants)
         self._enable_grounding = enable_grounding
         self.hcir_fallback_count: int = 0
@@ -96,67 +88,61 @@ class CognitiveSystemRegistry:
         else:
             self._base_dir = Path(str(base_memory_dir)).resolve()
 
-    def _runtime_for(self, tenant_id: str) -> _TenantRuntime:
-        """Return the ``_TenantRuntime`` for *tenant_id*, building it once if needed.
+    def _build(self, tenant_id: str, previous: Future[None] | None) -> Any:
+        from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
-        The system build runs ON the tenant executor so the SQLite connection
-        belongs to the owning thread.  ``self._lock`` is never held during the
-        build; a per-tenant guard serializes concurrent first requests.
-        """
-        if not tenant_id or not isinstance(tenant_id, str):
-            raise ValueError("tenant_id must be a non-empty string")
-
-        with self._lock:
-            rt = self._systems.get(tenant_id)
-            if rt is not None:
-                self._systems.move_to_end(tenant_id)
-                return rt
-            guard = self._creation_guards.setdefault(tenant_id, threading.Lock())
-
-        with guard:
-            with self._lock:
-                rt = self._systems.get(tenant_id)
-                if rt is not None:
-                    self._systems.move_to_end(tenant_id)
-                    return rt
-
-            from hbllm.runtime.bootstrap import (
-                CognitiveSystemConfig,
-                build_cognitive_system,
-            )
-
-            slug = _sanitize_tenant_slug(tenant_id)
-            mem_dir = (self._base_dir / slug) if self._base_dir is not None else None
-            cfg = CognitiveSystemConfig(
+        if previous is not None:
+            previous.result()
+        slug = _sanitize_tenant_slug(tenant_id)
+        return build_cognitive_system(
+            CognitiveSystemConfig(
                 world_id=f"tenant_{slug}",
-                memory_dir=mem_dir,
+                memory_dir=self._base_dir / slug if self._base_dir is not None else None,
                 tenant_id=tenant_id,
                 enable_logging=False,
                 enable_grounding=self._enable_grounding,
                 enable_brain_llm=False,
             )
-            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"hcir-tenant-{slug}")
-            try:
-                system = executor.submit(build_cognitive_system, cfg).result()
-            except Exception:
-                executor.shutdown(wait=False)
-                raise
-            rt = _TenantRuntime(system=system, executor=executor)
+        )
 
-            evicted: list[_TenantRuntime] = []
+    def _retire(self, tenant_id: str, runtime: _TenantRuntime) -> None:
+        """Called under the registry lock, after the last accepted submission."""
+        closed = runtime.executor.submit(runtime.close)
+        self._retiring[tenant_id] = closed
+
+        def finished(future: Future[None]) -> None:
             with self._lock:
+                if self._retiring.get(tenant_id) is future:
+                    del self._retiring[tenant_id]
+            if future.exception() is not None:
+                logger.error("Tenant runtime close failed: %s", future.exception())
+
+        closed.add_done_callback(finished)
+
+    def _submit(self, tenant_id: str, operation: Callable[[Any], Any]) -> Future[Any]:
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("tenant_id must be a non-empty string")
+        with self._lock:
+            rt = self._systems.get(tenant_id)
+            if rt is not None and rt.ready.done() and rt.ready.exception() is not None:
+                self._retire(tenant_id, self._systems.pop(tenant_id))
+                rt = None
+            if rt is None:
+                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hcir-tenant")
+                ready = executor.submit(self._build, tenant_id, self._retiring.get(tenant_id))
+                rt = _TenantRuntime(ready, executor)
                 self._systems[tenant_id] = rt
-                self._systems.move_to_end(tenant_id)
-                while len(self._systems) > self._max_tenants:
-                    _, evicted_rt = self._systems.popitem(last=False)
-                    evicted.append(evicted_rt)
-            for ev in evicted:
-                ev.close_async()
-            return rt
+            self._systems.move_to_end(tenant_id)
+            if len(self._systems) > self._max_tenants:
+                self._retire(*self._systems.popitem(last=False))
+            return rt.executor.submit(rt.run, operation)
+
+    async def run_on_tenant(self, tenant_id: str, operation: Callable[[Any], Any]) -> Any:
+        """Queue work on the tenant owner without blocking the serving event loop."""
+        return await asyncio.wrap_future(self._submit(tenant_id, operation))
 
     def get_or_create(self, tenant_id: str) -> Any:
-        """Return the isolated `CognitiveSystem` bound to *tenant_id*."""
-        return self._runtime_for(tenant_id).system
+        return self._submit(tenant_id, lambda system: system).result()
 
     def record_session_turn(self, tenant_id: str, session_id: str, role: str, content: str) -> None:
         """Record a dialogue turn scoped to `(tenant_id, session_id)` (bounded to 100 turns)."""
@@ -164,6 +150,9 @@ class CognitiveSystemRegistry:
             return
         with self._lock:
             turns = self._session_turns.setdefault((tenant_id, session_id), [])
+            self._session_turns.move_to_end((tenant_id, session_id))
+            if len(self._session_turns) > self._max_sessions:
+                self._session_turns.popitem(last=False)
             turns.append({"role": role, "content": content})
             if len(turns) > 100:
                 del turns[:-100]
@@ -182,10 +171,7 @@ class CognitiveSystemRegistry:
         """Return learned symbolic rules and innate rule priors for *tenant_id*."""
         from hbllm.hcir.graph import HCIRNodeType
 
-        rt = self._runtime_for(tenant_id)
-
-        def _read_rules() -> list[dict[str, Any]]:
-            system = rt.system
+        def _read_rules(system: Any) -> list[dict[str, Any]]:
             seen: set[str] = set()
             rules: list[dict[str, Any]] = []
             for ws in (system.tiered_workspace.brain, system.tiered_workspace.persistent):
@@ -209,7 +195,7 @@ class CognitiveSystemRegistry:
             return rules
 
         # Graph reads run on the tenant's owner thread too.
-        return rt.executor.submit(_read_rules).result()
+        return self._submit(tenant_id, _read_rules).result()
 
     async def process_dialogue(
         self,
@@ -220,11 +206,10 @@ class CognitiveSystemRegistry:
         speaker_id: str = "human",
     ) -> Any:
         """Execute a synchronous HCIR dialogue turn on the tenant's owner thread."""
-        rt = self._runtime_for(tenant_id)
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            rt.executor,
-            partial(rt.system.process_dialogue, text, speaker_id=speaker_id),
+        result = await asyncio.wrap_future(
+            self._submit(
+                tenant_id, lambda system: system.process_dialogue(text, speaker_id=speaker_id)
+            )
         )
         if bool(getattr(result, "is_success", False)):
             resp_text = str(getattr(result, "response_text", "") or "")
@@ -242,21 +227,11 @@ class CognitiveSystemRegistry:
     def close_all(self) -> None:
         """Close every tenant system on its own executor and wait for completion."""
         with self._lock:
-            runtimes = list(self._systems.values())
-            self._systems.clear()
-        futures = []
-        for rt in runtimes:
-            try:
-                futures.append(rt.executor.submit(rt.system.close))
-            except RuntimeError:
-                continue
-        for fut in futures:
-            try:
-                fut.result()
-            except Exception as exc:
-                logger.warning("Tenant system close failed during close_all: %s", exc)
-        for rt in runtimes:
-            rt.executor.shutdown(wait=True)
+            while self._systems:
+                self._retire(*self._systems.popitem())
+            futures = list(self._retiring.values())
+        for future in futures:
+            future.result()
 
     def clear(self) -> None:
         """Drop all cached per-tenant runtimes (primarily for test isolation)."""

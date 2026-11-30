@@ -90,6 +90,10 @@ class TestDurableCommitPoint:
         store, ws, mgr, _bus = _mk(tmp_path)
         before = ws.graph.content_hash()
 
+        manager = ws.snapshot_manager
+        version = manager.current_version
+        head = manager.branches["main"]
+
         class _BoomConn:
             """Proxy that fails only `commit` — every other call passes through."""
 
@@ -104,6 +108,9 @@ class TestDurableCommitPoint:
 
         monkeypatch.setattr(store, "_conn", _BoomConn(store._conn))
         tx = mgr.commit(_tx())
+        assert manager.current_version == version
+        assert manager.branches["main"] == head
+        assert manager.get_snapshot(version + 1) is None
         assert tx.status == TransactionStatus.REJECTED
         assert ws.graph.content_hash() == before
         assert ws.get_node("g_fault") is None
