@@ -424,8 +424,18 @@ class CorticalGroundingBridge:
                 or entity_states.get(pk[1], {}).get("moved", False)
             }
             if step == 0 and not moved_pairs:
-                # On step 0 of dense scenes, cap initial static dyad commits instead of O(N^2) edges.
-                moved_pairs = set(sorted(cand_pairs)[:24])
+                moved_pairs = set(cand_pairs)
+
+            def _pair_dist_sq(pk: tuple[str, str]) -> float:
+                p0 = entity_states.get(pk[0], {}).get("position", (0.0, 0.0))
+                p1 = entity_states.get(pk[1], {}).get("position", (0.0, 0.0))
+                return (float(p0[0]) - float(p1[0])) ** 2 + (float(p0[1]) - float(p1[1])) ** 2
+
+            max_pairs = 18 if step == 0 else 12
+            if len(moved_pairs) > max_pairs:
+                moved_pairs = set(
+                    sorted(moved_pairs, key=lambda pk: (_pair_dist_sq(pk), pk))[:max_pairs]
+                )
             cand_pairs = moved_pairs
         claims, ev_records = self.relation_learner.propose_claims(
             source_channel_id="cortical_perception",
@@ -444,7 +454,7 @@ class CorticalGroundingBridge:
                     1.0, math.hypot(float(curr_grid_ctx.shape[-2]), float(curr_grid_ctx.shape[-1]))
                 )
             fuzzy_rel_summaries: list[dict[str, Any]] = []
-            for pair_key in self.relation_learner.last_changed_pairs:
+            for pair_key in cand_pairs:
                 history = self.relation_learner._dyad_histories.get(pair_key)
                 latest_dyad = history.latest() if history is not None else None
                 if latest_dyad is None:

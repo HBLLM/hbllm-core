@@ -367,6 +367,13 @@ class MyAgent(Agent):
     ) -> None:
         self.last_grid = None
         self._grid_before_action = None
+        if is_new_level or not retain_dynamics:
+            adapter = getattr(self.internal_engine, "perception_adapter", None)
+            if adapter is not None and hasattr(adapter, "clear_level_transient_state"):
+                ctx_key = str(self.game_id or self.current_game_id or "default_context")
+                adapter.clear_level_transient_state(ctx_key)
+                if self.current_game_id and self.current_game_id != ctx_key:
+                    adapter.clear_level_transient_state(str(self.current_game_id))
         if hasattr(self.internal_agent, "on_boundary"):
             from hbllm.hcir.world.percept import EpisodeBoundary, EpisodeBoundaryKind
 
@@ -777,19 +784,24 @@ class MyAgent(Agent):
                 EffectKind,
             )
 
-            # C3: was the last actuation rejected or zero-effect?
+            # C3: was the last actuation rejected or zero-effect (including HUD-only diffs)?
             self._actuation_rejected = False
             if self._grid_before_action is not None and self._last_decided_action is not None:
+                from plugins.arc_agi_adapter.arc_perception import grid_state_digest
+
                 _eff = ActionContract.reconcile(
                     self._grid_before_action,
                     grid,
                     self._last_decided_action,
                     action_was_available=self._action_was_available,
                 )
+                interior_unchanged = grid_state_digest(
+                    self._grid_before_action
+                ) == grid_state_digest(grid)
                 self._actuation_rejected = _eff.kind in (
                     EffectKind.ENV_REJECTED,
                     EffectKind.UNCHANGED,
-                )
+                ) or (self._last_decided_action == 6 and interior_unchanged)
 
             is_win = bool(
                 getattr(latest_frame, "is_win", False)

@@ -2027,6 +2027,39 @@ class UniversalSymbolicPlanner:
             )
         return None
 
+    def _is_oscillating_partial_step(
+        self,
+        start_sig: bytes,
+        first_step: PlannedStep,
+        *,
+        reaches_top_goal: bool,
+    ) -> bool:
+        """Reject non-terminal heuristic/subgoal steps that ping-pong over recently visited states."""
+        if reaches_top_goal or not self.transition_graph:
+            return False
+        pkey = canonical_param_key(first_step.params)
+        edge = self.transition_graph.get(start_sig, {}).get((first_step.action_id, pkey))
+        if edge is None:
+            return False
+        if edge.next_sig == start_sig or edge.changed_count == 0:
+            return True
+        if not self.episode_trajectory:
+            return False
+        prev_traj_sig = self.episode_trajectory[-1][0]
+        recent_sigs = [t[0] for t in self.episode_trajectory[-6:]]
+        if edge.next_sig == prev_traj_sig and (
+            self._state_visit_counts.get(edge.next_sig, 0) >= 2
+            or (len(recent_sigs) >= 3 and len(set(recent_sigs[-4:])) <= 2)
+        ):
+            return True
+        if (
+            len(recent_sigs) >= 4
+            and self._state_visit_counts.get(edge.next_sig, 0) >= 3
+            and edge.next_sig in recent_sigs
+        ):
+            return True
+        return False
+
     def _plan_multi_step_rules(
         self,
         observation: SymbolicObservation,
@@ -2083,15 +2116,21 @@ class UniversalSymbolicPlanner:
                 nxt_sig = canonical_state_signature(nxt_facts)
                 if nxt_sig in visited:
                     continue
-                visited.add(nxt_sig)
                 step = PlannedStep(
                     action_id=rule.action_id,
                     params=dict(rule.param_pattern) if rule.param_pattern else None,
                     rule_id=rule.rule_id,
                     expected_effects=dict(rule.effects),
                 )
-                nxt_path = [*path, step]
                 d_nxt = primary.evaluate_distance(nxt_facts)
+                first_step = path[0] if path else step
+                reaches_top_goal = bool(d_nxt <= 1e-9 and override_goals is None)
+                if not path and self._is_oscillating_partial_step(
+                    start_sig, first_step, reaches_top_goal=reaches_top_goal
+                ):
+                    continue
+                visited.add(nxt_sig)
+                nxt_path = [*path, step]
                 if d_nxt < best_dist - 1e-6:
                     best_dist = d_nxt
                     best_path = nxt_path
@@ -2106,6 +2145,12 @@ class UniversalSymbolicPlanner:
                 break
 
         if not best_path:
+            return None
+        if self._is_oscillating_partial_step(
+            start_sig,
+            best_path[0],
+            reaches_top_goal=bool(best_dist <= 1e-9 and override_goals is None),
+        ):
             return None
         stream = compile_symbolic_plan_to_stream(best_path, goal_id=primary.goal_id)
         if execute_in_vm:
@@ -2141,6 +2186,11 @@ class UniversalSymbolicPlanner:
             )
             if sub_exec is not None:
                 return sub_exec
+            if (
+                len(self.episode_trajectory) >= 4
+                and len({t[0] for t in self.episode_trajectory[-4:]}) <= 2
+            ):
+                self.subgoal_stack.pop()
 
         goals = list(observation.goals) or list(self.goals.values())
         if not goals or not self.rules:
@@ -2378,6 +2428,15 @@ class UniversalSymbolicPlanner:
         progress_weight = max(0.0, 1.0 - self.conflict_level)
         bias = 0.0 if is_uncalibrated else self._action_progress_bias.get((action_id, pkey), 0.0)
         mem_prior = self._score_memory_prior(observation, action_id, params)
+        recency_penalty = 0.0
+        if pkey and self.episode_trajectory:
+            recent_same = sum(
+                1
+                for item in self.episode_trajectory[-8:]
+                if item[1] == action_id and item[2] == pkey
+            )
+            if recent_same >= 2:
+                recency_penalty = 0.70 * float(recent_same - 1)
         lifted_bonus = 0.0
         attr_sig = self._extract_binding_attr_sig(action_id, params, observation.metadata)
         if attr_sig is not None:
@@ -2386,9 +2445,10 @@ class UniversalSymbolicPlanner:
                 mut_rate = lstats[1] / lstats[0]
                 mean_gd = lstats[2] / lstats[0]
                 if lstats[0] >= 2.0 and lstats[1] == 0.0:
-                    lifted_bonus = -0.45
+                    first_try_bonus = min(first_try_bonus, 0.02)
+                    lifted_bonus = -0.75
                 elif mut_rate > 0.0:
-                    lifted_bonus = 0.28 * mut_rate + 0.35 * max(0.0, mean_gd)
+                    lifted_bonus = 0.40 * mut_rate + 0.50 * max(0.0, mean_gd)
         return (
             0.65 * progress_weight * bias
             + 0.35 * ig_bits
@@ -2396,6 +2456,7 @@ class UniversalSymbolicPlanner:
             + first_try_bonus
             + lifted_bonus
             - inert_penalty
+            - recency_penalty
         )
 
     def _is_fatal_step(
@@ -3636,31 +3697,79 @@ class UniversalSymbolicPlanner:
         if skill_exec is not None:
             return self._finalize_execution(skill_exec)
 
-        # 1b. Stochastic POMCP / MCTS belief-tree search when transition uncertainty is active
-        is_stoch_obs = self._belief_tree.model.is_stochastic and not self._actuator_bounds
+        # 1b. Stochastic POMCP / MCTS belief-tree search only when active belief particles
+        # or local stochastic branching exist at the current state (never hijack deterministic paths).
+        raw_parts = (
+            observation.metadata.get("belief_particles")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        particles = tuple(p for p in (raw_parts or ()) if isinstance(p, bytes))
+        edges_here = self.transition_graph.get(state_sig, {})
+        local_branching = any(
+            k[0] == state_sig and len(b) >= 2 for k, b in self._belief_tree.model.outcomes.items()
+        )
+        is_stoch_obs = (
+            self._belief_tree.model.is_stochastic
+            and (bool(particles) or local_branching)
+            and not self._actuator_bounds
+        )
         if is_stoch_obs:
             mcts_cands: list[tuple[str | int, dict[str, Any] | None, str]] = []
             if observation.candidate_bindings:
                 for aid, prm in observation.candidate_bindings:
                     if aid in avail_set:
                         p_d = dict(prm) if prm else None
-                        mcts_cands.append((aid, p_d, canonical_param_key(p_d)))
+                        pk = canonical_param_key(p_d)
+                        te = edges_here.get((aid, pk))
+                        has_branch_k = (
+                            len(self._belief_tree.model.outcomes.get((state_sig, aid, pk), {})) >= 2
+                        )
+                        if (
+                            self.is_dead_end(state_sig, aid, p_d)
+                            or self.is_prefix_failed(state_sig, aid, p_d)
+                            or self._is_memory_blocked(observation.facts, aid)
+                            or self._is_fatal_step(observation, aid, p_d)
+                            or (
+                                te is not None
+                                and te.next_sig == state_sig
+                                and te.changed_count == 0
+                                and not has_branch_k
+                            )
+                        ):
+                            continue
+                        mcts_cands.append((aid, p_d, pk))
             for aid in avail_ids:
                 if not any(c[0] == aid for c in mcts_cands):
+                    te = edges_here.get((aid, ""))
+                    has_branch_k = (
+                        len(self._belief_tree.model.outcomes.get((state_sig, aid, ""), {})) >= 2
+                    )
+                    if (
+                        self.is_dead_end(state_sig, aid, None)
+                        or self.is_prefix_failed(state_sig, aid, None)
+                        or self._is_memory_blocked(observation.facts, aid)
+                        or self._is_fatal_step(observation, aid, None)
+                        or (
+                            te is not None
+                            and te.next_sig == state_sig
+                            and te.changed_count == 0
+                            and not has_branch_k
+                        )
+                    ):
+                        continue
                     mcts_cands.append((aid, None, ""))
-            raw_parts = (
-                observation.metadata.get("belief_particles")
-                if isinstance(observation.metadata, Mapping)
-                else None
-            )
-            particles = tuple(p for p in (raw_parts or ()) if isinstance(p, bytes))
             g_list = list(observation.goals) or list(self.goals.values())
             g_eval = g_list[0].evaluate_distance if g_list else None
-            mcts_res = self._belief_tree.plan(
-                state_sig=state_sig,
-                candidates=mcts_cands,
-                belief_particles=particles,
-                goal_evaluator=g_eval,
+            mcts_res = (
+                self._belief_tree.plan(
+                    state_sig=state_sig,
+                    candidates=mcts_cands,
+                    belief_particles=particles,
+                    goal_evaluator=g_eval,
+                )
+                if mcts_cands
+                else None
             )
             if mcts_res is not None:
                 m_aid, m_prm, m_conf = mcts_res

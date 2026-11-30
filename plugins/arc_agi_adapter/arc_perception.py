@@ -50,6 +50,41 @@ class ObjectSpec:
     bounding_box: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
+def _largest_cc_size(mask: np.ndarray) -> int:
+    """Return pixel size of the largest 4-connected True component in a boolean 2D mask."""
+    H, W = mask.shape
+    pts = np.argwhere(mask)
+    if pts.size == 0:
+        return 0
+    seen = np.zeros((H, W), dtype=bool)
+    best = 0
+    for pt in pts:
+        r0, c0 = int(pt[0]), int(pt[1])
+        if seen[r0, c0]:
+            continue
+        seen[r0, c0] = True
+        q: deque[tuple[int, int]] = deque([(r0, c0)])
+        sz = 0
+        while q:
+            cr, cc = q.popleft()
+            sz += 1
+            if cr > 0 and not seen[cr - 1, cc] and mask[cr - 1, cc]:
+                seen[cr - 1, cc] = True
+                q.append((cr - 1, cc))
+            if cr + 1 < H and not seen[cr + 1, cc] and mask[cr + 1, cc]:
+                seen[cr + 1, cc] = True
+                q.append((cr + 1, cc))
+            if cc > 0 and not seen[cr, cc - 1] and mask[cr, cc - 1]:
+                seen[cr, cc - 1] = True
+                q.append((cr, cc - 1))
+            if cc + 1 < W and not seen[cr, cc + 1] and mask[cr, cc + 1]:
+                seen[cr, cc + 1] = True
+                q.append((cr, cc + 1))
+        if sz > best:
+            best = sz
+    return best
+
+
 def _infer_bg_and_wall(arr: np.ndarray) -> tuple[int, int, bool]:
     """Infer playable floor background vs solid border wall without inverting open canvases."""
     if arr.ndim != 2 or arr.size == 0:
@@ -75,7 +110,27 @@ def _infer_bg_and_wall(arr: np.ndarray) -> tuple[int, int, bool]:
             nv, nc = np.unique(non_b, return_counts=True)
             top_i = int(np.argmax(nc))
             bg_cand = int(nv[top_i])
-            if float(nc[top_i]) / float(interior.size) >= 0.08:
+            cand_px = int(nc[top_i])
+            if float(cand_px) / float(interior.size) >= 0.08:
+                if _largest_cc_size(interior == bg_cand) >= max(8, int(0.35 * cand_px)):
+                    return bg_cand, b_val, True
+
+    # Handle 64x64 levels where thin outer HUD columns partially obscure solid enclosing walls (e.g., LS20)
+    if H >= 48 and W >= 48 and interior.size > 0 and b_share >= 0.45 and b_val == global_mode:
+        b_int_share = float(np.sum(interior == b_val)) / float(interior.size)
+        non_b = interior[interior != b_val]
+        if 0.20 <= b_int_share < 0.75 and non_b.size > 0:
+            nv, nc = np.unique(non_b, return_counts=True)
+            top_i = int(np.argmax(nc))
+            bg_cand = int(nv[top_i])
+            cand_px = int(nc[top_i])
+            cand_int_share = float(cand_px) / float(interior.size)
+            cand_border_share = float(np.sum(border == bg_cand)) / float(max(1, border.size))
+            if (
+                cand_int_share >= 0.14
+                and cand_border_share <= 0.15
+                and _largest_cc_size(interior == bg_cand) >= max(16, int(0.35 * cand_px))
+            ):
                 return bg_cand, b_val, True
 
     return global_mode, global_mode, False
@@ -100,16 +155,17 @@ def _extract_components(
     if fg_pts.size == 0:
         return []
 
-    visited = np.zeros((H, W), dtype=bool)
+    visited = [[False] * W for _ in range(H)]
+    raw_grid = grid.tolist()
     objs: list[ObjectSpec] = []
     idx = 0
-    for pt in fg_pts:
+    for pt in fg_pts.tolist():
         r, c = int(pt[0]), int(pt[1])
-        if visited[r, c]:
+        if visited[r][c]:
             continue
-        val = int(grid[r, c])
+        val = int(raw_grid[r][c])
         q: deque[tuple[int, int]] = deque([(r, c)])
-        visited[r, c] = True
+        visited[r][c] = True
         cells: list[tuple[int, int]] = []
         min_r = max_r = r
         min_c = max_c = c
@@ -124,17 +180,17 @@ def _extract_components(
                 min_c = cc
             elif cc > max_c:
                 max_c = cc
-            if cr > 0 and not visited[cr - 1, cc] and int(grid[cr - 1, cc]) == val:
-                visited[cr - 1, cc] = True
+            if cr > 0 and not visited[cr - 1][cc] and int(raw_grid[cr - 1][cc]) == val:
+                visited[cr - 1][cc] = True
                 q.append((cr - 1, cc))
-            if cr + 1 < H and not visited[cr + 1, cc] and int(grid[cr + 1, cc]) == val:
-                visited[cr + 1, cc] = True
+            if cr + 1 < H and not visited[cr + 1][cc] and int(raw_grid[cr + 1][cc]) == val:
+                visited[cr + 1][cc] = True
                 q.append((cr + 1, cc))
-            if cc > 0 and not visited[cr, cc - 1] and int(grid[cr, cc - 1]) == val:
-                visited[cr, cc - 1] = True
+            if cc > 0 and not visited[cr][cc - 1] and int(raw_grid[cr][cc - 1]) == val:
+                visited[cr][cc - 1] = True
                 q.append((cr, cc - 1))
-            if cc + 1 < W and not visited[cr, cc + 1] and int(grid[cr, cc + 1]) == val:
-                visited[cr, cc + 1] = True
+            if cc + 1 < W and not visited[cr][cc + 1] and int(raw_grid[cr][cc + 1]) == val:
+                visited[cr][cc + 1] = True
                 q.append((cr, cc + 1))
         cent = cells[len(cells) // 2]
         objs.append(
@@ -176,6 +232,14 @@ class ARCPerceptionAdapter:
         self._observed_stride: dict[str, int] = {}
         self._inert_click_counts: dict[str, dict[int, int]] = {}
         self._inert_click_coords: dict[str, set[tuple[int, int]]] = {}
+
+    def clear_level_transient_state(self, context_id: str) -> None:
+        """Reset transient click/mover state on level transition while keeping learned stride."""
+        self._inert_click_counts.pop(context_id, None)
+        self._inert_click_coords.pop(context_id, None)
+        self._mover_pos_px.pop(context_id, None)
+        self._prev_grid.pop(context_id, None)
+        self._prev_centroids.pop(context_id, None)
 
     def lift_percept(
         self, raw_observation: Any, context: Any = None, **kwargs: Any
@@ -303,6 +367,7 @@ class ARCPerceptionAdapter:
                 step_span = max(abs(dr), abs(dc))
                 if 2 <= step_span <= 16 and (dr == 0 or dc == 0):
                     self._observed_stride[context_id] = step_span
+                    self._mover_pos_px[context_id] = (nr, nc)
                     vals_m, cnts_m = np.unique(arr[fg_now], return_counts=True)
                     self._mover_feature[context_id] = int(vals_m[int(np.argmax(cnts_m))])
                     return False, (nr, nc)
@@ -331,8 +396,23 @@ class ARCPerceptionAdapter:
             metadata=metadata,
         )
         objs = _extract_components(arr, bg, skip_val=wall_val if has_wall else None)
+        if H >= 48 and W >= 48 and objs:
+            # Exclude 3px HUD strips along outer perimeter so counter toggles never pollute board facts
+            interior_objs = [
+                o
+                for o in objs
+                if not (
+                    o.bounding_box[2] < 3
+                    or o.bounding_box[0] >= H - 3
+                    or o.bounding_box[3] < 3
+                    or o.bounding_box[1] >= W - 3
+                )
+            ]
+            if interior_objs:
+                objs = interior_objs
         sig = grid_state_digest(arr)
-        g_dist = self._estimate_goal_distance(arr, objs, context_id)
+        has_directional = any(int(a) in (1, 2, 3, 4) for a in available_actions)
+        g_dist = self._estimate_goal_distance(arr, objs, context_id) if has_directional else None
 
         compact = [o for o in objs if o.size <= max(4, arr.size // 8)]
         # Infer uniform sprite stride; ignore 1px border/noise specks on 24x24+ frames
@@ -388,9 +468,14 @@ class ARCPerceptionAdapter:
             color_counts[key] = color_counts.get(key, 0) + 1
 
         singletons = [o for o in compact if color_counts.get(f"feat_{o.feature}_count", 0) == 1]
-        mover_feat = self._mover_feature.get(context_id)
-        mover_obj = next((o for o in singletons if o.feature == mover_feat), None)
-        if mover_obj is None and cur_moved_px is not None:
+        mover_feat = self._mover_feature.get(context_id) if has_directional else None
+        last_mpos = self._mover_pos_px.get(context_id) if has_directional else None
+        mover_obj = (
+            next((o for o in singletons if o.feature == mover_feat), None)
+            if has_directional and mover_feat is not None
+            else None
+        )
+        if has_directional and mover_obj is None and cur_moved_px is not None:
             mover_obj = min(
                 compact,
                 key=lambda o: (
@@ -398,15 +483,35 @@ class ARCPerceptionAdapter:
                 ),
                 default=None,
             )
-        if mover_obj is None and singletons:
+        if (
+            has_directional
+            and mover_obj is None
+            and mover_feat is not None
+            and last_mpos is not None
+        ):
+            same_feat = [o for o in compact if o.feature == mover_feat]
+            if same_feat:
+                mover_obj = min(
+                    same_feat,
+                    key=lambda o: (
+                        abs(o.centroid[0] - last_mpos[0]) + abs(o.centroid[1] - last_mpos[1])
+                    ),
+                )
+        if has_directional and mover_obj is None and singletons and last_mpos is None:
             mover_obj = singletons[0]
 
-        if mover_obj is not None:
-            mr, mc = int(mover_obj.centroid[0] // unit), int(mover_obj.centroid[1] // unit)
+        if not has_directional:
+            mr, mc = None, None
         elif cur_moved_px is not None:
             mr, mc = int(cur_moved_px[0] // unit), int(cur_moved_px[1] // unit)
+        elif mover_obj is not None:
+            mr, mc = int(mover_obj.centroid[0] // unit), int(mover_obj.centroid[1] // unit)
+        elif last_mpos is not None:
+            mr, mc = int(last_mpos[0] // unit), int(last_mpos[1] // unit)
         else:
             mr, mc = None, None
+        if mover_obj is not None and has_directional and cur_moved_px is None:
+            self._mover_pos_px[context_id] = mover_obj.centroid
         if mr is not None and mc is not None and lH > 0 and lW > 0:
             mr = max(0, min(lH - 1, mr))
             mc = max(0, min(lW - 1, mc))
@@ -555,57 +660,120 @@ class ARCPerceptionAdapter:
                 by_c: dict[int, list[ObjectSpec]] = {}
                 for o in objs:
                     by_c.setdefault(o.feature, []).append(o)
-                # Active colors (< 3 misses) first, round-robin
+                # Diversify per-color components across 3x3 spatial sectors & size tiers (large + small)
+                diversified_by_c: dict[int, list[ObjectSpec]] = {}
+                for fk, flist in by_c.items():
+                    sectors: dict[tuple[int, int], list[ObjectSpec]] = {}
+                    for o in flist:
+                        sr = min(2, (3 * int(o.centroid[0])) // max(1, H))
+                        sc = min(2, (3 * int(o.centroid[1])) // max(1, W))
+                        sectors.setdefault((sr, sc), []).append(o)
+                    ordered_c: list[ObjectSpec] = []
+                    sec_keys = sorted(sectors.keys())
+                    pick_large = True
+                    while any(sectors.values()):
+                        for sk in sec_keys:
+                            bucket = sectors[sk]
+                            if bucket:
+                                ordered_c.append(bucket.pop() if pick_large else bucket.pop(0))
+                        pick_large = not pick_large
+                    diversified_by_c[fk] = ordered_c
+
+                # Active colors (< 3 misses) first, round-robin across colors & sectors
                 ordered_objs: list[ObjectSpec] = []
-                active_keys = [k for k in by_c if miss_counts.get(k, 0) < 3]
-                inert_keys = [k for k in by_c if miss_counts.get(k, 0) >= 3]
+                active_keys = [k for k in diversified_by_c if miss_counts.get(k, 0) < 3]
+                inert_keys = [k for k in diversified_by_c if miss_counts.get(k, 0) >= 3]
                 for group in (active_keys, inert_keys):
                     if not group:
                         continue
-                    g_max = max(len(by_c[k]) for k in group)
-                    for ii in range(min(6, g_max)):
+                    g_max = max(len(diversified_by_c[k]) for k in group)
+                    for ii in range(g_max):
                         for k in group:
-                            if ii < len(by_c[k]):
-                                ordered_objs.append(by_c[k][ii])
+                            if ii < len(diversified_by_c[k]):
+                                ordered_objs.append(diversified_by_c[k][ii])
+                        if len(ordered_objs) >= 48:
+                            break
+
+                # Pass 1: one interior representative per component so distinct tiles aren't crowded out
                 for o in ordered_objs:
                     if len(seen_pts) >= 24:
                         break
-                    pts_to_try = [o.centroid]
-                    if o.size >= 8 and o.cells:
-                        pts_to_try.extend([o.cells[0], o.cells[-1]])
-                    for cy_pt in pts_to_try:
-                        pt = (int(cy_pt[1]), int(cy_pt[0]))
-                        if pt not in seen_pts and pt not in dead_coords:
-                            seen_pts.add(pt)
-                            _register_click(pt[0], pt[1], obj_ref=o)
-                            if len(seen_pts) >= 24:
-                                break
-                # Supplement with interior lattice points so large regions (e.g., halves/grids) get probed
-                if len(seen_pts) < 16 and H >= 16 and W >= 16:
-                    step_g = max(4, min(H, W) // 6)
-                    for gy in range(step_g, H - 3, step_g):
-                        for gx in range(step_g, W - 3, step_g):
-                            pt = (int(gx), int(gy))
-                            if pt not in seen_pts and pt not in dead_coords:
-                                seen_pts.add(pt)
-                                _register_click(pt[0], pt[1], obj_ref=None)
-                                if len(seen_pts) >= 24:
-                                    break
+                    pt = (int(o.centroid[1]), int(o.centroid[0]))
+                    if pt not in seen_pts and pt not in dead_coords:
+                        seen_pts.add(pt)
+                        _register_click(pt[0], pt[1], obj_ref=o)
+
+                # Pass 2: boundary endpoints only for active colors if budget still has room
+                if len(seen_pts) < 16:
+                    active_set = set(active_keys)
+                    for o in ordered_objs:
                         if len(seen_pts) >= 24:
                             break
+                        if o.feature not in active_set or o.size < 8 or not o.cells:
+                            continue
+                        for cy_pt in (o.cells[0], o.cells[-1]):
+                            pt = (int(cy_pt[1]), int(cy_pt[0]))
+                            if pt not in seen_pts and pt not in dead_coords:
+                                seen_pts.add(pt)
+                                _register_click(pt[0], pt[1], obj_ref=o)
+                                if len(seen_pts) >= 24:
+                                    break
+
+                # Pass 3: interior lattice supplement, foreground & active-feature first (skip inert bg)
+                if len(seen_pts) < 18 and H >= 16 and W >= 16:
+                    step_g = max(3, min(H, W) // 10)
+                    fg_lat: list[tuple[int, int]] = []
+                    bg_lat: list[tuple[int, int]] = []
+                    for gy in range(max(3, step_g), H - 3, step_g):
+                        for gx in range(max(3, step_g), W - 3, step_g):
+                            pt = (int(gx), int(gy))
+                            if pt in seen_pts or pt in dead_coords:
+                                continue
+                            px_val = int(arr[gy, gx])
+                            if px_val == bg or (has_wall and px_val == wall_val):
+                                if miss_counts.get(px_val, 0) < 3:
+                                    bg_lat.append(pt)
+                            elif miss_counts.get(px_val, 0) < 3:
+                                fg_lat.insert(0, pt)
+                            else:
+                                fg_lat.append(pt)
+                    for pt in (*fg_lat, *bg_lat):
+                        if len(seen_pts) >= 24:
+                            break
+                        seen_pts.add(pt)
+                        _register_click(pt[0], pt[1], obj_ref=None)
+
                 if not seen_pts and H > 0 and W > 0:
-                    _register_click(W // 2, H // 2, obj_ref=None)
+                    fb_fg: tuple[int, int] | None = None
+                    fb_any: tuple[int, int] | None = None
+                    for st_g in (max(2, min(H, W) // 12), 2, 1):
+                        for gy in range(min(3, H - 1), max(min(3, H - 1) + 1, H - 3), st_g):
+                            for gx in range(min(3, W - 1), max(min(3, W - 1) + 1, W - 3), st_g):
+                                if (gx, gy) in dead_coords:
+                                    continue
+                                if fb_any is None:
+                                    fb_any = (gx, gy)
+                                px_v = int(arr[gy, gx])
+                                if px_v != bg and (not has_wall or px_v != wall_val):
+                                    fb_fg = (gx, gy)
+                                    break
+                            if fb_fg is not None:
+                                break
+                        if fb_fg is not None or fb_any is not None:
+                            break
+                    fb = fb_fg or fb_any or (W // 2, H // 2)
+                    _register_click(fb[0], fb[1], obj_ref=None)
             else:
                 bindings.append((a, None))
 
         # Visual GoalSpec inference: equal-shape template pair mismatch OR unique navigation target
         inferred_goals: list[GoalSpec] = []
-        # 1. Dual-panel / template comparison on interior components
+        # 1. Dual-panel / template comparison on >= 4x4 composite interior components
         panel_cands = [
             o
             for o in objs
-            if (o.bounding_box[2] - o.bounding_box[0] + 1) >= 3
-            and (o.bounding_box[3] - o.bounding_box[1] + 1) >= 3
+            if (o.bounding_box[2] - o.bounding_box[0] + 1) >= 4
+            and (o.bounding_box[3] - o.bounding_box[1] + 1) >= 4
         ]
         found_template_diff: int | None = None
         for ia in range(min(6, len(panel_cands))):
