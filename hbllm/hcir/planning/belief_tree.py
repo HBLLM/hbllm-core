@@ -121,13 +121,19 @@ class StochasticTransitionModel:
         buckets = self.outcomes.get((state_sig, action_id, pkey))
         if not buckets:
             return None
+        if len(buckets) == 1:
+            return next(iter(buckets.values()))
         vals = list(buckets.values())
-        if len(vals) == 1:
-            return vals[0]
-        weights = np.asarray([b.count + 0.1 for b in vals], dtype=float)
-        probs = weights / np.sum(weights)
-        idx = int(rng.choice(len(vals), p=probs))
-        return vals[idx]
+        total_w = 0.0
+        for b in vals:
+            total_w += b.count + 0.1
+        target = float(rng.random()) * total_w
+        acc = 0.0
+        for b in vals:
+            acc += b.count + 0.1
+            if target <= acc:
+                return b
+        return vals[-1]
 
     def prior_value(self, action_id: str | int, pkey: str) -> float:
         ap = self.action_priors.get((action_id, pkey))
@@ -187,7 +193,8 @@ class BeliefTreePlanner:
             # Pick untried action at this tree node first, else UCB1
             untried = [k for k in cand_keys if node.action_visits.get(k, 0) == 0]
             if untried:
-                chosen_k = untried[int(self._rng.integers(0, len(untried)))]
+                pick_idx = min(len(untried) - 1, int(self._rng.random() * len(untried)))
+                chosen_k = untried[pick_idx]
             else:
                 log_n = math.log(max(1, node.visits))
                 best_score = -float("inf")

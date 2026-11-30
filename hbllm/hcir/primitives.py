@@ -80,60 +80,70 @@ def segment_entities(
         bg_color = detect_background_color(grid)
 
     h, w = grid.shape
-    visited: set[tuple[int, int]] = set()
+    fg_pts = np.argwhere(grid != bg_color)
+    if fg_pts.size == 0:
+        return []
+
+    raw = grid.tolist()
+    visited = [[False] * w for _ in range(h)]
     components: list[EntityComponent] = []
 
-    dirs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    dirs = ((-1, 0), (1, 0), (0, -1), (0, 1))
     if connectivity == 8:
-        dirs += [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+        dirs = (*dirs, (-1, -1), (-1, 1), (1, -1), (1, 1))
 
-    for r in range(h):
-        for c in range(w):
-            color = int(grid[r, c])
-            if color == bg_color or (r, c) in visited:
-                continue
+    for pt in fg_pts.tolist():
+        r, c = int(pt[0]), int(pt[1])
+        if visited[r][c]:
+            continue
+        color = int(raw[r][c])
+        coords_set: set[tuple[int, int]] = set()
+        queue: deque[tuple[int, int]] = deque([(r, c)])
+        visited[r][c] = True
+        min_r = max_r = r
+        min_c = max_c = c
 
-            coords_set: set[tuple[int, int]] = set()
-            queue: deque[tuple[int, int]] = deque([(r, c)])
-            visited.add((r, c))
+        while queue:
+            cr, cc = queue.popleft()
+            coords_set.add((cr, cc))
+            if cr < min_r:
+                min_r = cr
+            elif cr > max_r:
+                max_r = cr
+            if cc < min_c:
+                min_c = cc
+            elif cc > max_c:
+                max_c = cc
+            for dr, dc in dirs:
+                nr, nc = cr + dr, cc + dc
+                if (
+                    0 <= nr < h
+                    and 0 <= nc < w
+                    and not visited[nr][nc]
+                    and int(raw[nr][nc]) == color
+                ):
+                    visited[nr][nc] = True
+                    queue.append((nr, nc))
 
-            while queue:
-                cr, cc = queue.popleft()
-                coords_set.add((cr, cc))
-                for dr, dc in dirs:
-                    nr, nc = cr + dr, cc + dc
-                    if (
-                        0 <= nr < h
-                        and 0 <= nc < w
-                        and (nr, nc) not in visited
-                        and grid[nr, nc] == color
-                    ):
-                        visited.add((nr, nc))
-                        queue.append((nr, nc))
+        area = len(coords_set)
 
-            min_r = min(cr for cr, _ in coords_set)
-            max_r = max(cr for cr, _ in coords_set)
-            min_c = min(cc for _, cc in coords_set)
-            max_c = max(cc for _, cc in coords_set)
-            area = len(coords_set)
+        # Detect enclosed void pixels inside bounding box
+        enclosed = _detect_enclosed_voids(coords_set, min_r, max_r, min_c, max_c)
+        is_frame = len(enclosed) > 0
 
-            # Detect enclosed void pixels inside bounding box
-            enclosed = _detect_enclosed_voids(coords_set, min_r, max_r, min_c, max_c)
-            is_frame = len(enclosed) > 0
-
-            components.append(
-                EntityComponent(
-                    color=color,
-                    coords=frozenset(coords_set),
-                    min_r=min_r,
-                    max_r=max_r,
-                    min_c=min_c,
-                    max_c=max_c,
-                    area=area,
-                    is_frame=is_frame,
-                    enclosed_coords=frozenset(enclosed),
-                )
+        components.append(
+            EntityComponent(
+                color=color,
+                coords=frozenset(coords_set),
+                min_r=min_r,
+                max_r=max_r,
+                min_c=min_c,
+                max_c=max_c,
+                area=area,
+                is_frame=is_frame,
+                enclosed_coords=frozenset(enclosed),
             )
+        )
 
     return components
 
