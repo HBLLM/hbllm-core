@@ -15,6 +15,11 @@ from typing import Any
 
 import numpy as np
 
+try:
+    import cv2 as _cv2
+except ImportError:  # pragma: no cover
+    _cv2 = None
+
 from hbllm.hcir.planning.universal import GoalSpec, SymbolicObservation, canonical_param_key
 
 
@@ -151,13 +156,78 @@ def _extract_components(
     mask = grid != bg
     if skip_val is not None and skip_val != bg:
         mask = mask & (grid != skip_val)
+    if _cv2 is not None:
+        vals = np.unique(grid[mask])
+        if vals.size == 0:
+            return []
+        if vals.size <= 32:
+            objs: list[ObjectSpec] = []
+            idx = 0
+            for v in vals.tolist():
+                val = int(v)
+                bin_mask = (grid == val).astype(np.uint8)
+                num_labels, labels, stats, _ = _cv2.connectedComponentsWithStats(
+                    bin_mask, connectivity=4
+                )
+                if num_labels <= 1:
+                    continue
+                flat_labels = labels.ravel()
+                fg_idx = np.flatnonzero(flat_labels)
+                if num_labels == 2:
+                    rs, cs = np.divmod(fg_idx, W)
+                    cells = list(zip(rs.tolist(), cs.tolist()))
+                    min_c = int(stats[1, _cv2.CC_STAT_LEFT])
+                    min_r = int(stats[1, _cv2.CC_STAT_TOP])
+                    max_c = min_c + int(stats[1, _cv2.CC_STAT_WIDTH]) - 1
+                    max_r = min_r + int(stats[1, _cv2.CC_STAT_HEIGHT]) - 1
+                    objs.append(
+                        ObjectSpec(
+                            object_id=f"arc_obj_{val}_{idx}",
+                            feature=val,
+                            cells=cells,
+                            centroid=cells[len(cells) // 2],
+                            size=len(cells),
+                            bounding_box=(min_r, min_c, max_r, max_c),
+                        )
+                    )
+                    idx += 1
+                    continue
+                lbls_nz = flat_labels[fg_idx]
+                order = np.argsort(lbls_nz, kind="mergesort")
+                sorted_idx = fg_idx[order]
+                sorted_lbls = lbls_nz[order]
+                rs_all, cs_all = np.divmod(sorted_idx, W)
+                r_list = rs_all.tolist()
+                c_list = cs_all.tolist()
+                split_list = (np.flatnonzero(sorted_lbls[1:] != sorted_lbls[:-1]) + 1).tolist()
+                for s_i, e_i in zip([0, *split_list], [*split_list, len(sorted_idx)], strict=True):
+                    lbl = int(sorted_lbls[s_i])
+                    cells = list(zip(r_list[s_i:e_i], c_list[s_i:e_i]))
+                    min_c = int(stats[lbl, _cv2.CC_STAT_LEFT])
+                    min_r = int(stats[lbl, _cv2.CC_STAT_TOP])
+                    max_c = min_c + int(stats[lbl, _cv2.CC_STAT_WIDTH]) - 1
+                    max_r = min_r + int(stats[lbl, _cv2.CC_STAT_HEIGHT]) - 1
+                    objs.append(
+                        ObjectSpec(
+                            object_id=f"arc_obj_{val}_{idx}",
+                            feature=val,
+                            cells=cells,
+                            centroid=cells[len(cells) // 2],
+                            size=len(cells),
+                            bounding_box=(min_r, min_c, max_r, max_c),
+                        )
+                    )
+                    idx += 1
+            objs.sort(key=lambda o: (o.size, o.feature, o.centroid))
+            return objs
+
     fg_pts = np.argwhere(mask)
     if fg_pts.size == 0:
         return []
 
     visited = [[False] * W for _ in range(H)]
     raw_grid = grid.tolist()
-    objs: list[ObjectSpec] = []
+    objs = []
     idx = 0
     for pt in fg_pts.tolist():
         r, c = int(pt[0]), int(pt[1])
@@ -166,7 +236,7 @@ def _extract_components(
         val = int(raw_grid[r][c])
         q: deque[tuple[int, int]] = deque([(r, c)])
         visited[r][c] = True
-        cells: list[tuple[int, int]] = []
+        cells = []
         min_r = max_r = r
         min_c = max_c = c
         while q:
@@ -523,6 +593,8 @@ class ARCPerceptionAdapter:
 
         bfs_dist: dict[tuple[int, int], int] = {}
         if mr is not None and mc is not None and 0 <= mr < lH and 0 <= mc < lW:
+            raw_low = low_arr.tolist()
+            bg_int = int(bg)
             bfs_dist[(mr, mc)] = 0
             bq: deque[tuple[int, int]] = deque([(mr, mc)])
             while bq:
@@ -534,7 +606,7 @@ class ARCPerceptionAdapter:
                         continue
                     if (nr, nc) in barrier_cells:
                         continue
-                    if int(low_arr[nr, nc]) == bg:
+                    if int(raw_low[nr][nc]) == bg_int:
                         bfs_dist[(nr, nc)] = cd + 1
                         bq.append((nr, nc))
 
@@ -574,15 +646,18 @@ class ARCPerceptionAdapter:
                 continue
             bh = max(1, (o.bounding_box[2] - o.bounding_box[0]) // unit + 1)
             bw = max(1, (o.bounding_box[3] - o.bounding_box[1]) // unit + 1)
-            low_cells = sorted(
-                {
-                    (
-                        max(0, min(lH - 1, int(cr // unit))),
-                        max(0, min(lW - 1, int(cc // unit))),
-                    )
-                    for cr, cc in o.cells
-                }
-            )[:16]
+            if unit == 1:
+                low_cells = o.cells[:64]
+            else:
+                low_cells = sorted(
+                    {
+                        (
+                            max(0, min(lH - 1, int(cr // unit))),
+                            max(0, min(lW - 1, int(cc // unit))),
+                        )
+                        for cr, cc in o.cells
+                    }
+                )[:64]
             if not low_cells:
                 low_cells = [(er, ec)]
             adj_dists = [

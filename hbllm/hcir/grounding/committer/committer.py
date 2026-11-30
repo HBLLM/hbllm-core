@@ -614,29 +614,37 @@ class HCIRCommitter:
         ws = self._tx_manager.workspace
         node_ops: list[TransactionOperation] = []
         edge_ops: list[TransactionOperation] = []
-        entity_memberships: dict[str, dict[str, dict[str, object]]] = {}
+        entity_memberships: dict[str, dict[str, FuzzyAssertion]] = {}
         relation_assertions: list[FuzzyAssertion] = []
 
         for fa in assertions:
             if fa.target_ref is None:
-                entity_memberships.setdefault(fa.subject_ref, {})[fa.semantics] = fa.model_dump()
+                entity_memberships.setdefault(fa.subject_ref, {})[fa.semantics] = fa
             else:
                 relation_assertions.append(fa)
 
         seen_entity_upserts: set[str] = set()
         for subj_id, memb_map in entity_memberships.items():
             seen_entity_upserts.add(subj_id)
-            merged_props: dict[str, object] = {"fuzzy_memberships": dict(memb_map)}
             if ws is not None:
                 existing_node = ws.graph.get_node(subj_id)
                 if isinstance(existing_node, PhysicalEntityNode):
                     prev_fm = existing_node.properties.get("fuzzy_memberships")
                     if self._fuzzy_memberships_unchanged(prev_fm, memb_map):
                         continue
-                    merged_props = dict(existing_node.properties)
+                    dumped_map = {sem: fa.model_dump() for sem, fa in memb_map.items()}
+                    merged_props: dict[str, object] = dict(existing_node.properties)
                     combined_fm = dict(prev_fm) if isinstance(prev_fm, Mapping) else {}
-                    combined_fm.update(memb_map)
+                    combined_fm.update(dumped_map)
                     merged_props["fuzzy_memberships"] = combined_fm
+                else:
+                    merged_props = {
+                        "fuzzy_memberships": {sem: fa.model_dump() for sem, fa in memb_map.items()}
+                    }
+            else:
+                merged_props = {
+                    "fuzzy_memberships": {sem: fa.model_dump() for sem, fa in memb_map.items()}
+                }
             ent_node = PhysicalEntityNode(
                 id=subj_id,
                 entity_name=subj_id,
@@ -816,22 +824,21 @@ class HCIRCommitter:
     @staticmethod
     def _fuzzy_memberships_unchanged(
         prev_fm: object,
-        memb_map: Mapping[str, Mapping[str, object]],
+        memb_map: Mapping[str, FuzzyAssertion],
     ) -> bool:
         """Return True when all incoming entity fuzzy memberships match stored values."""
         if not isinstance(prev_fm, Mapping):
             return False
-        for sem, fa_dict in memb_map.items():
+        for sem, fa in memb_map.items():
             prev_entry = prev_fm.get(sem)
             if not isinstance(prev_entry, Mapping):
                 return False
-            if prev_entry.get("model_version") != fa_dict.get("model_version"):
+            if prev_entry.get("model_version") != int(fa.model_version):
                 return False
             prev_deg = prev_entry.get("degree", 0.0)
-            new_deg = fa_dict.get("degree", 0.0)
-            if not isinstance(prev_deg, (int, float)) or not isinstance(new_deg, (int, float)):
+            if not isinstance(prev_deg, (int, float)):
                 return False
-            if abs(float(prev_deg) - float(new_deg)) >= 0.05:
+            if abs(float(prev_deg) - float(fa.degree)) >= 0.05:
                 return False
         return True
 

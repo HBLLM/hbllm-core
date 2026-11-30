@@ -2163,17 +2163,37 @@ class UniversalSymbolicPlanner:
         observation: SymbolicObservation,
         action_id: str | int,
         params: Mapping[str, Any] | None,
+        *,
+        _precomp: Mapping[str, Any] | None = None,
     ) -> float:
         """Compute EES Information Gain + memory prior + conflict-modulated progress + novelty."""
-        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+        if _precomp is not None:
+            ee_selector = _precomp["ee_selector"]
+            adj_feats = _precomp["adj_feats"]
+            multi_actions = _precomp["multi_actions"]
+            rules_by_aid_pkey = _precomp["rules_by_aid_pkey"]
+            bkey_stats = _precomp["bkey_stats"]
+            aid_stats = _precomp["aid_stats"]
+        else:
+            from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
+            ee_selector = EpistemicExperimentSelector
+            adj_feats = None
+            multi_actions = None
+            rules_by_aid_pkey = None
+            bkey_stats = None
+            aid_stats = None
 
         pkey = canonical_param_key(params)
         p_dict = dict(params) if params else {}
-        matching_rules = [
-            r
-            for r in self.rules.values()
-            if r.action_id == action_id and r.param_pattern == p_dict and r.confidence >= 0.25
-        ]
+        if rules_by_aid_pkey is not None:
+            matching_rules = rules_by_aid_pkey.get((action_id, pkey), ())
+        else:
+            matching_rules = [
+                r
+                for r in self.rules.values()
+                if r.action_id == action_id and r.param_pattern == p_dict and r.confidence >= 0.25
+            ]
         ig_bits = 0.0
         if len(matching_rules) >= 2:
             priors = {r.rule_id: max(0.05, r.confidence) for r in matching_rules}
@@ -2187,35 +2207,44 @@ class UniversalSymbolicPlanner:
                     }
                 else:
                     outcomes_by_hyp[r.rule_id] = {"no_change": 0.9, "unexpected": 0.1}
-            ig_bits, _, _, _, _ = EpistemicExperimentSelector.compute_expected_information_gain(
+            ig_bits, _, _, _, _ = ee_selector.compute_expected_information_gain(
                 priors, outcomes_by_hyp
             )
 
-        matching_recs = [
-            rec
-            for (_, rec_aid, rec_pk), rec in self.experience_ledger.items()
-            if rec_aid == action_id and rec_pk == pkey
-        ]
-        global_attempts = sum(rec.attempts for rec in matching_recs)
-        global_mutations = sum(rec.mutation_count + rec.success_count for rec in matching_recs)
+        if bkey_stats is not None:
+            global_attempts, global_mutations = bkey_stats.get((action_id, pkey), (0, 0))
+        else:
+            matching_recs = [
+                rec
+                for (_, rec_aid, rec_pk), rec in self.experience_ledger.items()
+                if rec_aid == action_id and rec_pk == pkey
+            ]
+            global_attempts = sum(rec.attempts for rec in matching_recs)
+            global_mutations = sum(rec.mutation_count + rec.success_count for rec in matching_recs)
         aid_inert_penalty = 0.0
         aid_globally_inert = False
-        if pkey and len(observation.resolved_action_ids()) > 1:
-            aid_recs = [
-                rec
-                for (_, rec_aid, _), rec in self.experience_ledger.items()
-                if rec_aid == action_id
-            ]
-            aid_attempts = sum(rec.attempts for rec in aid_recs)
-            aid_mutations = sum(rec.mutation_count + rec.success_count for rec in aid_recs)
+        if multi_actions is None:
+            multi_actions = len(observation.resolved_action_ids()) > 1
+        if pkey and multi_actions:
+            if aid_stats is not None:
+                aid_attempts, aid_mutations = aid_stats.get(action_id, (0, 0))
+            else:
+                aid_recs = [
+                    rec
+                    for (_, rec_aid, _), rec in self.experience_ledger.items()
+                    if rec_aid == action_id
+                ]
+                aid_attempts = sum(rec.attempts for rec in aid_recs)
+                aid_mutations = sum(rec.mutation_count + rec.success_count for rec in aid_recs)
             if aid_attempts >= 6 and aid_mutations == 0:
                 aid_globally_inert = True
                 aid_inert_penalty = 1.25
-        adj_feats = {
-            int(v)
-            for k, v in observation.facts.items()
-            if k.startswith("nbr_") and isinstance(v, int) and v > 0
-        }
+        if adj_feats is None:
+            adj_feats = {
+                int(v)
+                for k, v in observation.facts.items()
+                if k.startswith("nbr_") and isinstance(v, int) and v > 0
+            }
         b_key = (action_id, pkey)
         unprobed_adj = any(
             b_key not in self._probed_feature_actions.get(fv, set()) for fv in adj_feats
@@ -2367,12 +2396,47 @@ class UniversalSymbolicPlanner:
         observation: SymbolicObservation,
         candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
     ) -> PlannedExecution | None:
+        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
         start_sig = observation.resolved_signature()
         # First prefer untried safe candidate ranked by EES Information Gain + novelty + progress
         edges0 = self.transition_graph.get(start_sig, {})
+        rules_by_aid_pkey: dict[tuple[Any, str], list[Any]] = {}
+        for r in self.rules.values():
+            if r.confidence >= 0.25:
+                rpk = canonical_param_key(r.param_pattern) if r.param_pattern else ""
+                rules_by_aid_pkey.setdefault((r.action_id, rpk), []).append(r)
+        bkey_stats: dict[tuple[Any, str], list[int]] = {}
+        aid_stats: dict[Any, list[int]] = {}
+        for (_, rec_aid, rec_pk), rec in self.experience_ledger.items():
+            mut = rec.mutation_count + rec.success_count
+            bk = bkey_stats.get((rec_aid, rec_pk))
+            if bk is None:
+                bkey_stats[(rec_aid, rec_pk)] = [rec.attempts, mut]
+            else:
+                bk[0] += rec.attempts
+                bk[1] += mut
+            ak = aid_stats.get(rec_aid)
+            if ak is None:
+                aid_stats[rec_aid] = [rec.attempts, mut]
+            else:
+                ak[0] += rec.attempts
+                ak[1] += mut
+        precomp = {
+            "ee_selector": EpistemicExperimentSelector,
+            "adj_feats": {
+                int(v)
+                for k, v in observation.facts.items()
+                if k.startswith("nbr_") and isinstance(v, int) and v > 0
+            },
+            "multi_actions": len(observation.resolved_action_ids()) > 1,
+            "rules_by_aid_pkey": rules_by_aid_pkey,
+            "bkey_stats": bkey_stats,
+            "aid_stats": aid_stats,
+        }
         untried = [
             (
-                self._score_candidate_exploration(observation, aid, prm),
+                self._score_candidate_exploration(observation, aid, prm, _precomp=precomp),
                 idx,
                 aid,
                 prm,
