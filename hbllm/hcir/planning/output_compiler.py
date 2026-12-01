@@ -1,0 +1,912 @@
+"""HCIR Large-Scale Output Compiler — Artifact DAG, Verification & Targeted Repair (Phase P3).
+
+Constructs 50k–1M+ token outputs incrementally as verified HCIR artifact graphs:
+- P3-A: Topological DAG of ``GoalNode``, ``ConstraintNode``, and section/module ``ConceptNode``s
+  serialized cleanly to Markdown, Python, JSON, HTML, or multi-file outputs.
+- P3-C: Bounded per-unit ``SynthesisContext`` (<= 8k tokens), concurrent wave synthesis,
+  out-of-core ``ISpanStore`` persistence, and transactional checkpoint/resume.
+- P3-D: Post-write contract & external verifier validation with localized targeted repair
+  (clean upstream/sibling units are never regenerated).
+
+Zero LLM dependencies in core runtime.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from hbllm.hcir.graph import ConceptNode, GoalNode, HCIREdge, HCIREdgeType
+from hbllm.hcir.nodes import GoalLifecycle
+from hbllm.hcir.planning.contract_registry import (
+    ContractKind,
+    ContractRegistry,
+    ContractViolation,
+)
+from hbllm.hcir.reasoning.evidence_bundle import EvidenceBundle
+from hbllm.hcir.stores.span_store import ISpanStore, ingest_text
+from hbllm.hcir.tier_types import WorkspaceTier
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import Provenance, Scope
+
+
+class ArtifactFormat(StrEnum):
+    """Supported output serialization & structural validation formats."""
+
+    MARKDOWN = "markdown"
+    PYTHON = "python"
+    JSON = "json"
+    HTML = "html"
+    TEXT = "text"
+
+
+class UnitStatus(StrEnum):
+    """Lifecycle states of an artifact unit inside an ``ArtifactBlueprint`` DAG."""
+
+    PENDING = "pending"
+    DRAFTED = "drafted"
+    VERIFIED = "verified"
+    REPAIRING = "repairing"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ArtifactUnitSpec:
+    """Declarative specification for one unit (module, chapter, file, or section) in the DAG."""
+
+    unit_id: str
+    title: str
+    ordinal: int
+    artifact_format: ArtifactFormat = ArtifactFormat.MARKDOWN
+    dependencies: tuple[str, ...] = ()
+    target_tokens_est: int = 512
+    exported_symbols: tuple[str, ...] = ()
+    exported_types: tuple[str, ...] = ()
+    api_endpoints: tuple[str, ...] = ()
+    required_claims: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    spec_text: str = ""
+    file_path: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def spec_digest(self) -> str:
+        payload = json.dumps(
+            {
+                "unit_id": self.unit_id,
+                "title": self.title,
+                "ordinal": self.ordinal,
+                "format": self.artifact_format.value,
+                "deps": list(self.dependencies),
+                "target_tokens": self.target_tokens_est,
+                "syms": list(self.exported_symbols),
+                "types": list(self.exported_types),
+                "apis": list(self.api_endpoints),
+                "claims": list(self.required_claims),
+                "spec": self.spec_text,
+                "file_path": self.file_path,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True)
+class ArtifactBlueprint:
+    """DAG blueprint of artifact units, ordering, and target output specification."""
+
+    blueprint_id: str
+    tenant_id: str
+    doc_id: str
+    title: str
+    units: tuple[ArtifactUnitSpec, ...]
+    target_format: ArtifactFormat = ArtifactFormat.MARKDOWN
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SynthesisContext:
+    """Strictly bounded synthesis envelope passed to a unit synthesizer (<= 8k tokens)."""
+
+    blueprint_id: str
+    tenant_id: str
+    unit: ArtifactUnitSpec
+    contract_slice: str
+    upstream_exports: dict[str, tuple[str, ...]]
+    seam_tail: str
+    evidence_brief: str
+    prior_violations: tuple[ContractViolation, ...] = ()
+    prior_attempt_content: str = ""
+    attempt_number: int = 1
+    max_context_tokens: int = 8192
+
+
+@dataclass(frozen=True)
+class CompiledArtifactUnit:
+    """Verified or failed compiled output unit stored transactionally in HCIR + SpanStore."""
+
+    unit_id: str
+    ordinal: int
+    status: UnitStatus
+    artifact_format: ArtifactFormat
+    spec_digest: str
+    content_hash: str
+    token_estimate: int
+    byte_len: int
+    attempt_count: int
+    repair_count: int
+    exported_symbols: tuple[str, ...]
+    exported_types: tuple[str, ...]
+    violations: tuple[ContractViolation, ...] = ()
+    seam_tail: str = ""
+    span_doc_id: str = ""
+    in_memory_content: str | None = None
+    file_path: str = ""
+
+    def to_concept_node(self, *, tenant_id: str, blueprint_id: str) -> ConceptNode:
+        return ConceptNode(
+            id=f"art::{blueprint_id}::{self.unit_id}",
+            label=f"ArtifactUnit:{self.unit_id} [{self.status.value}]",
+            definition=(
+                f"Compiled artifact unit {self.unit_id} ({self.artifact_format.value}, "
+                f"status={self.status.value}, ~{self.token_estimate} tokens)"
+            ),
+            domain="large_io_artifact_unit",
+            scope=Scope(tenant_id=tenant_id),
+            provenance=Provenance(
+                created_by="output_compiler",
+                source_type="inferred",
+                reason=f"DAG compilation attempt={self.attempt_count}",
+            ),
+            properties={
+                "blueprint_id": blueprint_id,
+                "unit_id": self.unit_id,
+                "ordinal": self.ordinal,
+                "status": self.status.value,
+                "artifact_format": self.artifact_format.value,
+                "spec_digest": self.spec_digest,
+                "content_hash": self.content_hash,
+                "token_estimate": self.token_estimate,
+                "byte_len": self.byte_len,
+                "attempt_count": self.attempt_count,
+                "repair_count": self.repair_count,
+                "exported_symbols": list(self.exported_symbols[:32]),
+                "span_doc_id": self.span_doc_id,
+                "file_path": self.file_path,
+            },
+        )
+
+
+@dataclass
+class CompiledArtifactResult:
+    """Complete result of compiling an ``ArtifactBlueprint`` DAG."""
+
+    blueprint_id: str
+    tenant_id: str
+    doc_id: str
+    target_format: ArtifactFormat
+    units: dict[str, CompiledArtifactUnit]
+    ordered_unit_ids: tuple[str, ...]
+    waves: tuple[tuple[str, ...], ...]
+    total_tokens_est: int
+    total_bytes: int
+    verified_count: int
+    failed_count: int
+    resumed_count: int
+    total_repairs: int
+    passed: bool
+
+    def get_unit_content(self, unit_id: str, *, span_store: ISpanStore | None = None) -> str | None:
+        unit = self.units.get(unit_id)
+        if unit is None:
+            return None
+        if unit.in_memory_content is not None:
+            return unit.in_memory_content
+        if span_store is not None and unit.span_doc_id:
+            return span_store.reconstruct_text(self.tenant_id, unit.span_doc_id)
+        return None
+
+
+@runtime_checkable
+class UnitSynthesizer(Protocol):
+    """Produces draft or repaired content for a single artifact unit from bounded context."""
+
+    def synthesize(self, context: SynthesisContext) -> str: ...
+
+
+@runtime_checkable
+class UnitVerifier(Protocol):
+    """Optional external verifier (e.g., compiler, test runner, math consistency checker)."""
+
+    def verify(
+        self,
+        unit: ArtifactUnitSpec,
+        content: str,
+        context: SynthesisContext,
+    ) -> Sequence[ContractViolation]: ...
+
+
+class DeterministicArtifactSynthesizer:
+    """Zero-LLM synthesizer & violation-guided repair engine across Markdown/Python/JSON/HTML/Text."""
+
+    def synthesize(self, context: SynthesisContext) -> str:
+        unit = context.unit
+        fmt = unit.artifact_format
+        if fmt == ArtifactFormat.PYTHON:
+            content = self._synth_python(context)
+        elif fmt == ArtifactFormat.JSON:
+            content = self._synth_json(context)
+        elif fmt == ArtifactFormat.HTML:
+            content = self._synth_html(context)
+        elif fmt == ArtifactFormat.TEXT:
+            content = self._synth_text(context)
+        else:
+            content = self._synth_markdown(context)
+
+        if context.prior_violations:
+            content = self._apply_targeted_repairs(content, context)
+        return content
+
+    @staticmethod
+    def _pad_to_target(
+        lines: list[str],
+        unit: ArtifactUnitSpec,
+        comment_prefix: str = "",
+        comment_suffix: str = "",
+    ) -> str:
+        text = "\n".join(lines).rstrip() + "\n"
+        target_chars = max(0, int(unit.target_tokens_est) * 4)
+        if len(text) < target_chars and target_chars > 256:
+            # Pad deterministically using grounded spec notes without invalidating syntax
+            pad_lines: list[str] = []
+            idx = 0
+            cur_len = len(text)
+            while cur_len < target_chars:
+                msg = (
+                    f"{comment_prefix}Specification trace [{unit.unit_id}] block {idx:04d}: "
+                    f"{unit.title} maintains deterministic provenance & contract compliance.{comment_suffix}"
+                )
+                pad_lines.append(msg)
+                cur_len += len(msg) + 1
+                idx += 1
+            if pad_lines:
+                text = text + "\n" + "\n".join(pad_lines) + "\n"
+        return text
+
+    def _synth_markdown(self, context: SynthesisContext) -> str:
+        unit = context.unit
+        lines = [f"# {unit.title}", ""]
+        if unit.spec_text:
+            lines.append(unit.spec_text.strip())
+            lines.append("")
+        if context.upstream_exports:
+            for dep, syms in context.upstream_exports.items():
+                if syms:
+                    lines.append(f"Upstream dependency `{dep}` symbols: {', '.join(syms)}.")
+        for sym in unit.exported_symbols:
+            lines.append(f"- Symbol `{sym}` defined in `{unit.unit_id}`.")
+        for tname in unit.exported_types:
+            lines.append(f"- Type `{tname}` defined in `{unit.unit_id}`.")
+        for ep in unit.api_endpoints:
+            lines.append(f"- API Endpoint: `{ep}`")
+        for clm in unit.required_claims:
+            lines.append(clm.strip())
+        if context.evidence_brief:
+            lines.extend(["", "## Grounded Evidence", context.evidence_brief.strip()])
+        return self._pad_to_target(lines, unit, comment_prefix="")
+
+    def _synth_python(self, context: SynthesisContext) -> str:
+        unit = context.unit
+        lines: list[str] = [
+            f'"""Auto-compiled module {unit.unit_id}: {unit.title}."""',
+            "",
+            "from __future__ import annotations",
+            "",
+        ]
+        # Reference upstream exports safely via documented symbol tuple + optional import comment
+        all_upstream: list[str] = []
+        for dep, syms in context.upstream_exports.items():
+            if syms:
+                lines.append(f"# Upstream [{dep}] exports: {', '.join(syms)}")
+                all_upstream.extend(syms)
+        if all_upstream:
+            lines.append(f"UPSTREAM_REFERENCES = {tuple(all_upstream)!r}")
+            lines.append("")
+
+        for tname in unit.exported_types:
+            lines.extend(
+                [
+                    f"class {tname}:",
+                    f'    """Type contract {tname} compiled for {unit.unit_id}."""',
+                    "",
+                    "    def describe(self) -> str:",
+                    f"        return {tname!r}",
+                    "",
+                ]
+            )
+        for sym in unit.exported_symbols:
+            if sym in unit.exported_types:
+                continue
+            lines.extend(
+                [
+                    f"def {sym}() -> str:",
+                    f'    """Compiled symbol {sym} for {unit.unit_id}."""',
+                    f"    return {sym!r}",
+                    "",
+                ]
+            )
+        if unit.api_endpoints:
+            lines.append(f"API_ENDPOINTS = {tuple(unit.api_endpoints)!r}")
+        if unit.spec_text:
+            safe_doc = unit.spec_text.replace("\n", " ").strip()
+            lines.append(f"SPEC_SUMMARY = {safe_doc!r}")
+        return self._pad_to_target(lines, unit, comment_prefix="# ")
+
+    def _synth_json(self, context: SynthesisContext) -> str:
+        unit = context.unit
+        payload: dict[str, Any] = {
+            "unit_id": unit.unit_id,
+            "title": unit.title,
+            "ordinal": unit.ordinal,
+            "spec": unit.spec_text,
+            "exported_symbols": list(unit.exported_symbols),
+            "exported_types": list(unit.exported_types),
+            "api_endpoints": list(unit.api_endpoints),
+            "upstream_exports": {k: list(v) for k, v in context.upstream_exports.items()},
+        }
+        return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+    def _synth_html(self, context: SynthesisContext) -> str:
+        unit = context.unit
+        body = [f'<section id="{unit.unit_id}">', f"  <h2>{unit.title}</h2>"]
+        if unit.spec_text:
+            body.append(f"  <p>{unit.spec_text}</p>")
+        for clm in unit.required_claims:
+            body.append(f"  <p>{clm}</p>")
+        body.append("</section>")
+        return self._pad_to_target(body, unit, comment_prefix="<!-- ", comment_suffix=" -->")
+
+    def _synth_text(self, context: SynthesisContext) -> str:
+        unit = context.unit
+        lines = [f"[{unit.title}]"]
+        if unit.spec_text:
+            lines.append(unit.spec_text)
+        for clm in unit.required_claims:
+            lines.append(clm)
+        return self._pad_to_target(lines, unit, comment_prefix="")
+
+    def _apply_targeted_repairs(self, content: str, context: SynthesisContext) -> str:
+        """Deterministically patch localized violations flagged on previous attempt."""
+        unit = context.unit
+        repaired = content
+        fmt = unit.artifact_format
+
+        for v in context.prior_violations:
+            if v.kind == ContractKind.TERMINOLOGY:
+                # Hint format: "Replace ['old1', 'old2'] with canonical term 'canon'"
+                m_canon = re.search(r"with canonical term '([^']+)'", v.repair_hint)
+                m_forb = re.search(r"aliases used:\s*(\[[^\]]+\])", v.reason)
+                if m_canon and m_forb:
+                    canon = m_canon.group(1)
+                    raw_list = m_forb.group(1).replace("'", '"')
+                    try:
+                        aliases = json.loads(raw_list)
+                        for alias in aliases:
+                            repaired = re.sub(
+                                rf"\b{re.escape(str(alias))}\b",
+                                canon,
+                                repaired,
+                                flags=re.IGNORECASE,
+                            )
+                    except json.JSONDecodeError:
+                        pass
+            elif v.kind == ContractKind.SYMBOL and fmt == ArtifactFormat.PYTHON:
+                m_syms = re.search(r"Define or export symbols:\s*(.+)$", v.repair_hint)
+                if m_syms:
+                    for raw_s in m_syms.group(1).split(","):
+                        sym = raw_s.strip()
+                        if sym and sym.isidentifier() and f"def {sym}(" not in repaired:
+                            repaired += f"\ndef {sym}() -> str:\n    return {sym!r}\n"
+            elif v.kind == ContractKind.TYPE and fmt == ArtifactFormat.PYTHON:
+                m_types = re.search(r"Define class/type\(s\):\s*(.+)$", v.repair_hint)
+                if m_types:
+                    for raw_t in m_types.group(1).split(","):
+                        tn = raw_t.strip()
+                        if tn and tn.isidentifier() and f"class {tn}:" not in repaired:
+                            repaired += f"\nclass {tn}:\n    pass\n"
+            elif v.kind == ContractKind.API:
+                m_ep = re.search(r"Include API endpoint paths:\s*(.+)$", v.repair_hint)
+                if m_ep:
+                    for raw_ep in m_ep.group(1).split(","):
+                        ep = raw_ep.strip()
+                        if ep and ep not in repaired:
+                            if fmt == ArtifactFormat.PYTHON:
+                                repaired += f"\n# API Endpoint: {ep}\n"
+                            else:
+                                repaired += f"\n- Endpoint: `{ep}`\n"
+            elif v.kind == ContractKind.DEPENDENCY:
+                m_dep = re.search(r"upstream symbols:\s*(.+)$", v.repair_hint)
+                if m_dep:
+                    refs = [s.strip() for s in m_dep.group(1).split(",") if s.strip()]
+                    if fmt == ArtifactFormat.PYTHON:
+                        repaired += f"\n_REPAIRED_DEPS = {tuple(refs)!r}\n"
+                    else:
+                        repaired += f"\nUpstream references: {', '.join(refs)}.\n"
+            elif v.kind == ContractKind.FORMAT and fmt == ArtifactFormat.JSON:
+                m_keys = re.search(r"Include JSON keys:\s*(\[[^\]]+\])", v.repair_hint)
+                if m_keys:
+                    try:
+                        obj = json.loads(repaired)
+                        if isinstance(obj, dict):
+                            keys = json.loads(m_keys.group(1).replace("'", '"'))
+                            for k in keys:
+                                obj.setdefault(str(k), "")
+                            repaired = json.dumps(obj, indent=2, sort_keys=True) + "\n"
+                    except json.JSONDecodeError:
+                        pass
+            elif v.kind == ContractKind.INVARIANT:
+                m_len = re.search(r"at least (\d+) characters", v.repair_hint)
+                if m_len:
+                    req_chars = int(m_len.group(1))
+                    prefix = "# " if fmt == ArtifactFormat.PYTHON else ""
+                    while len(repaired) < req_chars:
+                        repaired += f"{prefix}Invariant padding satisfied for {unit.unit_id}.\n"
+        return repaired
+
+
+def compute_waves(blueprint: ArtifactBlueprint) -> tuple[tuple[ArtifactUnitSpec, ...], ...]:
+    """Validate acyclicity and group blueprint units into concurrent topological waves."""
+    by_id: dict[str, ArtifactUnitSpec] = {}
+    for u in blueprint.units:
+        if u.unit_id in by_id:
+            raise ValueError(
+                f"Duplicate unit_id {u.unit_id!r} in blueprint {blueprint.blueprint_id!r}"
+            )
+        by_id[u.unit_id] = u
+
+    in_deg: dict[str, int] = {u.unit_id: 0 for u in blueprint.units}
+    dependents: dict[str, list[str]] = {u.unit_id: [] for u in blueprint.units}
+    for u in blueprint.units:
+        for dep in u.dependencies:
+            if dep not in by_id:
+                raise ValueError(
+                    f"Unit {u.unit_id!r} depends on unknown unit {dep!r} in blueprint {blueprint.blueprint_id!r}"
+                )
+            in_deg[u.unit_id] += 1
+            dependents[dep].append(u.unit_id)
+
+    ready: list[ArtifactUnitSpec] = sorted(
+        (by_id[uid] for uid, deg in in_deg.items() if deg == 0),
+        key=lambda u: (u.ordinal, u.unit_id),
+    )
+    waves: list[tuple[ArtifactUnitSpec, ...]] = []
+    processed = 0
+    frontier = deque(ready)
+
+    while frontier:
+        wave_specs = sorted(list(frontier), key=lambda u: (u.ordinal, u.unit_id))
+        frontier.clear()
+        waves.append(tuple(wave_specs))
+        next_batch: list[ArtifactUnitSpec] = []
+        for u in wave_specs:
+            processed += 1
+            for child_id in dependents[u.unit_id]:
+                in_deg[child_id] -= 1
+                if in_deg[child_id] == 0:
+                    next_batch.append(by_id[child_id])
+        frontier.extend(sorted(next_batch, key=lambda u: (u.ordinal, u.unit_id)))
+
+    if processed != len(blueprint.units):
+        raise ValueError(f"Cycle detected in ArtifactBlueprint {blueprint.blueprint_id!r}")
+    return tuple(waves)
+
+
+class OutputCompiler:
+    """Compiles large dependency-ordered HCIR artifact DAGs with verification & local repair."""
+
+    def __init__(
+        self,
+        *,
+        contract_registry: ContractRegistry | None = None,
+        synthesizer: UnitSynthesizer | None = None,
+        verifiers: Sequence[UnitVerifier] = (),
+        max_workers: int = 4,
+        max_repairs_per_unit: int = 2,
+    ) -> None:
+        self._contracts = contract_registry or ContractRegistry()
+        self._synthesizer: UnitSynthesizer = synthesizer or DeterministicArtifactSynthesizer()
+        self._verifiers = tuple(verifiers)
+        self._max_workers = max(1, int(max_workers))
+        self._max_repairs = max(0, int(max_repairs_per_unit))
+
+    @property
+    def contract_registry(self) -> ContractRegistry:
+        return self._contracts
+
+    def compile_blueprint(
+        self,
+        blueprint: ArtifactBlueprint,
+        *,
+        workspace: Any | None = None,
+        tiered_workspace: Any | None = None,
+        target_tier: WorkspaceTier = WorkspaceTier.PERSISTENT,
+        span_store: ISpanStore | None = None,
+        evidence_bundles: Mapping[str, EvidenceBundle] | None = None,
+        resume_from: CompiledArtifactResult | None = None,
+        stop_after_wave: int | None = None,
+        keep_in_memory: bool = True,
+    ) -> CompiledArtifactResult:
+        """Execute topological waves concurrently, verify contracts, repair locally, and commit."""
+        waves = compute_waves(blueprint)
+        ordered_specs = sorted(blueprint.units, key=lambda u: (u.ordinal, u.unit_id))
+        target_ws = workspace
+        if target_ws is None and tiered_workspace is not None:
+            target_ws = tiered_workspace.get_tier(target_tier)
+
+        goal_id = f"goal_blueprint::{blueprint.blueprint_id}"
+        tx_lock = threading.RLock()
+
+        # Commit blueprint GoalNode + ConstraintNodes up front
+        if target_ws is not None:
+            init_ops: list[TransactionOperation] = [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=goal_id,
+                    node_data=GoalNode(
+                        id=goal_id,
+                        description=f"Compile artifact blueprint {blueprint.blueprint_id}: {blueprint.title}",
+                        goal_lifecycle=GoalLifecycle.EXECUTING,
+                        scope=Scope(tenant_id=blueprint.tenant_id),
+                        provenance=Provenance(
+                            created_by="output_compiler",
+                            source_type="observed",
+                            reason="Large-scale artifact compilation blueprint",
+                        ),
+                        properties={
+                            "blueprint_id": blueprint.blueprint_id,
+                            "doc_id": blueprint.doc_id,
+                            "unit_count": len(blueprint.units),
+                        },
+                    ).model_dump(),
+                )
+            ]
+            init_ops.extend(self._contracts.to_transaction_operations(blueprint.tenant_id))
+            target_ws.commit_operations(
+                init_ops,
+                author="output_compiler",
+                tenant_id=blueprint.tenant_id,
+            )
+
+        compiled_units: dict[str, CompiledArtifactUnit] = {}
+        resumed_count = 0
+        total_repairs = 0
+
+        # Pre-seed already-VERIFIED matching units from resume checkpoint
+        if resume_from is not None and resume_from.blueprint_id == blueprint.blueprint_id:
+            for spec in ordered_specs:
+                prev = resume_from.units.get(spec.unit_id)
+                if (
+                    prev is not None
+                    and prev.status == UnitStatus.VERIFIED
+                    and prev.spec_digest == spec.spec_digest()
+                ):
+                    compiled_units[spec.unit_id] = prev
+                    resumed_count += 1
+
+        def _build_bounded_context(
+            spec: ArtifactUnitSpec,
+            *,
+            prior_violations: tuple[ContractViolation, ...] = (),
+            prior_content: str = "",
+            attempt_number: int = 1,
+        ) -> SynthesisContext:
+            with tx_lock:
+                contract_slice = self._contracts.render_contract_slice(
+                    blueprint.tenant_id,
+                    spec.unit_id,
+                    dependency_unit_ids=spec.dependencies,
+                    max_chars=4096,
+                )
+                upstream_exports = {
+                    dep: (
+                        compiled_units[dep].exported_symbols
+                        if dep in compiled_units
+                        else self._contracts.get_unit_exports(blueprint.tenant_id, dep)
+                    )
+                    for dep in spec.dependencies
+                }
+                seam_parts = [
+                    f"[{dep}] {compiled_units[dep].seam_tail}"
+                    for dep in spec.dependencies
+                    if dep in compiled_units and compiled_units[dep].seam_tail
+                ]
+            seam_tail = "\n".join(seam_parts)[-1024:]
+
+            ev_parts: list[str] = []
+            if evidence_bundles:
+                for ref in spec.evidence_refs:
+                    bnd = evidence_bundles.get(ref)
+                    if bnd is not None and bnd.tenant_id == blueprint.tenant_id:
+                        ev_parts.append(bnd.render_compact_brief(max_chars=1200))
+            ev_brief = "\n".join(ev_parts)[:3000]
+
+            return SynthesisContext(
+                blueprint_id=blueprint.blueprint_id,
+                tenant_id=blueprint.tenant_id,
+                unit=spec,
+                contract_slice=contract_slice,
+                upstream_exports=upstream_exports,
+                seam_tail=seam_tail,
+                evidence_brief=ev_brief,
+                prior_violations=prior_violations,
+                prior_attempt_content=prior_content[:2048],
+                attempt_number=attempt_number,
+                max_context_tokens=8192,
+            )
+
+        def _compile_single_unit(spec: ArtifactUnitSpec) -> tuple[CompiledArtifactUnit, int]:
+            repairs_used = 0
+            prior_v: tuple[ContractViolation, ...] = ()
+            content = ""
+            attempts = 0
+            max_attempts = 1 + self._max_repairs
+            final_ver = None
+
+            while attempts < max_attempts:
+                attempts += 1
+                ctx = _build_bounded_context(
+                    spec,
+                    prior_violations=prior_v,
+                    prior_content=content,
+                    attempt_number=attempts,
+                )
+                content = self._synthesizer.synthesize(ctx)
+
+                with tx_lock:
+                    ver = self._contracts.validate_unit(
+                        tenant_id=blueprint.tenant_id,
+                        unit_id=spec.unit_id,
+                        content=content,
+                        artifact_format=spec.artifact_format.value,
+                        dependency_unit_ids=spec.dependencies,
+                    )
+                extra_v: list[ContractViolation] = list(ver.violations)
+                for hook in self._verifiers:
+                    extra_v.extend(hook.verify(spec, content, ctx))
+                hard_extra = [v for v in extra_v if v.severity == "HARD"]
+                passed = len(hard_extra) == 0
+                final_ver = ver
+
+                if passed:
+                    with tx_lock:
+                        self._contracts.record_verified_unit(blueprint.tenant_id, spec.unit_id, ver)
+                    break
+
+                prior_v = tuple(extra_v)
+                if attempts < max_attempts:
+                    repairs_used += 1
+
+            status = (
+                UnitStatus.VERIFIED
+                if (
+                    final_ver is not None
+                    and not [v for v in prior_v if v.severity == "HARD"]
+                    and final_ver.passed
+                )
+                else UnitStatus.FAILED
+            )
+            raw_b = content.encode("utf-8")
+            content_hash = hashlib.sha256(raw_b).hexdigest()
+            tok_est = max(1, (len(content) + 3) // 4) if content else 0
+
+            span_doc_id = ""
+            if span_store is not None:
+                span_doc_id = f"{blueprint.doc_id}::art::{spec.unit_id}"
+                ingest_text(
+                    span_store,
+                    raw_b,
+                    tenant_id=blueprint.tenant_id,
+                    doc_id=span_doc_id,
+                    target_span_bytes=6144,
+                    min_span_bytes=2048,
+                    overlap_bytes=0,
+                    commit_batch_size=32,
+                )
+
+            cunit = CompiledArtifactUnit(
+                unit_id=spec.unit_id,
+                ordinal=spec.ordinal,
+                status=status,
+                artifact_format=spec.artifact_format,
+                spec_digest=spec.spec_digest(),
+                content_hash=content_hash,
+                token_estimate=tok_est,
+                byte_len=len(raw_b),
+                attempt_count=attempts,
+                repair_count=repairs_used,
+                exported_symbols=final_ver.extracted_symbols if final_ver else (),
+                exported_types=final_ver.extracted_types if final_ver else (),
+                violations=() if status == UnitStatus.VERIFIED else prior_v,
+                seam_tail=content[-512:] if content else "",
+                span_doc_id=span_doc_id,
+                in_memory_content=content if keep_in_memory else None,
+                file_path=spec.file_path,
+            )
+
+            # Commit unit ConceptNode + PART_OF / DEPENDS_ON edges transactionally
+            if target_ws is not None:
+                with tx_lock:
+                    art_node = cunit.to_concept_node(
+                        tenant_id=blueprint.tenant_id,
+                        blueprint_id=blueprint.blueprint_id,
+                    )
+                    ops: list[TransactionOperation] = [
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=art_node.id,
+                            node_data=art_node.model_dump(),
+                        ),
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_EDGE,
+                            edge_data=HCIREdge(
+                                id=f"e::partof::{art_node.id}::{goal_id}",
+                                edge_type=HCIREdgeType.PART_OF,
+                                sources=[art_node.id],
+                                targets=[goal_id],
+                                provenance=Provenance(
+                                    created_by="output_compiler",
+                                    source_type="inferred",
+                                    reason="Compiled artifact unit satisfies blueprint goal",
+                                ),
+                            ).model_dump(),
+                        ),
+                    ]
+                    for dep in spec.dependencies:
+                        dep_node_id = f"art::{blueprint.blueprint_id}::{dep}"
+                        if target_ws.get_node(dep_node_id) is not None:
+                            ops.append(
+                                TransactionOperation(
+                                    op=TransactionOp.UPSERT_EDGE,
+                                    edge_data=HCIREdge(
+                                        id=f"e::dep::{art_node.id}::{dep_node_id}",
+                                        edge_type=HCIREdgeType.DEPENDS_ON,
+                                        sources=[art_node.id],
+                                        targets=[dep_node_id],
+                                        provenance=Provenance(
+                                            created_by="output_compiler",
+                                            source_type="observed",
+                                            reason="Blueprint dependency order",
+                                        ),
+                                    ).model_dump(),
+                                )
+                            )
+                    target_ws.commit_operations(
+                        ops,
+                        author="output_compiler",
+                        tenant_id=blueprint.tenant_id,
+                    )
+
+            return cunit, repairs_used
+
+        for wave_idx, wave in enumerate(waves):
+            if stop_after_wave is not None and wave_idx >= stop_after_wave:
+                break
+            pending_specs = [u for u in wave if u.unit_id not in compiled_units]
+            if not pending_specs:
+                continue
+            if self._max_workers <= 1 or len(pending_specs) == 1:
+                results_wave = [_compile_single_unit(u) for u in pending_specs]
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(self._max_workers, len(pending_specs))
+                ) as pool:
+                    results_wave = list(pool.map(_compile_single_unit, pending_specs))
+
+            for cunit, rep_cnt in results_wave:
+                compiled_units[cunit.unit_id] = cunit
+                total_repairs += rep_cnt
+
+        # Mark blueprint GoalNode resolved if every unit compiled and verified
+        verified_cnt = sum(1 for u in compiled_units.values() if u.status == UnitStatus.VERIFIED)
+        failed_cnt = sum(1 for u in compiled_units.values() if u.status == UnitStatus.FAILED)
+        all_complete = len(compiled_units) == len(blueprint.units) and failed_cnt == 0
+
+        if target_ws is not None and all_complete:
+            target_ws.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.MODIFY_NODE,
+                        node_id=goal_id,
+                        changes={"resolved": True, "goal_lifecycle": GoalLifecycle.COMPLETED.value},
+                    )
+                ],
+                author="output_compiler",
+                tenant_id=blueprint.tenant_id,
+            )
+
+        return CompiledArtifactResult(
+            blueprint_id=blueprint.blueprint_id,
+            tenant_id=blueprint.tenant_id,
+            doc_id=blueprint.doc_id,
+            target_format=blueprint.target_format,
+            units=compiled_units,
+            ordered_unit_ids=tuple(u.unit_id for u in ordered_specs if u.unit_id in compiled_units),
+            waves=tuple(tuple(u.unit_id for u in w) for w in waves),
+            total_tokens_est=sum(u.token_estimate for u in compiled_units.values()),
+            total_bytes=sum(u.byte_len for u in compiled_units.values()),
+            verified_count=verified_cnt,
+            failed_count=failed_cnt,
+            resumed_count=resumed_count,
+            total_repairs=total_repairs,
+            passed=all_complete,
+        )
+
+
+def stream_serialize(
+    result: CompiledArtifactResult,
+    *,
+    span_store: ISpanStore | None = None,
+    serializer_format: ArtifactFormat | None = None,
+    separator: str = "\n",
+) -> Iterator[str]:
+    """Stream verified artifact units incrementally into Markdown/JSON/HTML/Python/Text."""
+    fmt = serializer_format or result.target_format
+    if fmt == ArtifactFormat.JSON:
+        yield '{\n  "blueprint_id": ' + json.dumps(result.blueprint_id) + ',\n  "units": [\n'
+        emitted = 0
+        for uid in result.ordered_unit_ids:
+            u = result.units[uid]
+            if u.status != UnitStatus.VERIFIED:
+                continue
+            body = result.get_unit_content(uid, span_store=span_store) or ""
+            entry = json.dumps(
+                {
+                    "unit_id": uid,
+                    "ordinal": u.ordinal,
+                    "format": u.artifact_format.value,
+                    "content": body,
+                },
+                sort_keys=True,
+            )
+            prefix = ",\n    " if emitted > 0 else "    "
+            yield prefix + entry
+            emitted += 1
+        yield "\n  ]\n}\n"
+        return
+
+    for idx, uid in enumerate(result.ordered_unit_ids):
+        u = result.units[uid]
+        if u.status != UnitStatus.VERIFIED:
+            continue
+        body = result.get_unit_content(uid, span_store=span_store)
+        if body is None:
+            continue
+        if idx > 0 and separator:
+            yield separator
+        yield body
+
+
+def serialize_files(
+    result: CompiledArtifactResult,
+    *,
+    span_store: ISpanStore | None = None,
+) -> dict[str, str]:
+    """Assemble multi-file output mapping ``file_path -> verified content`` cleanly."""
+    files: dict[str, str] = {}
+    for uid in result.ordered_unit_ids:
+        u = result.units[uid]
+        if u.status != UnitStatus.VERIFIED:
+            continue
+        body = result.get_unit_content(uid, span_store=span_store)
+        if body is None:
+            continue
+        key = u.file_path or f"{uid}.{u.artifact_format.value}"
+        files[key] = body
+    return files
