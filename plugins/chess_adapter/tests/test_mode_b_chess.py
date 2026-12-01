@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 
 from plugins.chess_adapter.benchmark import run_benchmark
+from plugins.chess_adapter.engine import ChessBoard
 from plugins.chess_adapter.environment import ModeBChessEnv
+from plugins.chess_adapter.play import _parse_human_move, render_board
 
 
 def test_mode_b_observation_is_strictly_opaque() -> None:
@@ -57,3 +59,13 @@ def test_mode_b_discovers_rules_values_and_beats_tactical_suite() -> None:
     sp = report["sparring"]
     assert sp[-1]["rejected_moves"] < sp[0]["rejected_moves"]
     assert report["suite_passed"] >= report["suite_total"] - 1
+
+
+def test_play_cli_board_render_and_move_parse() -> None:
+    """Visual CLI renders Unicode coordinates and resolves legal UCI moves."""
+    board = ChessBoard.from_start()
+    ascii_view = render_board(board)
+    assert "a b c d e f g h" in ascii_view
+    assert "8 | ♜ ♞ ♝ ♛ ♚ ♝ ♞ ♜ |" in ascii_view
+    assert _parse_human_move("e2e4", board.legal_moves()) is not None
+    assert _parse_human_move("e2e5", board.legal_moves()) is None
