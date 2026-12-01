@@ -58,6 +58,7 @@ from hbllm.hcir.reasoning.operators.base import (
     ResultStatus,
 )
 from hbllm.hcir.reasoning.operators.causal import CausalOperator
+from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
 from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
 from hbllm.hcir.reasoning.operators.counterfactual import CounterfactualOperator
 
@@ -114,4 +115,6 @@ __all__ = [
     "EmbodiedCausalOperator",
     # Mathematical discovery
     "MathematicalDiscoveryOperator",
+    # Large-scale out-of-core navigation
+    "ContextNavigatorOperator",
 ]

@@ -309,6 +309,7 @@ def create_default_operator_registry(
     from hbllm.hcir.reasoning.operators.active_inference import ActiveInferenceOperator
     from hbllm.hcir.reasoning.operators.analogy import AnalogyOperator
     from hbllm.hcir.reasoning.operators.causal import CausalOperator
+    from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
     from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
     from hbllm.hcir.reasoning.operators.counterfactual import CounterfactualOperator
     from hbllm.hcir.reasoning.operators.deduction import DeductionOperator
@@ -337,4 +338,5 @@ def create_default_operator_registry(
     registry.register(EmbodiedCausalOperator())
     registry.register(SNNReasoningOperator())
     registry.register(MathematicalDiscoveryOperator())
+    registry.register(ContextNavigatorOperator())
     return registry
