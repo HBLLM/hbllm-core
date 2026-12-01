@@ -100,13 +100,14 @@ def play_cli(
     warmup: int = 2,
     fen: str = START_FEN,
     opp_depth: int = 2,
-    search_depth: int = 3,
+    search_depth: int = 4,
     max_moves: int = 80,
     delay: float = 0.0,
     seed: int = 0,
+    memory_dir: str | None = None,
 ) -> str:
     """Run an interactive human-vs-HBLLM or live HBLLM-vs-TacticalChessAI match."""
-    agent = ModeBChessAgent(seed=seed)
+    agent = ModeBChessAgent(seed=seed, memory_dir=memory_dir)
     env = ModeBChessEnv(
         opponent_depth=opp_depth,
         opponent_time_ms=80.0,
@@ -245,10 +246,11 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=2, help="Sparring episodes before match")
     parser.add_argument("--fen", type=str, default=START_FEN, help="Starting FEN position")
     parser.add_argument("--opp-depth", type=int, default=2, help="AI opponent search depth")
-    parser.add_argument("--search-depth", type=int, default=3, help="HBLLM search depth")
+    parser.add_argument("--search-depth", type=int, default=4, help="HBLLM search depth")
     parser.add_argument("--max-moves", type=int, default=80, help="Max full moves to play")
     parser.add_argument("--delay", type=float, default=0.0, help="Seconds to pause between moves")
     parser.add_argument("--seed", type=int, default=0, help="Random seed")
+    parser.add_argument("--memory-dir", type=str, default=None, help="Persistent HCIR memory dir")
     args = parser.parse_args()
 
     play_cli(
@@ -260,6 +262,7 @@ def main() -> int:
         max_moves=args.max_moves,
         delay=args.delay,
         seed=args.seed,
+        memory_dir=args.memory_dir,
     )
     return 0
 

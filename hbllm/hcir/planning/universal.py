@@ -764,6 +764,22 @@ class UniversalSymbolicPlanner:
                     node_data=kin_node.model_dump(),
                 )
             )
+        if self._turn_kinematics.classes:
+            turn_node = BeliefNode(
+                id="mem_turn_kinematics",
+                claim="Empirically calibrated turn-based grid kinematics and values",
+                belief_type="turn_kinematic_model",
+                epistemic_confidence=0.95,
+                properties={"model": self._turn_kinematics.to_dict()},
+                tags=["universal_memory", "turn_kinematic_model"],
+            )
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=turn_node.id,
+                    node_data=turn_node.model_dump(),
+                )
+            )
         return ops
 
     def sync_to_workspace(
@@ -946,6 +962,12 @@ class UniversalSymbolicPlanner:
                             if len(row) == 2:
                                 self._terminal_success_shapes.add((int(row[0]), int(row[1])))
                         hydrated += 1
+                    elif node.belief_type == "turn_kinematic_model":
+                        props = node.properties or {}
+                        raw_model = props.get("model")
+                        if isinstance(raw_model, Mapping):
+                            self._turn_kinematics.merge_from_dict(raw_model)
+                            hydrated += 1
                     else:
                         if node.claim:
                             self.seeded_memories[node.id] = node.claim

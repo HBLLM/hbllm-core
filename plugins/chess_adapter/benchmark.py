@@ -49,11 +49,13 @@ def run_benchmark(
     *,
     sparring_episodes: int = 3,
     opponent_depth: int = 2,
-    search_depth: int = 3,
+    search_depth: int = 4,
     opponent_time_ms: float = 80.0,
-    search_budget_ms: float = 100.0,
+    search_budget_ms: float = 110.0,
     seed: int = 0,
+    memory_dir: str | None = None,
     include_depth3_game: bool = False,
+    include_depth4_game: bool = False,
 ) -> dict[str, Any]:
     """Run Mode B rule discovery sparring followed by tactical & endgame evaluation."""
     env = ModeBChessEnv(
@@ -62,7 +64,7 @@ def run_benchmark(
         search_depth=search_depth,
         search_budget_ms=search_budget_ms,
     )
-    agent = ModeBChessAgent(seed=seed)
+    agent = ModeBChessAgent(seed=seed, memory_dir=memory_dir)
 
     sparring_results: list[dict[str, Any]] = []
     for ep in range(sparring_episodes):
@@ -115,6 +117,22 @@ def run_benchmark(
             retain_knowledge=True,
         )
 
+    d4_result: dict[str, Any] | None = None
+    if include_depth4_game:
+        d4_env = ModeBChessEnv(
+            opponent_depth=4,
+            opponent_time_ms=250.0,
+            search_depth=max(4, search_depth),
+            search_budget_ms=max(200.0, search_budget_ms),
+        )
+        d4_result = agent.play_episode(
+            d4_env,
+            fen=START_FEN,
+            max_moves=70,
+            max_rejections_per_move=32,
+            retain_knowledge=True,
+        )
+
     return {
         "sparring": sparring_results,
         "critical_classes": critical,
@@ -123,6 +141,7 @@ def run_benchmark(
         "suite_total": len(TACTICAL_SUITE),
         "suite": suite_results,
         "depth3_game": d3_result,
+        "depth4_game": d4_result,
     }
 
 
@@ -130,9 +149,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Mode B Chess vs TacticalChessAI Benchmark")
     parser.add_argument("--sparring", type=int, default=3)
     parser.add_argument("--opp-depth", type=int, default=2)
-    parser.add_argument("--search-depth", type=int, default=3)
+    parser.add_argument("--search-depth", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--memory-dir", type=str, default=None)
     parser.add_argument("--with-depth3", action="store_true")
+    parser.add_argument("--with-depth4", action="store_true")
     args = parser.parse_args()
 
     report = run_benchmark(
@@ -140,7 +161,9 @@ def main() -> int:
         opponent_depth=args.opp_depth,
         search_depth=args.search_depth,
         seed=args.seed,
+        memory_dir=args.memory_dir,
         include_depth3_game=args.with_depth3,
+        include_depth4_game=args.with_depth4,
     )
     print("Sparring:")
     for item in report["sparring"]:
@@ -158,6 +181,8 @@ def main() -> int:
         )
     if report["depth3_game"] is not None:
         print(f"Depth-3 game: {report['depth3_game']}")
+    if report["depth4_game"] is not None:
+        print(f"Depth-4 game: {report['depth4_game']}")
     return 0 if report["suite_passed"] >= report["suite_total"] - 1 else 1
 
 

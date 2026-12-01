@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from hbllm.hcir.planning.universal import GoalSpec, SymbolicObservation
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.percept import TerminalSignal
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 from plugins.chess_adapter.engine import QUEEN, START_FEN, ChessBoard, ChessMove, TacticalChessAI
@@ -191,11 +193,20 @@ class ModeBChessEnv:
 class ModeBChessAgent:
     """Drives HBLLM Core through `ModeBChessEnv` episodes retaining learned rules/values."""
 
-    def __init__(self, *, seed: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        seed: int = 0,
+        memory_dir: str | Path | None = None,
+        tenant_id: str = "default",
+    ) -> None:
+        self.memory_dir = memory_dir
+        self.tenant_id = tenant_id
         self.system = build_cognitive_system(
             CognitiveSystemConfig(
                 world_id="chess_mode_b",
-                memory_dir=None,
+                memory_dir=memory_dir,
+                tenant_id=tenant_id,
                 seed=seed,
                 enable_grounding=False,
                 enable_logging=False,
@@ -204,6 +215,35 @@ class ModeBChessAgent:
             )
         )
         self.engine = self.system.engine
+
+    def save_knowledge(self) -> int:
+        """Persist learned turn-based kinematics atomically into HCIR persistent tier."""
+        count = int(self.engine.persist_to_workspace())
+        tw = self.system.tiered_workspace
+        if tw is None:
+            return count
+        node = tw.brain.get_node("mem_turn_kinematics")
+        if node is None:
+            return count
+        node_data = node.model_copy(deep=True).model_dump()
+        scope_d = node_data.get("scope")
+        if not isinstance(scope_d, dict):
+            scope_d = {}
+            node_data["scope"] = scope_d
+        scope_d["tenant_id"] = self.tenant_id
+        res = tw.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=node.id,
+                    node_data=node_data,
+                )
+            ],
+            author="mode_b_chess_persister",
+            grant=tw.system_grant,
+            tenant_id=self.tenant_id,
+        )
+        return count + (1 if res.is_committed else 0)
 
     def play_episode(
         self,
@@ -249,6 +289,8 @@ class ModeBChessAgent:
                 is_success=(status == "white_win"),
                 is_failure=(status == "black_win"),
             )
+        if retain_knowledge and self.memory_dir is not None and status != "aborted_illegal_loop":
+            self.save_knowledge()
 
         return {
             "status": status,

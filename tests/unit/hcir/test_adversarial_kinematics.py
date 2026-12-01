@@ -193,3 +193,51 @@ def test_rust_and_python_adversarial_search_parity() -> None:
     assert res_py is not None and res_rs is not None
     assert res_rs[0] == res_py[0]
     assert abs(res_rs[1] - res_py[1]) < 1e-6
+
+
+def test_turn_kinematics_persists_through_hcir_sqlite(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """Learned TurnBasedKinematicModel persists to SQLite persistent tier and rehydrates cleanly."""
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    cfg = CognitiveSystemConfig(
+        world_id="turn_kin_persist_test",
+        memory_dir=tmp_path,
+        tenant_id="tenant_turn",
+        enable_grounding=False,
+        enable_logging=False,
+        load_core_priors=False,
+    )
+    sys1 = build_cognitive_system(cfg)
+    tk1 = sys1.engine.planner._turn_kinematics
+    tk1.team_forward_sign = {1: -1, -1: 1}
+    tk1.calibrated_forward = True
+    tk1.max_class_count = {6: 1, 4: 1, 1: 2}
+    tk1.critical_scores[6] = 6.0
+
+    # Observe slider class 4 and singleton class 6 moves
+    g_slider = np.zeros((5, 5), dtype=np.int16)
+    g_slider[4, 0], g_slider[0, 4] = 4, -6
+    g_after = g_slider.copy()
+    g_after[4, 0], g_after[1, 0] = 0, 4
+    tk1.observe_trial(
+        prev_grid=g_slider,
+        action_params={"fr": 4, "fc": 0, "tr": 1, "tc": 0},
+        curr_grid=g_after,
+        rejected=False,
+    )
+    sys1.engine.persist_to_workspace()
+    tw = sys1.tiered_workspace
+    assert tw is not None
+    assert tw.promote_batch(
+        ["mem_turn_kinematics"],
+        tw.brain.tier,
+        tw.persistent.tier,
+    )
+
+    # Boot completely fresh instance from disk
+    sys2 = build_cognitive_system(cfg)
+    tk2 = sys2.engine.planner._turn_kinematics
+    assert tk2.calibrated_forward is True
+    assert tk2.is_critical_class(6) is True
+    assert tk2.estimated_class_value(4) > 4.5
+    assert tk2._allowed_directions(tk2.classes[4], is_capture=False)[(1, 0)][0] >= 7

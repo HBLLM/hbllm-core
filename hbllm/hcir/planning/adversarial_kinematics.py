@@ -55,6 +55,34 @@ class MovePatternStats:
     def max_observed_steps(self) -> int:
         return max(self.accepted_steps) if self.accepted_steps else 0
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempts": self.attempts,
+            "accepts": self.accepts,
+            "rejects": self.rejects,
+            "blocked_accepts": self.blocked_accepts,
+            "blocked_rejects": self.blocked_rejects,
+            "clear_accepts": self.clear_accepts,
+            "clear_rejects": self.clear_rejects,
+            "accepted_steps": sorted(self.accepted_steps),
+            "rejected_steps": sorted(self.rejected_steps),
+            "accepted_ranks": sorted(self.accepted_ranks),
+            "rejected_ranks": sorted(self.rejected_ranks),
+        }
+
+    def merge_from_dict(self, data: Mapping[str, Any]) -> None:
+        self.attempts = max(self.attempts, int(data.get("attempts", 0)))
+        self.accepts = max(self.accepts, int(data.get("accepts", 0)))
+        self.rejects = max(self.rejects, int(data.get("rejects", 0)))
+        self.blocked_accepts = max(self.blocked_accepts, int(data.get("blocked_accepts", 0)))
+        self.blocked_rejects = max(self.blocked_rejects, int(data.get("blocked_rejects", 0)))
+        self.clear_accepts = max(self.clear_accepts, int(data.get("clear_accepts", 0)))
+        self.clear_rejects = max(self.clear_rejects, int(data.get("clear_rejects", 0)))
+        self.accepted_steps.update(int(x) for x in (data.get("accepted_steps") or ()))
+        self.rejected_steps.update(int(x) for x in (data.get("rejected_steps") or ()))
+        self.accepted_ranks.update(int(x) for x in (data.get("accepted_ranks") or ()))
+        self.rejected_ranks.update(int(x) for x in (data.get("rejected_ranks") or ()))
+
 
 @dataclass
 class UnitClassModel:
@@ -71,6 +99,52 @@ class UnitClassModel:
     refuted_dirs: set[tuple[int, int, bool]] = field(default_factory=set)
     promoted_into_counts: dict[int, int] = field(default_factory=dict)
     observed_total: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "class_id": self.class_id,
+            "quiet_modes": [[d[0], d[1], st.to_dict()] for d, st in self.quiet_modes.items()],
+            "capture_modes": [[d[0], d[1], st.to_dict()] for d, st in self.capture_modes.items()],
+            "rejected_exact": [
+                [int(a), int(b), bool(c), bool(d), int(e)]
+                for (a, b, c, d, e) in sorted(self.rejected_exact)
+            ],
+            "confirmed_quiet_axes": sorted(self.confirmed_quiet_axes),
+            "confirmed_capture_axes": sorted(self.confirmed_capture_axes),
+            "refuted_dirs": [[int(a), int(b), bool(c)] for (a, b, c) in sorted(self.refuted_dirs)],
+            "promoted_into_counts": {str(k): int(v) for k, v in self.promoted_into_counts.items()},
+            "observed_total": self.observed_total,
+        }
+
+    def merge_from_dict(self, data: Mapping[str, Any]) -> None:
+        self.observed_total = max(self.observed_total, int(data.get("observed_total", 0)))
+        for key, table in (
+            ("quiet_modes", self.quiet_modes),
+            ("capture_modes", self.capture_modes),
+        ):
+            for row in data.get(key) or ():
+                if len(row) == 3 and isinstance(row[2], Mapping):
+                    d_key = (int(row[0]), int(row[1]))
+                    st = table.get(d_key)
+                    if st is None:
+                        st = MovePatternStats()
+                        table[d_key] = st
+                    st.merge_from_dict(row[2])
+        for row in data.get("rejected_exact") or ():
+            if len(row) == 5:
+                self.rejected_exact.add(
+                    (int(row[0]), int(row[1]), bool(row[2]), bool(row[3]), int(row[4]))
+                )
+        self.confirmed_quiet_axes.update(str(a) for a in (data.get("confirmed_quiet_axes") or ()))
+        self.confirmed_capture_axes.update(
+            str(a) for a in (data.get("confirmed_capture_axes") or ())
+        )
+        for row in data.get("refuted_dirs") or ():
+            if len(row) == 3:
+                self.refuted_dirs.add((int(row[0]), int(row[1]), bool(row[2])))
+        for k_str, v in (data.get("promoted_into_counts") or {}).items():
+            k = int(k_str)
+            self.promoted_into_counts[k] = max(self.promoted_into_counts.get(k, 0), int(v))
 
 
 def _grid_bytes(grid: np.ndarray) -> bytes:
@@ -137,6 +211,77 @@ class TurnBasedKinematicModel:
 
     def reset_episode_counters(self) -> None:
         self._episode_capture_deltas.clear()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize learned kinematics, critical classes, and values into JSON-safe primitives."""
+        return {
+            "ego_team": self.ego_team,
+            "team_forward_sign": {str(k): int(v) for k, v in self.team_forward_sign.items()},
+            "calibrated_forward": self.calibrated_forward,
+            "critical_scores": {str(k): float(v) for k, v in self.critical_scores.items()},
+            "non_critical_classes": sorted(self.non_critical_classes),
+            "class_values": {str(k): float(v) for k, v in self.class_values.items()},
+            "class_win_corr": {
+                str(k): [float(v[0]), float(v[1])] for k, v in self.class_win_corr.items()
+            },
+            "total_accepted_moves": self.total_accepted_moves,
+            "total_rejected_moves": self.total_rejected_moves,
+            "compound_shifts": [
+                [int(a), int(b), int(c), int(d), int(v[0]), int(v[1])]
+                for (a, b, c, d), v in sorted(self.compound_shifts.items())
+            ],
+            "max_class_count": {str(k): int(v) for k, v in self.max_class_count.items()},
+            "classes": {str(cid): cm.to_dict() for cid, cm in sorted(self.classes.items())},
+        }
+
+    def merge_from_dict(self, data: Mapping[str, Any]) -> None:
+        """Hydrate and merge serialized kinematics monotonically from HCIR belief memory."""
+        if not data:
+            return
+        in_acc = int(data.get("total_accepted_moves", 0))
+        if data.get("calibrated_forward") and (
+            not self.calibrated_forward or in_acc >= self.total_accepted_moves
+        ):
+            self.calibrated_forward = True
+            tfs = data.get("team_forward_sign") or {}
+            if "1" in tfs and "-1" in tfs:
+                self.team_forward_sign = {1: int(tfs["1"]), -1: int(tfs["-1"])}
+        if in_acc >= self.total_accepted_moves and "ego_team" in data:
+            self.ego_team = int(data["ego_team"])
+        self.total_accepted_moves = max(self.total_accepted_moves, in_acc)
+        self.total_rejected_moves = max(
+            self.total_rejected_moves, int(data.get("total_rejected_moves", 0))
+        )
+        for nc in data.get("non_critical_classes") or ():
+            c_int = int(nc)
+            self.non_critical_classes.add(c_int)
+            self.critical_scores.pop(c_int, None)
+        for k_str, sc in (data.get("critical_scores") or {}).items():
+            cid = int(k_str)
+            if cid not in self.non_critical_classes:
+                self.critical_scores[cid] = max(self.critical_scores.get(cid, 0.0), float(sc))
+        for k_str, val in (data.get("class_values") or {}).items():
+            cid = int(k_str)
+            self.class_values.setdefault(cid, float(val))
+        for k_str, pair in (data.get("class_win_corr") or {}).items():
+            cid = int(k_str)
+            if len(pair) == 2:
+                cur = self.class_win_corr.get(cid)
+                if cur is None or float(pair[1]) > cur[1]:
+                    self.class_win_corr[cid] = [float(pair[0]), float(pair[1])]
+        for row in data.get("compound_shifts") or ():
+            if len(row) == 6:
+                self.compound_shifts[(int(row[0]), int(row[1]), int(row[2]), int(row[3]))] = (
+                    int(row[4]),
+                    int(row[5]),
+                )
+        for k_str, cnt in (data.get("max_class_count") or {}).items():
+            cid = int(k_str)
+            self.max_class_count[cid] = max(self.max_class_count.get(cid, 0), int(cnt))
+        for k_str, cm_dict in (data.get("classes") or {}).items():
+            if isinstance(cm_dict, Mapping):
+                cid = int(k_str)
+                self._model_for(cid).merge_from_dict(cm_dict)
 
     def calibrate_orientation(self, grid: np.ndarray) -> None:
         self._update_max_counts(grid)
