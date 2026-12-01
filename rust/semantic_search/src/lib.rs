@@ -13,6 +13,9 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+mod hybrid_index;
+pub use hybrid_index::NativeHybridSpanIndex;
+
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 
 // ── Cosine Similarity ───────────────────────────────────────────────────────
@@ -175,6 +178,7 @@ fn content_hash(text: &str) -> String {
 #[pymodule]
 fn hbllm_semantic_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TfIdfEncoder>()?;
+    m.add_class::<NativeHybridSpanIndex>()?;
     m.add_function(wrap_pyfunction!(batch_cosine_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(content_hash, m)?)?;
     Ok(())
