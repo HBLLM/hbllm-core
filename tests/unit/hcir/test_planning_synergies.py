@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from hbllm.hcir.planning.control_synergies import (
     build_exploration_candidates,
     should_use_general_mpc,
@@ -17,6 +19,7 @@ from hbllm.hcir.planning.synergies import (
     detect_oscillating_partial_step,
     extract_entity_cells,
     is_axial_adjacent,
+    plan_frontier_bfs,
     plan_geodesic_reach,
 )
 from hbllm.hcir.planning.universal import TransitionEdge, canonical_param_key
@@ -172,3 +175,90 @@ def test_verify_or_evade_trajectory_and_control_helpers() -> None:
     assert should_use_general_mpc({"state_vec": [0.0, 1.0]}, {1: {"u": (-1.0, 1.0)}})
     cands = build_exploration_candidates([(6, {"x": 2, "y": 3})], [1, 6], {1, 6})
     assert cands == [(6, {"x": 2, "y": 3}), (1, None)]
+
+
+def test_rust_geodesic_and_frontier_bfs_depth_and_parity() -> None:
+    """Rust graph/geodesic ALUs match Python on winding mazes and deep 20-hop frontiers."""
+    move_acts = [(1, None, (-1, 0)), (2, None, (1, 0)), (3, None, (0, -1)), (4, None, (0, 1))]
+    # Serpentine 16x16 obstacle maze requiring long detour > 30 steps
+    obstacles = {(r, 4) for r in range(15)} | {(r, 10) for r in range(1, 16)}
+    hops_rs = plan_geodesic_reach(
+        start=(0, 0),
+        target_pos=(15, 15),
+        target_feat=3,
+        target_cells={(15, 15)},
+        shape=(16, 16),
+        move_acts=move_acts,
+        obstacles=obstacles,
+        fatal_cells=set(),
+        other_entities=set(),
+        dir_blocked_targets=set(),
+        first_step_blocked_fn=lambda _aid, _prm: False,
+        adj_only=False,
+        step_stride=1,
+        use_native=True,
+    )
+    hops_py = plan_geodesic_reach(
+        start=(0, 0),
+        target_pos=(15, 15),
+        target_feat=3,
+        target_cells={(15, 15)},
+        shape=(16, 16),
+        move_acts=move_acts,
+        obstacles=obstacles,
+        fatal_cells=set(),
+        other_entities=set(),
+        dir_blocked_targets=set(),
+        first_step_blocked_fn=lambda _aid, _prm: False,
+        adj_only=False,
+        step_stride=1,
+        use_native=False,
+    )
+    assert hops_rs is not None and hops_py is not None
+    assert len(hops_rs) == len(hops_py) >= 30
+
+    # Deep 20-hop symbolic transition frontier (exceeds legacy depth=12 limit)
+    sigs = [f"s{i}".encode() for i in range(21)]
+    # Branch at i=0..19 appears explored (2 actions), node 20 is unexplored (0 edges)
+    candidates: list[tuple[str | int, None]] = [("step", None), ("alt", None)]
+    tgraph: dict[bytes, Mapping[tuple[str | int, str], TransitionEdge]] = {
+        sigs[i]: {
+            ("step", ""): TransitionEdge(
+                next_sig=sigs[i + 1], changed_count=1, is_failure=False, is_success=False
+            ),
+            ("alt", ""): TransitionEdge(
+                next_sig=sigs[i], changed_count=0, is_failure=False, is_success=False
+            ),
+        }
+        for i in range(20)
+    }
+    fpath_rs = plan_frontier_bfs(
+        start_sig=sigs[0],
+        transition_graph=tgraph,
+        candidates=candidates,
+        stalled_param_aid=None,
+        conflict_level=0.0,
+        state_visit_counts={},
+        action_progress_bias={},
+        failed_prefixes=set(),
+        prefix_failed_fn=lambda _s, _a, _p: False,
+        param_registry={"": None},
+        param_key_fn=canonical_param_key,
+        use_native=True,
+    )
+    fpath_py = plan_frontier_bfs(
+        start_sig=sigs[0],
+        transition_graph=tgraph,
+        candidates=candidates,
+        stalled_param_aid=None,
+        conflict_level=0.0,
+        state_visit_counts={},
+        action_progress_bias={},
+        failed_prefixes=set(),
+        prefix_failed_fn=lambda _s, _a, _p: False,
+        param_registry={"": None},
+        param_key_fn=canonical_param_key,
+        use_native=False,
+    )
+    assert fpath_rs is not None and len(fpath_rs) == 20
+    assert fpath_rs == fpath_py

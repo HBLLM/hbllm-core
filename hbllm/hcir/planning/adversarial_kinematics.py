@@ -1646,14 +1646,15 @@ class AdversarialSearchPlanner:
             nonlocal timed_out
             stand_pat = _eval_flat(fb, cur_team)
             if stand_pat >= beta:
-                return beta
+                return stand_pat
+            best_q = stand_pat
             if alpha < stand_pat:
                 alpha = stand_pat
             if qdepth <= 0:
-                return alpha
+                return best_q
             if allow_timeout and time.perf_counter() >= deadline:
                 timed_out = True
-                return alpha
+                return best_q
             cap_moves = _gen_moves(fb, cur_team, caps_only=True)
             for fr, fc, tr, tc, _ in cap_moves[:10]:
                 cap_tok = fb[tr * W + tc]
@@ -1662,12 +1663,14 @@ class AdversarialSearchPlanner:
                 nxt_f = _apply_flat(fb, fr, fc, tr, tc)
                 sc = -_quiesce(nxt_f, -cur_team, -beta, -alpha, qdepth - 1, allow_timeout)
                 if timed_out:
-                    return alpha
-                if sc >= beta:
-                    return beta
-                if sc > alpha:
-                    alpha = sc
-            return alpha
+                    return best_q
+                if sc > best_q:
+                    best_q = sc
+                    if sc >= beta:
+                        return sc
+                    if sc > alpha:
+                        alpha = sc
+            return best_q
 
         def _negamax(
             fb: list[int],
@@ -1695,7 +1698,6 @@ class AdversarialSearchPlanner:
                 timed_out = True
                 return _eval_flat(fb, cur_team)
 
-            alpha_orig = alpha
             b_key = bytes((x + 8) for x in fb)
             key = (b_key, cur_team)
             cached = tt.get(key)
@@ -1711,6 +1713,7 @@ class AdversarialSearchPlanner:
                         beta = c_val
                     if alpha >= beta:
                         return c_val
+            alpha_orig = alpha
 
             in_check = _is_crit_attacked(fb, cur_team) if crit_set else False
             cand_mvs = _gen_moves(fb, cur_team)

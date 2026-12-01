@@ -2,6 +2,7 @@
 
 pub mod adversarial_search;
 pub mod geometry;
+pub mod graph_search;
 pub mod rollout;
 
 use pyo3::exceptions::PyValueError;
@@ -12,8 +13,10 @@ use std::collections::HashMap;
 use crate::adversarial_search::{
     run_adversarial_search as rust_adversarial_search, MoveSpec, RootMoveInput, UnitClassMeta,
 };
-
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
+use crate::graph_search::{
+    run_frontier_bfs as rust_frontier_bfs, run_geodesic_reach as rust_geodesic_reach,
+};
 use crate::rollout::{
     evaluate_parallel_rollouts as rust_eval_rollouts, ActionStep, BranchSpec,
     NativeCognitiveRuntime as RustRuntime,
@@ -424,11 +427,68 @@ fn search_turn_based_grid(
     }))
 }
 
+/// Shortest-path BFS over compacted symbolic transition graphs with GIL released.
+#[pyfunction]
+fn search_frontier_bfs(
+    py: Python<'_>,
+    adj: Vec<Vec<(usize, i32, bool)>>,
+    unexplored: Vec<bool>,
+    start_node: usize,
+    max_depth: usize,
+    max_states: usize,
+) -> PyResult<Option<Vec<i32>>> {
+    Ok(py.allow_threads(move || {
+        rust_frontier_bfs(&adj, &unexplored, start_node, max_depth, max_states)
+    }))
+}
+
+/// Weighted grid geodesic Dijkstra with obstacle/corner penalties and GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_geodesic_reach(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    target_r: usize,
+    target_c: usize,
+    target_cells: Vec<(usize, usize)>,
+    obstacles: Vec<bool>,
+    other_entities: Vec<bool>,
+    move_acts: Vec<(i32, i32, bool)>,
+    dir_blocked_vecs: Vec<(i32, i32)>,
+    adj_only: bool,
+    step_stride: i32,
+    max_expansions: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    Ok(py.allow_threads(move || {
+        rust_geodesic_reach(
+            height,
+            width,
+            start_r,
+            start_c,
+            target_r,
+            target_c,
+            &target_cells,
+            &obstacles,
+            &other_entities,
+            &move_acts,
+            &dir_blocked_vecs,
+            adj_only,
+            step_stride,
+            max_expansions,
+        )
+    }))
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
     m.add_function(wrap_pyfunction!(evaluate_support_stability, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_parallel_rollouts, m)?)?;
     m.add_function(wrap_pyfunction!(search_turn_based_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(search_frontier_bfs, m)?)?;
+    m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
     Ok(())
 }

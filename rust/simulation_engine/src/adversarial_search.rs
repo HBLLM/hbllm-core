@@ -148,6 +148,7 @@ struct SearchState {
     slot_crit: Vec<bool>,
     slot_promo: Vec<i16>,
     has_any_crit: bool,
+    max_non_crit_val: f64,
 
     // Indexed as `(slot * 2 + team_idx) * 2 + is_cap_idx` (`team_idx`: 0 for +1, 1 for -1; `is_cap_idx`: 0 quiet, 1 cap)
     specs: Vec<Vec<MoveSpec>>,
@@ -167,8 +168,10 @@ struct SearchState {
     // Search infrastructure
     tt: Vec<TTEntry>,
     killers: Vec<Vec<(usize, usize, usize, usize)>>,
+    history: Vec<i32>,
     move_scratch: Vec<Vec<MoveCand>>,
     nodes: u64,
+    allow_deep_pruning: bool,
     timed_out: bool,
     deadline: Instant,
 }
@@ -183,6 +186,7 @@ impl SearchState {
         fs_neg: i32,
         classes: &[UnitClassMeta],
         spec_items: Vec<(i32, i32, bool, MoveSpec)>,
+        allow_deep_pruning: bool,
         deadline: Instant,
     ) -> Self {
         let n_sq = h * w;
@@ -206,6 +210,7 @@ impl SearchState {
         slot_promo.push(0);
 
         let mut has_any_crit = false;
+        let mut max_non_crit_val = 1.0f64;
         for cm in classes {
             let cid_u = cm.cid.max(0) as usize;
             if cid_to_slot[cid_u] == usize::MAX {
@@ -216,6 +221,8 @@ impl SearchState {
                 slot_promo.push(cm.promo_cid as i16);
                 if cm.is_crit {
                     has_any_crit = true;
+                } else if cm.value > max_non_crit_val {
+                    max_non_crit_val = cm.value;
                 }
             }
         }
@@ -310,6 +317,7 @@ impl SearchState {
         let killers = (0..MAX_PLIES)
             .map(|_| Vec::with_capacity(2))
             .collect::<Vec<_>>();
+        let hist_len = if n_sq <= 256 { 2 * n_sq * n_sq } else { 0 };
 
         Self {
             fb: board,
@@ -325,6 +333,7 @@ impl SearchState {
             slot_crit,
             slot_promo,
             has_any_crit,
+            max_non_crit_val,
             specs,
             caps,
             crit_sq_pos,
@@ -337,8 +346,10 @@ impl SearchState {
             cur_hash,
             tt: vec![TTEntry::default(); TT_SIZE],
             killers,
+            history: vec![0; hist_len],
             move_scratch,
             nodes: 0,
+            allow_deep_pruning,
             timed_out: false,
             deadline,
         }
@@ -853,6 +864,32 @@ impl SearchState {
         false
     }
 
+    #[inline]
+    fn history_score(&self, team: i32, fr: usize, fc: usize, tr: usize, tc: usize) -> i32 {
+        if self.history.is_empty() {
+            return 0;
+        }
+        let n_sq = self.h * self.w;
+        let t_idx = if team > 0 { 0 } else { 1 };
+        let f_sq = fr * self.w + fc;
+        let t_sq = tr * self.w + tc;
+        self.history[(t_idx * n_sq + f_sq) * n_sq + t_sq]
+    }
+
+    #[inline]
+    fn bump_history(&mut self, team: i32, fr: usize, fc: usize, tr: usize, tc: usize, depth: i32) {
+        if self.history.is_empty() {
+            return;
+        }
+        let n_sq = self.h * self.w;
+        let t_idx = if team > 0 { 0 } else { 1 };
+        let f_sq = fr * self.w + fc;
+        let t_sq = tr * self.w + tc;
+        let idx = (t_idx * n_sq + f_sq) * n_sq + t_sq;
+        let bonus = depth * depth;
+        self.history[idx] = (self.history[idx] + bonus).min(16_384);
+    }
+
     fn quiesce(
         &mut self,
         ply: usize,
@@ -869,13 +906,21 @@ impl SearchState {
         }
         let stand_pat = self.eval_flat(cur_team);
         if stand_pat >= beta {
-            return beta;
+            return stand_pat;
         }
+        let mut best_q = stand_pat;
         if alpha < stand_pat {
             alpha = stand_pat;
         }
         if qdepth <= 0 {
-            return alpha;
+            return best_q;
+        }
+        if self.allow_deep_pruning
+            && stand_pat.abs() < 150.0
+            && stand_pat + self.max_non_crit_val + 0.75 < alpha
+            && !self.is_crit_attacked(cur_team)
+        {
+            return best_q;
         }
         self.gen_moves(ply, cur_team, true);
         let buf_idx = ply.min(MAX_PLIES - 1);
@@ -886,20 +931,29 @@ impl SearchState {
             if cap_tok != 0 && self.slot_crit[self.slot_of(cap_tok)] {
                 return 250.0 + (qdepth as f64);
             }
+            if self.allow_deep_pruning && cap_tok != 0 && stand_pat.abs() < 150.0 {
+                let cap_v = self.slot_val[self.slot_of(cap_tok)];
+                if stand_pat + cap_v + 1.25 < alpha {
+                    continue;
+                }
+            }
             let prev = self.make_move(mv.fr, mv.fc, mv.tr, mv.tc);
             let sc = -self.quiesce(ply + 1, -cur_team, -beta, -alpha, qdepth - 1, allow_timeout);
             self.unmake_move(mv.fr, mv.fc, mv.tr, mv.tc, prev);
             if self.timed_out {
-                return alpha;
+                return best_q;
             }
-            if sc >= beta {
-                return beta;
-            }
-            if sc > alpha {
-                alpha = sc;
+            if sc > best_q {
+                best_q = sc;
+                if sc >= beta {
+                    return sc;
+                }
+                if sc > alpha {
+                    alpha = sc;
+                }
             }
         }
-        alpha
+        best_q
     }
 
     fn negamax(
@@ -924,7 +978,8 @@ impl SearchState {
             {
                 return 0.0;
             }
-            return self.quiesce(ply, cur_team, alpha, beta, 2, allow_timeout);
+            let qd = if self.allow_deep_pruning { 3 } else { 2 };
+            return self.quiesce(ply, cur_team, alpha, beta, qd, allow_timeout);
         }
 
         if allow_timeout && (self.nodes & 1023) == 0 && Instant::now() >= self.deadline {
@@ -932,7 +987,6 @@ impl SearchState {
             return self.eval_flat(cur_team);
         }
 
-        let alpha_orig = alpha;
         let tt_key = self.cur_hash
             ^ if cur_team < 0 {
                 self.zobrist_side_neg
@@ -963,6 +1017,7 @@ impl SearchState {
                 }
             }
         }
+        let alpha_orig = alpha;
 
         let in_check = self.is_crit_attacked(cur_team);
         self.gen_moves(ply, cur_team, false);
@@ -978,12 +1033,18 @@ impl SearchState {
             };
         }
 
-        // Order TT move & killer moves first
+        // Order TT move, killers, and quiet history scores before recursive search
         let d_idx = (depth as usize).min(MAX_PLIES - 1);
         let k0 = self.killers[d_idx].first().copied();
         let k1 = self.killers[d_idx].get(1).copied();
-        if tt_mv.is_some() || k0.is_some() {
-            let slice = &mut self.move_scratch[buf_idx];
+        if tt_mv.is_some() || k0.is_some() || (depth >= 2 && !self.history.is_empty()) {
+            let mut slice = std::mem::take(&mut self.move_scratch[buf_idx]);
+            for mv in &mut slice {
+                if self.fb[mv.tr * self.w + mv.tc] == 0 {
+                    mv.prio +=
+                        (self.history_score(cur_team, mv.fr, mv.fc, mv.tr, mv.tc) as f64) * 1e-4;
+                }
+            }
             slice.sort_by(|a, b| {
                 let amv = (a.fr, a.fc, a.tr, a.tc);
                 let bmv = (b.fr, b.fc, b.tr, b.tc);
@@ -1003,12 +1064,18 @@ impl SearchState {
                 };
                 arank.cmp(&brank).then_with(|| b.prio.total_cmp(&a.prio))
             });
+            self.move_scratch[buf_idx] = slice;
         }
 
         let try_limit = total_cand.min(56);
         let mut best_v = f64::NEG_INFINITY;
         let mut best_local: Option<(usize, usize, usize, usize)> = None;
         let mut safe_tried = 0usize;
+        let check_ext = if self.allow_deep_pruning && in_check && depth <= 2 && ply < 10 {
+            1
+        } else {
+            0
+        };
 
         for i in 0..try_limit {
             let mv = self.move_scratch[buf_idx][i];
@@ -1023,7 +1090,48 @@ impl SearchState {
                 continue;
             }
             safe_tried += 1;
-            let val = -self.negamax(ply + 1, -cur_team, depth - 1, -beta, -alpha, allow_timeout);
+            let next_depth = depth - 1 + check_ext;
+            let mv_key = (mv.fr, mv.fc, mv.tr, mv.tc);
+            let mut val: f64;
+            if safe_tried == 1 {
+                val = -self.negamax(ply + 1, -cur_team, next_depth, -beta, -alpha, allow_timeout);
+            } else {
+                let mut reduction = 0;
+                if self.allow_deep_pruning
+                    && depth >= 4
+                    && safe_tried >= 5
+                    && cap_tok == 0
+                    && !in_check
+                    && k0 != Some(mv_key)
+                    && k1 != Some(mv_key)
+                    && !self.is_crit_attacked(-cur_team)
+                {
+                    reduction = if depth >= 6 && safe_tried >= 10 { 2 } else { 1 };
+                }
+                let probe_d = (next_depth - reduction).max(0);
+                val = -self.negamax(
+                    ply + 1,
+                    -cur_team,
+                    probe_d,
+                    -alpha - 1e-6,
+                    -alpha,
+                    allow_timeout,
+                );
+                if !self.timed_out && reduction > 0 && val > alpha {
+                    val = -self.negamax(
+                        ply + 1,
+                        -cur_team,
+                        next_depth,
+                        -alpha - 1e-6,
+                        -alpha,
+                        allow_timeout,
+                    );
+                }
+                if !self.timed_out && val > alpha && val < beta {
+                    val =
+                        -self.negamax(ply + 1, -cur_team, next_depth, -beta, -alpha, allow_timeout);
+                }
+            }
             self.unmake_move(mv.fr, mv.fc, mv.tr, mv.tc, prev);
 
             if self.timed_out {
@@ -1035,21 +1143,21 @@ impl SearchState {
             }
             if val > best_v {
                 best_v = val;
-                best_local = Some((mv.fr, mv.fc, mv.tr, mv.tc));
+                best_local = Some(mv_key);
             }
             if val > alpha {
                 alpha = val;
             }
             if alpha >= beta {
                 if cap_tok == 0 {
-                    let mv_k = (mv.fr, mv.fc, mv.tr, mv.tc);
                     let km = &mut self.killers[d_idx];
-                    if !km.contains(&mv_k) {
-                        km.insert(0, mv_k);
+                    if !km.contains(&mv_key) {
+                        km.insert(0, mv_key);
                         if km.len() > 2 {
                             km.pop();
                         }
                     }
+                    self.bump_history(cur_team, mv.fr, mv.fc, mv.tr, mv.tc, depth);
                 }
                 break;
             }
@@ -1105,7 +1213,15 @@ pub fn run_adversarial_search(
     let budget = Duration::from_secs_f64((time_budget_ms / 1000.0).max(0.001));
     let deadline = Instant::now() + budget;
     let mut st = SearchState::new(
-        board, height, width, fs_pos, fs_neg, classes, spec_items, deadline,
+        board,
+        height,
+        width,
+        fs_pos,
+        fs_neg,
+        classes,
+        spec_items,
+        max_depth >= 4,
+        deadline,
     );
 
     let mut hist_hashes: HashSet<u64> = HashSet::with_capacity(history_boards.len() * 2 + 4);
@@ -1141,43 +1257,76 @@ pub fn run_adversarial_search(
             }
         });
 
-        let mut cur_best_mv = best_mv;
-        let mut cur_best_sc = -1e9f64;
-        let mut alpha = -1e9f64;
-        let beta = 1e9f64;
-        let mut completed = true;
+        let use_asp = d >= 3 && best_score.abs() < 150.0;
+        let (mut alpha, mut beta) = if use_asp {
+            (best_score - 1.25, best_score + 1.25)
+        } else {
+            (-1e9f64, 1e9f64)
+        };
 
-        for rm in &ordered {
-            if allow_to && Instant::now() >= st.deadline {
-                completed = false;
-                break;
-            }
-            let prev = st.make_move(rm.fr, rm.fc, rm.tr, rm.tc);
-            let mut val = -st.negamax(1, -team, d - 1, -beta, -alpha, allow_to);
-            let nxt_hash = st.cur_hash;
-            st.unmake_move(rm.fr, rm.fc, rm.tr, rm.tc, prev);
+        let mut cur_best_mv;
+        let mut cur_best_sc;
+        let mut completed;
 
-            if st.timed_out {
-                completed = false;
-                break;
+        'asp: loop {
+            let alpha_orig = alpha;
+            let beta_orig = beta;
+            cur_best_mv = best_mv;
+            cur_best_sc = f64::NEG_INFINITY;
+            completed = true;
+            let mut local_alpha = alpha;
+
+            for (r_idx, rm) in ordered.iter().enumerate() {
+                if allow_to && Instant::now() >= st.deadline {
+                    completed = false;
+                    break;
+                }
+                let prev = st.make_move(rm.fr, rm.fc, rm.tr, rm.tc);
+                let mut val = if r_idx == 0 {
+                    -st.negamax(1, -team, d - 1, -beta, -local_alpha, allow_to)
+                } else {
+                    let probe =
+                        -st.negamax(1, -team, d - 1, -local_alpha - 1e-6, -local_alpha, allow_to);
+                    if !st.timed_out && probe > local_alpha && probe < beta {
+                        -st.negamax(1, -team, d - 1, -beta, -local_alpha, allow_to)
+                    } else {
+                        probe
+                    }
+                };
+                let nxt_hash = st.cur_hash;
+                st.unmake_move(rm.fr, rm.fc, rm.tr, rm.tc, prev);
+
+                if st.timed_out {
+                    completed = false;
+                    break;
+                }
+                if rm.is_probe && val >= stand_pat_root - 0.5 && val.abs() < 150.0 {
+                    val += 0.55;
+                }
+                if !hist_hashes.is_empty()
+                    && hist_hashes.contains(&nxt_hash)
+                    && val > 0.4
+                    && val < 150.0
+                {
+                    val -= 4.5;
+                }
+                if val > cur_best_sc {
+                    cur_best_sc = val;
+                    cur_best_mv = (rm.fr, rm.fc, rm.tr, rm.tc);
+                }
+                if val > local_alpha {
+                    local_alpha = val;
+                }
             }
-            if rm.is_probe && val >= stand_pat_root - 0.5 && val.abs() < 150.0 {
-                val += 0.55;
+            if !completed || st.timed_out {
+                break 'asp;
             }
-            if !hist_hashes.is_empty()
-                && hist_hashes.contains(&nxt_hash)
-                && val > 0.4
-                && val < 150.0
-            {
-                val -= 4.5;
+            if use_asp && (cur_best_sc <= alpha_orig || cur_best_sc >= beta_orig) {
+                alpha = -1e9f64;
+                beta = 1e9f64;
+                continue 'asp;
             }
-            if val > cur_best_sc {
-                cur_best_sc = val;
-                cur_best_mv = (rm.fr, rm.fc, rm.tr, rm.tc);
-            }
-            if val > alpha {
-                alpha = val;
-            }
+            break 'asp;
         }
         if (completed && !st.timed_out) || d == 1 {
             best_mv = cur_best_mv;

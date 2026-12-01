@@ -1954,8 +1954,8 @@ class UniversalSymbolicPlanner:
         avail_set: set[str | int],
         *,
         override_goals: Sequence[GoalSpec] | None = None,
-        max_depth: int = 5,
-        max_expansions: int = 128,
+        max_depth: int = 8,
+        max_expansions: int = 256,
         workspace: Any | None = None,
         services: Any | None = None,
         execute_in_vm: bool = True,
@@ -3514,8 +3514,8 @@ class UniversalSymbolicPlanner:
             self._turn_kinematics.calibrate_orientation(t_grid)
             self._turn_history_hashes.add(bytes(int(x) + 8 for x in t_grid.ravel().tolist()))
             blocked = self._turn_blocked_moves.get(state_sig, set())
-            max_depth = int(observation.metadata.get("search_depth", 3))
-            budget_ms = float(observation.metadata.get("search_budget_ms", 40.0))
+            max_depth = int(observation.metadata.get("search_depth", 5))
+            budget_ms = float(observation.metadata.get("search_budget_ms", 80.0))
             sel = self._adversarial_search.select_move(
                 t_grid,
                 blocked_moves=blocked,

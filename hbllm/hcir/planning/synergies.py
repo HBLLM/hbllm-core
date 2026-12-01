@@ -15,6 +15,15 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+try:
+    import hbllm_simulation_engine as _sim_engine_rs
+
+    _RUST_FRONTIER_FN = getattr(_sim_engine_rs, "search_frontier_bfs", None)
+    _RUST_GEODESIC_FN = getattr(_sim_engine_rs, "search_geodesic_reach", None)
+except Exception:  # pragma: no cover - native crate optional
+    _RUST_FRONTIER_FN = None
+    _RUST_GEODESIC_FN = None
+
 PlanHop = tuple[str | int, dict[str, Any] | None, str]
 MoveAct = tuple[str | int, dict[str, Any] | None, tuple[int, int]]
 
@@ -255,10 +264,57 @@ def plan_geodesic_reach(
     first_step_blocked_fn: Callable[[str | int, dict[str, Any] | None], bool],
     adj_only: bool,
     step_stride: int,
-    max_expansions: int = 600,
+    max_expansions: int = 2400,
+    use_native: bool = True,
 ) -> list[PlanHop] | None:
     """Compute a clean geometric shortest-path reach without banning valid corridor turns."""
     H, W = shape
+    if use_native and _RUST_GEODESIC_FN is not None and H > 0 and W > 0:
+        sr, sc = start
+        if 0 <= sr < H and 0 <= sc < W:
+            obs_flat = [False] * (H * W)
+            for rr, cc in obstacles:
+                if 0 <= rr < H and 0 <= cc < W:
+                    obs_flat[rr * W + cc] = True
+            for rr, cc in fatal_cells:
+                if 0 <= rr < H and 0 <= cc < W:
+                    obs_flat[rr * W + cc] = True
+            ent_flat = [False] * (H * W)
+            for rr, cc in other_entities:
+                if 0 <= rr < H and 0 <= cc < W:
+                    ent_flat[rr * W + cc] = True
+            acts_in: list[tuple[int, int, bool]] = []
+            for aid, prm, (dr, dc) in move_acts:
+                f_blk = bool(first_step_blocked_fn(aid, prm))
+                if f_blk and (sr + dr, sc + dc) in target_cells:
+                    dir_blocked_targets.add((target_pos, target_feat, (dr, dc)))
+                acts_in.append((int(dr), int(dc), f_blk))
+            dir_blk_vecs = [
+                (int(v[0]), int(v[1]))
+                for (tp, tf, v) in dir_blocked_targets
+                if tp == target_pos and tf == target_feat
+            ]
+            t_cells = [(int(r), int(c)) for (r, c) in target_cells if 0 <= r < H and 0 <= c < W]
+            act_idxs = _RUST_GEODESIC_FN(
+                H,
+                W,
+                int(sr),
+                int(sc),
+                int(target_pos[0]),
+                int(target_pos[1]),
+                t_cells,
+                obs_flat,
+                ent_flat,
+                acts_in,
+                dir_blk_vecs,
+                bool(adj_only),
+                int(step_stride),
+                int(max_expansions),
+            )
+            if act_idxs is None:
+                return None
+            return [(move_acts[i][0], move_acts[i][1], "pursuit_hop") for i in act_idxs]
+
     pq: list[tuple[int, int, tuple[int, int], list[PlanHop]]] = [(0, 0, start, [])]
     best_cost: dict[tuple[int, int], int] = {start: 0}
     ctr = 0
@@ -309,8 +365,9 @@ def plan_frontier_bfs(
     prefix_failed_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
     param_registry: Mapping[str, dict[str, Any] | None],
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
-    max_states: int = 512,
-    max_depth: int = 12,
+    max_states: int = 2048,
+    max_depth: int = 24,
+    use_native: bool = True,
 ) -> list[PlanHop] | None:
     """BFS over `transition_graph` to the closest state offering unexplored non-stalled actions."""
     cand_map = {(aid, param_key_fn(prm)): (aid, prm) for aid, prm in candidates}
@@ -324,9 +381,61 @@ def plan_frontier_bfs(
             )
         ),
     )
+    progress_w = max(0.0, 1.0 - conflict_level)
+
+    if use_native and _RUST_FRONTIER_FN is not None and transition_graph:
+        sig_to_id: dict[bytes, int] = {start_sig: 0}
+        for s_sig, out_edges in transition_graph.items():
+            if s_sig not in sig_to_id:
+                sig_to_id[s_sig] = len(sig_to_id)
+            for edge in out_edges.values():
+                if edge.next_sig not in sig_to_id:
+                    sig_to_id[edge.next_sig] = len(sig_to_id)
+        num_nodes = len(sig_to_id)
+        adj: list[list[tuple[int, int, bool]]] = [[] for _ in range(num_nodes)]
+        unexplored: list[bool] = [False] * num_nodes
+        edge_lookup: list[tuple[str | int, dict[str, Any] | None]] = []
+
+        for s_sig, u_id in sig_to_id.items():
+            out_edges = transition_graph.get(s_sig, {})
+            if stalled_param_aid is not None:
+                unexplored[u_id] = any(
+                    (aid_c, pk_c) not in out_edges
+                    and not (aid_c == stalled_param_aid and prm_c is not None)
+                    for (aid_c, pk_c), (_, prm_c) in cand_map.items()
+                )
+            else:
+                unexplored[u_id] = len(out_edges) < active_cand_count
+            if not out_edges:
+                continue
+            ordered_edges = sorted(
+                out_edges.items(),
+                key=lambda kv: (
+                    state_visit_counts.get(kv[1].next_sig, 0) if conflict_level >= 0.5 else 0,
+                    -progress_w * action_progress_bias.get(kv[0], 0.0),
+                ),
+            )
+            for (aid, pkey), edge in ordered_edges:
+                if edge.is_failure or edge.changed_count <= 0:
+                    continue
+                if (s_sig, ((aid, pkey),)) in failed_prefixes:
+                    continue
+                v_id = sig_to_id[edge.next_sig]
+                prm = param_registry.get(pkey)
+                first_ok = True
+                if s_sig == start_sig and prefix_failed_fn(start_sig, aid, prm):
+                    first_ok = False
+                e_id = len(edge_lookup)
+                edge_lookup.append((aid, prm))
+                adj[u_id].append((v_id, e_id, first_ok))
+
+        edge_path = _RUST_FRONTIER_FN(adj, unexplored, 0, int(max_depth), int(max_states))
+        if edge_path is None:
+            return None
+        return [(edge_lookup[ei][0], edge_lookup[ei][1], "frontier_hop") for ei in edge_path]
+
     queue: deque[tuple[bytes, list[PlanHop]]] = deque([(start_sig, [])])
     visited: set[bytes] = {start_sig}
-    progress_w = max(0.0, 1.0 - conflict_level)
     while queue and len(visited) < max_states:
         sig, path = queue.popleft()
         if len(path) >= max_depth:

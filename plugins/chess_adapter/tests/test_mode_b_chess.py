@@ -80,7 +80,7 @@ def test_mode_b_persists_across_restarts_without_re_sparring(tmp_path: Path) -> 
         opponent_depth=2,
         opponent_time_ms=80.0,
         search_depth=4,
-        search_budget_ms=110.0,
+        search_budget_ms=250.0,
     )
     trainer = ModeBChessAgent(seed=0, memory_dir=tmp_path)
     for _ in range(3):
