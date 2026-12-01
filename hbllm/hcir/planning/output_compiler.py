@@ -658,6 +658,7 @@ class OutputCompiler:
             attempts = 0
             max_attempts = 1 + self._max_repairs
             final_ver = None
+            unit_passed = False
 
             while attempts < max_attempts:
                 attempts += 1
@@ -685,6 +686,8 @@ class OutputCompiler:
                 final_ver = ver
 
                 if passed:
+                    prior_v = ()
+                    unit_passed = True
                     with tx_lock:
                         self._contracts.record_verified_unit(blueprint.tenant_id, spec.unit_id, ver)
                     break
@@ -693,15 +696,7 @@ class OutputCompiler:
                 if attempts < max_attempts:
                     repairs_used += 1
 
-            status = (
-                UnitStatus.VERIFIED
-                if (
-                    final_ver is not None
-                    and not [v for v in prior_v if v.severity == "HARD"]
-                    and final_ver.passed
-                )
-                else UnitStatus.FAILED
-            )
+            status = UnitStatus.VERIFIED if unit_passed else UnitStatus.FAILED
             raw_b = content.encode("utf-8")
             content_hash = hashlib.sha256(raw_b).hexdigest()
             tok_est = max(1, (len(content) + 3) // 4) if content else 0

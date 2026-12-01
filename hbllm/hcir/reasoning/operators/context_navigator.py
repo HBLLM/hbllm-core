@@ -254,7 +254,8 @@ class ContextNavigatorOperator:
                     top_k=max(2, top_k),
                 )
                 for rank, sec in enumerate(sections):
-                    bonus = 0.25 / (rank + 1)
+                    # Keep map prior small (< 1/(60+1) RRF) so exact/symbol/BM25 hits rank first.
+                    bonus = 0.004 / (rank + 1)
                     for sid in sec.span_ids[:2]:
                         sp = store.get_span(tenant_id, sid)
                         if sp is not None:

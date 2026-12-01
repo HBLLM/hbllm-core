@@ -17,12 +17,24 @@ from plugins.llm_scaffold.teacher import (
     AutonomyTracker,
     LLMTeacherScaffold,
 )
+from plugins.llm_scaffold.transducer_provider import (
+    MAX_TRANSDUCER_CONTEXT_TOKENS,
+    BoundedArtifactUnitSynthesizer,
+    BoundedEvidenceRealizer,
+    BoundedLLMTransducerProvider,
+    BoundedNeuralClaimExtractor,
+)
 
 __all__ = [
     "DEFAULT_LOCAL_CHECKPOINT",
     "DEFAULT_NVIDIA_BASE_URL",
     "DEFAULT_NVIDIA_MODEL",
+    "MAX_TRANSDUCER_CONTEXT_TOKENS",
     "AutonomyTracker",
+    "BoundedArtifactUnitSynthesizer",
+    "BoundedEvidenceRealizer",
+    "BoundedLLMTransducerProvider",
+    "BoundedNeuralClaimExtractor",
     "LLMTeacherScaffold",
     "LocalHFTeacher",
     "NvidiaNIMTeacher",

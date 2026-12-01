@@ -210,7 +210,47 @@ class EvidenceBundle:
             lines.append(f"Graph Paths ({len(self.graph_paths)}): {self.graph_paths[:4]}")
         for item in self.items:
             sec = " > ".join(item.section_path) if item.section_path else f"ord:{item.ordinal}"
-            snippet = item.text_excerpt.strip().replace("\n", " ")[:320]
+            raw_clean = " ".join(item.text_excerpt.splitlines()).strip()
+            snip_budget = 480
+            if len(raw_clean) <= snip_budget:
+                snippet = raw_clean
+            else:
+                anchor: int | None = None
+                if self.query:
+                    low_clean = raw_clean.lower()
+                    q_strip = self.query.strip().lower()
+                    if len(q_strip) >= 3:
+                        pos_q = low_clean.find(q_strip)
+                        if pos_q >= 0:
+                            anchor = pos_q
+                    if anchor is None:
+                        for tok in sorted(
+                            (
+                                t.strip(".,?!:;\"'`").lower()
+                                for t in self.query.split()
+                                if len(t) >= 3
+                            ),
+                            key=len,
+                            reverse=True,
+                        ):
+                            if not tok:
+                                continue
+                            pos = low_clean.find(tok)
+                            if pos >= 0:
+                                anchor = pos
+                                break
+                if (
+                    anchor is None
+                    and item.exact_offset is not None
+                    and 0 <= item.exact_offset < len(raw_clean)
+                ):
+                    anchor = item.exact_offset
+                if anchor is not None:
+                    w_start = max(0, anchor - 140)
+                    w_end = min(len(raw_clean), w_start + snip_budget)
+                    snippet = raw_clean[w_start:w_end]
+                else:
+                    snippet = raw_clean[:snip_budget]
             lines.append(f"- {item.span_id} [{sec}] (score={item.score:.3f}): {snippet}")
             if sum(len(ln) + 1 for ln in lines) >= max_chars:
                 break
@@ -322,14 +362,44 @@ class EvidenceBundleBuilder:
                 )
 
             excerpt = text_full
+            rel_offset: int | None = None
+            anchor_pos: int | None = None
+            if query:
+                low_full = text_full.lower()
+                q_strip = query.strip().lower()
+                if len(q_strip) >= 3:
+                    pos_full = low_full.find(q_strip)
+                    if pos_full >= 0:
+                        anchor_pos = pos_full
+                if anchor_pos is None:
+                    for tok in sorted(
+                        (t.strip(".,?!:;\"'`").lower() for t in query.split() if len(t) >= 3),
+                        key=len,
+                        reverse=True,
+                    ):
+                        if not tok:
+                            continue
+                        found = low_full.find(tok)
+                        if found >= 0:
+                            anchor_pos = found
+                            break
+            if anchor_pos is None and cand.exact_offset is not None:
+                overlap_shift = max(0, sp.byte_start - sp.context_byte_start)
+                adjusted = cand.exact_offset - overlap_shift
+                if 0 <= adjusted < len(text_full):
+                    anchor_pos = adjusted
+
             if len(excerpt) > cap_chars:
-                if cand.exact_offset is not None and 0 <= cand.exact_offset < len(text_full):
+                if anchor_pos is not None:
                     half = cap_chars // 2
-                    start = max(0, cand.exact_offset - half)
+                    start = max(0, anchor_pos - half)
                     end = min(len(text_full), start + cap_chars)
                     excerpt = text_full[start:end]
+                    rel_offset = max(0, anchor_pos - start)
                 else:
                     excerpt = text_full[:cap_chars]
+            else:
+                rel_offset = anchor_pos
 
             tok_est = max(1, (len(excerpt) + 3) // 4)
             if items and used_tokens + tok_est > budget_tok:
@@ -348,7 +418,7 @@ class EvidenceBundleBuilder:
                     text_excerpt=excerpt,
                     token_estimate=tok_est,
                     score=cand.score,
-                    exact_offset=cand.exact_offset,
+                    exact_offset=rel_offset,
                     reasons=cand.reasons,
                 )
             )

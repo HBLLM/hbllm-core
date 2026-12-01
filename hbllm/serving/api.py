@@ -128,6 +128,37 @@ class HealthResponse(BaseModel):
     """Server health check response."""
 
     status: str = "healthy"
+
+
+class LargeIOIngestRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1)
+    target_span_bytes: int = 6144
+    overlap_bytes: int = 256
+    max_spans_per_section: int = 12
+
+
+class LargeIOQueryRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    query: str = ""
+    mode: str = "local"
+    top_k: int = 8
+    max_bundle_tokens: int = 4096
+    enum_pattern: str | None = None
+    agg_pattern: str | None = None
+    seed_symbols: list[str] = Field(default_factory=list)
+    use_transducer: bool = True
+
+
+class LargeIOCompileRequest(BaseModel):
+    blueprint_id: str = Field(..., min_length=1)
+    doc_id: str = Field(..., min_length=1)
+    title: str = "Compiled Artifact"
+    target_format: str = "markdown"
+    units: list[dict[str, Any]]
+    contracts: list[dict[str, Any]] = Field(default_factory=list)
+    use_transducer: bool = False
+    keep_in_memory: bool = True
     nodes_registered: int = 0
     bus_type: str = "in_process"
     provider_mode: str = "full"  # 'full' (brain) or 'provider' (external LLM)
@@ -1530,6 +1561,31 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
     # Explicit provider override always uses provider path
     if request.provider:
         return await _chat_via_provider(request)
+
+    lio = _get_large_io_service()
+    if lio.should_route_large_io(request.text):
+        lio_res = await lio.process_large_turn(
+            tenant_id=request.tenant_id,
+            text=request.text,
+            session_id=request.session_id,
+        )
+        resp_text = str(lio_res["answer"])
+        return ChatResponse(
+            tenant_id=request.tenant_id,
+            user_id=request.user_id,
+            device_id=request.device_id,
+            session_id=request.session_id,
+            correlation_id=str(uuid.uuid4()),
+            response_text=resp_text,
+            source_node="hcir-large-io",
+            confidence=float(lio_res["confidence"]),
+            provider_used=str(lio_res["provider_used"]),
+            usage={
+                "prompt_tokens": int(lio_res.get("ingest", {}).get("total_tokens_est", 0)),
+                "completion_tokens": len(resp_text.split()),
+                "total_tokens": int(lio_res["llm_tokens_used"]),
+            },
+        )
 
     hcir_hit = await _try_pure_hcir_chat(
         request.tenant_id, request.text, session_id=request.session_id
@@ -3083,6 +3139,116 @@ async def chat_websocket(ws: WebSocket) -> None:
                 "[Api] ─── CLI Entry Point ──────────────────────────────────────────────────────────: %s",
                 e,
             )
+
+
+def _get_large_io_service() -> Any:
+    """Lazy singleton accessor for the P0–P4 LargeIOService."""
+    from hbllm.serving.large_io_service import LargeIOService
+
+    svc = _state.get("large_io_service")
+    if svc is None:
+        svc = LargeIOService()
+        _state["large_io_service"] = svc
+    return svc
+
+
+@app.post("/v1/large-io/ingest")
+async def large_io_ingest(api_req: Request, request: LargeIOIngestRequest) -> dict[str, Any]:
+    """Stream large text/code corpus out-of-core into P0/P1 HCIR structures."""
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = _get_large_io_service()
+    return svc.ingest_document(
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        content=request.content,
+        target_span_bytes=request.target_span_bytes,
+        overlap_bytes=request.overlap_bytes,
+        max_spans_per_section=request.max_spans_per_section,
+    )
+
+
+@app.post("/v1/large-io/query")
+async def large_io_query(api_req: Request, request: LargeIOQueryRequest) -> dict[str, Any]:
+    """Navigate indexed large corpus via P2 ContextNavigatorOperator (+ optional bounded P4)."""
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = _get_large_io_service()
+    res = await svc.query_document(
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        query=request.query,
+        mode=request.mode,
+        top_k=request.top_k,
+        max_bundle_tokens=request.max_bundle_tokens,
+        enum_pattern=request.enum_pattern,
+        agg_pattern=request.agg_pattern,
+        seed_symbols=tuple(request.seed_symbols),
+        use_transducer=request.use_transducer,
+    )
+    bundle = res["bundle"]
+    return {
+        "tenant_id": tenant_id,
+        "doc_id": request.doc_id,
+        "mode": res["mode"],
+        "answer": res["answer"],
+        "confidence": res["confidence"],
+        "provider_used": res["provider_used"],
+        "llm_tokens_used": res["llm_tokens_used"],
+        "budget_exhausted": res["budget_exhausted"],
+        "coverage_score": bundle.coverage_score,
+        "completeness_satisfied": bundle.completeness_satisfied,
+        "enumerated_count": len(bundle.enumerated_records),
+        "aggregated_metrics": bundle.aggregated_metrics,
+        "contradiction_count": len(bundle.contradictions),
+        "span_refs": [it.span_id for it in bundle.items],
+    }
+
+
+@app.post("/v1/large-io/compile")
+async def large_io_compile(api_req: Request, request: LargeIOCompileRequest) -> dict[str, Any]:
+    """Compile and verify multi-unit large outputs via P3 OutputCompiler DAG."""
+    from hbllm.hcir.planning.contract_registry import ContractKind, ContractRegistry, OutputContract
+    from hbllm.hcir.planning.output_compiler import serialize_files
+    from hbllm.serving.large_io_service import build_artifact_blueprint_from_dicts
+
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = _get_large_io_service()
+    reg = ContractRegistry()
+    for idx, c in enumerate(request.contracts):
+        reg.register(
+            OutputContract(
+                contract_id=str(c.get("contract_id", f"c_{idx}")),
+                tenant_id=tenant_id,
+                kind=ContractKind(str(c["kind"]).lower()),
+                target_unit_ids=tuple(str(u) for u in (c.get("target_unit_ids") or ())),
+                spec=dict(c.get("spec") or {}),
+                enforcement=str(c.get("enforcement", "HARD")),
+            )
+        )
+    bp = build_artifact_blueprint_from_dicts(
+        blueprint_id=request.blueprint_id,
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        title=request.title,
+        target_format=request.target_format,
+        units_spec=request.units,
+    )
+    res = svc.compile_blueprint(
+        bp,
+        contract_registry=reg,
+        use_transducer=request.use_transducer,
+        keep_in_memory=request.keep_in_memory,
+    )
+    return {
+        "blueprint_id": res.blueprint_id,
+        "tenant_id": tenant_id,
+        "passed": res.passed,
+        "verified_count": res.verified_count,
+        "failed_count": res.failed_count,
+        "total_tokens_est": res.total_tokens_est,
+        "total_repairs": res.total_repairs,
+        "streamed_text": "".join(svc.stream_compiled(res)),
+        "files": serialize_files(res, span_store=svc.span_store),
+    }
 
 
 def main() -> None:
