@@ -117,8 +117,55 @@
         :condition "epistemic_entropy > curiosity_threshold"
         :prediction "emit_counterfactual_fork_or_safe_probe"
         :domain "causal_active_inference"
-        :confidence 0.9))
+        :confidence 0.9)
+      (rule "prior_rule_deliberation_arbitration"
+        :condition "chosen_action is None and epistemic_state == deliberating"
+        :prediction "arbitrate_branches_by_order(symbolic_rule_plan, mental_simulation, macro_plan, epistemic_probe)"
+        :domain "symbolic_arbitration"
+        :confidence 0.95
+        (meta
+          (properties
+            (map
+              ("branch_order"
+                (list "symbolic_rule_plan"
+                  "mental_simulation"
+                  "macro_plan"
+                  "epistemic_probe"))
+              ("min_symbolic_confidence" 0.4)))))
+      (rule "prior_rule_effector_scoring_policy"
+        :condition "selecting_spatial_effector_target(scene)"
+        :prediction "score_targets_by_salience_novelty_progress_and_ior"
+        :domain "symbolic_effector_policy"
+        :confidence 0.9
+        (meta
+          (properties
+            (map
+              ("weights"
+                (map
+                  ("eff_cap_bonus" 60.0)
+                  ("feat_bias" 40.0)
+                  ("feat_quiescent_cap" 45.0)
+                  ("feat_quiescent_step" 15.0)
+                  ("ior_linear" 30.0)
+                  ("ior_quad" 15.0)
+                  ("novel_class_bonus" 120.0)
+                  ("partitioned_panel_bonus" 260.0)
+                  ("quad_feat_bonus" 65.0)
+                  ("saccade_visit_step" 8.0)
+                  ("saliency_scale" 100.0)
+                  ("telic_bonus" 150.0))))))))
     (skills
+      (skill "upstream_causal_evidence"
+        :id "prior_query_cause"
+        (reliability :alpha 5.0 :beta 1.0)
+        (body
+          :author "core_priors"
+          (query
+            :limit 1
+            :extra (("anchors" $r0)
+              ("edge_projection" "incoming")
+              ("exclude_type" "contradicts")
+              ("match_relation" "causes")))))
       (skill "innate_count_entities"
         :id "prior_skill_count_entities"
         :description "Count connected entities and measure background distribution via Layer-0 ALU."
@@ -455,3 +502,4 @@
         :type supports
         :sources ("prior_concept_expected_free_energy")
         :targets ("prior_skill_bayesian_posterior")))))
+

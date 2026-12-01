@@ -73,13 +73,11 @@
               ("node_type" "action_intent")
               ("priority" "{priority}")
               ("target_ref" "{target_ref}"))
-            :author "{author}"
             :cost 5)
-          (execute "motor_{action}"
+          (execute "motor.{action}"
             :params (("action" "{action}") ("target" "{target_ref}"))
             :cost 50
-            :extra (("target_entity_id" "{target_ref}") ("target_ref" "{target_ref}"))))
-        (reliability :alpha 5.0 :beta 1.0))
+            :extra (("target_entity_id" "{target_ref}") ("target_ref" "{target_ref}")))))
       (construction "si_learn"
         :id "cxn_si_learn"
         :language "si"
@@ -97,10 +95,8 @@
               ("claim" "{subject}")
               ("id" "{belief_id}")
               ("node_type" "belief"))
-            :author "{author}"
             :cost 5)
-          (execute skill_extraction :params (("subject" "{subject}")) :cost 50))
-        (reliability :alpha 5.0 :beta 1.0))
+          (execute world.synthesize_skills :params (("subject" "{subject}")) :cost 50)))
       (construction "si_fuzzy_hedge_eval"
         :id "cxn_si_fuzzy_hedge"
         :language "si"
@@ -117,8 +113,7 @@
             :cost 5)
           (branch :when (degree-gte? $r0 0.5) :goto "fuzzy_high" :cost 2)
           (return $r0 :cost 1)
-          (label fuzzy_high (return $r0 :cost 1)))
-        (reliability :alpha 5.0 :beta 1.0))
+          (label fuzzy_high (return $r0 :cost 1))))
       (construction "si_query"
         :id "cxn_si_query"
         :language "si"
@@ -128,5 +123,5 @@
           ("default_action" "evaluate_prompt")
           ("description_template" "Query(si): {subject}"))
         (compiled-template
-          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))
-        (reliability :alpha 5.0 :beta 1.0)))))
+          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))))))
+

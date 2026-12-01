@@ -5,7 +5,89 @@
     :kind constructions
     :language "en"
     (lexical-rules
+      ("affix_negation_prefixes" (list "un" "in" "im" "il" "ir" "dis" "mis" "non" "a"))
+      ("antonym_pairs"
+        (list
+          (list "locked" "unlocked")
+          (list "open" "closed")
+          (list "open" "shut")
+          (list "on" "off")
+          (list "true" "false")
+          (list "yes" "no")
+          (list "present" "absent")
+          (list "empty" "full")
+          (list "empty" "occupied")
+          (list "active" "inactive")
+          (list "enabled" "disabled")
+          (list "connected" "disconnected")
+          (list "online" "offline")
+          (list "armed" "disarmed")
+          (list "attended" "unattended")
+          (list "plugged" "unplugged")
+          (list "stable" "unstable")
+          (list "safe" "unsafe")
+          (list "safe" "dangerous")
+          (list "safe" "hazardous")
+          (list "clean" "dirty")
+          (list "clean" "contaminated")
+          (list "clear" "blocked")
+          (list "clear" "occluded")
+          (list "clear" "unclear")
+          (list "visible" "invisible")
+          (list "detected" "undetected")
+          (list "known" "unknown")
+          (list "authorized" "unauthorized")
+          (list "allowed" "disallowed")
+          (list "allowed" "prohibited")
+          (list "permitted" "forbidden")
+          (list "granted" "denied")
+          (list "valid" "invalid")
+          (list "correct" "incorrect")
+          (list "correct" "wrong")
+          (list "success" "failure")
+          (list "success" "fail")
+          (list "pass" "fail")
+          (list "passed" "failed")
+          (list "healthy" "unhealthy")
+          (list "alive" "dead")
+          (list "normal" "abnormal")
+          (list "normal" "anomalous")
+          (list "regular" "irregular")
+          (list "consistent" "inconsistent")
+          (list "aligned" "misaligned")
+          (list "symmetric" "asymmetric")
+          (list "possible" "impossible")
+          (list "legal" "illegal")
+          (list "high" "low")
+          (list "hot" "cold")
+          (list "warm" "cool")
+          (list "increase" "decrease")
+          (list "increasing" "decreasing")
+          (list "increased" "decreased")
+          (list "rise" "fall")
+          (list "rising" "falling")
+          (list "rise" "drop")
+          (list "rising" "dropping")
+          (list "maximum" "minimum")
+          (list "max" "min")
+          (list "positive" "negative")
+          (list "above" "below")
+          (list "up" "down")
+          (list "inside" "outside")
+          (list "in" "out")
+          (list "front" "back")
+          (list "front" "rear")
+          (list "left" "right")
+          (list "start" "stop")
+          (list "started" "stopped")
+          (list "begin" "end")
+          (list "accept" "reject")
+          (list "accepted" "rejected")
+          (list "light" "dark")
+          (list "bright" "dim")))
+      ("article_strip_regex" "^(?:a|an|the)\\s+")
       ("articles" (list "the " "a " "an " "this " "that " "all "))
+      ("aux_verb_strip_regex" "\\b(?:is|are|was|were|do|does|did)\\b")
       ("causal_connectives"
         (list
           (list " need " "requires")
@@ -20,6 +102,93 @@
           (list " causes " "causes")
           (list " enable " "enables")
           (list " enables " "enables")))
+      ("comprehension_stopwords"
+        (list "a"
+          "an"
+          "are"
+          "as"
+          "at"
+          "be"
+          "been"
+          "being"
+          "by"
+          "did"
+          "do"
+          "for"
+          "from"
+          "had"
+          "has"
+          "have"
+          "he"
+          "i"
+          "if"
+          "in"
+          "is"
+          "it"
+          "its"
+          "me"
+          "my"
+          "no"
+          "not"
+          "of"
+          "on"
+          "or"
+          "our"
+          "she"
+          "so"
+          "that"
+          "the"
+          "their"
+          "them"
+          "they"
+          "this"
+          "to"
+          "was"
+          "we"
+          "were"
+          "with"
+          "you"
+          "your"))
+      ("constraint_words"
+        (list "although"
+          "always"
+          "but"
+          "despite"
+          "except"
+          "exclusively"
+          "however"
+          "instead"
+          "never"
+          "only"
+          "rather"
+          "specifically"
+          "unless"
+          "without"))
+      ("contradiction_stop_words"
+        (list "a"
+          "an"
+          "are"
+          "at"
+          "be"
+          "been"
+          "being"
+          "by"
+          "for"
+          "had"
+          "has"
+          "have"
+          "in"
+          "is"
+          "of"
+          "on"
+          "shall"
+          "that"
+          "the"
+          "this"
+          "to"
+          "was"
+          "were"
+          "will"))
       ("definitional_patterns"
         (list "^(?:to\\s+)([a-z][a-z0-9_-]{2,24})\\s+(?:a\\s+|an\\s+|the\\s+)?([a-z][a-z0-9_\\s-]{1,28}?)\\s+(?:means\\s+to|is\\s+to)\\s+(.+)$"
           "^([a-z][a-z0-9_-]{2,24})ing\\s+(?:a\\s+|an\\s+|the\\s+)?([a-z][a-z0-9_\\s-]{1,28}?)\\s+means\\s+(?:to\\s+)?(.+)$"))
@@ -30,6 +199,15 @@
           ("somewhat" "somewhat")
           ("very" "very")))
       ("directions" (list "left" "right" "up" "down" "north" "south" "east" "west"))
+      ("explain_how_marker" " how ")
+      ("explain_how_prefix" "explain how ")
+      ("explain_how_strip_regex"
+        "^(?:explain\\s+how|how\\s+does|how\\s+do|how\\s+did|how\\s+is|how\\s+are|how\\s+to|how)\\s+")
+      ("explain_verbs" (list "explain" "tell" "describe"))
+      ("explain_why_marker" " why ")
+      ("explain_why_prefix" "explain why ")
+      ("explain_why_strip_regex"
+        "^(?:explain\\s+why|why\\s+does|why\\s+do|why\\s+did|why\\s+is|why\\s+are|why)\\s+")
       ("gradable_adjectives"
         (map
           ("big" (map ("dimension" "size") ("polarity" "high")))
@@ -49,6 +227,40 @@
           ("somewhat" "somewhat")
           ("very" "very")))
       ("if_then" (list "if " " then " "implies"))
+      ("modal_negation_pairs"
+        (list
+          (list "is " "is not ")
+          (list "is " "isn't ")
+          (list "was " "was not ")
+          (list "was " "wasn't ")
+          (list "are " "are not ")
+          (list "are " "aren't ")
+          (list "were " "were not ")
+          (list "were " "weren't ")
+          (list "can " "cannot ")
+          (list "can " "can't ")
+          (list "could " "could not ")
+          (list "could " "couldn't ")
+          (list "will " "will not ")
+          (list "will " "won't ")
+          (list "would " "would not ")
+          (list "would " "wouldn't ")
+          (list "should " "should not ")
+          (list "should " "shouldn't ")
+          (list "has " "has no ")
+          (list "has " "has not ")
+          (list "has " "hasn't ")
+          (list "have " "have no ")
+          (list "have " "have not ")
+          (list "have " "haven't ")
+          (list "does " "does not ")
+          (list "does " "doesn't ")
+          (list "do " "do not ")
+          (list "do " "don't ")
+          (list "did " "did not ")
+          (list "did " "didn't ")
+          (list "must " "must not ")
+          (list "must " "mustn't ")))
       ("perceptual_color_defaults"
         (map
           ("black" 0)
@@ -82,11 +294,36 @@
           "would"
           "will"
           "should"))
+      ("question_words"
+        (list "can"
+          "could"
+          "does"
+          "how"
+          "is"
+          "should"
+          "what"
+          "when"
+          "where"
+          "which"
+          "who"
+          "why"
+          "would"))
       ("role_hints"
         (map
           ("barrier" (list "door" "barrier"))
           ("goal" (list "goal"))
           ("tool" (list "key"))))
+      ("shift_words"
+        (list "additionally"
+          "after"
+          "also"
+          "and"
+          "finally"
+          "meanwhile"
+          "moreover"
+          "next"
+          "plus"
+          "then"))
       ("spatial_relations"
         (map
           ("above" "ABOVE")
@@ -100,7 +337,114 @@
           ("near" "NEAR")
           ("right of" "RIGHT_OF")))
       ("target_slot_names"
-        (list "target" "target_entity" "entity" "object" "noun" "item")))
+        (list "target" "target_entity" "entity" "object" "noun" "item"))
+      ("technical_terms"
+        (list "ansible"
+          "api"
+          "async"
+          "auth"
+          "backend"
+          "bug"
+          "cache"
+          "cicd"
+          "cluster"
+          "compiler"
+          "config"
+          "container"
+          "cpu"
+          "database"
+          "debugger"
+          "deploy"
+          "django"
+          "docker"
+          "endpoint"
+          "error"
+          "firebase"
+          "flutter"
+          "frontend"
+          "gpu"
+          "grafana"
+          "graphql"
+          "grpc"
+          "https"
+          "jwt"
+          "kubernetes"
+          "laravel"
+          "memory"
+          "microservice"
+          "middleware"
+          "migration"
+          "nginx"
+          "oauth"
+          "pipeline"
+          "production"
+          "prometheus"
+          "queue"
+          "react"
+          "redis"
+          "rest"
+          "runtime"
+          "schema"
+          "server"
+          "sql"
+          "ssl"
+          "terraform"
+          "thread"
+          "token"
+          "webhook"
+          "websocket"))
+      ("trailing_action_strip_regex"
+        "\\s+(?:works?|occurs?|happens?|operates?|functions?)\\s*$")
+      ("verb_capability_map"
+        (map
+          ("analyze" "code.python_ast")
+          ("browse" "web.fetch")
+          ("cat" "fs.read")
+          ("check" "code.python_ast")
+          ("define" "knowledge.explain")
+          ("describe" "knowledge.explain")
+          ("detail" "knowledge.explain")
+          ("dir" "fs.list")
+          ("display" "fs.read")
+          ("evaluate" "world.evaluate_prediction_error")
+          ("expand" "planning.expand")
+          ("explain" "knowledge.explain")
+          ("fetch" "web.fetch")
+          ("find" "fs.search")
+          ("forget" "memory.forget")
+          ("google" "web.search")
+          ("grep" "fs.search")
+          ("how" "knowledge.explain_how")
+          ("index" "knowledge.ingest")
+          ("ingest" "knowledge.ingest")
+          ("inspect" "code.python_ast")
+          ("lint" "code.python_ast")
+          ("list" "fs.list")
+          ("locate" "fs.search")
+          ("ls" "fs.list")
+          ("memorize" "memory.store")
+          ("open" "fs.read")
+          ("parse" "code.python_ast")
+          ("plan" "planning.generate_candidates")
+          ("predict" "world.predict_outcome")
+          ("print" "fs.read")
+          ("read" "fs.read")
+          ("recall" "memory.recall")
+          ("remember" "memory.store")
+          ("retrieve" "memory.recall")
+          ("save" "memory.store")
+          ("search" "fs.search")
+          ("show" "fs.read")
+          ("simulate" "world.predict_outcome")
+          ("status" "git.status")
+          ("store" "memory.store")
+          ("summarize" "knowledge.explain")
+          ("tell" "knowledge.explain")
+          ("validate" "planning.validate")
+          ("verify" "code.python_ast")
+          ("view" "fs.read")
+          ("websearch" "web.search")
+          ("why" "knowledge.explain_why"))))
     (constructions
       (construction "en_imperative_act"
         :id "cxn_en_act"
@@ -132,13 +476,11 @@
               ("node_type" "action_intent")
               ("priority" "{priority}")
               ("target_ref" "{target_ref}"))
-            :author "{author}"
             :cost 5)
-          (execute "motor_{action}"
+          (execute "motor.{action}"
             :params (("action" "{action}") ("target" "{target_ref}"))
             :cost 50
-            :extra (("target_entity_id" "{target_ref}") ("target_ref" "{target_ref}"))))
-        (reliability :alpha 5.0 :beta 1.0))
+            :extra (("target_entity_id" "{target_ref}") ("target_ref" "{target_ref}")))))
       (construction "en_investigate"
         :id "cxn_en_investigate"
         :language "en"
@@ -155,14 +497,12 @@
               ("id" "{goal_id}")
               ("node_type" "goal")
               ("priority" "{priority}"))
-            :author "{author}"
             :cost 5)
           (query :node-type "observation" :text-contains "{subject}" :cost 10)
           (query :node-type "procedure" :text-contains "{action_or_subject}" :cost 10)
-          (execute causal_analysis
+          (execute world.predict_outcome
             :params (("action" "{action}") ("goal_id" "{goal_id}") ("subject" "{subject}"))
-            :cost 100))
-        (reliability :alpha 5.0 :beta 1.0))
+            :cost 100)))
       (construction "en_plan"
         :id "cxn_en_plan"
         :language "en"
@@ -179,13 +519,11 @@
               ("id" "{goal_id}")
               ("node_type" "goal")
               ("priority" "{priority}"))
-            :author "{author}"
             :cost 5)
           (query :node-type "constraint" :cost 10)
-          (execute planning
-            :params (("goal_id" "{goal_id}") ("subject" "{subject}"))
-            :cost 150))
-        (reliability :alpha 5.0 :beta 1.0))
+          (execute world.predict_outcome
+            :params (("action_intent" "{action}"))
+            :cost 150)))
       (construction "en_create"
         :id "cxn_en_create"
         :language "en"
@@ -202,12 +540,10 @@
               ("id" "{goal_id}")
               ("node_type" "goal")
               ("priority" "{priority}"))
-            :author "{author}"
             :cost 5)
-          (execute content_generation
+          (execute world.synthesize_skills
             :params (("action" "{action}") ("subject" "{subject}"))
-            :cost 200))
-        (reliability :alpha 5.0 :beta 1.0))
+            :cost 200)))
       (construction "en_modify"
         :id "cxn_en_modify"
         :language "en"
@@ -219,10 +555,9 @@
           ("description_template" "Modify: {subject}"))
         (compiled-template
           (query :text-contains "{subject}" :cost 10)
-          (execute content_modification
+          (execute world.synthesize_skills
             :params (("action" "{action}") ("subject" "{subject}"))
-            :cost 100))
-        (reliability :alpha 5.0 :beta 1.0))
+            :cost 100)))
       (construction "en_delete"
         :id "cxn_en_delete"
         :language "en"
@@ -234,8 +569,7 @@
           ("description_template" "Delete: {subject}"))
         (compiled-template
           (query :text-contains "{subject}" :cost 10)
-          (retract :node-id "{subject}" :cost 5))
-        (reliability :alpha 5.0 :beta 1.0))
+          (retract :node-id "{subject}" :cost 5)))
       (construction "en_simulate"
         :id "cxn_en_simulate"
         :language "en"
@@ -247,11 +581,10 @@
           ("description_template" "Simulate: {subject}"))
         (compiled-template
           (fork :branch "{branch}" :cost 20)
-          (execute simulation
+          (execute world.predict_outcome
             :params (("branch" "{branch}") ("scenario" "{subject}"))
             :cost 200)
-          (merge :branch "{branch}" :cost 20))
-        (reliability :alpha 5.0 :beta 1.0))
+          (merge :branch "{branch}" :cost 20)))
       (construction "en_learn"
         :id "cxn_en_learn"
         :language "en"
@@ -269,10 +602,8 @@
               ("claim" "{subject}")
               ("id" "{belief_id}")
               ("node_type" "belief"))
-            :author "{author}"
             :cost 5)
-          (execute skill_extraction :params (("subject" "{subject}")) :cost 50))
-        (reliability :alpha 5.0 :beta 1.0))
+          (execute world.synthesize_skills :params (("subject" "{subject}")) :cost 50)))
       (construction "en_monitor"
         :id "cxn_en_monitor"
         :language "en"
@@ -289,10 +620,8 @@
               ("id" "{goal_id}")
               ("node_type" "goal")
               ("priority" "{priority}"))
-            :author "{author}"
             :cost 5)
-          (wait :condition "{subject}" :timeout-ms 60000 :cost 5))
-        (reliability :alpha 5.0 :beta 1.0))
+          (wait :condition "{subject}" :timeout-ms 60000 :cost 5)))
       (construction "en_fuzzy_hedge_eval"
         :id "cxn_en_fuzzy_hedge"
         :language "en"
@@ -309,8 +638,7 @@
             :cost 5)
           (branch :when (degree-gte? $r0 0.5) :goto "fuzzy_high" :cost 2)
           (return $r0 :cost 1)
-          (label fuzzy_high (return $r0 :cost 1)))
-        (reliability :alpha 5.0 :beta 1.0))
+          (label fuzzy_high (return $r0 :cost 1))))
       (construction "en_query"
         :id "cxn_en_query"
         :language "en"
@@ -320,5 +648,5 @@
           ("default_action" "evaluate_prompt")
           ("description_template" "Query: {subject}"))
         (compiled-template
-          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))
-        (reliability :alpha 5.0 :beta 1.0)))))
+          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))))))
+
