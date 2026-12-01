@@ -71,26 +71,50 @@ def run_transfer_trial(mode: str, seed: int, max_steps: int = 35) -> TrialResult
     )
     engine = system.engine
 
+    from benchmarks.suites.runner import _lift_benchmark_observation
+
+    def _obs_for_mode(raw_obs: Any, state: dict[str, Any]) -> Any:
+        lifted = _lift_benchmark_observation(raw_obs, state)
+        if mode == "no_grounding":
+            # Spatial cues only (palette-bound), ablating palette-invariant morphology shape.
+            pg = lifted.metadata.get("perceptual_graph")
+            if isinstance(pg, dict):
+                for ent in pg.get("entities") or ():
+                    ent.pop("shape", None)
+        return lifted
+
     e1 = VisualMorphologyTransferEnv(palette_offset=0, max_steps=max_steps, dynamic_hazard=False)
     ep1_attempts = 0
     for _attempt in range(3):
         ep1_attempts += 1
         obs = e1.reset(seed=seed)
         engine.reset_episode()
+        lifter_state: dict[str, Any] = {}
         last_action: Any | None = None
         info: dict[str, Any] = {}
         for _step in range(max_steps):
-            action, _meta = engine.step(obs, last_action=last_action)
+            step_obs = _obs_for_mode(obs, lifter_state)
+            action, _meta = engine.step(step_obs, last_action=last_action)
             obs, _reward, _done, info = e1.step(action)
             last_action = action
             if obs.terminal is not None:
-                engine.step(obs, last_action=last_action)
+                term_obs = _obs_for_mode(obs, lifter_state)
+                engine.step(term_obs, last_action=last_action)
                 break
         if info.get("success"):
             break
 
-    learned_hazard = bool(engine.hazard_tracker.known_lethal_features)
-    learned_goal = bool(engine.symbolic_theory.goal_features)
+    planner = getattr(engine, "planner", None)
+    learned_hazard = bool(
+        getattr(engine.symbolic_theory, "lethal_features", set())
+        or (getattr(planner, "_fatal_features", set()) if planner is not None else set())
+        or (getattr(planner, "_fatal_shapes", set()) if planner is not None else set())
+    )
+    learned_goal = bool(
+        getattr(engine.symbolic_theory, "goal_features", set())
+        or (getattr(planner, "_terminal_success_features", set()) if planner is not None else set())
+        or (getattr(planner, "_terminal_success_shapes", set()) if planner is not None else set())
+    )
 
     e2 = VisualMorphologyTransferEnv(
         palette_offset=10 + seed,
@@ -99,12 +123,14 @@ def run_transfer_trial(mode: str, seed: int, max_steps: int = 35) -> TrialResult
     )
     obs2 = e2.reset(seed=seed)
     engine.reset_episode()
+    lifter_state2: dict[str, Any] = {}
     last_action2: Any | None = None
     step_times_ms: list[float] = []
     ep2_info: dict[str, Any] = {"success": False, "reason": "timeout", "steps": max_steps}
     for _step in range(max_steps):
         t0 = time.perf_counter()
-        action2, _meta2 = engine.step(obs2, last_action=last_action2)
+        step_obs2 = _obs_for_mode(obs2, lifter_state2)
+        action2, _meta2 = engine.step(step_obs2, last_action=last_action2)
         step_times_ms.append((time.perf_counter() - t0) * 1000.0)
         obs2, _reward2, _done2, ep2_info = e2.step(action2)
         last_action2 = action2

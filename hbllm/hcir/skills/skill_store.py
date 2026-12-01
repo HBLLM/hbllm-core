@@ -16,9 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
-from hbllm.hcir.kernel.commit_authority import CommitAuthorityRegistry
-from hbllm.hcir.kernel.governance.constitutional_verifier import ConstitutionalVerifier
-from hbllm.hcir.kernel.verification import create_default_pipeline
 from hbllm.hcir.nodes import SkillNode
 from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
@@ -56,14 +53,14 @@ def _build_skill_bytecode(name: str, steps: list[str], tools_used: list[str]) ->
             instructions.append(
                 Instruction(
                     opcode=Opcode.EXECUTE,
-                    params={"capability": tool, "params": {"skill": name}},
+                    params={"capability": tool, "params": {"skill": name}, "bind": "$r0"},
                 )
             )
     else:
         instructions.append(
             Instruction(
                 opcode=Opcode.QUERY,
-                params={"node_type": "concept", "label_contains": name},
+                params={"node_type": "concept", "label_contains": name, "bind": "$r0"},
             )
         )
     instructions.append(
@@ -94,19 +91,10 @@ class HCIRSkillStore:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 persistent_store = SQLiteEventStore(db_path, tenant_id=tenant_id)
             self._tiered = TieredWorkspace(persistent_store=persistent_store, tenant_id=tenant_id)
-        authority = CommitAuthorityRegistry()
-        verifier = ConstitutionalVerifier(authority_registry=authority)
-        pipeline = create_default_pipeline(
-            default_scope=Scope(tenant_id=tenant_id),
-            constitutional_verifier=verifier,
-        )
         self._ws = self._tiered.brain
-        if getattr(self._ws, "transaction_manager", None) is None:
-            from hbllm.hcir.kernel.transaction_manager import TransactionManager
-
-            self._ws.attach_transaction_manager(
-                TransactionManager(workspace=self._ws, verification_stages=pipeline)
-            )
+        # The workspace's attached commit authority governs skill commits
+        # (lazily provisioned with the default verification pipeline).
+        _ = self._ws.transaction_manager
         self._records: dict[str, HCIRSkillRecord] = {}
 
     def _commit_skill_node(self, record: HCIRSkillRecord) -> None:

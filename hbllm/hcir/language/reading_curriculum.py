@@ -963,10 +963,13 @@ def commit_propositions(
     author: str = "t4_reading_curriculum",
     batch_size: int = 100,
     link_temporal_events: bool = True,
+    strict: bool = False,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
 
     Returns ``(nodes_committed, edges_committed, store_hypernyms_added)``.
+    When ``strict`` is True a rejected or raising batch raises
+    ``HCIRPersistenceError`` instead of being silently skipped.
     """
     target_ws = (
         getattr(workspace, "persistent", None)
@@ -984,9 +987,7 @@ def commit_propositions(
     effective_grant = (
         grant
         if grant is not None
-        else (
-            getattr(workspace, "_system_grant", None) or getattr(target_ws, "_system_grant", None)
-        )
+        else (getattr(workspace, "system_grant", None) or getattr(target_ws, "system_grant", None))
     )
 
     def _qnode(nd: Any) -> None:
@@ -1221,12 +1222,16 @@ def commit_propositions(
         cnt = 0
         for i in range(0, len(ops_list), batch_size):
             batch = ops_list[i : i + batch_size]
-            if getattr(
-                target_ws.commit_operations(batch, author=author, grant=effective_grant),
-                "is_committed",
-                False,
-            ):
+            tx = target_ws.commit_operations(batch, author=author, grant=effective_grant)
+            if getattr(tx, "is_committed", False):
                 cnt += len(batch)
+            elif strict:
+                from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+                raise HCIRPersistenceError(
+                    str(getattr(tx, "id", "") or ""),
+                    str(getattr(tx, "rejection_reason", None) or "transaction rejected"),
+                )
         return cnt
 
     return _commit_batches(node_ops), _commit_batches(edge_ops), store_hypernyms_added
@@ -1284,7 +1289,7 @@ def compile_procedural_definitions_to_ops(
     defs: Sequence[ProceduralDefinition],
     existing_graph: Any | None = None,
     *,
-    tenant_id: str | None = "default",
+    tenant_id: str | None = None,
     author: str = "t4_reading_curriculum",
 ) -> list[TransactionOperation]:
     """Compile `ProceduralDefinition`s into homoiconic `SkillNode` + `ConstructionNode` ops."""
@@ -1332,6 +1337,9 @@ def compile_procedural_definitions_to_ops(
                         bind="$r1",
                     )
                 )
+        if len(ins_list) == 1:
+            # No step clauses bound $r1: a RETURN of it would be unbound.
+            continue
         ins_list.append(_ins(Opcode.RETURN, 0, **{"yield": ["$r1"]}))
         stream_dump = InstructionStream(
             author=author, description=d.sentence, instructions=ins_list
@@ -1419,13 +1427,13 @@ def commit_procedural_definitions(
         return 0
     is_tw = isinstance(workspace, TieredWorkspace)
     target_ws = workspace.persistent if is_tw else workspace
-    tid = tenant_id or getattr(target_ws, "tenant_id", None) or "default"
+    tid = tenant_id or getattr(target_ws, "tenant_id", None)
     ops = compile_procedural_definitions_to_ops(
         defs, existing_graph=target_ws.graph, tenant_id=tid, author=author
     )
     if not ops:
         return 0
-    effective_grant = grant if grant is not None else (workspace._system_grant if is_tw else None)
+    effective_grant = grant if grant is not None else (workspace.system_grant if is_tw else None)
     res = target_ws.commit_operations(ops, author=author, grant=effective_grant, tenant_id=tid)
     return len(ops) if res.is_committed else 0
 

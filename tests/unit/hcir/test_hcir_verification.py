@@ -5,6 +5,7 @@ from hbllm.hcir.graph import (
     HCIREdge,
     HCIREdgeType,
 )
+from hbllm.hcir.kernel.commit_authority import CommitAuthorityRegistry
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.kernel.verification import (
     PolicyVerifier,
@@ -30,7 +31,8 @@ class TestScopeVerifier:
     def _make_system(self, author_tenant: str = "acme") -> tuple:
         ws = HCIRWorkspaceState()
         scope = Scope(tenant_id=author_tenant)
-        verifier = ScopeVerifier(default_scope=scope)
+        registry = CommitAuthorityRegistry()
+        verifier = ScopeVerifier(default_scope=scope, authority_registry=registry)
         return ws, verifier
 
     def test_same_tenant_allowed(self):
@@ -88,12 +90,13 @@ class TestScopeVerifier:
         )
         assert verifier.verify(tx, ws) is False
 
-    def test_system_scoped_author_bypasses(self):
+    def test_system_grant_bypasses(self):
         ws, verifier = self._make_system("acme")
-        verifier.register_author_scope("kernel", Scope(security_level=SecurityLevel.SYSTEM))
+        grant = verifier.authority_registry.issue("kernel", tiers=[], system_scope=True)
         node = GoalNode(id="g1", description="test", scope=Scope(tenant_id="any_tenant"))
         tx = HCIRTransaction(
             author="kernel",
+            metadata={"commit_grant": grant.grant_id},
             operations=[
                 TransactionOperation(
                     op=TransactionOp.ADD_NODE,
@@ -331,6 +334,10 @@ class TestFullPipeline:
         pipeline = create_default_pipeline(
             default_scope=Scope(tenant_id="acme"),
         )
+        registry = CommitAuthorityRegistry()
+        for stage in pipeline:
+            if isinstance(stage, ScopeVerifier):
+                stage.authority_registry = registry
         mgr = TransactionManager(ws, verification_stages=pipeline)
 
         node = GoalNode(id="g1", description="test", scope=Scope(tenant_id="evil_corp"))

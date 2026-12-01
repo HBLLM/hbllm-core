@@ -15,6 +15,7 @@ Invariants:
 from __future__ import annotations
 
 import html
+import http.client
 import ipaddress
 import json
 import logging
@@ -76,30 +77,125 @@ def is_safe_url(url: str) -> tuple[bool, str]:
     if port not in ALLOWED_PORTS:
         return False, f"Port {port} not permitted (only standard web ports permitted)"
 
+    ips, reason = _resolve_public_ips(hostname, port)
+    if ips is None:
+        return False, reason
+    return True, "OK"
+
+
+def _resolve_public_ips(hostname: str, port: int) -> tuple[list[str] | None, str]:
+    """Resolve *hostname* once and validate every resolved address.
+
+    Returns ``(ips, "OK")`` when ALL resolved addresses are public, or
+    ``(None, reason)`` when any address is non-public or unresolvable.
+    """
     try:
         addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        return False, f"Failed to resolve hostname '{hostname}': {exc}"
+        return None, f"Failed to resolve hostname '{hostname}': {exc}"
 
+    ips: list[str] = []
     for info in addr_info:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
-            return False, f"Invalid resolved IP address: {ip_str}"
+            return None, f"Invalid resolved IP address: {ip_str}"
 
         if ip.is_loopback:
-            return False, f"Access to loopback address ({ip}) is rejected"
+            return None, f"Access to loopback address ({ip}) is rejected"
         if ip.is_private:
-            return False, f"Access to private IP address ({ip}) is rejected"
+            return None, f"Access to private IP address ({ip}) is rejected"
         if ip.is_link_local:
-            return False, f"Access to link-local / metadata address ({ip}) is rejected"
+            return None, f"Access to link-local / metadata address ({ip}) is rejected"
         if ip.is_multicast:
-            return False, f"Access to multicast address ({ip}) is rejected"
+            return None, f"Access to multicast address ({ip}) is rejected"
         if ip.is_reserved or ip.is_unspecified:
-            return False, f"Access to reserved IP address ({ip}) is rejected"
+            return None, f"Access to reserved IP address ({ip}) is rejected"
+        if not ip.is_global:
+            return None, f"Access to non-public IP address ({ip}) is rejected"
+        ips.append(str(ip_str))
 
-    return True, "OK"
+    return ips, "OK"
+
+
+class _ValidatedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection that resolves once, rejects non-public IPs, and pins
+    the socket to a validated address (DNS-rebinding defense)."""
+
+    def connect(self) -> None:  # noqa: D102
+        ips, reason = _resolve_public_ips(self.host, self.port)
+        if not ips:
+            raise urllib.error.URLError(
+                f"SSRF guard rejected connection to '{self.host}': {reason}"
+            )
+        self.sock = socket.create_connection(
+            (ips[0], self.port),
+            self.timeout,
+            self.source_address,  # type: ignore[attr-defined]
+        )
+        self._tunnel()  # type: ignore[attr-defined]
+
+
+class _ValidatedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a validated public IP; SNI and certificate
+    validation still use the original hostname."""
+
+    def connect(self) -> None:  # noqa: D102
+        ips, reason = _resolve_public_ips(self.host, self.port)
+        if not ips:
+            raise urllib.error.URLError(
+                f"SSRF guard rejected connection to '{self.host}': {reason}"
+            )
+        sock = socket.create_connection(
+            (ips[0], self.port),
+            self.timeout,
+            self.source_address,  # type: ignore[attr-defined]
+        )
+        self._tunnel()  # type: ignore[attr-defined]
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # type: ignore[attr-defined]
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_ValidatedHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_ValidatedHTTPSConnection, req)
+
+
+class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect hop against the SSRF guard."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        safe, reason = is_safe_url(newurl)
+        if not safe:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Redirect to unsafe URL rejected by SSRF guard: {reason}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_safe_opener() -> urllib.request.OpenerDirector:
+    """Opener with per-hop SSRF redirect checks and DNS-pinned connections."""
+    return urllib.request.build_opener(_SSRFRedirectHandler, _SafeHTTPHandler, _SafeHTTPSHandler)
+
+
+_SAFE_OPENER = _build_safe_opener()
 
 
 class SimpleHTMLTextExtractor(HTMLParser):
@@ -240,7 +336,7 @@ class WebCapabilityExecutor:
         req = urllib.request.Request(url, headers=headers)
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _SAFE_OPENER.open(req, timeout=timeout) as resp:
                 raw_bytes = resp.read(self._max_read_bytes)
                 data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         except Exception as exc:
@@ -340,7 +436,7 @@ class WebCapabilityExecutor:
         req = urllib.request.Request(target_url, headers=headers)
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _SAFE_OPENER.open(req, timeout=timeout) as resp:
                 content_type = resp.headers.get("Content-Type", "").lower()
                 if not any(t in content_type for t in ("text/", "html", "json", "xml")):
                     return {
@@ -428,7 +524,7 @@ class WebCapabilityExecutor:
         if workspace is None:
             return 0
 
-        grant = self._grant or getattr(workspace, "_system_grant", None)
+        grant = self._grant or getattr(workspace, "system_grant", None)
 
         node_ops: list[TransactionOperation] = []
         edge_ops: list[TransactionOperation] = []

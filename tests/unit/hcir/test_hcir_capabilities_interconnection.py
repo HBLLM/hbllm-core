@@ -273,7 +273,6 @@ class TestWorldKernelCapabilitiesInterconnection:
 
     def test_autonomous_epistemic_engine_attaches_kernel_services(self):
         from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
-        from hbllm.hcir.world.cortex_assimilator import EpistemicPhase
 
         ws = HCIRWorkspaceState()
         services = KernelServices.create_default(ws)
@@ -282,11 +281,6 @@ class TestWorldKernelCapabilitiesInterconnection:
         assert engine.services is services
         assert engine.transaction_manager is services.transaction_manager
         assert services.world_kernel is not None
-
-        engine.transition_to_phase(EpistemicPhase.MENTAL_SIMULATION, reason="test_phase_persist")
-        node = ws.graph.get_node(f"phase_{engine.world_id}")
-        assert node is not None
-        assert getattr(node, "event_data", {}).get("phase") == "mental_simulation"
 
         # Verify re-attaching services preserves and updates services and transaction_manager
         ws2 = HCIRWorkspaceState()

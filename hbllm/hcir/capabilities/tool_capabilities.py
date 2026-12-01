@@ -20,7 +20,6 @@ TOOL_CAPABILITIES: tuple[str, ...] = (
     "fs.search",
     "code.python_ast",
     "git.status",
-    "shell.exec",
 )
 
 
@@ -54,8 +53,9 @@ class ToolCapabilityExecutor:
 
     async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
         cap = str(params.get("capability", self._default_capability))
-        root_override = params.get("root_dir")
-        root = Path(root_override).resolve() if root_override else self._root_dir
+        # The filesystem root is server-configured only; a caller-supplied
+        # "root_dir" parameter is ignored (path-escape hardening).
+        root = self._root_dir
 
         if cap == "fs.read":
             return self._exec_fs_read(root, params)
@@ -67,8 +67,6 @@ class ToolCapabilityExecutor:
             return self._exec_python_ast(root, params)
         if cap == "git.status":
             return await self._exec_git_status(root, params)
-        if cap == "shell.exec":
-            return await self._exec_shell(root, params)
         return {"ok": False, "error": f"Unknown tool capability: {cap}"}
 
     def _exec_fs_read(self, root: Path, params: dict[str, Any]) -> dict[str, Any]:
@@ -166,10 +164,11 @@ class ToolCapabilityExecutor:
         }
 
     async def _exec_git_status(self, root: Path, params: dict[str, Any]) -> dict[str, Any]:
-        timeout = float(params.get("timeout", 5.0))
+        timeout = float(params.get("timeout", 9.0))
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
+                "--no-optional-locks",
                 "status",
                 "--short",
                 cwd=str(root),
@@ -235,54 +234,3 @@ class ToolCapabilityExecutor:
             return {"ok": False, "error": str(exc)}
         except OSError as exc:
             return {"ok": False, "error": f"I/O error: {exc}"}
-
-    # ── shell.exec ───────────────────────────────────────────────────
-
-    async def _exec_shell(self, root: Path, params: dict[str, Any]) -> dict[str, Any]:
-        """Execute a sandboxed shell command with strict timeout and output limits.
-
-        Security:
-          - Uses ``subprocess.exec`` (no shell interpolation).
-          - Bounded timeout (default 10s, max 30s).
-          - Output truncated to max_read_bytes.
-          - Only runs within the sandbox root directory.
-        """
-        import shlex
-
-        raw_command = str(params.get("command", ""))
-        if not raw_command:
-            return {"ok": False, "error": "shell.exec requires 'command'"}
-
-        timeout = min(float(params.get("timeout", 10.0)), 30.0)
-
-        try:
-            argv = shlex.split(raw_command)
-        except ValueError as exc:
-            return {"ok": False, "error": f"Invalid command syntax: {exc}"}
-
-        if not argv:
-            return {"ok": False, "error": "Empty command after parsing"}
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(root),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            out = stdout[: self._max_read_bytes].decode("utf-8", errors="replace")
-            err = stderr[: self._max_read_bytes].decode("utf-8", errors="replace").strip()
-            return {
-                "ok": proc.returncode == 0,
-                "returncode": proc.returncode,
-                "stdout": out,
-                "stderr": err,
-                "truncated": len(stdout) > self._max_read_bytes,
-            }
-        except TimeoutError:
-            return {"ok": False, "error": f"Command timed out after {timeout}s"}
-        except FileNotFoundError:
-            return {"ok": False, "error": f"Command not found: {argv[0]!r}"}
-        except OSError as exc:
-            return {"ok": False, "error": f"Execution failed: {exc}"}

@@ -125,7 +125,6 @@ class DialogueService:
                     if hasattr(ex, "_explainer"):
                         ex._explainer = None
         self.services.ontology_store = store
-        self.services.extensions["ontology_store"] = store
 
     def execute_language_turn(self, turn: Any, lang_rt: Any, speaker: str) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
@@ -194,7 +193,6 @@ class DialogueService:
                     workspace=self.workspace,
                 )
                 self.services.command_dispatcher = dispatcher
-                self.services.extensions["command_dispatcher"] = dispatcher
 
             resolved_cap = dispatcher._resolve_capability(
                 turn.semantic_frame.predicate, frame=turn.semantic_frame
@@ -286,7 +284,6 @@ class DialogueService:
 
                 ont_store = LexicalOntologyStore(":memory:")
                 self.services.ontology_store = ont_store
-                self.services.extensions["ontology_store"] = ont_store
 
             lang_rt = MultilingualLanguageRuntime(
                 self.workspace.graph,
@@ -296,7 +293,6 @@ class DialogueService:
             if self.tiered_workspace is not None:
                 lang_rt._gateway._tiered_workspace = self.tiered_workspace
             self.services.language_runtime = lang_rt
-            self.services.extensions["language_runtime"] = lang_rt
 
         active_parser = (
             lang_rt._parsers[language] if language in lang_rt._parsers else lang_rt._parsers["en"]
@@ -459,6 +455,19 @@ class DialogueService:
                 hcir_node_id=rep.hcir_node_id,
                 sub_results=sub_turns,
             )
+            # A persistence failure in any sub-turn must not be hidden by
+            # sibling successes — the turn as a whole failed durably.
+            persist_failed = next(
+                (t for t in sub_turns if t.error_type == LanguageErrorType.PERSISTENCE_FAILED),
+                None,
+            )
+            if persist_failed is not None:
+                turn.is_success = False
+                turn.error_type = LanguageErrorType.PERSISTENCE_FAILED
+                turn.error_detail = persist_failed.error_detail
+                turn.response_text = (
+                    persist_failed.response_text or "I could not store that in memory right now."
+                )
 
         ext_metrics = self.services.extensions.get("autonomy_metrics")
         metrics = ext_metrics if ext_metrics is not None else self.services.autonomy_metrics
@@ -472,7 +481,6 @@ class DialogueService:
                 "distilled_lessons": 0,
             }
         self.services.autonomy_metrics = metrics
-        self.services.extensions["autonomy_metrics"] = metrics
         if hasattr(metrics, "record_parse"):
             metrics.record_parse(turn.is_success)
             metrics.record_realize(bool(turn.is_success and turn.response_text))

@@ -16,7 +16,7 @@ from hbllm.hcir.grounding.features.composite_observation_adapter import (
     CompositeObservationAdapter,
     RoboticsObservationAdapter,
 )
-from hbllm.hcir.spatial_planner import EntityRole, SpatialEntity
+from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
 
 
 class TestReferenceFrameAndDimensionGenericPerception:

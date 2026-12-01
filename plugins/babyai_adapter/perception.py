@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from experiments.legacy_perception.spatial_grid import EpistemicSpatialGrid
 from hbllm.hcir.graph import (
     CognitiveGraph,
     EntityLifecycle,
@@ -18,7 +19,6 @@ from hbllm.hcir.graph import (
     HCIREdgeType,
     PhysicalEntityNode,
 )
-from hbllm.perception import EpistemicSpatialGrid
 
 from .types import (
     DIR_TO_VEC,
@@ -196,7 +196,11 @@ class BabyAIPerceptionAdapter:
                         if self.graph.has_node(old_eid):
                             old_node = self.graph.get_node(old_eid)
                             if isinstance(old_node, PhysicalEntityNode):
-                                old_node.entity_lifecycle = EntityLifecycle.FORGOTTEN
+                                self.graph.upsert_node(
+                                    old_node.model_copy(
+                                        update={"entity_lifecycle": EntityLifecycle.FORGOTTEN}
+                                    )
+                                )
                     continue
 
                 is_pickupable = obj_type in ("ball", "box", "key")
@@ -232,7 +236,9 @@ class BabyAIPerceptionAdapter:
                         ex_node.properties.update(node.properties)
                         if is_from_init or ex_node.properties.get("seen_from_initial_pos"):
                             ex_node.properties["seen_from_initial_pos"] = True
-                        ex_node.entity_lifecycle = EntityLifecycle.TRACKED
+                        self.graph.upsert_node(
+                            ex_node.model_copy(update={"entity_lifecycle": EntityLifecycle.TRACKED})
+                        )
                 else:
                     self.graph.add_node(node)
 
@@ -259,7 +265,9 @@ class BabyAIPerceptionAdapter:
                         isinstance(n, PhysicalEntityNode)
                         and n.entity_lifecycle == EntityLifecycle.TRACKED
                     ):
-                        n.entity_lifecycle = EntityLifecycle.OCCLUDED
+                        self.graph.upsert_node(
+                            n.model_copy(update={"entity_lifecycle": EntityLifecycle.OCCLUDED})
+                        )
 
         # 4. Maintain pairwise NEAR edges between tracked/occluded physical entities
         active_items = []

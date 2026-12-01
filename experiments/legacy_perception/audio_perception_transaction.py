@@ -158,8 +158,13 @@ class AudioPerceptionTransaction:
         existing = self._find_concept(label)
         if existing is not None:
             # Update existing concept
-            existing.observation_count += 1
-            existing.last_heard = now
+            existing = existing.model_copy(
+                update={
+                    "observation_count": existing.observation_count + 1,
+                    "last_heard": now,
+                }
+            )
+            self._graph.upsert_node(existing)
             return existing
 
         # Create new concept

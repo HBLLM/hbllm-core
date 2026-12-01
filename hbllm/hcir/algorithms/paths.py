@@ -23,7 +23,7 @@ def bfs_path(graph: Any, start: str, end: str, max_depth: int = 10) -> list[str]
         neighbors = (
             graph.neighbors(curr)
             if hasattr(graph, "neighbors")
-            else (graph._neighbors(curr) if hasattr(graph, "_neighbors") else [])
+            else (graph.neighbors(curr) if hasattr(graph, "neighbors") else [])
         )
         for nbr in neighbors:
             if nbr == end:
@@ -82,7 +82,7 @@ def all_pairs_shortest_paths(
     elif hasattr(graph, "all_node_ids"):
         all_nodes = list(graph.all_node_ids())
     else:
-        all_nodes = list(getattr(graph, "_nodes", {}).keys())
+        all_nodes = list(graph.nodes.keys())
 
     distances: dict[tuple[str, str], float] = {}
     paths: dict[tuple[str, str], list[str]] = {}
@@ -151,7 +151,7 @@ def topological_sort(graph: Any) -> list[str]:
     if hasattr(graph, "all_nodes"):
         all_ids = set(n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes())
     elif hasattr(graph, "_nodes"):
-        all_ids = set(graph._nodes.keys())
+        all_ids = set(graph.nodes.keys())
     else:
         all_ids = set(getattr(graph, "nodes", set()))
 
@@ -163,9 +163,7 @@ def topological_sort(graph: Any) -> list[str]:
     adj: dict[str, list[str]] = {nid: [] for nid in sorted_ids}
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     for edge in all_edges:
@@ -208,7 +206,7 @@ def find_eulerian_path_or_circuit(
     if hasattr(graph, "all_nodes"):
         all_nodes = sorted([n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()])
     elif hasattr(graph, "_nodes"):
-        all_nodes = sorted(list(graph._nodes.keys()))
+        all_nodes = sorted(list(graph.nodes.keys()))
     else:
         all_nodes = sorted(list(getattr(graph, "nodes", [])))
 
@@ -220,9 +218,7 @@ def find_eulerian_path_or_circuit(
     out_deg: dict[str, int] = defaultdict(int)
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     for edge in all_edges:
@@ -307,7 +303,7 @@ def chinese_postman_tour(
     if hasattr(graph, "all_nodes"):
         all_nodes = sorted([n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()])
     elif hasattr(graph, "_nodes"):
-        all_nodes = sorted(list(graph._nodes.keys()))
+        all_nodes = sorted(list(graph.nodes.keys()))
     else:
         all_nodes = sorted(list(getattr(graph, "nodes", [])))
 
@@ -315,9 +311,7 @@ def chinese_postman_tour(
         return 0.0, []
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     directed_edges: list[tuple[str, str, float]] = []

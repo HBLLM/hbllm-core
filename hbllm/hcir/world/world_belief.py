@@ -17,7 +17,7 @@ from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.world_state_interpreter import InterpretedBeliefHypothesis
 
 if TYPE_CHECKING:
-    from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
+    from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,7 @@ class WorldBeliefGraph:
 
     def to_world_theory(self) -> HCIRSymbolicWorldTheory:
         """Synthesize an empirical HCIRSymbolicWorldTheory from current beliefs."""
-        from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
+        from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
 
         theory = HCIRSymbolicWorldTheory()
         theory.goal_predicates.extend(self.export_causal_predicates())

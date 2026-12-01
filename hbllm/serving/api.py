@@ -912,6 +912,12 @@ async def lifespan(app: FastAPI) -> Any:
     yield
 
     # Cleanup
+    _cog_registry = _state.get("cognitive_registry")
+    if _cog_registry is not None:
+        try:
+            _cog_registry.close_all()
+        except Exception as exc:
+            logger.warning("Cognitive registry close_all failed: %s", exc)
     if "vector_store" in _state:
         _state["vector_store"].close()
     if "usage_tracker" in _state:
@@ -1487,14 +1493,17 @@ async def _try_pure_hcir_chat(
             hcir_result = await registry.process_dialogue(tenant_id, text, session_id=session_id)
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
+        if str(getattr(hcir_result, "error_type", "") or "") == "persistence_failed":
+            raise HTTPException(status_code=503, detail="persistence_unavailable")
         if hcir_ok and hcir_text:
             conf = float(getattr(hcir_result, "confidence", 1.0) or 1.0)
             return hcir_text, conf
         logger.debug(
-            "HCIR fallback to brain pipeline: %s — %s",
+            "HCIR fallback to brain pipeline: %s",
             getattr(hcir_result, "error_type", type(hcir_result).__name__),
-            text[:80],
         )
+    except HTTPException:
+        raise
     except Exception:
         fallbacks = registry.record_fallback()
         logger.warning(
@@ -2078,47 +2087,49 @@ async def get_cognitive_telemetry():
         from hbllm.runtime.bootstrap import count_consolidated_skills
         from hbllm.serving.cognitive_registry import get_cognitive_registry
 
+        def collect(cog_sys: Any) -> dict[str, Any]:
+            goals_data: list[dict[str, Any]] = []
+            traces_data: list[dict[str, Any]] = []
+            if cog_sys is not None and hasattr(cog_sys, "tiered_workspace"):
+                tw = cog_sys.tiered_workspace
+                for ws in (tw.working_state, tw.brain, tw.persistent):
+                    for node in ws.graph.nodes_by_type(HCIRNodeType.GOAL):
+                        goals_data.append(
+                            {
+                                "goal_id": node.id,
+                                "name": getattr(node, "goal_name", "") or node.id,
+                                "description": getattr(node, "description", ""),
+                                "goal_type": "hcir",
+                                "priority": getattr(node, "priority", 0.5),
+                                "status": getattr(node, "status", "active"),
+                                "progress": getattr(node, "progress", 0.0),
+                            }
+                        )
+
+            budget_data = {
+                "max_tokens": 8192,
+                "max_time_ms": 15000.0,
+                "max_branches": 20,
+                "tokens_spent": 0,
+                "branches_spent": 0,
+                "elapsed_time_ms": 0.0,
+                "is_exhausted": False,
+            }
+            skills_count = count_consolidated_skills(cog_sys) if cog_sys is not None else 0
+
+            return {
+                "goals": goals_data,
+                "decision_traces": traces_data,
+                "active_budget": budget_data,
+                "consolidated_skills": skills_count,
+                "snn_activations": [],
+                "average_error": 0.0,
+            }
+
         cog_sys = _state.get("cognitive_system")
-        if cog_sys is None:
-            cog_sys = get_cognitive_registry().get_or_create("default")
-
-        goals_data: list[dict[str, Any]] = []
-        traces_data: list[dict[str, Any]] = []
-        if cog_sys is not None and hasattr(cog_sys, "tiered_workspace"):
-            tw = cog_sys.tiered_workspace
-            for ws in (tw.working_state, tw.brain, tw.persistent):
-                for node in ws.graph.nodes_by_type(HCIRNodeType.GOAL):
-                    goals_data.append(
-                        {
-                            "goal_id": node.id,
-                            "name": getattr(node, "goal_name", "") or node.id,
-                            "description": getattr(node, "description", ""),
-                            "goal_type": "hcir",
-                            "priority": getattr(node, "priority", 0.5),
-                            "status": getattr(node, "status", "active"),
-                            "progress": getattr(node, "progress", 0.0),
-                        }
-                    )
-
-        budget_data = {
-            "max_tokens": 8192,
-            "max_time_ms": 15000.0,
-            "max_branches": 20,
-            "tokens_spent": 0,
-            "branches_spent": 0,
-            "elapsed_time_ms": 0.0,
-            "is_exhausted": False,
-        }
-        skills_count = count_consolidated_skills(cog_sys) if cog_sys is not None else 0
-
-        return {
-            "goals": goals_data,
-            "decision_traces": traces_data,
-            "active_budget": budget_data,
-            "consolidated_skills": skills_count,
-            "snn_activations": [],
-            "average_error": 0.0,
-        }
+        if cog_sys is not None:
+            return collect(cog_sys)
+        return await get_cognitive_registry().run_on_tenant("default", collect)
     except Exception as e:
         logger.error("Failed to fetch cognitive telemetry: %s", e)
         raise HTTPException(status_code=500, detail=str(e))

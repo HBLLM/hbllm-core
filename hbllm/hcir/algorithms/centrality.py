@@ -22,7 +22,7 @@ def betweenness_centrality(
     elif hasattr(graph, "all_node_ids"):
         all_nodes = list(graph.all_node_ids())
     else:
-        all_nodes = list(getattr(graph, "_nodes", {}).keys())
+        all_nodes = list(graph.nodes.keys())
 
     all_nodes_set = set(all_nodes)
     cb: dict[str, float] = {v: 0.0 for v in all_nodes_set}
@@ -32,9 +32,7 @@ def betweenness_centrality(
 
     adj: dict[str, list[str]] = defaultdict(list)
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     for edge in all_edges:
         sources = edge.sources if hasattr(edge, "sources") else edge.get("sources", [])

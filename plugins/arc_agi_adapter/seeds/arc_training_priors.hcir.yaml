@@ -1,0 +1,180 @@
+version: "1.0.0"
+authority: "plugins/arc_agi_adapter"
+description: >-
+  Initial ARC-AGI-3 training priors and executable homoiconic skills supplied
+  by the ARC plugin via .hcir.yaml. The core SymbolicRulePlanner and HCIR
+  workspace build new causal rules, multi-step prerequisite chains, and
+  anti-unified SkillNodes incrementally on top of this initial graph.
+
+concepts:
+  - id: arc_concept_toggle_patch
+    label: toggle_patch_transition
+    domain: arc_spatial_priors
+    definition: Clicking or interacting with a discrete tile or panel icon frequently toggles local cell state or advances a finite cyclic color palette.
+    confidence: 0.90
+  - id: arc_concept_symmetry_repair
+    label: symmetry_completion_invariant
+    domain: arc_spatial_priors
+    definition: Asymmetric defects across dominant grid reflections often mark repairable goal states.
+    confidence: 0.92
+  - id: arc_concept_prerequisite_chain
+    label: multi_step_causal_prerequisite
+    domain: arc_spatial_priors
+    definition: When a target or doorway resists direct actuation, mutating an upstream switch, key, or orientation state unlocks its downstream transition.
+    confidence: 0.94
+  - id: arc_concept_failed_prefix_pruning
+    label: sequence_prefix_avoidance
+    domain: arc_spatial_priors
+    definition: Multi-step action prefixes that terminate in failure or return to the starting signature without net mutation should be pruned on retry.
+    confidence: 0.95
+  - id: arc_concept_frontier_branching
+    label: state_graph_frontier_branching
+    domain: arc_spatial_priors
+    definition: Across retries on multi-step puzzles, replay known non-fatal prefixes toward states with unexplored outgoing actions.
+    confidence: 0.92
+
+rules:
+  - id: arc_rule_prerequisite_discovery
+    condition: "observed_noop(target_B) and preceding_mutation(action_A, target_A) and observed_mutation(target_B)"
+    prediction: "compile_multi_step_skill(action_A -> action_B)"
+    domain: arc_causal_prior
+    confidence: 0.92
+  - id: arc_rule_trajectory_skill_promotion
+    condition: "goal_distance_delta < 0 or terminal_win == True"
+    prediction: "consolidate_sequence_into_SkillNode_and_persist"
+    domain: arc_causal_prior
+    confidence: 0.94
+  - id: arc_rule_symmetry_repair_prior
+    condition: "structural_goal.type in (symmetry_completion, target_zone) and matching_effector_rule_exists"
+    prediction: "apply_symbolic_beam_search_and_execute_in_vm"
+    domain: arc_causal_prior
+    confidence: 0.88
+
+skills:
+  - id: arc_seed_skill_symmetry_probe
+    skill_name: arc_symmetry_repair_probe
+    description: Analyze spatial symmetry defects via Layer-0 ALU and dispatch a repair probe.
+    parameters:
+      - name: grid
+        required: true
+      - name: target_locus
+        required: false
+        default: null
+    precondition_pattern:
+      goal_kind: symmetry_completion
+      modality: spatial_effector
+    postcondition_pattern:
+      intent: repair_symmetry
+      distance_reduced: true
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      preferred_modality: spatial_effector
+      target_goal_types: [symmetry_completion, target_zone]
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Inspect bilateral symmetry and execute target interaction
+      instructions:
+        - opcode: UNIFY
+          params:
+            pattern:
+              id: arc_concept_symmetry_repair
+            bind: "$r0"
+        - opcode: EXECUTE
+          params:
+            capability: motor.interact
+            params:
+              skill_id: arc_seed_skill_symmetry_probe
+              intent: repair_symmetry
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_seed_skill_topology_detour
+    skill_name: arc_topology_cut_detour
+    description: Analyze component cuts when direct navigation is blocked and navigate toward unlocked frontier.
+    parameters:
+      - name: grid
+        required: true
+    precondition_pattern:
+      modality: displacement
+      blocked_frontier: true
+    postcondition_pattern:
+      intent: traverse_cut_set
+      state_progress: true
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      preferred_modality: displacement
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Inspect cut-set topology prior and navigate
+      instructions:
+        - opcode: UNIFY
+          params:
+            pattern:
+              id: prior_concept_separated
+            bind: "$r0"
+        - opcode: EXECUTE
+          params:
+            capability: motor.navigate
+            params:
+              skill_id: arc_seed_skill_topology_detour
+              intent: traverse_cut_set
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_seed_skill_causal_chain_discovery
+    skill_name: arc_causal_prerequisite_chain
+    description: Seeded template for multi-step causal chains where action A unlocks downstream effect B.
+    parameters:
+      - name: trigger_action
+        required: true
+      - name: follow_action
+        required: true
+    precondition_pattern:
+      requires_prerequisite: true
+    postcondition_pattern:
+      intent: multi_step_unlock
+      state_progress: true
+    alpha_success: 2.5
+    beta_failure: 1.0
+    properties:
+      template_chain: true
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Query prerequisite concept and emit causal chain exploration intent
+      instructions:
+        - opcode: UNIFY
+          params:
+            pattern:
+              id: arc_concept_prerequisite_chain
+            bind: "$r0"
+        - opcode: EXECUTE
+          params:
+            capability: motor.interact
+            params:
+              skill_id: arc_seed_skill_causal_chain_discovery
+              intent: multi_step_unlock
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+edges:
+  - id: arc_edge_sym_concept_skill
+    edge_type: supports
+    sources: [arc_concept_symmetry_repair]
+    targets: [arc_seed_skill_symmetry_probe]
+  - id: arc_edge_prereq_concept_skill
+    edge_type: supports
+    sources: [arc_concept_prerequisite_chain]
+    targets: [arc_seed_skill_causal_chain_discovery]
+  - id: arc_edge_toggle_prereq
+    edge_type: causes
+    sources: [arc_concept_toggle_patch]
+    targets: [arc_concept_prerequisite_chain]
+

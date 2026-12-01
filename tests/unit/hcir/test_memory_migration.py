@@ -68,7 +68,9 @@ class TestPhase1ReadThrough(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.READ_THROUGH)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.READ_THROUGH
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,
@@ -105,7 +107,9 @@ class TestPhase2DualWrite(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.DUAL_WRITE)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.DUAL_WRITE
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,
@@ -152,7 +156,9 @@ class TestPhase3ShadowRead(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.SHADOW_READ)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.SHADOW_READ
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,
@@ -195,7 +201,9 @@ class TestPhase4HCIRPrimary(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.HCIR_PRIMARY)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.HCIR_PRIMARY
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,
@@ -236,7 +244,9 @@ class TestPhase5LegacyRemoved(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.LEGACY_REMOVED)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.LEGACY_REMOVED
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,
@@ -274,7 +284,7 @@ class TestPhaseTransitions(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace())
+        self.hcir = HCIRMemoryBackend(TieredWorkspace(), tenant_id="test")
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,
@@ -332,7 +342,9 @@ class TestAllMemoryTypes(TestCase):
 
     def setUp(self) -> None:
         self.legacy = StubLegacyMemory()
-        self.hcir = HCIRMemoryBackend(TieredWorkspace(), MigrationPhase.HCIR_PRIMARY)
+        self.hcir = HCIRMemoryBackend(
+            TieredWorkspace(), tenant_id="test", migration_phase=MigrationPhase.HCIR_PRIMARY
+        )
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,

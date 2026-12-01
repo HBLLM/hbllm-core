@@ -21,7 +21,7 @@ def minimum_dominating_set(graph: Any) -> set[str]:
     if hasattr(graph, "all_nodes"):
         all_nodes = {n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()}
     elif hasattr(graph, "_nodes"):
-        all_nodes = set(graph._nodes.keys())
+        all_nodes = set(graph.nodes.keys())
     else:
         all_nodes = set(getattr(graph, "nodes", set()))
 
@@ -29,9 +29,7 @@ def minimum_dominating_set(graph: Any) -> set[str]:
         return set()
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     neighbors: dict[str, set[str]] = {nid: {nid} for nid in all_nodes}
@@ -71,7 +69,7 @@ def maximum_independent_set(graph: Any) -> set[str]:
     if hasattr(graph, "all_nodes"):
         all_nodes = {n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()}
     elif hasattr(graph, "_nodes"):
-        all_nodes = set(graph._nodes.keys())
+        all_nodes = set(graph.nodes.keys())
     else:
         all_nodes = set(getattr(graph, "nodes", set()))
 
@@ -79,9 +77,7 @@ def maximum_independent_set(graph: Any) -> set[str]:
         return set()
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     adj: dict[str, set[str]] = {nid: set() for nid in all_nodes}
@@ -122,7 +118,7 @@ def minimum_vertex_cover(graph: Any) -> set[str]:
     if hasattr(graph, "all_nodes"):
         all_nodes = {n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()}
     elif hasattr(graph, "_nodes"):
-        all_nodes = set(graph._nodes.keys())
+        all_nodes = set(graph.nodes.keys())
     else:
         all_nodes = set(getattr(graph, "nodes", set()))
 
@@ -130,9 +126,7 @@ def minimum_vertex_cover(graph: Any) -> set[str]:
         return set()
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     edges: set[tuple[str, str]] = set()
@@ -219,7 +213,7 @@ def greedy_edge_coloring(graph: Any) -> dict[tuple[str, str], int]:
     if hasattr(graph, "all_nodes"):
         all_nodes = {n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()}
     elif hasattr(graph, "_nodes"):
-        all_nodes = set(graph._nodes.keys())
+        all_nodes = set(graph.nodes.keys())
     else:
         all_nodes = set(getattr(graph, "nodes", set()))
 
@@ -227,9 +221,7 @@ def greedy_edge_coloring(graph: Any) -> dict[tuple[str, str], int]:
         return {}
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     edges: set[tuple[str, str]] = set()

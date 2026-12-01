@@ -1,3 +1,6 @@
+{{- if and .Values.persistence.enabled (or .Values.autoscaling.enabled (ne (int .Values.replicaCount) 1)) }}
+{{- fail "Persistent SQLite serving requires one replica and disabled autoscaling" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,6 +11,10 @@ metadata:
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  {{- if .Values.persistence.enabled }}
+  strategy:
+    type: Recreate
   {{- end }}
   selector:
     matchLabels:
@@ -35,6 +42,10 @@ spec:
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           env:
+            {{- if and .Values.persistence.enabled (not (hasKey .Values.env "HBLLM_TENANT_MEMORY_DIR")) }}
+            - name: HBLLM_TENANT_MEMORY_DIR
+              value: {{ printf "%s/tenants" .Values.persistence.mountPath | quote }}
+            {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -72,5 +83,5 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: {{ .Release.Name }}-data
+            claimName: {{ default (printf "%s-data" .Release.Name) .Values.persistence.existingClaim }}
       {{- end }}

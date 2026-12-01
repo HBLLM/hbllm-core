@@ -64,7 +64,7 @@ class TestPhase4Integration(TestCase):
     def setUp(self) -> None:
         self.legacy = StubLegacy()
         self.tiered = TieredWorkspace()
-        self.hcir = HCIRMemoryBackend(self.tiered, MigrationPhase.HCIR_PRIMARY)
+        self.hcir = HCIRMemoryBackend(self.tiered, MigrationPhase.HCIR_PRIMARY, tenant_id="test")
         self.proxy = MemoryMigrationProxy(
             legacy=self.legacy,
             hcir=self.hcir,

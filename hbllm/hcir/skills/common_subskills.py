@@ -103,7 +103,7 @@ class DiscreteVectorTranslator:
 
 
 class PerceptualClusterDetector:
-    """Detects visual clusters, entities, and regions of interest on ARC grids."""
+    """Detects visual clusters, entities, and regions of interest on 2D lattices."""
 
     @staticmethod
     def normalize_grid(grid: Any) -> np.ndarray:

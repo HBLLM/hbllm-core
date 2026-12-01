@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -27,23 +26,16 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
-from hbllm.hcir.world.causal.theory import HCIRSymbolicWorldTheory
 from hbllm.hcir.world.causal.transition_kb import (
     DirichletOutcomePosterior,
     TransitionKnowledgeBase,
     TransitionOutcome,
 )
-from hbllm.hcir.world.cortical_pipeline import CorticalPipeline
 from hbllm.hcir.world.cortical_programs import (
-    build_ba10_subgoal_mediation_program,
-    build_curiosity_probe_program,
-    build_default_cortical_skill_nodes,
-    build_deliberation_safety_gating_program,
+    build_cortical_control_skill_node,
     build_epistemic_phase_arbitration_program,
 )
 from hbllm.hcir.world.percept import EmbodiedObservation, EpistemicPhase
-from hbllm.hcir.world.state.context import CognitiveContext
-from hbllm.hcir.world.state.models import FrozenSymbolicTheory
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
 
@@ -177,27 +169,9 @@ class TestDirichletAndToolBarrierPosteriors:
         ev_re = rehydrated.evaluate_action_transition((2, 2), 1, feature_id=0, locus=(1, 2))
         assert ev_re.traversable is False and ev_re.risk_cost >= 40.0
 
-    def test_tool_barrier_beta_posteriors_and_frozen_theory(self) -> None:
-        theory = HCIRSymbolicWorldTheory()
-        theory.record_tool_barrier_observation(5, 9, unlocked=True, weight=2.0)
-        theory.record_tool_barrier_observation(6, 9, unlocked=False, weight=2.0)
 
-        a5, b5, m5 = theory.tool_barrier_posterior(5, 9)
-        a6, b6, m6 = theory.tool_barrier_posterior(6, 9)
-        assert a5 == pytest.approx(3.0) and b5 == pytest.approx(1.0) and m5 == pytest.approx(0.75)
-        assert a6 == pytest.approx(1.0) and b6 == pytest.approx(3.0) and m6 == pytest.approx(0.25)
-        assert theory.has_tool_barrier_affinity(5, 9) is True
-        assert theory.is_tool_barrier_incompatible(6, 9) is True
-
-        frozen = FrozenSymbolicTheory(
-            tool_barrier_posteriors=MappingProxyType(dict(theory._tool_barrier_posteriors))
-        )
-        assert frozen.has_tool_barrier_affinity(5, 9) is True
-        assert frozen.is_tool_barrier_incompatible(6, 9) is True
-
-
-class TestHomoiconicCorticalProgramsAndPurePipeline:
-    """Verify cortical control programs, pure CorticalPipeline, & non-mutating ReasoningRuntime."""
+class TestHomoiconicCorticalPrograms:
+    """Verify cortical control programs & non-mutating ReasoningRuntime."""
 
     @pytest.mark.asyncio
     async def test_cortical_programs_and_non_mutating_reasoning_runtime(self) -> None:
@@ -225,44 +199,19 @@ class TestHomoiconicCorticalProgramsAndPurePipeline:
         assert receipt.is_committed
         snapshot_before = ws.graph.nodes.keys()
 
-        for builder in (
-            build_epistemic_phase_arbitration_program,
-            build_ba10_subgoal_mediation_program,
-            build_deliberation_safety_gating_program,
-            build_curiosity_probe_program,
-        ):
-            trace = await runtime.execute_homoiconic_program(
-                ws.graph,
-                builder(author="test_ctrl"),
-                services,
-                scope=Scope(tenant_id="tenant_ctrl"),
-            )
-            assert trace.final_result is not None
-            assert trace.final_result.status.value == "success"
-            assert set(ws.graph.nodes.keys()) == set(snapshot_before)
-
-        nodes = build_default_cortical_skill_nodes(tenant_id="tenant_ctrl")
-        assert len(nodes) == 4
-        assert all(isinstance(n, SkillNode) and n.bytecode_stream is not None for n in nodes)
-
-    def test_pure_cortical_pipeline_selects_bellman_geodesic_action(self) -> None:
-        pipeline = CorticalPipeline()
-        grid = np.zeros((4, 4), dtype=np.int32)
-        grid[0, 3] = 7
-        theory = FrozenSymbolicTheory(goal_features=frozenset({7}))
-        ctx = CognitiveContext(
-            curr_grid=grid,
-            avatar_pos=(2, 3),
-            learned_goal_positions=frozenset({(0, 3)}),
-            action_dynamics=MappingProxyType({1: (-1, 0), 2: (1, 0), 3: (0, -1), 4: (0, 1)}),
-            symbolic_theory=theory,
+        trace = await runtime.execute_homoiconic_program(
+            ws.graph,
+            build_epistemic_phase_arbitration_program(author="test_ctrl"),
+            services,
+            scope=Scope(tenant_id="tenant_ctrl"),
         )
-        res = pipeline.run(ctx)
-        assert not res.rejected
-        act = res.final_action[0] if isinstance(res.final_action, tuple) else res.final_action
-        assert act == 1
-        assert res.signals.get("target_phase") == EpistemicPhase.EXPLOITATION.value
-        assert any(r.wm_deltas for r in res.stage_results)
+        assert trace.final_result is not None
+        assert trace.final_result.status.value == "success"
+        assert set(ws.graph.nodes.keys()) == set(snapshot_before)
+
+        skill_node = build_cortical_control_skill_node()
+        assert isinstance(skill_node, SkillNode) and skill_node.bytecode_stream is not None
+        assert EpistemicPhase.EXPLOITATION.value == "exploitation"
 
 
 class TestGroundedLatencyInvariant:

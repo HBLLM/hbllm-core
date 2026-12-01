@@ -143,9 +143,11 @@ class TestUniversalEngineFrench:
     def test_french_dialogue_execution(self) -> None:
         graph, ball, table = _build_test_world()
         # Add french entity aliases
-        ball.entity_type = "ballon"
+        ball = ball.model_copy(update={"entity_type": "ballon"})
+        graph.upsert_node(ball)
         ball.properties["color"] = "rouge"
-        table.entity_type = "table"
+        table = table.model_copy(update={"entity_type": "table"})
+        graph.upsert_node(table)
 
         rt = MultilingualLanguageRuntime(graph)
         res = rt.process_utterance("Où est le ballon rouge?", language="fr")
@@ -173,9 +175,11 @@ class TestUniversalEngineGerman:
 
     def test_german_dialogue_execution(self) -> None:
         graph, ball, table = _build_test_world()
-        ball.entity_type = "ball"
+        ball = ball.model_copy(update={"entity_type": "ball"})
+        graph.upsert_node(ball)
         ball.properties["color"] = "rot"
-        table.entity_type = "tisch"
+        table = table.model_copy(update={"entity_type": "tisch"})
+        graph.upsert_node(table)
 
         rt = MultilingualLanguageRuntime(graph)
         res = rt.process_utterance("Wo ist der rote Ball?", language="de")

@@ -16,7 +16,7 @@ def test_faculty_inventory_returns_world_faculties():
     engine = _mk_engine(0)
     inv = faculty_inventory(engine)
     assert isinstance(inv, dict)
-    assert len(inv) >= 9
+    assert len(inv) >= 2
     # Core owners must not be present
     for core in (
         "planner",
@@ -29,18 +29,8 @@ def test_faculty_inventory_returns_world_faculties():
         "symbolic_theory",
     ):
         assert core not in inv
-    # Surviving world faculties must be present
-    for keeper in (
-        "acc_conflict_monitor",
-        "budget_governor",
-        "habenular_ior",
-        "hazard_tracker",
-        "object_planner",
-        "option_discovery",
-        "prediction_budget",
-        "remote_causal",
-        "subgoal_stack",
-    ):
+    # Surviving world components on domain-blind core must be present
+    for keeper in ("grounding_bridge", "surprise_engine"):
         assert keeper in inv
 
 

@@ -21,7 +21,7 @@ from hbllm.hcir.skills.declarative import (
     SubgoalSequence,
     SymbolicSubgoal,
 )
-from hbllm.hcir.spatial_planner import SpatialActionIntent
+from hbllm.hcir.spatial_entities import SpatialActionIntent
 from plugins.arc_agi_adapter.arc_skills import PanelConstraint, TileFramePredicate
 
 

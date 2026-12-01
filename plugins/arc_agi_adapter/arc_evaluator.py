@@ -112,9 +112,8 @@ class InteractiveARCEvaluator:
         engine: Any = None,
     ) -> dict[str, Any]:
         """Evaluate an interactive environment end-to-end using dynamic neuro-symbolic faculties."""
-        from hbllm.hcir.world.macro_actions import MacroActionDriverManager
         from plugins.arc_agi_adapter.arc_macro_actions import register_arc_macro_actions
-        from plugins.arc_agi_adapter.arc_perception import ARCPerceptionAdapter, extract_arc_objects
+        from plugins.arc_agi_adapter.arc_perception import ARCPerceptionAdapter
 
         register_arc_macro_actions()
 
@@ -136,7 +135,6 @@ class InteractiveARCEvaluator:
         )
 
         available_actions = list(getattr(env, "available_actions", [1, 2, 3, 4, 5, 6]))
-        objects = extract_arc_objects(curr_grid, engine)
 
         steps = 0
         total_reward = 0.0
@@ -154,21 +152,15 @@ class InteractiveARCEvaluator:
                 solved = True
                 break
 
-            action = MacroActionDriverManager.step(
-                engine=engine,
-                curr_grid=curr_grid,
-                available_actions=available_actions,
-                objects=objects,
+            from plugins.arc_agi_adapter.arc_perception import ARCPerceptionAdapter
+
+            obs_sym = ARCPerceptionAdapter().lift_to_symbolic_observation(
+                curr_grid, available_actions, context_id="arc_eval"
             )
-
-            if action is None:
-                action = engine.step(curr_grid, available_actions)
-
-            if action is None:
+            act_id, meta = engine.step(obs_sym)
+            act_data = meta.get("params") if isinstance(meta, dict) else None
+            if act_id is None:
                 break
-
-            act_id = action[0] if isinstance(action, (tuple, list)) else action
-            act_data = action[1] if isinstance(action, (tuple, list)) and len(action) > 1 else None
 
             step_res = None
             if hasattr(env, "step"):
@@ -193,7 +185,6 @@ class InteractiveARCEvaluator:
                 getattr(env, "frame", obs if isinstance(obs, np.ndarray) else curr_grid),
                 dtype=int,
             )
-            objects = extract_arc_objects(curr_grid, engine)
 
         return {
             "solved": solved or (hasattr(env, "is_won") and env.is_won()),

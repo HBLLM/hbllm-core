@@ -1,0 +1,23 @@
+{
+  "name": "metadrive-adapter",
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "description": "MetaDrive 3D autonomous driving perception and action adapter plugin for HBLLM Pure-HCIR SE(2) and Continuous Control",
+  "author": "hbllm-team",
+  "entry_point": "__init__.py",
+  "platform_version": ">=1.0.0",
+  "dependencies": ["numpy>=1.24.0", "gymnasium>=1.0.0", "metadrive-simulator>=0.4.0"],
+  "tags": ["eval", "benchmark", "metadrive", "autonomous-driving", "3d-sim", "continuous-control", "hcir"],
+  "benchmark_category": "upstream_external_benchmark",
+  "upstream_package": "metadrive-simulator",
+  "supports_native_execution": true,
+  "supports_standalone_fallback": false,
+  "license": "Apache-2.0",
+  "capabilities": [
+    "metadrive_observe",
+    "metadrive_act",
+    "metadrive_step"
+  ],
+  "permissions": ["environment_simulation"]
+}
+

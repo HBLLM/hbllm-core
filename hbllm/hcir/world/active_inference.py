@@ -16,11 +16,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from hbllm.hcir.graph import ActionNode
+from hbllm.hcir.nodes import ActionNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
 if TYPE_CHECKING:
-    from hbllm.hcir.world.cortex_causal import ActionAffordance
+    from hbllm.hcir.world.causal import ActionAffordance
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class ActiveInferenceCandidateResult:
 
     def to_affordance(self) -> ActionAffordance:
         """Synthesize action affordance corresponding to evaluated candidate."""
-        from hbllm.hcir.world.cortex_causal import ActionAffordance
+        from hbllm.hcir.world.causal import ActionAffordance
 
         return ActionAffordance(
             action_id=self.action.intent,
@@ -68,16 +69,19 @@ class ActiveInferenceCandidateResult:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"act_cand_{self.action.id}",
-                node_data={
-                    "action_id": self.action.id,
-                    "action_intent": self.action.intent,
-                    "utility_score": self.utility_score,
-                    "expected_reward": self.expected_reward,
-                    "information_gain": self.information_gain,
-                    "future_value": self.future_value,
-                    "risk_penalty": self.risk_penalty,
-                    "resource_cost": self.resource_cost,
-                },
+                node_data=ActionNode(
+                    id=f"act_cand_{self.action.id}",
+                    properties={
+                        "action_id": self.action.id,
+                        "action_intent": self.action.intent,
+                        "utility_score": self.utility_score,
+                        "expected_reward": self.expected_reward,
+                        "information_gain": self.information_gain,
+                        "future_value": self.future_value,
+                        "risk_penalty": self.risk_penalty,
+                        "resource_cost": self.resource_cost,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 
@@ -178,6 +182,81 @@ class ActiveInferenceEngine:
         evals = self.evaluate_candidates(candidate_actions, information_gain_map)
         return [e.to_causal_predicate() for e in evals]
 
+    @staticmethod
+    def compute_hypothesis_entropy(hypothesis_posteriors: dict[str, float] | Any) -> float:
+        """Compute Shannon entropy H(H) over active hypothesis posterior weights."""
+        from hbllm.hcir.world.epistemic_experiment import compute_posterior_entropy
+
+        return compute_posterior_entropy(hypothesis_posteriors)
+
+    @staticmethod
+    def compute_expected_information_gain(
+        hypothesis_posteriors: dict[str, float] | Any,
+        predicted_outcomes_by_hypothesis: dict[str, dict[str, float]] | Any,
+    ) -> tuple[float, float, float, dict[str, float], bool]:
+        """Compute IG(a) = H(H) - E[H(H | o, a)] with identical-prediction zero detection."""
+        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
+        return EpistemicExperimentSelector.compute_expected_information_gain(
+            hypothesis_posteriors=hypothesis_posteriors,
+            predicted_outcomes_by_hypothesis=predicted_outcomes_by_hypothesis,
+        )
+
+    def score_experiments(
+        self,
+        hypothesis_posteriors: Any,
+        candidates: Sequence[Any],
+        alpha: float | None = None,
+        beta: float | None = None,
+        gamma: float | None = None,
+        delta: float | None = None,
+        adaptive_weights: bool = True,
+        skip_zero_information: bool = False,
+    ) -> list[Any]:
+        """Evaluate candidate actions via U(a) = alpha*IG(a) + beta*Progress(a) - gamma*Risk(a) - delta*Cost(a)."""
+        from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
+
+        eff_alpha = (
+            (0.55 if abs(self.w_info_gain - 0.25) < 1e-9 else self.w_info_gain)
+            if alpha is None
+            else alpha
+        )
+        eff_beta = (
+            (0.35 if abs(self.w_reward - 0.35) < 1e-9 else self.w_reward) if beta is None else beta
+        )
+        eff_gamma = (
+            (0.25 if abs(self.w_risk - 0.10) < 1e-9 else self.w_risk) if gamma is None else gamma
+        )
+        eff_delta = (
+            (0.08 if abs(self.w_cost - 0.10) < 1e-9 else self.w_cost) if delta is None else delta
+        )
+        selector = EpistemicExperimentSelector(
+            alpha=eff_alpha,
+            beta=eff_beta,
+            gamma=eff_gamma,
+            delta=eff_delta,
+            adaptive_weights=adaptive_weights,
+        )
+        return selector.score_experiments(
+            hypothesis_posteriors=hypothesis_posteriors,
+            candidates=candidates,
+            alpha=alpha,
+            beta=beta,
+            gamma=gamma,
+            delta=delta,
+            skip_zero_information=skip_zero_information,
+        )
+
+    def select_experiment(
+        self,
+        hypothesis_posteriors: Any,
+        candidates: Sequence[Any],
+        **kwargs: Any,
+    ) -> Any:
+        """Select optimal experiment balancing information gain, goal progress, risk, and cost."""
+        ranked = self.score_experiments(hypothesis_posteriors, candidates, **kwargs)
+        return ranked[0] if ranked else None
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Hierarchical Variational Free Energy Minimization (Karl Friston)
@@ -243,18 +322,21 @@ class HierarchicalInferenceCandidateResult:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"hfe_eval_{self.action.id}",
-                node_data={
-                    "action_id": self.action.id,
-                    "action_intent": self.action.intent,
-                    "total_free_energy": self.free_energy,
-                    "expected_free_energy_g": self.expected_free_energy_g,
-                    "sensory_f0": self.decomposition.sensory_free_energy_f0,
-                    "dynamic_f1": self.decomposition.dynamic_free_energy_f1,
-                    "epistemic_gain": self.decomposition.epistemic_information_gain,
-                    "extrinsic_val": self.decomposition.extrinsic_goal_value,
-                    "sensory_precision": self.decomposition.sensory_precision,
-                    "dynamic_precision": self.decomposition.dynamic_precision,
-                },
+                node_data=ActionNode(
+                    id=f"hfe_eval_{self.action.id}",
+                    properties={
+                        "action_id": self.action.id,
+                        "action_intent": self.action.intent,
+                        "total_free_energy": self.free_energy,
+                        "expected_free_energy_g": self.expected_free_energy_g,
+                        "sensory_f0": self.decomposition.sensory_free_energy_f0,
+                        "dynamic_f1": self.decomposition.dynamic_free_energy_f1,
+                        "epistemic_gain": self.decomposition.epistemic_information_gain,
+                        "extrinsic_val": self.decomposition.extrinsic_goal_value,
+                        "sensory_precision": self.decomposition.sensory_precision,
+                        "dynamic_precision": self.decomposition.dynamic_precision,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

@@ -15,8 +15,9 @@ checks and branch identification.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from hbllm.hcir.graph import CognitiveGraph, HCIREdge, HCIRNode
@@ -59,11 +60,16 @@ def apply_event_to_graph(graph: CognitiveGraph, ev: GraphEvent) -> None:
         elif "node_id" in d and "changes" in d and graph.has_node(d["node_id"]):
             curr = graph.get_node(d["node_id"])
             if curr is not None:
+                changes: dict[str, Any] = {}
                 for k, v in d["changes"].items():
                     if k == "properties" and isinstance(v, dict):
-                        curr.properties.update(v)
-                    elif hasattr(curr, k):
-                        setattr(curr, k, v)
+                        merged = dict(curr.properties)
+                        merged.update(v)
+                        changes["properties"] = merged
+                    elif k in type(curr).model_fields:
+                        changes[k] = v
+                if changes:
+                    graph.upsert_node(curr.model_copy(update=changes))
     elif ev.event_type == EventType.NODE_REMOVED and "node_id" in d:
         graph.remove_node(d["node_id"])
     elif ev.event_type == EventType.EDGE_ADDED:
@@ -123,6 +129,7 @@ class SnapshotManager:
     def __init__(self, event_store: IEventStore) -> None:
         self._event_store = event_store
         self._snapshots: dict[int, Snapshot] = {}
+        self._publish_lock = threading.Lock()
         self._current_version = 0
         self._branches: dict[str, int] = {"main": 0}  # branch → latest version
 
@@ -133,6 +140,17 @@ class SnapshotManager:
     @property
     def branches(self) -> dict[str, int]:
         return dict(self._branches)
+
+    def _maybe_compact(self) -> None:
+        """Compact the event log when it is idle and over budget.
+
+        Auto-compaction no longer runs inside ``SQLiteEventStore.append``; the
+        snapshot manager is the non-transactional caller responsible for
+        keeping the log bounded for direct ``record_*`` paths.
+        """
+        maybe_compact = getattr(self._event_store, "maybe_compact", None)
+        if callable(maybe_compact):
+            maybe_compact()
 
     def record_node_added(self, node: HCIRNode, author: str = "system") -> None:
         """Record a node addition event."""
@@ -150,6 +168,7 @@ class SnapshotManager:
                 },
             )
         )
+        self._maybe_compact()
 
     def record_node_modified(
         self,
@@ -177,6 +196,7 @@ class SnapshotManager:
                 data=data,
             )
         )
+        self._maybe_compact()
 
     def record_node_removed(self, node_id: str, author: str = "system") -> None:
         """Record a node removal event."""
@@ -190,6 +210,7 @@ class SnapshotManager:
                 data={"node_id": node_id},
             )
         )
+        self._maybe_compact()
 
     def record_edge_added(self, edge: HCIREdge, author: str = "system") -> None:
         """Record an edge addition event."""
@@ -203,6 +224,7 @@ class SnapshotManager:
                 data={"edge_id": edge.id, "edge_data": edge.model_dump()},
             )
         )
+        self._maybe_compact()
 
     def record_edge_removed(self, edge_id: str, author: str = "system") -> None:
         """Record an edge removal event."""
@@ -216,6 +238,7 @@ class SnapshotManager:
                 data={"edge_id": edge_id},
             )
         )
+        self._maybe_compact()
 
     def record_kernel_event(
         self, event_type: EventType, data: dict, author: str = "kernel"
@@ -231,24 +254,39 @@ class SnapshotManager:
                 data=data,
             )
         )
+        self._maybe_compact()
 
-    def create_snapshot(self, graph: CognitiveGraph, branch: str = "main") -> Snapshot:
+    def create_snapshot(
+        self, graph: CognitiveGraph, branch: str = "main", *, publish: bool = True
+    ) -> Snapshot:
         """Create a snapshot bookmark at the current event log position."""
-        self._current_version += 1
         content_hash = self._hash_graph(graph)
         parent = self._branches.get(branch)
 
         snap = Snapshot(
-            version=self._current_version,
+            version=self._current_version + 1,
             sequence=self._event_store.latest_sequence(),
             content_hash=content_hash,
             timestamp=time.time(),
             branch=branch,
             parent_version=parent,
         )
-        self._snapshots[snap.version] = snap
-        self._branches[branch] = snap.version
+        if publish:
+            return self.publish_snapshot(snap)
         return snap
+
+    def publish_snapshot(self, snap: Snapshot) -> Snapshot:
+        """Advance the branch head after the event-store batch commits."""
+        with self._publish_lock:
+            published = replace(
+                snap,
+                version=self._current_version + 1,
+                parent_version=self._branches.get(snap.branch),
+            )
+            self._snapshots[published.version] = published
+            self._branches[published.branch] = published.version
+            self._current_version = published.version
+            return published
 
     def get_snapshot(self, version: int) -> Snapshot | None:
         return self._snapshots.get(version)

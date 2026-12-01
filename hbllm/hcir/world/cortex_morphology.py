@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 from scipy import ndimage
 
+from hbllm.hcir.nodes import EventNode, VisualConceptNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
@@ -73,16 +74,19 @@ class MorphologicalEntity:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"morph_entity_{self.entity_id}",
-                node_data={
-                    "entity_id": self.entity_id,
-                    "primitive_type": self.primitive_type.value,
-                    "feature_id": self.feature_id,
-                    "area": self.area,
-                    "bounding_box": self.bounding_box,
-                    "centroid": self.centroid,
-                    "holes_count": self.holes_count,
-                    "aspect_ratio": self.aspect_ratio,
-                },
+                node_data=VisualConceptNode(
+                    id=f"morph_entity_{self.entity_id}",
+                    properties={
+                        "entity_id": self.entity_id,
+                        "primitive_type": self.primitive_type.value,
+                        "feature_id": self.feature_id,
+                        "area": self.area,
+                        "bounding_box": self.bounding_box,
+                        "centroid": self.centroid,
+                        "holes_count": self.holes_count,
+                        "aspect_ratio": self.aspect_ratio,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 
@@ -324,10 +328,13 @@ class MorphologicalSaliencyEngine:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id="morphological_saliency_engine",
-                node_data={
-                    "faculty": "cortex_morphology",
-                    "status": "ACTIVE",
-                },
+                node_data=EventNode(
+                    id="morphological_saliency_engine",
+                    properties={
+                        "faculty": "cortex_morphology",
+                        "status": "ACTIVE",
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

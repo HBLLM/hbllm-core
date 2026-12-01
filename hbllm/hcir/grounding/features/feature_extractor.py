@@ -174,22 +174,32 @@ def _extract_grid_context(
     grid = meta.get("grid")
     if grid is None:
         return None, int(meta.get("bg_feature", 0) or 0), {}
-    rows = len(grid)
-    cols = len(grid[0]) if rows > 0 else 0
-    if rows <= 0 or cols <= 0:
-        return None, int(meta.get("bg_feature", 0) or 0), {}
-    counts: dict[int, int] = {}
-    for r in range(rows):
-        row = grid[r]
-        for c in range(cols):
-            val = int(row[c])
-            counts[val] = counts.get(val, 0) + 1
+    if hasattr(grid, "ndim") and hasattr(grid, "tolist"):
+        if grid.ndim != 2 or grid.size == 0:
+            return None, int(meta.get("bg_feature", 0) or 0), {}
+        import numpy as np
+
+        vals, cnts = np.unique(grid, return_counts=True)
+        counts = {int(v): int(c) for v, c in zip(vals.tolist(), cnts.tolist())}
+        grid_list = grid.tolist()
+    else:
+        rows = len(grid)
+        cols = len(grid[0]) if rows > 0 else 0
+        if rows <= 0 or cols <= 0:
+            return None, int(meta.get("bg_feature", 0) or 0), {}
+        counts = {}
+        for r in range(rows):
+            row = grid[r]
+            for c in range(cols):
+                val = int(row[c])
+                counts[val] = counts.get(val, 0) + 1
+        grid_list = grid
     bg_raw = meta.get("bg_feature")
     if bg_raw is None and counts:
         bg_val = max(counts, key=lambda k: counts[k])
     else:
         bg_val = int(bg_raw or 0)
-    return grid, bg_val, counts
+    return grid_list, bg_val, counts
 
 
 def _compute_entity_morphology_and_topology(

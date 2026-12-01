@@ -54,16 +54,19 @@ async def get_dynamic_system_prompt(
         from hbllm.serving.cognitive_registry import get_cognitive_registry
 
         registry = get_cognitive_registry()
-        sys_obj = registry.get_or_create(tenant_id or "default")
-        for ws in (sys_obj.tiered_workspace.persistent, sys_obj.tiered_workspace.brain):
-            for node in ws.graph.nodes_by_type(HCIRNodeType.GOAL):
-                desc = getattr(node, "description", "") or getattr(node, "goal_name", "")
-                if desc:
-                    goals.append(str(desc))
-            for node in ws.graph.nodes_by_type(HCIRNodeType.VALUE):
-                label = getattr(node, "value_name", "") or getattr(node, "description", "")
-                if label and label not in goals:
-                    goals.append(f"Value: {label}")
+
+        def collect_goals(sys_obj: Any) -> None:
+            for ws in (sys_obj.tiered_workspace.persistent, sys_obj.tiered_workspace.brain):
+                for node in ws.graph.nodes_by_type(HCIRNodeType.GOAL):
+                    desc = getattr(node, "description", "") or getattr(node, "goal_name", "")
+                    if desc:
+                        goals.append(str(desc))
+                for node in ws.graph.nodes_by_type(HCIRNodeType.VALUE):
+                    label = getattr(node, "value_name", "") or getattr(node, "description", "")
+                    if label and label not in goals:
+                        goals.append(f"Value: {label}")
+
+        await registry.run_on_tenant(tenant_id or "default", collect_goals)
     except Exception as exc:
         logger.debug("HCIR dynamic prompt inspection skipped: %s", exc)
 
@@ -116,23 +119,26 @@ async def get_chat_memories(
                 f"{t.get('role', 'user')}: {t.get('content', '')}" for t in turns
             )
 
-        sys_obj = registry.get_or_create(tenant_id or "default")
-        query_words = {w.lower() for w in (user_text or "").split() if len(w) > 2}
-        recalled_items: list[str] = []
-        for ws in (sys_obj.tiered_workspace.brain, sys_obj.tiered_workspace.persistent):
-            for node in ws.graph.all_nodes():
-                if len(recalled_items) >= 8:
-                    break
-                text_val = (
-                    getattr(node, "description", "")
-                    or getattr(node, "condition", "")
-                    or getattr(node, "name", "")
-                    or getattr(node, "content", "")
-                )
-                if not text_val:
-                    continue
-                if not query_words or any(w in str(text_val).lower() for w in query_words):
-                    recalled_items.append(str(text_val))
+        def recall(sys_obj: Any) -> list[str]:
+            query_words = {w.lower() for w in (user_text or "").split() if len(w) > 2}
+            recalled_items: list[str] = []
+            for ws in (sys_obj.tiered_workspace.brain, sys_obj.tiered_workspace.persistent):
+                for node in ws.graph.all_nodes():
+                    if len(recalled_items) >= 8:
+                        break
+                    text_val = (
+                        getattr(node, "description", "")
+                        or getattr(node, "condition", "")
+                        or getattr(node, "name", "")
+                        or getattr(node, "content", "")
+                    )
+                    if not text_val:
+                        continue
+                    if not query_words or any(w in str(text_val).lower() for w in query_words):
+                        recalled_items.append(str(text_val))
+            return recalled_items
+
+        recalled_items = await registry.run_on_tenant(tenant_id or "default", recall)
         if recalled_items:
             ctx.recalled_context = "\n".join(recalled_items)
     except Exception as exc:

@@ -140,13 +140,19 @@ class ThreeTierEntityTracker:
         tracklet_ref: TrackletRef,
         spatial_coords: tuple[float, ...] = (),
         max_distance: float | None = None,
+        excluded_candidate_ids: set[str] | None = None,
     ) -> EntityCandidateRef:
         """Associates a tracklet with the nearest spatial candidate or spawns a new one."""
         threshold = max_distance if max_distance is not None else self._spatial_distance_threshold
         with self._lock:
             # If already associated, return existing
             cand_id = self._tracklet_to_candidate.get(tracklet_ref.id)
-            if cand_id and cand_id in self._candidates:
+            if (
+                cand_id
+                and cand_id in self._candidates
+                and self._candidates[cand_id].is_active
+                and (not excluded_candidate_ids or cand_id not in excluded_candidate_ids)
+            ):
                 return self._candidates[cand_id].candidate_ref
 
             best_cand_id: str | None = None
@@ -156,6 +162,10 @@ class ThreeTierEntityTracker:
                 trk_state = self._tracklets.get(tracklet_ref.id)
                 trk_color = trk_state.metadata.get("color") if trk_state is not None else None
                 for cid, cand in self._candidates.items():
+                    if not cand.is_active:
+                        continue
+                    if excluded_candidate_ids and cid in excluded_candidate_ids:
+                        continue
                     cand_color = cand.properties.get("color")
                     if (
                         trk_color is not None
@@ -455,6 +465,87 @@ class ThreeTierEntityTracker:
     def get_active_candidates(self) -> list[CandidateEntityState]:
         with self._lock:
             return [cand for cand in self._candidates.values() if cand.is_active]
+
+    def deactivate_candidate(self, candidate_id: str) -> None:
+        """Mark a candidate and its associated tracklets inactive."""
+        with self._lock:
+            cand = self._candidates.get(candidate_id)
+            if cand is None:
+                return
+            cand.is_active = False
+            for tid in cand.associated_tracklet_ids:
+                trk = self._tracklets.get(tid)
+                if trk is not None:
+                    trk.is_active = False
+
+    def prune_inactive(
+        self,
+        *,
+        max_tracklets: int = 256,
+        max_tracklets_per_candidate: int = 4,
+    ) -> int:
+        """Drop ungrounded inactive candidates and excess historical tracklets.
+
+        Preserves all active candidates (retaining their most recent tracklets)
+        and grounded candidates so steady-state tracking memory stays bounded.
+        """
+        with self._lock:
+            if len(self._tracklets) <= max_tracklets:
+                return 0
+
+            removed = 0
+            inactive_cids = [
+                cid
+                for cid, cand in self._candidates.items()
+                if not cand.is_active and cand.grounded_entity_ref is None
+            ]
+            for cid in inactive_cids:
+                cand = self._candidates.pop(cid, None)
+                if cand is None:
+                    continue
+                for tid in cand.associated_tracklet_ids:
+                    if self._tracklet_to_candidate.get(tid) == cid:
+                        self._tracklet_to_candidate.pop(tid, None)
+                    if self._tracklets.pop(tid, None) is not None:
+                        removed += 1
+
+            for cid, cand in self._candidates.items():
+                if len(cand.associated_tracklet_ids) > max_tracklets_per_candidate:
+                    stale_tids = cand.associated_tracklet_ids[:-max_tracklets_per_candidate]
+                    cand.associated_tracklet_ids = cand.associated_tracklet_ids[
+                        -max_tracklets_per_candidate:
+                    ]
+                    for tid in stale_tids:
+                        if self._tracklet_to_candidate.get(tid) == cid:
+                            self._tracklet_to_candidate.pop(tid, None)
+                        if self._tracklets.pop(tid, None) is not None:
+                            removed += 1
+
+            # Drop orphaned tracklets pointing to missing candidates or unassociated old ones
+            orphan_tids = [
+                tid
+                for tid, cid in self._tracklet_to_candidate.items()
+                if cid not in self._candidates
+            ]
+            for tid in orphan_tids:
+                self._tracklet_to_candidate.pop(tid, None)
+                if self._tracklets.pop(tid, None) is not None:
+                    removed += 1
+
+            if len(self._tracklets) > max_tracklets:
+                unlinked = [
+                    (trk.last_update_time, tid)
+                    for tid, trk in self._tracklets.items()
+                    if tid not in self._tracklet_to_candidate or not trk.is_active
+                ]
+                unlinked.sort()
+                excess = len(self._tracklets) - max_tracklets
+                for _, tid in unlinked[:excess]:
+                    self._tracklet_to_candidate.pop(tid, None)
+                    if self._tracklets.pop(tid, None) is not None:
+                        removed += 1
+
+            return removed
 
     def get_audit_log(self) -> list[IdentityOperation]:
         with self._lock:

@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from hbllm.hcir.nodes import BeliefTransitionNode, EnvironmentStateNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 
@@ -102,13 +103,16 @@ class WorldStateSnapshot:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"world_state_{self.world_id}",
-                node_data={
-                    "world_id": self.world_id,
-                    "timestamp": self.timestamp,
-                    "state_hash": self.state_hash,
-                    "variables": serializable_vars,
-                    "entity_states": dict(self.entity_states),
-                },
+                node_data=EnvironmentStateNode(
+                    id=f"world_state_{self.world_id}",
+                    properties={
+                        "world_id": self.world_id,
+                        "timestamp": self.timestamp,
+                        "state_hash": self.state_hash,
+                        "variables": serializable_vars,
+                        "entity_states": dict(self.entity_states),
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 
@@ -350,14 +354,17 @@ class StateTransitionRecord:
             TransactionOperation(
                 op=TransactionOp.ADD_NODE,
                 node_id=self.transition_id,
-                node_data={
-                    "transition_id": self.transition_id,
-                    "pre_hash": self.pre_state.state_hash,
-                    "post_hash": self.post_state.state_hash,
-                    "action": self.action,
-                    "is_reversible": self.is_reversible,
-                    "timestamp": self.timestamp,
-                },
+                node_data=BeliefTransitionNode(
+                    id=self.transition_id,
+                    properties={
+                        "transition_id": self.transition_id,
+                        "pre_hash": self.pre_state.state_hash,
+                        "post_hash": self.post_state.state_hash,
+                        "action": self.action,
+                        "is_reversible": self.is_reversible,
+                        "timestamp": self.timestamp,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

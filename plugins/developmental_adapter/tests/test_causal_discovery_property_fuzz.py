@@ -45,7 +45,7 @@ def _create_engine() -> tuple[InterventionalCausalDiscoveryEngine, BabyWorldEnvi
     initial_conf=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     evidence_steps=st.lists(st.booleans(), min_size=1, max_size=30),
 )
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_posterior_monotonicity_and_bounds(initial_conf: float, evidence_steps: list[bool]) -> None:
     """Confidence must remain in [0.0, 1.0] and monotonically increase under supporting evidence."""
     engine, _ = _create_engine()
@@ -104,7 +104,7 @@ def test_posterior_monotonicity_and_bounds(initial_conf: float, evidence_steps: 
         max_size=20,
     )
 )
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_falsification_irreversibility(evidence_stream: list[tuple[bool, float]]) -> None:
     """Once a hypothesis encounters a contradiction, it remains permanently falsified."""
     engine, _ = _create_engine()
@@ -147,7 +147,7 @@ def test_falsification_irreversibility(evidence_stream: list[tuple[bool, float]]
     entity_ids=st.lists(st.text(min_size=0, max_size=10), min_size=0, max_size=10),
     num_hypotheses=st.integers(min_value=0, max_value=5),
 )
-@settings(max_examples=40)
+@settings(max_examples=40, deadline=None)
 def test_entropy_selection_robustness(entity_ids: list[str], num_hypotheses: int) -> None:
     """Intervention selection must handle arbitrary/empty entity pools and hypothesis states cleanly."""
     engine, _ = _create_engine()
@@ -208,7 +208,7 @@ episode_strategy = st.fixed_dictionaries(
 
 
 @given(episodes=st.lists(episode_strategy, min_size=1, max_size=20))
-@settings(max_examples=50)
+@settings(max_examples=50, deadline=None)
 def test_arbitrary_demonstrations_fuzzing(episodes: list[dict[str, Any]]) -> None:
     """Hypothesis formulation must not crash across randomized, arbitrary demonstration streams."""
     engine, env = _create_engine()

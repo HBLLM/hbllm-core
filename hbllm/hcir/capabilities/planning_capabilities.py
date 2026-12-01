@@ -66,8 +66,8 @@ def execute_planning_capability(
                         )
                     )
         else:
-            # Default general action candidates
-            default_intents = ["NAVIGATE", "INTERACT", "OBSERVE", "BRANCH"]
+            # Domain-neutral default action schemas
+            default_intents = ["OBSERVE", "EXECUTE", "QUERY", "BRANCH"]
             for intent in default_intents:
                 candidates.append(
                     ActionNode(
@@ -121,9 +121,9 @@ def execute_planning_capability(
                 is_valid = False
                 reasons.append("Insufficient energy for action execution")
 
-        if "collision" in params and params["collision"]:
+        if params.get("blocked") or params.get("collision"):
             is_valid = False
-            reasons.append("Trajectory intersects with impassable barrier")
+            reasons.append("Precondition blocked or unsafe transition")
 
         output = {
             "capability": cap_name,

@@ -177,7 +177,7 @@ class EpistemicCuriosityController:
         if not hasattr(workspace, "commit_operations"):
             return False
 
-        grant = self._grant or getattr(workspace, "_system_grant", None)
+        grant = self._grant or getattr(workspace, "system_grant", None)
         cid = f"web_concept_{concept.replace(' ', '_')}"
         cnode = ConceptNode(
             id=cid,

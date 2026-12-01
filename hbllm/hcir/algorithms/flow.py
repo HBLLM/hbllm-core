@@ -24,9 +24,7 @@ def edmonds_karp_max_flow(
     adj: dict[str, set[str]] = {}
 
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     for e in all_edges:
         sources = e.sources if hasattr(e, "sources") else e.get("sources", [])
@@ -69,8 +67,9 @@ def edmonds_karp_max_flow(
         path_flow = float("inf")
         curr = sink
         while curr != source:
-            prev = parent[curr]
-            assert prev is not None
+            prev = parent.get(curr)
+            if prev is None:
+                raise ValueError(f"Broken augmenting path: no parent for node {curr!r}")
             path_flow = min(
                 path_flow, capacity.get((prev, curr), 0.0) - flow.get((prev, curr), 0.0)
             )
@@ -78,8 +77,9 @@ def edmonds_karp_max_flow(
 
         curr = sink
         while curr != source:
-            prev = parent[curr]
-            assert prev is not None
+            prev = parent.get(curr)
+            if prev is None:
+                raise ValueError(f"Broken augmenting path: no parent for node {curr!r}")
             flow[(prev, curr)] = flow.get((prev, curr), 0.0) + path_flow
             flow[(curr, prev)] = flow.get((curr, prev), 0.0) - path_flow
             curr = prev
@@ -107,9 +107,7 @@ def min_st_cut(
 
     # Reachable from source in residual graph
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     capacity: dict[tuple[str, str], float] = {}
     adj: dict[str, set[str]] = {}
@@ -176,9 +174,7 @@ def max_flow_min_cut(
         default_capacity=default_capacity,
     )
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     cut_edges: list[tuple[str, str]] = []
     for e in all_edges:

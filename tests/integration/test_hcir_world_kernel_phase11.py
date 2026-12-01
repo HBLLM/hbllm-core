@@ -11,8 +11,6 @@ from hbllm.hcir.graph import ActionNode
 from hbllm.hcir.world.active_inference import ActiveInferenceEngine
 from hbllm.hcir.world.digital_twin import DigitalTwinRegistry
 from hbllm.hcir.world.prediction_promotion import PredictionPromotion
-from hbllm.hcir.world.prediction_receipt import WorldPredictionReceipt
-from hbllm.hcir.world.prediction_types import PredictionProvenance
 from hbllm.hcir.world.predictive_reality import PredictiveRealityModel
 from hbllm.hcir.world.surprise_engine import SurpriseEngine
 from hbllm.hcir.world.verification_gate import VerificationGate
@@ -58,7 +56,7 @@ class TestPhase11PredictiveWorldKernel:
         )
 
         assert ensemble_pred.calibrated_confidence > 0.0
-        assert "physics" in ensemble_pred.component_predictions
+        assert "symbolic_rules" in ensemble_pred.component_predictions
 
         surprise_engine = SurpriseEngine(surprise_threshold=0.15)
         # Expected temp 60.0 vs actual 88.5 -> high surprise
@@ -94,31 +92,14 @@ class TestPhase11PredictiveWorldKernel:
         gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
         promotion = PredictionPromotion(verification_gate=gate)
 
-        receipt = promotion.promote_prediction(
+        receipt = promotion.evaluate_and_promote(
             prediction_id="pred_cool_1",
             action_intent="engage_secondary_cooling",
-            confirmed_outcome="temperature_lowered",
-            confirmations=3,
+            observed_outcome="temperature_lowered",
             confidence=0.89,
         )
 
         assert receipt is not None
-        assert receipt.promotion_id == "promo_pred_cool_1"
-        assert len(promotion.all_promotions()) == 1
-
-    def test_replay_trace_determinism(self):
-        prov = PredictionProvenance(world_id="factory_edge_1", predictors_used=["physics", "snn"])
-        receipt = WorldPredictionReceipt(
-            receipt_id="rcpt_p11_01",
-            prediction_id="pred_101",
-            model_version="world-model-v1.0",
-            provenance=prov,
-            input_state_hash="a1b2c3d4e5f67890",
-            predicted_outcome="nominal",
-            actual_outcome="nominal",
-            calibrated_confidence=0.88,
-            surprise_score=0.02,
-        )
-
-        assert receipt.input_state_hash == "a1b2c3d4e5f67890"
-        assert receipt.calibrated_confidence == 0.88
+        assert receipt.promotion_id == "prom_pred_cool_1"
+        assert receipt.prediction_id == "pred_cool_1"
+        assert receipt.confirmed_outcome == "temperature_lowered"

@@ -11,11 +11,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from hbllm.hcir.world.spatial_containment import (
-    BaseSpatialContainmentEngine,
-    SpatialRelationFact,
-)
-
 from .blank_brain import BlankBrainSubstrate
 from .environment import BabyWorldEnvironment
 from .perception import DevelopmentalPerceptionAdapter
@@ -24,10 +19,119 @@ from .types import (
     BabyRelationType,
     BeliefTransitionType,
     SensoryObservation,
+    SpatialRelationFact,
     Vector2D,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class BaseSpatialContainmentEngine:
+    """Plugin-local containment & object-permanence invariance evaluator."""
+
+    def __init__(self) -> None:
+        self.interventions_count: int = 0
+        self.schemas: list[dict[str, Any]] = []
+
+    def detect_spatial_relations(
+        self,
+        percept_items: list[dict[str, Any]],
+        *,
+        near_threshold: float = 0.5,
+        inside_relation: Any = BabyRelationType.INSIDE,
+        near_relation: Any = BabyRelationType.NEAR,
+    ) -> list[SpatialRelationFact]:
+        relations: list[SpatialRelationFact] = []
+        for i, a in enumerate(percept_items):
+            ax, ay = a.get("spatial_coordinates", (0.0, 0.0))
+            a_ext = a.get("size_extent") or (0.2, 0.2)
+            ar = float(min(a_ext)) * 0.5
+            for j, b in enumerate(percept_items):
+                if i == j:
+                    continue
+                bx, by = b.get("spatial_coordinates", (0.0, 0.0))
+                b_ext = b.get("size_extent") or (0.2, 0.2)
+                br = float(min(b_ext)) * 0.5
+                dist = ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
+                if br > ar and dist <= max(0.05, br - ar * 0.5):
+                    relations.append(
+                        SpatialRelationFact(
+                            subject_id=str(a.get("percept_id", i)),
+                            relation=inside_relation,
+                            object_id=str(b.get("percept_id", j)),
+                            confidence=0.95,
+                        )
+                    )
+                elif dist <= near_threshold:
+                    relations.append(
+                        SpatialRelationFact(
+                            subject_id=str(a.get("percept_id", i)),
+                            relation=near_relation,
+                            object_id=str(b.get("percept_id", j)),
+                            confidence=max(0.1, 1.0 - dist / max(near_threshold, 1e-6)),
+                        )
+                    )
+        return relations
+
+    def evaluate_containment_transport_invariance(
+        self,
+        *,
+        container_moved: bool,
+        container_disp: float,
+        inside_disp: float,
+        outside_disp: float,
+    ) -> tuple[bool, dict[str, Any]]:
+        confirmed = bool(
+            container_moved
+            and container_disp > 1e-3
+            and abs(inside_disp - container_disp) <= 0.15
+            and outside_disp <= 0.05
+        )
+        schema = {
+            "schema": "containment_transport",
+            "invariant": "SYNCHRONOUS_TRANSPORT" if confirmed else "NONE",
+            "confirmed": confirmed,
+            "container_disp": container_disp,
+            "inside_disp": inside_disp,
+            "contained_displacement": inside_disp,
+            "outside_disp": outside_disp,
+            "outside_displacement": outside_disp,
+        }
+        return confirmed, schema
+
+    def evaluate_object_permanence(
+        self,
+        *,
+        predicted_pos: tuple[float, float],
+        actual_pos: tuple[float, float],
+        tolerance: float = 0.5,
+    ) -> dict[str, Any]:
+        dx = float(predicted_pos[0]) - float(actual_pos[0])
+        dy = float(predicted_pos[1]) - float(actual_pos[1])
+        error = (dx**2 + dy**2) ** 0.5
+        preserved = error <= tolerance
+        return {
+            "preserved": preserved,
+            "permanence_preserved": preserved,
+            "prediction_error": error,
+            "predicted_pos": predicted_pos,
+            "actual_pos": actual_pos,
+        }
+
+    def record_spatial_schema(
+        self,
+        schema: dict[str, Any],
+        *,
+        container_id: str,
+        target_store: Any = None,
+        step_index: int = 0,
+    ) -> None:
+        entry = {"container_id": container_id, "step_index": step_index, **schema}
+        self.schemas.append(entry)
+        if isinstance(target_store, dict):
+            target_store[container_id] = entry
+        elif isinstance(target_store, list):
+            target_store.append(entry)
 
 
 class SpatialContainmentEngine(BaseSpatialContainmentEngine):

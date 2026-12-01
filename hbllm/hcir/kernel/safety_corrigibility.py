@@ -25,6 +25,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from hbllm.hcir.grounding.contracts.enums import DecisionOutcome
+from hbllm.hcir.nodes import EventNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
 if TYPE_CHECKING:
@@ -62,15 +63,18 @@ class ActionDeferralRequest:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"action_deferral_{self.timestamp}_{self.action_id}",
-                node_data={
-                    "action_id": str(self.action_id),
-                    "action_type": self.action_type,
-                    "expected_value": self.expected_value,
-                    "epistemic_variance": self.epistemic_variance,
-                    "deferral_reason": self.deferral_reason.value,
-                    "outcome": self.outcome.value,
-                    "requires_human_approval": self.requires_human_approval,
-                },
+                node_data=EventNode(
+                    id=f"action_deferral_{self.timestamp}_{self.action_id}",
+                    properties={
+                        "action_id": str(self.action_id),
+                        "action_type": self.action_type,
+                        "expected_value": self.expected_value,
+                        "epistemic_variance": self.epistemic_variance,
+                        "deferral_reason": self.deferral_reason.value,
+                        "outcome": self.outcome.value,
+                        "requires_human_approval": self.requires_human_approval,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

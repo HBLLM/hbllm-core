@@ -192,9 +192,13 @@ class AbductionOperator:
                     ),
                 ),
             )
+            hyp = hyp.model_copy(
+                update={
+                    "plausibility": min(1.0, candidate.composite_score),
+                    "novelty": 0.5,
+                }
+            )
             hyp.uncertainty.confidence = candidate.composite_score
-            hyp.plausibility = min(1.0, candidate.composite_score)
-            hyp.novelty = 0.5
 
             proposed_ops.append(
                 TransactionOperation(

@@ -1,18 +1,20 @@
 # docker-compose.prod.yml — Production Overrides
 #
+# Requires Docker Compose 2.24.4 or newer for volume replacement.
 # Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # This overlay adds:
-#   - Multi-replica hbllm-core behind Nginx load balancer
+#   - Single SQLite writer behind Nginx load balancer
 #   - Resource limits
 #   - Redis bus backend for horizontal scaling
 #   - Nginx reverse proxy with load balancing
 
 services:
   hbllm-core:
-    volumes: []  # Override: don't mount source in production
+    volumes: !override
+      - tenant-data:/app/data
     deploy:
-      replicas: 2
+      replicas: 1
       resources:
         limits:
           cpus: "2.0"
@@ -22,13 +24,14 @@ services:
           memory: 1G
     environment:
       - HBLLM_ENV=production
+      - HBLLM_TENANT_MEMORY_DIR=/app/data/tenants
       - HBLLM_JWT_SECRET=${HBLLM_JWT_SECRET:?HBLLM_JWT_SECRET must be set}
       - HBLLM_BUS_BACKEND=redis
       - HBLLM_REDIS_URL=redis://redis:6379/0
       - HBLLM_DATABASE_URL=postgresql://hbllm:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/hbllm_brain
       - HBLLM_LOG_LEVEL=INFO
       - HBLLM_SECRET_BACKEND=env
-    ports: []  # Override: don't expose directly, use nginx
+    ports: !reset []
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health/live"]
       interval: 15s
@@ -59,3 +62,6 @@ services:
         limits:
           cpus: "0.5"
           memory: 512M
+
+volumes:
+  tenant-data:

@@ -173,7 +173,7 @@ class WorldKernel:
         time_horizon_ms: int = 3600000,
         confidence: float = 0.82,
         author: str = "world_kernel",
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
     ) -> PredictionNode:
         """Forward state transition: state + action -> predicted_outcome."""
         self.sync_from_workspace()
@@ -211,7 +211,7 @@ class WorldKernel:
             lifecycle=NodeLifecycle.ACTIVE,
             uncertainty=UncertaintyVector(confidence=ensemble_pred.calibrated_confidence),
             provenance=Provenance(created_by=author),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["prediction", "world_kernel", action.intent],
             properties={"predicted_state": ensemble_pred.predicted_state},
         )

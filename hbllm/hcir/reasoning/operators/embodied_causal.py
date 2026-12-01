@@ -27,7 +27,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any
 
 from hbllm.hcir.graph import (
     ActionNode,
@@ -96,6 +96,12 @@ def parse_condition(cond: str) -> tuple[str, list[str]]:
     return pred, args
 
 
+# Module-level predicate extension registry: plugins register domain predicates
+# before operator construction; each operator instance snapshots the registry so
+# later registrations cannot leak into live instances.
+_predicate_registry: dict[str, PredicateHandler] = {}
+
+
 class EmbodiedCausalOperator:
     """Domain-agnostic causal goal resolution and precondition backward-chaining operator.
 
@@ -105,22 +111,20 @@ class EmbodiedCausalOperator:
     Supports custom domain predicates via the open Predicate Extension Registry.
     """
 
-    _custom_predicates: ClassVar[dict[str, PredicateHandler]] = {}
-
     @classmethod
     def register_predicate(cls, name: str, handler: PredicateHandler) -> None:
         """Register a domain-specific predicate evaluator (e.g. from environment plugins)."""
-        cls._custom_predicates[name] = handler
+        _predicate_registry[name] = handler
 
     @classmethod
     def unregister_predicate(cls, name: str) -> None:
         """Unregister a domain-specific predicate evaluator."""
-        cls._custom_predicates.pop(name, None)
+        _predicate_registry.pop(name, None)
 
     @classmethod
     def clear_registered_predicates(cls) -> None:
         """Clear all registered custom predicates."""
-        cls._custom_predicates.clear()
+        _predicate_registry.clear()
 
     def __init__(
         self,
@@ -132,6 +136,7 @@ class EmbodiedCausalOperator:
         self.default_reach_distance = default_reach_distance
         self.max_recursion_depth = max_recursion_depth
         self.instance_predicates: dict[str, PredicateHandler] = custom_predicates or {}
+        self._custom_predicates: dict[str, PredicateHandler] = _predicate_registry
         self.enable_counterfactual_simulation = enable_counterfactual_simulation
 
     @property

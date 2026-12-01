@@ -23,6 +23,7 @@ class CommitGrant:
     grant_id: str  # secrets.token_hex(16), issued only by the registry
     holder: str  # stage/subsystem name, for audit
     tiers: frozenset[WorkspaceTier]
+    system_scope: bool = False  # authorizes writes to SYSTEM-security nodes/edges
 
 
 @dataclass
@@ -31,11 +32,18 @@ class CommitAuthorityRegistry:
 
     _grants: dict[str, CommitGrant] = field(default_factory=dict)
 
-    def issue(self, holder: str, tiers: Iterable[WorkspaceTier]) -> CommitGrant:
+    def issue(
+        self,
+        holder: str,
+        tiers: Iterable[WorkspaceTier],
+        *,
+        system_scope: bool = False,
+    ) -> CommitGrant:
         grant = CommitGrant(
             grant_id=secrets.token_hex(16),
             holder=holder,
             tiers=frozenset(tiers),
+            system_scope=system_scope,
         )
         self._grants[grant.grant_id] = grant
         return grant
@@ -51,3 +59,10 @@ class CommitAuthorityRegistry:
             return False
         grant = self._grants.get(grant_id)
         return grant is not None and tier in grant.tiers
+
+    def authorizes_system(self, grant_id: str | None) -> bool:
+        """Whether a live grant carries explicit system-scope authority."""
+        if grant_id is None:
+            return False
+        grant = self._grants.get(grant_id)
+        return grant is not None and grant.system_scope

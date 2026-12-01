@@ -64,7 +64,7 @@ class NodeAdapter(ICognitiveNodeABI):
     def node_type(self) -> str:
         return self._node_info.node_type
 
-    def export_capabilities(self, tenant_id: str = "default") -> list[CapabilityNode]:
+    def export_capabilities(self, tenant_id: str | None = None) -> list[CapabilityNode]:
         """Export the node's capabilities as HCIR CapabilityNodes.
 
         Each capability declared by the original node becomes a
@@ -80,7 +80,7 @@ class NodeAdapter(ICognitiveNodeABI):
                     created_by=self.node_id,
                     engine="node_adapter",
                 ),
-                scope=Scope(tenant_id=tenant_id),
+                scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
                 tags=["adapter", "legacy_node", self.node_id],
             )
             cap_nodes.append(cap_node)
@@ -89,7 +89,7 @@ class NodeAdapter(ICognitiveNodeABI):
     def message_to_event_node(
         self,
         message: Any,
-        tenant_id: str = "default",
+        tenant_id: str | None = None,
     ) -> EventNode:
         """Convert an incoming Message to an HCIR EventNode.
 
@@ -108,7 +108,7 @@ class NodeAdapter(ICognitiveNodeABI):
             provenance=Provenance(
                 created_by=getattr(message, "source_node_id", "unknown"),
             ),
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["message", "adapter"],
         )
 

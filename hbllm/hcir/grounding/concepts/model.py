@@ -330,6 +330,7 @@ class GroundedConcept:
 
     def to_transaction_operations(self) -> list[Any]:
         """Propose atomic HCIR transactions persisting compositional structure and edges."""
+        from hbllm.hcir.nodes import GroundedConceptNode
         from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
         ops: list[TransactionOperation] = []
@@ -339,14 +340,17 @@ class GroundedConcept:
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"concept_{cid}",
-                node_data={
-                    "concept_id": cid,
-                    "lifecycle": self.lifecycle_state.value,
-                    "is_composite": self.is_composite,
-                    "parts": dict(self.parts),
-                    "role_bindings": dict(self.role_bindings),
-                    "higher_order_relations": list(self.higher_order_relations),
-                },
+                node_data=GroundedConceptNode(
+                    id=f"concept_{cid}",
+                    properties={
+                        "concept_id": cid,
+                        "lifecycle": self.lifecycle_state.value,
+                        "is_composite": self.is_composite,
+                        "parts": dict(self.parts),
+                        "role_bindings": dict(self.role_bindings),
+                        "higher_order_relations": list(self.higher_order_relations),
+                    },
+                ).model_dump(mode="json"),
             )
         )
 

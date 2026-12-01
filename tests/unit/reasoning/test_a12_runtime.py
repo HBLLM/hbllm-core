@@ -18,6 +18,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from pydantic import ValidationError
 
 from hbllm.hcir.graph import (
     BeliefNode,
@@ -57,9 +58,7 @@ from hbllm.hcir.types import UncertaintyVector
 
 def _make_belief(claim: str, confidence: float = 0.8) -> BeliefNode:
     """Create a BeliefNode with specified confidence."""
-    node = BeliefNode(claim=claim)
-    node.uncertainty = UncertaintyVector(confidence=confidence)
-    return node
+    return BeliefNode(claim=claim, uncertainty=UncertaintyVector(confidence=confidence))
 
 
 def _make_fact(claim: str) -> FactNode:
@@ -211,8 +210,9 @@ class TestFrozenGraphView:
         assert retrieved is not None
         assert retrieved.id == belief.id
 
-        # Mutating the retrieved node should NOT affect the view
-        retrieved.claim = "MUTATED"
+        # Mutating the retrieved node is rejected (frozen) and cannot affect the view
+        with pytest.raises(ValidationError):
+            retrieved.claim = "MUTATED"
         original = view.get_node(belief.id)
         assert original is not None
         assert original.claim == "test claim"  # Unchanged

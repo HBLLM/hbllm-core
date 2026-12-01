@@ -236,7 +236,7 @@ class TestGroundedLanguageBinding:
         # Verify EXECUTE instruction targets e_block_1
         exec_inst = next(i for i in stream.instructions if i.opcode == Opcode.EXECUTE)
         assert exec_inst.params["target_entity_id"] == "e_block_1"
-        assert exec_inst.params["capability"] == "motor_push"
+        assert exec_inst.params["capability"] == "motor.push"
 
     def test_compiler_ast_resolver_unseen_noun_triggers_active_inquiry(self) -> None:
         """Verify compiler generates UnresolvedRef and emits REQUEST_EVIDENCE for unseen nouns."""
@@ -271,7 +271,13 @@ class TestGroundedLanguageBinding:
 
         wait_inst = stream.instructions[1]
         assert wait_inst.opcode == Opcode.WAIT
-        assert "evidence_resolved:" in wait_inst.params["condition"]
+        # WAIT unifies against the concept/entity node that grounding commits
+        # for the unseen noun (by id, placeholder id, or concept_name).
+        pattern = wait_inst.params["pattern"]
+        assert "any_of" in pattern
+        pats = [n["nodes"][0] for n in pattern["any_of"]]
+        assert any(p.get("id") == "mystery cylinder" for p in pats)
+        assert any(p.get("attributes", {}).get("concept_name") == "mystery cylinder" for p in pats)
 
     def test_interpret_dialogue_structured_output(self) -> None:
         """Verify interpret_dialogue returns structured DialogueInterpretationResult."""

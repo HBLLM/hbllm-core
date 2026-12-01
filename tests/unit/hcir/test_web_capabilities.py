@@ -186,7 +186,8 @@ class TestWebCapabilityExecutor:
 
         executor = WebCapabilityExecutor(default_capability="web.search")
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("hbllm.hcir.capabilities.web_capabilities._SAFE_OPENER") as mock_opener:
+            mock_opener.open.return_value = mock_resp
             res = await executor.execute({"query": "quantum computing", "auto_ingest": False})
 
         assert res["ok"] is True
@@ -215,7 +216,8 @@ class TestWebCapabilityExecutor:
 
         executor = WebCapabilityExecutor(default_capability="web.fetch")
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("hbllm.hcir.capabilities.web_capabilities._SAFE_OPENER") as mock_opener:
+            mock_opener.open.return_value = mock_resp
             res = await executor.execute(
                 {
                     "url": "https://en.wikipedia.org/wiki/Photosynthesis",
@@ -252,7 +254,8 @@ class TestWebCapabilityExecutor:
         mock_resp.headers.get_content_charset.return_value = "utf-8"
         mock_resp.__enter__.return_value = mock_resp
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("hbllm.hcir.capabilities.web_capabilities._SAFE_OPENER") as mock_opener:
+            mock_opener.open.return_value = mock_resp
             res = await executor.execute(
                 {
                     "url": "https://example.org/science",
@@ -367,7 +370,8 @@ class TestWebCapabilitiesDialogue:
         mock_resp.read.return_value = json.dumps(mock_payload).encode("utf-8")
         mock_resp.__enter__.return_value = mock_resp
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("hbllm.hcir.capabilities.web_capabilities._SAFE_OPENER") as mock_opener:
+            mock_opener.open.return_value = mock_resp
             res = sys.process_dialogue("search the web for quantum computing")
 
         assert res.is_success is True
@@ -393,7 +397,8 @@ class TestWebCapabilitiesDialogue:
         mock_resp.headers.get_content_charset.return_value = "utf-8"
         mock_resp.__enter__.return_value = mock_resp
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("hbllm.hcir.capabilities.web_capabilities._SAFE_OPENER") as mock_opener:
+            mock_opener.open.return_value = mock_resp
             res = sys.process_dialogue("fetch https://en.wikipedia.org/wiki/Quantum_teleportation")
 
         assert res.is_success is True

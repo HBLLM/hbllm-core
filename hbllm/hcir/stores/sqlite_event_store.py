@@ -22,8 +22,10 @@ Schema::
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -128,6 +130,42 @@ def _compute_event_hash(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _compute_event_hash_legacy(
+    sequence: int,
+    event_type: str,
+    data_json: str,
+    previous_hash: str,
+) -> str:
+    """Pre-envelope chain hash used by early ``sha256-v0`` databases."""
+    payload = f"{sequence}:{event_type}:{data_json}:{previous_hash}"
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _compute_event_hmac(
+    key: bytes,
+    sequence: int,
+    event_type: str,
+    data_json: str,
+    previous_hash: str,
+    *,
+    author: str = "",
+    tenant_id: str = "default",
+    timestamp: float = 0.0,
+) -> str:
+    """HMAC-SHA256 variant of the chain hash (``hmac-v1`` scheme)."""
+    ts_repr = repr(float(timestamp))
+    payload = f"{sequence}:{event_type}:{author}:{tenant_id}:{ts_repr}:{data_json}:{previous_hash}"
+    return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+
+
+_CREATE_META_TABLE = """
+CREATE TABLE IF NOT EXISTS hcir_meta (
+    key             TEXT    PRIMARY KEY,
+    value           TEXT    NOT NULL
+);
+"""
+
+
 class SQLiteEventStore(IEventStore):
     """Persistent event store with hash-chained integrity.
 
@@ -157,6 +195,7 @@ class SQLiteEventStore(IEventStore):
         *,
         synchronous_full: bool = False,
         tenant_id: str | None = None,
+        verify_on_open: bool = True,
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,6 +214,11 @@ class SQLiteEventStore(IEventStore):
         self._batch_depth: int = 0
         self._batch_saved_state: tuple[str, int, int] | None = None
         self._initialize()
+        if verify_on_open and not self.verify_chain_integrity():
+            self._conn.close()
+            raise RuntimeError(
+                f"Event-chain integrity check failed for {self._db_path}; refusing to open"
+            )
 
     def _initialize(self) -> None:
         """Create all tables and indexes."""
@@ -184,6 +228,7 @@ class SQLiteEventStore(IEventStore):
             + _CREATE_SNAPSHOTS_TABLE
             + _CREATE_NODES_INDEX
             + _CREATE_EDGES_INDEX
+            + _CREATE_META_TABLE
         )
         self._conn.commit()
         # Recover last hash, sequence, and count
@@ -196,6 +241,59 @@ class SQLiteEventStore(IEventStore):
         self._event_count = int(
             self._conn.execute("SELECT COUNT(*) FROM hcir_events").fetchone()[0]
         )
+        # Chain integrity scheme: existing DBs without a scheme stay on the
+        # legacy unkeyed sha256-v0; new DBs opt into hmac-v1 when
+        # HBLLM_EVENT_CHAIN_KEY is provisioned.
+        meta = self._conn.execute(
+            "SELECT value FROM hcir_meta WHERE key = 'chain_scheme'"
+        ).fetchone()
+        if meta is not None:
+            self._chain_scheme = str(meta["value"])
+        else:
+            key = os.environ.get("HBLLM_EVENT_CHAIN_KEY", "")
+            self._chain_scheme = "hmac-v1" if (self._event_count == 0 and key) else "sha256-v0"
+            self._conn.execute(
+                "INSERT OR REPLACE INTO hcir_meta (key, value) VALUES ('chain_scheme', ?)",
+                (self._chain_scheme,),
+            )
+            self._conn.commit()
+        self._chain_key = (
+            os.environ.get("HBLLM_EVENT_CHAIN_KEY", "").encode()
+            if self._chain_scheme == "hmac-v1"
+            else b""
+        )
+
+    def _hash_event(
+        self,
+        sequence: int,
+        event_type: str,
+        data_json: str,
+        previous_hash: str,
+        *,
+        author: str = "",
+        tenant_id: str = "default",
+        timestamp: float = 0.0,
+    ) -> str:
+        if self._chain_scheme == "hmac-v1":
+            return _compute_event_hmac(
+                self._chain_key,
+                sequence,
+                event_type,
+                data_json,
+                previous_hash,
+                author=author,
+                tenant_id=tenant_id,
+                timestamp=timestamp,
+            )
+        return _compute_event_hash(
+            sequence,
+            event_type,
+            data_json,
+            previous_hash,
+            author=author,
+            tenant_id=tenant_id,
+            timestamp=timestamp,
+        )
 
     # ── IEventStore interface ────────────────────────────────────────
 
@@ -207,28 +305,24 @@ class SQLiteEventStore(IEventStore):
         self._batch_depth += 1
         try:
             yield
-        except Exception:
+            if self._batch_depth == 1:
+                self._conn.commit()
+                self._batch_saved_state = None
+        except BaseException:
             if self._batch_depth == 1:
                 self._conn.rollback()
                 if self._batch_saved_state is not None:
                     self._last_hash, self._sequence, self._event_count = self._batch_saved_state
                 self._batch_saved_state = None
             raise
-        else:
-            if self._batch_depth == 1:
-                self._conn.commit()
-                self._batch_saved_state = None
         finally:
             self._batch_depth -= 1
-            if self._batch_depth == 0 and self._max_events is not None:
-                if self.event_count > self._max_events:
-                    self.compact(max_events=self._max_events)
 
     def append(self, event: GraphEvent) -> None:
         """Append an event with full-envelope hash chaining."""
         data_json = json.dumps(event.data, default=str)
         tenant_id = str(event.data.get("tenant_id") or self._tenant_id or "default")
-        content_hash = _compute_event_hash(
+        content_hash = self._hash_event(
             event.sequence,
             str(event.event_type),
             data_json,
@@ -260,12 +354,24 @@ class SQLiteEventStore(IEventStore):
             self._conn.commit()
         self._last_hash = content_hash
         self._sequence = max(self._sequence, event.sequence)
-        if (
-            self._batch_depth == 0
-            and self._max_events is not None
-            and self.event_count > self._max_events
-        ):
-            self.compact(max_events=self._max_events)
+
+    def maybe_compact(self) -> bool:
+        """Compact the event log when idle and over ``max_events``.
+
+        The SQLite commit inside :meth:`batch` is the single durable commit
+        point; compaction runs only after that commit completes.  Called by
+        the TransactionManager after a successful commit, and by hygiene
+        callers that previously relied on automatic compaction.
+
+        Returns True when a compaction ran.  Raises on failure — callers
+        decide how to handle it (a committed transaction stays committed).
+        """
+        if self._batch_depth != 0:
+            return False
+        if self._max_events is None or self.event_count <= self._max_events:
+            return False
+        self.compact(max_events=self._max_events)
+        return True
 
     def compact(
         self,
@@ -313,7 +419,7 @@ class SQLiteEventStore(IEventStore):
         ckpt_json = json.dumps(ckpt_data, default=str)
         now = time.time()
         ckpt_tenant = str(self._tenant_id or rows[cut - 1]["tenant_id"] or "default")
-        ckpt_hash = _compute_event_hash(
+        ckpt_hash = self._hash_event(
             anchor_seq,
             str(EventType.SNAPSHOT_CREATED),
             ckpt_json,
@@ -336,7 +442,7 @@ class SQLiteEventStore(IEventStore):
         ]
         prev_hash = ckpt_hash
         for r in suffix_rows:
-            row_hash = _compute_event_hash(
+            row_hash = self._hash_event(
                 r["sequence"],
                 str(r["event_type"]),
                 r["data_json"],
@@ -537,7 +643,7 @@ class SQLiteEventStore(IEventStore):
         )
         prev_hash: str | None = None
         for idx, row in enumerate(cursor):
-            expected = _compute_event_hash(
+            expected = self._hash_event(
                 row["sequence"],
                 str(row["event_type"]),
                 row["data_json"],
@@ -546,7 +652,19 @@ class SQLiteEventStore(IEventStore):
                 tenant_id=row["tenant_id"],
                 timestamp=row["timestamp"],
             )
-            if expected != row["content_hash"]:
+            stored = row["content_hash"]
+            if expected != stored and self._chain_scheme == "sha256-v0":
+                # Early v0 databases predate the author/tenant/timestamp
+                # envelope and may also store truncated digests.
+                legacy = _compute_event_hash_legacy(
+                    row["sequence"],
+                    str(row["event_type"]),
+                    row["data_json"],
+                    row["previous_hash"],
+                )
+                if legacy == stored or legacy.startswith(stored) or expected.startswith(stored):
+                    expected = stored
+            if expected != stored:
                 logger.error(
                     "Hash chain broken at sequence %d: expected %s, got %s",
                     row["sequence"],
@@ -564,7 +682,10 @@ class SQLiteEventStore(IEventStore):
                         )
                         return False
                     anchor = ckpt.get("pre_compaction_hash", "")
-                    if row["previous_hash"] != anchor:
+                    prev = row["previous_hash"]
+                    # Early v0 checkpoints recorded the anchor in the payload
+                    # but left previous_hash empty.
+                    if prev != anchor and not (self._chain_scheme == "sha256-v0" and prev == ""):
                         logger.error("Compaction anchor mismatch at sequence %d", row["sequence"])
                         return False
                 elif row["previous_hash"] != "":

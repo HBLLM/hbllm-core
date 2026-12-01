@@ -8,9 +8,7 @@ from typing import Any
 def minimum_spanning_tree(graph: Any, weight_attr: str = "weight") -> tuple[list[Any], float]:
     """Compute Minimum Spanning Tree using Kruskal's algorithm."""
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
 
     # Sort edges by weight
@@ -71,13 +69,11 @@ def transitive_reduction(graph: Any) -> set[tuple[str, str]]:
     elif hasattr(graph, "all_node_ids"):
         all_nodes = list(graph.all_node_ids())
     else:
-        all_nodes = list(getattr(graph, "_nodes", {}).keys())
+        all_nodes = list(graph.nodes.keys())
 
     adj: dict[str, set[str]] = {n: set() for n in all_nodes}
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     for e in all_edges:
         sources = e.sources if hasattr(e, "sources") else e.get("sources", [])
@@ -117,13 +113,11 @@ def transitive_closure(graph: Any) -> set[tuple[str, str]]:
     elif hasattr(graph, "all_node_ids"):
         all_nodes = list(graph.all_node_ids())
     else:
-        all_nodes = list(getattr(graph, "_nodes", {}).keys())
+        all_nodes = list(graph.nodes.keys())
 
     adj: dict[str, set[str]] = {n: set() for n in all_nodes}
     all_edges = (
-        list(graph.all_edges())
-        if hasattr(graph, "all_edges")
-        else list(getattr(graph, "_edges", {}).values())
+        list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
     for e in all_edges:
         sources = e.sources if hasattr(e, "sources") else e.get("sources", [])

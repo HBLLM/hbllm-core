@@ -7,7 +7,6 @@ Verifies:
 3. Schema bifurcation into latent-conditioned branches (L=true and L=false).
 4. Pearl Level 3 counterfactual queries evaluated over hypothetical unobserved latent states.
 5. Export to formal CausalPredicates and atomic TransactionOperations.
-6. AutonomousEpistemicEngine integration for latent counterfactual queries.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from hbllm.hcir.grounding.causal.schema import LatentCausalVariable, SchemaInduc
 from hbllm.hcir.grounding.contracts.enums import CausalStatus
 from hbllm.hcir.grounding.contracts.references import GroundedRef
 from hbllm.hcir.transactions import TransactionOp
-from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
 
 
 def _make_dummy_event(event_type: EventType, post_state: dict) -> EventCandidate:
@@ -167,33 +165,4 @@ def test_latent_variable_causal_predicate_and_transaction_export() -> None:
     assert len(ops) == 1
     assert ops[0].op == TransactionOp.UPSERT_NODE
     assert ops[0].node_id == "latent_var_latent_alpha_01"
-    assert ops[0].node_data["confidence"] == 0.9
-
-
-def test_autonomous_epistemic_engine_latent_counterfactual_interface() -> None:
-    """Validate AutonomousEpistemicEngine evaluates latent counterfactual queries."""
-    engine = AutonomousEpistemicEngine()
-
-    eff_open = {"event_type": "STATE_TRANSFORMED", "post_state": {"gate": "open"}}
-    eff_closed = {"event_type": "NO_OP", "post_state": {"gate": "closed"}}
-
-    engine.schema_inducer.propose_latent_variable(
-        action_type="KEY_USE",
-        target_role="GATE",
-        precondition={"has_key": True},
-        divergent_effects=[eff_open, eff_closed],
-    )
-
-    cf_open = engine.query_latent_counterfactual(
-        action_type="KEY_USE",
-        target_role="GATE",
-        hypothetical_latent_state=True,
-    )
-    assert cf_open == eff_open
-
-    cf_closed = engine.query_latent_counterfactual(
-        action_type="KEY_USE",
-        target_role="GATE",
-        hypothetical_latent_state=False,
-    )
-    assert cf_closed == eff_closed
+    assert ops[0].node_data["properties"]["confidence"] == 0.9

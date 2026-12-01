@@ -51,11 +51,9 @@ class SyscallAllowlist:
     """Enforces Layer-0 hardware/sandboxed boundaries on `Opcode.EXECUTE`."""
 
     ALLOWED_PREFIXES: tuple[str, ...] = tuple(
-        "motor. sensor. math. tool.sandboxed. web.sandboxed. memory. world. fs. web. knowledge.".split()
+        "motor. sensor. math. tool.sandboxed. web.sandboxed. memory. world.".split()
     )
-    ALLOWED_EXACT: frozenset[str] = frozenset(
-        "code.python_ast git.status shell.exec execution.sandbox_run routing.resolve_route".split()
-    )
+    ALLOWED_EXACT: frozenset[str] = frozenset()
     DEPRECATED_PREFIXES: tuple[str, ...] = tuple(
         "planning. reasoning. learning. simulation. spatial. motor_".split()
     )
@@ -128,7 +126,7 @@ async def sys_assert(
     """ASSERT: inject a node or edge into the workspace."""
     node_data, edge_data = ins.params.get("node_data"), ins.params.get("edge_data")
     author = str(ins.params.get("author", "interpreter"))
-    eff_tenant = getattr(workspace, "tenant_id", None) or "default"
+    eff_tenant = workspace.tenant_id
     if node_data:
         node_id = node_data.get("id")
         op = (
@@ -172,7 +170,7 @@ async def sys_retract(
         ops.append(TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=edge_id))
     if not ops:
         return {"error": "RETRACT requires 'node_id' or 'edge_id'"}
-    eff_tenant = getattr(workspace, "tenant_id", None) or "default"
+    eff_tenant = workspace.tenant_id
     result = services.transaction_manager.commit(
         HCIRTransaction(
             author=str(ins.params.get("author", "interpreter")),
@@ -187,11 +185,25 @@ async def sys_query(
     ins: Instruction, workspace: HCIRWorkspaceState, services: KernelServices
 ) -> dict[str, Any]:
     """QUERY: retrieve nodes matching structural constraints."""
+    if "edge_projection" in ins.params:
+        from hbllm.hcir.edge_projection import project_endpoints
+
+        anchors = ins.params["anchors"]
+        matches = project_endpoints(
+            workspace.graph,
+            [anchors] if isinstance(anchors, str) else anchors,
+            ins.params,
+            workspace.tenant_id,
+        )
+        return {"matches": matches, "total": len(matches)}
     query = GraphQuery(
         node_type=HCIRNodeType(ins.params["node_type"]) if ins.params.get("node_type") else None,
         category=CognitiveCategory(ins.params["category"]) if ins.params.get("category") else None,
         lifecycle=NodeLifecycle(ins.params["lifecycle"]) if ins.params.get("lifecycle") else None,
-        scope_tenant=ins.params.get("scope_tenant"),
+        scope_tenant=(
+            # A tenant-bound workspace cannot be queried outside its own scope.
+            workspace.tenant_id if workspace.tenant_id else ins.params.get("scope_tenant")
+        ),
         text_contains=ins.params.get("text_contains"),
         min_confidence=ins.params.get("min_confidence"),
         limit=ins.params.get("limit", 100),
@@ -265,6 +277,34 @@ async def sys_wait(
             return {"waited": True, "event_type": event_type, "resolved": False, "timeout": True}
         except Exception as exc:
             return {"waited": True, "event_type": event_type, "resolved": False, "error": str(exc)}
+
+    pattern = ins.params.get("pattern")
+    if pattern is not None:
+        deadline = time.monotonic() + (float(timeout_ms) / 1000.0)
+        bus = getattr(services, "event_bus", None)
+        while True:
+            matches = unify_pattern(workspace.graph, pattern, limit=1)
+            if matches:
+                return {
+                    "waited": True,
+                    "resolved": True,
+                    "matches": matches,
+                    "bindings": matches[0],
+                }
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or bus is None:
+                return {
+                    "waited": True,
+                    "resolved": False,
+                    "timeout": remaining_ms <= 0,
+                    "pattern": pattern,
+                }
+            try:
+                await bus.wait_for(event_type="transaction.committed", timeout_ms=remaining_ms)
+            except TimeoutError:
+                return {"waited": True, "resolved": False, "timeout": True, "pattern": pattern}
+            except Exception as exc:
+                return {"waited": True, "resolved": False, "error": str(exc), "pattern": pattern}
 
     condition = ins.params.get("condition", "")
     if condition:
@@ -351,6 +391,15 @@ async def sys_rollback(
     )
     restored_hash = workspace.graph.content_hash()
     matches_snapshot = restored_hash == snapshot.content_hash
+    if not matches_snapshot:
+        # Fail closed: revert the restore transaction(s) via their own undo
+        # logs so the workspace is left in its pre-rollback state.
+        for restore_tx in reverted:
+            services.transaction_manager.rollback(
+                restore_tx.id, reason="rollback_integrity_failure"
+            )
+        restored_hash = workspace.graph.content_hash()
+        matches_snapshot = restored_hash == snapshot.content_hash
     out = {
         "rolled_back": matches_snapshot,
         "target_version": target_version,
@@ -559,7 +608,9 @@ class HCIRInterpreter:
             if enable_fuzzy_reasoning is None
             else bool(enable_fuzzy_reasoning)
         )
-        self._branch_tx_managers: dict[int, TransactionManager] = {}
+        self._branch_tx_managers: dict[str, TransactionManager] = {}
+        # B7: per-workspace executable-node index, invalidated by workspace version.
+        self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
 
     def _target_context(
         self, ins: Instruction, frame: CallFrame
@@ -572,14 +623,13 @@ class HCIRInterpreter:
         branch_ws = self._workspace.get_branch(str(branch_name))
         if branch_ws is None:
             return self._workspace, self._services, f"Branch '{branch_name}' not found"
-        key = id(branch_ws)
+        key = str(branch_name)
         tx_mgr = self._branch_tx_managers.get(key)
-        if tx_mgr is None:
-            stages = list(getattr(self._services.transaction_manager, "_verification_stages", []))
-            tx_mgr = TransactionManager(
-                branch_ws, verification_stages=stages, event_bus=self._services.event_bus
-            )
-            self._branch_tx_managers[key] = tx_mgr
+        if tx_mgr is None or tx_mgr.workspace is not branch_ws:
+            # Rebuilt branches (merge/rollback + re-fork) get a fresh manager
+            # spawned from the workspace's commit authority.
+            tx_mgr = branch_ws.transaction_manager
+        self._branch_tx_managers[key] = tx_mgr
         return (
             branch_ws,
             dc_replace(self._services, workspace=branch_ws, transaction_manager=tx_mgr),
@@ -601,12 +651,30 @@ class HCIRInterpreter:
                 ordered.append(ws)
         return ordered
 
-    @staticmethod
-    def _iter_executable_nodes(workspaces: list[HCIRWorkspaceState]) -> Iterator[Any]:
+    def _executable_nodes(self, ws: HCIRWorkspaceState) -> list[Any]:
+        """Cached executable-node index per workspace, keyed by graph version."""
+        ver = ws.current_version
+        cached = self._exec_node_index.get(id(ws))
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+        tenant = ws.tenant_id
+        nodes: list[Any] = []
+        for node in ws.graph.nodes.values():
+            if getattr(node, "bytecode_stream", None) is None:
+                continue
+            if tenant:
+                scope = getattr(node, "scope", None)
+                owner = getattr(scope, "tenant_id", None) or "default"
+                is_system = str(getattr(scope, "security_level", "")) == "system"
+                if not is_system and owner not in (tenant, "default"):
+                    continue
+            nodes.append(node)
+        self._exec_node_index[id(ws)] = (ver, nodes)
+        return nodes
+
+    def _iter_executable_nodes(self, workspaces: list[HCIRWorkspaceState]) -> Iterator[Any]:
         for ws in workspaces:
-            for node in ws.graph.nodes.values():
-                if getattr(node, "bytecode_stream", None) is not None:
-                    yield node
+            yield from self._executable_nodes(ws)
 
     @staticmethod
     def _skill_rank_key(node: Any) -> tuple[float, int, str]:
@@ -765,12 +833,22 @@ class HCIRInterpreter:
         return ExecutionResult(
             success=False,
             error=error,
+            errors=[error] + [a.assertion for a in annotations if a.severity == "error"],
             annotations=annotations,
             events=events or [],
             metrics=ExecutionMetrics(
                 elapsed_ms=int((time.monotonic() - start_time) * 1000), tokens_consumed=total_tokens
             ),
         )
+
+    def _rollback_own_commits(self, tx_ids: list[str]) -> None:
+        """Atomic-stream cleanup: revert this execution's main-manager commits newest-first."""
+        tm = self._services.transaction_manager
+        for tx_id in reversed(tx_ids):
+            try:
+                tm.rollback(tx_id, reason="stream_atomic_rollback")
+            except Exception:
+                logger.warning("atomic rollback of tx %s failed", tx_id)
 
     async def execute(
         self,
@@ -779,10 +857,18 @@ class HCIRInterpreter:
         initial_registers: Mapping[str, Any] | None = None,
         initial_bindings: Mapping[str, Any] | None = None,
         step_hook: StepHook | None = None,
+        atomic: bool = True,
     ) -> ExecutionResult:
-        """Execute an entire ISA v2 instruction stream cleanly within fuel and depth bounds."""
+        """Execute an entire ISA v2 instruction stream cleanly within fuel and depth bounds.
+
+        When ``atomic`` is true (the default), any transaction this stream
+        committed on the main (non-branch) transaction manager is rolled back
+        newest-first if the stream fails.
+        """
         start_time, total_tokens, step_counter = time.monotonic(), 0, 0
         results, annotations, executed_capabilities = [], [], []
+        own_committed_tx_ids: list[str] = []
+        own_rejected_txs: list[dict[str, Any]] = []
         stack = CallStack(max_depth=self._max_call_depth, max_fuel=self._max_fuel)
         root_frame = CallFrame(
             callee_id=stream.id,
@@ -809,6 +895,10 @@ class HCIRInterpreter:
                     preserve_unbound_vars=raw_ins.opcode in (Opcode.UNIFY, Opcode.CALL),
                 )
                 eff_ins = raw_ins.model_copy(update={"params": resolved_params})
+                if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE):
+                    # Bytecode may not choose its transaction author; the
+                    # executing stream's author is stamped by the kernel.
+                    eff_ins.params["author"] = frame.stream.author or "interpreter"
                 active_ws, active_services, branch_err = self._target_context(eff_ins, frame)
                 if branch_err is not None:
                     result: dict[str, Any] = {"error": branch_err}
@@ -957,6 +1047,13 @@ class HCIRInterpreter:
                         _bind_output(stack.current, popped.return_bind, yield_val)
                     result = {"returned": True, "yield": raw_yield, "value": yield_val}
                 else:
+                    pre_commit_len = (
+                        len(self._services.transaction_manager.committed_log)
+                        if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
+                        and active_services.transaction_manager
+                        is self._services.transaction_manager
+                        else 0
+                    )
                     if (
                         eff_ins.opcode == Opcode.EXECUTE
                         and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
@@ -968,6 +1065,28 @@ class HCIRInterpreter:
                         result = await self._dispatcher.dispatch(
                             eff_ins, active_ws, active_services
                         )
+                    if eff_ins.opcode in (Opcode.MERGE, Opcode.ROLLBACK) and (
+                        result.get("merged") or result.get("branch_dropped")
+                    ):
+                        self._branch_tx_managers.pop(
+                            str(eff_ins.params.get("branch_name", "simulation")), None
+                        )
+                    if (
+                        eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
+                        and active_services.transaction_manager
+                        is self._services.transaction_manager
+                    ):
+                        tm_main = self._services.transaction_manager
+                        own_committed_tx_ids.extend(
+                            tx.id for tx in tm_main.committed_log[pre_commit_len:]
+                        )
+                        if result.get("committed") is False:
+                            own_rejected_txs.append(
+                                {
+                                    "id": result.get("tx_id"),
+                                    "reason": "rejected_by_pipeline",
+                                }
+                            )
                     if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
                         executed_capabilities.append(str(eff_ins.params["capability"]))
                     if "error" not in result and "bind" in eff_ins.params:
@@ -1006,6 +1125,8 @@ class HCIRInterpreter:
                     eff_ins.opcode == Opcode.ROLLBACK
                     and result.get("state_matches_snapshot") is False
                 ):
+                    if atomic:
+                        self._rollback_own_commits(own_committed_tx_ids)
                     return self._fail_result(
                         str(result.get("error", "Rollback hash mismatch")),
                         start_time,
@@ -1028,10 +1149,17 @@ class HCIRInterpreter:
                     severity="error",
                 )
             )
+            if atomic:
+                self._rollback_own_commits(own_committed_tx_ids)
             return self._fail_result(str(exc), start_time, total_tokens, annotations)
 
+        errors = [a.assertion for a in annotations if a.severity == "error"]
+        if errors and atomic:
+            self._rollback_own_commits(own_committed_tx_ids)
         return ExecutionResult(
-            success=True,
+            success=not errors,
+            error=errors[0] if errors else None,
+            errors=errors,
             annotations=annotations,
             events=[
                 {
@@ -1040,6 +1168,8 @@ class HCIRInterpreter:
                     "return_value": return_value,
                     "registers": root_frame.registers.snapshot(),
                     "capabilities_used": executed_capabilities,
+                    "committed_tx_ids": list(own_committed_tx_ids),
+                    "rejected_txs": list(own_rejected_txs),
                 }
             ],
             metrics=ExecutionMetrics(
@@ -1054,16 +1184,10 @@ class HCIRInterpreter:
         from hbllm.hcir.receipt import ExecutionReceipt
 
         input_ver = self._workspace.snapshot_manager.current_version
-        committed_before = len(self._services.transaction_manager.committed_log)
         res = await self.execute(stream)
-        tx_committed_ids = [
-            tx.id for tx in self._services.transaction_manager.committed_log[committed_before:]
-        ]
-        rejected_txs = [
-            {"id": tx.id, "reason": getattr(tx, "error_message", "rejected")}
-            for tx in getattr(self._services.transaction_manager, "_rejected_log", [])
-        ]
         evt0 = res.events[0] if res.events else {}
+        tx_committed_ids = list(evt0.get("committed_tx_ids", []))
+        rejected_txs = list(evt0.get("rejected_txs", []))
         caps = list(evt0.get("capabilities_used", [])) or [
             str(ins.params["capability"])
             for ins in stream.instructions

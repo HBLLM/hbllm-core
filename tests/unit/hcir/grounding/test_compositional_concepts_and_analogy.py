@@ -6,7 +6,6 @@ Verifies:
 3. WorkingConceptStore composite concept registration and lifecycle evaluation.
 4. RelationalGraphMatcher integration: analogical concept retrieval across scene shifts.
 5. Role mapping to new entities in target scenes.
-6. AutonomousEpistemicEngine relational analogy query interface.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from hbllm.hcir.grounding.concepts.relational_graph_matcher import (
 from hbllm.hcir.grounding.concepts.store import WorkingConceptStore
 from hbllm.hcir.grounding.contracts.enums import ConceptLifecycle
 from hbllm.hcir.grounding.contracts.references import GroundedConceptRef
-from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
 
 
 def test_composite_concept_part_whole_and_role_bindings() -> None:
@@ -164,27 +162,3 @@ def test_analogical_role_mapping_to_target_scene() -> None:
     north_id = role_map["north_anchor"]
     south_id = role_map["south_anchor"]
     assert graph_b.nodes[north_id].centroid[0] < graph_b.nodes[south_id].centroid[0]
-
-
-def test_autonomous_epistemic_engine_relational_analogy_interface() -> None:
-    """Validate AutonomousEpistemicEngine exposes relational analogy querying."""
-    engine = AutonomousEpistemicEngine()
-
-    grid_ref = np.zeros((8, 8), dtype=np.int32)
-    grid_ref[2, 2] = 2
-    grid_ref[2, 5] = 3
-    graph_ref = RelationalGraphMatcher.build_scene_graph(grid_ref)
-
-    engine.working_concept_store.register_composite_concept(
-        name_or_alias="HorizontalPair",
-        relational_graph=graph_ref,
-    )
-
-    query_grid = np.zeros((10, 10), dtype=np.int32)
-    query_grid[5, 2] = 4
-    query_grid[5, 6] = 5
-
-    results = engine.retrieve_relational_analogies(query_grid, min_match_score=0.6)
-    assert len(results) > 0
-    matched_concept, score, _ = results[0]
-    assert matched_concept.linguistic_aliases.get("horizontalpair") is not None

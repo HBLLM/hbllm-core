@@ -62,7 +62,7 @@ def test_persistent_memory_defaults_and_overrides():
 
 
 def test_arbitrary_dimensional_hydration_and_homeostasis():
-    """Verify engine hydrates arbitrary dimensional coordinates, concepts, and homeostatic state."""
+    """Verify engine hydrates arbitrary symbolic goals, constraints, actions, and concepts."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         config = CognitiveSystemConfig(
             world_id="hydration_test",
@@ -72,45 +72,41 @@ def test_arbitrary_dimensional_hydration_and_homeostasis():
         system = build_cognitive_system(config)
         engine = system.engine
 
-        # Seed knowledge in persistent workspace
         persistent_ws = system.tiered_workspace.persistent
 
-        # 3D spatial goal and 4D barrier
-        from hbllm.hcir.graph import ConstraintNode, GoalNode
+        from hbllm.hcir.graph import ActionNode, ConstraintNode, GoalNode
         from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
         ops = [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id="learned_goal_1_2_3",
+                node_id="learned_goal_workflow",
                 node_data=GoalNode(
-                    id="learned_goal_1_2_3",
-                    description="3D goal",
-                    properties={"position": [1, 2, 3], "role": "GOAL"},
+                    id="learned_goal_workflow",
+                    description="Reach deployed state",
+                    properties={"target_facts": {"deployed": True}, "priority": 1.0},
                 ).model_dump(),
             ),
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id="learned_barrier_4_5_6_7",
+                node_id="constraint_policy_gate",
                 node_data=ConstraintNode(
-                    id="learned_barrier_4_5_6_7",
-                    name="barrier_4d",
-                    target="p4",
-                    description="4D barrier",
-                    properties={"position": [4, 5, 6, 7], "role": "BARRIER"},
+                    id="constraint_policy_gate",
+                    name="policy_gate",
+                    target="deploy",
+                    description="Require auth before deploy",
+                    properties={"requires": "authenticated"},
                 ).model_dump(),
             ),
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node_id="homeostatic_state",
-                node_data={
-                    "id": "homeostatic_state",
-                    "node_type": "concept",
-                    "energy_budget": 87.5,
-                    "safety_margin": 0.95,
-                    "competence_progress": 0.42,
-                    "fatigue": 0.12,
-                },
+                node_id="action_schema_auth",
+                node_data=ActionNode(
+                    id="action_schema_auth",
+                    intent="authenticate",
+                    action_type="execute",
+                    properties={"action_id": "auth"},
+                ).model_dump(),
             ),
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
@@ -127,17 +123,12 @@ def test_arbitrary_dimensional_hydration_and_homeostasis():
             ops, author="test_setup", grant=system.tiered_workspace._system_grant
         )
 
-        # Hydrate into engine
         hydrated_count = engine.hydrate_from_workspace(system.tiered_workspace)
         assert hydrated_count >= 4
-
-        # Assert arbitrary coordinates were parsed without dimension crash
-        assert (1, 2, 3) in engine.learned_goal_positions
-        assert (4, 5, 6, 7) in engine.learned_barriers
-
-        # Assert homeostatic state restored
-        assert abs(engine.working_memory.homeostatic.energy_budget - 87.5) < 1e-4
-        assert abs(engine.working_memory.homeostatic.safety_margin - 0.95) < 1e-4
+        assert "learned_goal_workflow" in engine.planner.goals
+        assert "constraint_policy_gate" in engine.hydrated_constraints
+        assert "auth" in engine.planner.action_schemas
+        assert "concept_custom_alpha" in engine.symbolic_theory.learned_concepts
 
 
 @pytest.mark.asyncio

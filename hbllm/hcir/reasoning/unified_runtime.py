@@ -520,13 +520,7 @@ class UnifiedReasoningRuntime:
         else:
             fork_services = KernelServices(
                 workspace=fork_ws,
-                transaction_manager=fork_services.transaction_manager.__class__(
-                    fork_ws,
-                    verification_stages=list(
-                        getattr(fork_services.transaction_manager, "_verification_stages", [])
-                    ),
-                    event_bus=fork_services.event_bus,
-                ),
+                transaction_manager=fork_services.transaction_manager.spawn_for(fork_ws),
                 capability_resolver=fork_services.capability_resolver,
                 scheduler=fork_services.scheduler,
                 event_bus=fork_services.event_bus,

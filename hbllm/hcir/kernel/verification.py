@@ -59,40 +59,61 @@ logger = logging.getLogger(__name__)
 
 
 class ScopeVerifier:
-    """Enforce tenant/user/device scope isolation at the mutation boundary.
+    """The single scope/tenant authority enforced at the mutation boundary.
 
-    No graph mutation happens without scope validation.  This is the
-    HCIR equivalent of ``tenant_guard.py``:
-
-        Transaction → TransactionManager → **ScopeVerifier** → Graph
+    Effective tenant ``E`` = ``tx.tenant_id`` or ``ws.tenant_id`` or
+    ``default_scope.tenant_id``.  Transactions are normalized before
+    verification, so node/edge scopes are inspected post-stamping.
 
     Rules:
-        1. ADD/UPSERT: node scope must match the transaction author's scope.
-        2. MODIFY/REMOVE: target node scope must be accessible from the
-           transaction author's scope.
-        3. ADD_EDGE: cannot cross tenant boundaries (unless system-scoped).
-        4. System-scoped authors bypass tenant checks.
+        1. A workspace bound to a tenant rejects transactions stamped
+           with a different tenant.
+        2. New nodes must be owned by ``E``; existing nodes may only be
+           overwritten/modified/removed by their owner.
+        3. ``SYSTEM`` security-level nodes and explicit ``scope`` changes
+           in MODIFY require a kernel ``commit_grant`` with system scope.
+        4. Edges may only connect endpoints owned by ``E`` or SYSTEM nodes.
 
-    Usage::
-
-        verifier = ScopeVerifier(default_scope=Scope(tenant_id="acme"))
-        pipeline = [verifier, schema_verifier, ...]
-        tx_manager = TransactionManager(workspace, verification_stages=pipeline)
+    ``privileged`` = the transaction carries a live system-scoped grant
+    from ``authority_registry``, or no registry is configured and the
+    workspace is untenanted (standalone/dev back-compat).
     """
 
     def __init__(
         self,
         default_scope: Scope | None = None,
         strict: bool = True,
+        authority_registry: Any | None = None,
     ) -> None:
         self._default_scope = default_scope or Scope()
         self._strict = strict
-        # author_id → Scope mapping (registered at bootstrap)
-        self._author_scopes: dict[str, Scope] = {}
+        self.authority_registry = authority_registry
 
-    def register_author_scope(self, author_id: str, scope: Scope) -> None:
-        """Register the scope identity for a transaction author."""
-        self._author_scopes[author_id] = scope
+    @staticmethod
+    def _effective_tenant(
+        transaction: HCIRTransaction, workspace: HCIRWorkspaceState, default: Scope
+    ) -> str:
+        return transaction.tenant_id or workspace.tenant_id or default.tenant_id or "default"
+
+    @staticmethod
+    def _owner(scope_tenant: str | None, ws_tenant: str | None) -> str:
+        """Node owner: ``default`` in a tenant-bound workspace counts as the
+        workspace tenant (legacy data)."""
+        t = scope_tenant or "default"
+        if t == "default" and ws_tenant:
+            return ws_tenant
+        return t
+
+    def _privileged(self, transaction: HCIRTransaction, ws_tenant: str | None) -> bool:
+        if self.authority_registry is not None:
+            grant_id = (
+                transaction.metadata.get("commit_grant")
+                if isinstance(transaction.metadata, dict)
+                else None
+            )
+            return bool(self.authority_registry.authorizes_system(grant_id))
+        # Standalone/dev mode: untenanted workspace without a registry.
+        return not ws_tenant
 
     def verify(
         self,
@@ -100,162 +121,266 @@ class ScopeVerifier:
         workspace: HCIRWorkspaceState,
     ) -> bool:
         """Verify all operations in the transaction respect scope isolation."""
-        author_scope = self._author_scopes.get(transaction.author, self._default_scope)
+        ws_tenant = workspace.tenant_id
+        tx_tenant = transaction.tenant_id
+        if ws_tenant and tx_tenant and tx_tenant != ws_tenant:
+            self._reject(
+                transaction,
+                f"Scope violation: tx tenant={tx_tenant} vs workspace tenant={ws_tenant}",
+            )
+            return False
 
-        # System-scoped authors bypass tenant checks
-        if author_scope.security_level == SecurityLevel.SYSTEM:
-            return True
+        effective = self._effective_tenant(transaction, workspace, self._default_scope)
+        privileged = self._privileged(transaction, ws_tenant)
+
+        # Pre-index nodes created/upserted in this transaction so edge
+        # endpoint ownership can include same-transaction nodes.
+        pending: dict[str, tuple[str, str]] = {}  # node_id → (owner, security_level)
+        for op in transaction.operations:
+            if op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE) and op.node_data:
+                nid = op.node_data.get("id") or op.node_id
+                if nid:
+                    scope = op.node_data.get("scope") or {}
+                    pending[str(nid)] = (
+                        self._owner(scope.get("tenant_id"), ws_tenant),
+                        str(scope.get("security_level", SecurityLevel.TENANT)),
+                    )
 
         for op in transaction.operations:
-            if not self._verify_operation(op, author_scope, workspace, transaction):
+            if not self._verify_operation(
+                op, workspace, transaction, effective, privileged, pending, ws_tenant
+            ):
                 return False
-
         return True
 
     def _verify_operation(
         self,
         op: TransactionOperation,
-        author_scope: Scope,
         workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
+        effective: str,
+        privileged: bool,
+        pending: dict[str, tuple[str, str]],
+        ws_tenant: str | None,
     ) -> bool:
-        """Verify a single operation respects scope boundaries."""
-
         if op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE):
-            return self._verify_node_scope(op, author_scope, transaction)
-
+            return self._verify_node_scope(
+                op, workspace, transaction, effective, privileged, ws_tenant
+            )
         if op.op == TransactionOp.MODIFY_NODE:
-            return self._verify_modify_scope(op, author_scope, workspace, transaction)
-
+            return self._verify_modify_scope(
+                op, workspace, transaction, effective, privileged, ws_tenant
+            )
         if op.op == TransactionOp.REMOVE_NODE:
-            return self._verify_remove_scope(op, author_scope, workspace, transaction)
-
-        if op.op == TransactionOp.ADD_EDGE:
-            return self._verify_edge_scope(op, author_scope, workspace, transaction)
-
-        # REMOVE_EDGE: edges inherit scope from their endpoints,
-        # checked during add; removal is always allowed by the author.
+            return self._verify_remove_scope(
+                op, workspace, transaction, effective, privileged, ws_tenant
+            )
+        if op.op in (TransactionOp.ADD_EDGE, TransactionOp.UPSERT_EDGE):
+            return self._verify_edge_scope(
+                op, workspace, transaction, effective, pending, ws_tenant
+            )
+        if op.op == TransactionOp.REMOVE_EDGE:
+            return self._verify_remove_edge(
+                op, workspace, transaction, effective, privileged, ws_tenant
+            )
         return True
 
     def _verify_node_scope(
         self,
         op: TransactionOperation,
-        author_scope: Scope,
+        workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
+        effective: str,
+        privileged: bool,
+        ws_tenant: str | None,
     ) -> bool:
-        """Verify that a new node's scope is compatible with the author's."""
         if op.node_data is None:
             return True
+        scope = op.node_data.get("scope") or {}
+        node_owner = self._owner(scope.get("tenant_id"), ws_tenant)
+        node_security = str(scope.get("security_level", SecurityLevel.TENANT))
 
-        node_scope_data = op.node_data.get("scope", {})
-        node_tenant = node_scope_data.get("tenant_id", "default")
-        node_security = node_scope_data.get("security_level", "tenant")
-
-        # System nodes can be created by anyone (they're shared)
-        if node_security == SecurityLevel.SYSTEM:
-            return True
-
-        if node_tenant != author_scope.tenant_id:
+        if node_security == SecurityLevel.SYSTEM and not privileged:
             self._reject(
                 transaction,
-                f"Scope violation: author (tenant={author_scope.tenant_id}) "
-                f"cannot create node in tenant={node_tenant}",
+                "Scope violation: creating/overwriting a SYSTEM node requires a system-scope grant",
+            )
+            return False
+        if node_owner != effective and not privileged:
+            self._reject(
+                transaction,
+                f"Scope violation: tx (tenant={effective}) cannot create node in tenant={node_owner}",
             )
             return False
 
+        target_id = op.node_data.get("id") or op.node_id
+        existing = workspace.get_node(target_id) if target_id else None
+        if existing is not None:
+            if existing.scope.security_level == SecurityLevel.SYSTEM and not privileged:
+                self._reject(
+                    transaction,
+                    f"Scope violation: overwriting SYSTEM node '{target_id}' requires a system-scope grant",
+                )
+                return False
+            ex_owner = self._owner(existing.scope.tenant_id, ws_tenant)
+            if ex_owner != effective and not privileged:
+                self._reject(
+                    transaction,
+                    f"Scope violation: tx (tenant={effective}) cannot overwrite node '{target_id}' owned by {ex_owner}",
+                )
+                return False
         return True
 
     def _verify_modify_scope(
         self,
         op: TransactionOperation,
-        author_scope: Scope,
         workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
+        effective: str,
+        privileged: bool,
+        ws_tenant: str | None,
     ) -> bool:
-        """Verify the author can modify the target node."""
         if op.node_id is None:
             return True
-
-        existing = workspace.get_node(op.node_id)
-        if existing is None:
-            return True  # Non-existent node — handled by TransactionManager
-
-        if existing.scope.security_level == SecurityLevel.SYSTEM:
-            return True  # System nodes are modifiable
-
-        if existing.scope.tenant_id != author_scope.tenant_id:
+        if "scope" in (op.changes or {}) and not privileged:
             self._reject(
                 transaction,
-                f"Scope violation: author (tenant={author_scope.tenant_id}) "
-                f"cannot modify node '{op.node_id}' in tenant={existing.scope.tenant_id}",
+                f"Scope violation: MODIFY of '{op.node_id}' changing scope requires a system-scope grant",
             )
             return False
-
+        existing = workspace.get_node(op.node_id)
+        if existing is None:
+            return True
+        if existing.scope.security_level == SecurityLevel.SYSTEM and not privileged:
+            self._reject(
+                transaction,
+                f"Scope violation: modifying SYSTEM node '{op.node_id}' requires a system-scope grant",
+            )
+            return False
+        ex_owner = self._owner(existing.scope.tenant_id, ws_tenant)
+        if ex_owner != effective and not privileged:
+            self._reject(
+                transaction,
+                f"Scope violation: tx (tenant={effective}) cannot modify node '{op.node_id}' owned by {ex_owner}",
+            )
+            return False
         return True
 
     def _verify_remove_scope(
         self,
         op: TransactionOperation,
-        author_scope: Scope,
         workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
+        effective: str,
+        privileged: bool,
+        ws_tenant: str | None,
     ) -> bool:
-        """Verify the author can remove the target node."""
         if op.node_id is None:
             return True
-
         existing = workspace.get_node(op.node_id)
         if existing is None:
             return True
-
-        if existing.scope.security_level == SecurityLevel.SYSTEM:
-            # System nodes cannot be removed by non-system authors
+        if existing.scope.security_level == SecurityLevel.SYSTEM and not privileged:
             self._reject(
                 transaction,
-                f"Scope violation: non-system author cannot remove system node '{op.node_id}'",
+                f"Scope violation: removing SYSTEM node '{op.node_id}' requires a system-scope grant",
             )
             return False
-
-        if existing.scope.tenant_id != author_scope.tenant_id:
+        ex_owner = self._owner(existing.scope.tenant_id, ws_tenant)
+        if ex_owner != effective and not privileged:
             self._reject(
                 transaction,
-                f"Scope violation: author (tenant={author_scope.tenant_id}) "
-                f"cannot remove node '{op.node_id}' in tenant={existing.scope.tenant_id}",
+                f"Scope violation: tx (tenant={effective}) cannot remove node '{op.node_id}' owned by {ex_owner}",
             )
             return False
-
         return True
+
+    def _edge_endpoint_ok(
+        self,
+        nid: str,
+        workspace: HCIRWorkspaceState,
+        effective: str,
+        pending: dict[str, tuple[str, str]],
+        ws_tenant: str | None,
+    ) -> bool:
+        pending_scope = pending.get(nid)
+        if pending_scope is not None:
+            owner, security = pending_scope
+            return security == SecurityLevel.SYSTEM or owner == effective
+        node = workspace.get_node(nid)
+        if node is None:
+            return True  # Missing endpoint is a schema concern, not scope
+        if node.scope.security_level == SecurityLevel.SYSTEM:
+            return True
+        return self._owner(node.scope.tenant_id, ws_tenant) == effective
 
     def _verify_edge_scope(
         self,
         op: TransactionOperation,
-        author_scope: Scope,
         workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
+        effective: str,
+        pending: dict[str, tuple[str, str]],
+        ws_tenant: str | None,
     ) -> bool:
-        """Verify an edge doesn't cross tenant boundaries."""
-        if op.edge_data is None:
+        endpoint_ids: list[str] = []
+        if op.edge_data is not None:
+            endpoint_ids = [
+                str(n) for n in [*op.edge_data.get("sources", []), *op.edge_data.get("targets", [])]
+            ]
+        if op.op == TransactionOp.UPSERT_EDGE and op.edge_id:
+            existing_edge = workspace.get_edge(op.edge_id)
+            if existing_edge is not None:
+                endpoint_ids.extend([*existing_edge.sources, *existing_edge.targets])
+        elif op.op == TransactionOp.UPSERT_EDGE and op.edge_data:
+            eid = op.edge_data.get("id") or op.edge_id
+            existing_edge = workspace.get_edge(eid) if eid else None
+            if existing_edge is not None:
+                endpoint_ids.extend([*existing_edge.sources, *existing_edge.targets])
+        for nid in endpoint_ids:
+            if not self._edge_endpoint_ok(nid, workspace, effective, pending, ws_tenant):
+                self._reject(
+                    transaction,
+                    f"Scope violation: edge endpoint '{nid}' is not owned by tenant={effective}",
+                )
+                return False
+        return True
+
+    def _verify_remove_edge(
+        self,
+        op: TransactionOperation,
+        workspace: HCIRWorkspaceState,
+        transaction: HCIRTransaction,
+        effective: str,
+        privileged: bool,
+        ws_tenant: str | None,
+    ) -> bool:
+        if not op.edge_id:
             return True
-
-        sources = op.edge_data.get("sources", [])
-        targets = op.edge_data.get("targets", [])
-        tenant_ids: set[str] = set()
-
-        for nid in sources + targets:
+        edge = workspace.get_edge(op.edge_id)
+        if edge is None:
+            return True
+        all_system = True
+        for nid in [*edge.sources, *edge.targets]:
             node = workspace.get_node(nid)
             if node is None:
                 continue
             if node.scope.security_level == SecurityLevel.SYSTEM:
-                continue  # System nodes bypass scope
-            tenant_ids.add(node.scope.tenant_id)
-
-        if len(tenant_ids) > 1:
+                continue
+            all_system = False
+            if self._owner(node.scope.tenant_id, ws_tenant) != effective:
+                self._reject(
+                    transaction,
+                    f"Scope violation: removing edge '{op.edge_id}' touches node '{nid}' "
+                    f"owned by {self._owner(node.scope.tenant_id, ws_tenant)}",
+                )
+                return False
+        if all_system and not privileged:
             self._reject(
                 transaction,
-                f"Scope violation: edge crosses tenant boundaries: {tenant_ids}",
+                f"Scope violation: removing system edge '{op.edge_id}' requires a system-scope grant",
             )
             return False
-
         return True
 
     @staticmethod
@@ -325,18 +450,12 @@ class SchemaVerifier:
             if op.node_data is None:
                 self._reject(transaction, f"{op.op}: missing node_data")
                 return False
-            if not op.node_data.get("id") and op.node_id:
-                op.node_data["id"] = op.node_id
             node_type_str = op.node_data.get("node_type")
             if not node_type_str:
-                if op.op == TransactionOp.ADD_NODE:
-                    self._reject(transaction, "ADD_NODE: missing node_type")
-                    return False
-                node_type_str = HCIRNodeType.CONCEPT.value
-                op.node_data["node_type"] = node_type_str
+                self._reject(transaction, f"{op.op}: missing node_type")
+                return False
             if node_type_str in NODE_TYPE_ALIASES:
                 nt = NODE_TYPE_ALIASES[node_type_str]
-                op.node_data["node_type"] = nt.value
             else:
                 try:
                     nt = HCIRNodeType(node_type_str)
@@ -346,6 +465,20 @@ class SchemaVerifier:
             if nt not in NODE_TYPE_REGISTRY:
                 self._reject(transaction, f"{op.op}: unregistered node_type '{nt}'")
                 return False
+            bytecode_stream = op.node_data.get("bytecode_stream")
+            if bytecode_stream is not None:
+                from hbllm.hcir.stream_verifier import verify_stream_data
+
+                for issue in verify_stream_data(
+                    bytecode_stream, parameters=op.node_data.get("parameters")
+                ):
+                    if issue.severity == "error":
+                        self._reject(
+                            transaction,
+                            f"{op.op}: bytecode_stream instruction {issue.instruction_index}: "
+                            f"{issue.message}",
+                        )
+                        return False
 
         elif op.op == TransactionOp.MODIFY_NODE:
             if not op.node_id:
@@ -354,24 +487,30 @@ class SchemaVerifier:
             if not op.changes:
                 self._reject(transaction, "MODIFY_NODE: empty changes dict")
                 return False
+            if "id" in op.changes or "node_type" in op.changes:
+                self._reject(
+                    transaction,
+                    "MODIFY_NODE: changes may not alter 'id' or 'node_type'",
+                )
+                return False
 
         elif op.op == TransactionOp.REMOVE_NODE:
             if not op.node_id:
                 self._reject(transaction, "REMOVE_NODE: missing node_id")
                 return False
 
-        elif op.op == TransactionOp.ADD_EDGE:
+        elif op.op in (TransactionOp.ADD_EDGE, TransactionOp.UPSERT_EDGE):
             if op.edge_data is None:
-                self._reject(transaction, "ADD_EDGE: missing edge_data")
+                self._reject(transaction, f"{op.op}: missing edge_data")
                 return False
             if not op.edge_data.get("sources"):
-                self._reject(transaction, "ADD_EDGE: missing sources")
+                self._reject(transaction, f"{op.op}: missing sources")
                 return False
             if not op.edge_data.get("targets"):
-                self._reject(transaction, "ADD_EDGE: missing targets")
+                self._reject(transaction, f"{op.op}: missing targets")
                 return False
             if not op.edge_data.get("edge_type"):
-                self._reject(transaction, "ADD_EDGE: missing edge_type")
+                self._reject(transaction, f"{op.op}: missing edge_type")
                 return False
 
         elif op.op == TransactionOp.REMOVE_EDGE:

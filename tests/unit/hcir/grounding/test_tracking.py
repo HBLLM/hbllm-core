@@ -254,3 +254,56 @@ def test_candidate_generator_proposals() -> None:
     )
     assert concept_claim.predicate_ref == "INSTANCE_OF"
     assert concept_claim.object_ref == concept
+
+
+def test_auto_associate_excludes_candidates_and_inactive() -> None:
+    """Verify excluded_candidate_ids and deactivation prevent multi-entity candidate collisions."""
+    tracker = ThreeTierEntityTracker(spatial_distance_threshold=3.0)
+
+    trk1 = TrackletRef(id="trk_a1", channel_id="cam1")
+    tracker.update_tracklet(trk1, "cam1", spatial_coords=(1.0, 1.0), metadata={"color": 5})
+    cand1 = tracker.auto_associate(trk1, spatial_coords=(1.0, 1.0))
+
+    # Nearby entity on the same frame with cand1 excluded must spawn a distinct candidate
+    trk2 = TrackletRef(id="trk_a2", channel_id="cam1")
+    tracker.update_tracklet(trk2, "cam1", spatial_coords=(1.5, 1.0), metadata={"color": 5})
+    cand2 = tracker.auto_associate(
+        trk2, spatial_coords=(1.5, 1.0), excluded_candidate_ids={cand1.id}
+    )
+    assert cand2.id != cand1.id
+
+    # Deactivated candidates are skipped by auto_associate
+    tracker.deactivate_candidate(cand1.id)
+    assert tracker.get_candidate(cand1.id) is not None
+    assert tracker.get_candidate(cand1.id).is_active is False  # type: ignore[union-attr]
+
+    trk3 = TrackletRef(id="trk_a3", channel_id="cam1")
+    tracker.update_tracklet(trk3, "cam1", spatial_coords=(1.0, 1.0), metadata={"color": 5})
+    cand3 = tracker.auto_associate(
+        trk3, spatial_coords=(1.0, 1.0), excluded_candidate_ids={cand2.id}
+    )
+    assert cand3.id not in {cand1.id, cand2.id}
+
+
+def test_prune_inactive_bounds_tracklets() -> None:
+    """Verify prune_inactive drops stale ungrounded candidates while keeping active ones."""
+    tracker = ThreeTierEntityTracker(spatial_distance_threshold=1.5)
+
+    active_trk = TrackletRef(id="trk_active_1", channel_id="cam1")
+    tracker.update_tracklet(active_trk, "cam1", spatial_coords=(0.0, 0.0))
+    active_cand = tracker.auto_associate(active_trk, spatial_coords=(0.0, 0.0))
+
+    stale_cands: list[str] = []
+    for idx in range(12):
+        trk = TrackletRef(id=f"trk_stale_{idx}", channel_id="cam1")
+        tracker.update_tracklet(trk, "cam1", spatial_coords=(10.0 + idx * 5.0, 0.0))
+        cand = tracker.auto_associate(trk, spatial_coords=(10.0 + idx * 5.0, 0.0))
+        tracker.deactivate_candidate(cand.id)
+        stale_cands.append(cand.id)
+
+    removed = tracker.prune_inactive(max_tracklets=4, max_tracklets_per_candidate=2)
+    assert removed == 12
+    assert tracker.get_candidate(active_cand.id) is not None
+    assert len(tracker.get_active_candidates()) == 1
+    for cid in stale_cands:
+        assert tracker.get_candidate(cid) is None

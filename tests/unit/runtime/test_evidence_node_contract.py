@@ -372,9 +372,10 @@ class TestGraphIntegration:
         assert node.novelty_score == 1.0
 
         # Simulate incorporation
-        node.incorporation_status = "incorporated"
+        node = node.model_copy(
+            update={"incorporation_status": "incorporated", "last_incorporated_at": time.time()}
+        )
         node.incorporated_transitions["belief_123"] = "trans_abc"
-        node.last_incorporated_at = time.time()
 
         assert node.incorporation_status == "incorporated"
         assert "belief_123" in node.incorporated_transitions

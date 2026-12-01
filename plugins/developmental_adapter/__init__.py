@@ -8,10 +8,19 @@ Bridges the BabyWorld simulator and Piagetian developmental cognitive curriculum
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
-# Backward-compatibility re-exports (canonical home: hbllm.hcir.world.motor_calibration)
-from hbllm.hcir.world.motor_calibration import ActionDynamicsModel
+
+@dataclass
+class ActionDynamicsModel:
+    """Plugin-local motor action delta estimate."""
+
+    action_id: int | str = 0
+    delta: tuple[float, float] = (0.0, 0.0)
+    confidence: float = 0.5
+    metadata: dict[str, Any] = field(default_factory=dict)
+
 
 from .a20_transfer_bridge import A20RelationalTransferBridge
 from .action import DevelopmentalActionAdapter

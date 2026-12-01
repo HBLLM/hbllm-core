@@ -36,72 +36,18 @@ logger = logging.getLogger(__name__)
 # Verb → Capability Mapping (extensible, domain-agnostic)
 # ═══════════════════════════════════════════════════════════════════════════
 
+
 # Maps imperative verbs (lemmas) to governed kernel capabilities.
 # Each verb can map to a primary capability + optional parameter extraction.
-VERB_CAPABILITY_MAP: dict[str, str] = {
-    # Filesystem operations
-    "read": "fs.read",
-    "open": "fs.read",
-    "cat": "fs.read",
-    "show": "fs.read",
-    "display": "fs.read",
-    "print": "fs.read",
-    "view": "fs.read",
-    "list": "fs.list",
-    "ls": "fs.list",
-    "dir": "fs.list",
-    # Code analysis
-    "verify": "code.python_ast",
-    "check": "code.python_ast",
-    "analyze": "code.python_ast",
-    "parse": "code.python_ast",
-    "inspect": "code.python_ast",
-    "lint": "code.python_ast",
-    # Git
-    "status": "git.status",
-    # Search (glob/regex pattern matching)
-    "search": "fs.search",
-    "find": "fs.search",
-    "locate": "fs.search",
-    "grep": "fs.search",
-    # Shell execution (sandboxed)
-    "run": "shell.exec",
-    "execute": "shell.exec",
-    "start": "shell.exec",
-    "launch": "shell.exec",
-    # World model queries
-    "predict": "world.predict_outcome",
-    "evaluate": "world.evaluate_prediction_error",
-    "simulate": "world.predict_outcome",
-    # Planning
-    "plan": "planning.generate_candidates",
-    "expand": "planning.expand",
-    "validate": "planning.validate",
-    # Memory operations
-    "remember": "memory.store",
-    "store": "memory.store",
-    "memorize": "memory.store",
-    "save": "memory.store",
-    "recall": "memory.recall",
-    "retrieve": "memory.recall",
-    "forget": "memory.forget",
-    # Knowledge ingestion & explanation
-    "ingest": "knowledge.ingest",
-    "index": "knowledge.ingest",
-    "explain": "knowledge.explain",
-    "describe": "knowledge.explain",
-    "define": "knowledge.explain",
-    "tell": "knowledge.explain",
-    "detail": "knowledge.explain",
-    "summarize": "knowledge.explain",
-    "why": "knowledge.explain_why",
-    "how": "knowledge.explain_how",
-    # Web & Internet operations
-    "websearch": "web.search",
-    "google": "web.search",
-    "browse": "web.fetch",
-    "fetch": "web.fetch",
-}
+def _load_en_verb_map() -> dict[str, str]:
+    """Load the English verb→capability map from per-language seed data."""
+    from hbllm.hcir.seed.loader import load_constructions_spec
+
+    rules = load_constructions_spec("en").get("lexical_rules", {})
+    return {str(k): str(v) for k, v in (rules.get("verb_capability_map") or {}).items()}
+
+
+VERB_CAPABILITY_MAP: dict[str, str] = _load_en_verb_map()
 
 
 @dataclass
@@ -160,12 +106,33 @@ class CommandDispatcher:
         capability_resolver: CapabilityResolver,
         workspace: Any | None = None,
         verb_map: dict[str, str] | None = None,
+        language: str = "en",
     ) -> None:
         self._resolver = capability_resolver
         self._workspace = workspace
+        from hbllm.hcir.seed.loader import load_constructions_spec
+
+        self._language = language
+        rules = load_constructions_spec(language).get("lexical_rules", {})
         self._verb_map = dict(VERB_CAPABILITY_MAP)
+        if language != "en":
+            self._verb_map = {
+                str(k): str(v) for k, v in (rules.get("verb_capability_map") or {}).items()
+            }
         if verb_map:
             self._verb_map.update(verb_map)
+        self._explain_verbs = frozenset(rules.get("explain_verbs") or ())
+        self._explain_why_prefix = str(rules.get("explain_why_prefix") or "")
+        self._explain_why_marker = str(rules.get("explain_why_marker") or "")
+        self._explain_how_prefix = str(rules.get("explain_how_prefix") or "")
+        self._explain_how_marker = str(rules.get("explain_how_marker") or "")
+        self._why_strip_re = re.compile(rules.get("explain_why_strip_regex") or r"$^", flags=re.I)
+        self._how_strip_re = re.compile(rules.get("explain_how_strip_regex") or r"$^", flags=re.I)
+        self._article_re = re.compile(rules.get("article_strip_regex") or r"$^", flags=re.I)
+        self._trailing_action_re = re.compile(
+            rules.get("trailing_action_strip_regex") or r"$^", flags=re.I
+        )
+        self._aux_verb_re = re.compile(rules.get("aux_verb_strip_regex") or r"$^", flags=re.I)
 
     # ── Core Dispatch ─────────────────────────────────────────────────
 
@@ -296,13 +263,19 @@ class CommandDispatcher:
             ):
                 if self._resolver is None or self._resolver.has_capability("web.fetch"):
                     return "web.fetch"
-            if verb_lower in ("explain", "tell", "describe"):
-                if raw.startswith("explain why ") or " why " in raw:
+            if verb_lower in self._explain_verbs:
+                why_hit = (
+                    self._explain_why_prefix and raw.startswith(self._explain_why_prefix)
+                ) or (self._explain_why_marker and self._explain_why_marker in raw)
+                how_hit = (
+                    self._explain_how_prefix and raw.startswith(self._explain_how_prefix)
+                ) or (self._explain_how_marker and self._explain_how_marker in raw)
+                if why_hit:
                     if self._resolver is None or self._resolver.has_capability(
                         "knowledge.explain_why"
                     ):
                         return "knowledge.explain_why"
-                elif raw.startswith("explain how ") or " how " in raw:
+                elif how_hit:
                     if self._resolver is None or self._resolver.has_capability(
                         "knowledge.explain_how"
                     ):
@@ -399,14 +372,6 @@ class CommandDispatcher:
                 params["path"] = target
         elif capability == "fs.search":
             params["pattern"] = target or "*"
-        elif capability == "shell.exec":
-            # Extract shell command: strip leading imperative verb if present
-            raw = getattr(frame.metadata, "raw_text", "").strip()
-            words = raw.split(maxsplit=1)
-            if len(words) > 1 and words[0].lower() == (frame.predicate or "").lower():
-                params["command"] = words[1]
-            else:
-                params["command"] = target or raw
         elif capability == "git.status":
             pass  # No specific target needed
         elif capability in ("memory.store", "memory.recall", "memory.forget"):
@@ -421,17 +386,10 @@ class CommandDispatcher:
             from hbllm.hcir.language.core.reference import is_anaphoric_term
 
             raw = getattr(frame.metadata, "raw_text", "").strip().rstrip("?.!")
-            text = re.sub(
-                r"^(?:explain\s+why|why\s+does|why\s+do|why\s+did|why\s+is|why\s+are|why)\s+",
-                "",
-                raw,
-                flags=re.I,
-            )
-            text = re.sub(r"^(?:a|an|the)\s+", "", text, flags=re.I)
-            text = re.sub(
-                r"\s+(?:works?|occurs?|happens?|operates?|functions?)\s*$", "", text, flags=re.I
-            )
-            text = re.sub(r"\b(?:is|are|was|were|do|does|did)\b", " ", text, flags=re.I)
+            text = self._why_strip_re.sub("", raw)
+            text = self._article_re.sub("", text)
+            text = self._trailing_action_re.sub("", text)
+            text = self._aux_verb_re.sub(" ", text)
             text = " ".join(text.split()).strip()
             if (is_anaphoric_term(text) or not text) and target and not is_anaphoric_term(target):
                 text = target
@@ -442,17 +400,10 @@ class CommandDispatcher:
             from hbllm.hcir.language.core.reference import is_anaphoric_term
 
             raw = getattr(frame.metadata, "raw_text", "").strip().rstrip("?.!")
-            text = re.sub(
-                r"^(?:explain\s+how|how\s+does|how\s+do|how\s+did|how\s+is|how\s+are|how\s+to|how)\s+",
-                "",
-                raw,
-                flags=re.I,
-            )
-            text = re.sub(r"^(?:a|an|the)\s+", "", text, flags=re.I)
-            text = re.sub(
-                r"\s+(?:works?|occurs?|happens?|operates?|functions?)\s*$", "", text, flags=re.I
-            )
-            text = re.sub(r"\b(?:is|are|was|were|do|does|did)\b", " ", text, flags=re.I)
+            text = self._how_strip_re.sub("", raw)
+            text = self._article_re.sub("", text)
+            text = self._trailing_action_re.sub("", text)
+            text = self._aux_verb_re.sub(" ", text)
             text = " ".join(text.split()).strip()
             if (is_anaphoric_term(text) or not text) and target and not is_anaphoric_term(target):
                 text = target

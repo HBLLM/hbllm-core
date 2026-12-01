@@ -359,7 +359,7 @@ class HCIRNode(BaseModel):
     scope, and lifecycle — shared by every cognitive entity.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str = Field(default_factory=lambda: _new_id("n"))
     node_type: HCIRNodeType
@@ -429,11 +429,11 @@ class ConstraintNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.description and self.target:
-            self.description = self.target
+            object.__setattr__(self, "description", self.target)
         elif not self.target and self.description:
-            self.target = self.description
+            object.__setattr__(self, "target", self.description)
         if not self.expression and self.description:
-            self.expression = self.description
+            object.__setattr__(self, "expression", self.description)
 
 
 # ── Epistemology Hierarchy ───────────────────────────────────────────────
@@ -464,13 +464,13 @@ class ObservationNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.modality and self.sensor_modality:
-            self.modality = self.sensor_modality
+            object.__setattr__(self, "modality", self.sensor_modality)
         elif not self.sensor_modality and self.modality:
-            self.sensor_modality = self.modality
+            object.__setattr__(self, "sensor_modality", self.modality)
         if not self.payload and self.raw_payload:
-            self.payload = self.raw_payload
+            object.__setattr__(self, "payload", self.raw_payload)
         elif not self.raw_payload and self.payload:
-            self.raw_payload = self.payload
+            object.__setattr__(self, "raw_payload", self.payload)
 
 
 class VisualObservationNode(ObservationNode):
@@ -500,11 +500,11 @@ class VisualObservationNode(ObservationNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.caption and self.label:
-            self.caption = self.label
+            object.__setattr__(self, "caption", self.label)
         elif not self.label and self.caption:
-            self.label = self.caption
+            object.__setattr__(self, "label", self.caption)
         if not self.description and self.caption:
-            self.description = self.caption
+            object.__setattr__(self, "description", self.caption)
 
 
 class FactNode(HCIRNode):
@@ -519,9 +519,9 @@ class FactNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.claim and self.statement:
-            self.claim = self.statement
+            object.__setattr__(self, "claim", self.statement)
         elif not self.statement and self.claim:
-            self.statement = self.claim
+            object.__setattr__(self, "statement", self.claim)
         if self.certainty is not None:
             self.uncertainty.confidence = self.certainty
 
@@ -549,9 +549,9 @@ class BeliefNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.claim and self.statement:
-            self.claim = self.statement
+            object.__setattr__(self, "claim", self.statement)
         elif not self.statement and self.claim:
-            self.statement = self.claim
+            object.__setattr__(self, "statement", self.claim)
         if self.epistemic_confidence is not None:
             self.uncertainty.confidence = self.epistemic_confidence
 
@@ -615,9 +615,9 @@ class HypothesisNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.claim and self.statement:
-            self.claim = self.statement
+            object.__setattr__(self, "claim", self.statement)
         elif not self.statement and self.claim:
-            self.statement = self.claim
+            object.__setattr__(self, "statement", self.claim)
 
     supporting_evidence: list[str] = Field(default_factory=list)
     counter_evidence: list[str] = Field(default_factory=list)
@@ -713,9 +713,9 @@ class ActionNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.intent and self.action_type:
-            self.intent = self.action_type
+            object.__setattr__(self, "intent", self.action_type)
         elif not self.action_type and self.intent:
-            self.action_type = self.intent
+            object.__setattr__(self, "action_type", self.intent)
 
 
 class EventNode(HCIRNode):
@@ -907,9 +907,9 @@ class SkillNode(_HomoiconicProgramFields, HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.skill_name and self.name:
-            self.skill_name = self.name
+            object.__setattr__(self, "skill_name", self.name)
         elif not self.name and self.skill_name:
-            self.name = self.skill_name
+            object.__setattr__(self, "name", self.skill_name)
 
 
 class ProcedureNode(_HomoiconicProgramFields, HCIRNode):
@@ -926,9 +926,9 @@ class ProcedureNode(_HomoiconicProgramFields, HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.name and self.procedure_name:
-            self.name = self.procedure_name
+            object.__setattr__(self, "name", self.procedure_name)
         elif not self.procedure_name and self.name:
-            self.procedure_name = self.name
+            object.__setattr__(self, "procedure_name", self.name)
 
 
 class ConstructionNode(_HomoiconicProgramFields, HCIRNode):
@@ -949,9 +949,9 @@ class ConstructionNode(_HomoiconicProgramFields, HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.construction_name and self.name:
-            self.construction_name = self.name
+            object.__setattr__(self, "construction_name", self.name)
         elif not self.name and self.construction_name:
-            self.name = self.construction_name
+            object.__setattr__(self, "name", self.construction_name)
 
 
 # ── A14: Prediction-Error-Centered Learning Nodes ────────────────────────
@@ -1478,13 +1478,13 @@ class PhysicalEntityNode(HCIRNode):
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         if not self.entity_name and self.name:
-            self.entity_name = self.name
+            object.__setattr__(self, "entity_name", self.name)
         elif not self.name and self.entity_name:
-            self.name = self.entity_name
+            object.__setattr__(self, "name", self.entity_name)
         if not self.properties and self.observed_properties:
-            self.properties = self.observed_properties
+            object.__setattr__(self, "properties", self.observed_properties)
         elif not self.observed_properties and self.properties:
-            self.observed_properties = self.properties
+            object.__setattr__(self, "observed_properties", self.properties)
         if self.mass is not None and "mass" not in self.properties:
             self.properties["mass"] = self.mass
 

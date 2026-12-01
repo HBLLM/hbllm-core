@@ -12,8 +12,6 @@ from __future__ import annotations
 import numpy as np
 
 from hbllm.hcir.compiler import HCIRCompiler
-from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
-from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
 
 
@@ -65,8 +63,6 @@ def test_compiling_utterance_to_testable_causal_hypothesis() -> None:
 
     # Verify registered in theory
     assert pred in theory.causal_predicates
-    # Verify tool-barrier affinity was registered (red key tool clears red door barrier)
-    assert theory.has_tool_barrier_affinity(tool_feat=2, barrier_feat=2)
 
 
 def test_compiling_causal_rules_variations() -> None:
@@ -92,33 +88,3 @@ def test_compiling_causal_rules_variations() -> None:
         "if blue button pressed then laser deactivated", theory
     )
     assert pred4.relation == "implies"
-
-
-def test_autonomous_epistemic_engine_decision_explanation() -> None:
-    """Validate AutonomousEpistemicEngine produces human-interpretable natural language explanations."""
-    engine = AutonomousEpistemicEngine()
-
-    # 1. Idle state explanation
-    idle_explanation = engine.explain_last_decision()
-    assert "idle" in idle_explanation.lower()
-
-    # 2. Active decision explanation
-    engine.last_action = 2
-    engine.epistemic_phase = "Hypothesis Testing"
-    engine.active_subgoal = (5, 7)
-
-    # Condition on a causal hypothesis
-    hyp_pred = CausalPredicate(
-        variable="door_clearance",
-        operator="==",
-        value="unlocked",
-        relation="requires",
-        target_entity="key_01",
-    )
-    engine.symbolic_theory.record_causal_predicate(hyp_pred)
-
-    explanation = engine.explain_last_decision()
-    assert "action 2" in explanation.lower()
-    assert "hypothesis testing" in explanation.lower()
-    assert "(5, 7)" in explanation
-    assert "door_clearance" in explanation

@@ -356,7 +356,7 @@ class CounterfactualPlanner:
                 instructions=[
                     Instruction(
                         opcode=Opcode.ASSERT,
-                        params={"node_data": action.model_dump(), "author": author},
+                        params={"node_data": action.model_dump()},
                     ),
                     Instruction(
                         opcode=Opcode.EXECUTE,
@@ -538,7 +538,7 @@ class CounterfactualPlanner:
                     instructions=[
                         Instruction(
                             opcode=Opcode.ASSERT,
-                            params={"node_data": sim_node_data, "author": author},
+                            params={"node_data": sim_node_data},
                         ),
                         Instruction(
                             opcode=Opcode.EXECUTE,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from .deadlock_detector import CounterfactualDeadlockDetector
 from .types import (
     SokobanAction,
     SokobanObservation,
@@ -148,6 +149,7 @@ class NativeSokobanWrapper:
             5: int(SokobanTile.PLAYER),
         }
 
+        walls: set[tuple[int, int]] = set()
         if room is not None:
             h, w = room.shape
             grid = [
@@ -157,12 +159,24 @@ class NativeSokobanWrapper:
             for r in range(h):
                 for c in range(w):
                     tile = int(room[r][c])
+                    if tile == 0:
+                        walls.add((r, c))
                     if tile in (3, 4):
                         boxes.append((r, c))
                     if tile in (2, 3):
                         targets.append((r, c))
+            grid_shape = (h, w)
         else:
             grid = [[0 for _ in range(7)] for _ in range(7)]
+            grid_shape = (7, 7)
+
+        deadlock_eval = CounterfactualDeadlockDetector.detect(
+            boxes=set(boxes),
+            goals=set(targets),
+            static_barriers=walls,
+            grid_shape=grid_shape,
+        )
+        deadlock_type = deadlock_eval.deadlock_type if deadlock_eval.is_deadlock else None
 
         return SokobanObservation(
             grid=grid,
@@ -173,7 +187,8 @@ class NativeSokobanWrapper:
             max_steps=self.max_steps,
             done=done,
             won=won,
-            deadlock_detected=False,
+            deadlock_detected=deadlock_eval.is_deadlock,
+            deadlock_type=deadlock_type,
             info=info or {},
         )
 

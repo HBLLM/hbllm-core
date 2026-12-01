@@ -146,7 +146,8 @@ class ComprehensionStream:
                     metadata_channels,
                     timestamp,
                 )
-                self._concepts.append(unit)
+                if unit is not None:
+                    self._concepts.append(unit)
 
                 # Reset buffer
                 self._prev_concept_words = list(self._word_buffer)
@@ -157,7 +158,8 @@ class ComprehensionStream:
             concept_text = " ".join(self._word_buffer).strip()
             if concept_text:
                 unit = await self._process_concept(concept_text, {}, time.time())
-                self._concepts.append(unit)
+                if unit is not None:
+                    self._concepts.append(unit)
 
         return self._build_understanding()
 
@@ -166,17 +168,19 @@ class ComprehensionStream:
         text: str,
         channel_metadata: dict[str, float],
         timestamp: float,
-    ) -> ComprehensionUnit:
+    ) -> ComprehensionUnit | None:
         """Process a completed concept.
 
         THIS is where embeddings happen — called only on spike, not per token.
+        Returns None when the encoder fails (the concept is skipped rather than
+        represented by a meaningless zero vector).
         """
         # Expensive: ONNX embedding (~2ms) — but only per concept
         try:
             embedding = self.encoder(text)
         except Exception:
             logger.warning("Embedding failed for concept: '%s...'", text[:30])
-            embedding = np.zeros(384)
+            return None
 
         # Domain classification against centroids (~0.1ms)
         domain_scores: dict[str, float] = {}

@@ -7,9 +7,6 @@ from typing import Any
 
 import pytest
 
-from benchmarks.envs.grid_nav import GridNavEnvironment
-from benchmarks.envs.symbolic_rules import SymbolicRulesEnvironment
-from benchmarks.suites.runner import run_closed_loop_task
 from hbllm.hcir.abi import ExecutionMetrics
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import ActionModality, ActionNode, HCIRNodeType, SkillNode
@@ -32,10 +29,7 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
-from hbllm.hcir.world.episodic.models import EpisodicTransition, ProceduralMacro
-from hbllm.hcir.world.episodic.replay import HippocampalReplayConsolidator
 from hbllm.hcir.world.percept import EpisodeBoundary, EpisodeBoundaryKind
-from hbllm.hcir.world.working_memory.memory import PrefrontalWorkingMemory
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
 
@@ -271,20 +265,7 @@ class TestCrossSeedIsolationAndConsolidators:
             assert "key_seed1" not in dumped and "key_seed2" not in dumped
             assert "[8, 9]" not in dumped and "[3, 1]" not in dumped
 
-        wm = PrefrontalWorkingMemory()
-        macro = ProceduralMacro(
-            macro_id="m_surface",
-            action_sequence=[1, 2],
-            action_data_sequence=[None, None],
-            waypoints=[type("WP", (), {"role": "goal", "feature": 99, "target_pos": (6, 6)})()],
-        )
-        wm.register_procedural_skill("m_surface", macro.to_declarative_skill())
-        wm.sanitize_procedural_library_for_transfer()
-        sg_query = wm.procedural_library["m_surface"].program.subgoals[0].target_query
-        assert sg_query.get("role") == "goal"
-        assert "pos" not in sg_query and "feature" not in sg_query
-
-    def test_skill_chunker_and_replay_emit_constitutional_skill_nodes(self) -> None:
+    def test_skill_chunker_emits_constitutional_skill_nodes(self) -> None:
         ws = HCIRWorkspaceState(tenant_id="tenant_chunk")
         KernelServices.create_default(
             ws,
@@ -320,41 +301,34 @@ class TestCrossSeedIsolationAndConsolidators:
         res = ws.commit_operations(tx_ops, author="skill_chunker", tenant_id="tenant_chunk")
         assert res.is_committed
 
-        replay = HippocampalReplayConsolidator(min_motif_support=1)
-        traj = [
-            EpisodicTransition(step=0, avatar_pos=(0, 0), action_id=1),
-            EpisodicTransition(step=1, avatar_pos=(0, 1), action_id=2, is_success=True),
-            EpisodicTransition(step=2, avatar_pos=(0, 2), action_id=1),
-            EpisodicTransition(step=3, avatar_pos=(0, 3), action_id=2, is_success=True),
-        ]
-        schemas = replay.distill_semantic_schemas([traj])
-        replay_ops = replay.propose_consolidation_transactions(
-            schemas[:1], tenant_id="tenant_chunk"
+
+class TestCrossSeedConsolidationCount:
+    """Verify domain-blind symbolic skill consolidation increments consolidated count."""
+
+    def test_universal_planner_skills_increment_consolidated_count(self) -> None:
+        from hbllm.hcir.planning.universal import GoalSpec
+        from hbllm.runtime.bootstrap import count_consolidated_skills
+
+        sys = build_cognitive_system(
+            CognitiveSystemConfig(world_id="m4_skills", memory_dir=None, enable_grounding=False)
         )
-        assert len(replay_ops) == 1
-        assert replay_ops[0].node_data["node_type"] == "skill"
-        assert replay_ops[0].node_data["bytecode_stream"] is not None
-        assert ws.commit_operations(
-            replay_ops, author="HippocampalReplayConsolidator", tenant_id="tenant_chunk"
-        ).is_committed
-
-
-class TestCrossSeedBenchmarkObservability:
-    """Verify runner cross-seed consolidation reports non-zero skills_consolidated."""
-
-    @pytest.mark.parametrize(
-        "env_cls,task_id,seeds",
-        [(GridNavEnvironment, "gn_m4", [10, 11]), (SymbolicRulesEnvironment, "sr_m4", [70, 71])],
-    )
-    def test_cross_seed_runner_reports_nonzero_skills_consolidated(
-        self, env_cls: type, task_id: str, seeds: list[int]
-    ) -> None:
-        ok, steps, lats, errors, extra = run_closed_loop_task(
-            env_cls,
-            {"id": task_id, "seeds": seeds},
-            max_budget=60,
-            episodes=1,
-            cross_seed=True,
+        goal = GoalSpec(goal_id="g_done", target_facts={"done": True})
+        p = sys.engine.planner
+        p.record_transition(
+            prev_facts={"a": 0, "done": False},
+            action_id="step1",
+            params=None,
+            curr_facts={"a": 1, "done": False},
+            goals=(goal,),
+            workspace=sys.tiered_workspace,
         )
-        assert errors == []
-        assert extra["cross_seed_transfer"]["skills_consolidated"] > 0
+        p.record_transition(
+            prev_facts={"a": 1, "done": False},
+            action_id="step2",
+            params=None,
+            curr_facts={"a": 1, "done": True},
+            goals=(goal,),
+            is_success=True,
+            workspace=sys.tiered_workspace,
+        )
+        assert count_consolidated_skills(sys) > 0

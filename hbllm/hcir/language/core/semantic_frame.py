@@ -49,6 +49,7 @@ class LanguageErrorType(StrEnum):
     AMBIGUOUS_REFERENCE = "ambiguous_reference"  # Multiple candidate entities match
     UNSUPPORTED_CONSTRUCTION = "unsupported_construction"  # Grammatical pattern not supported
     UNSUPPORTED_LANGUAGE = "unsupported_language"  # Language code not recognized
+    PERSISTENCE_FAILED = "persistence_failed"  # Durable-tier commit rejected or failed
 
 
 @dataclass(frozen=True)

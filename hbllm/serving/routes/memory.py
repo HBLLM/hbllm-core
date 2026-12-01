@@ -362,7 +362,7 @@ async def list_rules(request: Request) -> Any:
     tenant_id = getattr(request.state, "tenant_id", None)
     if tenant_id and isinstance(tenant_id, str):
         registry = _state.get("cognitive_registry") or get_cognitive_registry()
-        for rule in registry.list_tenant_rules(tenant_id):
+        for rule in await asyncio.to_thread(registry.list_tenant_rules, tenant_id):
             rid = str(rule.get("id", ""))
             if rid and rid not in seen_ids:
                 seen_ids.add(rid)

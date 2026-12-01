@@ -65,8 +65,7 @@ from hbllm.hcir.world.percept import RetentionPolicy, apply_boundary_retention
 
 if TYPE_CHECKING:
     from hbllm.hcir.kernel.services import KernelServices
-    from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
-    from hbllm.hcir.world.engine_state import CognitiveContext
+    from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
     from hbllm.hcir.world.surprise_engine import SurpriseEngine
 
 logger = logging.getLogger(__name__)
@@ -114,7 +113,7 @@ class CorticalGroundingBridge:
         self.tx_manager = (
             transaction_manager
             or (services.transaction_manager if services is not None else None)
-            or TransactionManager(self.workspace)
+            or self.workspace.transaction_manager
         )
         self.symbolic_theory = symbolic_theory
         self.surprise_engine = surprise_engine
@@ -171,12 +170,6 @@ class CorticalGroundingBridge:
         self.relation_learner.reset()
         self.tracker.reset()
         self._committed_beliefs.clear()
-        if (
-            not boundary.is_same_context
-            and self.symbolic_theory is not None
-            and self.symbolic_theory.labels_non_stationary
-        ):
-            self.concept_store._concepts.clear()
         for ext in self.feature_registry.extractors:
             if hasattr(ext, "reset_traces"):
                 ext.reset_traces()
@@ -191,7 +184,7 @@ class CorticalGroundingBridge:
 
     def process_perception(
         self,
-        ctx: CognitiveContext | None = None,
+        ctx: Any | None = None,
         extracted_entities: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Stage 1: Converts incoming observation into SGE envelope and updates entity tracking."""
@@ -321,7 +314,6 @@ class CorticalGroundingBridge:
                 tracklet_id = TrackletRef(f"trk_{ent_id}")
             else:
                 best_trk_id: str | None = None
-                best_cand_id: str | None = None
                 best_dist = float("inf")
                 cand_pool = list(cands_by_color.get(int(color), ()))
                 if uncolored_cands:
@@ -341,9 +333,6 @@ class CorticalGroundingBridge:
                             prev_coords = last_p
                             if c.associated_tracklet_ids:
                                 best_trk_id = next(iter(c.associated_tracklet_ids))
-                                best_cand_id = cid
-                if best_cand_id is not None:
-                    matched_cand_ids.add(best_cand_id)
 
                 if best_trk_id is not None:
                     tracklet_id = TrackletRef(best_trk_id)
@@ -356,11 +345,16 @@ class CorticalGroundingBridge:
                 spatial_coords=pos,
                 metadata={"color": color, "role": role, "bbox": bbox},
             )
-            cand = self.tracker.auto_associate(tracklet_id, spatial_coords=pos)
+            cand = self.tracker.auto_associate(
+                tracklet_id,
+                spatial_coords=pos,
+                excluded_candidate_ids=matched_cand_ids,
+            )
             matched_cand_ids.add(cand.id)
             cand_state = self.tracker.get_candidate(cand.id)
             if cand_state is not None:
                 cand_state.properties["color"] = int(color)
+                cand_state.properties["_last_step"] = step
             if (
                 prev_coords is None
                 and cand_state is not None
@@ -383,6 +377,21 @@ class CorticalGroundingBridge:
                 "moved": moved,
                 "role": role,
             }
+
+        for prev_cand in active_cands:
+            prev_cid = prev_cand.candidate_ref.id
+            if prev_cid in matched_cand_ids:
+                continue
+            last_seen = int(prev_cand.properties.setdefault("_last_step", step))
+            if (step - last_seen) >= 4:
+                self.tracker.deactivate_candidate(prev_cid)
+                self.state.cached_entity_features.pop(prev_cid, None)
+                self.state.cached_entity_concepts.pop(prev_cid, None)
+                self.state.cached_entity_priors.pop(prev_cid, None)
+                self.state.cached_entity_multi_concepts.pop(prev_cid, None)
+
+        if len(self.tracker._tracklets) > 256:
+            self.tracker.prune_inactive(max_tracklets=256)
 
         scene_sig = tuple(
             (
@@ -422,11 +431,33 @@ class CorticalGroundingBridge:
 
         # 3. Dynamic Relation Induction (evaluate only dyads whose participants moved/changed)
         self.relation_learner.observe_entity_states(entity_states, timestamp=now)
+        cand_pairs = self.relation_learner.last_changed_pairs
+        if len(entity_states) > 12:
+            moved_pairs = {
+                pk
+                for pk in cand_pairs
+                if entity_states.get(pk[0], {}).get("moved", False)
+                or entity_states.get(pk[1], {}).get("moved", False)
+            }
+            if step == 0 and not moved_pairs:
+                moved_pairs = set(cand_pairs)
+
+            def _pair_dist_sq(pk: tuple[str, str]) -> float:
+                p0 = entity_states.get(pk[0], {}).get("position", (0.0, 0.0))
+                p1 = entity_states.get(pk[1], {}).get("position", (0.0, 0.0))
+                return (float(p0[0]) - float(p1[0])) ** 2 + (float(p0[1]) - float(p1[1])) ** 2
+
+            max_pairs = 10 if step == 0 else 6
+            if len(moved_pairs) > max_pairs:
+                moved_pairs = set(
+                    sorted(moved_pairs, key=lambda pk: (_pair_dist_sq(pk), pk))[:max_pairs]
+                )
+            cand_pairs = moved_pairs
         claims, ev_records = self.relation_learner.propose_claims(
             source_channel_id="cortical_perception",
             observation_id=obs_id,
             dependency_group=f"dep_cortex_s{step}",
-            candidate_pairs=self.relation_learner.last_changed_pairs,
+            candidate_pairs=cand_pairs,
         )
 
         # 3b. Fuzzy Adaptive Relation Evaluation & Dual-Channel Commit (ADR 006 Phase F1)
@@ -439,13 +470,19 @@ class CorticalGroundingBridge:
                     1.0, math.hypot(float(curr_grid_ctx.shape[-2]), float(curr_grid_ctx.shape[-1]))
                 )
             fuzzy_rel_summaries: list[dict[str, Any]] = []
-            for pair_key in self.relation_learner.last_changed_pairs:
+            for pair_key in cand_pairs:
                 history = self.relation_learner._dyad_histories.get(pair_key)
                 latest_dyad = history.latest() if history is not None else None
                 if latest_dyad is None:
                     continue
                 sub_st = entity_states.get(pair_key[0], {})
                 obj_st = entity_states.get(pair_key[1], {})
+                if (
+                    len(entity_states) > 12
+                    and not sub_st.get("moved", False)
+                    and not obj_st.get("moved", False)
+                ):
+                    continue
                 sub_bb = sub_st.get("bbox")
                 obj_bb = obj_st.get("bbox")
                 sub_ext = (
@@ -483,7 +520,7 @@ class CorticalGroundingBridge:
                     prev_fa = self.state.committed_fuzzy_assertions.get(f_key)
                     if (fa.degree >= 0.25 or prev_fa is not None) and (
                         prev_fa is None
-                        or abs(float(fa.degree) - prev_fa[0]) >= 0.10
+                        or abs(float(fa.degree) - prev_fa[0]) >= 0.25
                         or fa.model_version != prev_fa[1]
                     ):
                         fuzzy_assertions_to_commit.append(fa)
@@ -516,13 +553,6 @@ class CorticalGroundingBridge:
                     decision.posterior_belief,
                 )
                 committed_claims.append(claim.claim_id)
-
-        if to_commit:
-            try:
-                eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
-                self.committer.commit_decisions(to_commit, scope=eff_scope)
-            except Exception as exc:
-                logger.debug("Failed to commit batch claims: %s", exc)
 
         active_cands = self.tracker.get_active_candidates()
 
@@ -563,14 +593,7 @@ class CorticalGroundingBridge:
         concept_assignments: list[ConceptAssignment] = []
         feature_concept_ids: dict[int, str] = {}
         role_priors: dict[int, dict[str, float]] = {}
-        infer_priors = (
-            self.enable_fuzzy_grounding
-            or self.perception_mode in ("learned", "snn")
-            or (
-                self.symbolic_theory is not None
-                and self.symbolic_theory.has_prior_context_transition
-            )
-        ) and not (self.symbolic_theory is not None and self.symbolic_theory.labels_non_stationary)
+        infer_priors = self.enable_fuzzy_grounding or self.perception_mode in ("learned", "snn")
         for fv in feature_vectors:
             try:
                 entity_id: str | None = fv.feature_metadata.get("entity_id")
@@ -622,7 +645,7 @@ class CorticalGroundingBridge:
                             prev_fa = self.state.committed_fuzzy_assertions.get(f_key)
                             if (fa.degree >= 0.25 or prev_fa is not None) and (
                                 prev_fa is None
-                                or abs(float(fa.degree) - prev_fa[0]) >= 0.10
+                                or abs(float(fa.degree) - prev_fa[0]) >= 0.25
                                 or fa.model_version != prev_fa[1]
                             ):
                                 fuzzy_assertions_to_commit.append(fa)
@@ -643,16 +666,6 @@ class CorticalGroundingBridge:
             except Exception as exc:
                 logger.debug("ConceptLearner.learn failed for %s: %s", fv.feature_id, exc)
 
-        if fuzzy_assertions_to_commit:
-            try:
-                eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
-                self.committer.commit_fuzzy_assertions(
-                    fuzzy_assertions_to_commit,
-                    scope=eff_scope,
-                )
-            except Exception as exc:
-                logger.debug("Failed to commit batched fuzzy assertions: %s", exc)
-
         # Run concept maintenance (split/merge detection) periodically
         split_count = 0
         merge_count = 0
@@ -669,6 +682,7 @@ class CorticalGroundingBridge:
 
         # Promote eligible concepts to authoritative HCIR state (WP3: grounded concept promotion)
         promoted_concepts: list[str] = []
+        pending_promotions: list[tuple[Any, Any]] = []
         eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
         for concept in self.concept_store.get_all():
             cid = concept.concept_ref.id
@@ -683,13 +697,54 @@ class CorticalGroundingBridge:
                     concept=concept,
                     proposal_id=prop_id,
                 )
-                try:
-                    tx = self.committer.commit_concept_promotion(proposal, concept, scope=eff_scope)
-                    if tx.is_committed:
+                pending_promotions.append((proposal, concept))
+        batch_fn = getattr(self.committer, "commit_perception_batch", None)
+        non_empty_batches = (
+            int(bool(to_commit))
+            + int(bool(fuzzy_assertions_to_commit))
+            + int(bool(pending_promotions))
+        )
+        if non_empty_batches >= 2 and callable(batch_fn):
+            try:
+                txs, committed_promos = batch_fn(
+                    decisions=to_commit,
+                    fuzzy_assertions=fuzzy_assertions_to_commit,
+                    concept_promotions=pending_promotions,
+                    scope=eff_scope,
+                )
+                if txs and all(t.is_committed for t in txs):
+                    for concept in committed_promos:
+                        cid = concept.concept_ref.id
                         promoted_concepts.append(cid)
                         self.state.promoted_concept_ids.add(cid)
+            except Exception as exc:
+                logger.debug("Failed to commit coalesced SGE batch: %s", exc)
+        else:
+            if to_commit:
+                try:
+                    self.committer.commit_decisions(to_commit, scope=eff_scope)
                 except Exception as exc:
-                    logger.debug("Failed to commit concept promotion for %s: %s", cid, exc)
+                    logger.debug("Failed to commit batch claims: %s", exc)
+            if fuzzy_assertions_to_commit:
+                try:
+                    self.committer.commit_fuzzy_assertions(
+                        fuzzy_assertions_to_commit,
+                        scope=eff_scope,
+                    )
+                except Exception as exc:
+                    logger.debug("Failed to commit batched fuzzy assertions: %s", exc)
+            if pending_promotions:
+                try:
+                    txs = self.committer.commit_concept_promotions_batch(
+                        pending_promotions, scope=eff_scope
+                    )
+                    if txs and all(t.is_committed for t in txs):
+                        for _, concept in pending_promotions:
+                            cid = concept.concept_ref.id
+                            promoted_concepts.append(cid)
+                            self.state.promoted_concept_ids.add(cid)
+                except Exception as exc:
+                    logger.debug("Failed to commit batched concept promotions: %s", exc)
 
         self.state.last_feature_vectors = feature_vectors
         self.state.last_concept_assignments = concept_assignments
@@ -809,15 +864,11 @@ class CorticalGroundingBridge:
             if feat in haz_set:
                 roles.append("hazard")
             if theory is not None:
-                if theory.is_cargo(feat):
-                    roles.append("cargo")
                 if feat in theory.goal_features:
                     roles.append("goal")
-                if feat in theory.receptacle_features:
-                    roles.append("receptacle")
                 if feat in actuator_feats:
                     roles.append("actuator")
-                if (theory.is_barrier(feat) or feat in affinity_barriers) and feat not in haz_set:
+                if feat in affinity_barriers and feat not in haz_set:
                     roles.append("barrier")
             for r_name in roles:
                 if (feat, r_name) in seen_pairs:
@@ -958,7 +1009,7 @@ class CorticalGroundingBridge:
 
     def process_assimilation(
         self,
-        ctx: CognitiveContext | None = None,
+        ctx: Any | None = None,
         current_entity_states: dict[str, dict[str, Any]] | None = None,
         terminal: Any = None,
     ) -> dict[str, Any]:
@@ -1019,7 +1070,7 @@ class CorticalGroundingBridge:
 
     def process_motor(
         self,
-        ctx: CognitiveContext | None = None,
+        ctx: Any | None = None,
         proposed_action: Any = None,
         action_data: dict[str, Any] | None = None,
         world_state: dict[str, Any] | None = None,

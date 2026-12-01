@@ -24,6 +24,32 @@ from hbllm.hcir.world_kernel import WorldKernel
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+class _StubWorldPredictExecutor:
+    """Minimal world.predict executor: streams EXECUTE it to score candidates."""
+
+    @property
+    def is_available(self) -> bool:
+        return True
+
+    async def execute(self, params: dict) -> dict:
+        return {"predicted": True, "params": params}
+
+
+def _resolver_with_world_predict() -> CapabilityResolver:
+    from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+
+    resolver = CapabilityResolver()
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="world.predict",
+            implementation_id="stub_world_predict",
+            executor=_StubWorldPredictExecutor(),
+            priority=10,
+        )
+    )
+    return resolver
+
+
 class TestWorldModelNodes:
     def test_world_variable_node(self):
         node = WorldVariableNode(
@@ -120,7 +146,7 @@ class TestCounterfactualPlanner:
         services = KernelServices(
             workspace=ws,
             transaction_manager=TransactionManager(ws),
-            capability_resolver=CapabilityResolver(),
+            capability_resolver=_resolver_with_world_predict(),
             scheduler=KernelInstructionScheduler(),
         )
 

@@ -88,7 +88,7 @@ The runtime establishes complete LLM independence over structured problem classe
 
 ## The 14 Default Composable Reasoning Operators
 
-`create_default_operator_registry(enable_fuzzy_reasoning=...)` (`hbllm.hcir.reasoning.operators.registry`) registers **14 specialized operators** executing over immutable `FrozenGraphView` snapshots, alongside auxiliary structural engines (`RelationalSchemaInducer`, `SkillMacroChunker`, `TemporalVelocityModel`, `SourceVerifier`). When `enable_fuzzy_reasoning=True`, `DeductionOperator` propagates graded degrees via residuated fuzzy modus ponens (`FuzzyProfileId.LUKASIEWICZ`) and `SpatialOperator` enforces declarative `RelationCompositionPolicy` rules (seeded in `core_priors.hcir.yaml` as `prior_policy_relation_composition`) with `max_scale_ratio` guards (permitting scale-bounded `INSIDE ∘ NEAR` while blocking transitive `NEAR ∘ NEAR` drift and large-container `NEAR ∘ INSIDE`):
+`create_default_operator_registry(enable_fuzzy_reasoning=...)` (`hbllm.hcir.reasoning.operators.registry`) registers **14 specialized operators** executing over immutable `FrozenGraphView` snapshots, alongside auxiliary structural engines (`RelationalSchemaInducer`, `SkillMacroChunker`, `TemporalVelocityModel`). When `enable_fuzzy_reasoning=True`, `DeductionOperator` propagates graded degrees via residuated fuzzy modus ponens (`FuzzyProfileId.LUKASIEWICZ`) and `SpatialOperator` enforces declarative `RelationCompositionPolicy` rules (seeded in `core_priors.hcir.yaml` as `prior_policy_relation_composition`) with `max_scale_ratio` guards (permitting scale-bounded `INSIDE ∘ NEAR` while blocking transitive `NEAR ∘ NEAR` drift and large-container `NEAR ∘ INSIDE`):
 
 ```mermaid
 graph TB
@@ -138,7 +138,7 @@ graph TB
 | Operator | Module | Underlying Subsystem | Architectural Adaptation |
 |---|---|---|---|
 | **Prediction** | `operators/prediction.py` | `MarkovPredictor` | Reads event sequences from frozen HCIR, trains transient Markov model, proposes `PredictionNode` |
-| **Contradiction** | `operators/contradiction.py` | `ContradictionDetector` | Pure graph analysis: structural `CONTRADICTS` edges, claim negation patterns, prediction errors |
+| **Contradiction** | `operators/contradiction.py` | `ContradictionOperator` | Pure graph analysis: structural `CONTRADICTS` edges, claim negation patterns, prediction errors |
 | **Counterfactual** | `operators/counterfactual.py` | `CounterfactualReasoner` | Synchronous graph traversal calculating belief confidence deltas under hypothetical evidence removal |
 | **Causal** | `operators/causal.py` | `CausalOperator` | BFS traversal over `CAUSES` edges with probability decay, cycle guards, and transitive edge proposal |
 | **Active Inference** | `operators/active_inference.py` | `ActiveInferenceOperator` | Multi-attribute utility ranking ($Utility = w_1 R + w_2 I + w_3 V - w_4 \text{Risk} - w_5 \text{Cost}$) over candidate `ActionNode` items |
@@ -146,7 +146,7 @@ graph TB
 | **Embodied Causal** | `operators/embodied_causal.py` | `EmbodiedCausalOperator` | Backward-chaining action dependency resolution (`requires` / `produces`) for physical and simulated environments |
 | **SNN Reasoning** | `operators/snn_reasoning.py` | `SNNReasoningOperator` | Structural feature extraction evaluated through LIF spiking networks |
 
-> Auxiliary engines in `hbllm.hcir.reasoning.operators`: `RelationalSchemaInducer` (`relational_schema.py`), `SkillMacroChunker` (`skill_chunker.py`), `TemporalVelocityModel` (`temporal_dynamics.py`), and `SourceVerifier` (`source_verifier.py`).
+> Auxiliary engines in `hbllm.hcir.reasoning.operators`: `RelationalSchemaInducer` (`relational_schema.py`), `SkillMacroChunker` (`skill_chunker.py`), `TemporalVelocityModel` (`temporal_dynamics.py`).
 
 ---
 

@@ -16,7 +16,6 @@ from hbllm.hcir.graph import ActionNode, CognitiveGraph
 from hbllm.hcir.reasoning.operators.base import ProblemType, ReasoningProblem
 from hbllm.hcir.reasoning.operators.registry import create_default_operator_registry
 from hbllm.hcir.reasoning.unified_runtime import UnifiedReasoningRuntime
-from hbllm.hcir.world.predictors.physics import PhysicsPredictor
 
 from .perception import SokobanPerceptionAdapter
 from .predicates import register_sokoban_predicates
@@ -30,6 +29,87 @@ DIRECTION_DELTAS = [
     (SokobanAction.LEFT, 0, -1),
     (SokobanAction.RIGHT, 0, 1),
 ]
+
+
+class _SokobanDeadlockHelper:
+    """Plugin-local Sokoban corner & wall-line deadlock detector."""
+
+    @staticmethod
+    def is_corner_deadlock(
+        box_pos: tuple[int, int],
+        barrier_cells: set[tuple[int, int]],
+        target_positions: set[tuple[int, int]],
+        grid_shape: tuple[int, int],
+        step_size: int = 1,
+    ) -> bool:
+        if box_pos in target_positions:
+            return False
+        r, c = box_pos
+        h, w = grid_shape
+
+        def _blocked(nr: int, nc: int) -> bool:
+            return nr < 0 or nr >= h or nc < 0 or nc >= w or (nr, nc) in barrier_cells
+
+        up = _blocked(r - step_size, c)
+        down = _blocked(r + step_size, c)
+        left = _blocked(r, c - step_size)
+        right = _blocked(r, c + step_size)
+        return (up or down) and (left or right)
+
+    @staticmethod
+    def is_line_deadlock(
+        box_pos: tuple[int, int],
+        barrier_cells: set[tuple[int, int]],
+        target_positions: set[tuple[int, int]],
+        grid_shape: tuple[int, int],
+        step_size: int = 1,
+    ) -> bool:
+        if box_pos in target_positions:
+            return False
+        r, c = box_pos
+        h, w = grid_shape
+
+        def _blocked(nr: int, nc: int) -> bool:
+            return nr < 0 or nr >= h or nc < 0 or nc >= w or (nr, nc) in barrier_cells
+
+        for wr in (-step_size, step_size):
+            if _blocked(r + wr, c):
+                # Scan left and right along wall until corner or opening
+                left_ok = False
+                cc = c - step_size
+                while cc >= 0 and (r, cc) not in barrier_cells:
+                    if (r, cc) in target_positions or not _blocked(r + wr, cc):
+                        left_ok = True
+                        break
+                    cc -= step_size
+                right_ok = False
+                cc = c + step_size
+                while cc < w and (r, cc) not in barrier_cells:
+                    if (r, cc) in target_positions or not _blocked(r + wr, cc):
+                        right_ok = True
+                        break
+                    cc += step_size
+                if not left_ok and not right_ok:
+                    return True
+        for wc in (-step_size, step_size):
+            if _blocked(r, c + wc):
+                up_ok = False
+                rr = r - step_size
+                while rr >= 0 and (rr, c) not in barrier_cells:
+                    if (rr, c) in target_positions or not _blocked(rr, c + wc):
+                        up_ok = True
+                        break
+                    rr -= step_size
+                down_ok = False
+                rr = r + step_size
+                while rr < h and (rr, c) not in barrier_cells:
+                    if (rr, c) in target_positions or not _blocked(rr, c + wc):
+                        down_ok = True
+                        break
+                    rr += step_size
+                if not up_ok and not down_ok:
+                    return True
+        return False
 
 
 class SokobanActionAdapter:
@@ -280,7 +360,7 @@ class SokobanActionAdapter:
                     if self._is_2x2_deadlock(push_to, walls, new_boxes, targets):
                         continue
 
-                    if PhysicsPredictor.is_line_deadlock(
+                    if _SokobanDeadlockHelper.is_line_deadlock(
                         box_pos=push_to,
                         barrier_cells=walls,
                         target_positions=targets,

@@ -56,3 +56,24 @@ def test_extract_arc_objects_does_not_mutate_engine_state() -> None:
             assert after[attr] == prev, (
                 f"engine.{attr} mutated by extract_arc_objects: {prev!r} -> {after[attr]!r}"
             )
+
+
+def test_extract_components_vectorized_matches_bfs_fallback(monkeypatch) -> None:
+    """Vectorized connected components match pure-Python BFS on cells, sizes, and bboxes."""
+    from plugins.arc_agi_adapter import arc_perception
+
+    grid = np.zeros((10, 10), dtype=np.int32)
+    grid[1:3, 1:4] = 2  # single 2x3 block
+    grid[5, 5] = 2  # separate component of same color 2
+    grid[6, 6] = 2  # diagonal only -> separate under 4-connectivity
+    grid[7:9, 2:5] = 9  # skip_val candidate
+    grid[0, :] = 1  # border wall/component
+
+    fast_objs = arc_perception._extract_components(grid, 0, skip_val=9)
+    monkeypatch.setattr(arc_perception, "_cv2", None)
+    bfs_objs = arc_perception._extract_components(grid, 0, skip_val=9)
+
+    fast_sig = [(o.feature, o.size, o.bounding_box, sorted(o.cells)) for o in fast_objs]
+    bfs_sig = [(o.feature, o.size, o.bounding_box, sorted(o.cells)) for o in bfs_objs]
+    assert sorted(fast_sig) == sorted(bfs_sig)
+    assert all(o.feature != 9 for o in fast_objs)

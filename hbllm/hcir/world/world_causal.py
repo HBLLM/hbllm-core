@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
 if TYPE_CHECKING:
+    from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
     from hbllm.hcir.world.causal_discovery import CausalPredicate
-    from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +140,7 @@ class WorldCausalGraph:
 
     def to_world_theory(self) -> HCIRSymbolicWorldTheory:
         """Synthesize an empirical HCIRSymbolicWorldTheory from causal graph edges."""
-        from hbllm.hcir.world.cortex_causal import HCIRSymbolicWorldTheory
+        from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory
 
         theory = HCIRSymbolicWorldTheory()
         theory.goal_predicates.extend(self.export_causal_predicates())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import re
 from collections.abc import Mapping, Sequence
@@ -13,8 +14,11 @@ import yaml
 from hbllm.hcir.bytecode import InstructionStream
 from hbllm.hcir.fuzzy import RelationCompositionPolicy
 from hbllm.hcir.graph import (
+    ActionNode,
+    BeliefNode,
     ConceptNode,
     ConstructionNode,
+    GoalNode,
     HCIREdge,
     HCIREdgeType,
     LearnedRuleNode,
@@ -75,7 +79,13 @@ def _normalize_seed_bundle_dict(parsed: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _load_seed_file(seed_path: Path, *, check_purity: bool = False) -> dict[str, Any]:
+@functools.lru_cache(maxsize=16)
+def _load_cached_seed_mapping(
+    path_str: str,
+    mtime_ns: int,
+    check_purity: bool,
+) -> dict[str, Any]:
+    seed_path = Path(path_str)
     raw_text = seed_path.read_text(encoding="utf-8")
     if check_purity:
         _assert_domain_purity(raw_text)
@@ -88,8 +98,19 @@ def _load_seed_file(seed_path: Path, *, check_purity: bool = False) -> dict[str,
         return _normalize_seed_bundle_dict(parsed)
     loaded = yaml.safe_load(raw_text)
     if not isinstance(loaded, Mapping):
-        raise ValueError(f"Invalid seed format in {seed_path}: expected mapping")
+        raise ValueError(f"Invalid seed format in {path_str}: expected mapping")
     return dict(loaded)
+
+
+def _load_seed_file(seed_path: Path, *, check_purity: bool = False) -> dict[str, Any]:
+    resolved = Path(seed_path).resolve()
+    cached = _load_cached_seed_mapping(str(resolved), resolved.stat().st_mtime_ns, check_purity)
+    return copy.deepcopy(cached)
+
+
+def load_hcir_seed_spec(path: Path | str) -> dict[str, Any]:
+    """Load and validate a plugin or external declarative `.hcir` / `.hcir.yaml` seed."""
+    return _load_seed_file(Path(path), check_purity=False)
 
 
 def load_core_priors_spec(path: Path | None = None) -> dict[str, Any]:
@@ -138,9 +159,7 @@ def _commit_seed_ops(
     from hbllm.hcir.workspace_tiers import TieredWorkspace
 
     ws = target.brain if isinstance(target, TieredWorkspace) else target
-    resolved_grant = grant or (
-        getattr(target, "_system_grant", None) if isinstance(target, TieredWorkspace) else None
-    )
+    resolved_grant = grant or (target.system_grant if isinstance(target, TieredWorkspace) else None)
     filtered = [
         op
         for op in ops
@@ -218,11 +237,15 @@ def load_seeded_composition_policy(path: Path | None = None) -> RelationComposit
 
 
 def build_core_prior_operations(
-    spec: Mapping[str, Any] | None = None, *, tenant_id: str | None = None
+    spec: Mapping[str, Any] | None = None,
+    *,
+    tenant_id: str | None = None,
+    created_by: str = "core_priors_seed",
+    seed_tag: str = "core_prior",
 ) -> list[TransactionOperation]:
-    """Compile validated `core_priors.hcir.yaml` entries into atomic `TransactionOperation`s."""
+    """Compile validated `.hcir` seed entries into atomic `TransactionOperation`s."""
     data = spec if spec is not None else load_core_priors_spec()
-    prov = Provenance(created_by="core_priors_seed")
+    prov = Provenance(created_by=created_by)
     kw: dict[str, Any] = {
         "lifecycle": NodeLifecycle.VALIDATED,
         "provenance": prov,
@@ -234,23 +257,72 @@ def build_core_prior_operations(
                 id=str(c["id"]),
                 label=str(c["label"]),
                 definition=str(c.get("definition", "")),
-                domain=str(c.get("domain", "core_priors")),
+                domain=str(c.get("domain", seed_tag)),
                 confidence=float(c.get("confidence", 0.99)),
-                tags=["core_prior", str(c.get("domain", "core_priors"))],
+                properties=dict(c.get("properties", {})),
+                tags=[seed_tag, str(c.get("domain", seed_tag))],
                 **kw,
             )
         )
-        for c in data.get("concepts", ())
+        for c in (*data.get("concepts", ()), *data.get("knowledge", ()))
     ]
+    ops.extend(
+        _upsert(
+            ActionNode(
+                id=str(a.get("id") or f"action_{a['action_id']}"),
+                intent=str(a.get("intent") or a.get("name") or a["action_id"]),
+                action_type=str(a.get("action_type") or a.get("intent") or "execute"),
+                estimated_cost=int(a.get("cost", 1)),
+                parameters=dict(a.get("parameters", {})),
+                properties={
+                    "action_id": a.get("action_id", a.get("id")),
+                    "preconditions": dict(a.get("preconditions", {})),
+                    **dict(a.get("properties", {})),
+                },
+                tags=[seed_tag, "seeded_action", *[str(t) for t in a.get("tags", ())]],
+                **kw,
+            )
+        )
+        for a in data.get("actions", ())
+    )
+    ops.extend(
+        _upsert(
+            BeliefNode(
+                id=str(m["id"]),
+                claim=str(m.get("claim") or m.get("statement") or ""),
+                belief_type=str(m.get("belief_type", "factual")),
+                epistemic_confidence=float(m.get("confidence", 0.9)),
+                properties=dict(m.get("properties", {})),
+                tags=[seed_tag, "seeded_memory", *[str(t) for t in m.get("tags", ())]],
+                **kw,
+            )
+        )
+        for m in data.get("memories", ())
+    )
+    ops.extend(
+        _upsert(
+            GoalNode(
+                id=str(g["id"]),
+                description=str(g.get("description", "")),
+                priority=float(g.get("priority", 0.8)),
+                properties=dict(g.get("properties", {})),
+                tags=[seed_tag, "seeded_goal", *[str(t) for t in g.get("tags", ())]],
+                **kw,
+            )
+        )
+        for g in data.get("goals", ())
+    )
     ops.extend(
         _upsert(
             LearnedRuleNode(
                 id=str(r["id"]),
                 condition=str(r["condition"]),
                 prediction=str(r["prediction"]),
-                domain=str(r.get("domain", "core_priors")),
+                domain=str(r.get("domain", seed_tag)),
                 confidence=float(r.get("confidence", 0.9)),
-                tags=["core_prior", "innate_rule"],
+                parameters=list(r.get("parameters", ())),
+                properties=dict(r.get("properties", {})),
+                tags=[seed_tag, "innate_rule", *[str(t) for t in r.get("tags", ())]],
                 **kw,
             )
         )
@@ -268,7 +340,8 @@ def build_core_prior_operations(
                 bytecode_stream=InstructionStream.model_validate(s["bytecode_stream"]).model_dump(),
                 alpha_success=float(s.get("alpha_success", 5.0)),
                 beta_failure=float(s.get("beta_failure", 1.0)),
-                tags=["core_prior", "innate_skill"],
+                properties=dict(s.get("properties", {})),
+                tags=[seed_tag, "innate_skill", *[str(t) for t in s.get("tags", ())]],
                 **kw,
             )
         )
@@ -298,7 +371,7 @@ def build_core_prior_operations(
                     domain="spatial_topology",
                     confidence=0.99,
                     properties={"policy": policy.model_dump()},
-                    tags=["core_prior", "composition_policy"],
+                    tags=[seed_tag, "composition_policy"],
                     **kw,
                 )
             )
@@ -317,6 +390,25 @@ def hydrate_core_priors(
     if path is None:
         count += hydrate_constructions(target, grant=grant, tenant_id=tenant_id)
     return count
+
+
+def hydrate_hcir_seed(
+    target: Any,
+    path: Path | str,
+    *,
+    grant: Any = None,
+    tenant_id: str | None = None,
+    author: str = "plugin_seed_loader",
+) -> int:
+    """Hydrate a domain/plugin `.hcir` / `.hcir.yaml` seed into `TieredWorkspace` transactionally."""
+    spec = load_hcir_seed_spec(path)
+    ops = build_core_prior_operations(
+        spec,
+        tenant_id=tenant_id,
+        created_by=author,
+        seed_tag="plugin_seed",
+    )
+    return _commit_seed_ops(target, ops, author=author, grant=grant, tenant_id=tenant_id)
 
 
 def load_skills_seed(path: Path) -> list[SkillNode]:

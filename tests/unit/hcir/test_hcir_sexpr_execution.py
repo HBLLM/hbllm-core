@@ -180,7 +180,6 @@ async def test_nested_fork_fuzzy_unify_alpha_cut_call_merge_rollback_equivalence
                             "description": "Reached target",
                             "resolved": True,
                         },
-                        "author": "skill_mark_reached",
                         "bind": "$r1",
                     },
                 ),

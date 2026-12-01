@@ -348,9 +348,17 @@ class SandboxedExecutor:
         timeout = self.resource_limits.timeout_seconds or 5.0
         loop = asyncio.get_running_loop()
         try:
-            result = await loop.run_in_executor(
-                None, lambda: _await_child(proc, parent_conn, timeout)
+            # Enforce the wall-clock timeout at the parent level regardless of
+            # RLIMIT availability or executor-thread scheduling delays.
+            result = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: _await_child(proc, parent_conn, timeout)),
+                timeout=timeout + 5.0,
             )
+        except (TimeoutError, asyncio.TimeoutError):
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(1)
+            raise TimeoutError(f"sandboxed executor exceeded {timeout}s wall-clock") from None
         finally:
             parent_conn.close()
         kind, *rest = result
@@ -399,6 +407,31 @@ def _await_child(proc: Any, conn: Any, timeout: float) -> tuple:
     return ("err", "TimeoutError", "")
 
 
+def _current_process_virtual_bytes() -> int:
+    """Read current Linux/proc virtual address space (bytes) before applying RLIMIT_AS."""
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as fh:
+            pages = int(fh.read().split()[0])
+        return max(0, pages * os.sysconf("SC_PAGE_SIZE"))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0
+
+
+def _compute_rlimit_as_bytes(
+    max_memory_mb: int,
+    *,
+    virtual_bytes: int,
+    cur_hard: int,
+    rlim_infinity: int,
+) -> int:
+    """Grant *max_memory_mb* headroom above inherited forked mappings, bounded by *cur_hard*."""
+    headroom = max(1, int(max_memory_mb)) * 1024 * 1024
+    target = max(0, int(virtual_bytes)) + headroom
+    if cur_hard != rlim_infinity:
+        target = min(target, cur_hard)
+    return target
+
+
 def _sandboxed_child_main(
     conn: Any,
     payload: bytes,
@@ -417,14 +450,25 @@ def _sandboxed_child_main(
     workdir = os.path.realpath(workdir)  # /var -> /private/var on macOS
     os.environ["HBLLM_SANDBOX"] = "1"
 
+    # Scrub inherited secrets/credentials from the child environment.
+    _secret_markers = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL")
+    for env_name in list(os.environ):
+        if any(marker in env_name.upper() for marker in _secret_markers):
+            os.environ.pop(env_name, None)
+
     try:
         cpu = max(1, int(resource_limits.max_cpu_seconds))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     except (ValueError, OSError, AttributeError):
         pass
     try:
-        mem = resource_limits.max_memory_mb * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+        target = _compute_rlimit_as_bytes(
+            resource_limits.max_memory_mb,
+            virtual_bytes=_current_process_virtual_bytes(),
+            cur_hard=resource.getrlimit(resource.RLIMIT_AS)[1],
+            rlim_infinity=resource.RLIM_INFINITY,
+        )
+        resource.setrlimit(resource.RLIMIT_AS, (target, target))
     except (ValueError, OSError, AttributeError):
         pass  # RLIMIT_AS unsupported on some platforms (e.g. macOS)
 
@@ -432,7 +476,35 @@ def _sandboxed_child_main(
     allow_sub = permissions.allow_subprocess
     allow_fs = permissions.allow_filesystem
 
+    def _allowed_read_prefixes() -> tuple[str, ...]:
+        import site
+
+        roots = {
+            workdir,
+            "/dev",
+            os.path.realpath(sys.prefix),
+            os.path.realpath(sys.base_prefix),
+        }
+        try:
+            for p in site.getsitepackages():
+                roots.add(os.path.realpath(p))
+        except (AttributeError, OSError):
+            pass
+        try:
+            import hbllm
+
+            roots.add(os.path.realpath(os.path.dirname(hbllm.__file__)))
+        except (ImportError, AttributeError, OSError):
+            pass
+        return tuple(roots)
+
+    read_roots = _allowed_read_prefixes() if not allow_fs else ()
+
     def _audit(event: str, args: tuple) -> None:
+        if event == "import":
+            module_name = str(args[0]).split(".", 1)[0] if args else ""
+            if module_name in {"ctypes", "_ctypes", "cffi"}:
+                raise PermissionError(f"sandbox denied FFI import: {module_name}")
         if not allow_net and event in {
             "socket.connect",
             "socket.connect_ex",
@@ -452,9 +524,12 @@ def _sandboxed_child_main(
             raise PermissionError(f"sandbox denied subprocess operation: {event}")
         if not allow_fs and event == "open":
             path, mode = args[0], (args[1] if len(args) > 1 else "r")
+            resolved = os.path.realpath(str(path))
             if any(m in str(mode) for m in ("w", "a", "x", "+")):
-                if not os.path.realpath(str(path)).startswith(workdir):
+                if not resolved.startswith(workdir):
                     raise PermissionError(f"sandbox denied filesystem write: {path}")
+            elif not resolved.startswith(read_roots):
+                raise PermissionError(f"sandbox denied filesystem read: {path}")
 
     sys.addaudithook(_audit)
 

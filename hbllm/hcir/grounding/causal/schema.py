@@ -117,20 +117,24 @@ class LatentCausalVariable:
         )
 
     def to_transaction_operations(self) -> list[Any]:
+        from hbllm.hcir.nodes import WorldVariableNode
         from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=f"latent_var_{self.variable_id}",
-                node_data={
-                    "variable_id": self.variable_id,
-                    "action_type": self.action_type,
-                    "target_role": self.target_role,
-                    "precondition": dict(self.precondition),
-                    "probability_true": self.probability_true,
-                    "confidence": self.confidence,
-                },
+                node_data=WorldVariableNode(
+                    id=f"latent_var_{self.variable_id}",
+                    properties={
+                        "variable_id": self.variable_id,
+                        "action_type": self.action_type,
+                        "target_role": self.target_role,
+                        "precondition": dict(self.precondition),
+                        "probability_true": self.probability_true,
+                        "confidence": self.confidence,
+                    },
+                ).model_dump(mode="json"),
             )
         ]
 

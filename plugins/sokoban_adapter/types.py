@@ -40,6 +40,7 @@ class SokobanDeadlockType(StrEnum):
     CORNER = "corner_deadlock"
     WALL_FREEZE = "wall_freeze_deadlock"
     SQUARE_2X2 = "square_2x2_deadlock"
+    LINE_FREEZE = "line_freeze_deadlock"
 
 
 class SokobanTier(StrEnum):
@@ -79,4 +80,5 @@ class SokobanObservation:
     done: bool = False
     won: bool = False
     deadlock_detected: bool = False
+    deadlock_type: SokobanDeadlockType | None = None
     info: dict[str, Any] = field(default_factory=dict)

@@ -131,12 +131,14 @@ class CausalReasoner:
         max_depth: int = 3,
         min_probability: float = 0.3,
         top_k: int = 5,
+        max_paths: int = 256,
     ) -> None:
         self._graph = causal_graph
         self._network = reasoning_network or ReasoningNetwork()
         self._max_depth = max_depth
         self._min_probability = min_probability
         self._top_k = top_k
+        self._max_paths = max_paths
 
     def reason(self, concept_ids: list[str]) -> list[CausalChain]:
         """Find and evaluate causal chains from concept IDs.
@@ -264,6 +266,8 @@ class CausalReasoner:
         queue: deque[tuple[str, list[CausalLink], set[str]]] = deque([(start_id, [], {start_id})])
 
         while queue:
+            if len(all_paths) >= self._max_paths:
+                break
             current_id, current_path, visited = queue.popleft()
 
             if len(current_path) >= max_depth:
@@ -284,6 +288,8 @@ class CausalReasoner:
 
                 # Record this path
                 all_paths.append(new_path)
+                if len(all_paths) >= self._max_paths:
+                    break
 
                 # Continue BFS if we haven't hit max depth
                 if len(new_path) < max_depth:

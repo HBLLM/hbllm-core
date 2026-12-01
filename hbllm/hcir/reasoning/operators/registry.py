@@ -299,7 +299,11 @@ class OperatorRegistry:
         return max(0.0, min(1.0, base))
 
 
-def create_default_operator_registry(*, enable_fuzzy_reasoning: bool = False) -> OperatorRegistry:
+def create_default_operator_registry(
+    *,
+    enable_fuzzy_reasoning: bool = False,
+    enable_concept_predictions: bool = False,
+) -> OperatorRegistry:
     """Create and return an OperatorRegistry pre-loaded with standard reasoning operators."""
     from hbllm.hcir.reasoning.operators.abduction import AbductionOperator
     from hbllm.hcir.reasoning.operators.active_inference import ActiveInferenceOperator
@@ -326,7 +330,7 @@ def create_default_operator_registry(*, enable_fuzzy_reasoning: bool = False) ->
     registry.register(AnalogyOperator())
     registry.register(CounterfactualOperator())
     registry.register(ContradictionOperator())
-    registry.register(PredictionOperator())
+    registry.register(PredictionOperator(use_concept_priors=enable_concept_predictions))
     registry.register(SimulationOperator())
     registry.register(ActiveInferenceOperator())
     registry.register(EmbodiedCausalOperator())

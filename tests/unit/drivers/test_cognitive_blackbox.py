@@ -209,7 +209,7 @@ def test_cognitive_blackbox_causal_induction():
 
 def test_cognitive_blackbox_decide_load_bearing_state_mutation():
     """Verify that decide() prioritizes navigating to a switch trigger when goal is obstructed by barriers."""
-    from hbllm.hcir.spatial_planner import EntityRole, SpatialEntity
+    from hbllm.hcir.spatial_entities import EntityRole, SpatialEntity
     from hbllm.hcir.world.motor_calibration import ActionDynamicsModel, StateMutationModel
 
     blackbox = CognitiveBlackbox()

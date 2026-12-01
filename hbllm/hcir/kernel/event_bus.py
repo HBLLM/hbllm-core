@@ -53,6 +53,9 @@ class KernelEventType(StrEnum):
     TRANSACTION_COMMITTED = "transaction.committed"
     TRANSACTION_REJECTED = "transaction.rejected"
 
+    # Storage maintenance
+    STORE_COMPACTION_FAILED = "store.compaction_failed"
+
     # Capability lifecycle
     CAPABILITY_REGISTERED = "capability.registered"
     CAPABILITY_BOUND = "capability.bound"
@@ -143,6 +146,8 @@ class KernelEventBus:
         self._history: deque[KernelEvent] = deque(maxlen=history_size)
         self._history_size = history_size
         self._event_count = 0
+        # Strong refs to spawned handler tasks so they are never GC'd mid-flight.
+        self._tasks: set[asyncio.Task[Any]] = set()
 
     def _rebuild_prefix_cache(self) -> None:
         """Rebuild the prefix topic cache for O(1) prefix lookup."""
@@ -212,15 +217,16 @@ class KernelEventBus:
         for event in events:
             self.publish(event)
 
-    @staticmethod
-    def _safe_call(handler: KernelEventHandler, event: KernelEvent) -> None:
+    def _safe_call(self, handler: KernelEventHandler, event: KernelEvent) -> None:
         """Call a handler, catching exceptions and safely scheduling async coroutines."""
         try:
             res = handler(event)
             if inspect.iscoroutine(res):
                 try:
                     loop = asyncio.get_running_loop()
-                    loop.create_task(res)
+                    task = loop.create_task(res)
+                    self._tasks.add(task)
+                    task.add_done_callback(self._task_done)
                 except RuntimeError:
                     asyncio.run(res)
         except Exception as exc:
@@ -229,6 +235,14 @@ class KernelEventBus:
                 event.event_type,
                 exc,
             )
+
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Kernel event task failed: %s", exc)
 
     async def wait_for(
         self,

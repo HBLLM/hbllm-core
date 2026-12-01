@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from hbllm.hcir.graph import CognitiveCategory, HCIRNode, HCIRNodeType, Scope
-from hbllm.hcir.kernel.governance.constitutional_verifier import ConstitutionalVerifier
+from hbllm.hcir.kernel.commit_authority import CommitAuthorityRegistry
+from hbllm.hcir.kernel.verification import ScopeVerifier
 from hbllm.hcir.transactions import HCIRTransaction, Provenance, TransactionOp, TransactionOperation
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
@@ -20,8 +21,9 @@ def test_tiered_workspace_and_forks_preserve_tenant_id() -> None:
     assert tw.working_state.fork("sim_a").tenant_id == "tenant_a"
 
 
-def test_constitutional_verifier_blocks_cross_tenant_default_and_unscoped_writes() -> None:
-    verifier = ConstitutionalVerifier(enforce_scope_isolation=True)
+def test_scope_verifier_blocks_cross_tenant_default_and_unscoped_writes() -> None:
+    # A6: scope isolation lives in ScopeVerifier (grant-based privileged path).
+    verifier = ScopeVerifier(authority_registry=CommitAuthorityRegistry())
     ws = HCIRWorkspaceState(tenant_id="tenant_a")
     node = HCIRNode(
         id="n1",
@@ -46,12 +48,13 @@ def test_constitutional_verifier_blocks_cross_tenant_default_and_unscoped_writes
     )
     assert verifier.verify(tx_default, ws) is False
 
-    # 3. Unscoped non-system tx rejected against tenant_a workspace
+    # 3. Unscoped tx is allowed: the kernel stamps the workspace tenant (A7),
+    # so the effective tenant is tenant_a and the node owner matches.
     tx_unscoped = HCIRTransaction(
         author="external_plugin",
         operations=[TransactionOperation(op=TransactionOp.ADD_NODE, node_data=node.model_dump())],
     )
-    assert verifier.verify(tx_unscoped, ws) is False
+    assert verifier.verify(tx_unscoped, ws) is True
 
     # 4. Matching tenant_a tx succeeds
     tx_valid = HCIRTransaction(

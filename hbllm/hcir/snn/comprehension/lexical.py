@@ -12,6 +12,11 @@ Layer 1 — LexicalSignals:
 
 from __future__ import annotations
 
+from hbllm.hcir.seed.loader import load_constructions_spec
+
+_LEXICAL_RULES = load_constructions_spec("en").get("lexical_rules", {})
+
+
 import re  # noqa: F401 — used implicitly by callers for pattern work
 from typing import TYPE_CHECKING
 
@@ -21,168 +26,24 @@ if TYPE_CHECKING:
 # ── Frozenset vocabularies ────────────────────────────────────────────────
 
 _TECHNICAL_TERMS_BASE: frozenset[str] = frozenset(
-    {
-        "api",
-        "auth",
-        "database",
-        "server",
-        "deploy",
-        "production",
-        "error",
-        "bug",
-        "config",
-        "docker",
-        "kubernetes",
-        "nginx",
-        "firebase",
-        "flutter",
-        "laravel",
-        "django",
-        "react",
-        "sql",
-        "redis",
-        "cache",
-        "token",
-        "jwt",
-        "oauth",
-        "ssl",
-        "https",
-        "cpu",
-        "gpu",
-        "memory",
-        "thread",
-        "async",
-        "queue",
-        "webhook",
-        "endpoint",
-        "middleware",
-        "backend",
-        "frontend",
-        "runtime",
-        "compiler",
-        "debugger",
-        "pipeline",
-        "microservice",
-        "container",
-        "cluster",
-        "schema",
-        "migration",
-        "graphql",
-        "rest",
-        "grpc",
-        "websocket",
-        "terraform",
-        "ansible",
-        "cicd",
-        "prometheus",
-        "grafana",
-    }
+    str(w) for w in (_LEXICAL_RULES.get("technical_terms") or [])
 )
 
 # Mutable copy — extended at startup via populate_from_registry()
 _TECHNICAL_TERMS: set[str] = set(_TECHNICAL_TERMS_BASE)
 
 _CONSTRAINT_WORDS: frozenset[str] = frozenset(
-    {
-        "only",
-        "except",
-        "but",
-        "unless",
-        "however",
-        "although",
-        "instead",
-        "rather",
-        "despite",
-        "without",
-        "never",
-        "always",
-        "specifically",
-        "exclusively",
-    }
+    str(w) for w in (_LEXICAL_RULES.get("constraint_words") or [])
 )
 
-_SHIFT_WORDS: frozenset[str] = frozenset(
-    {
-        "and",
-        "also",
-        "plus",
-        "additionally",
-        "moreover",
-        "then",
-        "next",
-        "after",
-        "finally",
-        "meanwhile",
-    }
-)
+_SHIFT_WORDS: frozenset[str] = frozenset(str(w) for w in (_LEXICAL_RULES.get("shift_words") or []))
 
 _QUESTION_WORDS: frozenset[str] = frozenset(
-    {
-        "what",
-        "how",
-        "why",
-        "where",
-        "when",
-        "which",
-        "who",
-        "can",
-        "could",
-        "should",
-        "would",
-        "does",
-        "is",
-    }
+    str(w) for w in (_LEXICAL_RULES.get("question_words") or [])
 )
 
 _STOPWORDS: frozenset[str] = frozenset(
-    {
-        "the",
-        "a",
-        "an",
-        "is",
-        "are",
-        "was",
-        "were",
-        "to",
-        "in",
-        "of",
-        "for",
-        "on",
-        "with",
-        "it",
-        "this",
-        "that",
-        "i",
-        "my",
-        "be",
-        "been",
-        "being",
-        "have",
-        "has",
-        "had",
-        "do",
-        "did",
-        "at",
-        "by",
-        "from",
-        "or",
-        "as",
-        "if",
-        "so",
-        "no",
-        "not",
-        "its",
-        "me",
-        "we",
-        "our",
-        "you",
-        "your",
-        "he",
-        "she",
-        "they",
-        "them",
-        "their",
-    }
+    str(w) for w in (_LEXICAL_RULES.get("comprehension_stopwords") or [])
 )
 
 

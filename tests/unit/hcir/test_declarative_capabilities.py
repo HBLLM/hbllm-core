@@ -315,7 +315,7 @@ def test_infer_hypothetical_goals_symmetry() -> None:
     import numpy as np
 
     from hbllm.drivers.cognitive_blackbox import AgentState, CognitiveBlackbox
-    from hbllm.hcir.spatial_planner import EntityGraph
+    from hbllm.drivers.spatial_planner import EntityGraph
 
     cb = CognitiveBlackbox()
     state = AgentState()

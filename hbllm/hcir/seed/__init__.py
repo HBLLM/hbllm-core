@@ -14,9 +14,11 @@ from hbllm.hcir.seed.loader import (
     build_seeded_constructions,
     hydrate_constructions,
     hydrate_core_priors,
+    hydrate_hcir_seed,
     hydrate_skills_seed,
     load_constructions_spec,
     load_core_priors_spec,
+    load_hcir_seed_spec,
     load_seeded_composition_policy,
     load_skills_seed,
 )
@@ -33,9 +35,11 @@ __all__ = [
     "build_seeded_constructions",
     "hydrate_constructions",
     "hydrate_core_priors",
+    "hydrate_hcir_seed",
     "hydrate_skills_seed",
     "load_constructions_spec",
     "load_core_priors_spec",
+    "load_hcir_seed_spec",
     "load_seeded_composition_policy",
     "load_skills_seed",
 ]

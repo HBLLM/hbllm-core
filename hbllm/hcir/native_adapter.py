@@ -646,7 +646,7 @@ class NativeGraphAdapter:
             Tuple of (articulation_points, bridges), identifying single points of failure.
         """
         all_nodes = sorted(list(self.all_node_ids()))
-        adj: dict[str, set[str]] = {nid: set() for nid in all_nodes}
+        adj_sets: dict[str, set[str]] = {nid: set() for nid in all_nodes}
 
         # Build undirected adjacency from active edges
         collected_edges: list[dict[str, Any]] = []
@@ -659,13 +659,15 @@ class NativeGraphAdapter:
                     collected_edges.append(edge)
 
         for edge in collected_edges:
-            sources = [s for s in edge.get("sources", []) if s in adj]
-            targets = [t for t in edge.get("targets", []) if t in adj]
+            sources = [s for s in edge.get("sources", []) if s in adj_sets]
+            targets = [t for t in edge.get("targets", []) if t in adj_sets]
             for s in sources:
                 for t in targets:
                     if s != t:
-                        adj[s].add(t)
-                        adj[t].add(s)
+                        adj_sets[s].add(t)
+                        adj_sets[t].add(s)
+
+        adj: dict[str, list[str]] = {nid: sorted(v) for nid, v in adj_sets.items()}
 
         timer = 0
         disc: dict[str, int] = {}
@@ -674,35 +676,42 @@ class NativeGraphAdapter:
         articulation_points: set[str] = set()
         bridges: list[tuple[str, str]] = []
 
-        def dfs(u: str) -> None:
-            nonlocal timer
-            disc[u] = low[u] = timer
+        for root in all_nodes:
+            if root in disc:
+                continue
+            parent[root] = None
+            # Iterative Tarjan DFS: stack of (node, child-index) frames.
+            disc[root] = low[root] = timer
             timer += 1
-            children = 0
-
-            for v in sorted(list(adj[u])):
-                if v == parent.get(u):
-                    continue
-                if v in disc:
-                    low[u] = min(low[u], disc[v])
+            stack: list[tuple[str, int]] = [(root, 0)]
+            children_count: dict[str, int] = {root: 0}
+            while stack:
+                u, i = stack[-1]
+                if i < len(adj[u]):
+                    v = adj[u][i]
+                    stack[-1] = (u, i + 1)
+                    if v == parent.get(u):
+                        continue
+                    if v in disc:
+                        low[u] = min(low[u], disc[v])
+                    else:
+                        parent[v] = u
+                        children_count[u] = children_count.get(u, 0) + 1
+                        children_count[v] = 0
+                        disc[v] = low[v] = timer
+                        timer += 1
+                        stack.append((v, 0))
                 else:
-                    parent[v] = u
-                    children += 1
-                    dfs(v)
-                    low[u] = min(low[u], low[v])
-
-                    if parent.get(u) is None and children > 1:
+                    stack.pop()
+                    p = parent.get(u)
+                    if p is not None:
+                        low[p] = min(low[p], low[u])
+                        if low[u] >= disc[p] and parent.get(p) is not None:
+                            articulation_points.add(p)
+                        if low[u] > disc[p]:
+                            bridges.append((p, u))
+                    elif children_count.get(u, 0) > 1:
                         articulation_points.add(u)
-                    elif parent.get(u) is not None and low[v] >= disc[u]:
-                        articulation_points.add(u)
-
-                    if low[v] > disc[u]:
-                        bridges.append((u, v))
-
-        for nid in all_nodes:
-            if nid not in disc:
-                parent[nid] = None
-                dfs(nid)
 
         return articulation_points, bridges
 

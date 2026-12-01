@@ -16,140 +16,31 @@ from __future__ import annotations
 
 import re
 
+from hbllm.hcir.seed.loader import load_constructions_spec
+
+_LEXICAL_RULES = load_constructions_spec("en").get("lexical_rules", {})
+
 # ── 1. Modal & Copular Negation Pairs ─────────────────────────────────────────
 
 MODAL_NEGATION_PAIRS: list[tuple[str, str]] = [
-    ("is ", "is not "),
-    ("is ", "isn't "),
-    ("was ", "was not "),
-    ("was ", "wasn't "),
-    ("are ", "are not "),
-    ("are ", "aren't "),
-    ("were ", "were not "),
-    ("were ", "weren't "),
-    ("can ", "cannot "),
-    ("can ", "can't "),
-    ("could ", "could not "),
-    ("could ", "couldn't "),
-    ("will ", "will not "),
-    ("will ", "won't "),
-    ("would ", "would not "),
-    ("would ", "wouldn't "),
-    ("should ", "should not "),
-    ("should ", "shouldn't "),
-    ("has ", "has no "),
-    ("has ", "has not "),
-    ("has ", "hasn't "),
-    ("have ", "have no "),
-    ("have ", "have not "),
-    ("have ", "haven't "),
-    ("does ", "does not "),
-    ("does ", "doesn't "),
-    ("do ", "do not "),
-    ("do ", "don't "),
-    ("did ", "did not "),
-    ("did ", "didn't "),
-    ("must ", "must not "),
-    ("must ", "mustn't "),
+    (str(a), str(b))
+    for a, b in (_LEXICAL_RULES.get("modal_negation_pairs") or [])
+    if isinstance(a, str) and isinstance(b, str)
 ]
 
 # ── 2. Morphological Negation Affixes ──────────────────────────────────────────
 
 # Prefixes that form direct opposites when prepended to an adjective/adverb/verb.
-AFFIX_NEGATION_PREFIXES: tuple[str, ...] = (
-    "un",
-    "in",
-    "im",
-    "il",
-    "ir",
-    "dis",
-    "mis",
-    "non",
-    "a",
+AFFIX_NEGATION_PREFIXES: tuple[str, ...] = tuple(
+    str(p) for p in (_LEXICAL_RULES.get("affix_negation_prefixes") or [])
 )
 
 # ── 3. Canonical Antonym Dictionary ───────────────────────────────────────────
 
 _RAW_ANTONYMS: list[tuple[str, str]] = [
-    # State & binary conditions
-    ("locked", "unlocked"),
-    ("open", "closed"),
-    ("open", "shut"),
-    ("on", "off"),
-    ("true", "false"),
-    ("yes", "no"),
-    ("present", "absent"),
-    ("empty", "full"),
-    ("empty", "occupied"),
-    ("active", "inactive"),
-    ("enabled", "disabled"),
-    ("connected", "disconnected"),
-    ("online", "offline"),
-    ("armed", "disarmed"),
-    ("attended", "unattended"),
-    ("plugged", "unplugged"),
-    ("stable", "unstable"),
-    ("safe", "unsafe"),
-    ("safe", "dangerous"),
-    ("safe", "hazardous"),
-    ("clean", "dirty"),
-    ("clean", "contaminated"),
-    ("clear", "blocked"),
-    ("clear", "occluded"),
-    ("clear", "unclear"),
-    ("visible", "invisible"),
-    ("detected", "undetected"),
-    ("known", "unknown"),
-    ("authorized", "unauthorized"),
-    ("allowed", "disallowed"),
-    ("allowed", "prohibited"),
-    ("permitted", "forbidden"),
-    ("granted", "denied"),
-    ("valid", "invalid"),
-    ("correct", "incorrect"),
-    ("correct", "wrong"),
-    ("success", "failure"),
-    ("success", "fail"),
-    ("pass", "fail"),
-    ("passed", "failed"),
-    ("healthy", "unhealthy"),
-    ("alive", "dead"),
-    ("normal", "abnormal"),
-    ("normal", "anomalous"),
-    ("regular", "irregular"),
-    ("consistent", "inconsistent"),
-    ("aligned", "misaligned"),
-    ("symmetric", "asymmetric"),
-    ("possible", "impossible"),
-    ("legal", "illegal"),
-    # Quantitative & Directional polarities
-    ("high", "low"),
-    ("hot", "cold"),
-    ("warm", "cool"),
-    ("increase", "decrease"),
-    ("increasing", "decreasing"),
-    ("increased", "decreased"),
-    ("rise", "fall"),
-    ("rising", "falling"),
-    ("rise", "drop"),
-    ("rising", "dropping"),
-    ("maximum", "minimum"),
-    ("max", "min"),
-    ("positive", "negative"),
-    ("above", "below"),
-    ("up", "down"),
-    ("inside", "outside"),
-    ("in", "out"),
-    ("front", "back"),
-    ("front", "rear"),
-    ("left", "right"),
-    ("start", "stop"),
-    ("started", "stopped"),
-    ("begin", "end"),
-    ("accept", "reject"),
-    ("accepted", "rejected"),
-    ("light", "dark"),
-    ("bright", "dim"),
+    (str(a), str(b))
+    for a, b in (_LEXICAL_RULES.get("antonym_pairs") or [])
+    if isinstance(a, str) and isinstance(b, str)
 ]
 
 # Build bidirectional lookup table
@@ -216,32 +107,7 @@ def extract_base_and_polar_tokens(claim: str) -> tuple[set[str], list[str]]:
     return set(clean_tokens), clean_tokens
 
 
-_STOP_WORDS = {
-    "the",
-    "a",
-    "an",
-    "is",
-    "are",
-    "was",
-    "were",
-    "be",
-    "been",
-    "being",
-    "has",
-    "have",
-    "had",
-    "will",
-    "shall",
-    "to",
-    "of",
-    "in",
-    "for",
-    "on",
-    "by",
-    "at",
-    "this",
-    "that",
-}
+_STOP_WORDS = {str(w) for w in (_LEXICAL_RULES.get("contradiction_stop_words") or [])}
 
 
 def detect_structural_contradiction(

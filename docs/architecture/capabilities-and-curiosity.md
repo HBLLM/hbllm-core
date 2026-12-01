@@ -15,7 +15,7 @@ In HBLLM's Pure-HCIR Cognitive OS, tool execution, memory operations, planning q
 flowchart TD
     SF["SemanticFrame (COMMAND or QUERY)"] -->|"FrameType.COMMAND"| CD["CommandDispatcher.dispatch()<br/>(hbllm.hcir.kernel.command_dispatcher)"]
     CD --> RES["CapabilityResolver + CapabilitySandboxManager<br/>(TrustLevel + CapabilityPermissions + IsolationMode)"]
-    RES -->|"Tool Capabilities"| TC["ToolCapabilityExecutor<br/>(fs.*, code.python_ast, git.status, shell.exec)"]
+    RES -->|"Tool Capabilities"| TC["ToolCapabilityExecutor<br/>(fs.*, code.python_ast, git.status)"]
     RES -->|"Memory & Discourse"| MC["MemoryCapabilityExecutor + ConceptExplainer"]
     RES -->|"Web Capabilities"| WC["WebCapabilityExecutor<br/>(web.search, web.fetch with SSRF guard)"]
     RES -->|"Planning / Routing / World"| PRW["Planning / Routing / WorldKernel Executors"]
@@ -33,13 +33,13 @@ When `KernelServices.create_default()` boots, it registers capabilities across s
 
 | Module | Executor / Engine | Registered Capabilities | Sandbox Permissions |
 |---|---|---|---|
-| `tool_capabilities.py` | `ToolCapabilityExecutor` | `fs.read`, `fs.list`, `fs.search`, `code.python_ast`, `git.status`, `shell.exec` | `filesystem=True`, `subprocess=True` only for `git.status` / `shell.exec`, `network=False` |
+| `tool_capabilities.py` | `ToolCapabilityExecutor` | `fs.read`, `fs.list`, `fs.search`, `code.python_ast`, `git.status` | `filesystem=True`, `subprocess=True` only for `git.status`, `network=False` |
 | `memory_capabilities.py` | `MemoryCapabilityExecutor` | `memory.store`, `memory.recall`, `memory.forget`, `knowledge.ingest`, `knowledge.explain`, `knowledge.explain_why`, `knowledge.explain_how` | Least-privilege in-memory (`IN_PROCESS`) |
 | `web_capabilities.py` | `WebCapabilityExecutor` | `web.search`, `web.fetch` | `network=True` with `is_safe_url()` SSRF validation |
 | `planning_capabilities.py` | `PlanningCapabilityExecutor` | `planning.generate_candidates`, `planning.validate`, `planning.expand` | Least-privilege in-memory (`IN_PROCESS`) |
 | `routing_capabilities.py` | `RoutingCapabilityExecutor` | `routing.resolve_route`, `execution.sandbox_run` | `execution.sandbox_run` enforces `IsolationMode.SUBPROCESS` |
 | `world_capabilities.py` | `WorldKernelCapabilityExecutor` | World state inspection, prediction (`world_prediction`), & simulation capabilities | Least-privilege in-memory (`IN_PROCESS`) |
-| `math_capabilities.py` | `MathCapabilityExecutor` | Connected components, topology cuts, symmetry, geodesic/Bellman/Bayesian ALUs, and `math.fuzzy.{membership,eval,compose,hedge,bipolar}` | Stateless Layer-0 ALU (`IN_PROCESS`) |
+| `math_capabilities.py` | `MathCapabilityExecutor` | Connected components, topology cuts, symmetry, cardinality & cardinality-propagation, geodesic/Bellman/Bayesian ALUs, and `math.fuzzy.{membership,eval,compose,hedge,bipolar}` | Stateless Layer-0 ALU (`IN_PROCESS`) |
 
 ---
 

@@ -307,6 +307,11 @@ class CognitiveGraph:
         if self._dirty_edges is not None:
             self._dirty_edges.add(edge_id)
 
+    @property
+    def native_adapter(self) -> Any | None:
+        """Public read-only handle to the optional native substrate adapter."""
+        return self._native_adapter
+
     def native_health(self) -> dict[str, Any]:
         """Native substrate health report for kernel telemetry (WP4)."""
         return {
@@ -490,13 +495,13 @@ class CognitiveGraph:
 
     def add_edge(self, edge: HCIREdge) -> None:
         """Add an edge.  Raises ValueError on duplicate ID or dangling refs."""
-        self._materialize_indexes()
-        self._mark_dirty_edge(edge.id)
         if edge.id in self._edges:
             raise ValueError(f"Duplicate edge ID: {edge.id}")
         for nid in edge.sources + edge.targets:
             if nid not in self._nodes:
                 raise ValueError(f"Dangling edge reference: node '{nid}' not in graph")
+        self._materialize_indexes()
+        self._mark_dirty_edge(edge.id)
         if self._cow_shared:
             edge = edge.model_copy(deep=True)
             self._owned_edges.add(edge.id)
@@ -524,6 +529,21 @@ class CognitiveGraph:
                     created_at=getattr(edge, "created_at", 0.0),
                 )
             except Exception as e:
+                # Undo the Python-side insert so graph and substrate stay consistent.
+                self._edges.pop(edge.id, None)
+                for src in edge.sources:
+                    ids = self._edges_by_source.get(src)
+                    if ids is not None:
+                        ids.discard(edge.id)
+                        if not ids:
+                            self._edges_by_source.pop(src, None)
+                for tgt in edge.targets:
+                    ids = self._edges_by_target.get(tgt)
+                    if ids is not None:
+                        ids.discard(edge.id)
+                        if not ids:
+                            self._edges_by_target.pop(tgt, None)
+                self._untrack_digest(self._edge_digests, edge.id)
                 self._native_divergence_count += 1
                 self._native_last_error = str(e)
                 raise SubstrateDivergenceError(

@@ -289,15 +289,15 @@ def benchmark_astar_geodesic(
                 if c != ((r * 3) % (width - 2) + 1):
                     barriers.append((r, c))
 
-    # Python implementation (from PhysicsPredictor)
-    from hbllm.hcir.world.predictors.physics import PhysicsPredictor
+    # Python implementation (from hcir.algorithms.geodesic)
+    from hbllm.hcir.algorithms.geodesic import compute_geodesic_path
 
     # Python path timing (using Python reference loop)
     t0 = time.perf_counter()
     py_path: list[tuple[int, int]] = []
     for _ in range(iterations):
         # Explicitly run python path by passing dummy offsets to avoid rust fast path
-        py_path = PhysicsPredictor.compute_geodesic_path(
+        py_path = compute_geodesic_path(
             start=start,
             goal=goal,
             barrier_cells=set(barriers),
@@ -472,10 +472,15 @@ def benchmark_e2e_cognitive_step_32x32(
         t0 = time.perf_counter()
         c0 = time.process_time()
         action, _ = engine.step(obs)
+        step_ms = (time.perf_counter() - t0) * 1000.0
         cpu_ms.append((time.process_time() - c0) * 1000.0)
-        e2e_ms.append((time.perf_counter() - t0) * 1000.0)
-        for st_name, st_ms in engine.cortical_pipeline.last_stage_timings_ms.items():
-            stage_samples.setdefault(st_name, []).append(st_ms)
+        e2e_ms.append(step_ms)
+        cp = getattr(engine, "cortical_pipeline", None)
+        if cp is not None and hasattr(cp, "last_stage_timings_ms"):
+            for st_name, st_ms in cp.last_stage_timings_ms.items():
+                stage_samples.setdefault(st_name, []).append(st_ms)
+        else:
+            stage_samples.setdefault("universal_cognitive_step", []).append(step_ms)
         if action is not None:
             dr, dc = deltas.get(int(action), (0, 0))
             nr, nc = av[0] + dr, av[1] + dc

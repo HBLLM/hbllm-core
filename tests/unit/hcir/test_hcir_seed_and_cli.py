@@ -55,15 +55,17 @@ def test_canonical_seed_files_exist_and_match_yaml_hydration() -> None:
     assert (
         svc_h.commit_authority_registry is not None and svc_y.commit_authority_registry is not None
     )
-    grant = svc_h.commit_authority_registry.issue("seed_test", {tw_hcir.brain.tier})
-    grant_y = svc_y.commit_authority_registry.issue("seed_test", {tw_yaml.brain.tier})
+    grant = tw_hcir.system_grant
+    grant_y = tw_yaml.system_grant
 
-    tw_hcir.brain.commit_operations(
+    r_h = tw_hcir.brain.commit_operations(
         build_core_prior_operations(hcir_core), author="seed_test", grant=grant
     )
-    tw_yaml.brain.commit_operations(
+    r_y = tw_yaml.brain.commit_operations(
         build_core_prior_operations(yaml_core), author="seed_test", grant=grant_y
     )
+    assert r_h.is_committed and r_y.is_committed
+    assert len(tw_hcir.brain.graph.nodes) > 0
 
     assert set(tw_hcir.brain.graph.nodes.keys()) == set(tw_yaml.brain.graph.nodes.keys())
     assert set(tw_hcir.brain.graph.edges.keys()) == set(tw_yaml.brain.graph.edges.keys())
@@ -78,12 +80,13 @@ def test_canonical_seed_files_exist_and_match_yaml_hydration() -> None:
         ]
 
     # Hydrate constructions into both workspaces and verify compiler parity
-    tw_hcir.brain.commit_operations(
+    c_h = tw_hcir.brain.commit_operations(
         build_construction_operations(), author="seed_test", grant=grant
     )
-    tw_yaml.brain.commit_operations(
+    c_y = tw_yaml.brain.commit_operations(
         build_construction_operations(), author="seed_test", grant=grant_y
     )
+    assert c_h.is_committed and c_y.is_committed
     assert semantic_digest(tw_hcir.brain.graph) == semantic_digest(tw_yaml.brain.graph)
 
     comp_h = HCIRCompiler(tiered_workspace=tw_hcir, language="en")
@@ -196,7 +199,7 @@ def test_cli_hcir_inspect_and_print_from_booted_and_persistent_stores(tmp_path: 
         skill_name="persisted_cli_skill",
         description="Persisted custom skill",
         bytecode_stream=InstructionStream(
-            instructions=[Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]})]
+            instructions=[Instruction(opcode=Opcode.RETURN, params={"value": "ok"})]
         ).model_dump(),
         scope=Scope(tenant_id="tenant_cli", security_level=SecurityLevel.TENANT),
     )
