@@ -197,6 +197,8 @@ class HCIREdgeType(StrEnum):
     CREATED_BY = "created_by"
     OWNED_BY = "owned_by"
     PART_OF = "part_of"
+    DEFINES = "defines"  # Span/Section/Symbol defines entity or symbol
+    REFERENCES = "references"  # Span/Section/Symbol references entity or symbol
 
     # Epistemic relations — scientific reasoning edges
     FALSIFIES = "falsifies"  # Evidence that disproves a hypothesis

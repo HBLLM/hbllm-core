@@ -167,12 +167,393 @@ fn entity_similarity(a: &str, b: &str) -> f64 {
     jaccard_similarity(a, b)
 }
 
+// ── Incremental Multi-Tenant Cross-Span Graph (Phase P1-B) ──────────────────
+
+type EdgeTriple = (String, String, String);
+type EdgeBatchItem = (String, String, String, String, String);
+type SubgraphResult = (Vec<String>, Vec<EdgeTriple>);
+
+#[derive(Default)]
+struct TenantCrossSpanGraph {
+    /// Outgoing adjacency: source -> [(target, relation)]
+    adj: HashMap<String, Vec<(String, String)>>,
+    /// Incoming adjacency: target -> [(source, relation)]
+    rev_adj: HashMap<String, Vec<(String, String)>>,
+    /// Exact edge deduplication: (source, relation, target)
+    edge_set: HashSet<EdgeTriple>,
+    /// Compact node metadata JSON / descriptor keyed by node_id
+    node_meta: HashMap<String, String>,
+    /// Edges associated with each doc_id for O(doc_edges) incremental removal
+    doc_edges: HashMap<String, Vec<EdgeTriple>>,
+}
+
+impl TenantCrossSpanGraph {
+    fn upsert_node(&mut self, node_id: &str, meta_json: &str) {
+        if let Some(existing) = self.node_meta.get_mut(node_id) {
+            if !meta_json.is_empty() {
+                *existing = meta_json.to_string();
+            }
+        } else {
+            self.node_meta
+                .insert(node_id.to_string(), meta_json.to_string());
+        }
+    }
+
+    fn add_edge(&mut self, source: &str, relation: &str, target: &str, doc_id: &str) -> bool {
+        let key = (source.to_string(), relation.to_string(), target.to_string());
+        if !self.edge_set.insert(key.clone()) {
+            return false;
+        }
+        self.node_meta.entry(source.to_string()).or_default();
+        self.node_meta.entry(target.to_string()).or_default();
+        self.adj
+            .entry(source.to_string())
+            .or_default()
+            .push((target.to_string(), relation.to_string()));
+        self.rev_adj
+            .entry(target.to_string())
+            .or_default()
+            .push((source.to_string(), relation.to_string()));
+        if !doc_id.is_empty() {
+            self.doc_edges
+                .entry(doc_id.to_string())
+                .or_default()
+                .push(key);
+        }
+        true
+    }
+
+    fn remove_document(&mut self, doc_id: &str) -> usize {
+        let Some(edges) = self.doc_edges.remove(doc_id) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for edge in edges {
+            if self.edge_set.remove(&edge) {
+                let (ref src, ref rel, ref tgt) = edge;
+                if let Some(vec) = self.adj.get_mut(src) {
+                    vec.retain(|(t, r)| !(t == tgt && r == rel));
+                    if vec.is_empty() {
+                        self.adj.remove(src);
+                    }
+                }
+                if let Some(vec) = self.rev_adj.get_mut(tgt) {
+                    vec.retain(|(s, r)| !(s == src && r == rel));
+                    if vec.is_empty() {
+                        self.rev_adj.remove(tgt);
+                    }
+                }
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn neighbors(
+        &self,
+        node_id: &str,
+        relation_filter: Option<&str>,
+        direction: &str,
+    ) -> Vec<EdgeTriple> {
+        let mut out: Vec<EdgeTriple> = Vec::new();
+        let want_out = direction == "out" || direction == "both";
+        let want_in = direction == "in" || direction == "both";
+
+        if want_out {
+            if let Some(list) = self.adj.get(node_id) {
+                for (tgt, rel) in list {
+                    if relation_filter.is_none_or(|f| f == rel) {
+                        out.push((node_id.to_string(), rel.clone(), tgt.clone()));
+                    }
+                }
+            }
+        }
+        if want_in {
+            if let Some(list) = self.rev_adj.get(node_id) {
+                for (src, rel) in list {
+                    if relation_filter.is_none_or(|f| f == rel) {
+                        out.push((src.clone(), rel.clone(), node_id.to_string()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn bfs_shortest_path(
+        &self,
+        start: &str,
+        end: &str,
+        max_depth: usize,
+        relation_filter: Option<&HashSet<String>>,
+        undirected: bool,
+    ) -> Vec<EdgeTriple> {
+        if start == end || max_depth == 0 {
+            return Vec::new();
+        }
+        if !self.node_meta.contains_key(start) || !self.node_meta.contains_key(end) {
+            return Vec::new();
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut parent: HashMap<String, (String, EdgeTriple)> = HashMap::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+
+        visited.insert(start.to_string());
+        queue.push_back((start.to_string(), 0));
+
+        let mut found = false;
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+
+            let mut candidates: Vec<(String, EdgeTriple)> = Vec::new();
+            if let Some(list) = self.adj.get(&cur) {
+                for (tgt, rel) in list {
+                    if relation_filter.is_none_or(|f| f.contains(rel)) {
+                        candidates.push((tgt.clone(), (cur.clone(), rel.clone(), tgt.clone())));
+                    }
+                }
+            }
+            if undirected {
+                if let Some(list) = self.rev_adj.get(&cur) {
+                    for (src, rel) in list {
+                        if relation_filter.is_none_or(|f| f.contains(rel)) {
+                            candidates.push((src.clone(), (src.clone(), rel.clone(), cur.clone())));
+                        }
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1 .1.cmp(&b.1 .1)));
+
+            for (next_node, edge_triple) in candidates {
+                if visited.contains(&next_node) {
+                    continue;
+                }
+                visited.insert(next_node.clone());
+                parent.insert(next_node.clone(), (cur.clone(), edge_triple));
+                if next_node == end {
+                    found = true;
+                    break;
+                }
+                queue.push_back((next_node, depth + 1));
+            }
+            if found {
+                break;
+            }
+        }
+
+        if !found {
+            return Vec::new();
+        }
+        let mut path: Vec<EdgeTriple> = Vec::new();
+        let mut cur = end.to_string();
+        while cur != start {
+            if let Some((prev, edge)) = parent.get(&cur) {
+                path.push(edge.clone());
+                cur = prev.clone();
+            } else {
+                break;
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    fn extract_subgraph(
+        &self,
+        center: &str,
+        depth: usize,
+        max_nodes: usize,
+        relation_filter: Option<&HashSet<String>>,
+        undirected: bool,
+    ) -> SubgraphResult {
+        if max_nodes == 0 || !self.node_meta.contains_key(center) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut seen_edges: HashSet<EdgeTriple> = HashSet::new();
+        let mut edges: Vec<EdgeTriple> = Vec::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+
+        visited.insert(center.to_string());
+        queue.push_back((center.to_string(), 0));
+
+        while let Some((cur, cur_depth)) = queue.pop_front() {
+            if cur_depth >= depth {
+                continue;
+            }
+            let mut step_items: Vec<(String, EdgeTriple)> = Vec::new();
+            if let Some(list) = self.adj.get(&cur) {
+                for (tgt, rel) in list {
+                    if relation_filter.is_none_or(|f| f.contains(rel)) {
+                        step_items.push((tgt.clone(), (cur.clone(), rel.clone(), tgt.clone())));
+                    }
+                }
+            }
+            if undirected {
+                if let Some(list) = self.rev_adj.get(&cur) {
+                    for (src, rel) in list {
+                        if relation_filter.is_none_or(|f| f.contains(rel)) {
+                            step_items.push((src.clone(), (src.clone(), rel.clone(), cur.clone())));
+                        }
+                    }
+                }
+            }
+            step_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            for (nbr, triple) in step_items {
+                if !visited.contains(&nbr) {
+                    if visited.len() >= max_nodes {
+                        continue;
+                    }
+                    visited.insert(nbr.clone());
+                    queue.push_back((nbr, cur_depth + 1));
+                }
+                if seen_edges.insert(triple.clone()) {
+                    edges.push(triple);
+                }
+            }
+        }
+
+        let mut nodes: Vec<String> = visited.into_iter().collect();
+        nodes.sort();
+        edges.sort();
+        (nodes, edges)
+    }
+}
+
+/// Persistent incremental multi-tenant entity/symbol/span graph for Phase P1-B.
+#[pyclass]
+pub struct NativeCrossSpanGraph {
+    tenants: HashMap<String, TenantCrossSpanGraph>,
+}
+
+impl Default for NativeCrossSpanGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[pymethods]
+impl NativeCrossSpanGraph {
+    #[new]
+    pub fn new() -> Self {
+        Self {
+            tenants: HashMap::new(),
+        }
+    }
+
+    #[pyo3(signature = (tenant_id, node_id, meta_json=""))]
+    pub fn put_node(&mut self, tenant_id: &str, node_id: &str, meta_json: &str) {
+        self.tenants
+            .entry(tenant_id.to_string())
+            .or_default()
+            .upsert_node(node_id, meta_json);
+    }
+
+    #[pyo3(signature = (tenant_id, source, relation, target, doc_id=""))]
+    pub fn link_edge(
+        &mut self,
+        tenant_id: &str,
+        source: &str,
+        relation: &str,
+        target: &str,
+        doc_id: &str,
+    ) -> bool {
+        self.tenants
+            .entry(tenant_id.to_string())
+            .or_default()
+            .add_edge(source, relation, target, doc_id)
+    }
+
+    pub fn link_edges_batch(&mut self, tenant_id: &str, edges: Vec<EdgeBatchItem>) -> usize {
+        let tg = self.tenants.entry(tenant_id.to_string()).or_default();
+        let mut added = 0usize;
+        for (source, relation, target, doc_id, _span_id) in edges {
+            if tg.add_edge(&source, &relation, &target, &doc_id) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn remove_document(&mut self, tenant_id: &str, doc_id: &str) -> usize {
+        self.tenants
+            .get_mut(tenant_id)
+            .map_or(0, |tg| tg.remove_document(doc_id))
+    }
+
+    pub fn get_node_meta(&self, tenant_id: &str, node_id: &str) -> Option<String> {
+        self.tenants
+            .get(tenant_id)
+            .and_then(|tg| tg.node_meta.get(node_id).cloned())
+    }
+
+    #[pyo3(signature = (tenant_id, node_id, relation_filter=None, direction="both"))]
+    pub fn neighbors(
+        &self,
+        tenant_id: &str,
+        node_id: &str,
+        relation_filter: Option<&str>,
+        direction: &str,
+    ) -> Vec<EdgeTriple> {
+        self.tenants.get(tenant_id).map_or_else(Vec::new, |tg| {
+            tg.neighbors(node_id, relation_filter, direction)
+        })
+    }
+
+    #[pyo3(signature = (tenant_id, start, end, max_depth=6, relation_filter=None, undirected=true))]
+    pub fn bfs_shortest_path(
+        &self,
+        tenant_id: &str,
+        start: &str,
+        end: &str,
+        max_depth: usize,
+        relation_filter: Option<Vec<String>>,
+        undirected: bool,
+    ) -> Vec<EdgeTriple> {
+        let Some(tg) = self.tenants.get(tenant_id) else {
+            return Vec::new();
+        };
+        let filter_set = relation_filter.map(|v| v.into_iter().collect::<HashSet<String>>());
+        tg.bfs_shortest_path(start, end, max_depth, filter_set.as_ref(), undirected)
+    }
+
+    #[pyo3(signature = (tenant_id, center, depth=2, max_nodes=256, relation_filter=None, undirected=true))]
+    pub fn extract_subgraph(
+        &self,
+        tenant_id: &str,
+        center: &str,
+        depth: usize,
+        max_nodes: usize,
+        relation_filter: Option<Vec<String>>,
+        undirected: bool,
+    ) -> SubgraphResult {
+        let Some(tg) = self.tenants.get(tenant_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let filter_set = relation_filter.map(|v| v.into_iter().collect::<HashSet<String>>());
+        tg.extract_subgraph(center, depth, max_nodes, filter_set.as_ref(), undirected)
+    }
+
+    pub fn stats(&self, tenant_id: &str) -> (usize, usize) {
+        self.tenants
+            .get(tenant_id)
+            .map_or((0, 0), |tg| (tg.node_meta.len(), tg.edge_set.len()))
+    }
+}
+
 #[pymodule]
 fn hbllm_knowledge_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shortest_path, m)?)?;
     m.add_function(wrap_pyfunction!(subgraph, m)?)?;
     m.add_function(wrap_pyfunction!(disambiguate_entities, m)?)?;
     m.add_function(wrap_pyfunction!(entity_similarity, m)?)?;
+    m.add_class::<NativeCrossSpanGraph>()?;
     Ok(())
 }
 
@@ -283,5 +664,52 @@ mod tests {
                 || (a.contains("machine") && b.contains("quantum"))
         });
         assert!(!has_quantum_ml_pair);
+    }
+
+    #[test]
+    fn test_cross_span_graph_tenancy_path_and_removal() {
+        let mut g = NativeCrossSpanGraph::new();
+        g.put_node("t1", "span_early", "{\"ord\":0}");
+        g.put_node("t1", "span_late", "{\"ord\":880}");
+        assert!(g.link_edge("t1", "span_early", "defines", "sym:QuotaGuard", "doc_1"));
+        assert!(!g.link_edge("t1", "span_early", "defines", "sym:QuotaGuard", "doc_1"));
+        assert!(g.link_edge("t1", "span_late", "references", "sym:QuotaGuard", "doc_2"));
+        assert!(g.link_edge("t2", "span_other", "defines", "sym:QuotaGuard", "doc_1"));
+
+        // Tenant isolation
+        assert_eq!(g.stats("t1").1, 2);
+        assert_eq!(g.stats("t2").1, 1);
+
+        // Undirected 2-hop connection from late usage back to early definition
+        let path = g.bfs_shortest_path("t1", "span_late", "span_early", 4, None, true);
+        assert_eq!(path.len(), 2);
+        assert_eq!(
+            path[0],
+            (
+                "span_late".into(),
+                "references".into(),
+                "sym:QuotaGuard".into()
+            )
+        );
+        assert_eq!(
+            path[1],
+            (
+                "span_early".into(),
+                "defines".into(),
+                "sym:QuotaGuard".into()
+            )
+        );
+
+        // Subgraph extraction
+        let (nodes, edges) = g.extract_subgraph("t1", "sym:QuotaGuard", 1, 10, None, true);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(edges.len(), 2);
+
+        // Document removal only deletes doc_2 edges
+        assert_eq!(g.remove_document("t1", "doc_2"), 1);
+        assert_eq!(g.stats("t1").1, 1);
+        assert!(g
+            .bfs_shortest_path("t1", "span_late", "span_early", 4, None, true)
+            .is_empty());
     }
 }

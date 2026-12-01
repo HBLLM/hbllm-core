@@ -670,6 +670,7 @@ def ingest_stream(
             workspace.commit_operations(
                 list(pending_tx_ops),
                 author="span_store_ingester",
+                tenant_id=tenant_id,
             )
             pending_tx_ops.clear()
 
