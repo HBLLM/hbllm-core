@@ -26,6 +26,15 @@ from hbllm.hcir.fuzzy import (
     normalize_by_reference_scale,
 )
 from hbllm.hcir.primitives import detect_background_color, segment_entities
+from hbllm.hcir.reasoning.term_algebra import (
+    RewriteRule,
+    decode_peano,
+    format_term,
+    normalize_term,
+    term_from_dict,
+    term_to_dict,
+    unify_terms,
+)
 from hbllm.hcir.topological_cut_set import TopologicalCutSetAnalyzer
 
 MATH_CAPABILITIES: tuple[str, ...] = (
@@ -38,6 +47,8 @@ MATH_CAPABILITIES: tuple[str, ...] = (
     "math.bellman_risk_backup",
     "math.collision_cone",
     "math.bayesian_posterior_update",
+    "math.term_unify",
+    "math.term_eval",
     "math.fuzzy.membership",
     "math.fuzzy.eval",
     "math.fuzzy.compose",
@@ -343,6 +354,38 @@ def compute_fuzzy_bipolar(
     return state.model_dump()
 
 
+def compute_term_unify(
+    term_a: Mapping[str, Any],
+    term_b: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Stateless first-order structural unification over serialized `SymTerm` dicts."""
+    ta = term_from_dict(term_a)
+    tb = term_from_dict(term_b)
+    subst = unify_terms(ta, tb)
+    if subst is None:
+        return {"matched": False, "subst": {}}
+    return {"matched": True, "subst": {k: term_to_dict(v) for k, v in subst.items()}}
+
+
+def compute_term_eval(
+    term: Mapping[str, Any],
+    rules: Sequence[Mapping[str, Any]] = (),
+    *,
+    fuel: int = 256,
+) -> dict[str, Any]:
+    """Stateless bounded equational normalization of a `SymTerm` under explicit rules."""
+    parsed_term = term_from_dict(term)
+    parsed_rules = [RewriteRule.from_dict(r) for r in rules]
+    norm, steps = normalize_term(parsed_term, parsed_rules, fuel=max(1, int(fuel)))
+    decoded = decode_peano(norm)
+    return {
+        "term": term_to_dict(norm),
+        "formatted": format_term(norm),
+        "steps": int(steps),
+        "decoded_int": decoded,
+    }
+
+
 class MathCapabilityExecutor:
     """Stateless kernel executor exposing `math.*` Layer-0 ALUs via `Opcode.EXECUTE`."""
 
@@ -457,6 +500,14 @@ class MathCapabilityExecutor:
                 float(params.get("degree", 0.0)),
                 hedge=str(params.get("hedge", "identity")),
             )
+        if cap == "math.term_unify":
+            return compute_term_unify(params["term_a"], params["term_b"])
+        if cap == "math.term_eval":
+            return compute_term_eval(
+                params["term"],
+                params.get("rules", ()),
+                fuel=int(params.get("fuel", 256)),
+            )
         if cap == "math.fuzzy.bipolar":
             return compute_fuzzy_bipolar(
                 params.get("observations", ()),
@@ -484,5 +535,7 @@ __all__ = [
     "compute_geodesic_field",
     "compute_set_cardinality",
     "compute_symmetry_score",
+    "compute_term_eval",
+    "compute_term_unify",
     "compute_topology_cuts",
 ]

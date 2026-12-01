@@ -319,6 +319,7 @@ def create_default_operator_registry(
     from hbllm.hcir.reasoning.operators.snn_reasoning import SNNReasoningOperator
     from hbllm.hcir.reasoning.operators.spatial import SpatialOperator
     from hbllm.hcir.reasoning.operators.temporal import TemporalOperator
+    from hbllm.hcir.reasoning.operators.theory_discovery import MathematicalDiscoveryOperator
 
     registry = OperatorRegistry()
     registry.register(DeductionOperator(enable_fuzzy=enable_fuzzy_reasoning))
@@ -335,4 +336,5 @@ def create_default_operator_registry(
     registry.register(ActiveInferenceOperator())
     registry.register(EmbodiedCausalOperator())
     registry.register(SNNReasoningOperator())
+    registry.register(MathematicalDiscoveryOperator())
     return registry
