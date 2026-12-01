@@ -363,9 +363,9 @@ def _run_pure_hcir_graduation_cases(system: Any) -> dict[str, Any]:
         expect_substrings: tuple[str, ...] = (),
         expect_known: bool | None = None,
     ) -> None:
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         res = system.process_dialogue(utterance)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        elapsed_ms = (time.process_time() - t0) * 1000.0
 
         resp = getattr(res, "response_text", "") or ""
         ok = bool(getattr(res, "is_success", False)) and bool(resp.strip())

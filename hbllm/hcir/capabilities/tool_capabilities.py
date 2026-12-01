@@ -164,10 +164,11 @@ class ToolCapabilityExecutor:
         }
 
     async def _exec_git_status(self, root: Path, params: dict[str, Any]) -> dict[str, Any]:
-        timeout = float(params.get("timeout", 5.0))
+        timeout = float(params.get("timeout", 9.0))
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
+                "--no-optional-locks",
                 "status",
                 "--short",
                 cwd=str(root),
