@@ -407,6 +407,31 @@ def _await_child(proc: Any, conn: Any, timeout: float) -> tuple:
     return ("err", "TimeoutError", "")
 
 
+def _current_process_virtual_bytes() -> int:
+    """Read current Linux/proc virtual address space (bytes) before applying RLIMIT_AS."""
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as fh:
+            pages = int(fh.read().split()[0])
+        return max(0, pages * os.sysconf("SC_PAGE_SIZE"))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0
+
+
+def _compute_rlimit_as_bytes(
+    max_memory_mb: int,
+    *,
+    virtual_bytes: int,
+    cur_hard: int,
+    rlim_infinity: int,
+) -> int:
+    """Grant *max_memory_mb* headroom above inherited forked mappings, bounded by *cur_hard*."""
+    headroom = max(1, int(max_memory_mb)) * 1024 * 1024
+    target = max(0, int(virtual_bytes)) + headroom
+    if cur_hard != rlim_infinity:
+        target = min(target, cur_hard)
+    return target
+
+
 def _sandboxed_child_main(
     conn: Any,
     payload: bytes,
@@ -437,8 +462,13 @@ def _sandboxed_child_main(
     except (ValueError, OSError, AttributeError):
         pass
     try:
-        mem = resource_limits.max_memory_mb * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+        target = _compute_rlimit_as_bytes(
+            resource_limits.max_memory_mb,
+            virtual_bytes=_current_process_virtual_bytes(),
+            cur_hard=resource.getrlimit(resource.RLIMIT_AS)[1],
+            rlim_infinity=resource.RLIM_INFINITY,
+        )
+        resource.setrlimit(resource.RLIMIT_AS, (target, target))
     except (ValueError, OSError, AttributeError):
         pass  # RLIMIT_AS unsupported on some platforms (e.g. macOS)
 

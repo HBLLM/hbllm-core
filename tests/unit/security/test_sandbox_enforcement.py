@@ -309,3 +309,38 @@ async def test_system_capability_runs_in_process(tmp_path, monkeypatch):
     resolver.register(impl)
     res = await resolver.resolve_and_execute("sys_cap", {})
     assert res.get("x") == 1
+
+
+@pytest.mark.asyncio
+async def test_forked_rlimit_as_preserves_headroom_and_git_status_runs():
+    """Forked RLIMIT_AS adds headroom above inherited mappings so thread creation succeeds."""
+    import resource
+
+    from hbllm.hcir.capabilities.tool_capabilities import ToolCapabilityExecutor
+    from hbllm.hcir.kernel.capability_sandboxing import _compute_rlimit_as_bytes
+
+    inherited = 1500 * 1024 * 1024
+    assert (
+        _compute_rlimit_as_bytes(
+            512,
+            virtual_bytes=inherited,
+            cur_hard=resource.RLIM_INFINITY,
+            rlim_infinity=resource.RLIM_INFINITY,
+        )
+        == inherited + 512 * 1024 * 1024
+    )
+    assert (
+        _compute_rlimit_as_bytes(
+            512,
+            virtual_bytes=inherited,
+            cur_hard=1600 * 1024 * 1024,
+            rlim_infinity=resource.RLIM_INFINITY,
+        )
+        == 1600 * 1024 * 1024
+    )
+
+    res = await SandboxedExecutor(
+        inner_executor=ToolCapabilityExecutor(default_capability="git.status"),
+        permissions=CapabilityPermissions(allow_filesystem=True, allow_subprocess=True),
+    ).execute({})
+    assert res.get("ok") is True and res.get("sandboxed") is True
