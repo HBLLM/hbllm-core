@@ -23,8 +23,10 @@ try:
     import hbllm_simulation_engine as _sim_engine_rs
 
     _RUST_SEARCH_FN = getattr(_sim_engine_rs, "search_turn_based_grid", None)
+    _RUST_SEARCHER_CLS = getattr(_sim_engine_rs, "NativeAdversarialSearcher", None)
 except Exception:  # pragma: no cover - native crate optional
     _RUST_SEARCH_FN = None
+    _RUST_SEARCHER_CLS = None
 
 
 @dataclass
@@ -1225,6 +1227,12 @@ class AdversarialSearchPlanner:
 
     def __init__(self, model: TurnBasedKinematicModel) -> None:
         self.model = model
+        self._native_searcher = _RUST_SEARCHER_CLS() if _RUST_SEARCHER_CLS is not None else None
+
+    def clear_search_cache(self) -> None:
+        """Reset any persistent native TT/history cache held by this planner."""
+        if self._native_searcher is not None:
+            self._native_searcher.clear()
 
     def select_move(
         self,
@@ -1540,12 +1548,18 @@ class AdversarialSearchPlanner:
                     lc_r, lc_c = crit_pos[-win_t]
                     wc_r, wc_c = crit_pos[win_t]
                     edge_d = max(abs(lc_r - center_r), abs(lc_c - center_c))
+                    corner_d = abs(lc_r - center_r) + abs(lc_c - center_c)
                     k_dist = abs(wc_r - lc_r) + abs(wc_c - lc_c)
                     u_dist = 0
                     for ut, ur, uc in units:
                         if ut == win_t:
                             u_dist += abs(ur - lc_r) + abs(uc - lc_c)
-                    endgame_term = 0.30 * edge_d - 0.14 * float(k_dist) - 0.05 * float(u_dist)
+                    endgame_term = (
+                        0.30 * edge_d
+                        + 0.15 * corner_d
+                        - 0.14 * float(k_dist)
+                        - 0.05 * float(u_dist)
+                    )
                     score += endgame_term if win_t == perspective else -endgame_term
             return score
 
@@ -1553,7 +1567,7 @@ class AdversarialSearchPlanner:
             mv for mv in _gen_moves(fb0, team) if (mv[0], mv[1], mv[2], mv[3]) not in blocked
         ]
         probe_set: set[tuple[int, int, int, int]] = set()
-        if not blocked and self.model.total_accepted_moves < 80:
+        if not blocked and self.model.total_accepted_moves < 140:
             raw_probes = self.model.collect_discovery_probes(grid, blocked, limit=6)
             seen_root = {(mv[0], mv[1], mv[2], mv[3]) for mv in root_moves}
             for pfr, pfc, ptr, ptc in raw_probes:
@@ -1777,7 +1791,10 @@ class AdversarialSearchPlanner:
                 tag_prio += 4.5
             root_with_tags.append((fr, fc, tr, tc, tag_prio))
 
-        if use_native and _RUST_SEARCH_FN is not None and root_with_tags:
+        search_fn = (
+            self._native_searcher.search if self._native_searcher is not None else _RUST_SEARCH_FN
+        )
+        if use_native and search_fn is not None and root_with_tags:
             class_meta = [
                 (
                     int(cid),
@@ -1840,7 +1857,7 @@ class AdversarialSearchPlanner:
                 [int(b) - 8 for b in h_bytes] for h_bytes in hist if len(h_bytes) == n_sq
             ]
             rem_ms = max(1.0, (deadline - time.perf_counter()) * 1000.0)
-            rfr, rfc, rtr, rtc, rscore, _ = _RUST_SEARCH_FN(
+            rfr, rfc, rtr, rtc, rscore, _ = search_fn(
                 fb0,
                 H,
                 W,
@@ -1871,7 +1888,6 @@ class AdversarialSearchPlanner:
                 break
             cur_best_mv = best_move
             cur_best_sc = -1e9
-            alpha = -1e9
             beta = 1e9
             ordered = sorted(
                 root_with_tags,
@@ -1886,7 +1902,9 @@ class AdversarialSearchPlanner:
                     completed = False
                     break
                 nxt_f = _apply_flat(fb0, fr, fc, tr, tc)
-                val = -_negamax(nxt_f, -team, d - 1, -beta, -alpha, allow_to)
+                adj_max = 0.55 if (fr, fc, tr, tc) in probe_set else 0.0
+                eff_alpha = (cur_best_sc - adj_max) if cur_best_sc > -1e8 else -1e9
+                val = -_negamax(nxt_f, -team, d - 1, -beta, -eff_alpha, allow_to)
                 if timed_out:
                     completed = False
                     break
@@ -1901,8 +1919,6 @@ class AdversarialSearchPlanner:
                 if val > cur_best_sc:
                     cur_best_sc = val
                     cur_best_mv = (fr, fc, tr, tc)
-                if val > alpha:
-                    alpha = val
             if (completed and not timed_out) or d == 1:
                 best_move = cur_best_mv
                 best_score = cur_best_sc

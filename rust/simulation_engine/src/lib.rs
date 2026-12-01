@@ -11,11 +11,15 @@ use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
 
 use crate::adversarial_search::{
-    run_adversarial_search as rust_adversarial_search, MoveSpec, RootMoveInput, UnitClassMeta,
+    run_adversarial_search as rust_adversarial_search,
+    run_adversarial_search_cached as rust_adversarial_search_cached, AdversarialSearchCache,
+    MoveSpec, RootMoveInput, UnitClassMeta,
 };
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
     run_frontier_bfs as rust_frontier_bfs, run_geodesic_reach as rust_geodesic_reach,
+    run_multi_step_rules as rust_multi_step_rules, FactVal, GoalInput, PrecondVal, RuleInput,
+    TransitionGraphEngine,
 };
 use crate::rollout::{
     evaluate_parallel_rollouts as rust_eval_rollouts, ActionStep, BranchSpec,
@@ -327,26 +331,43 @@ type SpecTupleIn = (
     Vec<(i32, i32, bool, i32)>,
 );
 
-/// Executes iterative-deepening alpha-beta + quiescence search over flat domain-blind grids with GIL released.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn search_turn_based_grid(
-    py: Python<'_>,
-    board: Vec<i16>,
+type ClassMetaIn = Vec<(i32, f64, bool, i32)>;
+type RootMoveIn = Vec<(usize, usize, usize, usize, f64, bool)>;
+type ParsedAdversarialInputs = (
+    Vec<UnitClassMeta>,
+    Vec<(i32, i32, bool, MoveSpec)>,
+    Vec<RootMoveInput>,
+);
+type FactTupleIn = (u8, i64, f64);
+type RuleTupleIn = (
+    Vec<(usize, FactTupleIn)>,
+    Vec<(usize, FactTupleIn)>,
+    Vec<(usize, f64)>,
+    bool,
+    bool,
+    bool,
+);
+
+fn decode_fact_val(tag: u8, iv: i64, fv: f64) -> FactVal {
+    match tag {
+        0 => FactVal::Missing,
+        1 => FactVal::NoneVal,
+        2 => FactVal::Bool(iv != 0),
+        3 => FactVal::Int(iv),
+        4 => FactVal::Float(fv),
+        _ => FactVal::Sym(iv as i32),
+    }
+}
+
+fn parse_adversarial_inputs(
+    board_len: usize,
     height: usize,
     width: usize,
-    team: i32,
-    fs_pos: i32,
-    fs_neg: i32,
-    class_meta: Vec<(i32, f64, bool, i32)>,
+    class_meta: ClassMetaIn,
     specs: Vec<SpecTupleIn>,
-    root_moves: Vec<(usize, usize, usize, usize, f64, bool)>,
-    history_boards: Vec<Vec<i16>>,
-    stand_pat_root: f64,
-    max_depth: i32,
-    time_budget_ms: f64,
-) -> PyResult<(usize, usize, usize, usize, f64, i32)> {
-    if board.len() != height * width {
+    root_moves: RootMoveIn,
+) -> PyResult<ParsedAdversarialInputs> {
+    if board_len != height * width {
         return Err(PyValueError::new_err(
             "board length must equal height * width",
         ));
@@ -407,6 +428,146 @@ fn search_turn_based_grid(
             is_probe,
         })
         .collect();
+
+    Ok((classes, spec_items, roots))
+}
+
+/// Persistent compiled adversarial searcher reusing TT & quiet history across turns.
+#[pyclass]
+pub struct NativeAdversarialSearcher {
+    cache: AdversarialSearchCache,
+}
+
+impl Default for NativeAdversarialSearcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[pymethods]
+impl NativeAdversarialSearcher {
+    #[new]
+    fn new() -> Self {
+        Self {
+            cache: AdversarialSearchCache::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search(
+        &mut self,
+        py: Python<'_>,
+        board: Vec<i16>,
+        height: usize,
+        width: usize,
+        team: i32,
+        fs_pos: i32,
+        fs_neg: i32,
+        class_meta: ClassMetaIn,
+        specs: Vec<SpecTupleIn>,
+        root_moves: RootMoveIn,
+        history_boards: Vec<Vec<i16>>,
+        stand_pat_root: f64,
+        max_depth: i32,
+        time_budget_ms: f64,
+    ) -> PyResult<(usize, usize, usize, usize, f64, i32)> {
+        let (classes, spec_items, roots) =
+            parse_adversarial_inputs(board.len(), height, width, class_meta, specs, root_moves)?;
+        let cache = &mut self.cache;
+        Ok(py.allow_threads(move || {
+            rust_adversarial_search_cached(
+                board,
+                height,
+                width,
+                team,
+                fs_pos,
+                fs_neg,
+                &classes,
+                spec_items,
+                roots,
+                &history_boards,
+                stand_pat_root,
+                max_depth,
+                time_budget_ms,
+                cache,
+            )
+        }))
+    }
+}
+
+/// Persistent Rust-side transition graph handle avoiding per-turn Python dict serialization.
+#[pyclass]
+pub struct NativeTransitionGraph {
+    engine: TransitionGraphEngine,
+}
+
+impl Default for NativeTransitionGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[pymethods]
+impl NativeTransitionGraph {
+    #[new]
+    fn new() -> Self {
+        Self {
+            engine: TransitionGraphEngine::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.engine.clear();
+    }
+
+    fn set_unexplored(&mut self, sig: &[u8], unexplored: bool) -> usize {
+        self.engine.set_unexplored(sig, unexplored)
+    }
+
+    fn upsert_edge(&mut self, src_sig: &[u8], dst_sig: &[u8], edge_id: i32) {
+        self.engine.upsert_edge(src_sig, dst_sig, edge_id);
+    }
+
+    fn bfs_frontier(
+        &self,
+        py: Python<'_>,
+        start_sig: Vec<u8>,
+        blocked_first_edges: Vec<i32>,
+        max_depth: usize,
+        max_states: usize,
+    ) -> PyResult<Option<Vec<i32>>> {
+        let eng = &self.engine;
+        Ok(py.allow_threads(move || {
+            eng.bfs_frontier(&start_sig, &blocked_first_edges, max_depth, max_states)
+        }))
+    }
+}
+
+/// Executes iterative-deepening alpha-beta + quiescence search over flat domain-blind grids with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_turn_based_grid(
+    py: Python<'_>,
+    board: Vec<i16>,
+    height: usize,
+    width: usize,
+    team: i32,
+    fs_pos: i32,
+    fs_neg: i32,
+    class_meta: ClassMetaIn,
+    specs: Vec<SpecTupleIn>,
+    root_moves: RootMoveIn,
+    history_boards: Vec<Vec<i16>>,
+    stand_pat_root: f64,
+    max_depth: i32,
+    time_budget_ms: f64,
+) -> PyResult<(usize, usize, usize, usize, f64, i32)> {
+    let (classes, spec_items, roots) =
+        parse_adversarial_inputs(board.len(), height, width, class_meta, specs, root_moves)?;
 
     Ok(py.allow_threads(move || {
         rust_adversarial_search(
@@ -482,13 +643,85 @@ fn search_geodesic_reach(
     }))
 }
 
+/// Forward A* multi-step search over domain-blind symbolic transition rules with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_multi_step_rules(
+    py: Python<'_>,
+    init_facts: Vec<FactTupleIn>,
+    rules: Vec<RuleTupleIn>,
+    target_facts: Vec<(usize, FactTupleIn)>,
+    absent_keys: Vec<usize>,
+    goal_weight: f64,
+    empty_sym_id: i32,
+    has_override_goals: bool,
+    max_depth: usize,
+    max_expansions: usize,
+) -> PyResult<Option<(Vec<usize>, f64)>> {
+    let init_vals: Vec<FactVal> = init_facts
+        .into_iter()
+        .map(|(t, iv, fv)| decode_fact_val(t, iv, fv))
+        .collect();
+
+    let rule_inputs: Vec<RuleInput> = rules
+        .into_iter()
+        .map(
+            |(pre, eff, deltas, prefix_failed, osc_non_goal, osc_goal)| RuleInput {
+                preconditions: pre
+                    .into_iter()
+                    .map(|(k, (t, iv, fv))| {
+                        let pv = if t == 255 {
+                            PrecondVal::Wildcard
+                        } else {
+                            PrecondVal::Exact(decode_fact_val(t, iv, fv))
+                        };
+                        (k, pv)
+                    })
+                    .collect(),
+                effects: eff
+                    .into_iter()
+                    .map(|(k, (t, iv, fv))| (k, decode_fact_val(t, iv, fv)))
+                    .collect(),
+                delta_effects: deltas,
+                prefix_failed,
+                osc_if_non_goal: osc_non_goal,
+                osc_if_goal: osc_goal,
+            },
+        )
+        .collect();
+
+    let goal = GoalInput {
+        target_facts: target_facts
+            .into_iter()
+            .map(|(k, (t, iv, fv))| (k, decode_fact_val(t, iv, fv)))
+            .collect(),
+        absent_keys,
+        weight: goal_weight,
+        empty_sym_id,
+    };
+
+    Ok(py.allow_threads(move || {
+        rust_multi_step_rules(
+            init_vals,
+            &rule_inputs,
+            &goal,
+            has_override_goals,
+            max_depth,
+            max_expansions,
+        )
+    }))
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
+    m.add_class::<NativeAdversarialSearcher>()?;
+    m.add_class::<NativeTransitionGraph>()?;
     m.add_function(wrap_pyfunction!(evaluate_support_stability, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_parallel_rollouts, m)?)?;
     m.add_function(wrap_pyfunction!(search_turn_based_grid, m)?)?;
     m.add_function(wrap_pyfunction!(search_frontier_bfs, m)?)?;
     m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
+    m.add_function(wrap_pyfunction!(search_multi_step_rules, m)?)?;
     Ok(())
 }

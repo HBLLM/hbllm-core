@@ -194,6 +194,16 @@ def test_rust_and_python_adversarial_search_parity() -> None:
     assert res_rs[0] == res_py[0]
     assert abs(res_rs[1] - res_py[1]) < 1e-6
 
+    # Persistent searcher handles depth >= 4 (null-move, SEE-lite ordering, TT cache) cleanly
+    res_d5 = search.select_move(board, max_depth=5, time_budget_ms=1000.0, use_native=True)
+    assert res_d5 is not None
+    assert res_d5[0][0] in (4, 5)
+    search.clear_search_cache()
+    res_d5_after_clear = search.select_move(
+        board, max_depth=5, time_budget_ms=1000.0, use_native=True
+    )
+    assert res_d5_after_clear is not None and res_d5_after_clear[0] == res_d5[0]
+
 
 def test_turn_kinematics_persists_through_hcir_sqlite(tmp_path) -> None:  # type: ignore[no-untyped-def]
     """Learned TurnBasedKinematicModel persists to SQLite persistent tier and rehydrates cleanly."""

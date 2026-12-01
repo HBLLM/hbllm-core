@@ -11,6 +11,7 @@ Follows a two-tier control model:
 from __future__ import annotations
 
 import heapq
+import math
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
@@ -20,9 +21,13 @@ try:
 
     _RUST_FRONTIER_FN = getattr(_sim_engine_rs, "search_frontier_bfs", None)
     _RUST_GEODESIC_FN = getattr(_sim_engine_rs, "search_geodesic_reach", None)
+    _RUST_MULTI_STEP_FN = getattr(_sim_engine_rs, "search_multi_step_rules", None)
+    _RUST_TRANSITION_GRAPH_CLS = getattr(_sim_engine_rs, "NativeTransitionGraph", None)
 except Exception:  # pragma: no cover - native crate optional
     _RUST_FRONTIER_FN = None
     _RUST_GEODESIC_FN = None
+    _RUST_MULTI_STEP_FN = None
+    _RUST_TRANSITION_GRAPH_CLS = None
 
 PlanHop = tuple[str | int, dict[str, Any] | None, str]
 MoveAct = tuple[str | int, dict[str, Any] | None, tuple[int, int]]
@@ -575,3 +580,242 @@ def filter_stochastic_mcts_candidates(
             continue
         mcts_cands.append((aid, None, ""))
     return mcts_cands
+
+
+class RuleLike(Protocol):
+    """Structural protocol for domain-blind symbolic transition rules."""
+
+    @property
+    def rule_id(self) -> str: ...
+
+    @property
+    def action_id(self) -> str | int: ...
+
+    @property
+    def param_pattern(self) -> dict[str, Any]: ...
+
+    @property
+    def preconditions(self) -> dict[str, Any]: ...
+
+    @property
+    def effects(self) -> dict[str, Any]: ...
+
+    @property
+    def delta_effects(self) -> dict[str, float]: ...
+
+    def apply_to_facts(self, facts: Mapping[str, Any]) -> dict[str, Any] | None: ...
+
+
+class GoalLike(Protocol):
+    """Structural protocol for symbolic goal specifications."""
+
+    @property
+    def target_facts(self) -> dict[str, Any]: ...
+
+    @property
+    def absent_keys(self) -> tuple[str, ...]: ...
+
+    @property
+    def weight(self) -> float: ...
+
+    def evaluate_distance(self, facts: Mapping[str, Any]) -> float: ...
+
+
+def plan_multi_step_rules(
+    *,
+    facts: Mapping[str, Any],
+    active_rules: Sequence[Any],
+    goal: Any,
+    has_override_goals: bool,
+    prefix_failed_fn: Callable[[Any], bool],
+    oscillating_first_step_fn: Callable[[Any, bool], bool],
+    state_signature_fn: Callable[[Mapping[str, Any]], bytes],
+    max_depth: int = 16,
+    max_expansions: int = 1024,
+    use_native: bool = True,
+) -> tuple[list[Any], float] | None:
+    """Forward A* search over symbolic transition rules with Rust acceleration + Python fallback."""
+    if not active_rules:
+        return None
+    d0 = float(goal.evaluate_distance(facts))
+    if d0 <= 1e-9:
+        return None
+
+    if use_native and _RUST_MULTI_STEP_FN is not None:
+        key_to_id: dict[str, int] = {}
+        sym_to_id: dict[str, int] = {}
+
+        def _key_id(k: Any) -> int | None:
+            if not isinstance(k, str):
+                return None
+            idx = key_to_id.get(k)
+            if idx is None:
+                idx = len(key_to_id)
+                key_to_id[k] = idx
+            return idx
+
+        def _sym_id(s: str) -> int:
+            idx = sym_to_id.get(s)
+            if idx is None:
+                idx = len(sym_to_id)
+                sym_to_id[s] = idx
+            return idx
+
+        def _enc_scalar(
+            v: Any, *, allow_missing: bool = False, allow_wild: bool = False
+        ) -> tuple[int, int, float] | None:
+            if allow_missing and v == "__MISSING__":
+                return (0, 0, 0.0)
+            if allow_wild and isinstance(v, str) and (v == "*" or v.startswith("?")):
+                return (255, 0, 0.0)
+            if v is None:
+                return (1, 0, 0.0)
+            if isinstance(v, bool):
+                return (2, 1 if v else 0, 0.0)
+            if isinstance(v, int):
+                if -(1 << 62) <= v <= (1 << 62):
+                    return (3, int(v), 0.0)
+                return None
+            if isinstance(v, float):
+                if math.isfinite(v):
+                    return (4, 0, float(v))
+                return None
+            if isinstance(v, str):
+                return (5, _sym_id(v), 0.0)
+            return None
+
+        native_ok = True
+        raw_init: dict[int, tuple[int, int, float]] = {}
+        for k, v in facts.items():
+            kid = _key_id(k)
+            enc = _enc_scalar(v) if kid is not None else None
+            if kid is None or enc is None:
+                native_ok = False
+                break
+            raw_init[kid] = enc
+
+        target_in: list[tuple[int, tuple[int, int, float]]] = []
+        absent_in: list[int] = []
+        if native_ok:
+            for k, v in goal.target_facts.items():
+                kid = _key_id(k)
+                enc = _enc_scalar(v) if kid is not None else None
+                if kid is None or enc is None:
+                    native_ok = False
+                    break
+                target_in.append((kid, enc))
+        if native_ok:
+            for k in goal.absent_keys:
+                kid = _key_id(k)
+                if kid is None:
+                    native_ok = False
+                    break
+                absent_in.append(kid)
+
+        rules_in: list[Any] = []
+        if native_ok:
+            for r in active_rules:
+                pre_in: list[tuple[int, tuple[int, int, float]]] = []
+                eff_in: list[tuple[int, tuple[int, int, float]]] = []
+                del_in: list[tuple[int, float]] = []
+                for k, v in r.preconditions.items():
+                    kid = _key_id(k)
+                    enc = _enc_scalar(v, allow_wild=True) if kid is not None else None
+                    if kid is None or enc is None:
+                        native_ok = False
+                        break
+                    pre_in.append((kid, enc))
+                if not native_ok:
+                    break
+                for k, v in r.effects.items():
+                    kid = _key_id(k)
+                    enc = _enc_scalar(v, allow_missing=True) if kid is not None else None
+                    if kid is None or enc is None:
+                        native_ok = False
+                        break
+                    eff_in.append((kid, enc))
+                if not native_ok:
+                    break
+                for k, dv in r.delta_effects.items():
+                    kid = _key_id(k)
+                    if kid is None or not math.isfinite(float(dv)):
+                        native_ok = False
+                        break
+                    del_in.append((kid, float(dv)))
+                if not native_ok:
+                    break
+                rules_in.append(
+                    (
+                        pre_in,
+                        eff_in,
+                        del_in,
+                        bool(prefix_failed_fn(r)),
+                        bool(oscillating_first_step_fn(r, False)),
+                        bool(oscillating_first_step_fn(r, True)),
+                    )
+                )
+
+        if native_ok:
+            init_vec = [raw_init.get(i, (0, 0, 0.0)) for i in range(len(key_to_id))]
+            empty_sym_id = sym_to_id.get("", -1)
+            res = _RUST_MULTI_STEP_FN(
+                init_vec,
+                rules_in,
+                target_in,
+                absent_in,
+                float(goal.weight),
+                int(empty_sym_id),
+                bool(has_override_goals),
+                int(max_depth),
+                int(max_expansions),
+            )
+            if res is None:
+                return None
+            r_idxs, bdist = res
+            chosen = [active_rules[i] for i in r_idxs]
+            return chosen, float(bdist)
+
+    counter = 0
+    pq: list[tuple[float, int, int, dict[str, Any], list[Any]]] = [(d0, 0, 0, dict(facts), [])]
+    start_sig = state_signature_fn(facts)
+    visited: set[bytes] = {start_sig}
+    best_path: list[Any] | None = None
+    best_dist = d0
+    expansions = 0
+
+    while pq and expansions < max_expansions:
+        _, g_cost, _, cur_facts, path = heapq.heappop(pq)
+        expansions += 1
+        if len(path) >= max_depth:
+            continue
+        for rule in active_rules:
+            if not path and prefix_failed_fn(rule):
+                continue
+            nxt_facts = rule.apply_to_facts(cur_facts)
+            if nxt_facts is None:
+                continue
+            nxt_sig = state_signature_fn(nxt_facts)
+            if nxt_sig in visited:
+                continue
+            d_nxt = float(goal.evaluate_distance(nxt_facts))
+            reaches_top_goal = bool(d_nxt <= 1e-9 and not has_override_goals)
+            if not path and oscillating_first_step_fn(rule, reaches_top_goal):
+                continue
+            visited.add(nxt_sig)
+            nxt_path = [*path, rule]
+            if d_nxt < best_dist - 1e-6:
+                best_dist = d_nxt
+                best_path = nxt_path
+            if d_nxt <= 1e-9:
+                best_path = nxt_path
+                break
+            counter += 1
+            heapq.heappush(
+                pq, (d_nxt + (g_cost + 1) * 0.25, g_cost + 1, counter, nxt_facts, nxt_path)
+            )
+        if best_path is not None and best_dist <= 1e-9:
+            break
+
+    if not best_path:
+        return None
+    return best_path, best_dist
