@@ -19,6 +19,13 @@ from typing import Any
 
 import numpy as np
 
+try:
+    import hbllm_simulation_engine as _sim_engine_rs
+
+    _RUST_SEARCH_FN = getattr(_sim_engine_rs, "search_turn_based_grid", None)
+except Exception:  # pragma: no cover - native crate optional
+    _RUST_SEARCH_FN = None
+
 
 @dataclass
 class MovePatternStats:
@@ -1082,6 +1089,7 @@ class AdversarialSearchPlanner:
         history_hashes: set[bytes] | None = None,
         max_depth: int = 3,
         time_budget_ms: float = 40.0,
+        use_native: bool = True,
     ) -> tuple[tuple[int, int, int, int], float, str] | None:
         """Select `(fr, fc, tr, tc), score, branch_tag` for `model.ego_team`."""
         blocked = blocked_moves or set()
@@ -1620,6 +1628,86 @@ class AdversarialSearchPlanner:
             if crit_set and _is_crit_attacked(_apply_flat(fb0, fr, fc, tr, tc), -team):
                 tag_prio += 4.5
             root_with_tags.append((fr, fc, tr, tc, tag_prio))
+
+        if use_native and _RUST_SEARCH_FN is not None and root_with_tags:
+            class_meta = [
+                (
+                    int(cid),
+                    float(val_by_cid.get(cid, 1.0)),
+                    bool(cid in crit_set),
+                    int(promo_by_cid.get(cid, 0)),
+                )
+                for cid in sorted(all_cids)
+            ]
+            specs_in = []
+            for (s_cid, s_t, s_cap), spec_list in dir_specs.items():
+                for (
+                    ufdr,
+                    udc,
+                    sdr,
+                    sdc,
+                    max_s,
+                    req_clear,
+                    rej_steps,
+                    acc_ranks,
+                    rej_ranks,
+                    rej_ex,
+                ) in spec_list:
+                    rej_ex_clear = [
+                        (int(efdr), int(edc), bool(ecap), int(eor))
+                        for (efdr, edc, ecap, eb, eor) in rej_ex
+                        if not eb
+                    ]
+                    specs_in.append(
+                        (
+                            (
+                                int(s_cid),
+                                int(s_t),
+                                bool(s_cap),
+                                int(ufdr),
+                                int(udc),
+                                int(sdr),
+                                int(sdc),
+                                int(max_s),
+                                bool(req_clear),
+                            ),
+                            [int(s) for s in rej_steps],
+                            [int(r) for r in acc_ranks],
+                            [int(r) for r in rej_ranks],
+                            rej_ex_clear,
+                        )
+                    )
+            roots_in = [
+                (
+                    int(fr),
+                    int(fc),
+                    int(tr),
+                    int(tc),
+                    float(tag_prio),
+                    bool((fr, fc, tr, tc) in probe_set),
+                )
+                for fr, fc, tr, tc, tag_prio in root_with_tags
+            ]
+            hist_boards = [
+                [int(b) - 8 for b in h_bytes] for h_bytes in hist if len(h_bytes) == n_sq
+            ]
+            rem_ms = max(1.0, (deadline - time.perf_counter()) * 1000.0)
+            rfr, rfc, rtr, rtc, rscore, _ = _RUST_SEARCH_FN(
+                fb0,
+                H,
+                W,
+                int(team),
+                int(fs_pos),
+                int(fs_neg),
+                class_meta,
+                specs_in,
+                roots_in,
+                hist_boards,
+                float(stand_pat_root),
+                int(max_depth),
+                float(rem_ms),
+            )
+            return (int(rfr), int(rfc), int(rtr), int(rtc)), float(rscore), "adversarial_negamax"
 
         best_move = (
             root_with_tags[0][0],

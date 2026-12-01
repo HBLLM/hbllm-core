@@ -111,7 +111,6 @@ def test_universal_planner_routes_turn_based_grid_and_finds_mate_equivalent() ->
             curr_grid=g_c_nxt,
             rejected=False,
         )
-        # Ensure step=2 is refuted for singleton 6
         tk.observe_trial(
             prev_grid=g_crit,
             action_params={"fr": 4, "fc": 2, "tr": 4 + 2 * dr, "tc": 2 + 2 * dc},
@@ -147,3 +146,50 @@ def test_universal_planner_routes_turn_based_grid_and_finds_mate_equivalent() ->
     params = result.steps[0].params
     # Slider moves to top rank (tr=0, tc=0) to deliver inescapable check on enemy critical (0, 4)
     assert (params["fr"], params["fc"], params["tr"], params["tc"]) == (4, 0, 0, 0)
+
+
+def test_rust_and_python_adversarial_search_parity() -> None:
+    """Compiled Rust search ALU matches pure-Python Negamax/Quiescence decisions identically."""
+    from hbllm.hcir.planning.adversarial_kinematics import AdversarialSearchPlanner
+
+    model = TurnBasedKinematicModel()
+    model.team_forward_sign = {1: -1, -1: 1}
+    model.calibrated_forward = True
+    model.max_class_count = {6: 1, 4: 2, 1: 4}
+    model.critical_scores[6] = 8.0
+
+    # Teach singleton 6, slider 4, and foot unit 1
+    g = np.zeros((6, 6), dtype=np.int16)
+    g[5, 2], g[0, 4] = 6, -6
+    for dr, dc in ((-1, 0), (-1, 1)):
+        gn = g.copy()
+        gn[5, 2], gn[5 + dr, 2 + dc] = 0, 6
+        model.observe_trial(
+            prev_grid=g,
+            action_params={"fr": 5, "fc": 2, "tr": 5 + dr, "tc": 2 + dc},
+            curr_grid=gn,
+            rejected=False,
+        )
+    gs = np.zeros((6, 6), dtype=np.int16)
+    gs[5, 0], gs[0, 5] = 4, -4
+    gsn = gs.copy()
+    gsn[5, 0], gsn[2, 0] = 0, 4
+    model.observe_trial(
+        prev_grid=gs,
+        action_params={"fr": 5, "fc": 0, "tr": 2, "tc": 0},
+        curr_grid=gsn,
+        rejected=False,
+    )
+
+    board = np.zeros((6, 6), dtype=np.int16)
+    board[5, 2] = 6
+    board[4, 1] = 4
+    board[2, 4] = -4
+    board[0, 4] = -6
+
+    search = AdversarialSearchPlanner(model)
+    res_py = search.select_move(board, max_depth=3, time_budget_ms=2000.0, use_native=False)
+    res_rs = search.select_move(board, max_depth=3, time_budget_ms=2000.0, use_native=True)
+    assert res_py is not None and res_rs is not None
+    assert res_rs[0] == res_py[0]
+    assert abs(res_rs[1] - res_py[1]) < 1e-6
