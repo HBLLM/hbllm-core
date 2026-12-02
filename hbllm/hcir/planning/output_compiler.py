@@ -143,6 +143,38 @@ class SynthesisContext:
 
 
 @dataclass(frozen=True)
+class RepairAttemptRecord:
+    """Bounded rejected-attempt record captured during targeted repair for DPO preference datasets."""
+
+    attempt_number: int
+    rejected_content: str
+    violation_reasons: tuple[str, ...] = ()
+
+
+def _format_bounded_prompt_context(ctx: SynthesisContext, *, max_chars: int = 4096) -> str:
+    """Render a deterministic bounded prompt representation of ``SynthesisContext``."""
+    parts = [
+        f"Unit: {ctx.unit.unit_id} ({ctx.unit.title})",
+        f"Format: {ctx.unit.artifact_format.value}",
+    ]
+    if ctx.unit.spec_text:
+        parts.append(f"Spec: {ctx.unit.spec_text.strip()}")
+    if ctx.contract_slice:
+        parts.append(f"Contracts:\n{ctx.contract_slice.strip()}")
+    if ctx.upstream_exports:
+        exp = ", ".join(
+            f"{dep}:[{','.join(syms)}]"
+            for dep, syms in sorted(ctx.upstream_exports.items())
+            if syms
+        )
+        if exp:
+            parts.append(f"Upstream exports: {exp}")
+    if ctx.evidence_brief:
+        parts.append(f"Evidence:\n{ctx.evidence_brief.strip()}")
+    return "\n\n".join(parts)[:max_chars]
+
+
+@dataclass(frozen=True)
 class CompiledArtifactUnit:
     """Verified or failed compiled output unit stored transactionally in HCIR + SpanStore."""
 
@@ -163,6 +195,8 @@ class CompiledArtifactUnit:
     span_doc_id: str = ""
     in_memory_content: str | None = None
     file_path: str = ""
+    repair_traces: tuple[RepairAttemptRecord, ...] = ()
+    synthesis_prompt_context: str = ""
 
     def to_concept_node(self, *, tenant_id: str, blueprint_id: str) -> ConceptNode:
         return ConceptNode(
@@ -699,6 +733,7 @@ class OutputCompiler:
         max_workers: int = 4,
         max_repairs_per_unit: int = 2,
         enable_contradiction_check: bool = True,
+        record_training_traces: bool = False,
     ) -> None:
         self._contracts = contract_registry or ContractRegistry()
         self._synthesizer: UnitSynthesizer = synthesizer or DeterministicArtifactSynthesizer()
@@ -707,6 +742,7 @@ class OutputCompiler:
         self._max_repairs = max(0, int(max_repairs_per_unit))
         self._enable_contradiction_check = bool(enable_contradiction_check)
         self._contradiction_op = ContradictionOperator() if enable_contradiction_check else None
+        self._record_training_traces = bool(record_training_traces)
 
     @property
     def contract_registry(self) -> ContractRegistry:
@@ -724,8 +760,14 @@ class OutputCompiler:
         resume_from: CompiledArtifactResult | None = None,
         stop_after_wave: int | None = None,
         keep_in_memory: bool = True,
+        record_training_traces: bool | None = None,
     ) -> CompiledArtifactResult:
         """Execute topological waves concurrently, verify contracts, repair locally, and commit."""
+        capture_traces = (
+            self._record_training_traces
+            if record_training_traces is None
+            else bool(record_training_traces)
+        )
         waves = compute_waves(blueprint)
         ordered_specs = sorted(blueprint.units, key=lambda u: (u.ordinal, u.unit_id))
         target_ws = workspace
@@ -843,6 +885,8 @@ class OutputCompiler:
             final_ver = None
             unit_passed = False
             last_contradiction_v: list[ContractViolation] = []
+            repair_records: list[RepairAttemptRecord] = []
+            prompt_ctx_snapshot = ""
 
             while attempts < max_attempts:
                 attempts += 1
@@ -852,6 +896,8 @@ class OutputCompiler:
                     prior_content=content,
                     attempt_number=attempts,
                 )
+                if capture_traces and attempts == 1:
+                    prompt_ctx_snapshot = _format_bounded_prompt_context(ctx)
                 content = self._synthesizer.synthesize(ctx)
 
                 cand_assertions = (
@@ -904,6 +950,14 @@ class OutputCompiler:
                     break
 
                 prior_v = tuple(extra_v)
+                if capture_traces:
+                    repair_records.append(
+                        RepairAttemptRecord(
+                            attempt_number=attempts,
+                            rejected_content=content[:8192],
+                            violation_reasons=tuple(v.reason for v in extra_v),
+                        )
+                    )
                 if attempts < max_attempts:
                     repairs_used += 1
 
@@ -945,6 +999,8 @@ class OutputCompiler:
                 span_doc_id=span_doc_id,
                 in_memory_content=content if keep_in_memory else None,
                 file_path=spec.file_path,
+                repair_traces=tuple(repair_records),
+                synthesis_prompt_context=prompt_ctx_snapshot,
             )
 
             # Commit unit ConceptNode + PART_OF / DEPENDS_ON edges transactionally
@@ -1139,3 +1195,75 @@ def serialize_files(
         key = u.file_path or f"{uid}.{u.artifact_format.value}"
         files[key] = body
     return files
+
+
+def export_sft_examples(
+    result: CompiledArtifactResult,
+    *,
+    span_store: ISpanStore | None = None,
+) -> list[dict[str, Any]]:
+    """Export verified artifact units into Alpaca-compatible SFT training dictionaries."""
+    examples: list[dict[str, Any]] = []
+    for uid in result.ordered_unit_ids:
+        u = result.units[uid]
+        if u.status != UnitStatus.VERIFIED:
+            continue
+        body = result.get_unit_content(uid, span_store=span_store)
+        if not body:
+            continue
+        examples.append(
+            {
+                "instruction": (
+                    f"Synthesize verified {u.artifact_format.value} artifact unit `{uid}` "
+                    f"satisfying all attached HCIR contracts."
+                ),
+                "input": u.synthesis_prompt_context or f"Blueprint: {result.blueprint_id} / {uid}",
+                "output": body,
+                "metadata": {
+                    "blueprint_id": result.blueprint_id,
+                    "unit_id": uid,
+                    "format": u.artifact_format.value,
+                    "attempt_count": u.attempt_count,
+                    "repair_count": u.repair_count,
+                    "content_hash": u.content_hash,
+                },
+            }
+        )
+    return examples
+
+
+def export_dpo_preference_pairs(
+    result: CompiledArtifactResult,
+    *,
+    span_store: ISpanStore | None = None,
+) -> list[dict[str, Any]]:
+    """Export ``(prompt, chosen_verified, rejected_attempt)`` DPO pairs from repaired units."""
+    pairs: list[dict[str, Any]] = []
+    for uid in result.ordered_unit_ids:
+        u = result.units[uid]
+        if u.status != UnitStatus.VERIFIED or not u.repair_traces:
+            continue
+        chosen = result.get_unit_content(uid, span_store=span_store)
+        if not chosen:
+            continue
+        prompt = u.synthesis_prompt_context or (
+            f"Synthesize verified {u.artifact_format.value} artifact unit `{uid}` "
+            f"for blueprint {result.blueprint_id}."
+        )
+        for rec in u.repair_traces:
+            if not rec.rejected_content or rec.rejected_content == chosen:
+                continue
+            pairs.append(
+                {
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rec.rejected_content,
+                    "metadata": {
+                        "blueprint_id": result.blueprint_id,
+                        "unit_id": uid,
+                        "rejected_attempt": rec.attempt_number,
+                        "violation_reasons": list(rec.violation_reasons),
+                    },
+                }
+            )
+    return pairs

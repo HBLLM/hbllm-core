@@ -63,6 +63,11 @@ class CognitiveConfig:
     lora_alpha: float = 16.0
     lora_dropout: float = 0.05
 
+    # P0-P4 Out-of-Core Span Corpus & HCIR Curriculum Consolidation
+    use_out_of_core_corpus: bool = False
+    span_store_path: str = ""
+    hcir_commit_curriculum: bool = False
+
 
 class CognitiveTrainer:
     """
@@ -159,6 +164,19 @@ class CognitiveTrainer:
         self._domain_losses: dict[str, list[float]] = {}
         self._start_time = time.time()
 
+        self.out_of_core_corpus: Any | None = None
+        if cognitive_config.use_out_of_core_corpus:
+            from hbllm.training.out_of_core_training import OutOfCoreTrainingCorpus
+
+            db_target = cognitive_config.span_store_path or str(
+                self.output_dir / "training_spans.db"
+            )
+            self.out_of_core_corpus = OutOfCoreTrainingCorpus(
+                db_path=db_target,
+                tenant_id="training",
+            )
+            self.out_of_core_corpus.rehydrate_span_refs()
+
     @property
     def global_step(self) -> int:
         return self.trainer.global_step
@@ -171,6 +189,8 @@ class CognitiveTrainer:
         self,
         batch: dict[str, torch.Tensor],
         raw_texts: list[str] | None = None,
+        *,
+        span_refs: list[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         """
         Perform one training step with cognitive processing.
@@ -178,6 +198,7 @@ class CognitiveTrainer:
         Args:
             batch: Tokenized batch with input_ids and labels
             raw_texts: Original text for cognitive processing (optional)
+            span_refs: Optional ``(doc_id, span_id)`` out-of-core coordinates
 
         Returns:
             Metrics dict with loss + cognitive stats
@@ -194,11 +215,13 @@ class CognitiveTrainer:
         )
         if raw_texts and should_process:
             self._cognitive_step_count += 1
-            cognitive_metrics = self._cognitive_process(raw_texts, metrics["loss"])
+            cognitive_metrics = self._cognitive_process(
+                raw_texts, metrics["loss"], span_refs=span_refs
+            )
             metrics.update(cognitive_metrics)
 
-        # 3. Buffer raw texts for batch-level cognitive processing
-        if raw_texts:
+        # 3. Buffer raw texts for batch-level cognitive processing (skipped when span_refs track disk)
+        if raw_texts and span_refs is None:
             self._raw_text_buffer.extend(raw_texts)
             # Prevent unbounded growth
             if len(self._raw_text_buffer) > 10000:
@@ -210,7 +233,25 @@ class CognitiveTrainer:
         """Optimizer step (after gradient accumulation). Delegates to trainer."""
         return self.trainer.step()
 
-    def _cognitive_process(self, texts: list[str], loss: float) -> dict[str, Any]:
+    def get_hard_replay_texts(self, top_k: int = 32) -> list[str]:
+        """Fetch top hard-loss training spans out-of-core when ``out_of_core_corpus`` is active."""
+        if self.out_of_core_corpus is None or self.training_memory is None:
+            return []
+        return list(
+            self.out_of_core_corpus.sample_hard_replay_texts(self.training_memory, top_k=top_k)
+        )
+
+    def close(self) -> None:
+        if self.out_of_core_corpus is not None:
+            self.out_of_core_corpus.close()
+
+    def _cognitive_process(
+        self,
+        texts: list[str],
+        loss: float,
+        *,
+        span_refs: list[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
         """Run cognitive subsystems on raw texts."""
         cog_metrics: dict[str, Any] = {}
 
@@ -220,10 +261,9 @@ class CognitiveTrainer:
             cog_metrics["kg_entities_found"] = entity_count
             cog_metrics["kg_total_entities"] = len(self.knowledge_graph.entities)
 
-        # Training memory: record loss per domain
+        # Training memory: record loss per domain (plus out-of-core span coordinates)
         if self.training_memory:
-            for text in texts:
-                self.training_memory.record(text, loss, self._step_count)
+            self.training_memory.record_batch(texts, loss, self._step_count, span_refs=span_refs)
             self.training_memory.record_step_loss(self._step_count, loss)
             cog_metrics["memory_records"] = len(self.training_memory.records)
             cog_metrics["domains_seen"] = len(self.training_memory.domain_stats)
@@ -330,6 +370,14 @@ class CognitiveTrainer:
         with open(stats_path, "w") as f:
             json.dump(stats, f, indent=2)
         logger.info("  [5/5] Cognitive stats saved")
+
+        if self.cognitive_config.hcir_commit_curriculum and self.out_of_core_corpus is not None:
+            t4_stats = self.out_of_core_corpus.consolidate_curriculum_to_hcir()
+            logger.info(
+                "  [+] Out-of-core HCIR curriculum consolidated: %d nodes, %d edges",
+                t4_stats.nodes_committed,
+                t4_stats.edges_committed,
+            )
 
         # Concept map (from accumulated texts)
         if self.concept_extractor and self._raw_text_buffer:
