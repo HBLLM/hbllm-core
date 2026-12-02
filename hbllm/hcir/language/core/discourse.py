@@ -93,9 +93,29 @@ class DiscourseSegmenter:
         protected = _protect(_ABBREV_RE, protected, "ABBR")
         protected = _protect(_FILE_OR_DECIMAL_RE, protected, "PATH")
 
-        # Turn inline numbered steps ("1. ... 2. ...") and bullet lines into newline boundaries
-        protected = re.sub(r"(?:^|(?<=[\s.!?;]))\s*(?:\d+[.)])\s+", "\n", protected)
+        # Turn inline numbered steps ("1. ... 2. ...") and bullet lines into newline boundaries,
+        # skipping closing digits inside parenthesized expressions like "(10 + 5) * 2".
+        def _replace_step_marker(match: re.Match[str]) -> str:
+            before = protected[: match.start()]
+            if before.count("(") > before.count(")"):
+                return match.group(0)
+            return "\n"
+
+        protected = re.sub(r"(?:^|(?<=[\s.!?;]))\s*(?:\d+[.)])\s+", _replace_step_marker, protected)
         protected = re.sub(r"(?:^|\n)\s*[-*•]\s+", "\n", protected)
+
+        # Preserve single-turn math/discovery commands containing `;`-separated equations
+        first_word = re.sub(r"[^a-zA-Z]", "", raw.split()[0]).lower() if raw.split() else ""
+        if first_word in (
+            "discover",
+            "prove",
+            "derive",
+            "calculate",
+            "compute",
+            "solve",
+            "simplify",
+        ):
+            return [_restore(protected).strip()]
 
         # First split on newlines and semicolons
         primary_chunks: list[str] = []

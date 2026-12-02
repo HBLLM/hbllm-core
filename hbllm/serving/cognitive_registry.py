@@ -225,6 +225,22 @@ class CognitiveSystemRegistry:
                 self.record_session_turn(tenant_id, session_id, "assistant", resp_text)
         return result
 
+    async def execute_capability(
+        self,
+        tenant_id: str,
+        capability: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a governed kernel capability on the tenant's dedicated owner thread."""
+        payload = {"capability": capability, "tenant_id": tenant_id, **(params or {})}
+
+        def _run(system: Any) -> dict[str, Any]:
+            return asyncio.run(
+                system.services.capability_resolver.resolve_and_execute(capability, payload)
+            )
+
+        return await asyncio.wrap_future(self._submit(tenant_id, _run))
+
     def record_fallback(self) -> int:
         """Increment and return the count of Pure-HCIR fast-path exceptions."""
         with self._lock:

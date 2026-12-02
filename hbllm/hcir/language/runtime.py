@@ -117,6 +117,7 @@ class MultilingualLanguageRuntime:
             tiered_workspace=getattr(workspace, "_tiered_workspace", None),
         )
         self._dyn_vocab_sig: tuple[int, int] = (-1, -1)
+        self._seed_command_verbs: tuple[str, ...] | None = None
 
         if ontology_store is None:
             from hbllm.hcir.language.ontology_store import (
@@ -247,6 +248,14 @@ class MultilingualLanguageRuntime:
 
         vocab: list[str] = []
         learned_verbs: set[str] = set()
+        if self._seed_command_verbs is None:
+            from hbllm.hcir.seed.loader import load_constructions_spec
+
+            seed_vmap = (load_constructions_spec("en").get("lexical_rules") or {}).get(
+                "verb_capability_map"
+            ) or {}
+            self._seed_command_verbs = tuple(sorted(str(k).strip().lower() for k in seed_vmap if k))
+        learned_verbs.update(self._seed_command_verbs)
         for node in self._graph.nodes_by_type(HCIRNodeType.PHYSICAL_ENTITY):
             if isinstance(node, PhysicalEntityNode) and node.entity_type:
                 vocab.append(node.entity_type)

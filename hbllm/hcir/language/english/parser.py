@@ -101,10 +101,13 @@ class EnglishParser:
         content = [t for t in tokens if t.pos != EnglishPOS.PUNCT]
         if content:
             first_lemma = content[0].lemma
+            first_surface = content[0].surface.lower()
             is_copular_noun = len(content) >= 2 and content[1].pos == EnglishPOS.AUX
-            if first_lemma in _PRIORITY_IMPERATIVE_VERBS and (
-                not is_copular_noun or first_lemma in ("why", "how")
-            ):
+            if (
+                first_lemma in _PRIORITY_IMPERATIVE_VERBS
+                or first_lemma in self._dynamic_command_verbs
+                or first_surface in self._dynamic_command_verbs
+            ) and (not is_copular_noun or first_lemma in ("why", "how")):
                 imp_priority = self._try_parse_imperative_command(tokens, meta)
                 if imp_priority is not None:
                     return imp_priority
@@ -162,7 +165,19 @@ class EnglishParser:
                 return None
             if first.features.get("corrected_from") and len(content) > 6:
                 return None
-            if content[1].pos in (EnglishPOS.AUX, EnglishPOS.VERB):
+            is_known_cmd = (
+                first.lemma in _PRIORITY_IMPERATIVE_VERBS
+                or first.lemma in self._dynamic_command_verbs
+                or first.surface.lower() in self._dynamic_command_verbs
+            )
+            if content[1].pos == EnglishPOS.AUX:
+                return None
+            if content[1].pos == EnglishPOS.VERB and (
+                not is_known_cmd
+                or content[1].features.get("person") == "3s"
+                or content[1].features.get("tense") == "past"
+                or first.features.get("tense") == "past"
+            ):
                 return None
             if (
                 first.lemma not in _PRIORITY_IMPERATIVE_VERBS
@@ -206,12 +221,21 @@ class EnglishParser:
             | COMMAND_VERB_VOCAB
             | self._dynamic_command_verbs
         )
-        is_verb = first.pos == EnglishPOS.VERB or first.lemma in _KNOWN_COMMAND_VERBS
+        is_verb = (
+            first.pos == EnglishPOS.VERB
+            or first.lemma in _KNOWN_COMMAND_VERBS
+            or first.surface.lower() in self._dynamic_command_verbs
+        )
         if not is_verb:
             return None
 
         rest = [t for t in content[1:] if t.pos != EnglishPOS.DET]
-        verb_pred = first.lemma
+        verb_pred = (
+            first.surface.lower()
+            if first.surface.lower() in self._dynamic_command_verbs
+            and first.features.get("corrected_from")
+            else first.lemma
+        )
 
         # Skip beneficiary pronouns ("list me files", "read for me README.md")
         if verb_pred in {

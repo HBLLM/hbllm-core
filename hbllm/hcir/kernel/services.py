@@ -215,6 +215,7 @@ class KernelServices:
     reasoning_runtime: Any | None = None
     neuromodulation: Any | None = None
     lexicon_acquisition: Any | None = None
+    multi_agent_coordinator: Any | None = None
 
     # Extension point for future services
     extensions: MutableMapping[str, Any] = field(default_factory=dict)
@@ -450,11 +451,16 @@ class KernelServices:
                 tags=["safe", "internal", "memory"],
             )
 
+        from hbllm.hcir.capabilities.agent_capabilities import (
+            AGENT_CAPABILITIES,
+            AgentCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.math_capabilities import (
             MATH_CAPABILITIES,
             MathCapabilityExecutor,
         )
         from hbllm.hcir.capabilities.web_capabilities import WEB_CAPABILITIES, WebCapabilityExecutor
+        from hbllm.network.multi_agent.coordinator import MultiAgentCoordinator
 
         web_perms = CapabilityPermissions(
             allow_filesystem=False, allow_network=True, allow_subprocess=False, allow_db_write=False
@@ -472,8 +478,26 @@ class KernelServices:
                 req={"network"},
                 perms=web_perms,
             )
+        coordinator = MultiAgentCoordinator()
+        shared_agent_handlers: dict[str, Any] = {}
+        for a_cap in AGENT_CAPABILITIES:
+            _reg(
+                a_cap,
+                AgentCapabilityExecutor(
+                    coordinator,
+                    workspace=workspace,
+                    capability_resolver=resolver,
+                    default_capability=a_cap,
+                    local_handlers=shared_agent_handlers,
+                ),
+                desc=f"Kernel-governed multi-agent orchestration {a_cap} capability",
+                tags=["safe", "internal", "multi_agent"],
+            )
         for sys_cap, sys_exec in [
-            *[(c, MathCapabilityExecutor(default_capability=c)) for c in MATH_CAPABILITIES],
+            *[
+                (c, MathCapabilityExecutor(default_capability=c, workspace=workspace))
+                for c in MATH_CAPABILITIES
+            ],
             *[(c, DefaultMotorExecutor(default_capability=c)) for c in MOTOR_CAPABILITIES],
         ]:
             _reg(
@@ -497,4 +521,5 @@ class KernelServices:
             runtime_state=RuntimeState(),
             world_kernel=world_k,
             constitutional_verifier=verifier,
+            multi_agent_coordinator=coordinator,
         )

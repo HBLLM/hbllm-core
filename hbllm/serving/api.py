@@ -172,6 +172,31 @@ class LargeIOMathDiscoveryRequest(BaseModel):
     compile_report: bool = False
 
 
+class MathEvalRequest(BaseModel):
+    expression: str | None = None
+    term: dict[str, Any] | None = None
+    rules: list[dict[str, Any]] = Field(default_factory=list)
+    variables: dict[str, float] | None = None
+    fuel: int = 256
+
+
+class KernelAgentRegisterRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    agent_id: str | None = None
+    capabilities: list[str] = Field(default_factory=lambda: ["general"])
+    endpoint: str = "local://in-process"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class KernelAgentDelegateRequest(BaseModel):
+    description: str = Field(..., min_length=1)
+    agent_id: str | None = None
+    required_capabilities: list[str] = Field(default_factory=list)
+    input_data: dict[str, Any] = Field(default_factory=dict)
+    timeout_s: float = 30.0
+    priority: int = 0
+
+
 class FeedbackRequest(BaseModel):
     """User feedback on a response (thumbs up/down for RLHF loop)."""
 
@@ -3282,6 +3307,94 @@ async def large_io_discover_math(
         max_vars=request.max_vars,
         compile_report=request.compile_report,
     )
+
+
+async def _exec_tenant_capability(
+    tenant_id: str, capability: str, params: dict[str, Any]
+) -> dict[str, Any]:
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+    registry = _state.get("cognitive_registry") or get_cognitive_registry()
+    _state.setdefault("cognitive_registry", registry)
+    override_system = _state.get("cognitive_system")
+    payload = {"capability": capability, "tenant_id": tenant_id, **params}
+    if override_system is not None:
+        return dict(
+            await override_system.services.capability_resolver.resolve_and_execute(
+                capability, payload
+            )
+        )
+    return dict(await registry.execute_capability(tenant_id, capability, payload))
+
+
+@app.post("/v1/math/eval")
+async def kernel_math_eval(api_req: Request, request: MathEvalRequest) -> dict[str, Any]:
+    """Evaluate a mathematical expression or SymTerm equational form through the kernel ALU."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(
+        tenant_id,
+        "math.eval",
+        {
+            "expression": request.expression,
+            "term": request.term,
+            "rules": request.rules,
+            "variables": request.variables,
+            "fuel": request.fuel,
+        },
+    )
+
+
+@app.get("/v1/kernel/agents")
+async def kernel_list_agents(api_req: Request) -> dict[str, Any]:
+    """List tenant-scoped peer agents registered with the kernel MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(tenant_id, "agents.list", {})
+
+
+@app.post("/v1/kernel/agents/register")
+async def kernel_register_agent(
+    api_req: Request, request: KernelAgentRegisterRequest
+) -> dict[str, Any]:
+    """Register a peer agent with the kernel MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(
+        tenant_id,
+        "agents.register",
+        {
+            "name": request.name,
+            "agent_id": request.agent_id,
+            "capabilities": request.capabilities,
+            "endpoint": request.endpoint,
+            "metadata": request.metadata,
+        },
+    )
+
+
+@app.post("/v1/kernel/agents/delegate")
+async def kernel_delegate_agent_task(
+    api_req: Request, request: KernelAgentDelegateRequest
+) -> dict[str, Any]:
+    """Delegate a task to a registered peer agent via MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(
+        tenant_id,
+        "agents.delegate",
+        {
+            "description": request.description,
+            "agent_id": request.agent_id,
+            "required_capabilities": request.required_capabilities,
+            "input_data": request.input_data,
+            "timeout_s": request.timeout_s,
+            "priority": request.priority,
+        },
+    )
+
+
+@app.delete("/v1/kernel/agents/{agent_id}")
+async def kernel_remove_agent(api_req: Request, agent_id: str) -> dict[str, Any]:
+    """Remove a peer agent from the kernel MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(tenant_id, "agents.remove", {"agent_id": agent_id})
 
 
 def main() -> None:

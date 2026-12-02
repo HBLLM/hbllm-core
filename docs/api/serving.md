@@ -69,6 +69,18 @@ Initialized automatically during FastAPI `lifespan` startup, `LargeIOService` re
 | `POST /v1/large-io/compile` | Compile multi-unit verified artifact DAGs (`OutputCompiler`) | ContractRegistry + `ContradictionOperator` + `CompilerUnitVerifier`, local repair, streaming serialization |
 | `POST /v1/large-io/discover-math` | Run `MathematicalCorpusEngine` over ingested spans | Zero-hardcoded Peano rule synthesis, inductive proving, falsification, provenance graph commits & report |
 
+### Kernel Math & Multi-Agent Orchestration Endpoints (Pure-HCIR)
+
+When external `hbllm_cloud` plugins are absent, core still exposes tenant-scoped Pure-HCIR capability endpoints alongside natural-language command dispatch via `/v1/chat` and `/v1/chat/completions` (`calculate`, `compute`, `prove`, `discover`, `plan`, `register agent`, `list agents`, `delegate ... to ...`):
+
+| Endpoint | Purpose | Kernel Capability |
+|---|---|---|
+| `POST /v1/math/eval` | AST-safe arithmetic / `SymTerm` equational evaluation | `math.eval` |
+| `GET /v1/kernel/agents` | List tenant-scoped peers in `MultiAgentCoordinator` | `agents.list` |
+| `POST /v1/kernel/agents/register` | Register a peer agent with declared capabilities | `agents.register` |
+| `POST /v1/kernel/agents/delegate` | Delegate a task to a peer agent or capability class | `agents.delegate` |
+| `DELETE /v1/kernel/agents/{agent_id}` | Remove a registered peer agent | `agents.remove` |
+
 ---
 
 ## MCP Server
