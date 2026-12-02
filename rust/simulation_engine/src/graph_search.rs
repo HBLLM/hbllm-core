@@ -4,7 +4,8 @@
 //! and multi-step planning outside turn-based adversarial worlds.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct DijkstraNode {
@@ -271,4 +272,432 @@ pub fn run_geodesic_reach(
         }
     }
     None
+}
+
+/// Incremental domain-blind transition graph stored natively across planner turns.
+#[derive(Default)]
+pub struct TransitionGraphEngine {
+    sig_to_id: HashMap<Vec<u8>, usize>,
+    adj: Vec<Vec<(usize, i32)>>,
+    unexplored: Vec<bool>,
+}
+
+impl TransitionGraphEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.sig_to_id.clear();
+        self.adj.clear();
+        self.unexplored.clear();
+    }
+
+    pub fn ensure_node(&mut self, sig: &[u8]) -> usize {
+        if let Some(&id) = self.sig_to_id.get(sig) {
+            return id;
+        }
+        let id = self.adj.len();
+        self.sig_to_id.insert(sig.to_vec(), id);
+        self.adj.push(Vec::new());
+        self.unexplored.push(true);
+        id
+    }
+
+    pub fn set_unexplored(&mut self, sig: &[u8], unexplored: bool) -> usize {
+        let id = self.ensure_node(sig);
+        self.unexplored[id] = unexplored;
+        id
+    }
+
+    pub fn upsert_edge(&mut self, src_sig: &[u8], dst_sig: &[u8], edge_id: i32) {
+        let u = self.ensure_node(src_sig);
+        let v = self.ensure_node(dst_sig);
+        if let Some(slot) = self.adj[u].iter_mut().find(|(_, eid)| *eid == edge_id) {
+            slot.0 = v;
+        } else {
+            self.adj[u].push((v, edge_id));
+        }
+    }
+
+    pub fn bfs_frontier(
+        &self,
+        start_sig: &[u8],
+        blocked_first_edges: &[i32],
+        max_depth: usize,
+        max_states: usize,
+    ) -> Option<Vec<i32>> {
+        let &start_node = self.sig_to_id.get(start_sig)?;
+        let n = self.adj.len();
+        if n == 0 || max_depth == 0 || max_states == 0 {
+            return None;
+        }
+        let blocked: HashSet<i32> = blocked_first_edges.iter().copied().collect();
+        let mut visited = vec![false; n];
+        let mut parent_node = vec![usize::MAX; n];
+        let mut parent_edge = vec![-1i32; n];
+        let mut depth_arr = vec![0usize; n];
+        let mut queue = VecDeque::with_capacity(n.min(256));
+
+        visited[start_node] = true;
+        let mut visited_count = 1usize;
+        queue.push_back(start_node);
+
+        while let Some(u) = queue.pop_front() {
+            let d = depth_arr[u];
+            if u != start_node && self.unexplored[u] {
+                let mut path = Vec::with_capacity(d);
+                let mut cur = u;
+                while cur != start_node {
+                    path.push(parent_edge[cur]);
+                    cur = parent_node[cur];
+                }
+                path.reverse();
+                return Some(path);
+            }
+            if d >= max_depth {
+                continue;
+            }
+            for &(v, edge_id) in &self.adj[u] {
+                if v >= n || visited[v] {
+                    continue;
+                }
+                if u == start_node && blocked.contains(&edge_id) {
+                    continue;
+                }
+                if visited_count >= max_states {
+                    break;
+                }
+                visited[v] = true;
+                visited_count += 1;
+                parent_node[v] = u;
+                parent_edge[v] = edge_id;
+                depth_arr[v] = d + 1;
+                queue.push_back(v);
+            }
+            if visited_count >= max_states && queue.is_empty() {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// Scalar fact representation for fast deterministic forward symbolic rule search.
+#[derive(Clone, Debug)]
+pub enum FactVal {
+    Missing,
+    NoneVal,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Sym(i32),
+}
+
+impl PartialEq for FactVal {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Missing, Self::Missing) | (Self::NoneVal, Self::NoneVal) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => {
+                let na = if *a == 0.0 { 0.0 } else { *a };
+                let nb = if *b == 0.0 { 0.0 } else { *b };
+                na.to_bits() == nb.to_bits()
+            }
+            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => (*a as f64) == *b,
+            (Self::Sym(a), Self::Sym(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FactVal {}
+
+impl Hash for FactVal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Missing => 0u8.hash(state),
+            Self::NoneVal => 1u8.hash(state),
+            Self::Bool(v) => {
+                2u8.hash(state);
+                v.hash(state);
+            }
+            Self::Int(v) => {
+                3u8.hash(state);
+                ((*v as f64) + 0.0).to_bits().hash(state);
+            }
+            Self::Float(v) => {
+                3u8.hash(state);
+                let n = if *v == 0.0 { 0.0 } else { *v };
+                n.to_bits().hash(state);
+            }
+            Self::Sym(v) => {
+                4u8.hash(state);
+                v.hash(state);
+            }
+        }
+    }
+}
+
+impl FactVal {
+    #[inline]
+    pub fn is_present_non_null(&self) -> bool {
+        !matches!(self, Self::Missing | Self::NoneVal)
+    }
+
+    #[inline]
+    pub fn is_absent_for_goal(&self, empty_sym_id: i32) -> bool {
+        match self {
+            Self::Missing | Self::NoneVal | Self::Bool(false) | Self::Int(0) => true,
+            Self::Float(f) => *f == 0.0,
+            Self::Sym(id) => empty_sym_id >= 0 && *id == empty_sym_id,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn as_num(&self) -> Option<f64> {
+        match self {
+            Self::Int(i) => Some(*i as f64),
+            Self::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PrecondVal {
+    Wildcard,
+    Exact(FactVal),
+}
+
+#[derive(Clone, Debug)]
+pub struct RuleInput {
+    pub preconditions: Vec<(usize, PrecondVal)>,
+    pub effects: Vec<(usize, FactVal)>,
+    pub delta_effects: Vec<(usize, f64)>,
+    pub prefix_failed: bool,
+    pub osc_if_non_goal: bool,
+    pub osc_if_goal: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GoalInput {
+    pub target_facts: Vec<(usize, FactVal)>,
+    pub absent_keys: Vec<usize>,
+    pub weight: f64,
+    pub empty_sym_id: i32,
+}
+
+impl GoalInput {
+    #[inline]
+    pub fn evaluate_distance(&self, facts: &[FactVal]) -> f64 {
+        let mut dist = 0.0f64;
+        for (k, desired) in &self.target_facts {
+            let actual = facts.get(*k).unwrap_or(&FactVal::Missing);
+            if actual != desired {
+                if let (Some(d_num), Some(a_num)) = (desired.as_num(), actual.as_num()) {
+                    dist += (d_num - a_num).abs().min(5.0);
+                } else {
+                    dist += 1.0;
+                }
+            }
+        }
+        for &k in &self.absent_keys {
+            let actual = facts.get(k).unwrap_or(&FactVal::Missing);
+            if !actual.is_absent_for_goal(self.empty_sym_id) {
+                dist += 1.0;
+            }
+        }
+        dist * self.weight
+    }
+}
+
+#[derive(Clone)]
+struct RuleSearchItem {
+    f_score: f64,
+    g_cost: usize,
+    seq: usize,
+    facts: Vec<FactVal>,
+    path: Vec<usize>,
+}
+
+impl PartialEq for RuleSearchItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.f_score.to_bits() == other.f_score.to_bits()
+            && self.g_cost == other.g_cost
+            && self.seq == other.seq
+    }
+}
+
+impl Eq for RuleSearchItem {}
+
+impl Ord for RuleSearchItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f_score
+            .total_cmp(&self.f_score)
+            .then_with(|| other.g_cost.cmp(&self.g_cost))
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for RuleSearchItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Weighted Best-First / A* search over symbolic transition rules matching Python parity.
+pub fn run_multi_step_rules(
+    init_facts: Vec<FactVal>,
+    rules: &[RuleInput],
+    goal: &GoalInput,
+    has_override_goals: bool,
+    max_depth: usize,
+    max_expansions: usize,
+) -> Option<(Vec<usize>, f64)> {
+    if rules.is_empty() || max_depth == 0 || max_expansions == 0 {
+        return None;
+    }
+    let d0 = goal.evaluate_distance(&init_facts);
+    if d0 <= 1e-9 {
+        return None;
+    }
+
+    let mut pq = BinaryHeap::new();
+    let mut visited: HashSet<Vec<FactVal>> = HashSet::with_capacity(max_expansions.min(1024));
+    visited.insert(init_facts.clone());
+    pq.push(RuleSearchItem {
+        f_score: d0,
+        g_cost: 0,
+        seq: 0,
+        facts: init_facts,
+        path: Vec::new(),
+    });
+
+    let mut best_path: Option<Vec<usize>> = None;
+    let mut best_dist = d0;
+    let mut expansions = 0usize;
+    let mut seq = 0usize;
+    let mut nxt = Vec::new();
+
+    while let Some(item) = pq.pop() {
+        expansions += 1;
+        if expansions > max_expansions {
+            break;
+        }
+        if item.path.len() >= max_depth {
+            continue;
+        }
+        let is_root = item.path.is_empty();
+        for (r_idx, rule) in rules.iter().enumerate() {
+            if is_root && rule.prefix_failed {
+                continue;
+            }
+            if rule.effects.is_empty() && rule.delta_effects.is_empty() {
+                continue;
+            }
+            let matches = rule.preconditions.iter().all(|(k, cond)| {
+                let val = item.facts.get(*k).unwrap_or(&FactVal::Missing);
+                match cond {
+                    PrecondVal::Wildcard => val.is_present_non_null(),
+                    PrecondVal::Exact(target) => val == target,
+                }
+            });
+            if !matches {
+                continue;
+            }
+
+            nxt.clear();
+            nxt.extend_from_slice(&item.facts);
+            let mut changed = false;
+            for (k, v) in &rule.effects {
+                if *k >= nxt.len() {
+                    continue;
+                }
+                match v {
+                    FactVal::Missing => {
+                        if !matches!(nxt[*k], FactVal::Missing) {
+                            nxt[*k] = FactVal::Missing;
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        if nxt[*k] != *v {
+                            nxt[*k] = v.clone();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for &(k, dv) in &rule.delta_effects {
+                if k >= nxt.len() || dv.abs() <= 1e-9 {
+                    continue;
+                }
+                match nxt[k] {
+                    FactVal::Int(cur_i) => {
+                        let sum = ((cur_i as f64 + dv) * 10_000.0).round() / 10_000.0;
+                        if (dv - dv.round()).abs() < 1e-6 {
+                            nxt[k] = FactVal::Int(sum.round() as i64);
+                        } else {
+                            nxt[k] = FactVal::Float(sum);
+                        }
+                        changed = true;
+                    }
+                    FactVal::Float(cur_f) => {
+                        let sum = ((cur_f + dv) * 10_000.0).round() / 10_000.0;
+                        nxt[k] = FactVal::Float(sum);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !changed || visited.contains(&nxt) {
+                continue;
+            }
+
+            let d_nxt = goal.evaluate_distance(&nxt);
+            let reaches_top_goal = d_nxt <= 1e-9 && !has_override_goals;
+            if is_root {
+                let first_osc = if reaches_top_goal {
+                    rule.osc_if_goal
+                } else {
+                    rule.osc_if_non_goal
+                };
+                if first_osc {
+                    continue;
+                }
+            }
+
+            let state_owned = nxt.clone();
+            visited.insert(state_owned.clone());
+            let mut nxt_path = Vec::with_capacity(item.path.len() + 1);
+            nxt_path.extend_from_slice(&item.path);
+            nxt_path.push(r_idx);
+
+            if d_nxt < best_dist - 1e-6 {
+                best_dist = d_nxt;
+                best_path = Some(nxt_path.clone());
+            }
+            if d_nxt <= 1e-9 {
+                best_path = Some(nxt_path);
+                break;
+            }
+            seq += 1;
+            pq.push(RuleSearchItem {
+                f_score: d_nxt + ((item.g_cost + 1) as f64) * 0.25,
+                g_cost: item.g_cost + 1,
+                seq,
+                facts: state_owned,
+                path: nxt_path,
+            });
+        }
+        if best_path.is_some() && best_dist <= 1e-9 {
+            break;
+        }
+    }
+
+    best_path.map(|p| (p, best_dist))
 }

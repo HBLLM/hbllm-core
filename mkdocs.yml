@@ -2,7 +2,7 @@ site_name: HBLLM Core — Pure-HCIR Cognitive OS
 site_description: >-
   An event-sourced, 100% LLM-free neuro-symbolic Cognitive OS with a 5-stage cortical
   world model, TransitionKnowledgeBase, symbol grounding, multilingual language runtime,
-  14 composable reasoning operators, and 13 native Rust crates.
+  16 composable reasoning operators, out-of-core 1M+ I/O & compilation, and 13 native Rust crates.
 site_author: HBLLM Team
 site_url: https://hbllm.github.io/hbllm-core/
 repo_url: https://github.com/hbllm/hbllm-core
@@ -128,7 +128,9 @@ nav:
       - ADR 005 (Homoiconic Symbolic VM): adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md
       - ADR 006 (Fuzzy Symbolic Cognition): adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md
       - ADR 007 (Canonical .hcir Format): adr/0007-canonical-hcir-textual-representation.md
+      - ADR 008 (Large-Scale Out-of-Core I/O): adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
       - HCIR Cognitive OS Kernel: architecture/hcir-kernel-os.md
+      - Large-Scale Out-of-Core I/O: architecture/large-scale-io.md
       - Canonical .hcir Format Spec: architecture/hcir-canonical-format.md
       - Homoiconic VM Migration Plan: architecture/homoiconic-vm-migration-plan.md
       - Fuzzy Cognition Migration Plan: architecture/fuzzy-cognition-migration-plan.md

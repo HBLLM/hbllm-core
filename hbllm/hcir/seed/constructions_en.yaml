@@ -49,6 +49,19 @@ lexical_rules:
     google: web.search
     browse: web.fetch
     fetch: web.fetch
+    calculate: math.eval
+    compute: math.eval
+    solve: math.eval
+    simplify: math.eval
+    discover: math.discover
+    prove: math.discover
+    derive: math.discover
+    delegate: agents.delegate
+    dispatch: agents.delegate
+    assign: agents.delegate
+    register: agents.register
+    unregister: agents.remove
+    deregister: agents.remove
   explain_verbs:
   - explain
   - tell

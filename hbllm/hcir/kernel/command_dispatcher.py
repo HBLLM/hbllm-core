@@ -253,6 +253,24 @@ class CommandDispatcher:
         if frame is not None:
             raw = getattr(frame.metadata, "raw_text", "").lower()
             target = self._extract_target(frame).lower()
+            has_agent_ref = bool(
+                re.search(r"\b(?:agents?|peers?)\b", raw)
+                or re.search(r"\b(?:agents?|peers?)\b", target)
+            )
+            if verb_lower in ("list", "show") and has_agent_ref:
+                if self._resolver is None or self._resolver.has_capability("agents.list"):
+                    return "agents.list"
+            if verb_lower == "status" and has_agent_ref:
+                if self._resolver is None or self._resolver.has_capability("agents.status"):
+                    return "agents.status"
+            if verb_lower in ("remove", "drop", "delete") and has_agent_ref:
+                if self._resolver is None or self._resolver.has_capability("agents.remove"):
+                    return "agents.remove"
+            if verb_lower == "evaluate":
+                tail = re.sub(r"^\s*evaluate\s+", "", raw).strip()
+                if re.search(r"(?:\d|[+\-*/=()^]|\b(?:sqrt|sin|cos|tan|log|exp|pi)\b)", tail):
+                    if self._resolver is None or self._resolver.has_capability("math.eval"):
+                        return "math.eval"
             if verb_lower == "search" and any(
                 w in raw or w in target for w in ("web", "internet", "online")
             ):
@@ -446,6 +464,89 @@ class CommandDispatcher:
                 url = m_target.group(0).rstrip(".,;:)[]") if m_target else target
             params["url"] = url
             params["content"] = url
+        elif capability == "math.eval":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            expr = re.sub(
+                r"^\s*(?:calculate|compute|evaluate|solve|simplify|math)\b\s*(?:the\s+)?",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            expr = expr.rstrip("?!.").strip() or target or raw
+            params["expression"] = expr
+            params["content"] = expr
+        elif capability == "math.discover":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            body = re.sub(
+                r"^\s*(?:discover|prove|derive)\b\s*(?:mathematical\s+|math\s+)?(?:laws?|theorems?)?\s*(?:in|from|for|about)?\s*",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            doc_match = re.search(
+                r"\b(?:doc(?:ument)?|corpus)\s*[:=]?\s*([A-Za-z0-9_.-]+)", raw, flags=re.I
+            )
+            if doc_match:
+                params["doc_id"] = doc_match.group(1)
+            params["content"] = body or target or raw
+        elif capability == "agents.register":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            body = re.sub(
+                r"^\s*register\s+(?:an?\s+)?(?:agent|peer|worker)?\s*",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            caps: list[str] | None = None
+            cap_m = re.search(
+                r"\s+(?:with\s+capabilit(?:y|ies)|capabilit(?:y|ies)|for)\s*[:=]?\s*(.+?)\s*$",
+                body,
+                flags=re.IGNORECASE,
+            )
+            if cap_m:
+                body = body[: cap_m.start()].strip()
+                caps = [c.strip().lower() for c in re.split(r"[,\s]+", cap_m.group(1)) if c.strip()]
+            params["name"] = body or target
+            if caps:
+                params["capabilities"] = caps
+        elif capability == "agents.delegate":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            body = re.sub(
+                r"^\s*(?:delegate|dispatch|assign)\s+(?:task\s+)?",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            dest_match = re.match(
+                r"^(.*?)\s+\bto\s+(?:the\s+|agent\s+|peer\s+)?([A-Za-z0-9_.-]+)\s*$",
+                body,
+                flags=re.IGNORECASE,
+            )
+            if dest_match:
+                params["description"] = dest_match.group(1).strip()
+                params["destination"] = dest_match.group(2).strip()
+            else:
+                params["description"] = body or target or raw
+            params["content"] = params["description"]
+        elif capability == "agents.remove":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            agent_ref = re.sub(
+                r"^\s*(?:unregister|deregister|remove|drop|delete)\s+(?:the\s+)?(?:agent|peer|worker)?\s*",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            params["name"] = agent_ref or target
+            params["target"] = params["name"]
+        elif capability in ("agents.list", "agents.status"):
+            if target:
+                params["target"] = target
+        elif capability.startswith("planning."):
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            if target:
+                params["target"] = target
+            if raw or target:
+                params.setdefault("goal", {"description": target or raw})
         else:
             # Generic: pass target as-is
             if target:
@@ -454,7 +555,7 @@ class CommandDispatcher:
         # Add destination if present (e.g., "move X to Y")
         dest = frame.get_role(ThematicRole.DESTINATION)
         if dest and dest.concept_name:
-            params["destination"] = dest.concept_name
+            params.setdefault("destination", dest.concept_name)
 
         # Add instrument if present (e.g., "open X with Y")
         instrument = frame.get_role(ThematicRole.INSTRUMENT)

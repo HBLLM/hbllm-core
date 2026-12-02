@@ -146,22 +146,25 @@ class CognitiveSystem:
         if self._closed:
             return
         self._closed = True
-        store = getattr(getattr(self.tiered_workspace, "persistent", None), "event_store", None)
-        close_fn = getattr(store, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception as exc:
-                logger.warning("CognitiveSystem.close: persistent store close failed: %s", exc)
-        ont = getattr(self.services, "ontology_store", None) or self.services.extensions.get(
-            "ontology_store"
+        stores = (
+            (
+                "persistent store",
+                getattr(getattr(self.tiered_workspace, "persistent", None), "event_store", None),
+            ),
+            (
+                "ontology store",
+                getattr(self.services, "ontology_store", None)
+                or self.services.extensions.get("ontology_store"),
+            ),
+            ("span store", getattr(self.services, "span_store", None)),
         )
-        ont_close = getattr(ont, "close", None)
-        if callable(ont_close):
-            try:
-                ont_close()
-            except Exception as exc:
-                logger.warning("CognitiveSystem.close: ontology store close failed: %s", exc)
+        for label, store_obj in stores:
+            close_fn = getattr(store_obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.warning("CognitiveSystem.close: %s close failed: %s", label, exc)
 
 
 def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> CognitiveSystem:
@@ -217,12 +220,15 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
 
     pipeline.extend(cfg.custom_verification_stages or ())
 
-    # 3. Provision kernel services container (Single composition root)
+    # 3. Provision kernel services & out-of-core span stores (Single composition root)
     services = KernelServices.create_default(
         workspace=workspace,
         verification_pipeline=pipeline,
         tiered_workspace=tiered_workspace,
         commit_authority_registry=authority_registry,
+        span_store_db_path=(
+            resolved_mem_dir / "spans.db" if resolved_mem_dir is not None else None
+        ),
     )
     services.commit_authority_registry = authority_registry
 

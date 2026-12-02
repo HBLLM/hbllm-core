@@ -14,6 +14,7 @@ from hbllm.hcir.planning.dynamics_synergies import (
     discover_coupled_entity_features,
 )
 from hbllm.hcir.planning.synergies import (
+    _RUST_TRANSITION_GRAPH_CLS,
     compose_reach_and_probe_synergy,
     compute_motion_stride,
     detect_oscillating_partial_step,
@@ -21,8 +22,15 @@ from hbllm.hcir.planning.synergies import (
     is_axial_adjacent,
     plan_frontier_bfs,
     plan_geodesic_reach,
+    plan_multi_step_rules,
 )
-from hbllm.hcir.planning.universal import TransitionEdge, canonical_param_key
+from hbllm.hcir.planning.universal import (
+    GoalSpec,
+    SymbolicTransitionRule,
+    TransitionEdge,
+    canonical_param_key,
+    canonical_state_signature,
+)
 
 
 def test_compute_motion_stride_and_geodesic_allows_backtrack() -> None:
@@ -262,3 +270,73 @@ def test_rust_geodesic_and_frontier_bfs_depth_and_parity() -> None:
     )
     assert fpath_rs is not None and len(fpath_rs) == 20
     assert fpath_rs == fpath_py
+
+
+def test_rust_multi_step_rules_and_persistent_transition_graph_parity() -> None:
+    """Multi-step symbolic A* and persistent NativeTransitionGraph match Python cleanly."""
+    rules = [
+        SymbolicTransitionRule(
+            rule_id="inc_step",
+            action_id="advance",
+            preconditions={"phase": "*"},
+            delta_effects={"progress": 1.0},
+        ),
+        SymbolicTransitionRule(
+            rule_id="unlock_gate",
+            action_id="toggle",
+            preconditions={"progress": 10},
+            effects={"gate": "open", "temp_lock": "__MISSING__"},
+        ),
+        SymbolicTransitionRule(
+            rule_id="finish",
+            action_id="exit",
+            preconditions={"gate": "open"},
+            effects={"done": True},
+        ),
+    ]
+    init_facts = {"phase": "run", "progress": 0, "temp_lock": "active", "done": False}
+    goal = GoalSpec(
+        goal_id="reach_done",
+        target_facts={"done": True, "progress": 10},
+        absent_keys=("temp_lock",),
+    )
+
+    res_rs = plan_multi_step_rules(
+        facts=init_facts,
+        active_rules=rules,
+        goal=goal,
+        has_override_goals=False,
+        prefix_failed_fn=lambda _r: False,
+        oscillating_first_step_fn=lambda _r, _g: False,
+        state_signature_fn=canonical_state_signature,
+        max_depth=16,
+        max_expansions=1024,
+        use_native=True,
+    )
+    res_py = plan_multi_step_rules(
+        facts=init_facts,
+        active_rules=rules,
+        goal=goal,
+        has_override_goals=False,
+        prefix_failed_fn=lambda _r: False,
+        oscillating_first_step_fn=lambda _r, _g: False,
+        state_signature_fn=canonical_state_signature,
+        max_depth=16,
+        max_expansions=1024,
+        use_native=False,
+    )
+    assert res_rs is not None and res_py is not None
+    assert [r.rule_id for r in res_rs[0]] == [r.rule_id for r in res_py[0]]
+    assert len(res_rs[0]) == 12
+    assert res_rs[1] == 0.0
+
+    # Persistent Rust NativeTransitionGraph across incremental updates
+    assert _RUST_TRANSITION_GRAPH_CLS is not None
+    ng = _RUST_TRANSITION_GRAPH_CLS()
+    nodes = [f"n{i}".encode() for i in range(6)]
+    for i in range(5):
+        ng.set_unexplored(nodes[i], False)
+        ng.upsert_edge(nodes[i], nodes[i + 1], i)
+    ng.set_unexplored(nodes[5], True)
+    assert ng.bfs_frontier(nodes[0], [], 16, 256) == [0, 1, 2, 3, 4]
+    assert ng.bfs_frontier(nodes[0], [0], 16, 256) is None

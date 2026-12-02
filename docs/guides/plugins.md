@@ -178,6 +178,17 @@ result = await engine.execute("1. Research topic\n2. Write draft\n3. Review")
 **Topics**: `swarm.request` → `swarm.complete`
 **Capabilities**: Heuristic task decomposition, dependency resolution, configurable parallelism
 
+### Bounded Large-I/O Transducer & Embeddings (`plugins/llm_scaffold`)
+
+Keeps optional neural models strictly isolated in `plugins/` behind `CognitionProvider` and `DenseVectorIndex`:
+
+- **`BoundedLLMTransducerProvider` (`plugins/llm_scaffold/transducer_provider.py`):** Wraps OpenAI-compatible/vLLM endpoints with a hard `<= 16,384`-token envelope (`attach_bounded_transducer_from_env()`), powering bounded claim extraction (`BoundedNeuralClaimExtractor`) and artifact unit synthesis (`BoundedArtifactUnitSynthesizer`).
+- **`OpenAICompatibleDenseVectorIndex` (`plugins/llm_scaffold/dense_vector_plugin.py`):** Optional `DenseVectorIndex` (`/embeddings` API or local `embed_fn`, LRU-cached, fail-open) injected via `LargeIOService.attach_dense_encoder()` or `attach_dense_vector_index_from_env()`.
+
+### Tier-2 Sandboxed Compiler Verification (`plugins/compiler-verification`)
+
+- **`CompilerUnitVerifier` (`plugins/compiler-verification/compiler_verification.py`):** Bridges `OutputCompiler` (`UnitVerifier`) with Python AST/JSON syntax validation plus optional isolated `run_sandboxed_command` checks (`py_compile`, tests, linters) gated by `CapabilitySandboxManager` (`allow_network=False`).
+
 ---
 
 ## 🧪 Testing Plugins

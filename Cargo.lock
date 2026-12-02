@@ -421,6 +421,8 @@ dependencies = [
 name = "hbllm_semantic_search"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "flate2",
  "md-5",
  "numpy",
  "pyo3",

@@ -6,7 +6,7 @@ description: "System-wide architecture of HBLLM Core: 8 non-negotiable invariant
 # Architecture Overview
 
 > [!NOTE]
-> For formal architectural decisions, see **[ADR 006: Fuzzy Symbolic Cognition & Adaptive Semantics (Implemented `F0`–`F3`)](../adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md)**, **[ADR 005: Homoiconic Symbolic VM](../adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md)**, and **[ADR 004: Pure-HCIR Cognitive OS](../adr/0004-pure-hcir-cognitive-os.md)** alongside historical **[ADR 001](../adr/0001-hbllm-core-architecture.md)** and **[ADR 002](../adr/0002-operational-architecture-and-governance.md)**.
+> For formal architectural decisions, see **[ADR 008: Large-Scale Out-of-Core Cognitive I/O](../adr/0008-large-scale-out-of-core-io-and-verified-cognition.md)**, **[ADR 007: Canonical `.hcir` Format](../adr/0007-canonical-hcir-textual-representation.md)**, **[ADR 006: Fuzzy Symbolic Cognition & Adaptive Semantics (Implemented `F0`–`F3`)](../adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md)**, **[ADR 005: Homoiconic Symbolic VM](../adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md)**, and **[ADR 004: Pure-HCIR Cognitive OS](../adr/0004-pure-hcir-cognitive-os.md)** alongside historical **[ADR 001](../adr/0001-hbllm-core-architecture.md)** and **[ADR 002](../adr/0002-operational-architecture-and-governance.md)**.
 
 **HBLLM Core** is an event-sourced, neuro-symbolic **Cognitive OS** and **Homoiconic Symbolic VM** built around the **Human-Cognitive Intermediate Representation (`hbllm.hcir`)**. Rather than treating an autoregressive LLM as the runtime brain or scattering cognitive heuristics across procedural Python, HBLLM separates deterministic hardware ALUs and the constitutional kernel from experience-learned symbolic programs (`SkillNode`, `ConstructionNode`, `LearnedRuleNode`) inside `TieredWorkspace`.
 
@@ -55,15 +55,16 @@ graph TB
             READ["ExpositoryProseProcessor &amp; Track T4 ReadingCurriculumIngestor"]
         end
 
-        subgraph REAS["Composable Reasoning &amp; SNN"]
-            URR["UnifiedReasoningRuntime + 14 Operators (hcir.reasoning)"]
+        subgraph REAS["Composable Reasoning, Planning &amp; SNN"]
+            URR["UnifiedReasoningRuntime + 16 Operators (hcir.reasoning)"]
+            OCMP["OutputCompiler + ContractRegistry DAG (hcir.planning)"]
             SNN["LIF, STDP, WTA, Oscillations, Neuromodulation (hcir.snn)"]
         end
 
         subgraph KERNEL["HCIR Kernel &amp; Memory Tiers (hcir.kernel)"]
             TM["TransactionManager + ConstitutionalVerifier + CommitAuthorityRegistry"]
             CAP["CommandDispatcher + CapabilitySandboxManager + hcir.capabilities"]
-            TW["TieredWorkspace (Working | Brain | Persistent | Meta) + SQLiteEventStore"]
+            TW["TieredWorkspace (Working | Brain | Persistent | Meta) + SQLiteEventStore + SQLiteSpanStore"]
         end
 
         AEE <--> TKB & PWM
@@ -77,7 +78,7 @@ graph TB
     subgraph RUST["Native Rust Substrate (13 PyO3 Crates)"]
         RG["hbllm_hcir_graph (Chunked CoW + BLAKE3)"]
         SIM["hbllm_simulation_engine &amp; hbllm_structure_matcher"]
-        SIMD["hbllm_compute, hbllm_semantic_search, hbllm_perception_rs, ..."]
+        SIMD["hbllm_compute, hbllm_semantic_search (SpanOps + HybridIndex), hbllm_knowledge_graph, ..."]
     end
 
     BOOT --> HCIR
@@ -96,10 +97,10 @@ graph TB
 | **Cortical World Model** | `hbllm.hcir.world`, `hbllm.hcir.skills` | [Cortical World Model](cortical-world-model.md) | [World Model API](../api/world-model.md) |
 | **Symbol Grounding Engine** | `hbllm.hcir.grounding` | [Symbol Grounding](grounding.md) | — |
 | **Language & Reading** | `hbllm.hcir.language`, `hbllm.hcir.stores` | [Language & Reading](language-and-reading.md) | [Language API](../api/language.md) |
-| **Composable Reasoning** | `hbllm.hcir.reasoning` | [Cognitive Execution Runtime](cognitive-execution-runtime.md) | [Reasoning API](../api/reasoning.md) |
+| **Composable Reasoning & Planning** | `hbllm.hcir.reasoning`, `hbllm.hcir.planning` | [Cognitive Execution Runtime](cognitive-execution-runtime.md), [Large-Scale I/O](large-scale-io.md) | [Reasoning API](../api/reasoning.md) |
 | **Neuromorphic SNN** | `hbllm.hcir.snn` | [SNN Cognitive Engine](snn-cognitive-engine.md) | [SNN API](../api/snn.md) |
 | **Capabilities & Curiosity** | `hbllm.hcir.capabilities` | [Capabilities & Curiosity](capabilities-and-curiosity.md) | [Capabilities API](../api/capabilities.md) |
-| **Memory & Event Store** | `hbllm.hcir.workspace_tiers`, `hbllm.hcir.stores` | [Memory Systems](memory-systems.md) | [Memory API](../api/memory.md) |
+| **Memory & Span / Event Stores** | `hbllm.hcir.workspace_tiers`, `hbllm.hcir.stores` | [Memory Systems](memory-systems.md), [Large-Scale I/O](large-scale-io.md) | [Memory API](../api/memory.md) |
 | **Graph Substrate (Rust)** | `rust/hcir_graph`, `hbllm.native` | [Graph Substrate](graph_substrate.md) | [Rust Kernels](../api/rust-kernels.md) |
 | **Sandboxing & Security** | `hbllm.hcir.kernel.capability_sandboxing`, `hbllm.security` | [Sandboxing](sandboxing.md) | [Security](../security.md), [Governance API](../api/governance.md) |
 | **Developmental Learning** | `plugins/developmental_adapter` | [Developmental Learning](developmental-learning.md) | [Benchmarks](../api/benchmarks.md) |

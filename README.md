@@ -8,8 +8,9 @@
 
   [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
   [![Rust](https://img.shields.io/badge/Rust-13%20Crates-orange.svg)](https://www.rust-lang.org/)
-  [![Tests](https://img.shields.io/badge/Tests-420%20Core%20%2B%2070%20Plugin%20Suites-brightgreen.svg)](#)
+  [![Tests](https://img.shields.io/badge/Tests-377%20Core%20%2B%2080%20Plugin%20Suites-brightgreen.svg)](#)
   [![Held-Out v2](https://img.shields.io/badge/Held--Out%20v2-94.2%25%20Zero--Shot%20(0%20LLM%20Tokens)-cyan.svg)](#verified-benchmarks)
+  [![Large I/O](https://img.shields.io/badge/Large%20I%2FO-1M%2B%20In%20%2F%20500k%2B%20Out%20(0%20LLM)-purple.svg)](docs/architecture/large-scale-io.md)
   [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE.md)
 </div>
 
@@ -18,7 +19,8 @@
 > [!NOTE]
 > **Quick Links:**
 > - 📐 **[Architecture Overview](docs/architecture/overview.md)** — Pure-HCIR Cognitive OS, 9 invariants, Homoiconic Symbolic VM (ISA v2, 12 opcodes), and single composition root (`build_cognitive_system`)
-> - 🧠 **[ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md) & [ADR 006](docs/adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md)** — Implemented Phase 3 Homoiconic VM (`M0`–`M6`) and Phase 4 Fuzzy Symbolic Cognition (`F0`–`F3`, `2×2` ablation verified)
+> - 🧠 **[ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md), [ADR 006](docs/adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md), & [ADR 008](docs/adr/0008-large-scale-out-of-core-io-and-verified-cognition.md)** — Implemented Phase 3 Homoiconic VM (`M0`–`M6`), Phase 4 Fuzzy Symbolic Cognition (`F0`–`F3`), and `1M+` In / `500k+` Out Out-of-Core I/O (`P0`–`P4`)
+> - 📚 **[Large-Scale Out-of-Core I/O](docs/architecture/large-scale-io.md)** — `SQLiteSpanStore` (`HBZ1` + Rust chunks), `NativeHybridSpanIndex`, `ContextNavigatorOperator`, `OutputCompiler` DAG, symbolic math corpus discovery, and out-of-core training / SFT+DPO export
 > - 🌍 **[Cortical World Model](docs/architecture/cortical-world-model.md)** — 5-stage `CorticalPipeline`, 17 world subpackages, Dirichlet/Beta posteriors (`TransitionKnowledgeBase`), and stateless Layer-0 ALUs
 > - 🗣️ **[Language & Reading](docs/architecture/language-and-reading.md)** — 100% LLM-free multilingual parser/realizer (`en`, `si`, `ta`), `ConstructionNode` grammar, 4-step unknown-instruction resolution, and Track T4 reading
 > - 🛡️ **[Security & Sandboxing](docs/security.md)** — `ConstitutionalVerifier`, two-tier capability/process sandboxing (`run_sandboxed_command`), JWT auth, and multi-tenant isolation
@@ -31,7 +33,7 @@
 Instead of relying on an autoregressive transformer as the primary brain, **HBLLM Core models cognition as formal operations over an event-sourced graph substrate (`hbllm.hcir`)**:
 
 - **Event-Sourced State Ownership:** No cognitive subsystem mutates state directly. Proposals are submitted as `TransactionOperation`s, checked by `ConstitutionalVerifier`, and committed atomically by `TransactionManager` across a 4-tier workspace (`Working`, `Brain`, `Persistent`, `Meta`).
-- **100% LLM-Free Cognitive Core:** World modeling, active inference, Pearl's *do(a)* causal induction (`TransitionKnowledgeBase`), symbol grounding (`hbllm.hcir.grounding`), 14 composable reasoning operators (`hbllm.hcir.reasoning`), neuromorphic SNN dynamics (`hbllm.hcir.snn`), and multilingual dialogue (`hbllm.hcir.language`) run deterministically with **0 LLM tokens**.
+- **100% LLM-Free Cognitive Core:** World modeling, active inference, Pearl's *do(a)* causal induction (`TransitionKnowledgeBase`), symbol grounding (`hbllm.hcir.grounding`), **16** composable reasoning operators (`hbllm.hcir.reasoning`, including `ContextNavigatorOperator` and `MathematicalDiscoveryOperator`), `1M+`/`500k+` out-of-core Large-I/O & verified compilation (`OutputCompiler`), neuromorphic SNN dynamics (`hbllm.hcir.snn`), and multilingual dialogue (`hbllm.hcir.language`) run deterministically with **0 LLM tokens**.
 - **Domain-Agnostic General Intelligence:** All core mechanisms operate on universal spatial, causal, topological, and relational primitives — never task-specific heuristics. Environment adapters live cleanly outside `hbllm/` in `plugins/`.
 - **Governed Real-World Capabilities:** File inspection, AST analysis, memory recall, graph explanation (`ConceptExplainer`), autonomous curiosity (`EpistemicCuriosityController`), and web fetch execute through `CommandDispatcher` and `CapabilitySandboxManager`.
 - **Native Rust Acceleration:** 13 optional Rust/PyO3 crates (with automatic pure-Python fallbacks) accelerate structural-sharing graph snapshots, BLAKE3 canonical hashing, parallel rollout simulation, subgraph isomorphism, SIMD math, and vector search.
@@ -43,9 +45,9 @@ Instead of relying on an autoregressive transformer as the primary brain, **HBLL
         ▼                           ▼                           ▼
   Language & Reading       Cortical World Model          Composable Reasoning
   (hbllm.hcir.language)    (hbllm.hcir.world)           (hbllm.hcir.reasoning)
-  en/si/ta, SymSpell,      5-Stage CorticalPipeline,    14 Formal Operators,
-  Discourse & Track T4     TransitionKB, Grounding,     RelationalSchema &
-  SVO Ingestion            PrefrontalWorkingMemory      SkillMacroChunker
+  en/si/ta, SymSpell,      5-Stage CorticalPipeline,    16 Formal Operators,
+  Discourse & Track T4     TransitionKB, Grounding,     ContextNavigator, Math &
+  Out-of-Core Ingestion    PrefrontalWorkingMemory      OutputCompiler DAG
         │                           │                           │
         └───────────────────────────┼───────────────────────────┘
                                     ▼
@@ -69,8 +71,9 @@ Instead of relying on an autoregressive transformer as the primary brain, **HBLL
 | **HCIR Cognitive OS Kernel** | 12-opcode ISA v2 VM (`$r0..$r7`, `CallStack`, `SyscallAllowlist(strict=True)`), graded `UNIFY` / `ALPHA_CUT` `BRANCH`, `TieredWorkspace`, `TransactionManager`, `ConstitutionalVerifier`, `ExecutiveRuntime` | `hbllm.hcir` / `hbllm.hcir.kernel` | [HCIR Kernel OS](docs/architecture/hcir-kernel-os.md) |
 | **Cortical World Model** | 5-stage active inference (`Perception → Assimilation → Simulation → Deliberation → Motor`), `TransitionKnowledgeBase` | `hbllm.hcir.world` | [Cortical World Model](docs/architecture/cortical-world-model.md) |
 | **Symbol Grounding Engine** | Perceptual feature extraction (`handcrafted`, `snn`, `learned`), multi-prototype `ConceptLearner` (`mahalanobis_rbf`), scale-normalized `RelationLearner`, dual-channel `HCIRCommitter` | `hbllm.hcir.grounding` | [Grounding](docs/architecture/grounding.md) |
-| **Language & Reading** | Non-LLM multilingual runtime (`en`, `si`, `ta`), `ConstructionNode` grammar + gradable hedges/referent ranking, 2D epistemic verbalization, Track T4 `ReadingCurriculumIngestor` | `hbllm.hcir.language` | [Language & Reading](docs/architecture/language-and-reading.md) |
-| **Composable Reasoning** | 14 immutable-snapshot operators (`Deduction`, `Abduction`, `Causal`, `Spatial` + declarative `RelationCompositionPolicy`, `Analogy`, …) | `hbllm.hcir.reasoning` | [Execution Runtime](docs/architecture/cognitive-execution-runtime.md) |
+| **Language & Reading** | Non-LLM multilingual runtime (`en`, `si`, `ta`), `ConstructionNode` grammar + gradable hedges/referent ranking, 2D epistemic verbalization, resumable Track T4 `ReadingCurriculumIngestor` (`ingest_span_store`) | `hbllm.hcir.language` | [Language & Reading](docs/architecture/language-and-reading.md) |
+| **Composable Reasoning** | 16 immutable-snapshot operators (`Deduction`, `Abduction`, `Causal`, `Spatial` + declarative `RelationCompositionPolicy`, `MathematicalDiscovery`, `ContextNavigator`, `Analogy`, …), `MathematicalCorpusEngine`, `OutputCompiler`, `ContractRegistry` | `hbllm.hcir.reasoning` | [Execution Runtime](docs/architecture/cognitive-execution-runtime.md) |
+| **Large-Scale Out-of-Core I/O & Training** | `SQLiteSpanStore` + Rust `span_ops.rs` (`NativeHybridSpanIndex`), `HierarchicalCorpusIndex`, bounded-LLM `LargeIOService`, `OutOfCoreTrainingCorpus`, verified SFT/DPO export | `hbllm.hcir.stores` / `hbllm.serving` | [Large-Scale I/O](docs/architecture/large-scale-io.md) |
 | **Neuromorphic SNN** | LIF neurons, STDP, STP, WTA, cortical oscillations, `NeuromodulationEngine`, SNN perception | `hbllm.hcir.snn` | [SNN Engine](docs/architecture/snn-cognitive-engine.md) |
 | **Capabilities & Curiosity** | `CommandDispatcher`, `ConceptExplainer`, `EpistemicCuriosityController`, bipolar `BeliefConflictResolver`, stateless `math.*` / `math.fuzzy.*` ALUs, sandboxed tools | `hbllm.hcir.capabilities` | [Capabilities](docs/architecture/capabilities-and-curiosity.md) |
 | **Homoiconic Skills & Seed** | Parameterized `SkillNode` (`bytecode_stream`), serializable `SymbolicExpr` ASTs, Wake–Sleep anti-unification (`LibraryLearner`), innate `.hcir` seed (`hbllm.hcir.seed`) | `hbllm.hcir.skills` | [World Model API](docs/api/world-model.md) |
@@ -110,6 +113,20 @@ Measured across crisp baseline **A**, fuzzy grounding **B** (`α = 0.65`), fuzzy
 | **D (Fuzzy / Fuzzy)** | `0.9500` | `1.0000` | **`20/20`** | **`20/20`** | `30.01 / 43.72 ms` |
 
 > For native simulator benchmarks (`crafter`, `minigrid`, `gym_sokoban`, `overcooked_ai_py`, `minihack`, `ai2thor`, `safety_gymnasium`, `alfworld`, `arc_agi`), see **[Benchmarks & Profiling](docs/api/benchmarks.md)**.
+
+### Large-Scale Out-of-Core I/O Benchmark (`P0`–`P4`, `1M+` In / `500k+` Out)
+
+Verified with `python -m benchmarks.large_io_1m_benchmark --tokens 1050000 --mode no_llm` (`1,066,303` ingested tokens across `704` spans, peak `tracemalloc = 2.59 MB`, `0` LLM tokens; see **[Benchmarks & Profiling](docs/api/benchmarks.md)**):
+
+| Benchmark Task | Result (`no_llm`) | Notes |
+|---|---|---|
+| `multi_needle_1m` | **3/3 found** (`p50 = 10.86 ms`) | Exact + symbol + BM25 + TF-IDF RRF (`NativeHybridSpanIndex`) |
+| `global_enumeration_1m` | **48/48** (`143.98 ms`) | Batched SQLite + Rust Rayon parallel scan |
+| `global_aggregation_1m` | **sum = 1185.0** (`181.24 ms`) | Deterministic partition map-reduce (`alpha: 24, beta: 24`) |
+| `contradiction_audit_1m` | **1** (`75.73 ms`) | `CONTRADICTS` detection across distant spans |
+| `needle_chain_1m` | **5 graph paths** (`45.26 ms`) | `NativeCrossSpanGraph` multi-hop traversal |
+| `repo_synthesis_50k` | **14/14 verified** (`165.90 ms`) | `52,092` est. tokens, AST + JSON valid (`1` local repair) |
+| `large_output_500k_plus` | **56/56 verified** (`773.47 ms`) | `532,896` est. tokens streamed (`14` checkpoint-resumed) |
 
 ---
 
@@ -180,12 +197,12 @@ hbllm plugin list                   # List installed plugins in plugins/
 
 | Metric | Value |
 |---|---|
-| Core source modules (`hbllm/`) | **788** Python files (`0` `__path__.append` shims, legacy `hbllm/brain` retired) |
-| HCIR Cognitive OS (`hbllm/hcir/`) | **424** Python files across **12** subpackages (`hbllm.hcir.seed` & `hbllm.hcir.fuzzy` included) |
+| Core source modules (`hbllm/`) | **706** Python files (`0` `__path__.append` shims, legacy `hbllm/brain` retired) |
+| HCIR Cognitive OS (`hbllm/hcir/`) | **338** Python files across **12** subpackages (`hbllm.hcir.seed` & `hbllm.hcir.fuzzy` included) |
 | Cortical World Model (`hbllm/hcir/world/`) | **148** Python files across **17** domain subpackages |
-| Reasoning operators (`hbllm/hcir/reasoning/`) | **14** default composable operators (`0` LLM dependencies) |
-| Workspace tiers | **4** (`Working`, `Brain`, `Persistent`, `Meta`) |
-| Test suites | **420** core test files (`tests/`) + **70** plugin test files (`plugins/`) |
+| Reasoning operators (`hbllm/hcir/reasoning/`) | **16** default composable operators (`0` LLM dependencies) |
+| Workspace tiers | **4** (`Working`, `Brain`, `Persistent`, `Meta`) + out-of-core `SQLiteSpanStore` |
+| Test suites | **377** core test files (`tests/`) + **80** plugin test files (`plugins/`) |
 | Rust crates (`rust/`) | **13** PyO3 native acceleration crates |
 
 ---
@@ -194,8 +211,8 @@ hbllm plugin list                   # List installed plugins in plugins/
 
 | Section | Contents |
 |---|---|
-| **[Architecture](docs/architecture/overview.md)** | [Overview](docs/architecture/overview.md), [Entry Points](docs/architecture/entry-points.md), [HCIR Kernel OS](docs/architecture/hcir-kernel-os.md), [Homoiconic VM Plan](docs/architecture/homoiconic-vm-migration-plan.md), [Fuzzy Cognition Plan](docs/architecture/fuzzy-cognition-migration-plan.md), [Cortical World Model](docs/architecture/cortical-world-model.md), [Symbol Grounding](docs/architecture/grounding.md), [Language & Reading](docs/architecture/language-and-reading.md), [Reasoning Runtime](docs/architecture/cognitive-execution-runtime.md), [SNN Engine](docs/architecture/snn-cognitive-engine.md), [Capabilities & Curiosity](docs/architecture/capabilities-and-curiosity.md), [Memory Systems](docs/architecture/memory-systems.md), [Graph Substrate](docs/architecture/graph_substrate.md), [Sandboxing](docs/architecture/sandboxing.md), [Innate Priors](docs/architecture/priors.md) |
-| **[ADRs](docs/adr/README.md)** | [ADR 001](docs/adr/0001-hbllm-core-architecture.md), [ADR 002](docs/adr/0002-operational-architecture-and-governance.md), [ADR 003](docs/adr/0003-epistemic-runtime.md), [ADR 004 (Pure-HCIR)](docs/adr/0004-pure-hcir-cognitive-os.md), [ADR 005 (Homoiconic VM)](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md), [ADR 006 (Fuzzy Cognition)](docs/adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md) |
+| **[Architecture](docs/architecture/overview.md)** | [Overview](docs/architecture/overview.md), [Entry Points](docs/architecture/entry-points.md), [HCIR Kernel OS](docs/architecture/hcir-kernel-os.md), [Large-Scale Out-of-Core I/O](docs/architecture/large-scale-io.md), [Homoiconic VM Plan](docs/architecture/homoiconic-vm-migration-plan.md), [Fuzzy Cognition Plan](docs/architecture/fuzzy-cognition-migration-plan.md), [Cortical World Model](docs/architecture/cortical-world-model.md), [Symbol Grounding](docs/architecture/grounding.md), [Language & Reading](docs/architecture/language-and-reading.md), [Reasoning Runtime](docs/architecture/cognitive-execution-runtime.md), [SNN Engine](docs/architecture/snn-cognitive-engine.md), [Capabilities & Curiosity](docs/architecture/capabilities-and-curiosity.md), [Memory Systems](docs/architecture/memory-systems.md), [Graph Substrate](docs/architecture/graph_substrate.md), [Sandboxing](docs/architecture/sandboxing.md), [Innate Priors](docs/architecture/priors.md) |
+| **[ADRs](docs/adr/README.md)** | [ADR 001](docs/adr/0001-hbllm-core-architecture.md), [ADR 002](docs/adr/0002-operational-architecture-and-governance.md), [ADR 003](docs/adr/0003-epistemic-runtime.md), [ADR 004 (Pure-HCIR)](docs/adr/0004-pure-hcir-cognitive-os.md), [ADR 005 (Homoiconic VM)](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md), [ADR 006 (Fuzzy Cognition)](docs/adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md), [ADR 007 (Canonical .hcir)](docs/adr/0007-canonical-hcir-textual-representation.md), [ADR 008 (Large-Scale I/O)](docs/adr/0008-large-scale-out-of-core-io-and-verified-cognition.md) |
 | **[Guides](docs/guides/quickstart.md)** | [Quickstart](docs/guides/quickstart.md), [CLI Reference](docs/guides/cli.md), [Configuration](docs/guides/configuration.md), [Deployment](docs/guides/deployment.md), [Plugin SDK](docs/guides/plugins.md), [Custom Nodes](docs/guides/custom-nodes.md), [Packages & Skills](docs/guides/hbpkg-and-skills.md), [Persistence & Backup](docs/guides/persistence-backup.md), [Robotics & IoT](docs/guides/robotics-iot.md) |
 | **[API Reference](docs/api/hcir.md)** | [HCIR Kernel](docs/api/hcir.md), [World Model](docs/api/world-model.md), [Language](docs/api/language.md), [Capabilities](docs/api/capabilities.md), [Reasoning](docs/api/reasoning.md), [SNN](docs/api/snn.md), [Memory](docs/api/memory.md), [Governance](docs/api/governance.md), [Security](docs/api/security.md), [Serving](docs/api/serving.md), [Benchmarks](docs/api/benchmarks.md), [Rust Kernels](docs/api/rust-kernels.md) |
 

@@ -78,6 +78,8 @@ class PipelineConfig:
     inject_identity: bool = True
     inject_curiosity: bool = True
     inject_context_fusion: bool = True
+    auto_route_large_io: bool = True
+    large_io_threshold_chars: int = 32_000
 
 
 class CognitivePipeline:
@@ -103,10 +105,12 @@ class CognitivePipeline:
         bus: MessageBus,
         registry: ServiceRegistry | None = None,
         config: PipelineConfig | None = None,
+        large_io_service: Any | None = None,
     ) -> None:
         self.bus = bus
         self.registry = registry
         self.config = config or PipelineConfig()
+        self._large_io_service = large_io_service
         self._response_futures: dict[str, asyncio.Future[Message]] = {}
         self._response_creation_times: dict[str, float] = {}
         self._subscriptions: list[Subscription] = []
@@ -229,6 +233,38 @@ class CognitivePipeline:
             {"correlation_id": correlation_id, "tenant_id": tenant_id, "session_id": session_id},
         ):
             try:
+                # ── Stage 0: Out-of-core Large-I/O Auto-Routing (P0–P4) ──
+                threshold = int(getattr(self.config, "large_io_threshold_chars", 32_000))
+                if getattr(self.config, "auto_route_large_io", True) and len(text) >= threshold:
+                    if self._large_io_service is None:
+                        from hbllm.serving.large_io_service import LargeIOService
+
+                        self._large_io_service = LargeIOService(auto_threshold_chars=threshold)
+                    lio_res = await self._large_io_service.process_large_turn(
+                        tenant_id=tenant_id,
+                        text=text,
+                        session_id=session_id,
+                    )
+                    stages.extend(["large_io_ingest", "large_io_hierarchy", "large_io_navigate"])
+                    latency_ms = (time.monotonic() - start_time) * 1000
+                    return PipelineResult(
+                        text=str(lio_res["answer"]),
+                        correlation_id=correlation_id,
+                        source_node="hcir-large-io",
+                        confidence=float(lio_res["confidence"]),
+                        tenant_id=tenant_id,
+                        session_id=session_id,
+                        latency_ms=latency_ms,
+                        stages_completed=stages,
+                        metadata={
+                            "doc_id": lio_res["doc_id"],
+                            "mode": lio_res["mode"],
+                            "provider_used": lio_res["provider_used"],
+                            "llm_tokens_used": lio_res["llm_tokens_used"],
+                            "ingest": lio_res.get("ingest", {}),
+                        },
+                    )
+
                 # ── Stage 1: Pre-processing (memory + identity injection) ──
                 await self._emit_thought(
                     "Initializing cognitive pre-processing...", correlation_id, tenant_id

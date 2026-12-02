@@ -30,6 +30,8 @@ class DocumentRecord:
     domain: str = "general"
     concepts: list[str] = field(default_factory=list)
     text_preview: str = ""
+    span_id: str = ""
+    doc_id: str = ""
 
 
 @dataclass
@@ -173,6 +175,9 @@ class TrainingMemory:
         loss: float,
         step: int,
         concepts: list[str] | None = None,
+        *,
+        span_id: str = "",
+        doc_id: str = "",
     ) -> DocumentRecord:
         """Record a training document and its loss."""
         domain = detect_domain(text)
@@ -185,6 +190,8 @@ class TrainingMemory:
             domain=domain,
             concepts=concepts or [],
             text_preview=text[:100],
+            span_id=span_id,
+            doc_id=doc_id,
         )
 
         # Store record (with eviction if full)
@@ -216,16 +223,35 @@ class TrainingMemory:
         loss: float,
         step: int,
         concepts_list: list[list[str]] | None = None,
+        *,
+        span_refs: list[tuple[str, str]] | None = None,
     ) -> None:
         """Record a batch of documents with the same batch loss."""
         for i, text in enumerate(texts):
             concepts = concepts_list[i] if concepts_list else None
-            self.record(text, loss, step, concepts)
+            d_id, s_id = span_refs[i] if span_refs and i < len(span_refs) else ("", "")
+            self.record(text, loss, step, concepts, span_id=s_id, doc_id=d_id)
 
     def get_hard_documents(self, top_k: int = 100) -> list[DocumentRecord]:
         """Get the hardest (highest loss) documents for replay."""
         sorted_recs = sorted(self.records, key=lambda r: r.loss, reverse=True)
         return sorted_recs[:top_k]
+
+    def get_hard_span_refs(self, top_k: int = 100) -> list[tuple[str, str, float]]:
+        """Return ``(doc_id, span_id, loss)`` tuples for out-of-core hard-span replay."""
+        refs: list[tuple[str, str, float]] = []
+        seen: set[tuple[str, str]] = set()
+        for r in self.get_hard_documents(top_k=max(top_k * 2, top_k)):
+            if not r.span_id:
+                continue
+            key = (r.doc_id, r.span_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            refs.append((r.doc_id, r.span_id, r.loss))
+            if len(refs) >= top_k:
+                break
+        return refs
 
     def get_mastered_domains(self, threshold: float = 0.7) -> list[str]:
         """Get domains with mastery score above threshold."""
@@ -299,6 +325,8 @@ class TrainingMemory:
                     "domain": r.domain,
                     "step": r.step,
                     "concepts": r.concepts[:5],
+                    "doc_id": r.doc_id,
+                    "span_id": r.span_id,
                 }
                 for r in self.get_hard_documents(50)
             ],

@@ -183,6 +183,7 @@ def test_all_skill_producers_emit_executable_bytecode_streams() -> None:
         "hbllm/hcir/seed/loader.py",
         "hbllm/hcir/stdlib.py",
         "hbllm/hcir/world/cortical_programs.py",
+        "hbllm/hcir/reasoning/operators/theory_discovery.py",
     )
     missing_kw: list[str] = []
     for rel in producers:

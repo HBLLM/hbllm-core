@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import ast
+import math
+import operator
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -26,6 +30,15 @@ from hbllm.hcir.fuzzy import (
     normalize_by_reference_scale,
 )
 from hbllm.hcir.primitives import detect_background_color, segment_entities
+from hbllm.hcir.reasoning.term_algebra import (
+    RewriteRule,
+    decode_peano,
+    format_term,
+    normalize_term,
+    term_from_dict,
+    term_to_dict,
+    unify_terms,
+)
 from hbllm.hcir.topological_cut_set import TopologicalCutSetAnalyzer
 
 MATH_CAPABILITIES: tuple[str, ...] = (
@@ -38,6 +51,10 @@ MATH_CAPABILITIES: tuple[str, ...] = (
     "math.bellman_risk_backup",
     "math.collision_cone",
     "math.bayesian_posterior_update",
+    "math.term_unify",
+    "math.term_eval",
+    "math.eval",
+    "math.discover",
     "math.fuzzy.membership",
     "math.fuzzy.eval",
     "math.fuzzy.compose",
@@ -343,11 +360,336 @@ def compute_fuzzy_bipolar(
     return state.model_dump()
 
 
+def compute_term_unify(
+    term_a: Mapping[str, Any],
+    term_b: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Stateless first-order structural unification over serialized `SymTerm` dicts."""
+    ta = term_from_dict(term_a)
+    tb = term_from_dict(term_b)
+    subst = unify_terms(ta, tb)
+    if subst is None:
+        return {"matched": False, "subst": {}}
+    return {"matched": True, "subst": {k: term_to_dict(v) for k, v in subst.items()}}
+
+
+def compute_term_eval(
+    term: Mapping[str, Any],
+    rules: Sequence[Mapping[str, Any]] = (),
+    *,
+    fuel: int = 256,
+) -> dict[str, Any]:
+    """Stateless bounded equational normalization of a `SymTerm` under explicit rules."""
+    parsed_term = term_from_dict(term)
+    parsed_rules = [RewriteRule.from_dict(r) for r in rules]
+    norm, steps = normalize_term(parsed_term, parsed_rules, fuel=max(1, int(fuel)))
+    decoded = decode_peano(norm)
+    return {
+        "term": term_to_dict(norm),
+        "formatted": format_term(norm),
+        "steps": int(steps),
+        "decoded_int": decoded,
+    }
+
+
+_SAFE_MATH_BINOPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
+
+_SAFE_MATH_UNARYOPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+_SAFE_MATH_CONSTANTS: dict[str, float] = {
+    "pi": math.pi,
+    "e": math.e,
+    "tau": math.tau,
+}
+
+
+def _safe_factorial(n: int | float) -> int:
+    if isinstance(n, bool) or not float(n).is_integer() or n < 0 or n > 170:
+        raise ValueError(f"factorial argument out of bounds [0..170]: {n}")
+    return math.factorial(int(n))
+
+
+_SAFE_MATH_FUNCS: dict[str, Callable[..., Any]] = {
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "log": math.log,
+    "log10": math.log10,
+    "log2": math.log2,
+    "exp": math.exp,
+    "abs": abs,
+    "round": round,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "factorial": _safe_factorial,
+    "gcd": math.gcd,
+    "lcm": math.lcm,
+    "min": min,
+    "max": max,
+    "sum": sum,
+    "pow": pow,
+}
+
+
+def _eval_math_ast(node: ast.AST, variables: Mapping[str, float]) -> Any:
+    if isinstance(node, ast.Expression):
+        return _eval_math_ast(node.body, variables)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise ValueError(f"Unsupported literal in math expression: {node.value!r}")
+    if isinstance(node, ast.Name):
+        if node.id in variables:
+            return variables[node.id]
+        if node.id in _SAFE_MATH_CONSTANTS:
+            return _SAFE_MATH_CONSTANTS[node.id]
+        raise ValueError(f"Unknown mathematical identifier: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        unary_fn = _SAFE_MATH_UNARYOPS.get(type(node.op))
+        if unary_fn is None:
+            raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
+        return unary_fn(_eval_math_ast(node.operand, variables))
+    if isinstance(node, ast.BinOp):
+        left = _eval_math_ast(node.left, variables)
+        right = _eval_math_ast(node.right, variables)
+        if isinstance(node.op, ast.Pow):
+            if abs(float(right)) > 1000 or (abs(float(right)) > 10 and abs(float(left)) > 1e6):
+                raise ValueError("Exponent exceeds bounded safety limit")
+            return left**right
+        bin_fn = _SAFE_MATH_BINOPS.get(type(node.op))
+        if bin_fn is None:
+            raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
+        return bin_fn(left, right)
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise ValueError("Unsupported function call in math expression")
+        fn = _SAFE_MATH_FUNCS.get(node.func.id)
+        if fn is None:
+            raise ValueError(f"Unknown mathematical function: {node.func.id}")
+        args = [_eval_math_ast(a, variables) for a in node.args]
+        return fn(*args)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_eval_math_ast(e, variables) for e in node.elts]
+    raise ValueError(f"Unsupported math syntax: {type(node).__name__}")
+
+
+def _format_numeric_result(val: Any) -> str:
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return str(int(val))
+    return str(val)
+
+
+def compute_math_eval(
+    expression: str | None = None,
+    *,
+    term: Mapping[str, Any] | None = None,
+    rules: Sequence[Mapping[str, Any]] = (),
+    variables: Mapping[str, float] | None = None,
+    fuel: int = 256,
+) -> dict[str, Any]:
+    """Safely evaluate arithmetic expressions (AST-only) or normalize `SymTerm` forms."""
+    if term is not None:
+        out = compute_term_eval(term, rules=rules, fuel=fuel)
+        return {
+            "ok": True,
+            "expression": str(expression or out.get("formatted", "")),
+            "value": out.get("decoded_int")
+            if out.get("decoded_int") is not None
+            else out["formatted"],
+            "content": f"{out['formatted']} = {out['decoded_int']}"
+            if out.get("decoded_int") is not None
+            else str(out["formatted"]),
+            **out,
+        }
+
+    expr_str = str(expression or "").strip()
+    if not expr_str:
+        return {"ok": False, "error": "No mathematical expression provided."}
+
+    try:
+        parsed = ast.parse(expr_str, mode="eval")
+        val = _eval_math_ast(parsed, variables or {})
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError) as exc:
+        return {"ok": False, "expression": expr_str, "error": str(exc)}
+
+    if isinstance(val, float) and val.is_integer() and abs(val) < 1e15:
+        normalized_val: int | float = int(val)
+    else:
+        normalized_val = val
+    rendered = _format_numeric_result(normalized_val)
+    return {
+        "ok": True,
+        "expression": expr_str,
+        "value": normalized_val,
+        "result_text": rendered,
+        "content": f"{expr_str} = {rendered}",
+    }
+
+
+def _normalize_inline_math_corpus(raw_content: str) -> str:
+    """Convert raw equation lines into canonical MATH_EXAMPLE/MATH_CONJECTURE lines."""
+    lines: list[str] = []
+    for raw_line in raw_content.splitlines():
+        for clause in raw_line.split(";"):
+            item = clause.strip()
+            if not item:
+                continue
+            upper = item.upper()
+            if upper.startswith(
+                ("MATH_EXAMPLE", "EXAMPLE", "MATH_AXIOM", "AXIOM", "MATH_CONJECTURE", "CONJECTURE")
+            ):
+                lines.append(item)
+            elif "=" in item:
+                lhs, rhs = item.split("=", 1)
+                lhs_s, rhs_s = lhs.strip(), rhs.strip()
+                if "(" in lhs_s and ")" in lhs_s and rhs_s.isdigit():
+                    lines.append(f"MATH_EXAMPLE: {lhs_s} = {rhs_s}")
+                else:
+                    lines.append(f"MATH_CONJECTURE: {lhs_s} = {rhs_s}")
+    return "\n".join(lines)
+
+
+def compute_math_discover(
+    content: str = "",
+    *,
+    doc_id: str | None = None,
+    tenant_id: str | None = None,
+    span_store: Any | None = None,
+    workspace: Any | None = None,
+    discover_theories: bool = True,
+    max_proofs: int = 12,
+    max_vars: int = 3,
+    compile_report: bool = False,
+) -> dict[str, Any]:
+    """Run deterministic mathematical law synthesis and verification via `MathematicalCorpusEngine`."""
+    from hbllm.hcir.reasoning.mathematical_corpus_bridge import MathematicalCorpusEngine
+    from hbllm.hcir.reasoning.operators.base import FrozenGraphView
+    from hbllm.hcir.reasoning.operators.theory_discovery import MathematicalDiscoveryOperator
+    from hbllm.hcir.stores import InMemorySpanStore, ingest_text
+
+    eff_tenant = tenant_id or getattr(workspace, "tenant_id", None) or "default"
+    engine = MathematicalCorpusEngine()
+
+    if span_store is not None and doc_id:
+        res = engine.discover_from_corpus(
+            span_store,
+            tenant_id=eff_tenant,
+            doc_id=doc_id,
+            workspace=workspace,
+            discover_theories=discover_theories,
+            max_proofs=max_proofs,
+            max_vars=max_vars,
+            compile_report=compile_report,
+        )
+    else:
+        normalized = _normalize_inline_math_corpus(content)
+        if normalized:
+            eff_doc = doc_id or f"inline_math_{uuid.uuid4().hex[:8]}"
+            mem_store = InMemorySpanStore()
+            ingest_text(mem_store, normalized, tenant_id=eff_tenant, doc_id=eff_doc)
+            res = engine.discover_from_corpus(
+                mem_store,
+                tenant_id=eff_tenant,
+                doc_id=eff_doc,
+                workspace=workspace,
+                discover_theories=discover_theories,
+                max_proofs=max_proofs,
+                max_vars=max_vars,
+                compile_report=compile_report,
+            )
+        else:
+            math_op = MathematicalDiscoveryOperator()
+            view = (
+                FrozenGraphView.from_graph(workspace.graph)
+                if workspace is not None
+                else FrozenGraphView(nodes={}, edges={})
+            )
+            theory_eng = math_op._hydrate_engine(view)
+            theorems = (
+                theory_eng.discover_conjectures_and_theorems(
+                    max_proofs=max_proofs, max_vars=max_vars
+                )
+                if (discover_theories and theory_eng.operators)
+                else []
+            )
+            proved = [
+                {
+                    "statement_id": t.statement_id,
+                    "claim": f"{format_term(t.lhs)} = {format_term(t.rhs)}",
+                    "proof_method": t.proof.method if t.proof is not None else "induction",
+                    "status": t.status,
+                }
+                for t in theorems
+                if t.status == "proved"
+            ]
+            summary = (
+                f"Math discovery across {len(theory_eng.operators)} operators: "
+                f"{len(proved)} proved theorems."
+            )
+            return {
+                "ok": True,
+                "operators": sorted(theory_eng.operators.keys()),
+                "proved_theorems": proved,
+                "falsified_conjectures": [],
+                "empirical_conjectures": [],
+                "nodes_committed": 0,
+                "content": summary,
+            }
+
+    proved_claims = [t.get("claim", "") for t in res.proved_theorems]
+    falsified_claims = [c.get("claim", "") for c in res.falsified_conjectures]
+    parts = [
+        f"Math discovery ({res.doc_id}): {res.examples_scanned} examples, "
+        f"{res.axioms_scanned} axioms, {res.conjectures_scanned} conjectures",
+        f"synthesized={list(res.synthesized_operators)}",
+        f"proved={len(res.proved_theorems)}",
+        f"falsified={len(res.falsified_conjectures)}",
+    ]
+    if proved_claims:
+        parts.append("proved_claims=" + "; ".join(proved_claims[:5]))
+    if falsified_claims:
+        parts.append("falsified_claims=" + "; ".join(falsified_claims[:3]))
+    return {
+        "ok": True,
+        "doc_id": res.doc_id,
+        "examples_scanned": res.examples_scanned,
+        "axioms_scanned": res.axioms_scanned,
+        "conjectures_scanned": res.conjectures_scanned,
+        "synthesized_operators": list(res.synthesized_operators),
+        "proved_theorems": list(res.proved_theorems),
+        "falsified_conjectures": list(res.falsified_conjectures),
+        "empirical_conjectures": list(res.empirical_conjectures),
+        "nodes_committed": res.nodes_committed,
+        "content": "; ".join(parts),
+    }
+
+
 class MathCapabilityExecutor:
     """Stateless kernel executor exposing `math.*` Layer-0 ALUs via `Opcode.EXECUTE`."""
 
-    def __init__(self, default_capability: str = "math.topology_cuts") -> None:
+    def __init__(
+        self,
+        default_capability: str = "math.topology_cuts",
+        workspace: Any | None = None,
+        span_store: Any | None = None,
+    ) -> None:
         self._default_capability = default_capability
+        self._workspace = workspace
+        self._span_store = span_store
 
     @property
     def is_available(self) -> bool:
@@ -457,6 +799,36 @@ class MathCapabilityExecutor:
                 float(params.get("degree", 0.0)),
                 hedge=str(params.get("hedge", "identity")),
             )
+        if cap == "math.term_unify":
+            return compute_term_unify(params["term_a"], params["term_b"])
+        if cap == "math.term_eval":
+            return compute_term_eval(
+                params["term"],
+                params.get("rules", ()),
+                fuel=int(params.get("fuel", 256)),
+            )
+        if cap == "math.eval":
+            return compute_math_eval(
+                params.get("expression") or params.get("content") or params.get("target"),
+                term=params.get("term"),
+                rules=params.get("rules", ()),
+                variables=params.get("variables"),
+                fuel=int(params.get("fuel", 256)),
+            )
+        if cap == "math.discover":
+            return compute_math_discover(
+                str(
+                    params.get("content") or params.get("expression") or params.get("target") or ""
+                ),
+                doc_id=params.get("doc_id"),
+                tenant_id=params.get("tenant_id"),
+                span_store=params.get("span_store") or self._span_store,
+                workspace=params.get("workspace") or self._workspace,
+                discover_theories=bool(params.get("discover_theories", True)),
+                max_proofs=int(params.get("max_proofs", 12)),
+                max_vars=int(params.get("max_vars", 3)),
+                compile_report=bool(params.get("compile_report", False)),
+            )
         if cap == "math.fuzzy.bipolar":
             return compute_fuzzy_bipolar(
                 params.get("observations", ()),
@@ -482,7 +854,11 @@ __all__ = [
     "compute_fuzzy_hedge",
     "compute_fuzzy_membership",
     "compute_geodesic_field",
+    "compute_math_discover",
+    "compute_math_eval",
     "compute_set_cardinality",
     "compute_symmetry_score",
+    "compute_term_eval",
+    "compute_term_unify",
     "compute_topology_cuts",
 ]

@@ -79,6 +79,7 @@ from hbllm.hcir.planning.synergies import (
     find_unprobed_adjacent_action,
     plan_frontier_bfs,
     plan_geodesic_reach,
+    plan_multi_step_rules,
     rank_pursuit_targets,
     rank_safe_fallback,
 )
@@ -1954,11 +1955,12 @@ class UniversalSymbolicPlanner:
         avail_set: set[str | int],
         *,
         override_goals: Sequence[GoalSpec] | None = None,
-        max_depth: int = 8,
-        max_expansions: int = 256,
+        max_depth: int = 16,
+        max_expansions: int = 1024,
         workspace: Any | None = None,
         services: Any | None = None,
         execute_in_vm: bool = True,
+        use_native: bool = True,
     ) -> PlannedExecution | None:
         goals = (
             list(override_goals)
@@ -1979,61 +1981,34 @@ class UniversalSymbolicPlanner:
         if not active_rules:
             return None
 
-        counter = 0
-        pq: list[tuple[float, int, int, dict[str, Any], list[PlannedStep]]] = [
-            (d0, 0, 0, dict(observation.facts), [])
-        ]
-        visited: set[bytes] = {start_sig}
-        best_path: list[PlannedStep] | None = None
-        best_dist = d0
-        expansions = 0
+        def _rule_step(r: SymbolicTransitionRule) -> PlannedStep:
+            return PlannedStep(
+                action_id=r.action_id,
+                params=dict(r.param_pattern) if r.param_pattern else None,
+                rule_id=r.rule_id,
+                expected_effects=dict(r.effects),
+            )
 
-        while pq and expansions < max_expansions:
-            _, g_cost, _, cur_facts, path = heapq.heappop(pq)
-            expansions += 1
-            if len(path) >= max_depth:
-                continue
-            for rule in active_rules:
-                if len(path) == 0 and self.is_prefix_failed(
-                    start_sig, rule.action_id, rule.param_pattern
-                ):
-                    continue
-                nxt_facts = rule.apply_to_facts(cur_facts)
-                if nxt_facts is None:
-                    continue
-                nxt_sig = canonical_state_signature(nxt_facts)
-                if nxt_sig in visited:
-                    continue
-                step = PlannedStep(
-                    action_id=rule.action_id,
-                    params=dict(rule.param_pattern) if rule.param_pattern else None,
-                    rule_id=rule.rule_id,
-                    expected_effects=dict(rule.effects),
-                )
-                d_nxt = primary.evaluate_distance(nxt_facts)
-                first_step = path[0] if path else step
-                reaches_top_goal = bool(d_nxt <= 1e-9 and override_goals is None)
-                if not path and self._is_oscillating_partial_step(
-                    start_sig, first_step, reaches_top_goal=reaches_top_goal
-                ):
-                    continue
-                visited.add(nxt_sig)
-                nxt_path = [*path, step]
-                if d_nxt < best_dist - 1e-6:
-                    best_dist = d_nxt
-                    best_path = nxt_path
-                if d_nxt <= 1e-9:
-                    best_path = nxt_path
-                    break
-                counter += 1
-                heapq.heappush(
-                    pq, (d_nxt + (g_cost + 1) * 0.25, g_cost + 1, counter, nxt_facts, nxt_path)
-                )
-            if best_path is not None and best_dist <= 1e-9:
-                break
-
-        if not best_path:
+        res = plan_multi_step_rules(
+            facts=observation.facts,
+            active_rules=active_rules,
+            goal=primary,
+            has_override_goals=override_goals is not None,
+            prefix_failed_fn=lambda r: self.is_prefix_failed(
+                start_sig, r.action_id, r.param_pattern
+            ),
+            oscillating_first_step_fn=lambda r, reaches: self._is_oscillating_partial_step(
+                start_sig, _rule_step(r), reaches_top_goal=reaches
+            ),
+            state_signature_fn=canonical_state_signature,
+            max_depth=max_depth,
+            max_expansions=max_expansions,
+            use_native=use_native,
+        )
+        if not res:
             return None
+        chosen_rules, best_dist = res
+        best_path = [_rule_step(r) for r in chosen_rules]
         if self._is_oscillating_partial_step(
             start_sig,
             best_path[0],

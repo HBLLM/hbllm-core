@@ -124,6 +124,9 @@ class ReadingCurriculumStats:
     nodes_committed: int = 0
     edges_committed: int = 0
     store_hypernyms_added: int = 0
+    spans_scanned: int = 0
+    spans_skipped_resumed: int = 0
+    contradictions_flagged: int = 0
     elapsed_ms: float = 0.0
     sample_propositions: list[dict[str, str]] = field(default_factory=list)
 
@@ -1620,6 +1623,146 @@ class ReadingCurriculumIngestor:
         stats.nodes_committed = nodes_committed + proc_nodes
         stats.edges_committed, stats.store_hypernyms_added = edges_committed, store_hypernyms_added
         _finalize_sample_props(selected, stats)
+        stats.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return stats
+
+    def ingest_span_store(
+        self,
+        span_store: Any,
+        workspace: Any,
+        *,
+        tenant_id: str | None = None,
+        doc_ids: Sequence[str] | None = None,
+        ontology_store: Any | None = None,
+        grant: Any | None = None,
+        max_propositions: int = 2000,
+        batch_size: int = 100,
+        resume_hashes: set[str] | None = None,
+        audit_contradictions: bool = True,
+    ) -> ReadingCurriculumStats:
+        """Stream persisted spans out-of-core (resumably) into HCIR without loading full corpora."""
+        t0 = time.perf_counter()
+        stats = ReadingCurriculumStats()
+        target_ws = (
+            getattr(workspace, "persistent", None)
+            if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")
+            else workspace
+        ) or workspace
+
+        seen_global: set[tuple[str, str, str]] = set()
+        pending_props: list[ExtractedProposition] = []
+        sample_props: list[ExtractedProposition] = []
+        allowed_docs = set(doc_ids) if doc_ids is not None else None
+        total_props = 0
+
+        def _flush_batch() -> None:
+            if not pending_props:
+                return
+            nc, ec, hc = commit_propositions(
+                pending_props,
+                target_ws,
+                ontology_store=ontology_store,
+                grant=grant,
+                author="t4_reading_curriculum",
+                batch_size=batch_size,
+                link_temporal_events=True,
+            )
+            stats.nodes_committed += nc
+            stats.edges_committed += ec
+            stats.store_hypernyms_added += hc
+            pending_props.clear()
+
+        for tid, did in span_store.list_all_documents():
+            if tenant_id is not None and tid != tenant_id:
+                continue
+            if allowed_docs is not None and did not in allowed_docs:
+                continue
+            if total_props >= max_propositions:
+                break
+            stats.files_read += 1
+            for sp in span_store.list_document_spans(tid, did):
+                if total_props >= max_propositions:
+                    break
+                if resume_hashes is not None and sp.content_hash in resume_hashes:
+                    stats.spans_skipped_resumed += 1
+                    continue
+                txt = span_store.read_span_text(tid, sp.span_id, include_overlap=False) or ""
+                stats.spans_scanned += 1
+                if not txt.strip():
+                    if resume_hashes is not None:
+                        resume_hashes.add(sp.content_hash)
+                    continue
+                stats.sentences_scanned += len(_SENT_SPLIT_RE.split(txt))
+                source_tag = f"{did}#{sp.span_id}"
+                for prop in extract_propositions_from_text(
+                    txt,
+                    source_file=source_tag,
+                    include_extended=True,
+                    ontology_store=ontology_store,
+                ):
+                    key = (prop.subject, prop.relation, prop.obj)
+                    if key in seen_global:
+                        continue
+                    seen_global.add(key)
+                    pending_props.append(prop)
+                    sample_props.append(prop)
+                    _record_prop_tally(prop, stats)
+                    total_props += 1
+                    if len(pending_props) >= batch_size:
+                        _flush_batch()
+                    if total_props >= max_propositions:
+                        break
+                stats.nodes_committed += commit_procedural_definitions(
+                    txt,
+                    target_ws,
+                    grant=grant,
+                    author="t4_reading_curriculum",
+                    source_label=source_tag,
+                )
+                if resume_hashes is not None:
+                    resume_hashes.add(sp.content_hash)
+
+        _flush_batch()
+
+        if audit_contradictions and hasattr(target_ws, "graph"):
+            from hbllm.hcir.reasoning.operators.base import (
+                CognitiveContext,
+                FrozenGraphView,
+                ProblemType,
+                ReasoningProblem,
+            )
+            from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
+
+            view = FrozenGraphView.from_graph(target_ws.graph)
+            prob = ReasoningProblem(
+                problem_type=ProblemType.CONTRADICTION,
+                description="Audit cross-span T4 curriculum beliefs for contradictions",
+            )
+            c_res = ContradictionOperator().execute(
+                prob,
+                CognitiveContext(
+                    graph_view=view,
+                    problem=prob,
+                    scope=Scope(tenant_id=tenant_id or "default"),
+                ),
+            )
+            c_found = int(c_res.conclusions.get("contradictions_found", 0) or 0)
+            stats.contradictions_flagged = c_found
+            if (
+                c_found > 0
+                and c_res.proposed_transitions
+                and hasattr(target_ws, "commit_operations")
+            ):
+                try:
+                    target_ws.commit_operations(
+                        c_res.proposed_transitions,
+                        author="t4_contradiction_audit",
+                        grant=grant,
+                    )
+                except Exception as exc:
+                    logger.debug("Optional contradiction commit skipped: %s", exc)
+
+        _finalize_sample_props(sample_props, stats)
         stats.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return stats
 

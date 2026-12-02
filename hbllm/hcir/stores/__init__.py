@@ -349,4 +349,46 @@ class InMemoryGraphStore(IGraphStore):
         self._stored_edges.pop(edge_id, None)
 
 
+from hbllm.hcir.stores.hybrid_span_index import (
+    DenseVectorIndex,
+    HybridSpanIndex,
+    PythonHybridSpanIndex,
+    SpanSearchHit,
+)
 from hbllm.hcir.stores.json_graph_store import JsonFileGraphStore
+from hbllm.hcir.stores.span_store import (
+    DocumentManifest,
+    InMemorySpanStore,
+    ISpanStore,
+    SQLiteSpanStore,
+    VerbatimSpan,
+    has_native_span_ops,
+    ingest_stream,
+    ingest_text,
+    parallel_filter_matching_indices,
+    parallel_scan_terms_lines,
+)
+
+__all__ = [
+    "DenseVectorIndex",
+    "DocumentManifest",
+    "EventType",
+    "GraphEvent",
+    "HybridSpanIndex",
+    "IEventStore",
+    "IGraphStore",
+    "ISpanStore",
+    "InMemoryEventStore",
+    "InMemoryGraphStore",
+    "InMemorySpanStore",
+    "JsonFileGraphStore",
+    "PythonHybridSpanIndex",
+    "SQLiteSpanStore",
+    "SpanSearchHit",
+    "VerbatimSpan",
+    "has_native_span_ops",
+    "ingest_stream",
+    "ingest_text",
+    "parallel_filter_matching_indices",
+    "parallel_scan_terms_lines",
+]

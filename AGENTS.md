@@ -247,18 +247,19 @@ HBLLM/core/
 │   │   ├── world/                   # 5-stage CorticalPipeline & 17 subpackages + TransitionKB
 │   │   ├── grounding/               # Symbol Grounding Engine (features, tracking, concepts)
 │   │   ├── language/                # Non-LLM Multilingual Runtime (en/si/ta, Track T4 reading)
-│   │   ├── reasoning/               # UnifiedReasoningRuntime + 14 operators
+│   │   ├── reasoning/               # UnifiedReasoningRuntime + 16 operators + MathCorpusEngine
+│   │   ├── planning/                # UniversalSymbolicPlanner + OutputCompiler / ContractRegistry DAG
 │   │   ├── snn/                     # LIF, STDP, STP, WTA, oscillations, perception
 │   │   └── capabilities/            # Curiosity, BeliefConflictResolver, sandboxed executors
 │   ├── runtime/bootstrap.py         # Single composition root (build_cognitive_system)
 │   ├── drivers/cognitive_blackbox.py, runtime/, native/, network/, security/
-│   └── serving/                     # FastAPI/MCP server + per-tenant CognitiveSystemRegistry
+│   └── serving/                     # FastAPI/MCP server + per-tenant CognitiveSystemRegistry + LargeIOService
 ├── rust/, plugins/, benchmarks/suites/, graphify-out/, tests/
 └── docs/
     ├── adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md
     ├── adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md
-    ├── architecture/homoiconic-vm-migration-plan.md
-    └── architecture/fuzzy-cognition-migration-plan.md
+    ├── adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
+    └── architecture/large-scale-io.md, homoiconic-vm-migration-plan.md, fuzzy-cognition-migration-plan.md
 ```
 
 ---

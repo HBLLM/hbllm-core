@@ -424,30 +424,28 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
         num_workers=0,
     )
 
-    # 4. Load raw texts for cognitive processing
-    raw_texts_cache: list[str] = []
-    try:
-        import glob
+    # 4. Stream raw texts into out-of-core SQLiteSpanStore (no full-corpus RAM cache)
+    import glob
 
+    from hbllm.training.out_of_core_training import OutOfCoreTrainingCorpus
+
+    cog_dir = getattr(args, "cognitive_dir", "./cognitive_checkpoints")
+    span_db_path = os.path.join(cog_dir, "training_spans.db")
+    out_of_core_corpus = OutOfCoreTrainingCorpus(db_path=span_db_path, tenant_id="training")
+    span_refs: list[tuple[str, str]] = []
+    try:
         raw_files = sorted(glob.glob(os.path.join(raw_dir, "**", "*.jsonl"), recursive=True))
         if raw_files:
-            import json as _json
-
-            for rf in raw_files:
-                with open(rf) as f:
-                    for line in f:
-                        try:
-                            doc = _json.loads(line)
-                            text = doc.get("text", doc.get("content", ""))
-                            if text:
-                                raw_texts_cache.append(text)
-                        except _json.JSONDecodeError:
-                            continue
-                        if len(raw_texts_cache) >= args.max_samples:
-                            break
-            logger.info("Loaded %d raw texts for cognitive processing", len(raw_texts_cache))
+            summary = out_of_core_corpus.ingest_jsonl_files(raw_files, max_docs=args.max_samples)
+            span_refs = list(summary.span_refs)
+            logger.info(
+                "Streamed %d docs (%d spans) out-of-core to %s",
+                summary.docs_ingested,
+                summary.spans_indexed,
+                span_db_path,
+            )
     except Exception as e:
-        logger.warning("Could not load raw texts: %s (cognitive processing will be limited)", e)
+        logger.warning("Could not stream raw texts out-of-core: %s", e)
 
     # 5. Configure and create CognitiveTrainer
     logger.info("=== Step 3: Cognitive Training ===")
@@ -460,7 +458,7 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
         eval_interval_steps=getattr(args, "eval_interval", 500),
     )
     cognitive_config = CognitiveConfig(
-        output_dir=getattr(args, "cognitive_dir", "./cognitive_checkpoints"),
+        output_dir=cog_dir,
         cognitive_interval=getattr(args, "cognitive_interval", 10),
         use_lora=args.lora,
         lora_r=args.lora_r,
@@ -468,8 +466,11 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
         track_training_memory=True,
         detect_skills=True,
         extract_concepts=True,
+        use_out_of_core_corpus=True,
+        span_store_path=span_db_path,
     )
     cog_trainer = CognitiveTrainer(model, train_config, cognitive_config, device)
+    cog_trainer.out_of_core_corpus = out_of_core_corpus
 
     logger.info("=" * 60)
     logger.info("Starting COGNITIVE training loop")
@@ -487,7 +488,7 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
     logger.info("  Training Memory : ON")
     logger.info("  Skill Detection : ON")
     logger.info("  Cognitive interval: every %d steps", cognitive_config.cognitive_interval)
-    logger.info("  Raw texts    : %d available", len(raw_texts_cache))
+    logger.info("  Out-of-core spans : %d available", len(span_refs))
     logger.info("=" * 60)
 
     # 6. Training loop
@@ -510,24 +511,25 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
         batch_tokens = batch["input_ids"].numel()
         total_tokens_processed += batch_tokens
 
-        # Get raw texts for this batch (if available)
+        # Fetch ONLY the bounded batch's spans on demand from SQLiteSpanStore
         batch_raw_texts = None
-        if raw_texts_cache:
-            batch_raw_texts = []
+        batch_span_refs = None
+        if span_refs:
+            batch_span_refs = []
             for _ in range(args.batch_size):
-                if raw_text_idx < len(raw_texts_cache):
-                    batch_raw_texts.append(raw_texts_cache[raw_text_idx])
-                    raw_text_idx += 1
-                else:
+                if raw_text_idx >= len(span_refs):
                     raw_text_idx = 0
-                    batch_raw_texts.append(raw_texts_cache[raw_text_idx])
-                    raw_text_idx += 1
+                batch_span_refs.append(span_refs[raw_text_idx])
+                raw_text_idx += 1
+            batch_raw_texts = out_of_core_corpus.read_span_batch(batch_span_refs)
 
         logger.info(
             "  Step %d/%d: forward+backward (%d tokens)...", step + 1, args.max_steps, batch_tokens
         )
 
-        metrics = cog_trainer.cognitive_train_step(batch, batch_raw_texts)
+        metrics = cog_trainer.cognitive_train_step(
+            batch, batch_raw_texts, span_refs=batch_span_refs
+        )
         running_loss += metrics["loss"]
         loss_count += 1
 
@@ -609,6 +611,7 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
     logger.info("=" * 60)
 
     ckpt_dir = cog_trainer.save_cognitive_checkpoint(loss=metrics.get("loss", 0))
+    cog_trainer.close()
     logger.info("Cognitive checkpoint saved to %s", ckpt_dir)
 
 

@@ -72,6 +72,7 @@ class CognitiveSystemRegistry:
         self._max_tenants = max(1, max_tenants)
         self._enable_grounding = enable_grounding
         self.hcir_fallback_count: int = 0
+        self._large_io_services: dict[str, Any] = {}
 
         if base_memory_dir is _UNSET:
             env_dir = os.environ.get("HBLLM_TENANT_MEMORY_DIR", "").strip()
@@ -105,6 +106,7 @@ class CognitiveSystemRegistry:
 
     def _retire(self, tenant_id: str, runtime: _TenantRuntime) -> None:
         """Called under the registry lock, after the last accepted submission."""
+        self._large_io_services.pop(tenant_id, None)
         closed = runtime.executor.submit(runtime.close)
         self._retiring[tenant_id] = closed
 
@@ -225,6 +227,39 @@ class CognitiveSystemRegistry:
                 self.record_session_turn(tenant_id, session_id, "assistant", resp_text)
         return result
 
+    async def execute_capability(
+        self,
+        tenant_id: str,
+        capability: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a governed kernel capability on the tenant's dedicated owner thread."""
+        payload = {"capability": capability, "tenant_id": tenant_id, **(params or {})}
+
+        def _run(system: Any) -> dict[str, Any]:
+            return asyncio.run(
+                system.services.capability_resolver.resolve_and_execute(capability, payload)
+            )
+
+        return await asyncio.wrap_future(self._submit(tenant_id, _run))
+
+    async def get_large_io_service(self, tenant_id: str) -> Any:
+        """Return (or lazily bind) the `LargeIOService` backed by *tenant_id*'s `CognitiveSystem`."""
+        with self._lock:
+            existing = self._large_io_services.get(tenant_id)
+            if existing is not None and tenant_id in self._systems:
+                return existing
+
+        def _bind(system: Any) -> Any:
+            from hbllm.serving.large_io_service import LargeIOService
+
+            return LargeIOService.from_cognitive_system(system)
+
+        svc = await self.run_on_tenant(tenant_id, _bind)
+        with self._lock:
+            self._large_io_services[tenant_id] = svc
+        return svc
+
     def record_fallback(self) -> int:
         """Increment and return the count of Pure-HCIR fast-path exceptions."""
         with self._lock:
@@ -254,6 +289,7 @@ class CognitiveSystemRegistry:
         """Drop all cached per-tenant runtimes (primarily for test isolation)."""
         self.close_all()
         with self._lock:
+            self._large_io_services.clear()
             self._session_turns.clear()
             self.hcir_fallback_count = 0
 

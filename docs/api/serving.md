@@ -56,6 +56,33 @@ Health check endpoint for load balancers.
 
 ---
 
+## Large-Scale Out-of-Core I/O API (`LargeIOService`)
+
+**Module:** `hbllm.serving.large_io_service` (`LargeIOService.from_cognitive_system(system)` / `LargeIOService.from_env(data_dir=...)`)
+
+Bound per-tenant onto each `CognitiveSystem`'s `KernelServices` (`span_store`, `hybrid_span_index`, `hierarchical_corpus_index`) via `CognitiveSystemRegistry.get_large_io_service(tenant_id)` (or `HBLLM_LARGE_IO_DB` when overridden), `LargeIOService` rehydrates persisted `SQLiteSpanStore` documents across restarts, automatically routes oversized `/v1/chat` and `/v1/chat/completions` payloads (`>= auto_threshold_chars`), and exposes four tenant-authenticated endpoints:
+
+| Endpoint | Purpose | Modes / Features |
+|---|---|---|
+| `POST /v1/large-io/ingest` | Stream text/code into P0 `SQLiteSpanStore` (`HBZ1`) + P1 `HierarchicalCorpusIndex` | Configurable `target_span_bytes`, `overlap_bytes`, deterministic zero-LLM default |
+| `POST /v1/large-io/query` | Navigate millions of tokens via `ContextNavigatorOperator` + `EvidenceBundle` | Supports all 6 `NavigatorTaskMode`s + optional `<= 16k` `BoundedLLMTransducerProvider` |
+| `POST /v1/large-io/compile` | Compile multi-unit verified artifact DAGs (`OutputCompiler`) | ContractRegistry + `ContradictionOperator` + `CompilerUnitVerifier`, local repair, streaming serialization |
+| `POST /v1/large-io/discover-math` | Run `MathematicalCorpusEngine` over ingested spans | Zero-hardcoded Peano rule synthesis, inductive proving, falsification, provenance graph commits & report |
+
+### Kernel Math & Multi-Agent Orchestration Endpoints (Pure-HCIR)
+
+When external `hbllm_cloud` plugins are absent, core still exposes tenant-scoped Pure-HCIR capability endpoints alongside natural-language command dispatch via `/v1/chat` and `/v1/chat/completions` (`calculate`, `compute`, `prove`, `discover`, `plan`, `register agent`, `list agents`, `delegate ... to ...`):
+
+| Endpoint | Purpose | Kernel Capability |
+|---|---|---|
+| `POST /v1/math/eval` | AST-safe arithmetic / `SymTerm` equational evaluation | `math.eval` |
+| `GET /v1/kernel/agents` | List tenant-scoped peers in `MultiAgentCoordinator` | `agents.list` |
+| `POST /v1/kernel/agents/register` | Register a peer agent with declared capabilities | `agents.register` |
+| `POST /v1/kernel/agents/delegate` | Delegate a task to a peer agent or capability class | `agents.delegate` |
+| `DELETE /v1/kernel/agents/{agent_id}` | Remove a registered peer agent | `agents.remove` |
+
+---
+
 ## MCP Server
 
 The MCP Server (`hbllm.serving.mcp_server`) exposes HBLLM as a tool provider for AI agents:

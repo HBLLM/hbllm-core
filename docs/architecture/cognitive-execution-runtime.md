@@ -1,6 +1,6 @@
 ---
 title: "Cognitive Execution Runtime — Composable Reasoning Substrate"
-description: "Architecture deep-dive into HBLLM's Cognitive Execution Runtime: 14 default composable reasoning operators, immutable HCIR views, deterministic replay, resource budgets, and zero LLM dependency."
+description: "Architecture deep-dive into HBLLM's Cognitive Execution Runtime: 16 default composable reasoning operators, immutable HCIR views, deterministic replay, resource budgets, and zero LLM dependency."
 ---
 
 # Cognitive Execution Runtime — Composable Reasoning Substrate
@@ -86,9 +86,9 @@ The runtime establishes complete LLM independence over structured problem classe
 
 ---
 
-## The 14 Default Composable Reasoning Operators
+## The 16 Default Composable Reasoning Operators
 
-`create_default_operator_registry(enable_fuzzy_reasoning=...)` (`hbllm.hcir.reasoning.operators.registry`) registers **14 specialized operators** executing over immutable `FrozenGraphView` snapshots, alongside auxiliary structural engines (`RelationalSchemaInducer`, `SkillMacroChunker`, `TemporalVelocityModel`). When `enable_fuzzy_reasoning=True`, `DeductionOperator` propagates graded degrees via residuated fuzzy modus ponens (`FuzzyProfileId.LUKASIEWICZ`) and `SpatialOperator` enforces declarative `RelationCompositionPolicy` rules (seeded in `core_priors.hcir.yaml` as `prior_policy_relation_composition`) with `max_scale_ratio` guards (permitting scale-bounded `INSIDE ∘ NEAR` while blocking transitive `NEAR ∘ NEAR` drift and large-container `NEAR ∘ INSIDE`):
+`create_default_operator_registry(enable_fuzzy_reasoning=...)` (`hbllm.hcir.reasoning.operators.registry`) registers **16 specialized operators** executing over immutable `FrozenGraphView` snapshots, alongside auxiliary structural engines (`RelationalSchemaInducer`, `SkillMacroChunker`, `TemporalVelocityModel`, `MathematicalCorpusEngine`). When `enable_fuzzy_reasoning=True`, `DeductionOperator` propagates graded degrees via residuated fuzzy modus ponens (`FuzzyProfileId.LUKASIEWICZ`) and `SpatialOperator` enforces declarative `RelationCompositionPolicy` rules (seeded in `core_priors.hcir.yaml` as `prior_policy_relation_composition`) with `max_scale_ratio` guards (permitting scale-bounded `INSIDE ∘ NEAR` while blocking transitive `NEAR ∘ NEAR` drift and large-container `NEAR ∘ INSIDE`):
 
 ```mermaid
 graph TB
@@ -115,6 +115,8 @@ graph TB
         SIM["🛡️ Simulation<br/>(Multi-Layer Risk &amp; Safety Filter)"]
         EMB["🤖 Embodied Causal<br/>(Backward-Chaining Action Planning)"]
         SNN_OP["⚡ SNN Reasoning<br/>(Spiking Feature Evaluation)"]
+        MATH["∑ Mathematical Discovery<br/>(Peano Synthesis &amp; Induction)"]
+        NAV["🧭 Context Navigator<br/>(1M+ Out-of-Core Map-Reduce)"]
     end
 
     RT --> REG

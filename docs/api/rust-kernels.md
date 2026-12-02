@@ -20,7 +20,7 @@ Discovered at runtime by `NativeAccelerationRegistry` (`hbllm.native.registry`) 
 | **`compute_kernel`** | `rust/compute_kernel/` | `hbllm_compute` | INT4/INT8 quantized MatMul, dynamically dispatched SIMD GEMV | 10–30× |
 | **`tokenizer`** | `rust/tokenizer/` | `hbllm_tokenizer_rs` | BPE tokenizer training and ultra-fast text encoding | 15–40× |
 | **`data_tools`** | `rust/data_tools/` | `hbllm_data_tools_rs` | MinHash LSH deduplication, fast UTF-8 cleaning | 10–25× |
-| **`semantic_search`**| `rust/semantic_search/` | `hbllm_semantic_search` | SIMD-vectorized cosine & dot product similarity search | 20–50× |
+| **`semantic_search`**| `rust/semantic_search/` | `hbllm_semantic_search` | `NativeHybridSpanIndex` (exact, symbol, BM25, TF-IDF RRF), `span_ops` UTF-8 chunking + `HBZ1` zlib compression + Rayon regex/term scans, SIMD cosine & TF-IDF | 20–50× |
 | **`knowledge_graph`**| `rust/knowledge_graph/` | `hbllm_knowledge_graph` | High-speed graph traversal, neighbor queries, shortest paths | 15–35× |
 | **`policy_eval`** | `rust/policy_eval/` | `hbllm_policy_eval` | Native AST policy evaluation and rule verification | 25–50× |
 | **`confidence`** | `rust/confidence/` | `hbllm_confidence` | Native epistemic uncertainty and confidence scoring | 10–20× |
@@ -90,20 +90,36 @@ unique_docs = dedup.deduplicate(cleaned_docs)
 
 ---
 
-## 4. Semantic Search (`hbllm_semantic_search`)
+## 4. Semantic Search & Span Store Kernels (`hbllm_semantic_search`)
 
-SIMD-accelerated vector index for `SemanticMemory`:
+Incremental hybrid span indexing and out-of-core span/text acceleration (`rust/semantic_search/src/lib.rs`, `hybrid_index.rs`, `span_ops.rs`):
 
 ```python
 import numpy as np
-from hbllm_semantic_search import VectorIndex
+from hbllm_semantic_search import (
+    NativeHybridSpanIndex,
+    TfIdfEncoder,
+    batch_cosine_similarity,
+    compress_span_blob,
+    decompress_span_blob,
+    native_chunk_and_extract,
+    native_filter_matching_indices,
+    native_scan_terms_lines,
+)
 
-# 1024-dim dense vector index
-index = VectorIndex(dimension=1024, metric="cosine")
-index.add_items(ids=["doc1", "doc2"], vectors=embeddings_array)
+# 1. Multi-signal incremental span index (Exact + Symbol + BM25 + TF-IDF Sparse + Optional Dense)
+idx = NativeHybridSpanIndex()
+idx.upsert_span("tenant_a", "s0", "doc_1", 0, "def verify_token(): pass", ["verify_token"], [])
+hits = idx.query("tenant_a", "verify_token", 5, None, None)
 
-# Query nearest neighbors in < 1ms
-results = index.search(query_vector, top_k=5)
+# 2. Lossless UTF-8 chunking, BLAKE3 hashes, HBZ1 zlib compression, & Rayon regex scan
+chunks = native_chunk_and_extract(b"# Title\ndef verify_token(): pass\n", 6144, 2048, 512)
+compressed = compress_span_blob(b"A" * 512)
+assert decompress_span_blob(compressed) == b"A" * 512
+matched = native_filter_matching_indices(["alpha row", "beta row"], r"beta")  # [1]
+
+# 3. Batch SIMD cosine similarity over numpy arrays
+scores = batch_cosine_similarity(np.array([1.0, 0.0]), np.array([[1.0, 0.0], [0.0, 1.0]]))
 ```
 
 ---

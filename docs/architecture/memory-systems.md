@@ -188,6 +188,16 @@ Access is enforced via Constitutional Governance (`ConstitutionalVerifier`) at t
 
 ---
 
+## Out-of-Core Span Storage & Hierarchical Indexing (`P0`–`P1`)
+
+For corpora larger than practical neural context windows (`1M+` tokens), large text/code streams bypass `CognitiveGraph` node bloat via `SQLiteSpanStore` (`hbllm.hcir.stores.span_store`) and `HierarchicalCorpusIndex` (`hbllm.hcir.memory.hierarchical_index`):
+
+- **Lossless Disjoint Spans (`VerbatimSpan`):** UTF-8 & structurally aligned ~1k–2k token spans stored in dedicated `hcir_spans` / `hcir_documents` tables partitioned by `tenant_id`, with transparent `HBZ1` zlib compression, pooled SQLite connections, batch reads (`read_spans_bytes_batch`), Rust/Python parity (`native_chunk_and_extract`), and bit-exact `reconstruct_bytes()`.
+- **Three-Level Hierarchy & Hybrid Index:** Lightweight `EvidenceNode` handles anchor L0 spans into L1 `SectionNode`s and L2 `GlobalCorpusMap` directories, searchable in sub-millisecond time via `NativeHybridSpanIndex` (`exact`, `symbol`, `BM25`, `TF-IDF`, plus optional `DenseVectorIndex`) and `NativeCrossSpanGraph`.
+- **Out-of-Core Training & Replay:** `OutOfCoreTrainingCorpus` (`hbllm.training.out_of_core_training`) and `TrainingMemory.get_hard_span_refs()` reuse `SQLiteSpanStore` so `run_cognitive_pretrain` streams corpora from disk rather than buffering `raw_texts_cache` in Python RAM. See [Large-Scale Out-of-Core I/O](large-scale-io.md).
+
+---
+
 ## Migration History
 
 The transition from legacy stores to HCIR was executed via a 5-phase migration:

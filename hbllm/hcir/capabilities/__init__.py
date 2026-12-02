@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from hbllm.hcir.capabilities.agent_capabilities import (
+    AGENT_CAPABILITIES,
+    AGENT_MANIFESTS,
+    AgentCapabilityExecutor,
+)
 from hbllm.hcir.capabilities.planning_capabilities import (
     PLANNING_MANIFESTS,
     PlanningCapabilityExecutor,
@@ -24,6 +29,10 @@ from hbllm.hcir.capabilities.world_capabilities import (
 )
 
 __all__ = [
+    # Agents
+    "AGENT_CAPABILITIES",
+    "AGENT_MANIFESTS",
+    "AgentCapabilityExecutor",
     # World
     "WORLD_MANIFESTS",
     "WorldKernelCapabilityExecutor",

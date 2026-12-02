@@ -59,7 +59,7 @@ system: CognitiveSystem = build_cognitive_system(config)
 5. **Cortical Grounding Bridge (Optional):**
    - When `enable_grounding=True`, instantiates `CorticalGroundingBridge` sharing the exact `KernelServices` and attaches it to the engine.
 6. **Reasoning, SNN Neuromodulation, Language & Executive Runtime:**
-   - Wires `UnifiedReasoningRuntime` (14 default operators), `NeuromodulationEngine`, `LexiconAcquisitionLoop`, optional `EpistemicCuriosityController`, and `ExecutiveRuntime` (with Wake–Sleep `LibraryLearner` offline consolidation).
+   - Wires `UnifiedReasoningRuntime` (16 default operators, including `MathematicalDiscoveryOperator` & `ContextNavigatorOperator`), `NeuromodulationEngine`, `LexiconAcquisitionLoop`, optional `EpistemicCuriosityController`, and `ExecutiveRuntime` (with Wake–Sleep `LibraryLearner` offline consolidation).
 
 ### 2.2 `CognitiveSystem.process_dialogue()`
 

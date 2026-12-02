@@ -133,6 +133,70 @@ class HealthResponse(BaseModel):
     provider_mode: str = "full"  # 'full' (brain) or 'provider' (external LLM)
 
 
+class LargeIOIngestRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1)
+    target_span_bytes: int = 6144
+    overlap_bytes: int = 256
+    max_spans_per_section: int = 12
+
+
+class LargeIOQueryRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    query: str = ""
+    mode: str = "local"
+    top_k: int = 8
+    max_bundle_tokens: int = 4096
+    enum_pattern: str | None = None
+    agg_pattern: str | None = None
+    seed_symbols: list[str] = Field(default_factory=list)
+    use_transducer: bool = True
+
+
+class LargeIOCompileRequest(BaseModel):
+    blueprint_id: str = Field(..., min_length=1)
+    doc_id: str = Field(..., min_length=1)
+    title: str = "Compiled Artifact"
+    target_format: str = "markdown"
+    units: list[dict[str, Any]]
+    contracts: list[dict[str, Any]] = Field(default_factory=list)
+    use_transducer: bool = False
+    keep_in_memory: bool = True
+
+
+class LargeIOMathDiscoveryRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    discover_theories: bool = True
+    max_proofs: int = 12
+    max_vars: int = 3
+    compile_report: bool = False
+
+
+class MathEvalRequest(BaseModel):
+    expression: str | None = None
+    term: dict[str, Any] | None = None
+    rules: list[dict[str, Any]] = Field(default_factory=list)
+    variables: dict[str, float] | None = None
+    fuel: int = 256
+
+
+class KernelAgentRegisterRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    agent_id: str | None = None
+    capabilities: list[str] = Field(default_factory=lambda: ["general"])
+    endpoint: str = "local://in-process"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class KernelAgentDelegateRequest(BaseModel):
+    description: str = Field(..., min_length=1)
+    agent_id: str | None = None
+    required_capabilities: list[str] = Field(default_factory=list)
+    input_data: dict[str, Any] = Field(default_factory=dict)
+    timeout_s: float = 30.0
+    priority: int = 0
+
+
 class FeedbackRequest(BaseModel):
     """User feedback on a response (thumbs up/down for RLHF loop)."""
 
@@ -474,6 +538,9 @@ async def lifespan(app: FastAPI) -> Any:
     config = HBLLMCoreConfig.load()
     if config.security.audit_enabled:
         _state["audit_log"] = AuditTrail(db_path=config.security.audit_db_path)
+
+    if os.getenv("HBLLM_LARGE_IO_DB", "").strip():
+        _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
 
     try:
         await _boot_brain(app=app, model_size=model_size)
@@ -926,6 +993,12 @@ async def lifespan(app: FastAPI) -> Any:
         _state["tenant_manager"].close()
     if "xai" in _state:
         _state["xai"].close()
+    _lio_svc = _state.pop("large_io_service", None)
+    if _lio_svc is not None:
+        try:
+            _lio_svc.close()
+        except Exception as exc:
+            logger.warning("LargeIOService close failed: %s", exc)
     await _shutdown_brain()
 
 
@@ -1525,11 +1598,35 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
     request.tenant_id = require_authenticated_tenant(api_req)
     request.user_id = getattr(api_req.state, "user_id", None) or request.tenant_id
     request.device_id = getattr(api_req.state, "device_id", None) or "unknown"
-    mode = _state.get("mode", "provider")
 
     # Explicit provider override always uses provider path
     if request.provider:
         return await _chat_via_provider(request)
+
+    lio = await _get_tenant_large_io_service(request.tenant_id)
+    if lio.should_route_large_io(request.text):
+        lio_res = await lio.process_large_turn(
+            tenant_id=request.tenant_id,
+            text=request.text,
+            session_id=request.session_id,
+        )
+        resp_text = str(lio_res["answer"])
+        return ChatResponse(
+            tenant_id=request.tenant_id,
+            user_id=request.user_id,
+            device_id=request.device_id,
+            session_id=request.session_id,
+            correlation_id=str(uuid.uuid4()),
+            response_text=resp_text,
+            source_node="hcir-large-io",
+            confidence=float(lio_res["confidence"]),
+            provider_used=str(lio_res["provider_used"]),
+            usage={
+                "prompt_tokens": int(lio_res.get("ingest", {}).get("total_tokens_est", 0)),
+                "completion_tokens": len(resp_text.split()),
+                "total_tokens": int(lio_res["llm_tokens_used"]),
+            },
+        )
 
     hcir_hit = await _try_pure_hcir_chat(
         request.tenant_id, request.text, session_id=request.session_id
@@ -1553,11 +1650,9 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
             },
         )
 
-    # Route based on mode
-    if mode == "full" and _state.get("brain"):
+    if _state.get("brain") is not None:
         return await _chat_via_brain(request)
-    else:
-        return await _chat_via_provider(request)
+    return await _chat_via_provider(request)
 
 
 @app.post("/v1/audio/transcribe")
@@ -2568,7 +2663,26 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
-        raise HTTPException(status_code=503, detail="Brain pipeline not initialized")
+        if _state.get("provider") is not None or request.provider:
+            prov_resp = await _chat_via_provider(request)
+
+            async def _prov_stream() -> Any:
+                import json as _json
+
+                for idx, tok in enumerate(prov_resp.response_text.split(" ")):
+                    piece = tok if idx == 0 else " " + tok
+                    yield f"data: {_json.dumps({'token': piece, 'done': False})}\n\n"
+                yield f"data: {_json.dumps({'token': '', 'done': True, 'correlation_id': correlation_id, 'source_node': 'provider'})}\n\n"
+
+            return StreamingResponse(
+                _prov_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="Turn unresolved by Pure-HCIR and no external provider or brain bus configured",
+        )
 
     token_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
@@ -2687,12 +2801,43 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     session_id = str(uuid.uuid4())
     correlation_id = str(uuid.uuid4())
 
-    # ── Pure-HCIR fast path (non-streaming & streaming) ──────────────
+    # ── Large-I/O & Pure-HCIR fast path (non-streaming & streaming) ──
     last_user_msg = next(
         (m.content for m in reversed(request.messages) if m.role == "user"),
         None,
     )
     if last_user_msg:
+        lio = await _get_tenant_large_io_service(tenant_id)
+        if lio.should_route_large_io(last_user_msg) and not request.stream:
+            from fastapi.responses import JSONResponse
+
+            lio_res = await lio.process_large_turn(
+                tenant_id=tenant_id,
+                text=last_user_msg,
+                session_id=session_id,
+            )
+            lio_ans = str(lio_res["answer"])
+            return JSONResponse(
+                content={
+                    "id": f"chatcmpl-{correlation_id}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": "hbllm-large-io",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": lio_ans},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": int(lio_res.get("ingest", {}).get("total_tokens_est", 0)),
+                        "completion_tokens": len(lio_ans.split()),
+                        "total_tokens": int(lio_res["llm_tokens_used"]),
+                    },
+                },
+                headers={"X-HBLLM-Engine": "hcir-large-io"},
+            )
         hcir_hit = await _try_pure_hcir_chat(tenant_id, last_user_msg, session_id=session_id)
         if hcir_hit is not None:
             hcir_text, _ = hcir_hit
@@ -2760,7 +2905,28 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
-        raise HTTPException(status_code=503, detail="Brain pipeline not initialized")
+        provider = _state.get("provider")
+        if provider is not None and not request.stream:
+            prov_msgs = [{"role": m.role, "content": m.content} for m in request.messages]
+            prov_res = await provider.generate(prov_msgs)
+            return {
+                "id": f"chatcmpl-{correlation_id}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": request.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": prov_res.content},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": prov_res.usage,
+            }
+        raise HTTPException(
+            status_code=503,
+            detail="Turn unresolved by Pure-HCIR and no external provider or brain bus configured",
+        )
 
     if not request.stream:
         response_future: asyncio.Future[Message] = asyncio.get_event_loop().create_future()
@@ -3083,6 +3249,238 @@ async def chat_websocket(ws: WebSocket) -> None:
                 "[Api] ─── CLI Entry Point ──────────────────────────────────────────────────────────: %s",
                 e,
             )
+
+
+def _get_large_io_service(*, data_dir: str | None = None) -> Any:
+    """Lazy accessor for explicit/env global `LargeIOService`."""
+    from hbllm.serving.large_io_service import LargeIOService
+
+    svc = _state.get("large_io_service")
+    if svc is None:
+        svc = LargeIOService.from_env(data_dir=data_dir)
+        _state["large_io_service"] = svc
+    return svc
+
+
+async def _get_tenant_large_io_service(tenant_id: str) -> Any:
+    """Return explicit test/env `LargeIOService` override or bind to *tenant_id*'s `CognitiveSystem`."""
+    override = _state.get("large_io_service")
+    if override is not None:
+        return override
+    override_sys = _state.get("cognitive_system")
+    if override_sys is not None:
+        from hbllm.serving.large_io_service import LargeIOService
+
+        return LargeIOService.from_cognitive_system(override_sys)
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+    registry = _state.get("cognitive_registry") or get_cognitive_registry()
+    _state.setdefault("cognitive_registry", registry)
+    return await registry.get_large_io_service(tenant_id)
+
+
+@app.post("/v1/large-io/ingest")
+async def large_io_ingest(api_req: Request, request: LargeIOIngestRequest) -> dict[str, Any]:
+    """Stream large text/code corpus out-of-core into P0/P1 HCIR structures."""
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = await _get_tenant_large_io_service(tenant_id)
+    return svc.ingest_document(
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        content=request.content,
+        target_span_bytes=request.target_span_bytes,
+        overlap_bytes=request.overlap_bytes,
+        max_spans_per_section=request.max_spans_per_section,
+    )
+
+
+@app.post("/v1/large-io/query")
+async def large_io_query(api_req: Request, request: LargeIOQueryRequest) -> dict[str, Any]:
+    """Navigate indexed large corpus via P2 ContextNavigatorOperator (+ optional bounded P4)."""
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = await _get_tenant_large_io_service(tenant_id)
+    res = await svc.query_document(
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        query=request.query,
+        mode=request.mode,
+        top_k=request.top_k,
+        max_bundle_tokens=request.max_bundle_tokens,
+        enum_pattern=request.enum_pattern,
+        agg_pattern=request.agg_pattern,
+        seed_symbols=tuple(request.seed_symbols),
+        use_transducer=request.use_transducer,
+    )
+    bundle = res["bundle"]
+    return {
+        "tenant_id": tenant_id,
+        "doc_id": request.doc_id,
+        "mode": res["mode"],
+        "answer": res["answer"],
+        "confidence": res["confidence"],
+        "provider_used": res["provider_used"],
+        "llm_tokens_used": res["llm_tokens_used"],
+        "budget_exhausted": res["budget_exhausted"],
+        "coverage_score": bundle.coverage_score,
+        "completeness_satisfied": bundle.completeness_satisfied,
+        "enumerated_count": len(bundle.enumerated_records),
+        "aggregated_metrics": bundle.aggregated_metrics,
+        "contradiction_count": len(bundle.contradictions),
+        "span_refs": [it.span_id for it in bundle.items],
+    }
+
+
+@app.post("/v1/large-io/compile")
+async def large_io_compile(api_req: Request, request: LargeIOCompileRequest) -> dict[str, Any]:
+    """Compile and verify multi-unit large outputs via P3 OutputCompiler DAG."""
+    from hbllm.hcir.planning.contract_registry import ContractKind, ContractRegistry, OutputContract
+    from hbllm.hcir.planning.output_compiler import serialize_files
+    from hbllm.serving.large_io_service import build_artifact_blueprint_from_dicts
+
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = await _get_tenant_large_io_service(tenant_id)
+    reg = ContractRegistry()
+    for idx, c in enumerate(request.contracts):
+        reg.register(
+            OutputContract(
+                contract_id=str(c.get("contract_id", f"c_{idx}")),
+                tenant_id=tenant_id,
+                kind=ContractKind(str(c["kind"]).lower()),
+                target_unit_ids=tuple(str(u) for u in (c.get("target_unit_ids") or ())),
+                spec=dict(c.get("spec") or {}),
+                enforcement=str(c.get("enforcement", "HARD")),
+            )
+        )
+    bp = build_artifact_blueprint_from_dicts(
+        blueprint_id=request.blueprint_id,
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        title=request.title,
+        target_format=request.target_format,
+        units_spec=request.units,
+    )
+    res = svc.compile_blueprint(
+        bp,
+        contract_registry=reg,
+        use_transducer=request.use_transducer,
+        keep_in_memory=request.keep_in_memory,
+    )
+    return {
+        "blueprint_id": res.blueprint_id,
+        "tenant_id": tenant_id,
+        "passed": res.passed,
+        "verified_count": res.verified_count,
+        "failed_count": res.failed_count,
+        "total_tokens_est": res.total_tokens_est,
+        "total_repairs": res.total_repairs,
+        "streamed_text": "".join(svc.stream_compiled(res)),
+        "files": serialize_files(res, span_store=svc.span_store),
+    }
+
+
+@app.post("/v1/large-io/discover-math")
+async def large_io_discover_math(
+    api_req: Request, request: LargeIOMathDiscoveryRequest
+) -> dict[str, Any]:
+    """Extract math examples/conjectures from large corpus and synthesize/prove symbolic laws."""
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = await _get_tenant_large_io_service(tenant_id)
+    return svc.discover_math_theories(
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        discover_theories=request.discover_theories,
+        max_proofs=request.max_proofs,
+        max_vars=request.max_vars,
+        compile_report=request.compile_report,
+    )
+
+
+async def _exec_tenant_capability(
+    tenant_id: str, capability: str, params: dict[str, Any]
+) -> dict[str, Any]:
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+    registry = _state.get("cognitive_registry") or get_cognitive_registry()
+    _state.setdefault("cognitive_registry", registry)
+    override_system = _state.get("cognitive_system")
+    payload = {"capability": capability, "tenant_id": tenant_id, **params}
+    if override_system is not None:
+        return dict(
+            await override_system.services.capability_resolver.resolve_and_execute(
+                capability, payload
+            )
+        )
+    return dict(await registry.execute_capability(tenant_id, capability, payload))
+
+
+@app.post("/v1/math/eval")
+async def kernel_math_eval(api_req: Request, request: MathEvalRequest) -> dict[str, Any]:
+    """Evaluate a mathematical expression or SymTerm equational form through the kernel ALU."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(
+        tenant_id,
+        "math.eval",
+        {
+            "expression": request.expression,
+            "term": request.term,
+            "rules": request.rules,
+            "variables": request.variables,
+            "fuel": request.fuel,
+        },
+    )
+
+
+@app.get("/v1/kernel/agents")
+async def kernel_list_agents(api_req: Request) -> dict[str, Any]:
+    """List tenant-scoped peer agents registered with the kernel MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(tenant_id, "agents.list", {})
+
+
+@app.post("/v1/kernel/agents/register")
+async def kernel_register_agent(
+    api_req: Request, request: KernelAgentRegisterRequest
+) -> dict[str, Any]:
+    """Register a peer agent with the kernel MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(
+        tenant_id,
+        "agents.register",
+        {
+            "name": request.name,
+            "agent_id": request.agent_id,
+            "capabilities": request.capabilities,
+            "endpoint": request.endpoint,
+            "metadata": request.metadata,
+        },
+    )
+
+
+@app.post("/v1/kernel/agents/delegate")
+async def kernel_delegate_agent_task(
+    api_req: Request, request: KernelAgentDelegateRequest
+) -> dict[str, Any]:
+    """Delegate a task to a registered peer agent via MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(
+        tenant_id,
+        "agents.delegate",
+        {
+            "description": request.description,
+            "agent_id": request.agent_id,
+            "required_capabilities": request.required_capabilities,
+            "input_data": request.input_data,
+            "timeout_s": request.timeout_s,
+            "priority": request.priority,
+        },
+    )
+
+
+@app.delete("/v1/kernel/agents/{agent_id}")
+async def kernel_remove_agent(api_req: Request, agent_id: str) -> dict[str, Any]:
+    """Remove a peer agent from the kernel MultiAgentCoordinator."""
+    tenant_id = require_authenticated_tenant(api_req)
+    return await _exec_tenant_capability(tenant_id, "agents.remove", {"agent_id": agent_id})
 
 
 def main() -> None:

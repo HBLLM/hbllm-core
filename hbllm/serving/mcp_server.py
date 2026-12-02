@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import sys
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -196,13 +197,37 @@ class HBLLMMcpServer:
     Tools map to HBLLM MessageBus topics.
     """
 
-    def __init__(self, bus: MessageBus | None = None) -> None:
+    def __init__(
+        self,
+        bus: MessageBus | None = None,
+        cognitive_registry: Any | None = None,
+    ) -> None:
         self.bus = bus
+        self._cognitive_registry = cognitive_registry
         self._initialized = False
         self._server_info = {
             "name": "hbllm-mcp-server",
             "version": "1.0.0",
         }
+
+    def _get_registry(self) -> Any:
+        if self._cognitive_registry is None:
+            from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+            self._cognitive_registry = get_cognitive_registry()
+        return self._cognitive_registry
+
+    @staticmethod
+    def _has_bus_handler(bus: MessageBus | None, topic: str) -> bool:
+        if bus is None or not hasattr(bus, "has_subscribers"):
+            return False
+        res = bus.has_subscribers(topic)
+        if asyncio.iscoroutine(res):
+            res.close()
+            return True
+        if isinstance(res, bool):
+            return res
+        return True  # MagicMock/AsyncMock bus in unit tests expects bus dispatch
 
     async def ensure_bus(self) -> MessageBus:
         """Lazily create and start the bus if not provided."""
@@ -317,130 +342,240 @@ class HBLLMMcpServer:
         return tenant_id.strip()
 
     async def _tool_hbllm_chat(self, bus: MessageBus, args: dict[str, Any]) -> dict[str, Any]:
-        """Full cognitive pipeline inference."""
+        """Cognitive pipeline inference via bus subscriber or Pure-HCIR CognitiveSystem."""
         tenant_id = self._require_tenant_id(args)
-        msg = Message(
-            type=MessageType.QUERY,
-            source_node_id="mcp_server",
-            topic="workspace.process",
-            tenant_id=tenant_id,
-            session_id=str(args.get("session_id", "default")),
-            payload={"text": args["text"]},
-        )
-        try:
-            response = await bus.request("workspace.process", msg, timeout=60.0)
-            return {"response": response.payload.get("response", ""), "message_id": response.id}
-        except (TimeoutError, asyncio.TimeoutError):
-            return {"response": "Processing timed out", "error": True}
+        session_id = str(args.get("session_id", "default"))
+        text = str(args["text"])
+        if self._has_bus_handler(bus, "workspace.process"):
+            msg = Message(
+                type=MessageType.QUERY,
+                source_node_id="mcp_server",
+                topic="workspace.process",
+                tenant_id=tenant_id,
+                session_id=session_id,
+                payload={"text": text},
+            )
+            try:
+                response = await bus.request("workspace.process", msg, timeout=60.0)
+                return {"response": response.payload.get("response", ""), "message_id": response.id}
+            except (TimeoutError, asyncio.TimeoutError):
+                return {"response": "Processing timed out", "error": True}
+
+        res = await self._get_registry().process_dialogue(tenant_id, text, session_id=session_id)
+        return {
+            "response": str(getattr(res, "response_text", "") or ""),
+            "is_success": bool(getattr(res, "is_success", False)),
+            "engine": "pure-hcir",
+            "message_id": str(getattr(res, "hcir_node_id", "") or f"mcp_{uuid.uuid4().hex[:10]}"),
+        }
 
     async def _tool_hbllm_memory_query(
         self, bus: MessageBus, args: dict[str, Any]
     ) -> dict[str, Any]:
-        """Search memory systems."""
+        """Search memory systems via bus subscriber or tenant CognitiveSystem."""
         tenant_id = self._require_tenant_id(args)
-        msg = Message(
-            type=MessageType.QUERY,
-            source_node_id="mcp_server",
-            topic="memory.search",
-            tenant_id=tenant_id,
-            payload={
-                "query": args["query"],
-                "memory_type": args.get("memory_type", "all"),
-                "limit": args.get("limit", 10),
-            },
+        if self._has_bus_handler(bus, "memory.search"):
+            msg = Message(
+                type=MessageType.QUERY,
+                source_node_id="mcp_server",
+                topic="memory.search",
+                tenant_id=tenant_id,
+                payload={
+                    "query": args["query"],
+                    "memory_type": args.get("memory_type", "all"),
+                    "limit": args.get("limit", 10),
+                },
+            )
+            try:
+                response = await bus.request("memory.search", msg, timeout=30.0)
+                return response.payload
+            except (TimeoutError, asyncio.TimeoutError):
+                return {"results": [], "error": "Memory query timed out"}
+
+        out = await self._get_registry().execute_capability(
+            tenant_id,
+            "memory.recall",
+            {"content": str(args["query"]), "limit": int(args.get("limit", 10))},
         )
-        try:
-            response = await bus.request("memory.search", msg, timeout=30.0)
-            return response.payload
-        except (TimeoutError, asyncio.TimeoutError):
-            return {"results": [], "error": "Memory query timed out"}
+        return {"results": out.get("matches") or out.get("results") or [], **out}
 
     async def _tool_hbllm_memory_store(
         self, bus: MessageBus, args: dict[str, Any]
     ) -> dict[str, Any]:
-        """Store in memory."""
+        """Store in memory via CognitiveSystem (and publish bus event if subscribed)."""
         tenant_id = self._require_tenant_id(args)
         memory_type = str(args.get("memory_type", "semantic"))
         topic = f"memory.{memory_type}.store" if memory_type != "skill" else "memory.skill.store"
+        if self._has_bus_handler(bus, topic):
+            msg = Message(
+                type=MessageType.EVENT,
+                source_node_id="mcp_server",
+                topic=topic,
+                tenant_id=tenant_id,
+                payload={
+                    "content": args["content"],
+                    "metadata": args.get("metadata", {}),
+                },
+            )
+            await bus.publish(topic, msg)
+            return {"stored": True, "memory_type": memory_type}
 
-        msg = Message(
-            type=MessageType.EVENT,
-            source_node_id="mcp_server",
-            topic=topic,
-            tenant_id=tenant_id,
-            payload={
-                "content": args["content"],
+        res = await self._get_registry().execute_capability(
+            tenant_id,
+            "memory.store",
+            {
+                "content": str(args["content"]),
                 "metadata": args.get("metadata", {}),
+                "memory_type": memory_type,
             },
         )
-        await bus.publish(topic, msg)
-        return {"stored": True, "memory_type": memory_type}
+        return {"stored": bool(res.get("ok", True)), "memory_type": memory_type, **res}
 
     async def _tool_hbllm_identity_get(
         self, bus: MessageBus, args: dict[str, Any]
     ) -> dict[str, Any]:
         """Get identity profile."""
         tenant_id = self._require_tenant_id(args)
-        msg = Message(
-            type=MessageType.QUERY,
-            source_node_id="mcp_server",
-            topic="identity.query",
-            tenant_id=tenant_id,
-            payload={},
-        )
-        try:
-            response = await bus.request("identity.query", msg, timeout=10.0)
-            return response.payload
-        except (TimeoutError, asyncio.TimeoutError):
-            return {"error": "Identity query timed out"}
+        if self._has_bus_handler(bus, "identity.query"):
+            msg = Message(
+                type=MessageType.QUERY,
+                source_node_id="mcp_server",
+                topic="identity.query",
+                tenant_id=tenant_id,
+                payload={},
+            )
+            try:
+                response = await bus.request("identity.query", msg, timeout=10.0)
+                return response.payload
+            except (TimeoutError, asyncio.TimeoutError):
+                return {"error": "Identity query timed out"}
+
+        def _get_ident(system: Any) -> dict[str, Any]:
+            from hbllm.hcir.graph import HCIRNodeType
+
+            for node in system.workspace.graph.nodes_by_type(HCIRNodeType.CONCEPT):
+                if getattr(node, "id", "") == f"identity_profile_{tenant_id}":
+                    return dict(getattr(node, "properties", {}) or {})
+            return {"tenant_id": tenant_id, "persona_name": "HBLLM", "engine": "pure-hcir"}
+
+        return await self._get_registry().run_on_tenant(tenant_id, _get_ident)
 
     async def _tool_hbllm_identity_set(
         self, bus: MessageBus, args: dict[str, Any]
     ) -> dict[str, Any]:
         """Update identity profile."""
         tenant_id = self._require_tenant_id(args)
-        msg = Message(
-            type=MessageType.EVENT,
-            source_node_id="mcp_server",
-            topic="identity.update",
-            tenant_id=tenant_id,
-            payload={k: v for k, v in args.items() if k != "tenant_id"},
-        )
-        await bus.publish("identity.update", msg)
-        return {"updated": True}
+        payload = {k: v for k, v in args.items() if k != "tenant_id"}
+        if self._has_bus_handler(bus, "identity.update"):
+            msg = Message(
+                type=MessageType.EVENT,
+                source_node_id="mcp_server",
+                topic="identity.update",
+                tenant_id=tenant_id,
+                payload=payload,
+            )
+            await bus.publish("identity.update", msg)
+            return {"updated": True}
+
+        from hbllm.hcir.graph import ConceptNode
+        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+        from hbllm.hcir.types import Scope
+
+        def _set_ident(system: Any) -> dict[str, Any]:
+            node = ConceptNode(
+                id=f"identity_profile_{tenant_id}",
+                label=str(payload.get("persona_name", "HBLLM")),
+                definition=str(payload.get("system_prompt", "")),
+                domain="identity",
+                properties={"tenant_id": tenant_id, **payload},
+                scope=Scope(tenant_id=tenant_id),
+            )
+            system.workspace.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump()
+                    )
+                ],
+                author="mcp_server",
+                metadata={"reason": "identity_set"},
+                tenant_id=tenant_id,
+            )
+            return {"updated": True, "tenant_id": tenant_id}
+
+        return await self._get_registry().run_on_tenant(tenant_id, _set_ident)
 
     async def _tool_hbllm_plan(self, bus: MessageBus, args: dict[str, Any]) -> dict[str, Any]:
-        """GoT planning."""
+        """Planning via bus subscriber or Pure-HCIR planning.generate_candidates."""
         tenant_id = self._require_tenant_id(args)
-        msg = Message(
-            type=MessageType.QUERY,
-            source_node_id="mcp_server",
-            topic="planner.plan",
-            tenant_id=tenant_id,
-            payload={"query": args["query"]},
+        if self._has_bus_handler(bus, "planner.plan"):
+            msg = Message(
+                type=MessageType.QUERY,
+                source_node_id="mcp_server",
+                topic="planner.plan",
+                tenant_id=tenant_id,
+                payload={"query": args["query"]},
+            )
+            try:
+                response = await bus.request("planner.plan", msg, timeout=60.0)
+                return response.payload
+            except (TimeoutError, asyncio.TimeoutError):
+                return {"error": "Planning timed out"}
+
+        return await self._get_registry().execute_capability(
+            tenant_id,
+            "planning.generate_candidates",
+            {"goal": {"description": str(args["query"])}},
         )
-        try:
-            response = await bus.request("planner.plan", msg, timeout=60.0)
-            return response.payload
-        except (TimeoutError, asyncio.TimeoutError):
-            return {"error": "Planning timed out"}
 
     async def _tool_hbllm_feedback(self, bus: MessageBus, args: dict[str, Any]) -> dict[str, Any]:
-        """Submit RLHF feedback."""
+        """Submit RLHF feedback via bus subscriber or tenant CognitiveSystem."""
         tenant_id = self._require_tenant_id(args)
-        msg = Message(
-            type=MessageType.EVENT,
-            source_node_id="mcp_server",
-            topic="system.feedback",
-            tenant_id=tenant_id,
-            payload={
-                "message_id": args["message_id"],
-                "rating": args["rating"],
-                "comment": args.get("comment", ""),
-            },
-        )
-        await bus.publish("system.feedback", msg)
-        return {"recorded": True}
+        if self._has_bus_handler(bus, "system.feedback"):
+            msg = Message(
+                type=MessageType.EVENT,
+                source_node_id="mcp_server",
+                topic="system.feedback",
+                tenant_id=tenant_id,
+                payload={
+                    "message_id": args["message_id"],
+                    "rating": args["rating"],
+                    "comment": args.get("comment", ""),
+                },
+            )
+            await bus.publish("system.feedback", msg)
+            return {"recorded": True}
+
+        from hbllm.hcir.nodes import EvidenceNode
+        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+        from hbllm.hcir.types import Scope
+
+        def _commit_fb(system: Any) -> dict[str, Any]:
+            ev = EvidenceNode(
+                id=f"ev_mcp_fb_{uuid.uuid4().hex[:10]}",
+                claim_id=f"feedback:{args['message_id']}",
+                methodology="mcp_feedback",
+                confidence=0.95 if int(args["rating"]) > 0 else 0.1,
+                source_uri=f"mcp://feedback/{args['message_id']}",
+                properties={
+                    "message_id": args["message_id"],
+                    "rating": args["rating"],
+                    "comment": args.get("comment", ""),
+                },
+                scope=Scope(tenant_id=tenant_id),
+            )
+            system.workspace.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE, node_id=ev.id, node_data=ev.model_dump()
+                    )
+                ],
+                author="mcp_server",
+                metadata={"reason": "mcp_feedback"},
+                tenant_id=tenant_id,
+            )
+            return {"recorded": True, "evidence_id": ev.id}
+
+        return await self._get_registry().run_on_tenant(tenant_id, _commit_fb)
 
     async def _tool_hbllm_health(self, bus: MessageBus, args: dict[str, Any]) -> dict[str, Any]:
         """System health."""

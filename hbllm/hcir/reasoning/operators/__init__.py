@@ -58,6 +58,7 @@ from hbllm.hcir.reasoning.operators.base import (
     ResultStatus,
 )
 from hbllm.hcir.reasoning.operators.causal import CausalOperator
+from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
 from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
 from hbllm.hcir.reasoning.operators.counterfactual import CounterfactualOperator
 
@@ -76,6 +77,7 @@ from hbllm.hcir.reasoning.operators.simulation import SimulationOperator
 from hbllm.hcir.reasoning.operators.snn_reasoning import SNNReasoningOperator
 from hbllm.hcir.reasoning.operators.spatial import SpatialOperator
 from hbllm.hcir.reasoning.operators.temporal import TemporalOperator
+from hbllm.hcir.reasoning.operators.theory_discovery import MathematicalDiscoveryOperator
 
 __all__ = [
     # Core types
@@ -111,4 +113,8 @@ __all__ = [
     "SNNReasoningOperator",
     # Embodiment
     "EmbodiedCausalOperator",
+    # Mathematical discovery
+    "MathematicalDiscoveryOperator",
+    # Large-scale out-of-core navigation
+    "ContextNavigatorOperator",
 ]
