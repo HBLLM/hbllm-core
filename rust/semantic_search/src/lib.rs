@@ -15,6 +15,11 @@ use std::sync::LazyLock;
 
 mod hybrid_index;
 pub use hybrid_index::NativeHybridSpanIndex;
+mod span_ops;
+pub use span_ops::{
+    compress_span_blob, decompress_span_blob, native_chunk_and_extract,
+    native_filter_matching_indices, native_scan_terms_lines,
+};
 
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 
@@ -181,6 +186,11 @@ fn hbllm_semantic_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeHybridSpanIndex>()?;
     m.add_function(wrap_pyfunction!(batch_cosine_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(content_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(compress_span_blob, m)?)?;
+    m.add_function(wrap_pyfunction!(decompress_span_blob, m)?)?;
+    m.add_function(wrap_pyfunction!(native_chunk_and_extract, m)?)?;
+    m.add_function(wrap_pyfunction!(native_filter_matching_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(native_scan_terms_lines, m)?)?;
     Ok(())
 }
 

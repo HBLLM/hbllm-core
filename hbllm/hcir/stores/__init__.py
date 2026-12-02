@@ -362,8 +362,11 @@ from hbllm.hcir.stores.span_store import (
     ISpanStore,
     SQLiteSpanStore,
     VerbatimSpan,
+    has_native_span_ops,
     ingest_stream,
     ingest_text,
+    parallel_filter_matching_indices,
+    parallel_scan_terms_lines,
 )
 
 __all__ = [
@@ -383,6 +386,9 @@ __all__ = [
     "SQLiteSpanStore",
     "SpanSearchHit",
     "VerbatimSpan",
+    "has_native_span_ops",
     "ingest_stream",
     "ingest_text",
+    "parallel_filter_matching_indices",
+    "parallel_scan_terms_lines",
 ]

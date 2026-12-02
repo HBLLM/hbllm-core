@@ -463,3 +463,90 @@ class TestRustPythonHybridParity:
             assert removed_doc == 1
             assert idx.span_count("t1") == 1
         _assert_parity("t1", "arrow_operator")
+
+
+class TestNativeSpanOpsAndCompressionParity:
+    def test_rust_and_python_chunking_parity_batch_reads_and_compression(
+        self, tmp_path: Path
+    ) -> None:
+        from hbllm.hcir.stores import (
+            has_native_span_ops,
+            parallel_filter_matching_indices,
+            parallel_scan_terms_lines,
+        )
+
+        sample = (
+            "# Header One\n"
+            "def compute_metric(x):\n"
+            "    # Unicode check αβγδε 🚀\n"
+            "    return x * 2\n\n"
+            + ("Repeated provenance telemetry payload line.\n" * 60)
+            + "\n## Subsection Two\nclass LedgerEngine:\n    pass\n"
+        ).encode("utf-8")
+
+        rust_store = SQLiteSpanStore(tmp_path / "rust_spans.db", compress_blobs=True)
+        py_store = SQLiteSpanStore(tmp_path / "py_spans.db", compress_blobs=False)
+        try:
+            m_rust = ingest_text(
+                rust_store,
+                sample,
+                tenant_id="t_par",
+                doc_id="par_doc",
+                target_span_bytes=768,
+                min_span_bytes=256,
+                overlap_bytes=96,
+                use_native=True,
+            )
+            m_py = ingest_text(
+                py_store,
+                sample,
+                tenant_id="t_par",
+                doc_id="par_doc",
+                target_span_bytes=768,
+                min_span_bytes=256,
+                overlap_bytes=96,
+                use_native=False,
+            )
+
+            assert has_native_span_ops() is True
+            assert m_rust.span_count == m_py.span_count
+            assert m_rust.total_bytes == m_py.total_bytes == len(sample)
+            assert m_rust.content_hash == m_py.content_hash
+
+            sp_rust = rust_store.list_document_spans("t_par", "par_doc")
+            sp_py = py_store.list_document_spans("t_par", "par_doc")
+            assert [
+                (s.byte_start, s.byte_end, s.context_byte_start, s.content_hash, s.section_path)
+                for s in sp_rust
+            ] == [
+                (s.byte_start, s.byte_end, s.context_byte_start, s.content_hash, s.section_path)
+                for s in sp_py
+            ]
+
+            # Exact lossless reconstruction despite HBZ1 compression on disk
+            assert rust_store.reconstruct_bytes("t_par", "par_doc") == sample
+            assert py_store.reconstruct_bytes("t_par", "par_doc") == sample
+
+            # Verify batch reads return exact decoded texts cleanly
+            sids = [s.span_id for s in sp_rust]
+            batch_texts = rust_store.read_spans_text_batch("t_par", sids, include_overlap=False)
+            assert len(batch_texts) == len(sids)
+            assert "LedgerEngine" in batch_texts[sids[-1]]
+
+            # Verify compressed DB stores smaller raw BLOBs when repetitive text compresses cleanly
+            compressed_size = (tmp_path / "rust_spans.db").stat().st_size
+            uncompressed_size = (tmp_path / "py_spans.db").stat().st_size
+            assert compressed_size <= uncompressed_size
+
+            # Verify Rayon regex filter and term line scanner parity
+            texts_list = [batch_texts[sid] for sid in sids]
+            matched_idx = parallel_filter_matching_indices(texts_list, r"LedgerEngine")
+            assert matched_idx == [len(sids) - 1]
+            term_hits = parallel_scan_terms_lines(
+                [(sp.span_id, sp.ordinal, batch_texts[sp.span_id]) for sp in sp_rust],
+                ["provenance", "telemetry"],
+            )
+            assert len(term_hits) >= 30
+        finally:
+            rust_store.close()
+            py_store.close()

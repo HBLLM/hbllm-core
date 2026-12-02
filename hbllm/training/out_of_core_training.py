@@ -204,17 +204,15 @@ class OutOfCoreTrainingCorpus:
         *,
         include_overlap: bool = False,
     ) -> list[str]:
-        """Materialize ONLY a bounded batch of spans from ``ISpanStore`` on demand."""
-        out: list[str] = []
-        for _doc_id, span_id in refs:
-            txt = self.span_store.read_span_text(
-                self.tenant_id,
-                span_id,
-                include_overlap=include_overlap,
-            )
-            if txt:
-                out.append(txt)
-        return out
+        """Materialize ONLY a bounded batch of spans from ``ISpanStore`` via single batch SQL."""
+        if not refs:
+            return []
+        text_map = self.span_store.read_spans_text_batch(
+            self.tenant_id,
+            [span_id for _doc_id, span_id in refs],
+            include_overlap=include_overlap,
+        )
+        return [text_map[span_id] for _doc_id, span_id in refs if text_map.get(span_id)]
 
     def iter_span_texts(
         self, *, batch_size: int = 16

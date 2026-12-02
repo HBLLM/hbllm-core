@@ -22,6 +22,8 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -40,6 +42,88 @@ try:
     from hbllm_hcir_graph import blake3_hash as _rust_blake3_hash  # type: ignore[import-not-found]
 except ImportError:
     _rust_blake3_hash = None
+
+try:
+    from hbllm_semantic_search import (  # type: ignore[import-not-found]
+        compress_span_blob as _rust_compress_blob,
+    )
+    from hbllm_semantic_search import (
+        decompress_span_blob as _rust_decompress_blob,
+    )
+    from hbllm_semantic_search import (
+        native_chunk_and_extract as _rust_chunk_and_extract,
+    )
+    from hbllm_semantic_search import (
+        native_filter_matching_indices as _rust_filter_matching_indices,
+    )
+    from hbllm_semantic_search import (
+        native_scan_terms_lines as _rust_scan_terms_lines,
+    )
+except ImportError:
+    _rust_compress_blob = None
+    _rust_decompress_blob = None
+    _rust_chunk_and_extract = None
+    _rust_filter_matching_indices = None
+    _rust_scan_terms_lines = None
+
+_COMPRESSED_MAGIC = b"HBZ1"
+
+
+def has_native_span_ops() -> bool:
+    """Return True when the Rust ``hbllm_semantic_search`` span kernels are loaded."""
+    return _rust_chunk_and_extract is not None
+
+
+def _compress_blob(payload: bytes, threshold: int = 256) -> bytes:
+    if len(payload) < threshold:
+        return payload
+    if _rust_compress_blob is not None:
+        return bytes(_rust_compress_blob(payload, threshold))
+    comp = zlib.compress(payload, level=1)
+    if len(comp) + len(_COMPRESSED_MAGIC) + 8 <= len(payload):
+        return _COMPRESSED_MAGIC + comp
+    return payload
+
+
+def _decompress_blob(payload: bytes) -> bytes:
+    if not payload.startswith(_COMPRESSED_MAGIC):
+        return payload
+    if _rust_decompress_blob is not None:
+        return bytes(_rust_decompress_blob(payload))
+    return zlib.decompress(payload[len(_COMPRESSED_MAGIC) :])
+
+
+def parallel_filter_matching_indices(texts: Sequence[str], pattern: str) -> list[int]:
+    """Filter span texts matching regex *pattern* via Rust Rayon when available."""
+    if not texts:
+        return []
+    if _rust_filter_matching_indices is not None:
+        try:
+            return [int(i) for i in _rust_filter_matching_indices(list(texts), pattern)]
+        except ValueError:
+            pass
+    rx = re.compile(pattern)
+    return [i for i, t in enumerate(texts) if rx.search(t) is not None]
+
+
+def parallel_scan_terms_lines(
+    items: Sequence[tuple[str, int, str]], terms_lower: Sequence[str]
+) -> list[tuple[str, int, str, int]]:
+    """Scan ``(span_id, ordinal, text)`` batches for lines matching all lowercase terms."""
+    if not items or not terms_lower:
+        return []
+    if _rust_scan_terms_lines is not None:
+        return [
+            (str(sid), int(ord_i), str(ln), int(lno))
+            for sid, ord_i, ln, lno in _rust_scan_terms_lines(list(items), list(terms_lower))
+        ]
+    hits: list[tuple[str, int, str, int]] = []
+    for sid, ord_i, txt in items:
+        for line_no, ln in enumerate(txt.splitlines()):
+            ln_low = ln.lower()
+            if all(t in ln_low for t in terms_lower):
+                hits.append((sid, ord_i, ln.strip(), line_no))
+    return hits
 
 
 def _digest_bytes(payload: bytes) -> str:
@@ -272,18 +356,55 @@ class ISpanStore(ABC):
         raw = self.read_span_bytes(tenant_id, span_id, include_overlap=include_overlap)
         return raw.decode("utf-8", errors=errors) if raw is not None else None
 
+    def read_spans_bytes_batch(
+        self,
+        tenant_id: str,
+        span_ids: Sequence[str],
+        *,
+        include_overlap: bool = False,
+    ) -> dict[str, bytes]:
+        """Batch-fetch span payloads by ``span_id`` (overrideable for single-query I/O)."""
+        out: dict[str, bytes] = {}
+        for sid in span_ids:
+            raw = self.read_span_bytes(tenant_id, sid, include_overlap=include_overlap)
+            if raw is not None:
+                out[sid] = raw
+        return out
+
+    def read_spans_text_batch(
+        self,
+        tenant_id: str,
+        span_ids: Sequence[str],
+        *,
+        include_overlap: bool = False,
+        errors: str = "replace",
+    ) -> dict[str, str]:
+        """Batch-decode UTF-8 span texts for a slice of ``span_id``s."""
+        raw_map = self.read_spans_bytes_batch(tenant_id, span_ids, include_overlap=include_overlap)
+        return {sid: raw.decode("utf-8", errors=errors) for sid, raw in raw_map.items()}
+
     def iter_document_canonical_bytes(
         self, tenant_id: str, doc_id: str, *, verify_hashes: bool = True
     ) -> Iterator[bytes]:
-        """Stream canonical byte slices in ordinal order without buffering full document."""
+        """Stream canonical byte slices in ordinal order via bounded SQL batches."""
         spans = self.list_document_spans(tenant_id, doc_id)
-        for sp in spans:
-            raw = self.read_span_bytes(tenant_id, sp.span_id, include_overlap=False)
-            if raw is None:
-                raise KeyError(f"Missing payload for span {sp.span_id!r} in tenant {tenant_id!r}")
-            if verify_hashes and _digest_bytes(raw) != sp.content_hash:
-                raise ValueError(f"Integrity hash mismatch on span {sp.span_id!r} (doc {doc_id!r})")
-            yield raw
+        batch_sz = 256
+        for pos in range(0, len(spans), batch_sz):
+            chunk_spans = spans[pos : pos + batch_sz]
+            raw_map = self.read_spans_bytes_batch(
+                tenant_id, [s.span_id for s in chunk_spans], include_overlap=False
+            )
+            for sp in chunk_spans:
+                raw = raw_map.get(sp.span_id)
+                if raw is None:
+                    raise KeyError(
+                        f"Missing payload for span {sp.span_id!r} in tenant {tenant_id!r}"
+                    )
+                if verify_hashes and _digest_bytes(raw) != sp.content_hash:
+                    raise ValueError(
+                        f"Integrity hash mismatch on span {sp.span_id!r} (doc {doc_id!r})"
+                    )
+                yield raw
 
     def reconstruct_bytes(
         self, tenant_id: str, doc_id: str, *, verify_hashes: bool = True
@@ -421,19 +542,30 @@ CREATE INDEX IF NOT EXISTS idx_hcir_spans_hash
 class SQLiteSpanStore(ISpanStore):
     """Persistent out-of-core SQLite span store isolated cleanly from `hcir_events`."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        *,
+        compress_blobs: bool = True,
+        compression_threshold: int = 256,
+    ) -> None:
         self._db_path = ":memory:" if str(db_path) == ":memory:" else os.fspath(db_path)
         self._lock = threading.RLock()
+        self._compress_blobs = bool(compress_blobs)
+        self._compression_threshold = max(64, int(compression_threshold))
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._persistent_conn: sqlite3.Connection | None = (
-            open_connection(":memory:", profile="semantic_memory", check_same_thread=False)
-            if self._db_path == ":memory:"
-            else None
+        conn = open_connection(
+            self._db_path,
+            profile="semantic_memory",
+            check_same_thread=False,
+            timeout=30.0,
         )
-        with self._conn() as conn:
-            conn.executescript(_CREATE_SPAN_SCHEMA)
-            conn.commit()
+        self._persistent_conn: sqlite3.Connection | None = conn
+        self._finalizer = weakref.finalize(self, conn.close)
+        with self._conn() as c:
+            c.executescript(_CREATE_SPAN_SCHEMA)
+            c.commit()
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -450,8 +582,8 @@ class SQLiteSpanStore(ISpanStore):
     def close(self) -> None:
         with self._lock:
             if self._persistent_conn is not None:
-                self._persistent_conn.close()
                 self._persistent_conn = None
+                self._finalizer()
 
     def put_document_header(self, manifest: DocumentManifest) -> None:
         with self._conn() as conn:
@@ -503,8 +635,12 @@ class SQLiteSpanStore(ISpanStore):
                 json.dumps(list(sp.section_path)),
                 json.dumps(list(sp.symbols)),
                 sp.content_ref,
-                canonical_b,
-                context_b,
+                canonical_b
+                if not self._compress_blobs
+                else _compress_blob(canonical_b, self._compression_threshold),
+                context_b
+                if not self._compress_blobs
+                else _compress_blob(context_b, self._compression_threshold),
                 sp.created_at,
             )
             for sp, canonical_b, context_b in items
@@ -581,7 +717,31 @@ class SQLiteSpanStore(ISpanStore):
                 f"SELECT {col} FROM hcir_spans WHERE tenant_id = ? AND span_id = ?",  # nosec B608
                 (tenant_id, span_id),
             ).fetchone()
-            return bytes(row[0]) if row is not None else None
+            return _decompress_blob(bytes(row[0])) if row is not None else None
+
+    def read_spans_bytes_batch(
+        self,
+        tenant_id: str,
+        span_ids: Sequence[str],
+        *,
+        include_overlap: bool = False,
+    ) -> dict[str, bytes]:
+        if not span_ids:
+            return {}
+        col = "context_bytes" if include_overlap else "canonical_bytes"
+        out: dict[str, bytes] = {}
+        chunk_sz = 450  # Respect SQLite SQLITE_MAX_VARIABLE_NUMBER cleanly
+        with self._conn() as conn:
+            for pos in range(0, len(span_ids), chunk_sz):
+                batch_ids = list(dict.fromkeys(span_ids[pos : pos + chunk_sz]))
+                placeholders = ",".join("?" for _ in batch_ids)
+                rows = conn.execute(
+                    f"SELECT span_id, {col} FROM hcir_spans WHERE tenant_id = ? AND span_id IN ({placeholders})",  # nosec B608
+                    (tenant_id, *batch_ids),
+                ).fetchall()
+                for r in rows:
+                    out[str(r[0])] = _decompress_blob(bytes(r[1]))
+        return out
 
     def list_document_spans(self, tenant_id: str, doc_id: str) -> list[VerbatimSpan]:
         with self._conn() as conn:
@@ -801,9 +961,116 @@ def ingest_text(
     commit_batch_size: int = 64,
     workspace: Any | None = None,
     hybrid_index: Any | None = None,
+    use_native: bool = True,
 ) -> DocumentManifest:
-    """Convenience wrapper streaming slices of an input str/bytes through `ingest_stream`."""
+    """Ingest bytes/text via native Rust chunking & hashing (with exact Python fallback)."""
     raw = text_or_bytes.encode("utf-8") if isinstance(text_or_bytes, str) else text_or_bytes
+    if use_native and _rust_chunk_and_extract is not None:
+        if not raw:
+            manifest = DocumentManifest(
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                span_count=0,
+                total_bytes=0,
+                total_chars=0,
+                total_tokens_est=0,
+                content_hash=_manifest_digest_from_span_hashes([]),
+                source_uri=source_uri,
+                created_at=time.time(),
+            )
+            store.put_document_header(manifest)
+            return manifest
+
+        target_b = max(256, int(target_span_bytes))
+        min_b = max(64, min(int(min_span_bytes), target_b - 64))
+        ov_b = max(0, int(overlap_bytes))
+        native_rows = _rust_chunk_and_extract(raw, target_b, min_b, ov_b, [])
+
+        span_hashes: list[str] = []
+        pending_store: list[tuple[VerbatimSpan, bytes, bytes]] = []
+        pending_tx_ops: list[TransactionOperation] = []
+        total_chars = 0
+        total_tokens_est = 0
+        created_ts = time.time()
+
+        def _flush_native() -> None:
+            if pending_store:
+                store.put_spans_batch(pending_store)
+                pending_store.clear()
+            if workspace is not None and pending_tx_ops:
+                workspace.commit_operations(
+                    list(pending_tx_ops),
+                    author="span_store_ingester",
+                    tenant_id=tenant_id,
+                )
+                pending_tx_ops.clear()
+
+        for ordinal, (bs, be, cbs, cbe, ch_len, tok_est, s_hash, sec_p, syms_p) in enumerate(
+            native_rows
+        ):
+            canonical_b = raw[bs:be]
+            context_b = raw[cbs:cbe]
+            total_chars += int(ch_len)
+            total_tokens_est += int(tok_est)
+            span_hashes.append(str(s_hash))
+            span_id = f"{doc_id}::s{ordinal:06d}"
+            ref = f"sqlite://hcir_spans/{tenant_id}/{doc_id}/{span_id}#{s_hash[:16]}"
+            sp = VerbatimSpan(
+                span_id=span_id,
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                ordinal=ordinal,
+                byte_start=int(bs),
+                byte_end=int(be),
+                context_byte_start=int(cbs),
+                context_byte_end=int(cbe),
+                char_len=int(ch_len),
+                token_estimate=int(tok_est),
+                content_hash=str(s_hash),
+                section_path=tuple(sec_p),
+                symbols=tuple(syms_p),
+                content_ref=ref,
+                created_at=created_ts,
+            )
+            pending_store.append((sp, canonical_b, context_b))
+            if workspace is not None:
+                ev = sp.to_evidence_node()
+                pending_tx_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=ev.id,
+                        node_data=ev.model_dump(),
+                    )
+                )
+            if hybrid_index is not None:
+                ctx_text = context_b.decode("utf-8", errors="replace")
+                hybrid_index.upsert_span(
+                    tenant_id=tenant_id,
+                    span_id=span_id,
+                    doc_id=doc_id,
+                    ordinal=ordinal,
+                    text=ctx_text,
+                    symbols=sp.symbols,
+                    section_path=sp.section_path,
+                )
+            if len(pending_store) >= commit_batch_size:
+                _flush_native()
+
+        _flush_native()
+        manifest = DocumentManifest(
+            tenant_id=tenant_id,
+            doc_id=doc_id,
+            span_count=len(native_rows),
+            total_bytes=len(raw),
+            total_chars=total_chars,
+            total_tokens_est=total_tokens_est,
+            content_hash=_manifest_digest_from_span_hashes(span_hashes),
+            source_uri=source_uri,
+            created_at=time.time(),
+        )
+        store.put_document_header(manifest)
+        return manifest
+
     chunk_sz = 32768
 
     def _iter_slices() -> Iterator[bytes]:
@@ -833,6 +1100,9 @@ __all__ = [
     "InMemorySpanStore",
     "SQLiteSpanStore",
     "VerbatimSpan",
+    "has_native_span_ops",
     "ingest_stream",
     "ingest_text",
+    "parallel_filter_matching_indices",
+    "parallel_scan_terms_lines",
 ]

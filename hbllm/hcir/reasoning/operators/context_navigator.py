@@ -40,7 +40,12 @@ from hbllm.hcir.reasoning.operators.base import (
     ResultStatus,
 )
 from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
-from hbllm.hcir.stores.span_store import ISpanStore, VerbatimSpan
+from hbllm.hcir.stores.span_store import (
+    ISpanStore,
+    VerbatimSpan,
+    parallel_filter_matching_indices,
+    parallel_scan_terms_lines,
+)
 
 
 def _extract_query_terms(query: str) -> list[str]:
@@ -379,8 +384,59 @@ class ContextNavigatorOperator:
                 if _over_budget():
                     budget_exhausted = True
                     break
-                for sp in part:
-                    text = store.read_span_text(tenant_id, sp.span_id, include_overlap=False) or ""
+                part_texts = store.read_spans_text_batch(
+                    tenant_id, [sp.span_id for sp in part], include_overlap=False
+                )
+                if enum_predicate is None and compiled_rx is None and terms_lower:
+                    term_hits = parallel_scan_terms_lines(
+                        [(sp.span_id, sp.ordinal, part_texts.get(sp.span_id, "")) for sp in part],
+                        terms_lower,
+                    )
+                    hits_by_span: dict[str, int] = {}
+                    for sid_h, ord_h, line_h, lno_h in term_hits:
+                        sp_meta = next((s for s in part if s.span_id == sid_h), None)
+                        sec_p = sp_meta.section_path if sp_meta else ()
+                        enumerated.append(
+                            {
+                                "span_id": sid_h,
+                                "ordinal": ord_h,
+                                "line": line_h,
+                                "line_no": lno_h,
+                                "section_path": sec_p,
+                            }
+                        )
+                        hits_by_span[sid_h] = hits_by_span.get(sid_h, 0) + 1
+                    for sp in part:
+                        c_hit = hits_by_span.get(sp.span_id, 0)
+                        if c_hit > 0:
+                            candidates.append(
+                                CandidateSpan(
+                                    span_id=sp.span_id,
+                                    tenant_id=tenant_id,
+                                    doc_id=doc_id,
+                                    ordinal=sp.ordinal,
+                                    score=float(c_hit),
+                                    section_path=sp.section_path,
+                                    retrieval_mode="global_enumeration",
+                                    reasons=(f"enum_matches:{c_hit}",),
+                                )
+                            )
+                    partitions_scanned += 1
+                    continue
+
+                if enum_predicate is None and compiled_rx is not None and enum_pattern:
+                    match_idx_set = set(
+                        parallel_filter_matching_indices(
+                            [part_texts.get(sp.span_id, "") for sp in part], enum_pattern
+                        )
+                    )
+                else:
+                    match_idx_set = set(range(len(part)))
+
+                for p_idx, sp in enumerate(part):
+                    if p_idx not in match_idx_set:
+                        continue
+                    text = part_texts.get(sp.span_id, "")
                     span_hits = 0
                     if enum_predicate is not None:
                         for rec in enum_predicate(sp, text):
@@ -403,20 +459,6 @@ class ContextNavigatorOperator:
                                 }
                             )
                             span_hits += 1
-                    elif terms_lower:
-                        for line_no, ln in enumerate(text.splitlines()):
-                            ln_low = ln.lower()
-                            if all(t in ln_low for t in terms_lower):
-                                enumerated.append(
-                                    {
-                                        "span_id": sp.span_id,
-                                        "ordinal": sp.ordinal,
-                                        "line": ln.strip(),
-                                        "line_no": line_no,
-                                        "section_path": sp.section_path,
-                                    }
-                                )
-                                span_hits += 1
                     if span_hits > 0:
                         candidates.append(
                             CandidateSpan(
@@ -445,9 +487,23 @@ class ContextNavigatorOperator:
                     budget_exhausted = True
                     break
                 part_state = _PartitionAggState()
-                for sp in part:
+                part_texts = store.read_spans_text_batch(
+                    tenant_id, [sp.span_id for sp in part], include_overlap=False
+                )
+                if agg_map_fn is None and agg_rx is not None and agg_pattern:
+                    match_idx_set = set(
+                        parallel_filter_matching_indices(
+                            [part_texts.get(sp.span_id, "") for sp in part], agg_pattern
+                        )
+                    )
+                else:
+                    match_idx_set = set(range(len(part)))
+
+                for p_idx, sp in enumerate(part):
                     part_state.spans_scanned += 1
-                    text = store.read_span_text(tenant_id, sp.span_id, include_overlap=False) or ""
+                    if p_idx not in match_idx_set:
+                        continue
+                    text = part_texts.get(sp.span_id, "")
                     span_matches = 0
                     if agg_map_fn is not None:
                         res = agg_map_fn(sp, text)
@@ -578,17 +634,22 @@ class ContextNavigatorOperator:
                                 )
                             )
 
-            compiled_rules = [(rid, re.compile(pat)) for rid, pat in audit_rules]
+            compiled_rules = [(rid, pat, re.compile(pat)) for rid, pat in audit_rules]
             for part in partitions:
                 if _over_budget():
                     budget_exhausted = True
                     break
-                for sp in part:
-                    if compiled_rules:
-                        text = (
-                            store.read_span_text(tenant_id, sp.span_id, include_overlap=False) or ""
+                if compiled_rules:
+                    part_texts = store.read_spans_text_batch(
+                        tenant_id, [sp.span_id for sp in part], include_overlap=False
+                    )
+                    for rid, pat_str, rx in compiled_rules:
+                        match_idx = parallel_filter_matching_indices(
+                            [part_texts.get(sp.span_id, "") for sp in part], pat_str
                         )
-                        for rid, rx in compiled_rules:
+                        for p_idx in match_idx:
+                            sp = part[p_idx]
+                            text = part_texts.get(sp.span_id, "")
                             for m in rx.finditer(text):
                                 audit_findings.append(
                                     {
