@@ -49,9 +49,11 @@ matches = await backend.search_across_memory_types(
 )
 ```
 
-### `SQLiteEventStore` & `LexicalOntologyStore`
+### `SQLiteEventStore`, `SQLiteSpanStore`, `HybridSpanIndex`, & `LexicalOntologyStore`
 
 - **`SQLiteEventStore`** (`hbllm.hcir.stores.sqlite_event_store`): Hash-chained event log with `append()`, `get_events()`, `compact()`, `verify_chain_integrity()`, and `max_events` bounded compaction.
+- **`SQLiteSpanStore` / `InMemorySpanStore`** (`hbllm.hcir.stores.span_store`): Multi-tenant out-of-core verbatim span store (`ingest_text()`, `ingest_stream()`, `reconstruct_bytes()`, `read_spans_bytes_batch()`, `read_spans_text_batch()`, `list_all_documents()`) featuring pooled SQLite connections, `HBZ1` zlib compression, and Rust `hbllm_semantic_search` chunking/scan parity (`has_native_span_ops()`).
+- **`HybridSpanIndex` & `HierarchicalCorpusIndex`** (`hbllm.hcir.stores.hybrid_span_index`, `hbllm.hcir.memory.hierarchical_index`): Incremental 4-signal RRF search (exact, symbol, BM25, sparse TF-IDF, optional `DenseVectorIndex`) paired with L0–L2 structural corpus maps and `NativeCrossSpanGraph` (`DEFINES`, `REFERENCES`, `DEPENDS_ON`, `CONTRADICTS`).
 - **`LexicalOntologyStore`** (`hbllm.hcir.stores.ontology_store`): SQLite lexical/taxonomic store supporting `lookup()`, `has_word()`, `is_a()`, `get_hypernyms()`, `fuzzy_lookup()`, and `stats()`.
 
 ---

@@ -72,7 +72,17 @@ hbllm bench profile
 hbllm bench local-suite
 hbllm bench sge
 hbllm bench ablation
+
+# Run 1M+ input / 500k+ output Large-Scale Out-of-Core I/O benchmark (no_llm | bounded_llm | compare)
+python -m benchmarks.large_io_1m_benchmark --tokens 1050000 --mode compare --simulated-transducer
 ```
+
+### Large-Scale Out-of-Core I/O Benchmark (`benchmarks/large_io_1m_benchmark.py`)
+
+Verifies `1M+`-token deterministic ingestion (`SQLiteSpanStore` + `HBZ1` + Rust `span_ops`), 4-channel `NativeHybridSpanIndex`, `NativeCrossSpanGraph`, `ContextNavigatorOperator` sweeps, `repo_synthesis_50k` (AST + JSON verified multi-file code/specs), and `large_output_500k_plus` (`532,896` tokens streamed with checkpoint/resume):
+
+- **Observed `no_llm` Run (`1,066,303` tokens / `704` spans, `0` LLM tokens, peak `tracemalloc = 2.59 MB`):** `multi_needle_1m` **3/3** (`p50 = 10.86 ms`), `global_enumeration_1m` **48/48** (`143.98 ms` via batched SQLite + Rust Rayon), `global_aggregation_1m` **sum=1185.0** (`181.24 ms`), `contradiction_audit_1m` **1** (`75.73 ms`), `needle_chain_1m` **5 paths** (`45.26 ms`), `repo_synthesis_50k` **14/14** (`165.90 ms`), `large_output_500k_plus` **56/56** (`773.47 ms`, `14` resumed).
+- **Comparative `bounded_llm` Run (`--mode compare --simulated-transducer`):** Enforces a `193`-token observed max prompt (well below the `16,384` hard ceiling) with `all_passed: true` across every task.
 
 ---
 

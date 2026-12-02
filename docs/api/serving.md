@@ -56,6 +56,21 @@ Health check endpoint for load balancers.
 
 ---
 
+## Large-Scale Out-of-Core I/O API (`LargeIOService`)
+
+**Module:** `hbllm.serving.large_io_service` (`LargeIOService.from_env(data_dir=...)`)
+
+Initialized automatically during FastAPI `lifespan` startup, `LargeIOService` rehydrates persisted `SQLiteSpanStore` documents across restarts into `HybridSpanIndex` + `HierarchicalCorpusIndex`, automatically routes oversized `/v1/chat/completions` payloads (`>= auto_threshold_chars` or explicit `metadata.doc_id`), and exposes four tenant-authenticated endpoints:
+
+| Endpoint | Purpose | Modes / Features |
+|---|---|---|
+| `POST /v1/large-io/ingest` | Stream text/code into P0 `SQLiteSpanStore` (`HBZ1`) + P1 `HierarchicalCorpusIndex` | Configurable `target_span_bytes`, `overlap_bytes`, deterministic zero-LLM default |
+| `POST /v1/large-io/query` | Navigate millions of tokens via `ContextNavigatorOperator` + `EvidenceBundle` | Supports all 6 `NavigatorTaskMode`s + optional `<= 16k` `BoundedLLMTransducerProvider` |
+| `POST /v1/large-io/compile` | Compile multi-unit verified artifact DAGs (`OutputCompiler`) | ContractRegistry + `ContradictionOperator` + `CompilerUnitVerifier`, local repair, streaming serialization |
+| `POST /v1/large-io/discover-math` | Run `MathematicalCorpusEngine` over ingested spans | Zero-hardcoded Peano rule synthesis, inductive proving, falsification, provenance graph commits & report |
+
+---
+
 ## MCP Server
 
 The MCP Server (`hbllm.serving.mcp_server`) exposes HBLLM as a tool provider for AI agents:

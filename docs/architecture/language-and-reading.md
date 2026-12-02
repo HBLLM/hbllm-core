@@ -91,7 +91,7 @@ To learn general world knowledge from textbooks, documentation, and multi-senten
 1. **`DiscourseSegmenter` & `ExpositoryProseProcessor` (`hbllm.hcir.language.core.discourse`):**
    - Splits multi-clause text into clean segments and runs parser-driven SVO / relational triple extraction (`ingest_prose`) on complex expository assertions.
 2. **`ReadingCurriculumIngestor` (`hbllm.hcir.language.reading_curriculum`):**
-   - Scans corpora (`ingest_directories`) using `extract_propositions_from_text(..., parser=...)` to extract taxonomic (`is_a`), causal (`causes`), dependency (`requires`), and general SVO relational `ExtractedProposition` records with polarity and modifiers.
+   - Scans local files (`ingest_directories`) or streams persisted out-of-core spans (`ingest_span_store` with hash-based `resume_hashes` checkpoints and `ContradictionOperator` cross-span audits, also available via `scripts/train_t4_reading.py --span-store`) using `extract_propositions_from_text(..., parser=...)` to extract taxonomic (`is_a`), causal (`causes`), dependency (`requires`), and general SVO relational `ExtractedProposition` records with polarity and modifiers.
    - Commits batches atomically via `commit_propositions()` into `TieredWorkspace` (`ConceptNode`, `BeliefNode`, typed `HCIREdge`s) and updates `LexicalOntologyStore`.
 3. **`OntologyBootstrapper` & `LexicalOntologyStore` (`ontology_bootstrap.py`, `hbllm.hcir.stores.ontology_store`):**
    - SQLite-backed lexical/taxonomic index supporting `lookup()`, `is_a()`, `get_hypernyms()`, `fuzzy_lookup()`, and corpus frequency tracking.

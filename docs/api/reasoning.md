@@ -1,6 +1,6 @@
 ---
 title: "API Reference — Reasoning Operators & Execution Runtime"
-description: "API reference for HBLLM's Cognitive Execution Runtime (hbllm.hcir.reasoning): ReasoningOperator protocol, 14 default operators, OperatorRegistry, FrozenGraphView, and UnifiedReasoningRuntime."
+description: "API reference for HBLLM's Cognitive Execution Runtime (hbllm.hcir.reasoning): ReasoningOperator protocol, 16 default operators (including MathematicalDiscoveryOperator & ContextNavigatorOperator), MathematicalCorpusEngine, OutputCompiler, and UnifiedReasoningRuntime."
 ---
 
 # Reasoning Operators & Execution Runtime API
@@ -28,7 +28,7 @@ The **Cognitive Execution Runtime** provides formal execution semantics and comp
 | `OperatorTrace` | `operators.base` | Complete deterministic audit trail of a multi-operator reasoning cycle |
 | `ReasoningBudget` | `operators.base` | Resource limits (wall-clock ms, node exploration caps) |
 
-### The 14 Default Reasoning Operators (`create_default_operator_registry()`)
+### The 16 Default Reasoning Operators (`create_default_operator_registry()`)
 
 | Operator Class | Module | Problem Types Handled |
 |---|---|---|
@@ -46,8 +46,10 @@ The **Cognitive Execution Runtime** provides formal execution semantics and comp
 | `ActiveInferenceOperator` | `operators.active_inference` | `PLANNING`, `PREDICTION`, `CONSTRAINT` |
 | `EmbodiedCausalOperator` | `operators.embodied_causal` | `PLANNING`, `CAUSAL`, `SPATIAL` |
 | `SNNReasoningOperator` | `operators.snn_reasoning` | `CAUSAL`, `EXPLANATION`, `DIAGNOSIS`, `PREDICTION` |
+| `MathematicalDiscoveryOperator` | `operators.theory_discovery` | `GENERALIZATION`, `EXPLANATION`, `CONTRADICTION` |
+| `ContextNavigatorOperator` | `operators.context_navigator` | `EXPLANATION`, `CONTRADICTION`, `GENERALIZATION`, `PLANNING` |
 
-> **Auxiliary Schema & Verification Engines:** `RelationalSchemaInducer` (`operators.relational_schema`), `SkillMacroChunker` (`operators.skill_chunker`), `TemporalVelocityModel` (`operators.temporal_dynamics`).
+> **Auxiliary Schema, Math & Out-of-Core Compilation Engines:** `RelationalSchemaInducer` (`operators.relational_schema`), `SkillMacroChunker` (`operators.skill_chunker`), `TemporalVelocityModel` (`operators.temporal_dynamics`), `MathematicalTheoryEngine` (`operators.theory_discovery`), `MathematicalCorpusEngine` (`hbllm.hcir.reasoning.mathematical_corpus_bridge`), `EvidenceBundleBuilder` (`hbllm.hcir.reasoning.evidence_bundle`), `OutputCompiler` & `ContractRegistry` (`hbllm.hcir.planning`).
 
 ---
 
@@ -101,7 +103,7 @@ from hbllm.hcir.reasoning.operators import (
 )
 from hbllm.hcir.reasoning.unified_runtime import RuntimeConfig, UnifiedReasoningRuntime
 
-# 1. Use default 14-operator registry or customize
+# 1. Use default 16-operator registry or customize
 registry = create_default_operator_registry()
 # Or: registry = OperatorRegistry(); registry.register(DeductionOperator()); registry.register(TemporalOperator())
 

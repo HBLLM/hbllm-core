@@ -156,9 +156,9 @@ hbllm agent
 hbllm code "Summarize module structure"
 ```
 
-### Legacy Standalone Utilities
+### Training & Curriculum Commands
 
-The following standalone CLIs remain available for legacy workflows:
-- `python -m hbllm.serving.mcp_server` — MCP stdio tool server
-- `python -m hbllm.cli.export_dpo --output ./data/dpo_pairs.jsonl` — Legacy preference pair export
-- `hbllm train` / `hbllm data` — Legacy pre-training and data pipeline entry points
+- `hbllm train --cognitive` (`hbllm/cli/train.py`): Streams raw JSONL corpora out-of-core into `SQLiteSpanStore` via `OutOfCoreTrainingCorpus` cleanly (replacing full-corpus RAM caches) and tracks span-indexed hard-example replay in `TrainingMemory`.
+- `python scripts/train_t4_reading.py --span-store checkpoints/t4_spans.db`: Streams directories through `SQLiteSpanStore` and runs resumable `ReadingCurriculumIngestor.ingest_span_store()` consolidation with `ContradictionOperator` audits.
+- `compile_verified_training_datasets()` (`hbllm.training.out_of_core_training`): Compiles `ArtifactBlueprint`s via `OutputCompiler(record_training_traces=True)` and exports verified Alpaca `sft_verified.jsonl` and `(chosen, rejected)` `dpo_repairs.jsonl` datasets.
+- `python -m hbllm.cli.export_dpo --output ./data/dpo_pairs.jsonl` / `python -m hbllm.serving.mcp_server` — Legacy preference pair export & MCP stdio tool server.
