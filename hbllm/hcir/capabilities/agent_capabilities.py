@@ -146,8 +146,8 @@ class AgentCapabilityExecutor:
                     )
                 ],
                 author="agent_capability",
+                metadata={"reason": reason},
                 tenant_id=tenant_id,
-                reason=reason,
             )
         except Exception as exc:
             logger.debug("AgentCapabilityExecutor HCIR commit skipped (%s): %s", reason, exc)

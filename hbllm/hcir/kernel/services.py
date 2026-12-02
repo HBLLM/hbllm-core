@@ -216,6 +216,9 @@ class KernelServices:
     neuromodulation: Any | None = None
     lexicon_acquisition: Any | None = None
     multi_agent_coordinator: Any | None = None
+    span_store: Any | None = None
+    hybrid_span_index: Any | None = None
+    hierarchical_corpus_index: Any | None = None
 
     # Extension point for future services
     extensions: MutableMapping[str, Any] = field(default_factory=dict)
@@ -272,6 +275,10 @@ class KernelServices:
         verification_pipeline: list[Any] | None = None,
         tiered_workspace: TieredWorkspace | None = None,
         commit_authority_registry: CommitAuthorityRegistry | None = None,
+        span_store: Any | None = None,
+        span_store_db_path: Any | None = None,
+        hybrid_span_index: Any | None = None,
+        hierarchical_corpus_index: Any | None = None,
     ) -> KernelServices:
         """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry."""
         from hbllm.hcir.capabilities.memory_capabilities import (
@@ -493,9 +500,31 @@ class KernelServices:
                 desc=f"Kernel-governed multi-agent orchestration {a_cap} capability",
                 tags=["safe", "internal", "multi_agent"],
             )
+        from hbllm.hcir.memory.hierarchical_index import HierarchicalCorpusIndex
+        from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+        from hbllm.hcir.stores.span_store import InMemorySpanStore, SQLiteSpanStore
+
+        if span_store is None:
+            span_store = (
+                SQLiteSpanStore(span_store_db_path)
+                if span_store_db_path is not None
+                else InMemorySpanStore()
+            )
+        if hybrid_span_index is None:
+            hybrid_span_index = HybridSpanIndex(use_native=True)
+        if hierarchical_corpus_index is None:
+            hierarchical_corpus_index = HierarchicalCorpusIndex(use_native_graph=True)
+
         for sys_cap, sys_exec in [
             *[
-                (c, MathCapabilityExecutor(default_capability=c, workspace=workspace))
+                (
+                    c,
+                    MathCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        span_store=span_store,
+                    ),
+                )
                 for c in MATH_CAPABILITIES
             ],
             *[(c, DefaultMotorExecutor(default_capability=c)) for c in MOTOR_CAPABILITIES],
@@ -522,4 +551,7 @@ class KernelServices:
             world_kernel=world_k,
             constitutional_verifier=verifier,
             multi_agent_coordinator=coordinator,
+            span_store=span_store,
+            hybrid_span_index=hybrid_span_index,
+            hierarchical_corpus_index=hierarchical_corpus_index,
         )

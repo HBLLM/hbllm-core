@@ -58,9 +58,9 @@ Health check endpoint for load balancers.
 
 ## Large-Scale Out-of-Core I/O API (`LargeIOService`)
 
-**Module:** `hbllm.serving.large_io_service` (`LargeIOService.from_env(data_dir=...)`)
+**Module:** `hbllm.serving.large_io_service` (`LargeIOService.from_cognitive_system(system)` / `LargeIOService.from_env(data_dir=...)`)
 
-Initialized automatically during FastAPI `lifespan` startup, `LargeIOService` rehydrates persisted `SQLiteSpanStore` documents across restarts into `HybridSpanIndex` + `HierarchicalCorpusIndex`, automatically routes oversized `/v1/chat/completions` payloads (`>= auto_threshold_chars` or explicit `metadata.doc_id`), and exposes four tenant-authenticated endpoints:
+Bound per-tenant onto each `CognitiveSystem`'s `KernelServices` (`span_store`, `hybrid_span_index`, `hierarchical_corpus_index`) via `CognitiveSystemRegistry.get_large_io_service(tenant_id)` (or `HBLLM_LARGE_IO_DB` when overridden), `LargeIOService` rehydrates persisted `SQLiteSpanStore` documents across restarts, automatically routes oversized `/v1/chat` and `/v1/chat/completions` payloads (`>= auto_threshold_chars`), and exposes four tenant-authenticated endpoints:
 
 | Endpoint | Purpose | Modes / Features |
 |---|---|---|

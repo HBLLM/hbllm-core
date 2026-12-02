@@ -52,6 +52,10 @@ class LargeIOService:
         self,
         *,
         db_path: str | Path | None = None,
+        span_store: ISpanStore | None = None,
+        hybrid_index: HybridSpanIndex | None = None,
+        hierarchical_index: HierarchicalCorpusIndex | None = None,
+        workspace: Any | None = None,
         cognition_provider: CognitionProvider | None = None,
         unit_synthesizer: UnitSynthesizer | None = None,
         candidate_extractor: CandidateClaimExtractor | None = None,
@@ -61,11 +65,22 @@ class LargeIOService:
         rehydrate_on_boot: bool = True,
     ) -> None:
         self._db_path = os.fspath(db_path) if db_path is not None else None
-        self.span_store: ISpanStore = (
-            SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
+        self._owns_span_store = span_store is None
+        if span_store is not None:
+            self.span_store = span_store
+        else:
+            self.span_store = (
+                SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
+            )
+        self.hybrid_index = hybrid_index or HybridSpanIndex(
+            use_native=True, dense_encoder=dense_encoder
         )
-        self.hybrid_index = HybridSpanIndex(use_native=True, dense_encoder=dense_encoder)
-        self.hierarchical_index = HierarchicalCorpusIndex(use_native_graph=True)
+        if hybrid_index is not None and dense_encoder is not None:
+            self.hybrid_index.attach_dense_encoder(dense_encoder)
+        self.hierarchical_index = hierarchical_index or HierarchicalCorpusIndex(
+            use_native_graph=True
+        )
+        self._workspace = workspace
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
@@ -77,8 +92,37 @@ class LargeIOService:
         self._verifiers = tuple(verifiers)
         self.auto_threshold_chars = max(1024, int(auto_threshold_chars))
         self.rehydrated_documents: int = 0
-        if rehydrate_on_boot and db_path is not None and str(db_path) != ":memory:":
+        has_persisted_store = isinstance(self.span_store, SQLiteSpanStore) and (
+            self._db_path is None or str(self._db_path) != ":memory:"
+        )
+        if rehydrate_on_boot and (
+            has_persisted_store or (db_path is not None and str(db_path) != ":memory:")
+        ):
             self.rehydrated_documents = self.rehydrate_from_store()
+
+    @classmethod
+    def from_cognitive_system(
+        cls,
+        system: Any,
+        *,
+        cognition_provider: CognitionProvider | None = None,
+        dense_encoder: DenseVectorIndex | None = None,
+        auto_threshold_chars: int | None = None,
+    ) -> LargeIOService:
+        """Bind a ``LargeIOService`` onto an existing ``CognitiveSystem``'s kernel stores."""
+        services = getattr(system, "services", None)
+        raw_thresh = os.getenv("HBLLM_LARGE_IO_THRESHOLD_CHARS", "").strip()
+        threshold = int(raw_thresh) if raw_thresh.isdigit() else (auto_threshold_chars or 32_000)
+        return cls(
+            span_store=getattr(services, "span_store", None),
+            hybrid_index=getattr(services, "hybrid_span_index", None),
+            hierarchical_index=getattr(services, "hierarchical_corpus_index", None),
+            workspace=getattr(system, "workspace", None),
+            cognition_provider=cognition_provider,
+            dense_encoder=dense_encoder,
+            auto_threshold_chars=threshold,
+            rehydrate_on_boot=True,
+        )
 
     @classmethod
     def from_env(
@@ -443,7 +487,7 @@ class LargeIOService:
             tenant_id=tenant_id,
             doc_id=doc_id,
             navigator=self.navigator,
-            workspace=workspace,
+            workspace=workspace or self._workspace,
             discover_theories=discover_theories,
             max_proofs=max_proofs,
             max_vars=max_vars,

@@ -539,7 +539,8 @@ async def lifespan(app: FastAPI) -> Any:
     if config.security.audit_enabled:
         _state["audit_log"] = AuditTrail(db_path=config.security.audit_db_path)
 
-    _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
+    if os.getenv("HBLLM_LARGE_IO_DB", "").strip():
+        _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
 
     try:
         await _boot_brain(app=app, model_size=model_size)
@@ -1597,13 +1598,12 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
     request.tenant_id = require_authenticated_tenant(api_req)
     request.user_id = getattr(api_req.state, "user_id", None) or request.tenant_id
     request.device_id = getattr(api_req.state, "device_id", None) or "unknown"
-    mode = _state.get("mode", "provider")
 
     # Explicit provider override always uses provider path
     if request.provider:
         return await _chat_via_provider(request)
 
-    lio = _get_large_io_service()
+    lio = await _get_tenant_large_io_service(request.tenant_id)
     if lio.should_route_large_io(request.text):
         lio_res = await lio.process_large_turn(
             tenant_id=request.tenant_id,
@@ -1650,11 +1650,9 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
             },
         )
 
-    # Route based on mode
-    if mode == "full" and _state.get("brain"):
+    if _state.get("brain") is not None:
         return await _chat_via_brain(request)
-    else:
-        return await _chat_via_provider(request)
+    return await _chat_via_provider(request)
 
 
 @app.post("/v1/audio/transcribe")
@@ -2665,7 +2663,26 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
-        raise HTTPException(status_code=503, detail="Brain pipeline not initialized")
+        if _state.get("provider") is not None or request.provider:
+            prov_resp = await _chat_via_provider(request)
+
+            async def _prov_stream() -> Any:
+                import json as _json
+
+                for idx, tok in enumerate(prov_resp.response_text.split(" ")):
+                    piece = tok if idx == 0 else " " + tok
+                    yield f"data: {_json.dumps({'token': piece, 'done': False})}\n\n"
+                yield f"data: {_json.dumps({'token': '', 'done': True, 'correlation_id': correlation_id, 'source_node': 'provider'})}\n\n"
+
+            return StreamingResponse(
+                _prov_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="Turn unresolved by Pure-HCIR and no external provider or brain bus configured",
+        )
 
     token_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
@@ -2784,12 +2801,43 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     session_id = str(uuid.uuid4())
     correlation_id = str(uuid.uuid4())
 
-    # ── Pure-HCIR fast path (non-streaming & streaming) ──────────────
+    # ── Large-I/O & Pure-HCIR fast path (non-streaming & streaming) ──
     last_user_msg = next(
         (m.content for m in reversed(request.messages) if m.role == "user"),
         None,
     )
     if last_user_msg:
+        lio = await _get_tenant_large_io_service(tenant_id)
+        if lio.should_route_large_io(last_user_msg) and not request.stream:
+            from fastapi.responses import JSONResponse
+
+            lio_res = await lio.process_large_turn(
+                tenant_id=tenant_id,
+                text=last_user_msg,
+                session_id=session_id,
+            )
+            lio_ans = str(lio_res["answer"])
+            return JSONResponse(
+                content={
+                    "id": f"chatcmpl-{correlation_id}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": "hbllm-large-io",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": lio_ans},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": int(lio_res.get("ingest", {}).get("total_tokens_est", 0)),
+                        "completion_tokens": len(lio_ans.split()),
+                        "total_tokens": int(lio_res["llm_tokens_used"]),
+                    },
+                },
+                headers={"X-HBLLM-Engine": "hcir-large-io"},
+            )
         hcir_hit = await _try_pure_hcir_chat(tenant_id, last_user_msg, session_id=session_id)
         if hcir_hit is not None:
             hcir_text, _ = hcir_hit
@@ -2857,7 +2905,28 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
-        raise HTTPException(status_code=503, detail="Brain pipeline not initialized")
+        provider = _state.get("provider")
+        if provider is not None and not request.stream:
+            prov_msgs = [{"role": m.role, "content": m.content} for m in request.messages]
+            prov_res = await provider.generate(prov_msgs)
+            return {
+                "id": f"chatcmpl-{correlation_id}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": request.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": prov_res.content},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": prov_res.usage,
+            }
+        raise HTTPException(
+            status_code=503,
+            detail="Turn unresolved by Pure-HCIR and no external provider or brain bus configured",
+        )
 
     if not request.stream:
         response_future: asyncio.Future[Message] = asyncio.get_event_loop().create_future()
@@ -3183,7 +3252,7 @@ async def chat_websocket(ws: WebSocket) -> None:
 
 
 def _get_large_io_service(*, data_dir: str | None = None) -> Any:
-    """Lazy singleton accessor for the P0–P4 LargeIOService."""
+    """Lazy accessor for explicit/env global `LargeIOService`."""
     from hbllm.serving.large_io_service import LargeIOService
 
     svc = _state.get("large_io_service")
@@ -3193,11 +3262,28 @@ def _get_large_io_service(*, data_dir: str | None = None) -> Any:
     return svc
 
 
+async def _get_tenant_large_io_service(tenant_id: str) -> Any:
+    """Return explicit test/env `LargeIOService` override or bind to *tenant_id*'s `CognitiveSystem`."""
+    override = _state.get("large_io_service")
+    if override is not None:
+        return override
+    override_sys = _state.get("cognitive_system")
+    if override_sys is not None:
+        from hbllm.serving.large_io_service import LargeIOService
+
+        return LargeIOService.from_cognitive_system(override_sys)
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+    registry = _state.get("cognitive_registry") or get_cognitive_registry()
+    _state.setdefault("cognitive_registry", registry)
+    return await registry.get_large_io_service(tenant_id)
+
+
 @app.post("/v1/large-io/ingest")
 async def large_io_ingest(api_req: Request, request: LargeIOIngestRequest) -> dict[str, Any]:
     """Stream large text/code corpus out-of-core into P0/P1 HCIR structures."""
     tenant_id = require_authenticated_tenant(api_req)
-    svc = _get_large_io_service()
+    svc = await _get_tenant_large_io_service(tenant_id)
     return svc.ingest_document(
         tenant_id=tenant_id,
         doc_id=request.doc_id,
@@ -3212,7 +3298,7 @@ async def large_io_ingest(api_req: Request, request: LargeIOIngestRequest) -> di
 async def large_io_query(api_req: Request, request: LargeIOQueryRequest) -> dict[str, Any]:
     """Navigate indexed large corpus via P2 ContextNavigatorOperator (+ optional bounded P4)."""
     tenant_id = require_authenticated_tenant(api_req)
-    svc = _get_large_io_service()
+    svc = await _get_tenant_large_io_service(tenant_id)
     res = await svc.query_document(
         tenant_id=tenant_id,
         doc_id=request.doc_id,
@@ -3252,7 +3338,7 @@ async def large_io_compile(api_req: Request, request: LargeIOCompileRequest) -> 
     from hbllm.serving.large_io_service import build_artifact_blueprint_from_dicts
 
     tenant_id = require_authenticated_tenant(api_req)
-    svc = _get_large_io_service()
+    svc = await _get_tenant_large_io_service(tenant_id)
     reg = ContractRegistry()
     for idx, c in enumerate(request.contracts):
         reg.register(
@@ -3298,7 +3384,7 @@ async def large_io_discover_math(
 ) -> dict[str, Any]:
     """Extract math examples/conjectures from large corpus and synthesize/prove symbolic laws."""
     tenant_id = require_authenticated_tenant(api_req)
-    svc = _get_large_io_service()
+    svc = await _get_tenant_large_io_service(tenant_id)
     return svc.discover_math_theories(
         tenant_id=tenant_id,
         doc_id=request.doc_id,
