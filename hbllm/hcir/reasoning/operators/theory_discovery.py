@@ -947,82 +947,95 @@ class MathematicalDiscoveryOperator:
         proved_theorems: list[dict[str, Any]] = []
         falsified_claims: list[dict[str, Any]] = []
 
-        # 1. Induce operators from any raw experience demonstrations supplied in problem.parameters
+        # 1. Induce operators in fixed-point passes so composite ops wait for helper ops
         raw_demos = params.get("math_examples")
         if isinstance(raw_demos, Sequence):
-            for demo in raw_demos:
-                op_name = str(demo["op_name"])
-                arity = int(demo["arity"])
-                ex_pairs = [
-                    (tuple(int(x) for x in pair[0]), int(pair[1])) for pair in demo["examples"]
-                ]
-                synth = engine.learn_operator(op_name, arity, ex_pairs)
-                if synth is None:
-                    continue
-                synthesized_ops.append(op_name)
-                skill_id = f"skill_math_{op_name}"
-                rule_dicts = [r.to_dict() for r in synth.rules]
-                stream = compile_operator_skill_stream(op_name, arity, list(engine.definitions))
-                skill_node = SkillNode(
-                    id=skill_id,
-                    skill_name=f"math.{op_name}",
-                    description=f"Experience-learned symbolic operator {op_name}/{arity}",
-                    precondition_pattern={
-                        "domain": "math_theory",
-                        "op": op_name,
-                        "arity": arity,
-                        "rewrite_rules": rule_dicts,
-                    },
-                    postcondition_pattern={"domain": "math_theory", "op": op_name, "arity": arity},
-                    bytecode_stream=stream.model_dump(),
-                    provenance=Provenance(
-                        created_by=self.operator_id,
-                        source_type="observed",
-                        reason=f"Synthesized symbolic operator {op_name}/{arity} from examples",
-                    ),
-                )
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE,
-                        node_id=skill_id,
-                        node_data=skill_node.model_dump(),
-                    )
-                )
-                created_ids.append(skill_id)
-                for rr in synth.rules:
-                    rn = LearnedRuleNode(
-                        id=f"rule_{rr.rule_id}",
-                        condition=format_term(rr.lhs),
-                        prediction=format_term(rr.rhs),
-                        confidence=1.0,
-                        domain="math_theory",
-                        precondition_pattern={"rule": rr.to_dict()},
+            pending_demos = list(raw_demos)
+            while pending_demos:
+                next_pending: list[Any] = []
+                progressed = False
+                for demo in pending_demos:
+                    op_name = str(demo["op_name"])
+                    arity = int(demo["arity"])
+                    ex_pairs = [
+                        (tuple(int(x) for x in pair[0]), int(pair[1])) for pair in demo["examples"]
+                    ]
+                    synth = engine.learn_operator(op_name, arity, ex_pairs)
+                    if synth is None:
+                        next_pending.append(demo)
+                        continue
+                    progressed = True
+                    synthesized_ops.append(op_name)
+                    skill_id = f"skill_math_{op_name}"
+                    rule_dicts = [r.to_dict() for r in synth.rules]
+                    stream = compile_operator_skill_stream(op_name, arity, list(engine.definitions))
+                    skill_node = SkillNode(
+                        id=skill_id,
+                        skill_name=f"math.{op_name}",
+                        description=f"Experience-learned symbolic operator {op_name}/{arity}",
+                        precondition_pattern={
+                            "domain": "math_theory",
+                            "op": op_name,
+                            "arity": arity,
+                            "rewrite_rules": rule_dicts,
+                        },
+                        postcondition_pattern={
+                            "domain": "math_theory",
+                            "op": op_name,
+                            "arity": arity,
+                        },
+                        bytecode_stream=stream.model_dump(),
                         provenance=Provenance(
                             created_by=self.operator_id,
                             source_type="observed",
-                            reason=f"Synthesized rewrite clause {rr.rule_id}",
+                            reason=f"Synthesized symbolic operator {op_name}/{arity} from examples",
                         ),
                     )
                     ops.append(
                         TransactionOperation(
                             op=TransactionOp.UPSERT_NODE,
-                            node_id=rn.id,
-                            node_data=rn.model_dump(),
+                            node_id=skill_id,
+                            node_data=skill_node.model_dump(),
                         )
                     )
-                    edge = HCIREdge(
-                        sources=[skill_id],
-                        targets=[rn.id],
-                        edge_type=HCIREdgeType.DERIVED_FROM,
-                    )
-                    ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge_id=edge.id,
-                            edge_data=edge.model_dump(),
+                    created_ids.append(skill_id)
+                    for rr in synth.rules:
+                        rn = LearnedRuleNode(
+                            id=f"rule_{rr.rule_id}",
+                            condition=format_term(rr.lhs),
+                            prediction=format_term(rr.rhs),
+                            confidence=1.0,
+                            domain="math_theory",
+                            precondition_pattern={"rule": rr.to_dict()},
+                            provenance=Provenance(
+                                created_by=self.operator_id,
+                                source_type="observed",
+                                reason=f"Synthesized rewrite clause {rr.rule_id}",
+                            ),
                         )
-                    )
-                    created_ids.append(rn.id)
+                        ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.UPSERT_NODE,
+                                node_id=rn.id,
+                                node_data=rn.model_dump(),
+                            )
+                        )
+                        edge = HCIREdge(
+                            sources=[skill_id],
+                            targets=[rn.id],
+                            edge_type=HCIREdgeType.DERIVED_FROM,
+                        )
+                        ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge_id=edge.id,
+                                edge_data=edge.model_dump(),
+                            )
+                        )
+                        created_ids.append(rn.id)
+                if not progressed:
+                    break
+                pending_demos = next_pending
 
         # 2. Prove or falsify explicit conjecture if provided
         explicit_conj = params.get("math_conjecture")

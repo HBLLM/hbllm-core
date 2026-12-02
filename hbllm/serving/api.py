@@ -128,6 +128,9 @@ class HealthResponse(BaseModel):
     """Server health check response."""
 
     status: str = "healthy"
+    nodes_registered: int = 0
+    bus_type: str = "in_process"
+    provider_mode: str = "full"  # 'full' (brain) or 'provider' (external LLM)
 
 
 class LargeIOIngestRequest(BaseModel):
@@ -159,9 +162,14 @@ class LargeIOCompileRequest(BaseModel):
     contracts: list[dict[str, Any]] = Field(default_factory=list)
     use_transducer: bool = False
     keep_in_memory: bool = True
-    nodes_registered: int = 0
-    bus_type: str = "in_process"
-    provider_mode: str = "full"  # 'full' (brain) or 'provider' (external LLM)
+
+
+class LargeIOMathDiscoveryRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    discover_theories: bool = True
+    max_proofs: int = 12
+    max_vars: int = 3
+    compile_report: bool = False
 
 
 class FeedbackRequest(BaseModel):
@@ -505,6 +513,8 @@ async def lifespan(app: FastAPI) -> Any:
     config = HBLLMCoreConfig.load()
     if config.security.audit_enabled:
         _state["audit_log"] = AuditTrail(db_path=config.security.audit_db_path)
+
+    _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
 
     try:
         await _boot_brain(app=app, model_size=model_size)
@@ -957,6 +967,12 @@ async def lifespan(app: FastAPI) -> Any:
         _state["tenant_manager"].close()
     if "xai" in _state:
         _state["xai"].close()
+    _lio_svc = _state.pop("large_io_service", None)
+    if _lio_svc is not None:
+        try:
+            _lio_svc.close()
+        except Exception as exc:
+            logger.warning("LargeIOService close failed: %s", exc)
     await _shutdown_brain()
 
 
@@ -3141,13 +3157,13 @@ async def chat_websocket(ws: WebSocket) -> None:
             )
 
 
-def _get_large_io_service() -> Any:
+def _get_large_io_service(*, data_dir: str | None = None) -> Any:
     """Lazy singleton accessor for the P0–P4 LargeIOService."""
     from hbllm.serving.large_io_service import LargeIOService
 
     svc = _state.get("large_io_service")
     if svc is None:
-        svc = LargeIOService()
+        svc = LargeIOService.from_env(data_dir=data_dir)
         _state["large_io_service"] = svc
     return svc
 
@@ -3249,6 +3265,23 @@ async def large_io_compile(api_req: Request, request: LargeIOCompileRequest) -> 
         "streamed_text": "".join(svc.stream_compiled(res)),
         "files": serialize_files(res, span_store=svc.span_store),
     }
+
+
+@app.post("/v1/large-io/discover-math")
+async def large_io_discover_math(
+    api_req: Request, request: LargeIOMathDiscoveryRequest
+) -> dict[str, Any]:
+    """Extract math examples/conjectures from large corpus and synthesize/prove symbolic laws."""
+    tenant_id = require_authenticated_tenant(api_req)
+    svc = _get_large_io_service()
+    return svc.discover_math_theories(
+        tenant_id=tenant_id,
+        doc_id=request.doc_id,
+        discover_theories=request.discover_theories,
+        max_proofs=request.max_proofs,
+        max_vars=request.max_vars,
+        compile_report=request.compile_report,
+    )
 
 
 def main() -> None:

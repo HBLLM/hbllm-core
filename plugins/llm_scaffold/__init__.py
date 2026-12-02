@@ -23,6 +23,7 @@ from plugins.llm_scaffold.transducer_provider import (
     BoundedEvidenceRealizer,
     BoundedLLMTransducerProvider,
     BoundedNeuralClaimExtractor,
+    attach_bounded_transducer_from_env,
 )
 
 __all__ = [
@@ -38,5 +39,6 @@ __all__ = [
     "LLMTeacherScaffold",
     "LocalHFTeacher",
     "NvidiaNIMTeacher",
+    "attach_bounded_transducer_from_env",
     "parse_teacher_json",
 ]

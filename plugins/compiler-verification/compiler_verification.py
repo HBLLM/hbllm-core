@@ -24,6 +24,8 @@ from hbllm.hcir.kernel.capability_sandboxing import (
     TrustLevel,
 )
 from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_command
+from hbllm.hcir.planning.contract_registry import ContractKind, ContractViolation
+from hbllm.hcir.planning.output_compiler import ArtifactFormat, ArtifactUnitSpec, SynthesisContext
 from hbllm.network.messages import Message, MessageType
 from hbllm.plugin.sdk import HBLLMPlugin, subscribe
 
@@ -222,3 +224,44 @@ class CompilerVerification(HBLLMPlugin):
         except Exception as e:
             logger.exception("Verification process error")
             return message.create_error(f"Verification process failed: {e}")
+
+
+class CompilerUnitVerifier:
+    """``UnitVerifier`` adapter bridging ``OutputCompiler`` (P3) to compiler & syntax verification."""
+
+    def verify(
+        self,
+        unit: ArtifactUnitSpec,
+        content: str,
+        context: SynthesisContext,
+    ) -> list[ContractViolation]:
+        violations: list[ContractViolation] = []
+        if unit.artifact_format == ArtifactFormat.PYTHON:
+            try:
+                compile(content, unit.file_path or f"{unit.unit_id}.py", "exec")
+            except SyntaxError as exc:
+                violations.append(
+                    ContractViolation(
+                        contract_id="compiler_unit_verifier:python_compile",
+                        kind=ContractKind.FORMAT,
+                        unit_id=unit.unit_id,
+                        severity="HARD",
+                        reason=f"Python compile check failed line {exc.lineno}: {exc.msg}",
+                        repair_hint="Fix Python syntax/compilation error so compile() succeeds.",
+                    )
+                )
+        elif unit.artifact_format == ArtifactFormat.JSON:
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as exc:
+                violations.append(
+                    ContractViolation(
+                        contract_id="compiler_unit_verifier:json_parse",
+                        kind=ContractKind.FORMAT,
+                        unit_id=unit.unit_id,
+                        severity="HARD",
+                        reason=f"JSON parse failed line {exc.lineno}: {exc.msg}",
+                        repair_hint="Emit syntactically valid JSON.",
+                    )
+                )
+        return violations

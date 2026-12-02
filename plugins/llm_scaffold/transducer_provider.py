@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from typing import Any
 
 from hbllm.hcir.memory.hierarchical_index import CandidateClaim
 from hbllm.hcir.planning.output_compiler import (
@@ -210,11 +211,11 @@ class BoundedLLMTransducerProvider:
         return await asyncio.to_thread(self.reason_sync, request)
 
     async def initialize(self) -> None:
-        """No-op initialization for stateless HTTP / callable transducer backend."""
+        """No-op lifecycle hook required by ``CognitionProvider`` protocol."""
         return None
 
     async def shutdown(self) -> None:
-        """No-op shutdown for stateless HTTP / callable transducer backend."""
+        """No-op lifecycle hook required by ``CognitionProvider`` protocol."""
         return None
 
 
@@ -344,7 +345,9 @@ class BoundedArtifactUnitSynthesizer:
 class BoundedEvidenceRealizer:
     """Renders verified ``EvidenceBundle`` answers in either ``no_llm`` or ``bounded_llm`` mode."""
 
-    def __init__(self, provider: CognitionProvider | None = None) -> None:
+    def __init__(
+        self, provider: CognitionProvider | BoundedLLMTransducerProvider | None = None
+    ) -> None:
         self._provider = provider
 
     def realize(self, bundle: EvidenceBundle, *, max_chars: int = 4000) -> ThoughtResult:
@@ -399,3 +402,43 @@ class BoundedEvidenceRealizer:
             tokens_used=0,
             provider_id="pure-hcir-fallback",
         )
+
+
+def attach_bounded_transducer_from_env(
+    large_io_service: Any,
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+    max_context_tokens: int | None = None,
+    transport_fn: TransportCallable | None = None,
+) -> BoundedLLMTransducerProvider | None:
+    """Attach a ``<= 16k`` transducer plugin to ``LargeIOService`` if configured or injected.
+
+    Reads ``HBLLM_TRANSDUCER_BASE_URL``, ``HBLLM_TRANSDUCER_MODEL``, and
+    ``HBLLM_TRANSDUCER_MAX_TOKENS`` (clamped to ``<= 16384``). Returns ``None`` if no
+    endpoint/model/transport is configured so core stays 100% LLM-free by default.
+    """
+    resolved_url = (base_url or os.getenv("HBLLM_TRANSDUCER_BASE_URL", "")).strip()
+    resolved_model = (model or os.getenv("HBLLM_TRANSDUCER_MODEL", "")).strip()
+    if not resolved_url and not resolved_model and transport_fn is None:
+        return None
+
+    raw_max = os.getenv("HBLLM_TRANSDUCER_MAX_TOKENS", "").strip()
+    tok_cap = (
+        max_context_tokens
+        if max_context_tokens is not None
+        else (int(raw_max) if raw_max.isdigit() else 8192)
+    )
+    tok_cap = max(256, min(tok_cap, MAX_TRANSDUCER_CONTEXT_TOKENS))
+    provider = BoundedLLMTransducerProvider(
+        base_url=resolved_url or None,
+        model=resolved_model or None,
+        max_context_tokens=tok_cap,
+        transport_fn=transport_fn,
+    )
+    large_io_service.attach_transducer(
+        cognition_provider=provider,
+        unit_synthesizer=BoundedArtifactUnitSynthesizer(provider),
+        candidate_extractor=BoundedNeuralClaimExtractor(provider),
+    )
+    return provider

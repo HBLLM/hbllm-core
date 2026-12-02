@@ -8,6 +8,7 @@ and ``bounded_llm`` mode (when an optional ``CognitionProvider`` such as
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
@@ -22,9 +23,11 @@ from hbllm.hcir.planning.output_compiler import (
     CompiledArtifactResult,
     OutputCompiler,
     UnitSynthesizer,
+    UnitVerifier,
     stream_serialize,
 )
 from hbllm.hcir.reasoning.evidence_bundle import NavigatorTaskMode
+from hbllm.hcir.reasoning.mathematical_corpus_bridge import MathematicalCorpusEngine
 from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
 from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
 from hbllm.hcir.stores.span_store import (
@@ -52,8 +55,11 @@ class LargeIOService:
         cognition_provider: CognitionProvider | None = None,
         unit_synthesizer: UnitSynthesizer | None = None,
         candidate_extractor: CandidateClaimExtractor | None = None,
+        verifiers: Sequence[UnitVerifier] = (),
         auto_threshold_chars: int = 32_000,
+        rehydrate_on_boot: bool = True,
     ) -> None:
+        self._db_path = os.fspath(db_path) if db_path is not None else None
         self.span_store: ISpanStore = (
             SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
         )
@@ -67,7 +73,68 @@ class LargeIOService:
         self._cognition_provider = cognition_provider
         self._unit_synthesizer = unit_synthesizer
         self._candidate_extractor = candidate_extractor
+        self._verifiers = tuple(verifiers)
         self.auto_threshold_chars = max(1024, int(auto_threshold_chars))
+        self.rehydrated_documents: int = 0
+        if rehydrate_on_boot and db_path is not None and str(db_path) != ":memory:":
+            self.rehydrated_documents = self.rehydrate_from_store()
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        data_dir: str | Path | None = None,
+        cognition_provider: CognitionProvider | None = None,
+        auto_threshold_chars: int | None = None,
+    ) -> LargeIOService:
+        """Instantiate ``LargeIOService`` configured via environment / server ``data_dir``."""
+        raw_db = os.getenv("HBLLM_LARGE_IO_DB", "").strip()
+        resolved_db: str | Path | None = raw_db if raw_db else None
+        if resolved_db is None and data_dir is not None:
+            resolved_db = Path(data_dir) / "large_io_spans.db"
+        raw_thresh = os.getenv("HBLLM_LARGE_IO_THRESHOLD_CHARS", "").strip()
+        threshold = int(raw_thresh) if raw_thresh.isdigit() else (auto_threshold_chars or 32_000)
+        return cls(
+            db_path=resolved_db,
+            cognition_provider=cognition_provider,
+            auto_threshold_chars=threshold,
+        )
+
+    def rehydrate_from_store(self) -> int:
+        """Rebuild in-memory hybrid & hierarchy indexes from persisted ``SQLiteSpanStore``."""
+        reloaded = 0
+        for tenant_id, doc_id in self.span_store.list_all_documents():
+            spans = self.span_store.list_document_spans(tenant_id, doc_id)
+            for sp in spans:
+                ctx_text = (
+                    self.span_store.read_span_text(tenant_id, sp.span_id, include_overlap=True)
+                    or ""
+                )
+                self.hybrid_index.upsert_span(
+                    tenant_id=tenant_id,
+                    span_id=sp.span_id,
+                    doc_id=sp.doc_id,
+                    ordinal=sp.ordinal,
+                    text=ctx_text,
+                    symbols=sp.symbols,
+                    section_path=sp.section_path,
+                )
+            self.hierarchical_index.build_from_span_store(
+                self.span_store,
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                candidate_extractor=self._candidate_extractor,
+                use_discourse_propositions=len(spans) <= 200,
+            )
+            reloaded += 1
+        return reloaded
+
+    def attach_verifiers(self, verifiers: Sequence[UnitVerifier]) -> None:
+        self._verifiers = tuple(verifiers)
+
+    def close(self) -> None:
+        if isinstance(self.span_store, SQLiteSpanStore):
+            self.span_store.close()
 
     @property
     def cognition_provider(self) -> CognitionProvider | None:
@@ -291,6 +358,7 @@ class LargeIOService:
         *,
         contract_registry: ContractRegistry | None = None,
         workspace: Any | None = None,
+        verifiers: Sequence[UnitVerifier] = (),
         use_transducer: bool = False,
         keep_in_memory: bool = True,
     ) -> CompiledArtifactResult:
@@ -300,9 +368,11 @@ class LargeIOService:
             if (use_transducer and self._unit_synthesizer is not None)
             else None
         )
+        active_verifiers = tuple(verifiers) if verifiers else self._verifiers
         compiler = OutputCompiler(
             contract_registry=contract_registry,
             synthesizer=synth,
+            verifiers=active_verifiers,
             max_workers=4,
             max_repairs_per_unit=2,
         )
@@ -322,6 +392,48 @@ class LargeIOService:
         return stream_serialize(
             result, span_store=self.span_store, serializer_format=serializer_format
         )
+
+    def discover_math_theories(
+        self,
+        *,
+        tenant_id: str,
+        doc_id: str,
+        workspace: Any | None = None,
+        discover_theories: bool = True,
+        max_proofs: int = 12,
+        max_vars: int = 3,
+        compile_report: bool = False,
+    ) -> dict[str, Any]:
+        """Sweep *doc_id* out-of-core for math examples/axioms/conjectures and synthesize/prove laws."""
+        engine = MathematicalCorpusEngine()
+        res = engine.discover_from_corpus(
+            self.span_store,
+            tenant_id=tenant_id,
+            doc_id=doc_id,
+            navigator=self.navigator,
+            workspace=workspace,
+            discover_theories=discover_theories,
+            max_proofs=max_proofs,
+            max_vars=max_vars,
+            compile_report=compile_report,
+            report_span_store=self.span_store if compile_report else None,
+        )
+        out: dict[str, Any] = {
+            "tenant_id": res.tenant_id,
+            "doc_id": res.doc_id,
+            "examples_scanned": res.examples_scanned,
+            "axioms_scanned": res.axioms_scanned,
+            "conjectures_scanned": res.conjectures_scanned,
+            "synthesized_operators": list(res.synthesized_operators),
+            "proved_theorems": list(res.proved_theorems),
+            "falsified_conjectures": list(res.falsified_conjectures),
+            "empirical_conjectures": list(res.empirical_conjectures),
+            "nodes_committed": res.nodes_committed,
+        }
+        if res.report_result is not None:
+            out["report_passed"] = res.report_result.passed
+            out["report_text"] = "".join(self.stream_compiled(res.report_result))
+        return out
 
 
 def build_artifact_blueprint_from_dicts(

@@ -256,6 +256,11 @@ class ISpanStore(ABC):
     @abstractmethod
     def delete_document(self, tenant_id: str, doc_id: str) -> int: ...
 
+    @abstractmethod
+    def list_all_documents(self) -> list[tuple[str, str]]:
+        """List all persisted ``(tenant_id, doc_id)`` pairs ordered deterministically."""
+        ...
+
     def read_span_text(
         self,
         tenant_id: str,
@@ -365,6 +370,10 @@ class InMemorySpanStore(ISpanStore):
                 self._spans.pop((tenant_id, sid), None)
             self._docs.pop((tenant_id, doc_id), None)
             return len(ids)
+
+    def list_all_documents(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return sorted(self._docs.keys())
 
 
 _CREATE_SPAN_SCHEMA = """
@@ -626,6 +635,13 @@ class SQLiteSpanStore(ISpanStore):
             )
             conn.commit()
             return int(cur.rowcount)
+
+    def list_all_documents(self) -> list[tuple[str, str]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT tenant_id, doc_id FROM hcir_documents ORDER BY tenant_id, doc_id"
+            ).fetchall()
+            return [(str(r[0]), str(r[1])) for r in rows]
 
 
 def ingest_stream(
