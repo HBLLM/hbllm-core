@@ -29,7 +29,7 @@ from hbllm.hcir.planning.output_compiler import (
 from hbllm.hcir.reasoning.evidence_bundle import NavigatorTaskMode
 from hbllm.hcir.reasoning.mathematical_corpus_bridge import MathematicalCorpusEngine
 from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
-from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+from hbllm.hcir.stores.hybrid_span_index import DenseVectorIndex, HybridSpanIndex
 from hbllm.hcir.stores.span_store import (
     InMemorySpanStore,
     ISpanStore,
@@ -56,6 +56,7 @@ class LargeIOService:
         unit_synthesizer: UnitSynthesizer | None = None,
         candidate_extractor: CandidateClaimExtractor | None = None,
         verifiers: Sequence[UnitVerifier] = (),
+        dense_encoder: DenseVectorIndex | None = None,
         auto_threshold_chars: int = 32_000,
         rehydrate_on_boot: bool = True,
     ) -> None:
@@ -63,7 +64,7 @@ class LargeIOService:
         self.span_store: ISpanStore = (
             SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
         )
-        self.hybrid_index = HybridSpanIndex(use_native=True)
+        self.hybrid_index = HybridSpanIndex(use_native=True, dense_encoder=dense_encoder)
         self.hierarchical_index = HierarchicalCorpusIndex(use_native_graph=True)
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
@@ -85,6 +86,7 @@ class LargeIOService:
         *,
         data_dir: str | Path | None = None,
         cognition_provider: CognitionProvider | None = None,
+        dense_encoder: DenseVectorIndex | None = None,
         auto_threshold_chars: int | None = None,
     ) -> LargeIOService:
         """Instantiate ``LargeIOService`` configured via environment / server ``data_dir``."""
@@ -97,6 +99,7 @@ class LargeIOService:
         return cls(
             db_path=resolved_db,
             cognition_provider=cognition_provider,
+            dense_encoder=dense_encoder,
             auto_threshold_chars=threshold,
         )
 
@@ -131,6 +134,35 @@ class LargeIOService:
 
     def attach_verifiers(self, verifiers: Sequence[UnitVerifier]) -> None:
         self._verifiers = tuple(verifiers)
+
+    def attach_dense_encoder(
+        self,
+        dense_encoder: DenseVectorIndex,
+        *,
+        reindex_existing: bool = False,
+    ) -> int:
+        """Attach an optional ``DenseVectorIndex`` plugin cleanly after boot."""
+        self.hybrid_index._dense_encoder = dense_encoder
+        if not reindex_existing:
+            return 0
+        reindexed = 0
+        for tenant_id, doc_id in self.span_store.list_all_documents():
+            for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+                ctx_text = (
+                    self.span_store.read_span_text(tenant_id, sp.span_id, include_overlap=True)
+                    or ""
+                )
+                self.hybrid_index.upsert_span(
+                    tenant_id=tenant_id,
+                    span_id=sp.span_id,
+                    doc_id=sp.doc_id,
+                    ordinal=sp.ordinal,
+                    text=ctx_text,
+                    symbols=sp.symbols,
+                    section_path=sp.section_path,
+                )
+                reindexed += 1
+        return reindexed
 
     def close(self) -> None:
         if isinstance(self.span_store, SQLiteSpanStore):

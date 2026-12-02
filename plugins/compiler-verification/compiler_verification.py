@@ -8,12 +8,17 @@ authorization, workspace path confinement, and subprocess kill-on-timeout.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import shlex
+import sys
+import tempfile
+from collections.abc import Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from hbllm.hcir.kernel.capability_sandboxing import (
     CapabilityPermissions,
@@ -226,8 +231,157 @@ class CompilerVerification(HBLLMPlugin):
             return message.create_error(f"Verification process failed: {e}")
 
 
+_T = TypeVar("_T")
+
+
+def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Execute *coro* synchronously even when invoked inside an active event loop thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 class CompilerUnitVerifier:
-    """``UnitVerifier`` adapter bridging ``OutputCompiler`` (P3) to compiler & syntax verification."""
+    """``UnitVerifier`` adapter bridging ``OutputCompiler`` (P3) to Tier-2 sandboxed compiler/test verification."""
+
+    def __init__(
+        self,
+        *,
+        enable_sandbox_checks: bool = False,
+        extra_commands: Mapping[ArtifactFormat, Sequence[str]] | None = None,
+        timeout_seconds: float = 15.0,
+        provider_id: str = "compiler_unit_verifier",
+    ) -> None:
+        self.enable_sandbox_checks = bool(enable_sandbox_checks)
+        self.extra_commands: dict[ArtifactFormat, tuple[str, ...]] = {
+            fmt: tuple(cmd) for fmt, cmd in (extra_commands or {}).items()
+        }
+        self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self.provider_id = provider_id
+        self.sandbox_runs = 0
+        self._sandbox_manager = CapabilitySandboxManager()
+        self._sandbox_manager.register_policy(
+            SandboxedCapabilityPolicy(
+                capability_name="unit_compile_verify",
+                provider_id=self.provider_id,
+                trust_level=TrustLevel.VERIFIED,
+                isolation_mode=IsolationMode.SUBPROCESS,
+                permissions=CapabilityPermissions(
+                    allow_filesystem=True,
+                    allow_network=False,
+                    allow_subprocess=True,
+                    allow_db_write=False,
+                ),
+                resource_limits=CapabilityResourceLimits(
+                    max_cpu_seconds=self.timeout_seconds,
+                    timeout_seconds=self.timeout_seconds,
+                ),
+                required_permissions={"subprocess", "filesystem"},
+            )
+        )
+
+    def _run_sandboxed_unit_commands(
+        self,
+        unit: ArtifactUnitSpec,
+        content: str,
+    ) -> list[ContractViolation]:
+        if not (
+            self._sandbox_manager.check_permission(
+                "unit_compile_verify", self.provider_id, "subprocess"
+            )
+            and self._sandbox_manager.check_permission(
+                "unit_compile_verify", self.provider_id, "filesystem"
+            )
+        ):
+            return [
+                ContractViolation(
+                    contract_id="compiler_unit_verifier:sandbox_denied",
+                    kind=ContractKind.FORMAT,
+                    unit_id=unit.unit_id,
+                    severity="HARD",
+                    reason="CapabilitySandboxManager denied sandboxed verification.",
+                    repair_hint="Ensure subprocess & filesystem policy permissions are granted.",
+                )
+            ]
+
+        ext_map = {
+            ArtifactFormat.PYTHON: ".py",
+            ArtifactFormat.JSON: ".json",
+            ArtifactFormat.MARKDOWN: ".md",
+            ArtifactFormat.HTML: ".html",
+            ArtifactFormat.TEXT: ".txt",
+        }
+        raw_name = Path(unit.file_path).name if unit.file_path else ""
+        if not raw_name or any(ch in _FORBIDDEN_SHELL_CHARS for ch in raw_name):
+            raw_name = f"{unit.unit_id}{ext_map.get(unit.artifact_format, '.txt')}"
+
+        cmds: list[tuple[str, ...]] = []
+        if unit.artifact_format == ArtifactFormat.PYTHON and self.enable_sandbox_checks:
+            cmds.append((sys.executable, "-m", "py_compile", "{filepath}"))
+        if unit.artifact_format in self.extra_commands:
+            cmds.append(self.extra_commands[unit.artifact_format])
+        if not cmds:
+            return []
+
+        violations: list[ContractViolation] = []
+        with tempfile.TemporaryDirectory(prefix="hbllm_unit_verify_") as tmp_dir:
+            tmp_root = Path(tmp_dir).resolve()
+            target_file = (tmp_root / raw_name).resolve()
+            if not target_file.is_relative_to(tmp_root):
+                return [
+                    ContractViolation(
+                        contract_id="compiler_unit_verifier:path_escape",
+                        kind=ContractKind.FORMAT,
+                        unit_id=unit.unit_id,
+                        severity="HARD",
+                        reason=f"Confined path check failed for {raw_name!r}",
+                        repair_hint="Use a safe basename within the verification directory.",
+                    )
+                ]
+            target_file.write_text(content, encoding="utf-8")
+            rel = str(target_file.relative_to(tmp_root))
+            for idx, tmpl in enumerate(cmds):
+                argv = [
+                    rel if tok == "{filepath}" else tok.replace("{filepath}", rel) for tok in tmpl
+                ]
+                self.sandbox_runs += 1
+                try:
+                    sb = _run_coro_sync(
+                        run_sandboxed_command(
+                            argv,
+                            cwd=tmp_root,
+                            timeout=self.timeout_seconds,
+                            allow_network=False,
+                        )
+                    )
+                except FileNotFoundError as exc:
+                    violations.append(
+                        ContractViolation(
+                            contract_id=f"compiler_unit_verifier:tool_missing:{idx}",
+                            kind=ContractKind.FORMAT,
+                            unit_id=unit.unit_id,
+                            severity="SOFT",
+                            reason=f"Optional external verifier executable missing: {exc}",
+                            repair_hint="Install configured linter/test tool or omit extra command.",
+                        )
+                    )
+                    continue
+                if sb.timed_out or not sb.success:
+                    diag = (sb.stderr or sb.stdout or f"exit_code={sb.exit_code}")[:400]
+                    violations.append(
+                        ContractViolation(
+                            contract_id=f"compiler_unit_verifier:sandbox_exec:{idx}",
+                            kind=ContractKind.FORMAT,
+                            unit_id=unit.unit_id,
+                            severity="HARD",
+                            reason=f"Sandboxed verification failed ({' '.join(argv)}): {diag}",
+                            repair_hint=f"Fix errors reported by '{argv[0]}': {diag}",
+                        )
+                    )
+        return violations
 
     def verify(
         self,
@@ -264,4 +418,9 @@ class CompilerUnitVerifier:
                         repair_hint="Emit syntactically valid JSON.",
                     )
                 )
+
+        if (self.enable_sandbox_checks or unit.artifact_format in self.extra_commands) and not any(
+            v.severity == "HARD" for v in violations
+        ):
+            violations.extend(self._run_sandboxed_unit_commands(unit, content))
         return violations

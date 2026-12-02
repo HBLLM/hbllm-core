@@ -6,6 +6,10 @@ until Pure-HCIR autonomy reaches the retirement threshold (>= 98%).
 
 from __future__ import annotations
 
+from plugins.llm_scaffold.dense_vector_plugin import (
+    OpenAICompatibleDenseVectorIndex,
+    attach_dense_vector_index_from_env,
+)
 from plugins.llm_scaffold.local_teacher import LocalHFTeacher, parse_teacher_json
 from plugins.llm_scaffold.nvidia_teacher import (
     DEFAULT_NVIDIA_BASE_URL,
@@ -39,6 +43,8 @@ __all__ = [
     "LLMTeacherScaffold",
     "LocalHFTeacher",
     "NvidiaNIMTeacher",
+    "OpenAICompatibleDenseVectorIndex",
     "attach_bounded_transducer_from_env",
+    "attach_dense_vector_index_from_env",
     "parse_teacher_json",
 ]

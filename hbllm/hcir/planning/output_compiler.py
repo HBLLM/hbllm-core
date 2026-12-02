@@ -24,7 +24,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
-from hbllm.hcir.graph import ConceptNode, GoalNode, HCIREdge, HCIREdgeType
+from hbllm.hcir.graph import (
+    BeliefNode,
+    ConceptNode,
+    GoalNode,
+    HCIREdge,
+    HCIREdgeType,
+    HCIRNode,
+)
 from hbllm.hcir.nodes import GoalLifecycle
 from hbllm.hcir.planning.contract_registry import (
     ContractKind,
@@ -32,6 +39,13 @@ from hbllm.hcir.planning.contract_registry import (
     ContractViolation,
 )
 from hbllm.hcir.reasoning.evidence_bundle import EvidenceBundle
+from hbllm.hcir.reasoning.operators.base import (
+    CognitiveContext,
+    FrozenGraphView,
+    ProblemType,
+    ReasoningProblem,
+)
+from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
 from hbllm.hcir.stores.span_store import ISpanStore, ingest_text
 from hbllm.hcir.tier_types import WorkspaceTier
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
@@ -458,7 +472,172 @@ class DeterministicArtifactSynthesizer:
                     prefix = "# " if fmt == ArtifactFormat.PYTHON else ""
                     while len(repaired) < req_chars:
                         repaired += f"{prefix}Invariant padding satisfied for {unit.unit_id}.\n"
+            elif v.kind == ContractKind.CLAIM:
+                m_c = re.search(
+                    r"conflicting assertion '([^']+)' with verified unit '([^']+)' claim '([^']+)'",
+                    v.repair_hint,
+                )
+                if m_c:
+                    bad_claim, other_uid, canon_claim = m_c.group(1), m_c.group(2), m_c.group(3)
+                    # Do not silently overwrite an explicit required_claims spec conflict
+                    if any(bad_claim.lower() in rc.lower() for rc in unit.required_claims):
+                        continue
+                    lines_rep: list[str] = []
+                    replaced = False
+                    for line in repaired.splitlines():
+                        cleaned_l = line.strip().lstrip("#-*> ").strip()
+                        if bad_claim.lower() in cleaned_l.lower() and not replaced:
+                            if fmt == ArtifactFormat.PYTHON:
+                                lines_rep.append(f"# Reconciled with [{other_uid}]: {canon_claim}")
+                            else:
+                                lines_rep.append(f"- Reconciled with [{other_uid}]: {canon_claim}")
+                            replaced = True
+                        else:
+                            lines_rep.append(line)
+                    repaired = "\n".join(lines_rep) + ("\n" if repaired.endswith("\n") else "")
         return repaired
+
+
+def _extract_assertion_lines(content: str, *, max_claims: int = 24) -> tuple[str, ...]:
+    """Extract concise non-boilerplate propositional assertion lines from generated content."""
+    claims: list[str] = []
+    seen: set[str] = set()
+    for raw_line in content.splitlines():
+        s = raw_line.strip().lstrip("-*># ").strip()
+        if len(s) < 8 or len(s) > 220:
+            continue
+        lower = s.lower()
+        if (
+            lower.startswith("specification trace [")
+            or lower.startswith("invariant padding satisfied")
+            or lower.startswith("upstream dependency `")
+            or lower.startswith("upstream [")
+            or lower.startswith("reconciled with [")
+            or lower.startswith("from __future__")
+            or lower.startswith("def ")
+            or lower.startswith("class ")
+        ):
+            continue
+        if not any(
+            kw in f" {lower} "
+            for kw in (
+                " is ",
+                " are ",
+                " must ",
+                " shall ",
+                " should ",
+                " can ",
+                " cannot ",
+                " enabled",
+                " disabled",
+                " allowed",
+                " forbidden",
+                " required",
+                " optional",
+                " true",
+                " false",
+                " valid",
+                " invalid",
+            )
+        ):
+            continue
+        if lower not in seen:
+            seen.add(lower)
+            claims.append(s)
+            if len(claims) >= max_claims:
+                break
+    return tuple(claims)
+
+
+def _check_contradiction_operator(
+    *,
+    unit_id: str,
+    candidate_claims: Sequence[str],
+    verified_claims_by_unit: Mapping[str, Sequence[str]],
+    tenant_id: str,
+    operator: ContradictionOperator,
+) -> tuple[list[ContractViolation], list[TransactionOperation]]:
+    """Run ``ContradictionOperator`` over an immutable view of prior verified + candidate beliefs."""
+    if not candidate_claims or not verified_claims_by_unit:
+        return [], []
+
+    nodes_map: dict[str, HCIRNode] = {}
+    node_meta: dict[str, tuple[str, str]] = {}
+    cand_ids: set[str] = set()
+
+    for idx, clm in enumerate(candidate_claims):
+        nid = f"cand::{unit_id}::{idx}"
+        cand_ids.add(nid)
+        node_meta[nid] = (unit_id, clm)
+        nodes_map[nid] = BeliefNode(
+            id=nid,
+            claim=clm,
+            epistemic_confidence=0.85,
+            belief_type="assertion",
+            scope=Scope(tenant_id=tenant_id),
+        )
+
+    for prior_uid, claims in verified_claims_by_unit.items():
+        if prior_uid == unit_id:
+            continue
+        for idx, clm in enumerate(claims):
+            nid = f"prior::{prior_uid}::{idx}"
+            node_meta[nid] = (prior_uid, clm)
+            nodes_map[nid] = BeliefNode(
+                id=nid,
+                claim=clm,
+                epistemic_confidence=0.95,
+                belief_type="assertion",
+                scope=Scope(tenant_id=tenant_id),
+            )
+
+    view = FrozenGraphView(nodes=nodes_map, edges={})
+    problem = ReasoningProblem(
+        problem_type=ProblemType.CONTRADICTION,
+        description=f"Cross-unit contradiction audit for {unit_id}",
+    )
+    res = operator.execute(
+        problem,
+        CognitiveContext(
+            graph_view=view,
+            problem=problem,
+            scope=Scope(tenant_id=tenant_id),
+        ),
+    )
+    violations: list[ContractViolation] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for chain in res.provenance_chains:
+        if len(chain.evidence_node_ids) < 2:
+            continue
+        na = str(chain.evidence_node_ids[0])
+        nb = str(chain.evidence_node_ids[1])
+        if (na in cand_ids) == (nb in cand_ids):
+            continue
+        cand_nid = na if na in cand_ids else nb
+        prior_nid = nb if cand_nid == na else na
+        prior_uid, prior_clm = node_meta.get(prior_nid, ("prior", prior_nid))
+        _, cand_clm = node_meta.get(cand_nid, (unit_id, cand_nid))
+        key = (cand_clm.lower(), prior_clm.lower())
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        violations.append(
+            ContractViolation(
+                contract_id=f"contradiction_op::{unit_id}::{prior_uid}",
+                kind=ContractKind.CLAIM,
+                unit_id=unit_id,
+                severity="HARD",
+                reason=(
+                    f"ContradictionOperator flagged conflict with verified unit {prior_uid!r}: "
+                    f"{chain.conclusion}"
+                ),
+                repair_hint=(
+                    f"Remove or reconcile conflicting assertion '{cand_clm}' "
+                    f"with verified unit '{prior_uid}' claim '{prior_clm}'."
+                ),
+            )
+        )
+    return violations, list(res.proposed_transitions)
 
 
 def compute_waves(blueprint: ArtifactBlueprint) -> tuple[tuple[ArtifactUnitSpec, ...], ...]:
@@ -519,12 +698,15 @@ class OutputCompiler:
         verifiers: Sequence[UnitVerifier] = (),
         max_workers: int = 4,
         max_repairs_per_unit: int = 2,
+        enable_contradiction_check: bool = True,
     ) -> None:
         self._contracts = contract_registry or ContractRegistry()
         self._synthesizer: UnitSynthesizer = synthesizer or DeterministicArtifactSynthesizer()
         self._verifiers = tuple(verifiers)
         self._max_workers = max(1, int(max_workers))
         self._max_repairs = max(0, int(max_repairs_per_unit))
+        self._enable_contradiction_check = bool(enable_contradiction_check)
+        self._contradiction_op = ContradictionOperator() if enable_contradiction_check else None
 
     @property
     def contract_registry(self) -> ContractRegistry:
@@ -585,6 +767,7 @@ class OutputCompiler:
             )
 
         compiled_units: dict[str, CompiledArtifactUnit] = {}
+        verified_unit_claims: dict[str, tuple[str, ...]] = {}
         resumed_count = 0
         total_repairs = 0
 
@@ -659,6 +842,7 @@ class OutputCompiler:
             max_attempts = 1 + self._max_repairs
             final_ver = None
             unit_passed = False
+            last_contradiction_v: list[ContractViolation] = []
 
             while attempts < max_attempts:
                 attempts += 1
@@ -670,6 +854,12 @@ class OutputCompiler:
                 )
                 content = self._synthesizer.synthesize(ctx)
 
+                cand_assertions = (
+                    _extract_assertion_lines(content)
+                    if self._enable_contradiction_check and self._contradiction_op is not None
+                    else ()
+                )
+
                 with tx_lock:
                     ver = self._contracts.validate_unit(
                         tenant_id=blueprint.tenant_id,
@@ -678,7 +868,26 @@ class OutputCompiler:
                         artifact_format=spec.artifact_format.value,
                         dependency_unit_ids=spec.dependencies,
                     )
+                    prior_claims_snapshot = dict(verified_unit_claims)
+
                 extra_v: list[ContractViolation] = list(ver.violations)
+                contradiction_v: list[ContractViolation] = []
+                if (
+                    self._enable_contradiction_check
+                    and self._contradiction_op is not None
+                    and cand_assertions
+                    and prior_claims_snapshot
+                ):
+                    contradiction_v, _ = _check_contradiction_operator(
+                        unit_id=spec.unit_id,
+                        candidate_claims=cand_assertions,
+                        verified_claims_by_unit=prior_claims_snapshot,
+                        tenant_id=blueprint.tenant_id,
+                        operator=self._contradiction_op,
+                    )
+                    extra_v.extend(contradiction_v)
+                last_contradiction_v = contradiction_v
+
                 for hook in self._verifiers:
                     extra_v.extend(hook.verify(spec, content, ctx))
                 hard_extra = [v for v in extra_v if v.severity == "HARD"]
@@ -690,6 +899,8 @@ class OutputCompiler:
                     unit_passed = True
                     with tx_lock:
                         self._contracts.record_verified_unit(blueprint.tenant_id, spec.unit_id, ver)
+                        if cand_assertions:
+                            verified_unit_claims[spec.unit_id] = cand_assertions
                     break
 
                 prior_v = tuple(extra_v)
@@ -704,16 +915,17 @@ class OutputCompiler:
             span_doc_id = ""
             if span_store is not None:
                 span_doc_id = f"{blueprint.doc_id}::art::{spec.unit_id}"
-                ingest_text(
-                    span_store,
-                    raw_b,
-                    tenant_id=blueprint.tenant_id,
-                    doc_id=span_doc_id,
-                    target_span_bytes=6144,
-                    min_span_bytes=2048,
-                    overlap_bytes=0,
-                    commit_batch_size=32,
-                )
+                with tx_lock:
+                    ingest_text(
+                        span_store,
+                        raw_b,
+                        tenant_id=blueprint.tenant_id,
+                        doc_id=span_doc_id,
+                        target_span_bytes=6144,
+                        min_span_bytes=2048,
+                        overlap_bytes=0,
+                        commit_batch_size=32,
+                    )
 
             cunit = CompiledArtifactUnit(
                 unit_id=spec.unit_id,
@@ -782,6 +994,28 @@ class OutputCompiler:
                                     ).model_dump(),
                                 )
                             )
+                    if not unit_passed and last_contradiction_v:
+                        for cv in last_contradiction_v:
+                            other_uid = cv.contract_id.rsplit("::", 1)[-1]
+                            other_nid = f"art::{blueprint.blueprint_id}::{other_uid}"
+                            if target_ws.get_node(other_nid) is not None:
+                                ops.append(
+                                    TransactionOperation(
+                                        op=TransactionOp.UPSERT_EDGE,
+                                        edge_data=HCIREdge(
+                                            id=f"e::contra::{art_node.id}::{other_nid}",
+                                            edge_type=HCIREdgeType.CONTRADICTS,
+                                            sources=[art_node.id],
+                                            targets=[other_nid],
+                                            weight=1.0,
+                                            provenance=Provenance(
+                                                created_by="contradiction_operator",
+                                                source_type="inferred",
+                                                reason=cv.reason[:300],
+                                            ),
+                                        ).model_dump(),
+                                    )
+                                )
                     target_ws.commit_operations(
                         ops,
                         author="output_compiler",
