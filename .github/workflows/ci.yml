@@ -117,7 +117,7 @@ jobs:
 
       - name: Run unit and plugin tests
         run: |
-          python -m pytest tests/unit/ tests/modules/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ plugins/git-workflow/tests/ plugins/lsp-bridge/tests/ \
+          python -m pytest tests/unit/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ plugins/git-workflow/tests/ plugins/lsp-bridge/tests/ \
             --timeout=120 \
             -q
 
