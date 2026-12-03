@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from hbllm.hcir.language.core.semantic_frame import FrameType
@@ -15,6 +16,31 @@ if TYPE_CHECKING:
     from hbllm.hcir.workspace_tiers import TieredWorkspace
 
 logger = logging.getLogger("hbllm.runtime.dialogue")
+
+_QUESTION_STOPWORDS = frozenset(
+    "what when where which who whom whose why how is are was were be been being "
+    "do does did can could will would should may might have has had "
+    "the a an of to in on for with at by from as and or all its it this that "
+    "tell me about explain summarize happen happens happened".split()
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_QUESTION_PREFIXES = (
+    "what ",
+    "how ",
+    "why ",
+    "who ",
+    "where ",
+    "when ",
+    "which ",
+    "tell me about ",
+    "explain ",
+    "summarize ",
+)
+
+
+def _is_natural_question(text: str) -> bool:
+    stripped = text.strip().lower()
+    return stripped.endswith("?") or stripped.startswith(_QUESTION_PREFIXES)
 
 
 def _format_capability_result(receipt: Any) -> str:
@@ -126,6 +152,112 @@ class DialogueService:
                         ex._explainer = None
         self.services.ontology_store = store
 
+    def _answer_from_span_store(
+        self,
+        query_text: str,
+        *,
+        target_subject: str | None = None,
+    ) -> tuple[str, int] | None:
+        """Retrieve grounded sentence excerpts from out-of-core spans for natural questions."""
+        span_store = getattr(self.services, "span_store", None)
+        hybrid_index = getattr(self.services, "hybrid_span_index", None)
+        if span_store is None or hybrid_index is None:
+            return None
+
+        tenant_id = getattr(self.config, "tenant_id", None) or "default"
+        if hybrid_index.span_count(tenant_id) == 0:
+            loaded = 0
+            for tid, did in span_store.list_all_documents():
+                if tid != tenant_id:
+                    continue
+                for sp in span_store.list_document_spans(tid, did):
+                    txt = span_store.read_span_text(tid, sp.span_id, include_overlap=False) or ""
+                    if not txt.strip():
+                        continue
+                    hybrid_index.upsert_span(
+                        tenant_id=tid,
+                        span_id=sp.span_id,
+                        doc_id=sp.doc_id,
+                        ordinal=sp.ordinal,
+                        text=txt,
+                        symbols=sp.symbols,
+                        section_path=sp.section_path,
+                    )
+                    loaded += 1
+                    if loaded >= 2000:
+                        break
+                if loaded >= 2000:
+                    break
+            if loaded == 0:
+                return None
+
+        raw_tokens = re.findall(r"[a-zA-Z0-9_-]{2,}", query_text.lower())
+        kw_tokens = [tok for tok in raw_tokens if tok not in _QUESTION_STOPWORDS]
+        kw_query = " ".join(kw_tokens) if kw_tokens else query_text.strip()
+        proper_nouns = {
+            tok.lower()
+            for idx, tok in enumerate(re.findall(r"[A-Za-z][a-zA-Z0-9_-]{1,}", query_text))
+            if idx > 0 and tok[0].isupper() and tok.lower() not in _QUESTION_STOPWORDS
+        }
+
+        candidates: list[str] = []
+        if kw_query:
+            candidates.append(kw_query)
+        if target_subject and target_subject.strip() and target_subject.strip() not in candidates:
+            candidates.append(target_subject.strip())
+        if query_text.strip() not in candidates:
+            candidates.append(query_text.strip())
+
+        hits: list[Any] = []
+        for search_q in candidates:
+            hits = hybrid_index.query(tenant_id=tenant_id, query_text=search_q, top_k=8)
+            if hits:
+                break
+        if not hits:
+            return None
+
+        kw_set = set(kw_tokens or raw_tokens)
+        ranked_spans: list[tuple[int, float, Any, str]] = []
+        for hit in hits:
+            span_txt = (
+                span_store.read_span_text(tenant_id, hit.span_id, include_overlap=False) or ""
+            )
+            if not span_txt.strip():
+                continue
+            span_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", span_txt.lower()))
+            distinct_kw = len(kw_set & span_words)
+            proper_bonus = 2 * len(proper_nouns & span_words)
+            ranked_spans.append(
+                (distinct_kw + proper_bonus, float(getattr(hit, "score", 0.0)), hit, span_txt)
+            )
+        ranked_spans.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        excerpts: list[str] = []
+        seen_sentences: set[str] = set()
+        for _rank, _score, hit, span_txt in ranked_spans[:2]:
+            scored_sents: list[tuple[int, int, str]] = []
+            for idx, sent in enumerate(_SENTENCE_SPLIT_RE.split(span_txt)):
+                cleaned = re.sub(r"\s+", " ", sent).strip()
+                if len(cleaned) < 20:
+                    continue
+                sent_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", cleaned.lower()))
+                overlap = len(kw_set & sent_words) + 2 * len(proper_nouns & sent_words)
+                scored_sents.append((overlap, -idx, cleaned))
+            scored_sents.sort(reverse=True)
+            chosen = (
+                [s for _, _, s in scored_sents[:2]] if scored_sents else [span_txt[:240].strip()]
+            )
+            for sent in chosen:
+                if sent in seen_sentences:
+                    continue
+                seen_sentences.add(sent)
+                snippet = sent if len(sent) <= 280 else sent[:277].rstrip() + "..."
+                excerpts.append(f"- {snippet} [Source: {hit.doc_id} ({hit.span_id})]")
+
+        if not excerpts:
+            return None
+        return "Based on ingested knowledge:\n" + "\n".join(excerpts), len(hits)
+
     def execute_language_turn(self, turn: Any, lang_rt: Any, speaker: str) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
         if not turn.is_success:
@@ -231,6 +363,35 @@ class DialogueService:
                 turn.response_text = f"Command dispatch error: {exc}"
                 turn.is_success = False
 
+        response_low = (getattr(turn, "response_text", None) or "").lower()
+        target_pred = str(getattr(turn.epistemic_state, "target_predicate", "") or "")
+        is_knowledge_turn = (
+            turn.semantic_frame.frame_type == FrameType.QUERY
+            or target_pred.startswith("knowledge.")
+        )
+        query_unknown = (
+            turn.epistemic_state is not None and not turn.epistemic_state.is_known
+        ) or ("do not have recorded" in response_low or "no recorded knowledge" in response_low)
+        if turn.is_success and is_knowledge_turn and query_unknown:
+            subj = turn.epistemic_state.target_subject if turn.epistemic_state is not None else None
+            grounded = self._answer_from_span_store(turn.raw_input, target_subject=subj)
+            if grounded is not None:
+                from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+
+                grounded_text, hit_count = grounded
+                turn.response_text = grounded_text
+                if turn.epistemic_state is None:
+                    turn.epistemic_state = CognitiveEpistemicState(
+                        target_predicate="span_retrieval",
+                        target_subject=turn.raw_input.strip(),
+                    )
+                turn.epistemic_state.is_known = True
+                turn.epistemic_state.confidence = 0.80
+                turn.epistemic_state.uncertainty = 0.20
+                turn.epistemic_state.support_count = max(1, hit_count)
+                turn.epistemic_state.raw_belief_value = grounded_text
+                turn.epistemic_state.provenance = "out_of_core_span_store"
+
         return turn
 
     def process_dialogue(
@@ -303,6 +464,34 @@ class DialogueService:
 
         if len(segments) <= 1:
             turn = lang_rt.process_utterance(text, language=language, speaker=speaker)
+            if not turn.is_success and _is_natural_question(text):
+                grounded = self._answer_from_span_store(text)
+                if grounded is not None:
+                    from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+
+                    grounded_text, hit_count = grounded
+                    return LanguageTurnResult(
+                        raw_input=text,
+                        language=language,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.QUERY,
+                            predicate="span_retrieval",
+                            query_target="span_evidence",
+                            metadata=LanguageMetadata(language=language, raw_text=text),
+                        ),
+                        epistemic_state=CognitiveEpistemicState(
+                            target_predicate="span_retrieval",
+                            target_subject=text.strip(),
+                            confidence=0.80,
+                            uncertainty=0.20,
+                            support_count=max(1, hit_count),
+                            is_known=True,
+                            raw_belief_value=grounded_text,
+                            provenance="out_of_core_span_store",
+                        ),
+                        response_text=grounded_text,
+                        is_success=True,
+                    )
             has_complex_clause = any(
                 kw in text.lower()
                 for kw in (" and ", " because ", " that ", " which ", " who ", " to ")

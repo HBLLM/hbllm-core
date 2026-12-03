@@ -121,3 +121,70 @@ def test_hf_trainer_persists_across_fresh_reboot(tmp_path: Path) -> None:
         assert len(reloaded.services.span_store.list_document_spans("tenant_persist", "bio_1")) == 1
     finally:
         reloaded.close()
+
+
+def test_reading_curriculum_rejects_noisy_fragments_and_preserves_silent_e() -> None:
+    """Extraction filters contraction fragments/determiner stubs and preserves silent-e verbs."""
+    from hbllm.hcir.language.english.morphology import EnglishMorphology
+    from hbllm.hcir.language.reading_curriculum import extract_propositions_from_text
+
+    analyzer = EnglishMorphology()
+    assert analyzer.analyze("determined").lemma == "determine"
+
+    noisy = (
+        "I've been able to help. "
+        "The causes earth. "
+        "Only one is located on earth. "
+        "Water vapor determined radiation."
+    )
+    props = extract_propositions_from_text(noisy, include_extended=True)
+    subjects = {p.subject for p in props}
+    objects = {p.obj for p in props}
+    relations = {p.relation for p in props}
+    assert "i_ve" not in subjects and "i_ve" not in objects
+    assert "the" not in subjects and "the" not in objects
+    assert "only_one" not in subjects and "only_one" not in objects
+    assert "determin" not in relations
+
+
+def test_dialogue_answers_natural_questions_from_ingested_span_store() -> None:
+    """Open natural questions fall back to grounded out-of-core span retrieval with citations."""
+    sys_obj = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="hf_span_qa",
+            tenant_id="tenant_qa",
+            memory_dir=None,
+            enable_grounding=False,
+            enable_brain_llm=False,
+            load_core_priors=False,
+        )
+    )
+    try:
+        records = [
+            {
+                "id": "heliopause_telemetry",
+                "text": (
+                    "During deep-space cruise operations in August 2012, the spacecraft measured "
+                    "a sharp density jump at roughly 121 astronomical units beyond the heliosphere."
+                ),
+            }
+        ]
+        config = HFDatasetConfig(
+            dataset_name="synthetic/telemetry",
+            id_field="id",
+            max_docs=5,
+            world_id="hf_span_qa",
+            tenant_id="tenant_qa",
+        )
+        HFHCIRTrainer().train(config, record_source=records, system=sys_obj)
+
+        turn = sys_obj.process_dialogue(
+            "At what distance in astronomical units beyond the heliosphere did the spacecraft measure a sharp density jump?"
+        )
+        assert turn.is_success is True
+        assert turn.epistemic_state is not None
+        assert turn.epistemic_state.provenance == "out_of_core_span_store"
+        assert "121 astronomical units" in turn.response_text
+        assert "[Source:" in turn.response_text
+    finally:
+        sys_obj.close()

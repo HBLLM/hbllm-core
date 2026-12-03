@@ -92,6 +92,32 @@ _SKIP_SUBJECTS = frozenset(
     "whose i me him her us them and or but with from for to at by about more some many such "
     "each every all both either neither very also then thus".split()
 )
+_CONTRACTION_FRAGMENTS = frozenset({"ve", "re", "ll", "d", "m", "t", "s"})
+_NOISY_CONCEPT_TERMS = frozenset(
+    "the a an one only only_one able other another none nothing something anything "
+    "everything someone anyone everyone no_one this_one that_one each_other".split()
+)
+
+
+def _is_valid_concept_term(term: str) -> bool:
+    """Reject pronouns, bare determiners, contraction fragments, and noisy stubs."""
+    if (
+        not term
+        or len(term) < 2
+        or term.isdigit()
+        or _TRAILING_DIGITS_RE.search(term)
+        or term in _SKIP_SUBJECTS
+        or term in _NOISY_CONCEPT_TERMS
+    ):
+        return False
+    tokens = [t for t in term.split("_") if t]
+    if not tokens:
+        return False
+    if any(t in _CONTRACTION_FRAGMENTS for t in tokens):
+        return False
+    if all(t in (_SKIP_SUBJECTS | _NOISY_CONCEPT_TERMS) for t in tokens):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -459,17 +485,12 @@ def extract_propositions_from_text(
         subj = _clean_term(subj_raw)
         obj = _clean_term(obj_raw)
         if (
-            not subj
-            or not obj
+            not _is_valid_concept_term(subj)
+            or not _is_valid_concept_term(obj)
             or subj == obj
-            or subj in _SKIP_SUBJECTS
-            or obj in _SKIP_SUBJECTS
-            or subj.isdigit()
-            or obj.isdigit()
-            or _TRAILING_DIGITS_RE.search(subj)
-            or _TRAILING_DIGITS_RE.search(obj)
-            or len(subj) < 2
-            or len(obj) < 2
+            or not rel
+            or len(rel) < 2
+            or rel in _CONTRACTION_FRAGMENTS
         ):
             return False
         final_rel = rel if polarity or rel.startswith("not_") else f"not_{rel}"

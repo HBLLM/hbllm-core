@@ -574,7 +574,29 @@ class EnglishMorphology:
 
         # Open-vocabulary regular past verb fallback (e.g. invented verb "glorked")
         if word.endswith("ed") and len(word) > 4 and word not in _NON_VERB_ED_NOUNS:
-            stem = word[:-2] if not word.endswith("eed") else word
+            if word.endswith("eed"):
+                stem = word
+            elif word.endswith(
+                (
+                    "ined",
+                    "ated",
+                    "ized",
+                    "ised",
+                    "uced",
+                    "ured",
+                    "ired",
+                    "osed",
+                    "ased",
+                    "aged",
+                    "aced",
+                    "ived",
+                    "oved",
+                    "aved",
+                )
+            ):
+                stem = word[:-1]
+            else:
+                stem = word[:-2]
             return MorphToken(
                 surface=token,
                 lemma=stem,

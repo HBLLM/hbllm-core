@@ -35,6 +35,8 @@ class HFDatasetConfig:
     max_chars: int = 200_000
     deduplicate: bool = True
     max_propositions: int = 50_000
+    batch_size: int = 500
+    audit_contradictions: bool = True
     world_id: str = "hf_knowledge"
     tenant_id: str = "default"
     memory_dir: str | Path | None = None
@@ -167,6 +169,8 @@ class HFHCIRTrainer:
                 ontology_store=getattr(sys_obj.services, "ontology_store", None),
                 grant=sys_obj.tiered_workspace.system_grant,
                 max_propositions=config.max_propositions,
+                batch_size=config.batch_size,
+                audit_contradictions=config.audit_contradictions,
             )
             total_props = (
                 curriculum_stats.taxonomic_extracted

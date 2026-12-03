@@ -359,6 +359,7 @@ class OutOfCoreTrainingCorpus:
         ontology_store: Any | None = None,
         grant: Any | None = None,
         max_propositions: int = 2000,
+        batch_size: int = 500,
         resume_hashes: set[str] | None = None,
         audit_contradictions: bool = True,
     ) -> ReadingCurriculumStats:
@@ -371,6 +372,7 @@ class OutOfCoreTrainingCorpus:
             ontology_store=ontology_store,
             grant=grant,
             max_propositions=max_propositions,
+            batch_size=max(1, int(batch_size)),
             resume_hashes=resume_hashes,
             audit_contradictions=audit_contradictions,
         )
