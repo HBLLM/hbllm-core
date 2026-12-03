@@ -298,7 +298,7 @@ class AutonomousEpistemicEngine:
                             self.symbolic_theory.lethal_features.add(fi)
                             self.planner._fatal_features.add(fi)
         eff_tenant = getattr(self.tiered_workspace, "tenant_id", None) or "default"
-        if is_success:
+        if eff_success:
             if (
                 self.last_execution is not None
                 and self.last_execution.instruction_stream is not None
@@ -310,9 +310,9 @@ class AutonomousEpistemicEngine:
                 )
         outcome = (
             TransitionOutcome.TERMINAL_WIN
-            if is_success
+            if eff_success
             else (
-                TransitionOutcome.TERMINAL_FAIL if is_failure else TransitionOutcome.MUTATED_STATE
+                TransitionOutcome.TERMINAL_FAIL if eff_failure else TransitionOutcome.MUTATED_STATE
             )
         )
         self.symbolic_theory.record_outcome(

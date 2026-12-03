@@ -569,7 +569,13 @@ class LibraryLearner:
     ) -> dict[str, Any]:
         """Anti-unify wake traces, gate by MDL compression, and commit SkillNodes transactionally."""
         self._sync_cortex()
-        traces = [record for record in self.wake_traces if record.success]
+        eff_tenant = tenant_id or self._tenant_id
+        traces = [
+            record
+            for record in self.wake_traces
+            if record.success
+            and (not eff_tenant or record.tenant_id is None or record.tenant_id == eff_tenant)
+        ]
         candidates: dict[str, AntiUnifiedCandidate] = {}
 
         for idx, rec_a in enumerate(traces):

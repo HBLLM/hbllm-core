@@ -244,7 +244,7 @@ HBLLM/core/
 │   │   ├── bytecode.py, interpreter.py, stdlib.py, compiler.py, fuzzy.py, nodes.py, graph.py
 │   │   ├── workspace_tiers.py, learning_loop.py, seed/, kernel/, stores/, adapters/, algorithms/
 │   │   ├── skills/                  # Declarative skill ASTs, induction & wake-sleep library learning
-│   │   ├── world/                   # 5-stage CorticalPipeline & 17 subpackages + TransitionKB
+│   │   ├── world/                   # 5-stage CorticalPipeline & subpackages + TransitionKB
 │   │   ├── grounding/               # Symbol Grounding Engine (features, tracking, concepts)
 │   │   ├── language/                # Non-LLM Multilingual Runtime (en/si/ta, Track T4 reading)
 │   │   ├── reasoning/               # UnifiedReasoningRuntime + 16 operators + MathCorpusEngine

@@ -1636,7 +1636,10 @@ class AdversarialSearchPlanner:
             mv0 = fallback_moves[0]
             return (mv0[0], mv0[1], mv0[2], mv0[3]), mv0[4], "adversarial_fallback_probe"
 
-        tt: dict[tuple[bytes, int], tuple[float, int, int, tuple[int, int, int, int] | None]] = {}
+        tt: dict[
+            tuple[tuple[int, ...], int],
+            tuple[float, int, int, tuple[int, int, int, int] | None],
+        ] = {}
         killers: dict[int, list[tuple[int, int, int, int]]] = {}
         timed_out = False
 
@@ -1712,7 +1715,7 @@ class AdversarialSearchPlanner:
                 timed_out = True
                 return _eval_flat(fb, cur_team)
 
-            b_key = bytes((x + 8) for x in fb)
+            b_key = tuple(fb)
             key = (b_key, cur_team)
             cached = tt.get(key)
             tt_mv: tuple[int, int, int, int] | None = None

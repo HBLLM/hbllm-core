@@ -71,14 +71,17 @@ def kernel_boot(
     """Boot the verified HCIR Kernel and executive runtime."""
     from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
-    system = build_cognitive_system(CognitiveSystemConfig(world_id=world_id))
-    tm = system.services.transaction_manager
-    typer.echo(f"Kernel booted successfully for world '{world_id}'")
-    typer.echo(f"  - Verified TM: {not tm.unverified}")
-    typer.echo(f"  - Verification stages: {len(tm._verification_stages)}")
-    typer.echo(
-        f"  - Workspace snapshot version: {system.workspace.snapshot_manager.current_version}"
-    )
+    system = build_cognitive_system(CognitiveSystemConfig(world_id=world_id, memory_dir=None))
+    try:
+        tm = system.services.transaction_manager
+        typer.echo(f"Kernel booted successfully for world '{world_id}'")
+        typer.echo(f"  - Verified TM: {not tm.unverified}")
+        typer.echo(f"  - Verification stages: {len(tm._verification_stages)}")
+        typer.echo(
+            f"  - Workspace snapshot version: {system.workspace.snapshot_manager.current_version}"
+        )
+    finally:
+        system.close()
 
 
 @kernel_app.command("status")
@@ -86,16 +89,21 @@ def kernel_status() -> None:
     """Display kernel status, transaction log, authorities, and memory tiers."""
     from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
-    system = build_cognitive_system(CognitiveSystemConfig(world_id="status_inspect"))
-    tm = system.services.transaction_manager
-    typer.echo("HCIR Cognitive OS Kernel Status:")
-    typer.echo(f"  - Status: ONLINE (verified={not tm.unverified})")
-    stages = [type(s).__name__ for s in tm._verification_stages]
-    typer.echo(f"  - Verification stages ({len(stages)}): {', '.join(stages)}")
-    typer.echo("  - Memory tiers (4): working, brain, persistent, meta")
-    sub = system.workspace.graph.native_health()
-    sub_str = "available" if sub.get("available") else "python fallback"
-    typer.echo(f"  - Native substrate: {sub_str} (divergences: {sub.get('divergences', 0)})")
+    system = build_cognitive_system(
+        CognitiveSystemConfig(world_id="status_inspect", memory_dir=None)
+    )
+    try:
+        tm = system.services.transaction_manager
+        typer.echo("HCIR Cognitive OS Kernel Status:")
+        typer.echo(f"  - Status: ONLINE (verified={not tm.unverified})")
+        stages = [type(s).__name__ for s in tm._verification_stages]
+        typer.echo(f"  - Verification stages ({len(stages)}): {', '.join(stages)}")
+        typer.echo("  - Memory tiers (4): working, brain, persistent, meta")
+        sub = system.workspace.graph.native_health()
+        sub_str = "available" if sub.get("available") else "python fallback"
+        typer.echo(f"  - Native substrate: {sub_str} (divergences: {sub.get('divergences', 0)})")
+    finally:
+        system.close()
 
 
 @kernel_app.command("replay")
