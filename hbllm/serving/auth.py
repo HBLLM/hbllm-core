@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import jwt
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -62,6 +62,14 @@ def extract_principal_context(request: Request) -> PrincipalContext:
         auth_method="none",
         auth_confidence=0.0,
     )
+
+
+def require_authenticated_tenant(request: Request) -> str:
+    """Resolve authenticated tenant_id from request.state or fail closed with 401."""
+    tenant_id = getattr(request.state, "tenant_id", None)
+    if not tenant_id or not isinstance(tenant_id, str):
+        raise HTTPException(status_code=401, detail="Authenticated tenant context required")
+    return tenant_id
 
 
 class JWTAuthMiddleware(BaseHTTPMiddleware):

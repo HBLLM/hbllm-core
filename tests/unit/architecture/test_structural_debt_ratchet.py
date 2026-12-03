@@ -25,10 +25,8 @@ MAX_SQLITE_CONNECT_CALLS = 22
 MAX_SQLITE_CONNECT_FILES = 8
 MAX_NEW_MODULE_LINES = 2600
 MAX_OVERSIZED_MODULE_LINES: dict[str, int] = {
-    "hbllm/hcir/planning/universal.py": 3800,
     "hbllm/drivers/cognitive_blackbox.py": 3770,
     "hbllm/hcir/sexpr.py": 3580,
-    "hbllm/serving/api.py": 3540,
 }
 
 
