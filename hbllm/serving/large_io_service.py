@@ -186,7 +186,7 @@ class LargeIOService:
         reindex_existing: bool = False,
     ) -> int:
         """Attach an optional ``DenseVectorIndex`` plugin cleanly after boot."""
-        self.hybrid_index._dense_encoder = dense_encoder
+        self.hybrid_index.attach_dense_encoder(dense_encoder)
         if not reindex_existing:
             return 0
         reindexed = 0
@@ -209,7 +209,7 @@ class LargeIOService:
         return reindexed
 
     def close(self) -> None:
-        if isinstance(self.span_store, SQLiteSpanStore):
+        if self._owns_span_store and isinstance(self.span_store, SQLiteSpanStore):
             self.span_store.close()
 
     @property
@@ -250,6 +250,7 @@ class LargeIOService:
         candidate_extractor: CandidateClaimExtractor | None = None,
     ) -> dict[str, Any]:
         """Stream input into P0 VerbatimSpanStore + HybridSpanIndex + P1 HierarchicalCorpusIndex."""
+        resolved_ws = workspace if workspace is not None else self._workspace
         # Reset existing doc index entries deterministically on re-ingest
         self.hybrid_index.remove_document(tenant_id, doc_id)
         self.hierarchical_index.remove_document(tenant_id, doc_id)
@@ -264,7 +265,7 @@ class LargeIOService:
                 target_span_bytes=target_span_bytes,
                 min_span_bytes=min_span_bytes,
                 overlap_bytes=overlap_bytes,
-                workspace=workspace,
+                workspace=resolved_ws,
                 hybrid_index=self.hybrid_index,
             )
         else:
@@ -276,7 +277,7 @@ class LargeIOService:
                 target_span_bytes=target_span_bytes,
                 min_span_bytes=min_span_bytes,
                 overlap_bytes=overlap_bytes,
-                workspace=workspace,
+                workspace=resolved_ws,
                 hybrid_index=self.hybrid_index,
             )
 
@@ -285,7 +286,7 @@ class LargeIOService:
             self.span_store,
             tenant_id=tenant_id,
             doc_id=doc_id,
-            workspace=workspace,
+            workspace=resolved_ws,
             max_spans_per_section=max_spans_per_section,
             min_spans_per_section=max(1, min(4, max_spans_per_section // 2)),
             candidate_extractor=ext,
@@ -452,9 +453,10 @@ class LargeIOService:
             max_workers=4,
             max_repairs_per_unit=2,
         )
+        resolved_ws = workspace if workspace is not None else self._workspace
         return compiler.compile_blueprint(
             blueprint,
-            workspace=workspace,
+            workspace=resolved_ws,
             span_store=self.span_store,
             keep_in_memory=keep_in_memory,
         )

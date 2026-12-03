@@ -389,6 +389,14 @@ def _tokenize(src: str) -> list[_Token]:
                         buf.append("\r")
                         i += 1
                         col += 1
+                    elif esc == "b":
+                        buf.append("\b")
+                        i += 1
+                        col += 1
+                    elif esc == "f":
+                        buf.append("\f")
+                        i += 1
+                        col += 1
                     elif esc == "t":
                         buf.append("\t")
                         i += 1
@@ -401,7 +409,32 @@ def _tokenize(src: str) -> list[_Token]:
                             raise HCIRParseError(
                                 f"Invalid \\u escape: {hex_part!r}", line=line, col=col
                             )
-                        buf.append(chr(int(hex_part, 16)))
+                        cp = int(hex_part, 16)
+                        if 0xD800 <= cp <= 0xDBFF:
+                            if src[i + 5 : i + 7] == "\\u":
+                                lo_hex = src[i + 7 : i + 11]
+                                if len(lo_hex) == 4 and all(
+                                    hc in "0123456789abcdefABCDEF" for hc in lo_hex
+                                ):
+                                    lo = int(lo_hex, 16)
+                                    if 0xDC00 <= lo <= 0xDFFF:
+                                        combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                        buf.append(chr(combined))
+                                        i += 11
+                                        col += 11
+                                        continue
+                            raise HCIRParseError(
+                                f"Unpaired high UTF-16 surrogate \\u{hex_part}",
+                                line=line,
+                                col=col,
+                            )
+                        if 0xDC00 <= cp <= 0xDFFF:
+                            raise HCIRParseError(
+                                f"Unpaired low UTF-16 surrogate \\u{hex_part}",
+                                line=line,
+                                col=col,
+                            )
+                        buf.append(chr(cp))
                         i += 5
                         col += 5
                     else:
@@ -472,20 +505,27 @@ def _classify_atom(tok: _Token) -> SNode:
     raise HCIRParseError(f"Invalid atom token {txt!r}", line=line, col=col)
 
 
-def _parse_sexpr_nodes(src: str) -> list[SNode]:
+def _parse_sexpr_nodes(src: str, *, max_depth: int = 256) -> list[SNode]:
     tokens = _tokenize(src)
     pos = 0
     total = len(tokens)
 
-    def parse_one() -> SNode:
+    def parse_one(depth: int = 0) -> SNode:
         nonlocal pos
+        if depth > max_depth:
+            tok = tokens[pos] if pos < total else tokens[-1]
+            raise HCIRParseError(
+                f"Maximum S-expression nesting depth ({max_depth}) exceeded",
+                line=tok.line,
+                col=tok.col,
+            )
         tok = tokens[pos]
         if tok.kind == "LPAREN":
             start_line, start_col = tok.line, tok.col
             pos += 1
             items: list[SNode] = []
             while pos < total and tokens[pos].kind != "RPAREN":
-                items.append(parse_one())
+                items.append(parse_one(depth + 1))
             if pos >= total:
                 raise HCIRParseError("Unclosed '('", line=start_line, col=start_col)
             pos += 1
@@ -497,7 +537,7 @@ def _parse_sexpr_nodes(src: str) -> list[SNode]:
 
     forms: list[SNode] = []
     while pos < total:
-        forms.append(parse_one())
+        forms.append(parse_one(0))
     return forms
 
 
@@ -3078,7 +3118,7 @@ def _encode_top_level(obj: Any, *, mode: Literal["canonical", "exact"]) -> tuple
         return "rule", _encode_rule_node(obj, mode=mode)
     if isinstance(obj, ConstructionNode):
         return "construction", _encode_construction_node(obj, mode=mode)
-    if isinstance(obj, ConceptNode):
+    if type(obj) is ConceptNode:
         return "concept", _encode_concept_node(obj, mode=mode)
     if isinstance(obj, AdaptiveMembershipNode):
         return "adaptive-membership", _encode_adaptive_membership_node(obj, mode=mode)

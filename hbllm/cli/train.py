@@ -469,8 +469,13 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
         use_out_of_core_corpus=True,
         span_store_path=span_db_path,
     )
-    cog_trainer = CognitiveTrainer(model, train_config, cognitive_config, device)
-    cog_trainer.out_of_core_corpus = out_of_core_corpus
+    cog_trainer = CognitiveTrainer(
+        model,
+        train_config,
+        cognitive_config,
+        device,
+        out_of_core_corpus=out_of_core_corpus,
+    )
 
     logger.info("=" * 60)
     logger.info("Starting COGNITIVE training loop")
@@ -499,120 +504,132 @@ def run_cognitive_pretrain(args: argparse.Namespace) -> None:
     running_loss = 0.0
     loss_count = 0
     raw_text_idx = 0
+    metrics: dict[str, Any] = {}
 
-    for step in range(cog_trainer.global_step, args.max_steps):
-        try:
-            batch = next(data_iter)
-        except StopIteration:
-            logger.info("  [Epoch boundary] Restarting data iterator...")
-            data_iter = iter(train_loader)
-            batch = next(data_iter)
+    try:
+        for step in range(cog_trainer.global_step, args.max_steps):
+            try:
+                batch = next(data_iter)
+            except StopIteration:
+                logger.info("  [Epoch boundary] Restarting data iterator...")
+                data_iter = iter(train_loader)
+                batch = next(data_iter)
 
-        batch_tokens = batch["input_ids"].numel()
-        total_tokens_processed += batch_tokens
+            batch_tokens = batch["input_ids"].numel()
+            total_tokens_processed += batch_tokens
 
-        # Fetch ONLY the bounded batch's spans on demand from SQLiteSpanStore
-        batch_raw_texts = None
-        batch_span_refs = None
-        if span_refs:
-            batch_span_refs = []
-            for _ in range(args.batch_size):
-                if raw_text_idx >= len(span_refs):
-                    raw_text_idx = 0
-                batch_span_refs.append(span_refs[raw_text_idx])
-                raw_text_idx += 1
-            batch_raw_texts = out_of_core_corpus.read_span_batch(batch_span_refs)
-
-        logger.info(
-            "  Step %d/%d: forward+backward (%d tokens)...", step + 1, args.max_steps, batch_tokens
-        )
-
-        metrics = cog_trainer.cognitive_train_step(
-            batch, batch_raw_texts, span_refs=batch_span_refs
-        )
-        running_loss += metrics["loss"]
-        loss_count += 1
-
-        if (step + 1) % cog_trainer.config.gradient_accumulation_steps == 0:
-            step_metrics = cog_trainer.step()
-
-            step_elapsed = _time.time() - step_start
-            total_elapsed = _time.time() - train_start
-            steps_done = step + 1
-            steps_remaining = args.max_steps - steps_done
-            avg_step_time = total_elapsed / max(1, steps_done)
-            eta_seconds = steps_remaining * avg_step_time
-            tok_per_sec = total_tokens_processed / max(1, total_elapsed)
-
-            if eta_seconds < 60:
-                eta_str = f"{eta_seconds:.0f}s"
-            elif eta_seconds < 3600:
-                eta_str = f"{eta_seconds / 60:.1f}min"
-            else:
-                eta_str = f"{eta_seconds / 3600:.1f}hr"
-
-            avg_loss = running_loss / max(1, loss_count)
-
-            # Core training metrics
-            log_parts = [
-                f"  ✓ Step {steps_done}/{args.max_steps}",
-                f"loss={metrics['loss']:.4f} (avg={avg_loss:.4f})",
-                f"lr={step_metrics['lr']:.2e}",
-                f"grad_norm={step_metrics['grad_norm']:.2f}",
-                f"{tok_per_sec:.0f} tok/s",
-                f"{step_elapsed:.1f}s/step",
-                f"ETA: {eta_str}",
-            ]
-            logger.info(" | ".join(log_parts))
-
-            # Cognitive metrics (if processed this step)
-            if "kg_total_entities" in metrics:
-                logger.info(
-                    "    🧠 KG: %d entities | Memory: %d records | Domains: %d",
-                    metrics.get("kg_total_entities", 0),
-                    metrics.get("memory_records", 0),
-                    metrics.get("domains_seen", 0),
+            # Fetch ONLY the bounded batch's spans on demand from SQLiteSpanStore
+            batch_raw_texts = None
+            batch_span_refs = None
+            if span_refs:
+                candidate_refs = []
+                for _ in range(args.batch_size):
+                    if raw_text_idx >= len(span_refs):
+                        raw_text_idx = 0
+                    candidate_refs.append(span_refs[raw_text_idx])
+                    raw_text_idx += 1
+                batch_span_refs, batch_raw_texts = out_of_core_corpus.read_span_pairs(
+                    candidate_refs
                 )
 
-            step_start = _time.time()
+            logger.info(
+                "  Step %d/%d: forward+backward (%d tokens)...",
+                step + 1,
+                args.max_steps,
+                batch_tokens,
+            )
 
-            # Periodic cognitive status
-            if steps_done % 50 == 0:
-                cog_trainer.log_cognitive_status()
+            metrics = cog_trainer.cognitive_train_step(
+                batch, batch_raw_texts, span_refs=batch_span_refs
+            )
+            running_loss += metrics["loss"]
+            loss_count += 1
 
-            # Eval
-            if (step + 1) % train_config.eval_interval_steps == 0 and not args.no_eval:
-                logger.info("  [Eval] Running evaluation at step %d...", steps_done)
-                from hbllm.model.tokenizer import HBLLMTokenizer
-                from hbllm.training.evaluator import ModelEvaluator
+            if (step + 1) % cog_trainer.config.gradient_accumulation_steps == 0:
+                step_metrics = cog_trainer.step()
 
-                tokenizer = HBLLMTokenizer.from_tiktoken()
-                evaluator = ModelEvaluator(model, tokenizer, device)
-                eval_results = evaluator.evaluate_all(hellaswag=False, generate=True)
-                if "samples" in eval_results:
-                    for s in eval_results["samples"][:2]:
-                        logger.info("    >> %s... -> %s...", s["prompt"][:30], s["generated"][:60])
+                step_elapsed = _time.time() - step_start
+                total_elapsed = _time.time() - train_start
+                steps_done = step + 1
+                steps_remaining = args.max_steps - steps_done
+                avg_step_time = total_elapsed / max(1, steps_done)
+                eta_seconds = steps_remaining * avg_step_time
+                tok_per_sec = total_tokens_processed / max(1, total_elapsed)
 
-            # Checkpoint
-            if (step + 1) % (train_config.eval_interval_steps * 2) == 0:
-                logger.info("  [Cognitive Checkpoint] Saving at step %d...", steps_done)
-                cog_trainer.save_cognitive_checkpoint(loss=metrics["loss"])
+                if eta_seconds < 60:
+                    eta_str = f"{eta_seconds:.0f}s"
+                elif eta_seconds < 3600:
+                    eta_str = f"{eta_seconds / 60:.1f}min"
+                else:
+                    eta_str = f"{eta_seconds / 3600:.1f}hr"
 
-    # Final save
-    total_elapsed = _time.time() - train_start
-    logger.info("=" * 60)
-    logger.info("Cognitive training complete!")
-    logger.info("  Total steps  : %d", args.max_steps)
-    logger.info("  Total tokens : %d", total_tokens_processed)
-    logger.info("  Final loss   : %.4f", metrics.get("loss", 0))
-    logger.info("  Avg loss     : %.4f", running_loss / max(1, loss_count))
-    logger.info("  Total time   : %.1fs", total_elapsed)
-    logger.info("  Avg tok/s    : %.0f", total_tokens_processed / max(1, total_elapsed))
-    logger.info("=" * 60)
+                avg_loss = running_loss / max(1, loss_count)
 
-    ckpt_dir = cog_trainer.save_cognitive_checkpoint(loss=metrics.get("loss", 0))
-    cog_trainer.close()
-    logger.info("Cognitive checkpoint saved to %s", ckpt_dir)
+                # Core training metrics
+                log_parts = [
+                    f"  ✓ Step {steps_done}/{args.max_steps}",
+                    f"loss={metrics['loss']:.4f} (avg={avg_loss:.4f})",
+                    f"lr={step_metrics['lr']:.2e}",
+                    f"grad_norm={step_metrics['grad_norm']:.2f}",
+                    f"{tok_per_sec:.0f} tok/s",
+                    f"{step_elapsed:.1f}s/step",
+                    f"ETA: {eta_str}",
+                ]
+                logger.info(" | ".join(log_parts))
+
+                # Cognitive metrics (if processed this step)
+                if "kg_total_entities" in metrics:
+                    logger.info(
+                        "    🧠 KG: %d entities | Memory: %d records | Domains: %d",
+                        metrics.get("kg_total_entities", 0),
+                        metrics.get("memory_records", 0),
+                        metrics.get("domains_seen", 0),
+                    )
+
+                step_start = _time.time()
+
+                # Periodic cognitive status
+                if steps_done % 50 == 0:
+                    cog_trainer.log_cognitive_status()
+
+                # Eval
+                if (step + 1) % train_config.eval_interval_steps == 0 and not args.no_eval:
+                    logger.info("  [Eval] Running evaluation at step %d...", steps_done)
+                    from hbllm.model.tokenizer import HBLLMTokenizer
+                    from hbllm.training.evaluator import ModelEvaluator
+
+                    tokenizer = HBLLMTokenizer.from_tiktoken()
+                    evaluator = ModelEvaluator(model, tokenizer, device)
+                    eval_results = evaluator.evaluate_all(hellaswag=False, generate=True)
+                    if "samples" in eval_results:
+                        for s in eval_results["samples"][:2]:
+                            logger.info(
+                                "    >> %s... -> %s...", s["prompt"][:30], s["generated"][:60]
+                            )
+
+                # Checkpoint
+                if (step + 1) % (train_config.eval_interval_steps * 2) == 0:
+                    logger.info("  [Cognitive Checkpoint] Saving at step %d...", steps_done)
+                    cog_trainer.save_cognitive_checkpoint(loss=metrics["loss"])
+
+        # Final save
+        total_elapsed = _time.time() - train_start
+        logger.info("=" * 60)
+        logger.info("Cognitive training complete!")
+        logger.info("  Total steps  : %d", args.max_steps)
+        logger.info("  Total tokens : %d", total_tokens_processed)
+        logger.info("  Final loss   : %.4f", metrics.get("loss", 0))
+        logger.info("  Avg loss     : %.4f", running_loss / max(1, loss_count))
+        logger.info("  Total time   : %.1fs", total_elapsed)
+        logger.info("  Avg tok/s    : %.0f", total_tokens_processed / max(1, total_elapsed))
+        logger.info("=" * 60)
+
+        ckpt_dir = cog_trainer.save_cognitive_checkpoint(loss=metrics.get("loss", 0))
+        logger.info("Cognitive checkpoint saved to %s", ckpt_dir)
+    finally:
+        cog_trainer.close()
+        if out_of_core_corpus is not None:
+            out_of_core_corpus.close()
 
 
 def run_sft(args: argparse.Namespace) -> None:

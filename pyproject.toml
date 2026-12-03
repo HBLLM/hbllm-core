@@ -142,6 +142,8 @@ include = ["hbllm*"]
 
 [tool.setuptools.package-data]
 "hbllm.hcir.seed" = ["*.yaml", "*.hcir", "*.json"]
+"hbllm.hcir.language.profiles" = ["*.json"]
+"hbllm.benchmarks.tasks" = ["*.json"]
 
 [tool.ruff]
 target-version = "py311"

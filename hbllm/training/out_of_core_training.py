@@ -198,6 +198,29 @@ class OutOfCoreTrainingCorpus:
             span_refs=tuple(self._span_refs),
         )
 
+    def read_span_pairs(
+        self,
+        refs: Sequence[tuple[str, str]],
+        *,
+        include_overlap: bool = False,
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        """Materialize aligned ``(present_refs, present_texts)`` out-of-core."""
+        if not refs:
+            return [], []
+        text_map = self.span_store.read_spans_text_batch(
+            self.tenant_id,
+            [span_id for _doc_id, span_id in refs],
+            include_overlap=include_overlap,
+        )
+        present_refs: list[tuple[str, str]] = []
+        present_texts: list[str] = []
+        for doc_id, span_id in refs:
+            txt = text_map.get(span_id)
+            if txt:
+                present_refs.append((doc_id, span_id))
+                present_texts.append(txt)
+        return present_refs, present_texts
+
     def read_span_batch(
         self,
         refs: Sequence[tuple[str, str]],
@@ -205,14 +228,8 @@ class OutOfCoreTrainingCorpus:
         include_overlap: bool = False,
     ) -> list[str]:
         """Materialize ONLY a bounded batch of spans from ``ISpanStore`` via single batch SQL."""
-        if not refs:
-            return []
-        text_map = self.span_store.read_spans_text_batch(
-            self.tenant_id,
-            [span_id for _doc_id, span_id in refs],
-            include_overlap=include_overlap,
-        )
-        return [text_map[span_id] for _doc_id, span_id in refs if text_map.get(span_id)]
+        _present_refs, present_texts = self.read_span_pairs(refs, include_overlap=include_overlap)
+        return present_texts
 
     def iter_span_texts(
         self, *, batch_size: int = 16
@@ -221,7 +238,7 @@ class OutOfCoreTrainingCorpus:
         step = max(1, int(batch_size))
         for start in range(0, len(self._span_refs), step):
             batch_refs = self._span_refs[start : start + step]
-            yield list(batch_refs), self.read_span_batch(batch_refs)
+            yield self.read_span_pairs(batch_refs)
 
     def sample_hard_replay_texts(
         self,

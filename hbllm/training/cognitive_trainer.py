@@ -91,6 +91,8 @@ class CognitiveTrainer:
         train_config: TrainingConfig,
         cognitive_config: CognitiveConfig,
         device: torch.device,
+        *,
+        out_of_core_corpus: Any | None = None,
     ):
         self.cognitive_config = cognitive_config
         self.output_dir = Path(cognitive_config.output_dir)
@@ -164,8 +166,9 @@ class CognitiveTrainer:
         self._domain_losses: dict[str, list[float]] = {}
         self._start_time = time.time()
 
-        self.out_of_core_corpus: Any | None = None
-        if cognitive_config.use_out_of_core_corpus:
+        self.out_of_core_corpus: Any | None = out_of_core_corpus
+        self._owns_corpus = False
+        if self.out_of_core_corpus is None and cognitive_config.use_out_of_core_corpus:
             from hbllm.training.out_of_core_training import OutOfCoreTrainingCorpus
 
             db_target = cognitive_config.span_store_path or str(
@@ -175,6 +178,7 @@ class CognitiveTrainer:
                 db_path=db_target,
                 tenant_id="training",
             )
+            self._owns_corpus = True
             self.out_of_core_corpus.rehydrate_span_refs()
 
     @property
@@ -242,7 +246,7 @@ class CognitiveTrainer:
         )
 
     def close(self) -> None:
-        if self.out_of_core_corpus is not None:
+        if self._owns_corpus and self.out_of_core_corpus is not None:
             self.out_of_core_corpus.close()
 
     def _cognitive_process(

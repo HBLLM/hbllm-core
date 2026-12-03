@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-"""Verification tests for native Rust compute and graph ABI bindings.
+"""Verification tests for native Rust compute, graph, search, and runtime ABI bindings.
 
-Ensures that compiled native libraries (hbllm_hcir_graph, hbllm_compute)
-are present, match expected symbol signatures, and execute without ABI divergence.
+Ensures that all compiled native libraries across the workspace are present,
+match expected symbol signatures, and enforce safe FFI boundaries.
 """
 
+import pytest
 
-def test_native_graph_module_abi():
+
+def test_native_graph_module_abi() -> None:
     """Verify hbllm_hcir_graph module symbols and basic functionality."""
     import hbllm_hcir_graph
 
-    # Required symbols
     for sym in (
         "NativeGraph",
         "blake3_hash",
@@ -21,7 +22,6 @@ def test_native_graph_module_abi():
     ):
         assert hasattr(hbllm_hcir_graph, sym), f"Missing required Rust symbol: {sym}"
 
-    # Verify NativeGraph instantiation and edge addition
     g = hbllm_hcir_graph.NativeGraph()
     g.add_node("n1", "concept", "data1")
     g.add_node("n2", "concept", "data2")
@@ -30,11 +30,11 @@ def test_native_graph_module_abi():
     assert g.has_edge("e1")
 
 
-def test_native_compute_kernel_abi():
-    """Verify hbllm_compute module symbols and basic functionality."""
+def test_native_compute_kernel_abi_and_ffi_bounds() -> None:
+    """Verify hbllm_compute module symbols and safe FFI validation."""
     import hbllm_compute
+    import numpy as np
 
-    # Required symbols
     for sym in (
         "UniversalEngine",
         "fast_astar_search",
@@ -47,9 +47,123 @@ def test_native_compute_kernel_abi():
     ):
         assert hasattr(hbllm_compute, sym), f"Missing required Rust symbol: {sym}"
 
-    # Verify fast_astar_search execution (height, width, start, goal, barriers)
     path = hbllm_compute.fast_astar_search(5, 5, (0, 0), (4, 4), [(2, 2)])
-    assert path is not None
-    assert len(path) > 0
-    assert path[0] == (0, 0)
-    assert path[-1] == (4, 4)
+    assert path is not None and path[0] == (0, 0) and path[-1] == (4, 4)
+
+    with pytest.raises(ValueError):
+        hbllm_compute.forecast_hazard_density_simd(0, 0, [(0, 0, 1, 0)], 3)
+
+    ox, oy = hbllm_compute.grid_cell_path_integrate_simd([0.1, 0.2], [0.3], [3.0, 3.0], 1.0, 1.0)
+    assert len(ox) == 1 and len(oy) == 1
+
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_step_lif_simd(
+            np.zeros((2, 2), dtype=np.float32),
+            np.zeros((2, 3), dtype=np.int32),
+            np.zeros((2, 2), dtype=np.float32),
+            1.0,
+            0.0,
+            0.9,
+            2,
+        )
+
+
+def test_native_semantic_search_abi_and_ffi_bounds() -> None:
+    """Verify hbllm_semantic_search handles non-contiguous inputs, mismatches, and hybrid search."""
+    import hbllm_semantic_search
+    import numpy as np
+
+    for sym in (
+        "NativeHybridSpanIndex",
+        "TfIdfEncoder",
+        "batch_cosine_similarity",
+        "compress_span_blob",
+        "decompress_span_blob",
+        "content_hash",
+    ):
+        assert hasattr(hbllm_semantic_search, sym), f"Missing required Rust symbol: {sym}"
+
+    idx = hbllm_semantic_search.NativeHybridSpanIndex()
+    idx.upsert_span("t1", "s1", "d1", 0, "hello rust world", ["hello_rust"], [1.0, 0.0])
+    assert idx.span_count("t1") == 1
+    assert idx.remove_span("t1", "s1") is True
+    assert idx.span_count("t1") == 0
+
+    mat_full = np.array([[1.0, 99.0, 0.0], [0.0, 99.0, 1.0]], dtype=np.float64)
+    non_contig_mat = mat_full[:, ::2]  # strided non-contiguous view
+    q = np.array([1.0, 0.0], dtype=np.float64)
+    scores = hbllm_semantic_search.batch_cosine_similarity(q, non_contig_mat)
+    assert pytest.approx(scores[0], abs=1e-6) == 1.0
+    assert pytest.approx(scores[1], abs=1e-6) == 0.0
+
+    with pytest.raises(ValueError):
+        hbllm_semantic_search.batch_cosine_similarity(np.array([1.0, 2.0, 3.0]), non_contig_mat)
+
+
+def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
+    """Verify hbllm_simulation_engine rejects zero dimensions and out-of-bounds root moves."""
+    import hbllm_simulation_engine
+
+    for sym in (
+        "NativeAdversarialSearcher",
+        "NativeCognitiveRuntime",
+        "NativeTransitionGraph",
+        "evaluate_parallel_rollouts",
+        "evaluate_support_stability",
+        "search_frontier_bfs",
+        "search_geodesic_reach",
+    ):
+        assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
+
+    searcher = hbllm_simulation_engine.NativeAdversarialSearcher()
+    with pytest.raises(ValueError):
+        searcher.search([], 0, 0, 1, 0, 0, [], [], [(0, 0, 0, 0, 0.0, False)], [], 0.0, 2, 10.0)
+    with pytest.raises(ValueError):
+        searcher.search(
+            [0, 0, 0, 0],
+            2,
+            2,
+            1,
+            0,
+            0,
+            [],
+            [],
+            [(0, 0, 9, 9, 0.0, False)],
+            [],
+            0.0,
+            2,
+            10.0,
+        )
+
+
+def test_all_other_native_crates_abi() -> None:
+    """Verify remaining 9 Rust extension modules load and expose expected symbols."""
+    import hbllm_concept_extract
+    import hbllm_confidence
+    import hbllm_data_tools_rs
+    import hbllm_knowledge_graph
+    import hbllm_network_utils
+    import hbllm_perception_rs
+    import hbllm_policy_eval
+    import hbllm_structure_matcher
+    import hbllm_tokenizer_rs
+
+    expected = {
+        hbllm_concept_extract: ("extract_text_keywords", "extract_query_rules"),
+        hbllm_confidence: ("estimate_confidence", "quick_score"),
+        hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
+        hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
+        hbllm_network_utils: ("CircuitBreaker", "RateLimiter"),
+        hbllm_perception_rs: ("VisionEngine", "ChangeDetector"),
+        hbllm_policy_eval: ("PolicySet",),
+        hbllm_structure_matcher: ("match_relational_schema",),
+        hbllm_tokenizer_rs: ("Vocab", "Trainer"),
+    }
+    for mod, syms in expected.items():
+        for sym in syms:
+            assert hasattr(mod, sym), f"Missing symbol {sym} on {mod.__name__}"
+
+    with pytest.raises(ValueError):
+        hbllm_data_tools_rs.Deduplicator(num_perm=64, num_bands=0, threshold=0.5, shingle_size=3)
+    with pytest.raises(ValueError):
+        hbllm_data_tools_rs.Deduplicator(num_perm=65, num_bands=8, threshold=0.5, shingle_size=3)

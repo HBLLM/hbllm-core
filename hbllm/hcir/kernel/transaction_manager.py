@@ -336,8 +336,10 @@ class TransactionManager:
                 if node_type_str in NODE_TYPE_ALIASES:
                     nd["node_type"] = NODE_TYPE_ALIASES[node_type_str].value
                 scope = nd.get("scope")
-                if isinstance(scope, dict) and effective != "default":
-                    if scope.get("tenant_id") in (None, "default"):
+                if effective != "default":
+                    if scope is None:
+                        nd["scope"] = {"tenant_id": effective}
+                    elif isinstance(scope, dict) and scope.get("tenant_id") in (None, "default"):
                         scope["tenant_id"] = effective
 
     def _commit(
@@ -398,7 +400,7 @@ class TransactionManager:
                         "op_count": transaction.operation_count,
                     },
                 )
-        except Exception as exc:
+        except BaseException as exc:
             if undo_entries:
                 self._revert_in_flight(undo_entries, record_events=not callable(batch_fn))
             self._undo_logs.pop(transaction.id, None)
@@ -417,6 +419,8 @@ class TransactionManager:
                 {"tx_id": transaction.id, "author": transaction.author, "reason": str(exc)},
             )
             logger.error("Transaction %s apply failed, reverted: %s", transaction.id, exc)
+            if not isinstance(exc, Exception):
+                raise
             return transaction
 
         # The durable commit succeeded — only now record the commit.
@@ -992,15 +996,16 @@ class TransactionManager:
             if "id" not in raw_data and op.node_id:
                 raw_data["id"] = op.node_id
             target_id = raw_data.get("id") or op.node_id
-            existing = ws.get_node(target_id) if target_id else None
             node = self._deserialize_node(raw_data)
+            resolved_id = node.id
+            existing = ws.get_node(target_id or resolved_id)
             # Capture the undo entry BEFORE the mutation: ``ws._add_node``
             # mutates the live graph first and records the durable event
             # second, so a mid-op failure must still be revertible.
             undo_entries.append(
                 {
                     "op": op.op,
-                    "node_id": target_id,
+                    "node_id": resolved_id,
                     "previous_node": existing.model_dump() if existing else None,
                 }
             )

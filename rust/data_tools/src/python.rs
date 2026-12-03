@@ -27,16 +27,32 @@ pub struct PyDeduplicator {
 impl PyDeduplicator {
     #[new]
     #[pyo3(signature = (num_perm=64, num_bands=8, threshold=0.5, shingle_size=3))]
-    pub fn new(num_perm: usize, num_bands: usize, threshold: f64, shingle_size: usize) -> Self {
+    pub fn new(
+        num_perm: usize,
+        num_bands: usize,
+        threshold: f64,
+        shingle_size: usize,
+    ) -> PyResult<Self> {
+        if num_perm == 0 || num_bands == 0 || shingle_size == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "num_perm, num_bands, and shingle_size must be > 0",
+            ));
+        }
+        if !num_perm.is_multiple_of(num_bands) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "num_perm ({}) must be divisible by num_bands ({})",
+                num_perm, num_bands
+            )));
+        }
         let config = DedupConfig {
             num_perm,
             num_bands,
             threshold,
             shingle_size,
         };
-        Self {
+        Ok(Self {
             inner: Deduplicator::new(config),
-        }
+        })
     }
 
     /// Run the full deduplication pipeline on a list of texts.

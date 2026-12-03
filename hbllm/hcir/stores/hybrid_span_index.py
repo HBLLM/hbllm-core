@@ -138,7 +138,7 @@ class _PyTenantIndex:
         self.total_doc_len = max(0, self.total_doc_len - rec.doc_len)
         self.id_to_slot.pop(rec.span_id, None)
 
-        for term in rec.tf:
+        for term in list(rec.tf):
             pmap = self.postings.get(term)
             if pmap is not None:
                 pmap.pop(slot, None)
@@ -156,6 +156,17 @@ class _PyTenantIndex:
                 sset.discard(slot)
                 if not sset:
                     self.symbol_postings.pop(sym, None)
+
+        # Release retained string/vector payloads on tombstoned slot
+        rec.text_raw = ""
+        rec.text_lower = ""
+        rec.symbols_exact = frozenset()
+        rec.symbols_lower = frozenset()
+        rec.tf.clear()
+        rec.sym_keys = ()
+        rec.dense_vec = ()
+        rec.dense_norm = 0.0
+        rec.doc_len = 0
 
     def upsert(
         self,
@@ -469,6 +480,11 @@ class HybridSpanIndex:
     @property
     def is_native(self) -> bool:
         return self._use_native
+
+    def attach_dense_encoder(self, dense_encoder: DenseVectorIndex | None) -> None:
+        """Attach or replace the optional dense vector encoder."""
+        with self._lock:
+            self._dense_encoder = dense_encoder
 
     def upsert_span(
         self,
