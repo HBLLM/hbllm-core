@@ -1745,6 +1745,19 @@ class ReadingCurriculumIngestor:
 
         _flush_batch()
 
+        if sample_props:
+            try:
+                from hbllm.hcir.language.synthesis_evolution import LanguageSynthesisLearner
+
+                LanguageSynthesisLearner().mine_and_evolve(
+                    target_ws,
+                    sample_props[:500],
+                    grant=grant,
+                    tenant_id=tenant_id,
+                )
+            except Exception as exc:
+                logger.debug("Language synthesis evolution pass skipped: %s", exc)
+
         if audit_contradictions and hasattr(target_ws, "graph"):
             from hbllm.hcir.reasoning.operators.base import (
                 CognitiveContext,

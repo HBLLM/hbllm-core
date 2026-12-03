@@ -290,13 +290,15 @@ class DialogueService:
             return True
 
         # Also recognize query ConstructionNodes learned/seeded in HCIR graphs.
+        from hbllm.hcir.nodes import HCIRNodeType
+
         graphs = [self.workspace.graph]
         if self.tiered_workspace is not None:
             graphs.extend(
                 [self.tiered_workspace.brain.graph, self.tiered_workspace.persistent.graph]
             )
         for graph in graphs:
-            for node in graph.nodes_of_type("construction"):
+            for node in graph.nodes_by_type(HCIRNodeType.CONSTRUCTION):
                 if str(getattr(node, "intent_type", "")).lower() != "query":
                     continue
                 triggers = [

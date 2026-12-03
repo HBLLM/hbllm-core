@@ -176,11 +176,81 @@ class DiscourseComposer:
                     return sentences, doc_ids
         return sentences, doc_ids
 
+    def _realize_snapshot_relations(
+        self,
+        topic: str,
+        snapshot: Any,
+        *,
+        realizer: Any,
+        arc: list[str],
+        used_ids: set[str],
+        constructions_used: list[str],
+    ) -> list[str]:
+        """Realize snapshot facts via learned ``ConstructionNode``s along the evolved *arc*."""
+        rel_pairs: dict[str, list[tuple[str, str]]] = {}
+        if snapshot is None or not snapshot.has_knowledge:
+            return []
+
+        for hyp in getattr(snapshot, "hypernyms", [])[:2]:
+            rel_pairs.setdefault("is_a", []).append((topic, str(hyp)))
+        for eff in getattr(snapshot, "causes", [])[:2]:
+            rel_pairs.setdefault("causes", []).append((topic, str(eff)))
+        for req in getattr(snapshot, "requires", [])[:2]:
+            rel_pairs.setdefault("requires", []).append((topic, str(req)))
+
+        for raw_b in getattr(snapshot, "beliefs", [])[:4]:
+            clean_b = str(raw_b).rstrip(".").replace("_", " ").strip()
+            parts = clean_b.split(" ")
+            for marker in ("enables", "causes", "requires", "located on", "is a"):
+                token = f" {marker} "
+                idx = clean_b.lower().find(token)
+                if idx > 0:
+                    s_part = clean_b[:idx].strip()
+                    o_part = clean_b[idx + len(token) :].strip()
+                    rel_key = marker.replace(" ", "_")
+                    if s_part and o_part:
+                        rel_pairs.setdefault(rel_key, []).append((s_part, o_part))
+                    break
+            else:
+                if len(parts) >= 3:
+                    rel_pairs.setdefault(parts[1].lower(), []).append(
+                        (parts[0], " ".join(parts[2:]))
+                    )
+
+        ordered_rels: list[str] = []
+        for r in arc:
+            if r in rel_pairs and r not in ordered_rels:
+                ordered_rels.append(r)
+        for r in ("is_a", "causes", "enables", "requires", "located_on"):
+            if r in rel_pairs and r not in ordered_rels:
+                ordered_rels.append(r)
+        for r in rel_pairs:
+            if r not in ordered_rels:
+                ordered_rels.append(r)
+
+        realized: list[str] = []
+        seen_pairs: set[tuple[str, str, str]] = set()
+        for rel in ordered_rels:
+            for subj, obj in rel_pairs.get(rel, [])[:2]:
+                pair_key = (rel, subj.lower(), obj.lower())
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                sent, cxn_id = realizer.realize_relation(rel, subj, obj, used_ids=used_ids)
+                if cxn_id is not None:
+                    used_ids.add(cxn_id)
+                    if cxn_id not in constructions_used:
+                        constructions_used.append(cxn_id)
+                if sent and sent not in realized:
+                    realized.append(sent)
+        return realized
+
     def _compose_narrative(
         self,
         topic: str,
         snapshot: Any | None,
         grounded_sents: list[str],
+        learned_sents: list[str],
     ) -> str:
         beats: list[str] = []
         disp = topic[0].upper() + topic[1:] if topic else "It"
@@ -194,30 +264,21 @@ class DiscourseComposer:
             beats.append(
                 f"{disp} is {defn}." if not defn.lower().startswith(topic.lower()) else f"{defn}."
             )
-        else:
-            beats.append(f"The account begins with {topic}.")
+        elif learned_sents:
+            beats.append(learned_sents[0])
+            learned_sents = learned_sents[1:]
 
-        # Beat 2: Progression / causal & relational movement
-        progression: list[str] = []
-        if has_snap and snapshot.causes:
-            progression.append(f"As events unfold, it drives {', '.join(snapshot.causes[:2])}.")
-        if has_snap and snapshot.beliefs:
-            for belief in snapshot.beliefs[:2]:
-                clean_b = belief.rstrip(".").replace("is_a", "is a").replace("_", " ")
-                if clean_b:
-                    progression.append(f"Along the way, {clean_b}.")
-        for extra in grounded_sents[1:3]:
-            progression.append(extra)
+        # Beat 2: Progression / learned relational synthesis + grounded movement
+        progression: list[str] = list(learned_sents[:3])
+        progression.extend(grounded_sents[1:3])
         if progression:
             beats.append(" ".join(progression))
 
         # Beat 3: Resolution / closing observation
         if len(grounded_sents) > 3:
-            beats.append(f"In the end, {grounded_sents[3][0].lower() + grounded_sents[3][1:]}")
-        elif has_snap and snapshot.requires:
-            beats.append(
-                f"Throughout this progression, {topic} continues to depend on {', '.join(snapshot.requires[:2])}."
-            )
+            beats.append(grounded_sents[3])
+        elif len(learned_sents) > 3:
+            beats.append(learned_sents[3])
 
         return "\n\n".join(beats)
 
@@ -226,16 +287,21 @@ class DiscourseComposer:
         topic: str,
         snapshot: Any | None,
         grounded_sents: list[str],
+        learned_sents: list[str],
+        constructions_used: list[str],
     ) -> str:
         sections: list[str] = []
         if snapshot is not None and snapshot.has_knowledge:
-            from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer
+            if constructions_used and learned_sents:
+                sections.append(" ".join(learned_sents[:4]))
+            else:
+                from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer
 
-            explainer = ConceptExplainer(
-                tiered_workspace=self._tiered_workspace,
-                ontology_store=self._ontology_store,
-            )
-            sections.append(explainer.synthesize_discourse(snapshot))
+                explainer = ConceptExplainer(
+                    tiered_workspace=self._tiered_workspace,
+                    ontology_store=self._ontology_store,
+                )
+                sections.append(explainer.synthesize_discourse(snapshot))
         elif grounded_sents:
             sections.append(" ".join(grounded_sents[:2]))
             grounded_sents = grounded_sents[2:]
@@ -252,7 +318,9 @@ class DiscourseComposer:
         tenant_id: str = "default",
         raw_text: str = "",
     ) -> dict[str, Any]:
-        """Compose a grounded narrative or expository passage for *topic*."""
+        """Compose a grounded narrative or expository passage executing learned HCIR skills."""
+        from hbllm.hcir.language.synthesis_evolution import LearnedDiscourseRealizer
+
         clean_topic = topic.strip() or raw_text.strip()
         snapshot = None
         if (self._tiered_workspace is not None or self._ontology_store is not None) and clean_topic:
@@ -275,16 +343,38 @@ class DiscourseComposer:
                 "has_knowledge": False,
                 "concept": clean_topic,
                 "style": style,
+                "learned_skills_used": [],
+                "constructions_used": [],
                 "content": (
                     f"I do not have recorded knowledge about '{clean_topic}' "
                     f"to compose a {style} passage yet."
                 ),
             }
 
+        realizer = LearnedDiscourseRealizer(self._tiered_workspace)
+        learned_arc, skill_id = realizer.select_discourse_arc(style=style)
+        learned_skills_used = [skill_id] if skill_id else []
+        constructions_used: list[str] = []
+        used_ids: set[str] = set()
+        learned_sents = self._realize_snapshot_relations(
+            clean_topic,
+            snapshot,
+            realizer=realizer,
+            arc=learned_arc,
+            used_ids=used_ids,
+            constructions_used=constructions_used,
+        )
+
         if style == "narrative":
-            body = self._compose_narrative(clean_topic, snapshot, grounded_sents)
+            body = self._compose_narrative(clean_topic, snapshot, grounded_sents, learned_sents)
         else:
-            body = self._compose_expository(clean_topic, snapshot, grounded_sents)
+            body = self._compose_expository(
+                clean_topic,
+                snapshot,
+                grounded_sents,
+                learned_sents,
+                constructions_used,
+            )
 
         if doc_ids:
             body = f"{body}\n\n[Grounded in: {', '.join(doc_ids)}]"
@@ -294,5 +384,7 @@ class DiscourseComposer:
             "concept": clean_topic,
             "style": style,
             "sources": doc_ids,
+            "learned_skills_used": learned_skills_used,
+            "constructions_used": constructions_used,
             "content": body,
         }
