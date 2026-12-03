@@ -1,6 +1,6 @@
 # HBLLM — Remaining Work & Hugging Face Knowledge Ingestion Guide
 
-> **Baseline:** Branch `audit/2026-12-02-remediation` (20 commits on top of `master`, latest `07e19d01`, addressing P0–P3 remediation from [`reports/audit/2026-12-02_full_project_audit.md`](../../reports/audit/2026-12-02_full_project_audit.md) plus uniform bottom-up learning, domain-purity seed cleanup, and ADR 009 governance).
+> **Baseline:** Branch `audit/2026-12-02-remediation` (20 commits on top of `master`, latest `07e19d01`, addressing P0–P3 remediation from `reports/audit/2026-12-02_full_project_audit.md` plus uniform bottom-up learning, domain-purity seed cleanup, and ADR 009 governance).
 
 ---
 

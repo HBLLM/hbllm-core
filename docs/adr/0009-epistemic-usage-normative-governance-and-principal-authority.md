@@ -33,7 +33,7 @@ HBLLM adds **three domain-agnostic Layer-0/Kernel primitives** inside `core/hbll
 
 ### Primitive 1: Epistemic Modality & Usage Boundaries (`EpistemicModality`, `KnowledgeUsage`)
 
-Extend `Provenance` ([types.py](../../hbllm/hcir/types.py)) and corpus/curriculum ingestion metadata with two structured governance fields:
+Extend `Provenance` (`hbllm/hcir/types.py`) and corpus/curriculum ingestion metadata with two structured governance fields:
 
 - **`epistemic_modality` (`EpistemicModality` StrEnum):**
   - `OBSERVED` — directly verified sensor/runtime telemetry or executed outcome
@@ -67,7 +67,7 @@ Extend `Provenance` ([types.py](../../hbllm/hcir/types.py)) and corpus/curriculu
 
 ### Primitive 2: Monotonic Normative Constraint Lattice (`NormativeTier`, `NormativeEvaluator`)
 
-Model laws and policies uniformly as declarative **`ConstraintNode`**s ([nodes.py](../../hbllm/hcir/nodes.py)) carrying structured governance properties (`normative_tier`, `jurisdiction`, `capability_patterns`, `allowed_trust_tiers`, `enforcement`):
+Model laws and policies uniformly as declarative **`ConstraintNode`**s (`hbllm/hcir/nodes.py`) carrying structured governance properties (`normative_tier`, `jurisdiction`, `capability_patterns`, `allowed_trust_tiers`, `enforcement`):
 
 ```text
 Tier 0 — UNIVERSAL_SAFETY (Innate core seed; immutable by runtime/users)

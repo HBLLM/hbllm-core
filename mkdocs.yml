@@ -135,6 +135,7 @@ nav:
       - Canonical .hcir Format Spec: architecture/hcir-canonical-format.md
       - Homoiconic VM Migration Plan: architecture/homoiconic-vm-migration-plan.md
       - Fuzzy Cognition Migration Plan: architecture/fuzzy-cognition-migration-plan.md
+      - Remaining Work & Roadmap: architecture/remaining-work.md
       - Cortical World Model: architecture/cortical-world-model.md
       - Symbol Grounding (SGE): architecture/grounding.md
       - Language & Reading: architecture/language-and-reading.md
