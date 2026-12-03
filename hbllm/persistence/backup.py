@@ -6,7 +6,7 @@ Backs up all SQLite databases in the data directory to:
 - Cloud storage (S3-compatible) for disaster recovery
 
 Usage:
-    from hbllm.backup import BackupManager
+    from hbllm.persistence.backup import BackupManager
 
     manager = BackupManager(data_dir="./data")
 

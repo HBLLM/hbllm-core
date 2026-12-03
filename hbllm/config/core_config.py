@@ -14,7 +14,6 @@ import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from hbllm.config.brain_profile import BrainProfile, load_profile
-from hbllm.modules.adapter_registry import AdapterRegistryConfig
 from hbllm.network.cluster_config import ClusterConfig
 
 
@@ -77,7 +76,6 @@ class HBLLMCoreConfig(BaseModel):
 
     # Nested configurations
     cluster: ClusterConfig = Field(default_factory=ClusterConfig)
-    adapters: AdapterRegistryConfig = Field(default_factory=AdapterRegistryConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
 
     # Global paths

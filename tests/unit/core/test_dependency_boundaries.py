@@ -3,9 +3,7 @@
 Verifies that:
 1. Core runtime submodules (continual learning, developmental adapter plugins, graph IR)
    do not transitively load heavy server or enterprise database modules.
-2. PEP 562 lazy loading in hbllm.memory resolves attributes on demand
-   without leaking dependencies at package import time.
-3. pyproject.toml maintains clean segregation between core dependencies and optional extras.
+2. pyproject.toml maintains clean segregation between core dependencies and optional extras.
 """
 
 from __future__ import annotations
@@ -106,33 +104,6 @@ if leaked:
     result = _run_in_fresh_subprocess(code)
     assert result.returncode == 0, (
         f"HCIR runtime bootstrap leaked heavy dependencies:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-    )
-
-
-def test_memory_lazy_loading_and_resolution() -> None:
-    """Importing hbllm.memory must provide unified interface and resolve MemoryNode on demand."""
-    code = """
-import sys
-import hbllm.memory as mem
-
-# Interface and types must be immediately available
-assert hasattr(mem, "UnifiedMemoryInterface")
-assert hasattr(mem, "MemoryType")
-assert hasattr(mem, "SearchResult")
-
-# dir() contains both eager and lazy exports
-exports = dir(mem)
-assert "MemoryNode" in exports
-assert "ConceptExtractor" in exports
-assert "UnifiedMemoryInterface" in exports
-
-# On-demand resolution
-node_cls = mem.MemoryNode
-assert node_cls is not None
-"""
-    result = _run_in_fresh_subprocess(code)
-    assert result.returncode == 0, (
-        f"Memory lazy loading verification failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     )
 
 

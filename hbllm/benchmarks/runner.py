@@ -1,13 +1,11 @@
 """
-HBLLM Benchmark Suite — Cognitive Architecture vs Monolithic Models.
+HBLLM Benchmark Suite — Pure-HCIR Cognitive OS Benchmarks.
 
-Measures what makes the zoning architecture different from standard LLMs:
-  1. Latency breakdown per cognitive node (routing, planning, critic, etc.)
-  2. Memory efficiency (LoRA adapters vs full-model per domain)
-  3. Domain specialisation accuracy (zone-routed vs single-model)
+Measures architectural behavior:
+  1. Latency breakdown across CognitiveGraph / TieredWorkspace / bus operations
+  2. Memory footprint vs monolithic model footprints
+  3. Domain routing latency
   4. Throughput under multi-tenant load
-  5. Self-expansion metrics (SpawnerNode auto-domain creation)
-  6. Continuous learning convergence (DPO feedback loop)
 
 Usage:
     python -m hbllm.benchmarks.runner --suite all

@@ -20,7 +20,7 @@ Supports:
 
 Usage::
 
-    from hbllm.skills.installer import SkillInstaller
+    from hbllm.hbpkg.installer import SkillInstaller
     from hbllm.hcir.skills.skill_store import HCIRSkillStore
 
     installer = SkillInstaller(
@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from hbllm.skills.parser import ParsedSkill, SkillParser
+from hbllm.hbpkg.parser import ParsedSkill, SkillParser
 
 logger = logging.getLogger(__name__)
 

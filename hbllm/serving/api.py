@@ -151,7 +151,6 @@ async def _boot_brain(
     from hbllm.hcir.kernel.governance.policies.policy_engine import PolicyEngine
     from hbllm.serving.cognitive_registry import get_cognitive_registry
     from hbllm.serving.prompt_context import ServingConfig
-    from hbllm.serving.provider import get_provider
     from hbllm.utils.hardware import is_slow_cpu
 
     is_slow = is_slow_cpu()
@@ -172,79 +171,7 @@ async def _boot_brain(
     cognitive_registry = get_cognitive_registry()
     _state["cognitive_registry"] = cognitive_registry
     _state.pop("cognitive_system", None)
-
-    provider_name = os.getenv("HBLLM_PROVIDER")
-    provider_model = os.getenv("HBLLM_PROVIDER_MODEL")
-
-    _KNOWN_PROVIDERS = {
-        "openai",
-        "anthropic",
-        "ollama",
-        "local",
-        "groq",
-        "nvidia",
-        "google",
-        "deepseek",
-    }
-
-    is_provider = False
-    if provider_name:
-        is_provider = True
-    elif "/" in model_size and not os.path.exists(model_size):
-        prefix = model_size.split("/")[0].lower()
-        if prefix in _KNOWN_PROVIDERS:
-            is_provider = True
-        else:
-            is_provider = False
-            logger.info("Detected HuggingFace model ID: %s — routing to local loading", model_size)
-
-    if is_provider:
-        prov = (
-            model_size
-            if ("/" in model_size and not provider_name)
-            else (
-                f"{provider_name}/{provider_model}"
-                if provider_model
-                else (provider_name or model_size)
-            )
-        )
-        provider_base_urls = {
-            "openai": "OPENAI_BASE_URL",
-            "ollama": "OLLAMA_BASE_URL",
-            "groq": "GROQ_BASE_URL",
-            "nvidia": "NVIDIA_BASE_URL",
-        }
-        selected_base_url_key = (
-            provider_base_urls.get(provider_name.lower()) if provider_name else None
-        )
-        base_url = (
-            os.getenv("HBLLM_PROVIDER_BASE_URL")
-            or (os.getenv(selected_base_url_key) if selected_base_url_key else None)
-            or os.getenv("OPENAI_BASE_URL")
-            or os.getenv("OLLAMA_BASE_URL")
-            or os.getenv("GROQ_BASE_URL")
-            or os.getenv("NVIDIA_BASE_URL")
-        )
-        provider_env_keys = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "groq": "GROQ_API_KEY",
-            "nvidia": "NVIDIA_API_KEY",
-        }
-        selected_env_key = provider_env_keys.get(provider_name.lower()) if provider_name else None
-        api_key = os.getenv("HBLLM_PROVIDER_API_KEY") or (
-            os.getenv(selected_env_key) if selected_env_key else None
-        )
-        provider_kwargs: dict[str, Any] = {}
-        if base_url:
-            provider_kwargs["base_url"] = base_url
-        if api_key:
-            provider_kwargs["api_key"] = api_key
-        try:
-            _state["provider"] = get_provider(prov, **provider_kwargs)
-            logger.info("Initialized external LLM provider alongside HCIR: %s", prov)
-        except Exception as exc:
-            logger.warning("Optional provider '%s' unavailable: %s", prov, exc)
+    _state.pop("provider", None)
 
     # 3. Load External Plugins
     import pathlib
@@ -335,30 +262,9 @@ async def _shutdown_brain() -> None:
 # ─── FastAPI Application ──────────────────────────────────────────────────────
 
 
-async def _boot_provider_mode() -> None:
-    """Lightweight mode: use external LLM providers without the full brain."""
-    import os
-
-    from hbllm.serving.provider import get_provider
-
-    provider_name = os.getenv("HBLLM_PROVIDER", "openai")
-    provider_model = os.getenv("HBLLM_PROVIDER_MODEL", None)
-
-    kwargs = {}
-    if provider_model:
-        kwargs["model"] = provider_model
-
-    provider = get_provider(provider_name, **kwargs)
-    _state["provider"] = provider
-    _state["mode"] = "provider"
-    _state["bus"] = None
-
-    logger.info("Provider mode: %s (no full brain)", provider.name)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> Any:
-    """Boot the brain on startup, fall back to provider mode if it fails."""
+    """Boot the Pure-HCIR Cognitive OS serving pipeline on startup."""
     import os
 
     workers = int(os.getenv("WEB_CONCURRENCY", os.getenv("WORKERS", "1")))
@@ -413,11 +319,11 @@ async def lifespan(app: FastAPI) -> Any:
 
     try:
         await _boot_brain(app=app, model_size=model_size)
-        logger.info("Full brain pipeline active")
+        logger.info("Pure-HCIR serving pipeline active")
     except (ImportError, RuntimeError, ConnectionError, OSError) as e:
-        logger.error("Full brain boot failed: %s — falling back to provider-only mode.", e)
+        logger.error("Full pipeline boot degraded: %s — running stateless Pure-HCIR fallback.", e)
         _state["brain_degraded"] = True
-        await _boot_provider_mode()
+        _state["mode"] = "hcir"
 
     # ── Cloud features (SaaS layer) — graceful fallback for OSS mode ──
     try:
@@ -1011,48 +917,12 @@ async def _prepare_chat_context(
     except Exception as e:
         logger.warning("Memory recall failed (non-fatal): %s", e)
 
-    # 3. Context compression (if recalled_context > ~300 tokens / 1200 chars)
+    # 3. Context compression (deterministic truncation when context > ~300 tokens / 1200 chars)
     if len(ctx.recalled_context) > 1200:
-        provider = None
-        if _state.get("provider"):
-            provider = _state["provider"]
-        elif _state.get("brain") and hasattr(_state["brain"], "provider"):
-            provider = _state["brain"].provider
-
-        if provider:
-            original_recalled = ctx.recalled_context
-            try:
-                compress_resp = await provider.generate(
-                    [
-                        {
-                            "role": "system",
-                            "content": (
-                                "Compress the following recalled memories into a concise "
-                                "bullet-point list of key facts relevant to the user's query. "
-                                "Keep only essential information. Be extremely concise."
-                            ),
-                        },
-                        {
-                            "role": "user",
-                            "content": (
-                                f"User query: {user_text}\n\nRecalled memories:\n{ctx.recalled_context}"
-                            ),
-                        },
-                    ]
-                )
-                ctx.recalled_context = compress_resp.content
-                logger.debug(
-                    "[ContextLayer] Compressed recalled context: %d → %d chars",
-                    len(original_recalled),
-                    len(ctx.recalled_context),
-                )
-            except Exception as e:
-                # Strict fallback: truncate oldest memories instead of using raw
-                logger.warning("Context compression failed — truncating oldest: %s", e)
-                ctx.recalled_context = ctx.recalled_context[:1200]
-                last_sep = ctx.recalled_context.rfind("\n---\n")
-                if last_sep > 600:
-                    ctx.recalled_context = ctx.recalled_context[:last_sep]
+        ctx.recalled_context = ctx.recalled_context[:1200]
+        last_sep = ctx.recalled_context.rfind("\n---\n")
+        if last_sep > 600:
+            ctx.recalled_context = ctx.recalled_context[:last_sep]
 
     logger.debug(
         "[ContextLayer] Prepared context: history=%d, recent=%d, recalled=%d, summary=%d chars",
@@ -1063,158 +933,6 @@ async def _prepare_chat_context(
     )
 
     return filtered_history, ctx
-
-
-# ─── Provider-based Chat (lightweight) ────────────────────────────────────────
-
-
-async def _chat_via_provider(request: ChatRequest) -> ChatResponse:
-    """Handle chat using the LLM provider abstraction (no brain pipeline)."""
-    from hbllm.serving.provider import get_provider
-
-    correlation_id = str(uuid.uuid4())
-
-    # Resolve provider: request override → state default
-    if request.provider:
-        if (
-            request.provider == "local"
-            and _state.get("brain")
-            and hasattr(_state["brain"], "provider")
-        ):
-            provider = _state["brain"].provider
-        else:
-            provider = get_provider(request.provider)
-    elif "provider" in _state:
-        provider = _state["provider"]
-    elif _state.get("brain") and hasattr(_state["brain"], "provider"):
-        provider = _state["brain"].provider
-    else:
-        raise HTTPException(status_code=503, detail="No LLM provider configured")
-
-    # Build messages
-    messages = []
-
-    bus = _state.get("bus")
-    system_content = request.system_prompt
-    if not system_content:
-        if bus:
-            try:
-                from hbllm.serving.prompt_context import get_dynamic_system_prompt
-
-                system_content = await get_dynamic_system_prompt(
-                    bus, request.tenant_id, "api_server"
-                )
-            except Exception as e:
-                logger.warning("Failed to generate dynamic system prompt: %s", e)
-        if not system_content:
-            system_content = (
-                "You are Sentra, an advanced cognitive AI assistant powered by the HBLLM modular architecture. "
-                "You have access to various cognitive and tool modules, including a BrowserNode (which allows "
-                "you to browse the web and search for real-time information), an ExecutionNode (for running "
-                "Python code in a secure sandbox), a LogicNode (powered by Z3 for symbolic reasoning), and a "
-                "persistent memory node. Be helpful, precise, and accurate."
-            )
-
-    # ── RAG: inject relevant knowledge base context ──
-    rag_context = ""
-    vector_store = _state.get("vector_store")
-    embeddings_svc = _state.get("embeddings")
-    if vector_store and embeddings_svc:
-        try:
-            query_embedding = await embeddings_svc.embed_single(request.text)
-            results = vector_store.search(
-                tenant_id=request.tenant_id,
-                query_embedding=query_embedding,
-                top_k=3,
-                min_score=0.4,
-            )
-            if results:
-                context_parts = []
-                for r in results:
-                    context_parts.append(f"[{r['filename']}]: {r['content']}")
-                rag_context = "\n\n".join(context_parts)
-                system_content += (
-                    "\n\n--- Relevant Knowledge Base Documents ---\n"
-                    + rag_context
-                    + "\n--- End of Documents ---\n"
-                    "Use the above documents to inform your answer when relevant."
-                )
-        except Exception as e:
-            logger.warning("RAG retrieval failed: %s", e)
-
-    # ── Shared context layer: retrieve history + memory recall ──
-    filtered_history: list[dict[str, Any]] = []
-    ctx = None
-    if bus:
-        filtered_history, ctx = await _prepare_chat_context(
-            bus,
-            request.tenant_id,
-            request.session_id,
-            request.text,
-            request.user_id,
-            request.device_id,
-            correlation_id,
-        )
-
-    # Inject memory context into system prompt
-    if ctx and ctx.summary_context:
-        system_content += (
-            "\n\n--- Sleep Summaries ---\n" + ctx.summary_context + "\n--- End Summaries ---"
-        )
-    if ctx and ctx.recalled_context:
-        system_content += (
-            "\n\n--- Recalled Memories ---\n" + ctx.recalled_context + "\n--- End Memories ---\n"
-            "Use the above recalled memories to inform your answer when relevant."
-        )
-
-    messages.append({"role": "system", "content": system_content})
-
-    # Append history turns in chronological order
-    for turn in filtered_history:
-        messages.append({"role": turn.get("role"), "content": turn.get("content", "")})
-
-    messages.append({"role": "user", "content": sanitize_input(request.text)})
-
-    # Apply policy engine if available
-    policy_engine = _state.get("policy_engine")
-    if policy_engine:
-        violation = policy_engine.check(request.text, tenant_id=request.tenant_id)
-        if violation and violation.get("action") == "block":
-            return ChatResponse(
-                tenant_id=request.tenant_id,
-                session_id=request.session_id,
-                correlation_id=correlation_id,
-                response_text=f"Request blocked by policy: {violation.get('reason', 'policy violation')}",
-                source_node="policy_engine",
-                provider_used=provider.name,
-            )
-
-    # Call provider
-    try:
-        response = await provider.generate(messages)
-    except Exception as e:
-        logger.error("Provider %s failed: %s", provider.name, e)
-        raise HTTPException(status_code=502, detail=f"LLM provider error: {e}")
-
-    # ── Track usage ──
-    usage_tracker = _state.get("usage_tracker")
-    if usage_tracker:
-        usage_tracker.record_chat(
-            tenant_id=request.tenant_id,
-            prompt_tokens=response.usage.get("prompt_tokens", 0),
-            completion_tokens=response.usage.get("completion_tokens", 0),
-            provider=provider.name,
-        )
-
-    return ChatResponse(
-        tenant_id=request.tenant_id,
-        session_id=request.session_id,
-        correlation_id=correlation_id,
-        response_text=response.content,
-        source_node="provider",
-        provider_used=provider.name,
-        usage=response.usage,
-    )
 
 
 # ─── Brain-based Chat (full pipeline) ────────────────────────────────────────
@@ -1467,9 +1185,11 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
     request.user_id = getattr(api_req.state, "user_id", None) or request.tenant_id
     request.device_id = getattr(api_req.state, "device_id", None) or "unknown"
 
-    # Explicit provider override always uses provider path
-    if request.provider:
-        return await _chat_via_provider(request)
+    if request.provider and request.provider.lower() not in ("pure-hcir", "hcir"):
+        raise HTTPException(
+            status_code=503,
+            detail="External LLM providers are disabled in Pure-HCIR Core.",
+        )
 
     lio = await _get_tenant_large_io_service(request.tenant_id)
     if lio.should_route_large_io(request.text):
@@ -1523,7 +1243,10 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
 
     if _state.get("brain") is not None:
         return await _chat_via_brain(request)
-    return await _chat_via_provider(request)
+    raise HTTPException(
+        status_code=503,
+        detail="Turn unresolved by Pure-HCIR and no brain pipeline is active.",
+    )
 
 
 @app.post("/v1/chat/stream")
@@ -1572,25 +1295,9 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
-        if _state.get("provider") is not None or request.provider:
-            prov_resp = await _chat_via_provider(request)
-
-            async def _prov_stream() -> Any:
-                import json as _json
-
-                for idx, tok in enumerate(prov_resp.response_text.split(" ")):
-                    piece = tok if idx == 0 else " " + tok
-                    yield f"data: {_json.dumps({'token': piece, 'done': False})}\n\n"
-                yield f"data: {_json.dumps({'token': '', 'done': True, 'correlation_id': correlation_id, 'source_node': 'provider'})}\n\n"
-
-            return StreamingResponse(
-                _prov_stream(),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
         raise HTTPException(
             status_code=503,
-            detail="Turn unresolved by Pure-HCIR and no external provider or brain bus configured",
+            detail="Turn unresolved by Pure-HCIR and no brain bus configured",
         )
 
     token_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -1819,27 +1526,9 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
-        provider = _state.get("provider")
-        if provider is not None and not request.stream:
-            prov_msgs = [{"role": m.role, "content": m.content} for m in request.messages]
-            prov_res = await provider.generate(prov_msgs)
-            return {
-                "id": f"chatcmpl-{correlation_id}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": request.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": prov_res.content},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": prov_res.usage,
-            }
         raise HTTPException(
             status_code=503,
-            detail="Turn unresolved by Pure-HCIR and no external provider or brain bus configured",
+            detail="Turn unresolved by Pure-HCIR and no brain bus configured",
         )
 
     if not request.stream:

@@ -24,10 +24,10 @@ class CognitiveDaemon:
 
     def __init__(
         self,
-        provider: str = "openai/gpt-4o-mini",
+        provider: str = "pure-hcir",
         *,
-        local: bool = False,
-        model_size: str = "125m",
+        local: bool = True,
+        model_size: str = "pure-hcir",
         checkpoint_path: str | None = None,
         data_dir: str = "data",
         host: str = "0.0.0.0",

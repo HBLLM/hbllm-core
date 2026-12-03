@@ -20,8 +20,6 @@ from __future__ import annotations
 import json
 import logging
 
-import pytest
-
 # ═══════════════════════════════════════════════════════════════════════
 # config.py
 # ═══════════════════════════════════════════════════════════════════════
@@ -107,34 +105,13 @@ class TestLogger:
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# utils/checkpoint.py
-# ═══════════════════════════════════════════════════════════════════════
-
-
-class TestCheckpoint:
-    def test_extract_model_state(self):
-        from hbllm.utils.checkpoint import extract_model_state
-
-        ckpt = {"model_state_dict": {"layer1.weight": [1, 2, 3]}, "optimizer": {}}
-        state = extract_model_state(ckpt)
-        assert "layer1.weight" in state
-
-    def test_extract_model_state_nested(self):
-        from hbllm.utils.checkpoint import extract_model_state
-
-        ckpt = {"state_dict": {"layer.weight": [1]}}
-        state = extract_model_state(ckpt)
-        assert len(state) > 0
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# backup.py
+# persistence/backup.py
 # ═══════════════════════════════════════════════════════════════════════
 
 
 class TestBackupManifest:
     def test_manifest_creation(self):
-        from hbllm.backup import BackupManifest
+        from hbllm.persistence.backup import BackupManifest
 
         m = BackupManifest(
             backup_id="bk-001",
@@ -149,7 +126,7 @@ class TestBackupManifest:
         assert d["checksum"] == "abc123"
 
     def test_to_json(self):
-        from hbllm.backup import BackupManifest
+        from hbllm.persistence.backup import BackupManifest
 
         m = BackupManifest(
             backup_id="bk-002",
@@ -166,20 +143,20 @@ class TestBackupManifest:
 
 class TestBackupManager:
     def test_init(self, tmp_path):
-        from hbllm.backup import BackupManager
+        from hbllm.persistence.backup import BackupManager
 
         mgr = BackupManager(data_dir=str(tmp_path / "data"), backup_dir=str(tmp_path / "backups"))
         assert mgr is not None
 
     def test_list_backups_empty(self, tmp_path):
-        from hbllm.backup import BackupManager
+        from hbllm.persistence.backup import BackupManager
 
         mgr = BackupManager(data_dir=str(tmp_path / "data"), backup_dir=str(tmp_path / "backups"))
         backups = mgr.list_backups()
         assert backups == []
 
     def test_create_and_list(self, tmp_path):
-        from hbllm.backup import BackupManager
+        from hbllm.persistence.backup import BackupManager
 
         data_dir = tmp_path / "data"
         data_dir.mkdir()
@@ -191,14 +168,14 @@ class TestBackupManager:
         assert len(backups) >= 1
 
     def test_stats(self, tmp_path):
-        from hbllm.backup import BackupManager
+        from hbllm.persistence.backup import BackupManager
 
         mgr = BackupManager(data_dir=str(tmp_path / "data"), backup_dir=str(tmp_path / "backups"))
         s = mgr.stats
         assert isinstance(s, dict)
 
     def test_cleanup(self, tmp_path):
-        from hbllm.backup import BackupManager
+        from hbllm.persistence.backup import BackupManager
 
         data_dir = tmp_path / "data"
         data_dir.mkdir()
@@ -208,87 +185,3 @@ class TestBackupManager:
             mgr.create_backup(label=f"backup_{i}")
         removed = mgr.cleanup(keep=3)
         assert removed >= 0
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# testing/__init__.py — MockProvider
-# ═══════════════════════════════════════════════════════════════════════
-
-
-class TestMockProvider:
-    @pytest.mark.asyncio
-    async def test_generate(self):
-        from hbllm.testing import MockProvider
-
-        provider = MockProvider()
-        # MockProvider.generate takes messages list, not plain string
-        result = await provider.generate([{"role": "user", "content": "Hello"}])
-        assert result is not None
-
-    @pytest.mark.asyncio
-    async def test_generate_custom_response(self):
-        from hbllm.testing import MockProvider
-
-        provider = MockProvider(default_response="Custom reply")
-        result = await provider.generate([{"role": "user", "content": "Q"}])
-        assert result is not None
-
-    @pytest.mark.asyncio
-    async def test_stream(self):
-        from hbllm.testing import MockProvider
-
-        provider = MockProvider()
-        chunks = []
-        async for chunk in provider.stream([{"role": "user", "content": "Hello"}]):
-            chunks.append(chunk)
-        assert len(chunks) > 0
-
-    def test_name(self):
-        from hbllm.testing import MockProvider
-
-        provider = MockProvider()
-        assert isinstance(provider.name, str)
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# modules/base_module.py & modules/lora.py
-# ═══════════════════════════════════════════════════════════════════════
-
-
-class TestModules:
-    def test_domain_module_node_import(self):
-        from hbllm.modules.base_module import DomainModuleNode
-
-        assert DomainModuleNode is not None
-
-    def test_lora_manager_import(self):
-        from hbllm.modules.lora import LoRAManager
-
-        assert LoRAManager is not None
-
-    def test_adapter_registry_import(self):
-        from hbllm.modules.adapter_registry import AdapterRegistry
-
-        assert AdapterRegistry is not None
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# model/grammar.py, model_loader.py, speculative.py
-# ═══════════════════════════════════════════════════════════════════════
-
-
-class TestModelModules:
-    def test_grammar_import(self):
-        from hbllm.model import grammar
-
-        assert grammar is not None
-
-    def test_model_loader_import(self):
-        from hbllm.model import model_loader
-
-        assert model_loader is not None
-
-    def test_speculative_import(self):
-        from hbllm.model import speculative
-
-        assert speculative is not None

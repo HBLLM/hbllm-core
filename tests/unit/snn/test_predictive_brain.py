@@ -8,7 +8,6 @@ neurons, population encoding/decoding, and predictive memory loading.
 from __future__ import annotations
 
 import time
-from typing import Any
 
 import pytest
 
@@ -332,77 +331,3 @@ class TestCognitiveStateEncoder:
         assert "urgency" in result
         val, unc = result["urgency"]
         assert unc >= 0.0
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Predictive Loader Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
-from hbllm.memory.predictive_loader import PredictiveLoader
-
-
-class TestPredictiveLoader:
-    """Validate anticipatory memory pre-fetching."""
-
-    @pytest.mark.asyncio
-    async def test_prefetch_and_retrieve(self) -> None:
-        """Prefetched domains should be retrievable."""
-
-        async def mock_fetch(domain: str) -> list[Any]:
-            return [f"result_for_{domain}_1", f"result_for_{domain}_2"]
-
-        loader = PredictiveLoader(fetch_fn=mock_fetch, confidence_threshold=0.1)
-        predictions = {"coding": 0.6, "testing": 0.3, "docs": 0.05}
-
-        fetched = await loader.prefetch(predictions)
-        assert fetched == 2  # coding + testing (docs below threshold)
-
-        results = loader.get("coding")
-        assert results is not None
-        assert len(results) == 2
-
-        miss = loader.get("docs")
-        assert miss is None
-
-    @pytest.mark.asyncio
-    async def test_cache_hit_rate(self) -> None:
-        """Hit rate should increase with repeated access."""
-
-        async def mock_fetch(domain: str) -> list[Any]:
-            return [f"{domain}_data"]
-
-        loader = PredictiveLoader(fetch_fn=mock_fetch, confidence_threshold=0.1)
-        await loader.prefetch({"coding": 0.8})
-
-        # 3 hits
-        for _ in range(3):
-            loader.get("coding")
-
-        # 1 miss
-        loader.get("unknown")
-
-        assert loader.hit_rate == 0.75  # 3/4
-
-    @pytest.mark.asyncio
-    async def test_max_cache_size_eviction(self) -> None:
-        """Exceeding max_cache_size should evict entries."""
-
-        async def mock_fetch(domain: str) -> list[Any]:
-            return [domain]
-
-        loader = PredictiveLoader(
-            fetch_fn=mock_fetch,
-            confidence_threshold=0.1,
-            max_cache_size=2,
-        )
-        await loader.prefetch({"a": 0.8, "b": 0.7, "c": 0.6})
-
-        stats = loader.stats()
-        assert stats["cache_size"] <= 2
-
-    @pytest.mark.asyncio
-    async def test_no_fetch_without_function(self) -> None:
-        """Without a fetch function, prefetch should be a no-op."""
-        loader = PredictiveLoader(fetch_fn=None)
-        fetched = await loader.prefetch({"coding": 0.9})
-        assert fetched == 0

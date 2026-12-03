@@ -4,13 +4,12 @@ Studio SNN (Spiking Neural Network) Endpoints.
 Exposes the cognitive SNN subsystem status including priming potentials,
 attention fatigue, reflex rules, expression/comprehension streams,
 and STDP plasticity diagnostics.
-
-Extracted from ``_legacy.py`` — see Work Stream 1.
 """
 
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -156,45 +155,67 @@ async def replay_cognitive_search(request: Request):
     if not query:
         raise HTTPException(status_code=400, detail="Query is required")
 
-    brain = get_brain()
-    memory_node = None
-    if brain:
-        node_map = get_node_map()
-        memory_node = node_map.get("MemoryNode")
+    from hbllm.hcir.graph import HCIRNodeType
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
 
-    if memory_node and hasattr(memory_node, "semantic_db"):
-        sem_db = memory_node.semantic_db
-    else:
-        from hbllm.memory.semantic import SemanticMemory
+    docs: list[tuple[str, dict[str, Any]]] = []
+    try:
+        reg = get_cognitive_registry()
+        sys_obj = reg.get_or_create(tenant_id)
+        for node in sys_obj.tiered_workspace.persistent.graph.nodes_by_type(HCIRNodeType.BELIEF):
+            claim = str(getattr(node, "claim", "") or "")
+            if claim:
+                docs.append((claim, {"category": "belief", "usefulness_score": 0.8}))
+    except Exception:
+        docs = []
 
-        sem_db = SemanticMemory()
-        if not sem_db.documents:
-            sem_db.store(
+    if not docs:
+        docs = [
+            (
                 "Winner content with physics mechanics and quantum physics equations.",
-                metadata={"category": "physics", "usefulness_score": 0.8},
-                tenant_id=tenant_id,
-            )
-            sem_db.store(
+                {"category": "physics", "usefulness_score": 0.8},
+            ),
+            (
                 "Runner content with software coding and python algorithms.",
-                metadata={"category": "coding", "usefulness_score": 0.5},
-                tenant_id=tenant_id,
+                {"category": "coding", "usefulness_score": 0.5},
+            ),
+        ]
+
+    q_terms = {w.strip(".,!?").lower() for w in query.split() if w.strip(".,!?")}
+
+    def _score(boosts: dict[str, float] | None) -> list[dict[str, Any]]:
+        scored: list[dict[str, Any]] = []
+        for idx, (doc, meta) in enumerate(docs):
+            words = {w.strip(".,!?").lower() for w in doc.split() if w.strip(".,!?")}
+            overlap = len(q_terms & words) / max(1, len(q_terms))
+            boost = 0.0
+            if boosts:
+                for kw, w in boosts.items():
+                    if str(kw).lower() in doc.lower():
+                        boost += float(w)
+            total = overlap + boost + 0.1 * float(meta.get("usefulness_score", 0.5))
+            scored.append(
+                {
+                    "id": f"doc_{idx}",
+                    "content": doc,
+                    "score": round(total, 4),
+                    "metadata": meta,
+                }
             )
+        scored.sort(key=lambda item: float(item["score"]), reverse=True)
+        return scored[:5]
 
-    # 1. Unprimed Search (baseline)
-    unprimed_env = sem_db.search(
-        query=query, top_k=5, tenant_id=tenant_id, priming_boosts=None, explain=True
-    )
-
-    # 2. Primed Search (replayed state)
-    primed_env = sem_db.search(
-        query=query, top_k=5, tenant_id=tenant_id, priming_boosts=priming_state, explain=True
-    )
-
-    unprimed_results = unprimed_env["results"] if isinstance(unprimed_env, dict) else unprimed_env
-    primed_results = primed_env["results"] if isinstance(primed_env, dict) else primed_env
-
-    # Compute ranking differentials
-    differentials = sem_db.get_ranking_differential(primed_results)
+    unprimed_results = _score(None)
+    primed_results = _score(priming_state or {})
+    unprimed_rank = {item["id"]: i for i, item in enumerate(unprimed_results)}
+    differentials = [
+        {
+            "id": item["id"],
+            "rank_delta": unprimed_rank.get(item["id"], idx) - idx,
+            "score": item["score"],
+        }
+        for idx, item in enumerate(primed_results)
+    ]
 
     return {
         "status": "success",

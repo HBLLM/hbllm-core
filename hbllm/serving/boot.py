@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from hbllm.runtime.bootstrap import CognitiveSystem
     from hbllm.security.permission_engine import PermissionEngine
     from hbllm.serving.cognitive_scheduler import ServingTaskScheduler
-    from hbllm.workspace.workspace_manager import WorkspaceManager
+    from hbllm.serving.workspace_manager import WorkspaceManager
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +206,7 @@ class BootOrchestrator:
 
         # ── 7. Initialize WorkspaceManager ─────────────────────────
         if cfg.enable_workspaces:
-            from hbllm.workspace.workspace_manager import WorkspaceManager
+            from hbllm.serving.workspace_manager import WorkspaceManager
 
             ctx.workspace_manager = WorkspaceManager(data_dir=cfg.data_dir)
             await ctx.workspace_manager.init_db()

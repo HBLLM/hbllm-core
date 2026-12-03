@@ -6,7 +6,7 @@ Provides the authoritative entry-point dispatching:
 - bench: run frozen benchmark evaluation suites (dev, heldout, local-suite, sge, ablation)
 - diagnostics: runtime health, hardware/Rust SIMD status, and cognitive subsystem status
 - info: architectural invariants and cortical loop summary
-- serve, agent, code, daemon, plugin, train, data: runtime and developer tools
+- serve, agent, code, daemon, plugin: runtime and developer tools
 """
 
 from __future__ import annotations
@@ -401,17 +401,19 @@ def cmd_info() -> None:
 
     typer.echo(
         f"""
-🧠 HBLLM Core v{__version__} — Human-Brain Inspired Cognitive OS
+🧠 HBLLM Core v{__version__} — Pure-HCIR Cognitive OS (LLM-Free Core)
 {"=" * 60}
 Invariants:
   1. Nodes emit intent. HCIR owns state (State Ownership).
   2. Operators calculate. HCIR decides reality (Reasoning Invariant).
   3. Zero LLM dependency in Cognitive Core (LLM-Independent).
-  4. Constitutional Governance on every transaction.
+  4. Constitutional Governance & ADR 009 Normative Gate on transactions/commands.
   5. Multi-Tenant Memory Isolation across 4 tiers.
   6. Forward architecture upgrade principle (No duct tape).
   7. Domain-agnostic General Intelligence core.
   8. Internal memory governance (No ad-hoc attributes).
+  9. Homoiconic Symbolic-First ("Code = CPU, Graph = Mind").
+ 10. Observe -> Learn bottom-up -> Use -> Execute (Minimal Seeds + Plugins).
 
 Cortical Epistemic Loop:
   Perception ──► Assimilation ──► Counterfactual Simulation ──► Deliberation ──► Motor Dispatch
@@ -507,9 +509,20 @@ def cmd_daemon(
 @plugin_app.command("list")
 def plugin_list() -> None:
     """List all installed dynamic plugins."""
-    from hbllm._cli_app import run_plugins
+    from hbllm.network.plugin_manager import PluginManager
 
-    run_plugins(argparse.Namespace())
+    plugin_dir = Path(__file__).resolve().parents[2] / "plugins"
+    pm = PluginManager(plugin_dirs=[plugin_dir])
+    discovered = pm.discover()
+    if not discovered:
+        typer.echo(f"No plugins found in {plugin_dir}/")
+        return
+    typer.echo(f"Found {len(discovered)} plugins:")
+    for p in discovered:
+        name = p.name or Path(p.path).stem
+        ver = p.version or "unknown"
+        desc = p.description or "No description provided."
+        typer.echo(f"  {name:<28} {ver:<10} {desc}")
 
 
 @plugin_app.command("new")
@@ -517,54 +530,36 @@ def plugin_new(
     name: str = typer.Argument(..., help="Name of the plugin to scaffold"),
 ) -> None:
     """Scaffold a new plugin."""
-    from hbllm._cli_app import run_plugin_new
+    plugin_slug = name.lower().replace("-", "_")
+    plugin_dir = Path(__file__).resolve().parents[2] / "plugins" / plugin_slug
+    if plugin_dir.exists():
+        typer.echo(f"Error: Plugin directory {plugin_dir} already exists.", err=True)
+        raise typer.Exit(code=1)
+    plugin_dir.mkdir(parents=True)
+    cls_name = plugin_slug.title().replace("_", "")
+    init_content = f'''"""{name} HBLLM Plugin."""
 
-    run_plugin_new(argparse.Namespace(name=name))
+from __future__ import annotations
 
+from hbllm.network.messages import Message
+from hbllm.plugin.sdk import HBLLMPlugin, subscribe
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Legacy Commands
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-@app.command("train")
-def cmd_train(
-    work_dir: str = typer.Option("./workspace", "--work-dir"),
-    model_size: str = typer.Option("125m", "--model-size"),
-    wandb_project: str | None = typer.Option(None, "--wandb-project"),
-) -> None:
-    """Run pre-training loop (legacy)."""
-    from hbllm._cli_app import run_train
-
-    run_train(
-        argparse.Namespace(
-            work_dir=work_dir,
-            model_size=model_size,
-            wandb_project=wandb_project,
-        )
-    )
+__plugin__ = {{
+    "name": "{name}",
+    "version": "0.1.0",
+    "description": "Custom HBLLM plugin.",
+}}
 
 
-@app.command("data")
-def cmd_data(
-    work_dir: str = typer.Option("./workspace", "--work-dir"),
-    dataset: str = typer.Option("fineweb", "--dataset"),
-    samples: int = typer.Option(100_000, "--samples"),
-    vocab_size: int = typer.Option(32768, "--vocab-size"),
-    seq_len: int = typer.Option(2048, "--seq-len"),
-) -> None:
-    """Run data preparation pipeline (legacy)."""
-    from hbllm._cli_app import run_pipeline
+class {cls_name}Plugin(HBLLMPlugin):
+    """Custom plugin node."""
 
-    run_pipeline(
-        argparse.Namespace(
-            work_dir=work_dir,
-            dataset=dataset,
-            samples=samples,
-            vocab_size=vocab_size,
-            seq_len=seq_len,
-        )
-    )
+    @subscribe("example.topic")
+    async def handle_example(self, message: Message) -> None:
+        print(f"[{plugin_slug}] Received: {{message.payload}}")
+'''
+    (plugin_dir / "__init__.py").write_text(init_content, encoding="utf-8")
+    typer.echo(f"Scaffolded plugin '{name}' at {plugin_dir}")
 
 
 def main() -> Any:

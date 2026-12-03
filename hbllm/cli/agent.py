@@ -112,14 +112,6 @@ async def _run_agent(
     else:
         console.print("[yellow]⚠️ No developer plugins active. Pure-HCIR reasoning only.[/]")
 
-    provider = None
-    try:
-        from hbllm.serving.provider import get_provider
-
-        provider = get_provider(model)
-    except Exception:
-        provider = None
-
     async def _execute_query(prompt_text: str) -> str:
         turn_result = await asyncio.to_thread(
             cog_sys.process_dialogue, prompt_text, speaker_id="developer"
@@ -127,12 +119,6 @@ async def _run_agent(
         resp_text = str(getattr(turn_result, "response_text", "") or "")
         if bool(getattr(turn_result, "is_success", False)) and resp_text:
             return resp_text
-        if provider is not None:
-            llm_resp = await provider.generate(
-                messages=[{"role": "user", "content": prompt_text}],
-                max_tokens=1024,
-            )
-            return str(getattr(llm_resp, "content", "") or str(llm_resp))
         return resp_text or "[HCIR] Instruction parsed; no action output returned."
 
     if task:
@@ -187,10 +173,8 @@ def register_subcommands(subparsers: object) -> None:
     )
     agent_parser.add_argument(
         "--model",
-        default=os.environ.get(
-            "HBLLM_DEFAULT_MODEL", os.environ.get("HBLLM_MODEL", "openai/gpt-4o-mini")
-        ),
-        help="Model provider identifier (e.g. openai/gpt-4o, anthropic/claude-3-5-sonnet, ollama/llama3, groq/llama3-8b-8192, nvidia/meta/llama-3.1-70b-instruct)",
+        default=os.environ.get("HBLLM_DEFAULT_MODEL", os.environ.get("HBLLM_MODEL", "pure-hcir")),
+        help="Runtime profile identifier (default: pure-hcir)",
     )
     agent_parser.add_argument(
         "--no-approval",
@@ -232,10 +216,8 @@ def register_subcommands(subparsers: object) -> None:
     )
     code_parser.add_argument(
         "--model",
-        default=os.environ.get(
-            "HBLLM_DEFAULT_MODEL", os.environ.get("HBLLM_MODEL", "openai/gpt-4o-mini")
-        ),
-        help="Model provider identifier (e.g. openai/gpt-4o, anthropic/claude-3-5-sonnet, ollama/llama3, groq/llama3-8b-8192, nvidia/meta/llama-3.1-70b-instruct)",
+        default=os.environ.get("HBLLM_DEFAULT_MODEL", os.environ.get("HBLLM_MODEL", "pure-hcir")),
+        help="Runtime profile identifier (default: pure-hcir)",
     )
     code_parser.add_argument(
         "--no-approval",

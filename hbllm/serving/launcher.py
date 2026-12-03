@@ -86,22 +86,6 @@ class HCIRCognitiveNode(Node):
 
 def _create_node(node_id: str, config: ClusterConfig) -> Node | None:
     """Create a Node instance from its ID string."""
-    if node_id.startswith("domain:"):
-        domain_name = node_id.split(":", 1)[1]
-        from hbllm.modules.base_module import DomainModuleNode
-
-        return DomainModuleNode(
-            node_id=f"domain_{domain_name}",
-            domain_name=domain_name,
-            model=None,  # type: ignore[arg-type]
-            tokenizer=None,
-        )
-
-    if node_id == "memory":
-        from hbllm.memory.memory_node import MemoryNode
-
-        return MemoryNode(node_id=node_id)
-
     hcir_roles = {
         "hcir",
         "router",
@@ -292,8 +276,6 @@ def _handle_list_nodes() -> None:
     """Print all available node types."""
     node_map = {
         "hcir": "HCIRCognitiveNode — Canonical Pure-HCIR Cognitive OS runtime",
-        "memory": "MemoryNode — Episodic + semantic storage",
-        "domain:<name>": "DomainModuleNode — Domain expert (e.g. domain:math)",
     }
     print("╔══ Available HBLLM Node Types ══")
     for node_id, desc in node_map.items():

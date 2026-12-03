@@ -7,13 +7,11 @@ creates and starts nodes.
 
 Plugin format:
     plugins/my_domain.py:
-        __plugin__ = {"name": "my_domain", "version": "1.0", "description": "Custom domain expert"}
+        __plugin__ = {"name": "my_domain", "version": "1.0", "description": "Custom domain plugin"}
 
         async def register(bus, registry):
-            from hbllm.modules.base_module import DomainModuleNode
-            node = DomainModuleNode(node_id="domain_custom", domain_name="custom", ...)
-            await node.start(bus)
-            return [node]
+            from hbllm.plugin.sdk import HBLLMPlugin
+            ...
 """
 
 from __future__ import annotations

@@ -13,7 +13,6 @@ from hbllm.hcir.adapters.memory_consistency import (
     MemoryIdentityBridge,
     MemoryMigrationReceipt,
 )
-from hbllm.hcir.adapters.memory_migration_proxy import MemoryMigrationProxy
 from hbllm.hcir.adapters.node_adapter import NodeAdapter
 from hbllm.hcir.adapters.sensor_adapter import SensorCapabilityAdapter, SensorReading
 from hbllm.hcir.adapters.snn_adapter import (
@@ -46,7 +45,6 @@ __all__ = [
     "MemoryIdentityBridge",
     "MemoryMigrationReceipt",
     "MemoryFallbackEvent",
-    "MemoryMigrationProxy",
     # Neuromorphic SNN
     "SNNCapabilityExecutor",
     "SNNPopulationConfig",
