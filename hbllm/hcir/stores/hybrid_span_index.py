@@ -281,7 +281,8 @@ class _PyTenantIndex:
         sparse_q_norm = math.sqrt(sum(v * v for v in sparse_q_weights.values()))
 
         k1, b = 1.5, 0.75
-        scored: dict[int, tuple[float, float, float, float, float, int | None]] = {}
+        scored: dict[int, tuple[float, float, float, float, float]] = {}
+        exact_offsets: dict[int, int | None] = {}
 
         for slot in candidates:
             rec = self.spans[slot]
@@ -363,8 +364,8 @@ class _PyTenantIndex:
                     bm25_score,
                     sparse_score,
                     dense_score,
-                    exact_offset,
                 )
+                exact_offsets[slot] = exact_offset
 
         if not scored:
             return []
@@ -393,7 +394,7 @@ class _PyTenantIndex:
                 scored[slot][2],
                 scored[slot][3],
                 scored[slot][4],
-                scored[slot][5],
+                exact_offsets[slot],
             )
             for slot, total in rrf_totals.items()
         ]
