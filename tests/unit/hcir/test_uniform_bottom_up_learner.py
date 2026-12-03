@@ -531,3 +531,18 @@ def test_skill_compiler_sanitization_and_unified_learner_bridges() -> None:
     assert "troubleshoot" in merged_cues.get("diagnostic", ())
     _, detected_style = extract_topic_and_style("troubleshoot drain pump", style_cues=merged_cues)
     assert detected_style == "diagnostic"
+
+    # 5. Morphological open-relation filter & pure-adjective modifier detection
+    from hbllm.hcir.language.english.morphology import EnglishMorphology
+    from hbllm.hcir.language.reading_curriculum import _is_pure_modifier_object
+    from hbllm.hcir.language.synthesis_evolution import _is_valid_open_relation
+
+    morph = EnglishMorphology()
+    assert _is_valid_open_relation("may", morph) is False
+    assert _is_valid_open_relation("from", morph) is False
+    assert _is_valid_open_relation("diagnoses", morph) is True
+    assert _is_valid_open_relation("repairs", morph) is True
+    assert _is_valid_open_relation("located_in", morph) is True
+    assert _is_valid_open_relation("is_a", morph) is True
+    assert _is_pure_modifier_object("large") is True
+    assert _is_pure_modifier_object("painter") is False

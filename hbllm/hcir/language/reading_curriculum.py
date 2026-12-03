@@ -256,7 +256,37 @@ def _split_sentences_safe(text: str) -> list[str]:
 
 
 _CORE_PARSER_SINGLETON: Any | None = None
+_CORE_MORPH_SINGLETON: Any | None = None
 _PARSER_CACHE: dict[tuple[str, int], Any] = {}
+
+
+def _get_english_morphology() -> Any:
+    global _CORE_MORPH_SINGLETON
+    if _CORE_MORPH_SINGLETON is None:
+        from hbllm.hcir.language.english.morphology import EnglishMorphology
+
+        _CORE_MORPH_SINGLETON = EnglishMorphology()
+    return _CORE_MORPH_SINGLETON
+
+
+def _is_pure_modifier_object(obj: str, ontology_store: Any | None = None) -> bool:
+    """Return True when single-word English object is purely an adjective/adverb (not a noun)."""
+    clean = obj.strip().lower()
+    if not clean or "_" in clean or " " in clean or not clean.isalpha():
+        return False
+    mt = _get_english_morphology().analyze(clean, _allow_fuzzy=False)
+    pos = str(getattr(mt.pos, "value", mt.pos))
+    alt_vals = {p.strip() for p in str(mt.features.get("alt_pos", "")).split(",") if p.strip()}
+    if pos in ("adj", "adv") and "noun" not in alt_vals:
+        return True
+    if ontology_store is not None:
+        entries = ontology_store.lookup(clean, language="en")
+        if entries:
+            pos_tags = {str(getattr(e, "pos", "")).lower() for e in entries}
+            mod_tags = {"a", "s", "adj", "adjective", "r", "adv", "adverb"}
+            if (pos_tags & mod_tags) and not (pos_tags & {"n", "noun"}):
+                return True
+    return False
 
 
 def _detect_script_language(text: str) -> str:
@@ -567,9 +597,15 @@ def extract_propositions_from_text(
                 obj = _extract_head_from_np(pat_raw) or _extract_object_label(pat_ref)
                 adj_mods = _extract_np_modifiers(pat_raw)
             if obj and obj not in _GARBAGE_OBJ:
+                rel_out = (
+                    "has_property"
+                    if not is_non_english
+                    and _is_pure_modifier_object(obj, ontology_store=ontology_store)
+                    else "is_a"
+                )
                 if _add(
                     subj,
-                    "is_a",
+                    rel_out,
                     obj,
                     orig_sent,
                     polarity=polarity,

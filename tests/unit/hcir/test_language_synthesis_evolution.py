@@ -82,6 +82,16 @@ def test_hf_training_mines_constructions_and_evolves_discourse_skills() -> None:
         arc, arc_skill_id = realizer.select_discourse_arc("expository")
         assert arc_skill_id is not None
         assert len(arc) >= 2
+        composed_skills = [
+            sk
+            for sk in discourse_skills
+            if int((sk.properties or {}).get("hierarchy_level", 1)) >= 2
+        ]
+        assert composed_skills
+        assert any(
+            str(cid).startswith("skill_lang_l1_")
+            for cid in (composed_skills[0].properties or {}).get("callee_skills", [])
+        )
 
         # Composer uses learned constructions & skills automatically
         composer = DiscourseComposer(

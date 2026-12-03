@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
-from hbllm.hcir.graph import ConstructionNode, SkillNode
+from hbllm.hcir.graph import ConstructionNode, NodeLifecycle, SkillNode
 from hbllm.hcir.nodes import HCIRNodeType
 from hbllm.hcir.skills.library_learner import LibraryLearner, sanitize_stream_for_cross_seed
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
@@ -34,6 +34,70 @@ _BAD_SYNTAX_CHARS = ":;\"()[].,?!0123456789“”‘’'-"
 _NEGATION_TOKENS = frozenset({"no", "not", "never", "neither", "nor"})
 _VALID_RELATION_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _FUNCTIONAL_POS_VALUES = frozenset({"verb", "aux", "det", "prep", "adv", "conj"})
+_NON_PREDICATE_POS = frozenset({"aux", "prep", "det", "conj", "pron"})
+
+
+def _is_valid_open_relation(rel: str, morph: Any) -> bool:
+    """Validate an open relation syntactically and morphologically (no closed whitelist)."""
+    norm = rel.strip().lower()
+    if not norm or norm.startswith("not_") or not _VALID_RELATION_RE.match(norm):
+        return False
+    if "_" in norm:
+        return True
+    mt = morph.analyze(norm, _allow_fuzzy=False)
+    pos = str(getattr(mt.pos, "value", mt.pos))
+    return pos not in _NON_PREDICATE_POS
+
+
+def _build_level1_relation_skill(rel: str, *, language: str, node_scope: Scope) -> SkillNode:
+    """Create a minimal Level-1 realization ``SkillNode`` so higher skills compose via CALL."""
+    digest = hashlib.sha256(f"{language}:l1:{rel}".encode()).hexdigest()[:8]
+    stream = InstructionStream(
+        author="language_synthesis_evolution",
+        description=f"Level-1 realize skill for {rel}",
+        instructions=[
+            Instruction(
+                opcode=Opcode.UNIFY,
+                cost_estimate=5,
+                params={
+                    "pattern": {"relation": rel, "subject": "?subj", "object": "?obj"},
+                    "bind": "$r0",
+                },
+            ),
+            Instruction(
+                opcode=Opcode.CALL,
+                cost_estimate=10,
+                params={
+                    "goal_pattern": {
+                        "intent": "realize",
+                        "relation": rel,
+                        "subject": "?subj",
+                        "object": "?obj",
+                    },
+                    "bind": "$r0",
+                },
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    )
+    return SkillNode(
+        id=f"skill_lang_l1_{rel}",
+        skill_name=f"realize_{rel}",
+        description=f"Level-1 relation realization skill ({rel}, {digest})",
+        parameters=[
+            {"name": "subj", "role": "subject", "required": True, "default": None},
+            {"name": "obj", "role": "object", "required": True, "default": None},
+        ],
+        bytecode_stream=stream.model_dump(),
+        alpha_success=3.0,
+        beta_failure=1.0,
+        success_rate=0.75,
+        lifecycle=NodeLifecycle.ACTIVE,
+        provenance=Provenance(created_by="language_synthesis_evolution"),
+        scope=node_scope,
+        properties={"hierarchy_level": 1, "relation": rel},
+        tags=["language_l1_skill", rel],
+    )
 
 
 @dataclass(frozen=True)
@@ -287,11 +351,7 @@ class LanguageSynthesisLearner:
             s_idx = int(getattr(prop, "sentence_idx", 0) or 0)
 
             rel_norm = rel.lower()
-            if (
-                not rel_norm
-                or rel_norm.startswith("not_")
-                or not _VALID_RELATION_RE.match(rel_norm)
-            ):
+            if not _is_valid_open_relation(rel_norm, morph):
                 continue
             rel = rel_norm
             if subj and obj:
@@ -312,6 +372,7 @@ class LanguageSynthesisLearner:
         cxn_ops: list[TransactionOperation] = []
         constructions_mined = len(scored_tmpls)
         selected_tmpls = scored_tmpls[: max(1, int(max_constructions))]
+        seen_l1_rels: set[str] = set()
         for _score, rel, tmpl, support in selected_tmpls:
             digest = hashlib.sha256(f"{language}:{rel}:{tmpl}".encode()).hexdigest()[:8]
             cid = f"cxn_synth_{rel}_{digest}"
@@ -343,6 +404,16 @@ class LanguageSynthesisLearner:
                     node_data=cxn.model_dump(),
                 )
             )
+            if rel not in seen_l1_rels:
+                seen_l1_rels.add(rel)
+                l1_sk = _build_level1_relation_skill(rel, language=language, node_scope=node_scope)
+                cxn_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=l1_sk.id,
+                        node_data=l1_sk.model_dump(),
+                    )
+                )
 
         constructions_committed = 0
         if cxn_ops:
@@ -383,11 +454,13 @@ class LanguageSynthesisLearner:
         skills_evolved = 0
         skills_committed = 0
         if para_traces:
+            para_traces.sort(key=lambda st: len(st.instructions), reverse=True)
+            bounded_traces = para_traces[: max(12, int(max_skills) * 2)]
             learner = LibraryLearner(tiered_workspace=workspace, tenant_id=tid)
-            for stream in para_traces:
+            for stream in bounded_traces:
                 learner.record_stream(stream, tenant_id=tid, domain="language")
-            if len(para_traces) == 1:
-                sanitized, _ = sanitize_stream_for_cross_seed(para_traces[0])
+            if len(bounded_traces) == 1:
+                sanitized, _ = sanitize_stream_for_cross_seed(bounded_traces[0])
                 learner.record_stream(sanitized, tenant_id=tid, domain="language")
             cons_res = learner.sleep_consolidation(workspace, tenant_id=tid, grant=effective_grant)
             skills_committed = len(learner.promoted_skills)

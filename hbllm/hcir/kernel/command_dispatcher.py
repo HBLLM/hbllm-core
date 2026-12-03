@@ -133,6 +133,21 @@ class CommandDispatcher:
             rules.get("trailing_action_strip_regex") or r"$^", flags=re.I
         )
         self._aux_verb_re = re.compile(rules.get("aux_verb_strip_regex") or r"$^", flags=re.I)
+        self._disambiguation_rules: list[
+            tuple[frozenset[str], re.Pattern[str] | None, tuple[str, ...], bool, str]
+        ] = []
+        for entry in rules.get("context_disambiguation_rules") or ():
+            if not isinstance(entry, dict):
+                continue
+            verbs = frozenset(str(v).lower() for v in (entry.get("verbs") or ()) if v)
+            cap_name = str(entry.get("capability") or "").strip()
+            if not verbs or not cap_name:
+                continue
+            raw_pat = entry.get("regex")
+            pat = re.compile(str(raw_pat)) if raw_pat else None
+            subs = tuple(str(s).lower() for s in (entry.get("substrings") or ()) if s)
+            strip_prefix = bool(entry.get("strip_verb_prefix", False))
+            self._disambiguation_rules.append((verbs, pat, subs, strip_prefix, cap_name))
 
     # ── Core Dispatch ─────────────────────────────────────────────────
 
@@ -248,39 +263,25 @@ class CommandDispatcher:
         """Resolve a verb lemma to a registered capability name."""
         verb_lower = verb.lower()
 
-        # Context-aware disambiguation:
-        # e.g. "search the web for X" -> web.search rather than fs.search
+        # Context-aware disambiguation driven declaratively by seed lexical rules
         if frame is not None:
             raw = getattr(frame.metadata, "raw_text", "").lower()
             target = self._extract_target(frame).lower()
-            has_agent_ref = bool(
-                re.search(r"\b(?:agents?|peers?)\b", raw)
-                or re.search(r"\b(?:agents?|peers?)\b", target)
-            )
-            if verb_lower in ("list", "show") and has_agent_ref:
-                if self._resolver is None or self._resolver.has_capability("agents.list"):
-                    return "agents.list"
-            if verb_lower == "status" and has_agent_ref:
-                if self._resolver is None or self._resolver.has_capability("agents.status"):
-                    return "agents.status"
-            if verb_lower in ("remove", "drop", "delete") and has_agent_ref:
-                if self._resolver is None or self._resolver.has_capability("agents.remove"):
-                    return "agents.remove"
-            if verb_lower == "evaluate":
-                tail = re.sub(r"^\s*evaluate\s+", "", raw).strip()
-                if re.search(r"(?:\d|[+\-*/=()^]|\b(?:sqrt|sin|cos|tan|log|exp|pi)\b)", tail):
-                    if self._resolver is None or self._resolver.has_capability("math.eval"):
-                        return "math.eval"
-            if verb_lower == "search" and any(
-                w in raw or w in target for w in ("web", "internet", "online")
-            ):
-                if self._resolver is None or self._resolver.has_capability("web.search"):
-                    return "web.search"
-            if verb_lower in ("fetch", "browse", "get") and any(
-                prefix in raw or prefix in target for prefix in ("http://", "https://")
-            ):
-                if self._resolver is None or self._resolver.has_capability("web.fetch"):
-                    return "web.fetch"
+            for verbs_set, pat, subs, strip_prefix, cap_name in self._disambiguation_rules:
+                if verb_lower not in verbs_set:
+                    continue
+                probe = (
+                    re.sub(rf"^\s*{re.escape(verb_lower)}\s+", "", raw).strip()
+                    if strip_prefix
+                    else raw
+                )
+                matched_re = pat is not None and bool(
+                    pat.search(probe) or (not strip_prefix and pat.search(target))
+                )
+                matched_sub = bool(subs) and any(s in probe or s in target for s in subs)
+                if matched_re or matched_sub:
+                    if self._resolver is None or self._resolver.has_capability(cap_name):
+                        return cap_name
             if verb_lower in self._explain_verbs:
                 why_hit = (
                     self._explain_why_prefix and raw.startswith(self._explain_why_prefix)
