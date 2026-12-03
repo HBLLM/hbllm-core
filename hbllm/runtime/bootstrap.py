@@ -20,6 +20,7 @@ from hbllm.hcir.kernel.verification import create_default_pipeline
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
 from hbllm.runtime.dialogue_service import DialogueService, _format_capability_result
+from hbllm.runtime.store_wiring import open_runtime_stores
 
 logger = logging.getLogger("hbllm.runtime.bootstrap")
 
@@ -185,41 +186,15 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     cfg = config or CognitiveSystemConfig()
 
     # 1. State hierarchy & storage (Persistent Tier binding defaults to ~/.hbllm/worlds/<world_id>)
-    resolved_mem_dir: Path | None = None
-    if cfg.memory_dir is _DEFAULT_DIR_MARKER:
-        resolved_mem_dir = Path.home() / ".hbllm" / "worlds" / cfg.world_id
-    elif cfg.memory_dir is not None:
-        resolved_mem_dir = Path(cfg.memory_dir)
-
-    persistent_store: Any = None
-    pg_span_store: Any = None
-    use_postgres = cfg.postgres_connection is not None or bool(
-        cfg.postgres_dsn and cfg.postgres_dsn.strip()
+    persistent_store, pg_span_store, span_store_db_path = open_runtime_stores(
+        cfg.memory_dir,
+        default_dir_marker=_DEFAULT_DIR_MARKER,
+        world_id=cfg.world_id,
+        tenant_id=cfg.tenant_id,
+        max_events_per_store=cfg.max_events_per_store,
+        postgres_dsn=cfg.postgres_dsn,
+        postgres_connection=cfg.postgres_connection,
     )
-    if use_postgres:
-        from hbllm.hcir.stores import PostgresEventStore, PostgresSpanStore
-
-        dsn_arg = cfg.postgres_dsn.strip() if cfg.postgres_dsn else None
-        persistent_store = PostgresEventStore(
-            dsn=dsn_arg,
-            connection=cfg.postgres_connection,
-            max_events=cfg.max_events_per_store,
-            tenant_id=cfg.tenant_id,
-        )
-        pg_span_store = PostgresSpanStore(
-            dsn=dsn_arg,
-            connection=cfg.postgres_connection,
-        )
-    elif resolved_mem_dir is not None:
-        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
-
-        resolved_mem_dir.mkdir(parents=True, exist_ok=True)
-        persistent_store = SQLiteEventStore(
-            resolved_mem_dir / "persistent.db",
-            max_events=cfg.max_events_per_store,
-            synchronous_full=True,
-            tenant_id=cfg.tenant_id,
-        )
 
     tiered_workspace = TieredWorkspace(
         persistent_store=persistent_store,
@@ -248,11 +223,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         tiered_workspace=tiered_workspace,
         commit_authority_registry=authority_registry,
         span_store=pg_span_store,
-        span_store_db_path=(
-            resolved_mem_dir / "spans.db"
-            if (not use_postgres and resolved_mem_dir is not None)
-            else None
-        ),
+        span_store_db_path=span_store_db_path,
     )
     services.commit_authority_registry = authority_registry
 

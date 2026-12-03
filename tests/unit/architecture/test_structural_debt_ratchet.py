@@ -23,6 +23,13 @@ MAX_HCIR_BROAD_SILENT_EXCEPT = 0
 MAX_HBLLM_BROAD_SILENT_EXCEPT = 46
 MAX_SQLITE_CONNECT_CALLS = 22
 MAX_SQLITE_CONNECT_FILES = 8
+MAX_NEW_MODULE_LINES = 2600
+MAX_OVERSIZED_MODULE_LINES: dict[str, int] = {
+    "hbllm/hcir/planning/universal.py": 3800,
+    "hbllm/drivers/cognitive_blackbox.py": 3770,
+    "hbllm/hcir/sexpr.py": 3580,
+    "hbllm/serving/api.py": 3540,
+}
 
 
 def _iter_python_files(base: Path) -> list[Path]:
@@ -152,3 +159,26 @@ def test_transition_kb_and_topology_ontology_free_ratchet() -> None:
         assert match is None, (
             f"Deleted private ontology attribute {match.group(0)!r} referenced in {path}"
         )
+
+
+def test_oversized_module_loc_ratchet() -> None:
+    """Enforce monotonic LOC ceilings on legacy oversized files and cap all other modules."""
+    for rel_path, max_lines in MAX_OVERSIZED_MODULE_LINES.items():
+        target = ROOT_DIR / rel_path
+        assert target.is_file(), f"Tracked module missing: {rel_path}"
+        line_count = len(target.read_text(encoding="utf-8", errors="ignore").splitlines())
+        assert line_count <= max_lines, (
+            f"{rel_path} grew to {line_count} lines > ratchet {max_lines}"
+        )
+
+    violations: list[str] = []
+    for path in _iter_python_files(HBLLM_DIR):
+        rel = str(path.relative_to(ROOT_DIR))
+        if rel in MAX_OVERSIZED_MODULE_LINES:
+            continue
+        line_count = len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
+        if line_count > MAX_NEW_MODULE_LINES:
+            violations.append(f"{rel}: {line_count} lines > {MAX_NEW_MODULE_LINES}")
+    assert not violations, (
+        "Modules exceeding MAX_NEW_MODULE_LINES without extraction:\n" + "\n".join(violations)
+    )

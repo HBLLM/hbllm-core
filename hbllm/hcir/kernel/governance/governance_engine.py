@@ -382,6 +382,7 @@ class GovernanceEngine:
         self._owner_rule_store = owner_rule_store
         self._constitutional_verifier = constitutional_verifier or ConstitutionalVerifier()
         self._audit_trail = audit_trail
+        self._epistemic_gate: EpistemicSafetyGate | None
         if epistemic_gate is not None:
             self._epistemic_gate = epistemic_gate
         elif graph is not None:

@@ -213,7 +213,13 @@ module = "hbllm.hcir.*"
 enable_error_code = ["attr-defined", "call-arg"]
 
 [[tool.mypy.overrides]]
-module = ["hbllm.hcir.stores.*"]
+module = [
+    "hbllm.hcir.stores.*",
+    "hbllm.hcir.kernel.*",
+    "hbllm.runtime.bootstrap",
+    "hbllm.runtime.store_wiring",
+    "hbllm.serving.cognitive_registry",
+]
 enable_error_code = [
     "attr-defined",
     "call-arg",
