@@ -15,13 +15,14 @@ import hashlib
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import ConstructionNode, SkillNode
 from hbllm.hcir.nodes import HCIRNodeType
+from hbllm.hcir.skills.library_learner import LibraryLearner, sanitize_stream_for_cross_seed
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
 
@@ -31,9 +32,7 @@ _WS_RE = re.compile(r"\s+")
 _URL_RE = re.compile(r"https?://|\b[a-z0-9-]+\.(?:com|org|net|edu|nu|io|gov)\b", re.IGNORECASE)
 _BAD_SYNTAX_CHARS = ":;\"()[].,?!0123456789“”‘’'-"
 _NEGATION_TOKENS = frozenset({"no", "not", "never", "neither", "nor"})
-_ALLOWED_RELATIONS = frozenset(
-    {"is_a", "causes", "enables", "requires", "located_on", "has_property"}
-)
+_VALID_RELATION_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _FUNCTIONAL_POS_VALUES = frozenset({"verb", "aux", "det", "prep", "adv", "conj"})
 
 
@@ -145,26 +144,79 @@ def _build_construction_bytecode(relation: str, template: str) -> InstructionStr
     )
 
 
-def _build_discourse_skill_bytecode(style: str, arc: Sequence[str]) -> InstructionStream:
-    """Build a parameterized ISA v2 ``InstructionStream`` encoding a multi-beat discourse arc."""
-    instructions: list[Instruction] = [
-        Instruction(
-            opcode=Opcode.UNIFY,
-            params={"pattern": {"topic": "?topic", "style": style}, "bind": "$r0"},
-        )
-    ]
-    for rel in arc:
+def _proposition_trace_stream(items: Sequence[tuple[int, str, str, str]]) -> InstructionStream:
+    """Encode an ordered paragraph of grounded propositions as a uniform ISA v2 wake trace."""
+    instructions: list[Instruction] = []
+    for _s_idx, rel, subj, obj in items:
         instructions.append(
             Instruction(
                 opcode=Opcode.CALL,
-                params={"goal_pattern": {"intent": "realize", "relation": rel, "topic": "$r0"}},
+                cost_estimate=10,
+                params={
+                    "goal_pattern": {
+                        "intent": "realize",
+                        "relation": rel,
+                        "subject": subj,
+                        "object": obj,
+                    },
+                    "bind": "$r0",
+                },
             )
         )
     instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
     return InstructionStream(
         author="language_synthesis_evolution",
+        description="Grounded discourse realization trace",
         instructions=instructions,
     )
+
+
+def _extract_discourse_arc_from_skill(
+    skill: SkillNode,
+    skill_index: Mapping[str, SkillNode],
+    *,
+    _seen: set[str] | None = None,
+) -> list[str]:
+    """Recursively extract ordered relations from a ``SkillNode`` and its ``CALL`` callees."""
+    seen = set(_seen) if _seen is not None else set()
+    if skill.id in seen:
+        return []
+    seen.add(skill.id)
+
+    arc: list[str] = []
+    if skill.bytecode_stream is not None:
+        stream = InstructionStream.model_validate(skill.bytecode_stream)
+        for ins in stream.instructions:
+            if ins.opcode == Opcode.CALL:
+                callee_id = str(ins.params.get("skill_id", "") or "")
+                if callee_id and callee_id in skill_index:
+                    arc.extend(
+                        _extract_discourse_arc_from_skill(
+                            skill_index[callee_id], skill_index, _seen=seen
+                        )
+                    )
+                    continue
+                gp = ins.params.get("goal_pattern")
+                if isinstance(gp, Mapping) and gp.get("relation"):
+                    rel = str(gp["relation"])
+                    if not rel.startswith("?") and not rel.startswith("$"):
+                        arc.append(rel)
+            elif ins.opcode == Opcode.EXECUTE:
+                cap = str(ins.params.get("capability", "") or "")
+                if cap == "language.realize":
+                    inner = ins.params.get("params")
+                    if isinstance(inner, Mapping) and inner.get("relation"):
+                        rel = str(inner["relation"])
+                        if not rel.startswith("?") and not rel.startswith("$"):
+                            arc.append(rel)
+
+    if not arc:
+        props = skill.properties or {}
+        raw_arc = props.get("discourse_arc")
+        if isinstance(raw_arc, list):
+            arc = [str(r) for r in raw_arc if r]
+
+    return list(dict.fromkeys(arc))
 
 
 def _infer_style_for_arc(arc: Sequence[str]) -> str:
@@ -176,7 +228,7 @@ def _infer_style_for_arc(arc: Sequence[str]) -> str:
 
 
 class LanguageSynthesisLearner:
-    """Wake–sleep learner mining ``ConstructionNode``s and evolving discourse ``SkillNode``s."""
+    """Thin language emitter feeding unified bottom-up ``LibraryLearner`` + constructions."""
 
     def __init__(self, morph: Any | None = None) -> None:
         self._morph = morph
@@ -199,7 +251,7 @@ class LanguageSynthesisLearner:
         max_constructions: int = 48,
         max_skills: int = 12,
     ) -> SynthesisEvolutionStats:
-        """Abstract surface templates and recurring discourse arcs, committing top candidates."""
+        """Abstract surface constructions and feed realization traces to ``LibraryLearner``."""
         if not propositions or workspace is None:
             return SynthesisEvolutionStats()
 
@@ -222,9 +274,8 @@ class LanguageSynthesisLearner:
         node_scope = Scope(tenant_id=str(tid)) if tid else Scope()
 
         morph = self._get_morph()
-        # 1. Mine abstracted realization templates per relation
         tmpl_counts: Counter[tuple[str, str]] = Counter()
-        para_groups: dict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
+        para_groups: dict[tuple[str, int], list[tuple[int, str, str, str]]] = defaultdict(list)
 
         for prop in propositions:
             rel = str(getattr(prop, "relation", "") or "").strip()
@@ -235,15 +286,22 @@ class LanguageSynthesisLearner:
             p_idx = int(getattr(prop, "paragraph_idx", 0) or 0)
             s_idx = int(getattr(prop, "sentence_idx", 0) or 0)
 
-            if not rel or rel.startswith("not_") or rel not in _ALLOWED_RELATIONS:
+            rel_norm = rel.lower()
+            if (
+                not rel_norm
+                or rel_norm.startswith("not_")
+                or not _VALID_RELATION_RE.match(rel_norm)
+            ):
                 continue
-            para_groups[(src, p_idx)].append((s_idx, rel))
+            rel = rel_norm
+            if subj and obj:
+                para_groups[(src, p_idx)].append((s_idx, rel, subj, obj))
 
             tmpl = _abstract_sentence_template(sent, subj, obj, morph=morph)
             if tmpl is not None:
                 tmpl_counts[(rel, tmpl)] += 1
 
-        # Score and keep top realization ConstructionNodes
+        # 1. Commit surface ConstructionNodes
         scored_tmpls: list[tuple[float, str, str, int]] = []
         for (rel, tmpl), support in tmpl_counts.items():
             concise_bonus = 0.25 if 30 <= len(tmpl) <= 140 else 0.0
@@ -251,7 +309,7 @@ class LanguageSynthesisLearner:
             scored_tmpls.append((score, rel, tmpl, support))
         scored_tmpls.sort(key=lambda item: (item[0], item[3]), reverse=True)
 
-        ops: list[TransactionOperation] = []
+        cxn_ops: list[TransactionOperation] = []
         constructions_mined = len(scored_tmpls)
         selected_tmpls = scored_tmpls[: max(1, int(max_constructions))]
         for _score, rel, tmpl, support in selected_tmpls:
@@ -278,7 +336,7 @@ class LanguageSynthesisLearner:
                 provenance=Provenance(created_by="language_synthesis_evolution"),
                 scope=node_scope,
             )
-            ops.append(
+            cxn_ops.append(
                 TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
                     node_id=cxn.id,
@@ -286,92 +344,60 @@ class LanguageSynthesisLearner:
                 )
             )
 
-        # 2. Mine and recombine multi-beat discourse arcs into SkillNodes
-        arc_counts: Counter[tuple[str, ...]] = Counter()
-        for items in para_groups.values():
-            ordered = [r for _, r in sorted(items, key=lambda pair: pair[0])]
-            deduped: list[str] = []
-            for r in ordered:
-                if r not in deduped:
-                    deduped.append(r)
-            if 2 <= len(deduped) <= 4:
-                arc_counts[tuple(deduped)] += 1
-
-        # Recombine top relation motifs if no explicit multi-beat paragraph was captured
-        if not arc_counts and selected_tmpls:
-            top_rels = list(dict.fromkeys(rel for _s, rel, _t, _sup in selected_tmpls))
-            if top_rels:
-                arc_counts[tuple(top_rels[:4])] += 1
-
-        # Also evolve a narrative synthesis variant whenever causal + contextual relations coexist
-        all_rels = list(dict.fromkeys(r for arc in arc_counts for r in arc))
-        if len(all_rels) >= 2:
-            narrative_order = [
-                r for r in ("is_a", "located_on", "causes", "enables", "requires") if r in all_rels
-            ]
-            if len(narrative_order) >= 2 and tuple(narrative_order) not in arc_counts:
-                arc_counts[tuple(narrative_order[:4])] += 1
-
-        ranked_arcs = arc_counts.most_common(max(1, int(max_skills)))
-        skills_evolved = len(ranked_arcs)
-        for arc, support in ranked_arcs:
-            style = _infer_style_for_arc(arc)
-            digest = hashlib.sha256(f"{language}:{style}:{'->'.join(arc)}".encode()).hexdigest()[:8]
-            sid = f"skill_discourse_{style}_{digest}"
-            alpha = 1.0 + float(support)
-            beta = 1.0
-            skill = SkillNode(
-                id=sid,
-                name=sid,
-                skill_name=sid,
-                description=f"Evolved {style} discourse plan ({' -> '.join(arc)})",
-                preconditions=["topic_bound"],
-                postconditions=["discourse_realized"],
-                success_rate=alpha / (alpha + beta),
-                bytecode_stream=_build_discourse_skill_bytecode(style, arc).model_dump(),
-                alpha_success=alpha,
-                beta_failure=beta,
-                properties={
-                    "discourse_arc": list(arc),
-                    "style": style,
-                    "support": support,
-                    "generation": 1,
-                },
-                provenance=Provenance(created_by="language_synthesis_evolution"),
-                scope=node_scope,
+        constructions_committed = 0
+        if cxn_ops:
+            res = target_ws.commit_operations(
+                cxn_ops,
+                author="language_synthesis_evolution",
+                grant=effective_grant,
+                tenant_id=tid,
             )
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=skill.id,
-                    node_data=skill.model_dump(),
+            if res.is_committed:
+                constructions_committed = len(selected_tmpls)
+            else:
+                logger.debug(
+                    "LanguageSynthesisLearner construction commit rejected: %s",
+                    getattr(res, "error", ""),
                 )
-            )
 
-        if not ops:
-            return SynthesisEvolutionStats(
-                constructions_mined=constructions_mined,
-                skills_evolved=skills_evolved,
-            )
+        # 2. Emit uniform ISA v2 realization traces into the bottom-up LibraryLearner
+        para_traces: list[InstructionStream] = []
+        single_beats: list[tuple[int, str, str, str]] = []
+        for items in para_groups.values():
+            ordered = sorted(items, key=lambda row: (row[0], row[1]))
+            deduped: list[tuple[int, str, str, str]] = []
+            seen_keys: set[tuple[str, str, str]] = set()
+            for row in ordered:
+                key = (row[1], row[2].lower(), row[3].lower())
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    deduped.append(row)
+            if 2 <= len(deduped) <= max(6, int(max_skills)):
+                para_traces.append(_proposition_trace_stream(deduped[:6]))
+            elif deduped:
+                single_beats.extend(deduped)
 
-        res = target_ws.commit_operations(
-            ops,
-            author="language_synthesis_evolution",
-            grant=effective_grant,
-            tenant_id=tid,
-        )
-        if not res.is_committed:
-            logger.debug("LanguageSynthesisLearner commit rejected: %s", getattr(res, "error", ""))
-            return SynthesisEvolutionStats(
-                constructions_mined=constructions_mined,
-                skills_evolved=skills_evolved,
-            )
+        if not para_traces and len(single_beats) >= 2:
+            para_traces.append(_proposition_trace_stream(single_beats[:6]))
+
+        skills_evolved = 0
+        skills_committed = 0
+        if para_traces:
+            learner = LibraryLearner(tiered_workspace=workspace, tenant_id=tid)
+            for stream in para_traces:
+                learner.record_stream(stream, tenant_id=tid, domain="language")
+            if len(para_traces) == 1:
+                sanitized, _ = sanitize_stream_for_cross_seed(para_traces[0])
+                learner.record_stream(sanitized, tenant_id=tid, domain="language")
+            cons_res = learner.sleep_consolidation(workspace, tenant_id=tid, grant=effective_grant)
+            skills_committed = len(learner.promoted_skills)
+            skills_evolved = max(skills_committed, int(cons_res.get("total_skills", 0) or 0))
 
         return SynthesisEvolutionStats(
             constructions_mined=constructions_mined,
-            constructions_committed=len(selected_tmpls),
+            constructions_committed=constructions_committed,
             skills_evolved=skills_evolved,
-            skills_committed=len(ranked_arcs),
+            skills_committed=skills_committed,
         )
 
 
@@ -401,29 +427,37 @@ class LearnedDiscourseRealizer:
         best_arc: list[str] = []
         best_id: str | None = None
 
+        skill_index: dict[str, SkillNode] = {}
         for graph in self._iter_graphs():
             for node in graph.nodes_by_type(HCIRNodeType.SKILL):
-                nid = str(getattr(node, "id", ""))
-                if not nid.startswith("skill_discourse_"):
-                    continue
-                if getattr(node, "bytecode_stream", None) is None:
-                    continue
-                props = getattr(node, "properties", None) or {}
-                arc = props.get("discourse_arc")
-                if not isinstance(arc, list) or not arc:
-                    continue
-                n_style = str(props.get("style", ""))
-                style_bonus = 0.25 if n_style == style else 0.0
-                alpha = float(getattr(node, "alpha_success", 1.0) or 1.0)
-                beta = float(getattr(node, "beta_failure", 1.0) or 1.0)
-                posterior = alpha / max(alpha + beta, 1e-6)
-                score = (
-                    max(float(getattr(node, "success_rate", 0.5) or 0.5), posterior) + style_bonus
-                )
-                if score > best_score:
-                    best_score = score
-                    best_arc = [str(r) for r in arc]
-                    best_id = nid
+                if isinstance(node, SkillNode) and node.id not in skill_index:
+                    skill_index[node.id] = node
+
+        for nid, node in skill_index.items():
+            if node.bytecode_stream is None:
+                continue
+            arc = _extract_discourse_arc_from_skill(node, skill_index)
+            if not arc:
+                continue
+            props = node.properties or {}
+            n_style = str(props.get("style", "") or _infer_style_for_arc(arc))
+            style_bonus = 0.25 if n_style == style else 0.0
+            level = int(props.get("hierarchy_level", 1) or 1)
+            level_bonus = 0.05 * float(max(0, level - 1))
+            length_bonus = 0.02 * float(min(len(arc), 6))
+            alpha = float(node.alpha_success or 1.0)
+            beta = float(node.beta_failure or 1.0)
+            posterior = alpha / max(alpha + beta, 1e-6)
+            score = (
+                max(float(node.success_rate or 0.5), posterior)
+                + style_bonus
+                + level_bonus
+                + length_bonus
+            )
+            if score > best_score:
+                best_score = score
+                best_arc = arc
+                best_id = nid
 
         return best_arc, best_id
 

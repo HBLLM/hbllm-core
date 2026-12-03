@@ -217,8 +217,11 @@ class SkillMacroChunker:
         *,
         tenant_id: str | None = None,
         support_count: int = 2,
+        existing_skills: Sequence[SkillNode] = (),
     ) -> SkillNode:
         """Compile a `MacroActionNode` into a parameterized homoiconic `SkillNode`."""
+        from hbllm.hcir.skills.library_learner import rewrite_stream_with_library
+
         arg_order: list[str] = []
         for act in macro.sub_actions:
             _, raw_arg = _parse_intent(act.intent)
@@ -260,6 +263,8 @@ class SkillMacroChunker:
         stream = InstructionStream(
             author="skill_chunker", description=macro.intent, instructions=instructions
         )
+        if existing_skills:
+            stream = rewrite_stream_with_library(stream, existing_skills)
         node = SkillNode(
             id=f"skill_{macro.macro_id}",
             skill_name=macro.intent,
@@ -277,6 +282,40 @@ class SkillMacroChunker:
         )
         self.compiled_skill_nodes[node.id] = node
         return node
+
+    def emit_traces_to_library_learner(self, learner: Any, *, tenant_id: str | None = None) -> int:
+        """Emit successful recorded traces as ISA v2 streams into ``LibraryLearner``."""
+        emitted = 0
+        for trace in self.recorded_traces:
+            if not trace.success or len(trace.actions) < 2:
+                continue
+            instructions: list[Instruction] = []
+            for idx, act in enumerate(trace.actions):
+                verb, raw_arg = _parse_intent(act.intent)
+                cap = (
+                    "motor.navigate"
+                    if act.modality == ActionModality.LOCOMOTION
+                    else "motor.interact"
+                )
+                instructions.append(
+                    Instruction(
+                        opcode=Opcode.EXECUTE,
+                        params={
+                            "capability": cap,
+                            "params": {"target": raw_arg or f"arg_{idx}", "verb": verb},
+                        },
+                        cost_estimate=15,
+                    )
+                )
+            instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
+            stream = InstructionStream(
+                author="skill_chunker",
+                description=f"Chunker trace toward {trace.goal_achieved}",
+                instructions=instructions,
+            )
+            learner.record_stream(stream, tenant_id=tenant_id, domain="skill_chunker")
+            emitted += 1
+        return emitted
 
     def discover_homoiconic_skills(self, tenant_id: str | None = None) -> list[SkillNode]:
         """Anti-unify repeated traces ignoring concrete entity args and return homoiconic SkillNodes."""

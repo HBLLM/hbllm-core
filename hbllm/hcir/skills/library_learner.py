@@ -18,6 +18,7 @@ from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
+from hbllm.hcir.nodes import HCIRNodeType
 from hbllm.hcir.receipt import ExecutionReceipt
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
@@ -37,6 +38,11 @@ _SURFACE_KEYS = frozenset(
         "color",
         "required_feature",
         "initial_grid_hash",
+        "subject",
+        "object",
+        "topic",
+        "text",
+        "surface",
     }
 )
 _ENTITY_ID_RE = re.compile(
@@ -151,10 +157,27 @@ def sanitize_stream_for_cross_seed(
 def _longest_common_subsequence(
     seq_a: Sequence[Instruction], seq_b: Sequence[Instruction]
 ) -> tuple[list[Instruction], list[Instruction]]:
-    """Find longest contiguous opcode+capability alignment between two instruction slices."""
+    """Find longest contiguous opcode+capability/callee alignment between two instruction slices."""
 
     def _signatures(seq: Sequence[Instruction]) -> list[tuple[Opcode, str]]:
-        return [(ins.opcode, str(ins.params.get("capability", ""))) for ins in seq]
+        sigs: list[tuple[Opcode, str]] = []
+        for ins in seq:
+            if ins.opcode == Opcode.CALL:
+                if ins.params.get("skill_id"):
+                    sigs.append((ins.opcode, str(ins.params["skill_id"])))
+                elif isinstance(ins.params.get("goal_pattern"), Mapping):
+                    gp = ins.params["goal_pattern"]
+                    sigs.append(
+                        (
+                            ins.opcode,
+                            f"goal:{gp.get('intent', '')}:{gp.get('relation', '')}",
+                        )
+                    )
+                else:
+                    sigs.append((ins.opcode, ""))
+            else:
+                sigs.append((ins.opcode, str(ins.params.get("capability", ""))))
+        return sigs
 
     sig_a, sig_b = _signatures(seq_a), _signatures(seq_b)
     if sig_a == sig_b:
@@ -182,6 +205,7 @@ class WakeTraceRecord:
     tenant_id: str | None = None
     capabilities_used: list[str] = field(default_factory=list)
     sanitized_for_transfer: bool = False
+    domain: str = ""
 
 
 @dataclass
@@ -198,13 +222,18 @@ class AntiUnifiedCandidate:
     raw_cost: float
     compressed_cost: float
     mdl_gain: float
+    hierarchy_level: int = 1
+    callee_skills: list[str] = field(default_factory=list)
 
     def to_skill_node(self, tenant_id: str | None = None) -> SkillNode:
         """Materialize candidate as a homoiconic executable `SkillNode`."""
         description = (
             f"Wake-sleep macro '{self.skill_name}' "
-            f"(support={self.support_count}, mdl={self.mdl_gain:.2f})"
+            f"(level={self.hierarchy_level}, support={self.support_count}, mdl={self.mdl_gain:.2f})"
         )
+        tags = ["wake_sleep_macro", "anti_unified", self.skill_name]
+        if self.hierarchy_level > 1:
+            tags.append("composed_skill")
         return SkillNode(
             id=f"skill_ws_{self.candidate_id}",
             skill_name=self.skill_name,
@@ -220,11 +249,13 @@ class AntiUnifiedCandidate:
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by="library_learner"),
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
-            tags=["wake_sleep_macro", "anti_unified", self.skill_name],
+            tags=tags,
             properties={
                 "candidate_id": self.candidate_id,
                 "mdl_gain": self.mdl_gain,
                 "support_count": self.support_count,
+                "hierarchy_level": self.hierarchy_level,
+                "callee_skills": list(self.callee_skills),
             },
         )
 
@@ -236,6 +267,7 @@ def anti_unify_streams(
     skill_name: str = "",
     strip_surface_ids: bool = True,
     support_count: int = 2,
+    skill_levels: Mapping[str, int] | None = None,
 ) -> AntiUnifiedCandidate | None:
     """Anti-unify two successful instruction streams via memoized Plotkin LGG."""
     seq_a, seq_b = _longest_common_subsequence(
@@ -291,6 +323,18 @@ def anti_unify_streams(
         for ins in seq_a
         if ins.opcode == Opcode.EXECUTE and "capability" in ins.params
     ]
+    callee_skills = list(
+        dict.fromkeys(
+            str(ins.params["skill_id"])
+            for ins in body
+            if ins.opcode == Opcode.CALL and ins.params.get("skill_id")
+        )
+    )
+    hierarchy_level = (
+        1 + max((int((skill_levels or {}).get(sid, 1)) for sid in callee_skills), default=0)
+        if callee_skills
+        else 1
+    )
     raw_cost, compressed_cost, mdl_gain = compute_mdl_gain(body, len(parameters), support_count)
 
     # Guarantee every synthesized macro grounds its primary parameter register before EXECUTE.
@@ -302,19 +346,27 @@ def anti_unify_streams(
         }
         body.insert(0, _make_instruction(Opcode.UNIFY, 5, pattern=unify_pattern, bind="$r0"))
 
-    macro_name = (
-        skill_name or f"macro_{'_'.join(capabilities[:2]) or 'routine'}_{uuid.uuid4().hex[:6]}"
-    )
+    if skill_name:
+        macro_name = skill_name
+    elif capabilities:
+        macro_name = f"macro_{'_'.join(capabilities[:2])}_{uuid.uuid4().hex[:6]}"
+    elif callee_skills:
+        macro_name = f"macro_composed_{uuid.uuid4().hex[:6]}"
+    else:
+        macro_name = f"macro_routine_{uuid.uuid4().hex[:6]}"
+
     stream = InstructionStream(
         author="library_learner",
         description=f"Anti-unified macro {macro_name}",
         instructions=[*body, _make_instruction(Opcode.RETURN, 0, **{"yield": ["$r0"]})],
     )
     candidate_id = stream.compute_hash()[:12]
-    precondition = {
+    precondition: dict[str, Any] = {
         "capabilities": list(dict.fromkeys(capabilities)),
         "roles": [p["role"] for p in parameters if p["role"]],
     }
+    if callee_skills:
+        precondition["callee_skills"] = callee_skills
     return AntiUnifiedCandidate(
         candidate_id=candidate_id,
         skill_name=macro_name,
@@ -326,6 +378,8 @@ def anti_unify_streams(
         raw_cost=raw_cost,
         compressed_cost=compressed_cost,
         mdl_gain=mdl_gain,
+        hierarchy_level=hierarchy_level,
+        callee_skills=callee_skills,
     )
 
 
@@ -359,10 +413,33 @@ def _match_subsequence(
     return bindings if matched else None
 
 
+def _has_concrete_discriminant(instructions: Sequence[Instruction]) -> bool:
+    """Return True when instructions carry at least one concrete non-variable discriminant."""
+
+    def _scan(value: Any, *, allow_string: bool = False) -> bool:
+        if isinstance(value, Mapping):
+            for k, v in value.items():
+                key_str = str(k)
+                if key_str in ("skill_id", "relation", "action", "action_id", "intent"):
+                    if isinstance(v, str) and v and not _is_symbolic_var(v):
+                        return True
+                if allow_string or key_str in ("params", "goal_pattern", "args", "pattern"):
+                    if _scan(v, allow_string=True):
+                        return True
+            return False
+        if isinstance(value, (list, tuple)):
+            return any(_scan(item, allow_string=allow_string) for item in value)
+        return (
+            allow_string and isinstance(value, str) and bool(value) and not _is_symbolic_var(value)
+        )
+
+    return any(_scan(ins.params) for ins in instructions)
+
+
 def rewrite_stream_with_library(
     stream: InstructionStream, skills: Sequence[SkillNode]
 ) -> InstructionStream:
-    """Replace recurring instruction subsequences with `Opcode.CALL` to promoted `SkillNode`s."""
+    """Bottom-up rewrite of recurring subsequences into `Opcode.CALL` sites."""
     parsed_templates: list[tuple[SkillNode, list[Instruction], set[str]]] = []
     for skill in skills:
         if skill.bytecode_stream is None:
@@ -381,30 +458,86 @@ def rewrite_stream_with_library(
             parsed_templates.append((skill, core, param_names))
         if len(core) >= 3 and core[0].opcode == Opcode.UNIFY:
             parsed_templates.append((skill, core[1:], param_names))
+        elif (
+            len(core) == 2
+            and core[0].opcode == Opcode.UNIFY
+            and core[1].opcode in (Opcode.EXECUTE, Opcode.CALL)
+            and _has_concrete_discriminant(core[1:])
+        ):
+            parsed_templates.append((skill, core[1:], param_names))
 
-    parsed_templates.sort(key=lambda entry: len(entry[1]), reverse=True)
+    parsed_templates.sort(
+        key=lambda entry: (
+            len(entry[1]),
+            int((entry[0].properties or {}).get("hierarchy_level", 1)),
+        ),
+        reverse=True,
+    )
     instructions = list(stream.instructions)
-    rewritten: list[Instruction] = []
-    idx = 0
-    while idx < len(instructions):
-        matched_call: tuple[SkillNode, int, dict[str, Any]] | None = None
-        for skill, core, param_names in parsed_templates:
-            if idx + len(core) <= len(instructions):
-                args = _match_subsequence(instructions[idx : idx + len(core)], core, param_names)
-                if args is not None:
-                    matched_call = (skill, len(core), args)
-                    break
-        if matched_call is not None:
-            skill, span_len, args = matched_call
-            rewritten.append(
-                _make_instruction(Opcode.CALL, 10, skill_id=skill.id, args=args, bind="$r0")
-            )
-            idx += span_len
-        else:
-            rewritten.append(instructions[idx])
-            idx += 1
+    for _pass in range(8):
+        rewritten: list[Instruction] = []
+        changed = False
+        idx = 0
+        while idx < len(instructions):
+            matched_call: tuple[SkillNode, int, dict[str, Any]] | None = None
+            for skill, core, param_names in parsed_templates:
+                if idx + len(core) <= len(instructions):
+                    args = _match_subsequence(
+                        instructions[idx : idx + len(core)], core, param_names
+                    )
+                    if args is not None:
+                        matched_call = (skill, len(core), args)
+                        break
+            if matched_call is not None:
+                skill, span_len, args = matched_call
+                rewritten.append(
+                    _make_instruction(Opcode.CALL, 10, skill_id=skill.id, args=args, bind="$r0")
+                )
+                idx += span_len
+                changed = True
+            else:
+                rewritten.append(instructions[idx])
+                idx += 1
+        instructions = rewritten
+        if not changed:
+            break
 
-    return stream.model_copy(update={"instructions": rewritten}, deep=True)
+    return stream.model_copy(update={"instructions": instructions}, deep=True)
+
+
+def _hydrate_existing_skills(
+    tiered_workspace: Any | None,
+    tenant_id: str | None = None,
+) -> dict[str, SkillNode]:
+    """Load active consolidated ``SkillNode``s from ``persistent`` and ``brain`` tiers."""
+    skills: dict[str, SkillNode] = {}
+    if tiered_workspace is None:
+        return skills
+
+    tier_candidates: list[Any] = []
+    for attr_name in ("persistent", "brain"):
+        tier = getattr(tiered_workspace, attr_name, None)
+        if tier is not None:
+            tier_candidates.append(tier)
+    if not tier_candidates:
+        tier_candidates.append(tiered_workspace)
+
+    for tier in tier_candidates:
+        graph = getattr(tier, "graph", None)
+        if graph is None:
+            continue
+        for node in graph.nodes_by_type(HCIRNodeType.SKILL):
+            if not isinstance(node, SkillNode) or node.bytecode_stream is None:
+                continue
+            if node.lifecycle != NodeLifecycle.ACTIVE:
+                continue
+            if node.provenance.created_by == "skill_compiler":
+                continue
+            node_tid = node.scope.tenant_id if node.scope is not None else None
+            if tenant_id and node_tid is not None and node_tid != tenant_id:
+                continue
+            skills[node.id] = node
+    return skills
 
 
 class LibraryLearner:
@@ -442,6 +575,7 @@ class LibraryLearner:
         episode_epoch: int = 0,
         tenant_id: str | None = None,
         capabilities_used: Sequence[str] = (),
+        domain: str = "",
     ) -> None:
         """Buffer a wake-phase instruction stream for offline anti-unification."""
         if not success or len(stream.instructions) < 2:
@@ -460,6 +594,7 @@ class LibraryLearner:
                 episode_epoch=episode_epoch,
                 tenant_id=tenant_id,
                 capabilities_used=caps,
+                domain=domain,
             )
         )
 
@@ -565,9 +700,14 @@ class LibraryLearner:
             self.sleep_consolidation(self._tiered_workspace, tenant_id=self._tenant_id)
 
     def sleep_consolidation(
-        self, tiered_workspace: Any | None, tenant_id: str | None = None
+        self,
+        tiered_workspace: Any | None,
+        tenant_id: str | None = None,
+        *,
+        max_hierarchy_passes: int = 3,
+        grant: Any | None = None,
     ) -> dict[str, Any]:
-        """Anti-unify wake traces, gate by MDL compression, and commit SkillNodes transactionally."""
+        """Fold traces with pre-learned skills, anti-unify bottom-up, and commit via MDL gate."""
         self._sync_cortex()
         eff_tenant = tenant_id or self._tenant_id
         traces = [
@@ -576,58 +716,96 @@ class LibraryLearner:
             if record.success
             and (not eff_tenant or record.tenant_id is None or record.tenant_id == eff_tenant)
         ]
-        candidates: dict[str, AntiUnifiedCandidate] = {}
 
-        for idx, rec_a in enumerate(traces):
-            for rec_b in traces[idx + 1 :]:
-                cand = anti_unify_streams(
-                    rec_a.stream,
-                    rec_b.stream,
-                    strip_surface_ids=True,
-                    support_count=max(2, len(traces)),
-                )
-                if cand is None:
-                    continue
-                if cand.candidate_id in candidates:
-                    prev = candidates[cand.candidate_id]
-                    prev.support_count += 1
-                    prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
-                        prev.stream.instructions, len(prev.parameters), prev.support_count
-                    )
-                else:
-                    candidates[cand.candidate_id] = cand
+        known_skills = _hydrate_existing_skills(tiered_workspace, eff_tenant)
+        known_skills.update(self.promoted_skills)
 
         newly_promoted: list[SkillNode] = []
         total_mdl_gain = 0.0
-        ops: list[TransactionOperation] = []
+        ops_by_id: dict[str, TransactionOperation] = {}
+        touched_in_call: set[str] = set()
+        passes_run = 0
 
-        for cid, cand in candidates.items():
-            if cand.mdl_gain < self.min_mdl_gain:
-                continue
-            skill_id = f"skill_ws_{cid}"
-            if skill_id in self.promoted_skills:
-                existing = self.promoted_skills[skill_id]
-                node = existing.model_copy(
-                    update={
-                        "alpha_success": existing.alpha_success + 1.0,
-                        "invocation_count": existing.invocation_count + 1,
-                    }
-                )
-            else:
-                node = cand.to_skill_node(tenant_id=tenant_id)
-                newly_promoted.append(node)
-                total_mdl_gain += cand.mdl_gain
-            self.promoted_skills[node.id] = node
-            ops.append(
-                TransactionOperation(
+        for _ in range(max(1, int(max_hierarchy_passes))):
+            passes_run += 1
+            skill_list = list(known_skills.values())
+            skill_levels = {
+                sid: int((sk.properties or {}).get("hierarchy_level", 1))
+                for sid, sk in known_skills.items()
+            }
+            working_streams = [
+                rewrite_stream_with_library(rec.stream, skill_list) if skill_list else rec.stream
+                for rec in traces
+            ]
+            candidates: dict[str, AntiUnifiedCandidate] = {}
+
+            for idx, stream_a in enumerate(working_streams):
+                for stream_b in working_streams[idx + 1 :]:
+                    cand = anti_unify_streams(
+                        stream_a,
+                        stream_b,
+                        strip_surface_ids=True,
+                        support_count=max(2, len(working_streams)),
+                        skill_levels=skill_levels,
+                    )
+                    if cand is None:
+                        continue
+                    if cand.candidate_id in candidates:
+                        prev = candidates[cand.candidate_id]
+                        prev.support_count += 1
+                        prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
+                            prev.stream.instructions, len(prev.parameters), prev.support_count
+                        )
+                    else:
+                        candidates[cand.candidate_id] = cand
+
+            pass_promoted = False
+            for cid, cand in candidates.items():
+                if cand.mdl_gain < self.min_mdl_gain:
+                    continue
+                skill_id = f"skill_ws_{cid}"
+                if skill_id in touched_in_call:
+                    continue
+                if skill_id in self.promoted_skills:
+                    existing = self.promoted_skills[skill_id]
+                    node = existing.model_copy(
+                        update={
+                            "alpha_success": existing.alpha_success + 1.0,
+                            "invocation_count": existing.invocation_count + 1,
+                        }
+                    )
+                elif skill_id in known_skills:
+                    existing = known_skills[skill_id]
+                    node = existing.model_copy(
+                        update={
+                            "alpha_success": existing.alpha_success + 1.0,
+                            "invocation_count": existing.invocation_count + 1,
+                        }
+                    )
+                    pass_promoted = True
+                else:
+                    node = cand.to_skill_node(tenant_id=eff_tenant)
+                    newly_promoted.append(node)
+                    total_mdl_gain += cand.mdl_gain
+                    pass_promoted = True
+
+                touched_in_call.add(node.id)
+                known_skills[node.id] = node
+                self.promoted_skills[node.id] = node
+                ops_by_id[node.id] = TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
                     node_id=node.id,
                     node_data=node.model_dump(),
                 )
-            )
 
+            if not pass_promoted:
+                break
+
+        ops = list(ops_by_id.values())
         if ops and tiered_workspace is not None:
-            grant = tiered_workspace.system_grant
+            effective_grant = (
+                grant if grant is not None else getattr(tiered_workspace, "system_grant", None)
+            )
             brain = getattr(tiered_workspace, "brain", None)
             persistent = getattr(tiered_workspace, "persistent", None)
             targets = (
@@ -638,7 +816,7 @@ class LibraryLearner:
             for ws in targets:
                 if hasattr(ws, "commit_operations"):
                     ws.commit_operations(
-                        ops, author="library_learner", grant=grant, tenant_id=tenant_id
+                        ops, author="library_learner", grant=effective_grant, tenant_id=eff_tenant
                     )
             if (
                 brain is not None
@@ -648,12 +826,18 @@ class LibraryLearner:
                 tiered_workspace.notify_commit()
 
         self.consolidation_runs += 1
+        max_level = max(
+            (int((sk.properties or {}).get("hierarchy_level", 1)) for sk in newly_promoted),
+            default=1 if self.promoted_skills else 0,
+        )
         return {
             "promoted_count": len(newly_promoted),
             "total_skills": len(self.promoted_skills),
             "skill_ids": [skill.id for skill in newly_promoted],
             "total_mdl_gain": round(total_mdl_gain, 4),
             "traces_processed": len(traces),
+            "max_hierarchy_level": max_level,
+            "hierarchy_passes": passes_run,
         }
 
 

@@ -11,7 +11,10 @@ explicit provenance citations when source documents are present.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+from hbllm.hcir.nodes import HCIRNodeType
 
 _STYLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "narrative": ("story", "tale", "narrative", "fiction"),
@@ -35,17 +38,52 @@ _STOPWORDS = frozenset(
 )
 
 
+def _resolve_style_cues(tiered_workspace: Any | None) -> dict[str, tuple[str, ...]]:
+    """Merge declarative ``ConstructionNode`` style cues from HCIR over minimal defaults."""
+    merged: dict[str, list[str]] = {k: list(v) for k, v in _STYLE_KEYWORDS.items()}
+    if tiered_workspace is None:
+        return {k: tuple(v) for k, v in merged.items()}
+
+    tiers = [
+        tier
+        for attr in ("persistent", "brain", "working_state")
+        if (tier := getattr(tiered_workspace, attr, None)) is not None
+    ] or [tiered_workspace]
+    for tier in tiers:
+        graph = getattr(tier, "graph", None)
+        if graph is None:
+            continue
+        for node in graph.nodes_by_type(HCIRNodeType.CONSTRUCTION):
+            mapping = getattr(node, "semantic_mapping", None) or {}
+            raw_cues = mapping.get("style_cues") if isinstance(mapping, Mapping) else None
+            if not isinstance(raw_cues, Mapping):
+                continue
+            for style_name, cues in raw_cues.items():
+                if not isinstance(cues, (list, tuple)):
+                    continue
+                bucket = merged.setdefault(str(style_name), [])
+                for cue in cues:
+                    c_str = str(cue).strip().lower()
+                    if c_str and c_str not in bucket:
+                        bucket.append(c_str)
+    return {k: tuple(v) for k, v in merged.items()}
+
+
 def extract_topic_and_style(
     raw_text: str,
     *,
     patient: str = "",
     destination: str = "",
     theme: str = "",
+    style_cues: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, str]:
     """Infer composition ``(topic, style)`` from parsed command roles and raw text."""
+    cue_table: Mapping[str, Sequence[str]] = (
+        style_cues if style_cues is not None else _STYLE_KEYWORDS
+    )
     combined = f"{patient} {raw_text}".lower()
     style = "expository"
-    for style_name, cues in _STYLE_KEYWORDS.items():
+    for style_name, cues in cue_table.items():
         if any(cue in combined for cue in cues):
             style = style_name
             break
@@ -60,7 +98,7 @@ def extract_topic_and_style(
     if not topic:
         for cand in (theme, patient):
             c = cand.strip()
-            if c and not any(cue in c.lower() for cues in _STYLE_KEYWORDS.values() for cue in cues):
+            if c and not any(cue in c.lower() for cues in cue_table.values() for cue in cues):
                 topic = _LEADING_PREP_RE.sub("", c).strip()
                 break
     if not topic:
@@ -292,7 +330,7 @@ class DiscourseComposer:
     ) -> str:
         sections: list[str] = []
         if snapshot is not None and snapshot.has_knowledge:
-            if constructions_used and learned_sents:
+            if learned_sents and (constructions_used or learned_sents):
                 sections.append(" ".join(learned_sents[:4]))
             else:
                 from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer
@@ -322,6 +360,12 @@ class DiscourseComposer:
         from hbllm.hcir.language.synthesis_evolution import LearnedDiscourseRealizer
 
         clean_topic = topic.strip() or raw_text.strip()
+        effective_style = style
+        if raw_text and effective_style == "expository":
+            cues = _resolve_style_cues(self._tiered_workspace)
+            _, inferred_style = extract_topic_and_style(raw_text, style_cues=cues)
+            if inferred_style != "expository":
+                effective_style = inferred_style
         snapshot = None
         if (self._tiered_workspace is not None or self._ontology_store is not None) and clean_topic:
             from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer
@@ -342,17 +386,17 @@ class DiscourseComposer:
                 "ok": True,
                 "has_knowledge": False,
                 "concept": clean_topic,
-                "style": style,
+                "style": effective_style,
                 "learned_skills_used": [],
                 "constructions_used": [],
                 "content": (
                     f"I do not have recorded knowledge about '{clean_topic}' "
-                    f"to compose a {style} passage yet."
+                    f"to compose a {effective_style} passage yet."
                 ),
             }
 
         realizer = LearnedDiscourseRealizer(self._tiered_workspace)
-        learned_arc, skill_id = realizer.select_discourse_arc(style=style)
+        learned_arc, skill_id = realizer.select_discourse_arc(style=effective_style)
         learned_skills_used = [skill_id] if skill_id else []
         constructions_used: list[str] = []
         used_ids: set[str] = set()
@@ -365,7 +409,7 @@ class DiscourseComposer:
             constructions_used=constructions_used,
         )
 
-        if style == "narrative":
+        if effective_style == "narrative":
             body = self._compose_narrative(clean_topic, snapshot, grounded_sents, learned_sents)
         else:
             body = self._compose_expository(
@@ -382,7 +426,7 @@ class DiscourseComposer:
         return {
             "ok": True,
             "concept": clean_topic,
-            "style": style,
+            "style": effective_style,
             "sources": doc_ids,
             "learned_skills_used": learned_skills_used,
             "constructions_used": constructions_used,

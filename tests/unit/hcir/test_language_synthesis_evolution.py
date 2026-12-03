@@ -63,13 +63,25 @@ def test_hf_training_mines_constructions_and_evolves_discourse_skills() -> None:
         discourse_skills = [
             n
             for n in p_graph.nodes_by_type(HCIRNodeType.SKILL)
-            if str(getattr(n, "id", "")).startswith("skill_discourse_")
+            if str(getattr(n, "id", "")).startswith(("skill_ws_", "skill_discourse_"))
+            and n.bytecode_stream is not None
         ]
         assert len(discourse_skills) >= 1
         for sk in discourse_skills:
-            assert sk.bytecode_stream is not None
-            assert len(sk.bytecode_stream.get("instructions", [])) >= 3
-            assert sk.properties.get("discourse_arc")
+            ins_list = sk.bytecode_stream.get("instructions", [])
+            assert len(ins_list) >= 3
+            assert any(
+                str(ins.get("opcode", "")).upper() == "CALL"
+                or (
+                    str(ins.get("opcode", "")).upper() == "EXECUTE"
+                    and ins.get("params", {}).get("capability") == "language.realize"
+                )
+                for ins in ins_list
+            )
+        realizer = LearnedDiscourseRealizer(sys_obj.tiered_workspace)
+        arc, arc_skill_id = realizer.select_discourse_arc("expository")
+        assert arc_skill_id is not None
+        assert len(arc) >= 2
 
         # Composer uses learned constructions & skills automatically
         composer = DiscourseComposer(

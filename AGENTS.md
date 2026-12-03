@@ -52,6 +52,11 @@ HBLLM is a **human-brain-inspired, event-sourced Cognitive OS and homoiconic neu
    - Never add hardcoded English/multilingual verb/keyword lists, regex rule tables, Python-only `SymbolicPredicate` subclasses for domain mechanics, high-level Python "cheat" capabilities behind `Opcode.EXECUTE`, or metadata-only `SkillNode`s lacking executable `bytecode_stream`s.
    - Express linguistic patterns as `ConstructionNode`s, causal rules as probabilistic `CausalPredicate`/`LearnedRuleNode`s, and behaviors as parameterized ISA v2 `InstructionStream`s stored in `TieredWorkspace` and composed via `UNIFY` + `CALL`.
 
+10. **Primary Cognitive Path — Observe, Learn, Compose & Execute (Minimal Role Seeds):**
+    > *"Never write functions or pre-train for every real-world scenario. Observe → Learn bottom-up → Use → Execute."*
+    - **Uniform Bottom-Up Learning:** Every domain (planning, wording/language, reasoning, physical devices) feeds ISA v2 `InstructionStream` traces into the single `LibraryLearner`, folding against pre-learned `SkillNode`s (`Opcode.CALL`) so higher-level skills compose bottom-up from prior knowledge.
+    - **Minimal Seed + Plugin Role Training:** Seed only the minimum knowledge needed to bootstrap learning, and deliver role-specific curricula via `plugins/` rather than core code (e.g., for a washing machine, an everyday user starts with basic button/action affordances and learns *when* to use them from experience; a technician uses a separate plugin training flow to learn fault diagnosis and repair on the exact same core).
+
 ---
 
 ## 2. The Cortical Epistemic Loop (`hbllm.hcir.world`)
@@ -301,4 +306,5 @@ Before completing any task, verify:
 4. [ ] **Homoiconic Skills:** Do learned/induced `SkillNode`s carry parameterized executable `bytecode_stream`s?
 5. [ ] **LLM-Free & Semantic Orthogonality:** Zero LLM/skfuzzy imports, zero `FuzzyNode`, zero `confidence` inside `FuzzyAssertion`, only `priors.md` innate priors?
 6. [ ] **Internal Memory Governance:** No ad-hoc `_last_*` or `view.state` attributes?
-7. [ ] **Verified & Synced:** Relevant `pytest` + architecture tests passed, `AGENTS.md` `< 24 KB`, and `graphify update .` run after `.py` edits?
+7. [ ] **Observe–Learn–Execute & Minimal Seeds:** Are new real-world scenarios or roles handled via minimal seed knowledge + uniform bottom-up learning (or `plugins/`) rather than hardcoded scenario functions?
+8. [ ] **Verified & Synced:** Relevant `pytest` + architecture tests passed, `AGENTS.md` `< 24 KB`, and `graphify update .` run after `.py` edits?

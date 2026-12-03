@@ -177,6 +177,7 @@ class MemoryCapabilityExecutor:
         """Compose a grounded multi-sentence narrative, essay, or summary via DiscourseComposer."""
         from hbllm.hcir.capabilities.discourse_composer import (
             DiscourseComposer,
+            _resolve_style_cues,
             extract_topic_and_style,
         )
 
@@ -189,6 +190,7 @@ class MemoryCapabilityExecutor:
             patient=patient,
             destination=destination,
             theme=theme,
+            style_cues=_resolve_style_cues(self._tiered_workspace),
         )
         style = str(params.get("style", "") or inferred_style).strip() or "expository"
         explicit_topic = str(params.get("topic", params.get("target", ""))).strip()

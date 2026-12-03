@@ -443,8 +443,15 @@ class PlannedExecution:
     source_skill_id: str | None = None
     confidence: float = 0.85
 
-    def to_skill_node(self, skill_id: str | None = None) -> SkillNode:
+    def to_skill_node(
+        self, skill_id: str | None = None, existing_skills: Sequence[SkillNode] = ()
+    ) -> SkillNode:
         """Promote this plan into an executable homoiconic `SkillNode`."""
+        stream = self.instruction_stream
+        if existing_skills:
+            from hbllm.hcir.skills.library_learner import rewrite_stream_with_library
+
+            stream = rewrite_stream_with_library(stream, existing_skills)
         steps_seq = [
             {
                 "action_id": s.action_id,
@@ -464,7 +471,7 @@ class PlannedExecution:
             parameters=[{"name": "?params", "type": "dict"}],
             precondition_pattern={"goal_id": self.goal_id, "step_count": len(self.steps)},
             postcondition_pattern={"intent": self.goal_id, "goal_satisfied": True},
-            bytecode_stream=self.instruction_stream.model_dump(),
+            bytecode_stream=stream.model_dump(),
             alpha_success=2.0,
             beta_failure=1.0,
             success_rate=max(0.5, min(0.99, self.confidence)),
