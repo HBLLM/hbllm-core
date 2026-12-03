@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.1.0] - 2026-12-03
+
+### Added
+- **Pure-HCIR Foundation**: Zero-LLM homoiconic symbolic VM (ISA v2, 12 opcodes), fuzzy symbolic cognition (`F0`–`F3`), and 13 Rust PyO3 native crates (`hbllm_hcir_graph`, `hbllm_simulation_engine`, `hbllm_structure_matcher`, `hbllm_compute`, `hbllm_semantic_search`, and companion accelerators).
+- **Out-of-Core Large-I/O & PostgreSQL Persistence**: `ISpanStore` (`SQLiteSpanStore`, `PostgresSpanStore`), `PostgresEventStore` with hash-chained HMAC integrity, `HybridSpanIndex`, `ContextNavigatorOperator`, and `OutOfCoreTrainingCorpus` (`ingest_stream_records`, `from_cognitive_system`) wired into `bootstrap.py` and `CognitiveSystemRegistry`.
+- **Hugging Face Pure-HCIR Training Plugin (`plugins/hbllm_hf_trainer`)**: Streaming dataset ingestion and deterministic curriculum/ontology consolidation (`HFHCIRTrainer`, `HFDatasetConfig`, `run_hf_training`) with quality score filtering and SHA-256 deduplication.
+
+### Changed & Hardened
+- **Security, Kernel & Packaging (P0–P3 Audit Remediation)**: Enforced per-tenant isolation across HTTP serving, VM syscalls, and persistence tiers; fixed Rust FFI boundary checks and native BLAKE3 parity; ratcheted strict `mypy` checks and module LOC ceilings; cleared legacy gathered knowledge databases for a clean `0.1.0` Pure-HCIR baseline.
+
+---
+
 ## [Unreleased]
 
 ### Added
