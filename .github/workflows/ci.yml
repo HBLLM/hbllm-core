@@ -117,7 +117,7 @@ jobs:
 
       - name: Run unit and plugin tests
         run: |
-          python -m pytest tests/unit/ tests/modules/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ \
+          python -m pytest tests/unit/ tests/modules/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ plugins/git-workflow/tests/ plugins/lsp-bridge/tests/ \
             --timeout=120 \
             -q
 
@@ -125,7 +125,7 @@ jobs:
         run: python -m pytest tests/unit/hcir/test_pure_hcir_graduation_gate.py -q
 
       - name: Profile 32x32 cognitive cycle latency
-        run: python -m hbllm bench profile --steps 20 --warmup 5
+        run: python -m hbllm bench profile --steps 20 --warmup 5 --strict
 
   # ── Integration Tests (PostgreSQL + Redis) ───────────────────────────
   integration:

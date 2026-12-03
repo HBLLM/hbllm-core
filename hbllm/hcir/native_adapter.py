@@ -22,8 +22,12 @@ try:
     from hbllm_hcir_graph import (
         NativeGraph as _PyNativeGraph,  # type: ignore[import-not-found,no-redef]
     )
+    from hbllm_hcir_graph import (
+        blake3_hash as _native_blake3_hash,  # type: ignore[import-not-found,no-redef]
+    )
 except ImportError:
     _PyNativeGraph = None  # type: ignore[assignment]
+    _native_blake3_hash = None  # type: ignore[assignment]
 
 
 class NativeGraphAdapter:
@@ -243,7 +247,11 @@ class NativeGraphAdapter:
     def nodes_of_type(self, node_type: str | HCIRNodeType) -> list[dict[str, Any]]:
         type_str = node_type.value if hasattr(node_type, "value") else str(node_type)
         if self._native is not None:
-            return list(self._native.nodes_of_type(type_str))
+            return [
+                n
+                for n in self._native.nodes_of_type(type_str)
+                if n.get("id") not in self._removed_nodes
+            ]
         node_ids = self._py_type_index.get(type_str, [])
         return [copy.deepcopy(self._py_nodes[nid]) for nid in node_ids if nid in self._py_nodes]
 
@@ -1792,52 +1800,60 @@ class NativeGraphAdapter:
             return str(self._native.canonical_hash())
 
         # Exact Python fallback matching HCIR_STATE_V1 canonical specification
-        h = hashlib.sha256()
-        h.update(b"HCIR_STATE_V1\n")
+        buf = bytearray()
+        buf.extend(b"HCIR_STATE_V1\n")
 
         node_keys = sorted(self._py_nodes.keys())
-        h.update(struct.pack("<Q", len(node_keys)))
-        h.update(b"\n")
+        buf.extend(struct.pack("<Q", len(node_keys)))
+        buf.extend(b"\n")
 
         for nk in node_keys:
             node = self._py_nodes[nk]
-            h.update(b"NODE:")
-            h.update(node["id"].encode("utf-8"))
-            h.update(b"|")
-            h.update(node["node_type"].encode("utf-8"))
-            h.update(b"|")
-            h.update(node["lifecycle"].encode("utf-8"))
-            h.update(b"|")
+            buf.extend(b"NODE:")
+            buf.extend(node["id"].encode("utf-8"))
+            buf.extend(b"|")
+            buf.extend(node["node_type"].encode("utf-8"))
+            buf.extend(b"|")
+            buf.extend(node["lifecycle"].encode("utf-8"))
+            buf.extend(b"|")
 
             props = node.get("properties", {})
             for pk in sorted(props.keys()):
-                h.update(pk.encode("utf-8"))
-                h.update(b"=")
-                h.update(str(props[pk]).encode("utf-8"))
-                h.update(b";")
-            h.update(b"\n")
+                buf.extend(pk.encode("utf-8"))
+                buf.extend(b"=")
+                buf.extend(str(props[pk]).encode("utf-8"))
+                buf.extend(b";")
+            buf.extend(b"\n")
 
         edge_keys = sorted(self._py_edges.keys())
-        h.update(struct.pack("<Q", len(edge_keys)))
-        h.update(b"\n")
+        buf.extend(struct.pack("<Q", len(edge_keys)))
+        buf.extend(b"\n")
 
         for ek in edge_keys:
             edge = self._py_edges[ek]
-            h.update(b"EDGE:")
-            h.update(edge["id"].encode("utf-8"))
-            h.update(b"|")
-            h.update(edge["edge_type"].encode("utf-8"))
-            h.update(b"|SRC:")
+            buf.extend(b"EDGE:")
+            buf.extend(edge["id"].encode("utf-8"))
+            buf.extend(b"|")
+            buf.extend(edge["edge_type"].encode("utf-8"))
+            buf.extend(b"|SRC:")
             for s in sorted(edge.get("sources", [])):
-                h.update(s.encode("utf-8"))
-                h.update(b",")
-            h.update(b"|TGT:")
+                buf.extend(s.encode("utf-8"))
+                buf.extend(b",")
+            buf.extend(b"|TGT:")
             for t in sorted(edge.get("targets", [])):
-                h.update(t.encode("utf-8"))
-                h.update(b",")
-            h.update(b"|W:")
+                buf.extend(t.encode("utf-8"))
+                buf.extend(b",")
+            buf.extend(b"|W:")
             weight = float(edge.get("weight", 1.0))
-            h.update(struct.pack("<d", weight))
-            h.update(b"\n")
+            buf.extend(struct.pack("<d", weight))
+            buf.extend(b"\n")
 
-        return h.hexdigest()
+        payload = bytes(buf)
+        if _native_blake3_hash is not None:
+            return str(_native_blake3_hash(payload))
+        try:
+            import blake3  # type: ignore[import-not-found]
+
+            return str(blake3.blake3(payload).hexdigest())
+        except ImportError:
+            return hashlib.sha256(payload).hexdigest()
