@@ -151,13 +151,22 @@ class CommandDispatcher:
 
     # ── Core Dispatch ─────────────────────────────────────────────────
 
-    async def dispatch(self, frame: SemanticFrame) -> CommandExecutionReceipt:
+    async def dispatch(
+        self,
+        frame: SemanticFrame,
+        *,
+        principal: Any | None = None,
+        jurisdiction: str = "",
+        runtime_context: dict[str, Any] | None = None,
+        delegations: Any = (),
+        source_provenance: Any | None = None,
+    ) -> CommandExecutionReceipt:
         """Dispatch a single COMMAND SemanticFrame to the appropriate capability.
 
         1. Extract verb (predicate) and target (PATIENT/THEME concept_name).
         2. Resolve verb → capability via VERB_CAPABILITY_MAP.
-        3. Build capability params from frame arguments.
-        4. Execute via CapabilityResolver.resolve_and_execute().
+        3. Evaluate ADR 009 epistemic taint, normative laws, and principal authority.
+        4. Build capability params and execute via CapabilityResolver.resolve_and_execute().
         5. Commit execution receipt as EvidenceNode.
         """
         command_id = f"cmd_{uuid.uuid4().hex[:8]}"
@@ -182,6 +191,63 @@ class CommandDispatcher:
         # 2. Build execution params from frame arguments
         target = self._extract_target(frame)
         params = self._build_params(frame, capability, target)
+
+        # 2b. Enforce ADR 009 epistemic taint, normative laws & principal authority gate
+        if (
+            principal is not None
+            or source_provenance is not None
+            or jurisdiction
+            or runtime_context is not None
+        ):
+            from hbllm.hcir.kernel.normative import NormativeEvaluator
+            from hbllm.hcir.types import AuthorityDecision
+
+            evaluator = NormativeEvaluator()
+            verdict = evaluator.evaluate_action(
+                self._workspace,
+                capability=capability,
+                target=target,
+                params=params,
+                principal=principal,
+                jurisdiction=jurisdiction,
+                runtime_context=runtime_context,
+                delegations=tuple(delegations or ()),
+                source_provenance=source_provenance,
+            )
+            if not verdict.allowed:
+                ev_id = evaluator.commit_audit_evidence(
+                    self._workspace,
+                    verdict,
+                    capability=capability,
+                    target=target,
+                    principal=principal,
+                )
+                latency = (time.monotonic() - t0) * 1000
+                return CommandExecutionReceipt(
+                    command_id=command_id,
+                    verb=verb,
+                    capability=capability,
+                    target=target,
+                    success=False,
+                    result={
+                        "ok": False,
+                        "authority_decision": verdict.decision.value,
+                        "requires_alert": verdict.requires_alert,
+                        "requires_confirmation_from": verdict.requires_confirmation_from,
+                        "violated_constraints": list(verdict.violated_constraint_ids),
+                    },
+                    error=verdict.reason,
+                    latency_ms=latency,
+                    evidence_node_id=ev_id,
+                )
+            if verdict.decision == AuthorityDecision.EMERGENCY_OVERRIDE:
+                evaluator.commit_audit_evidence(
+                    self._workspace,
+                    verdict,
+                    capability=capability,
+                    target=target,
+                    principal=principal,
+                )
 
         # 3. Execute through governed capability resolver
         try:
@@ -235,6 +301,12 @@ class CommandDispatcher:
     async def dispatch_discourse(
         self,
         frames: list[SemanticFrame],
+        *,
+        principal: Any | None = None,
+        jurisdiction: str = "",
+        runtime_context: dict[str, Any] | None = None,
+        delegations: Any = (),
+        source_provenance: Any | None = None,
     ) -> DiscourseExecutionResult:
         """Dispatch a multi-clause discourse sequentially.
 
@@ -247,7 +319,14 @@ class CommandDispatcher:
 
         t0 = time.monotonic()
         for frame in command_frames:
-            receipt = await self.dispatch(frame)
+            receipt = await self.dispatch(
+                frame,
+                principal=principal,
+                jurisdiction=jurisdiction,
+                runtime_context=runtime_context,
+                delegations=delegations,
+                source_provenance=source_provenance,
+            )
             result.receipts.append(receipt)
             if receipt.success:
                 result.successful += 1

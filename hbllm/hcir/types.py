@@ -20,7 +20,7 @@ import hashlib
 import json
 import math
 import time
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -70,6 +70,78 @@ class BranchMode(StrEnum):
     SIMULATION = "simulation"
     REPLAY = "replay"
     TRAINING = "training"
+
+
+class EpistemicModality(StrEnum):
+    """Origin modality distinguishing world truth, fiction, procedures, and norms."""
+
+    OBSERVED = "observed"
+    FACTUAL = "factual"
+    PROCEDURAL = "procedural"
+    FICTIONAL = "fictional"
+    HYPOTHETICAL = "hypothetical"
+    NORMATIVE = "normative"
+    EXTERNAL_DATA = "external_data"
+
+
+class KnowledgeUsage(StrEnum):
+    """Explicitly permitted downstream cognitive operations on an ingested item."""
+
+    LINGUISTIC_STYLE = "linguistic_style"
+    FACTUAL_WORLD = "factual_world"
+    PROCEDURAL_SKILL = "procedural_skill"
+    NORMATIVE_LAW = "normative_law"
+
+
+DEFAULT_MODALITY_USES: dict[EpistemicModality, tuple[KnowledgeUsage, ...]] = {
+    EpistemicModality.OBSERVED: (
+        KnowledgeUsage.LINGUISTIC_STYLE,
+        KnowledgeUsage.FACTUAL_WORLD,
+        KnowledgeUsage.PROCEDURAL_SKILL,
+    ),
+    EpistemicModality.FACTUAL: (
+        KnowledgeUsage.LINGUISTIC_STYLE,
+        KnowledgeUsage.FACTUAL_WORLD,
+    ),
+    EpistemicModality.PROCEDURAL: (
+        KnowledgeUsage.LINGUISTIC_STYLE,
+        KnowledgeUsage.FACTUAL_WORLD,
+        KnowledgeUsage.PROCEDURAL_SKILL,
+    ),
+    EpistemicModality.FICTIONAL: (KnowledgeUsage.LINGUISTIC_STYLE,),
+    EpistemicModality.HYPOTHETICAL: (KnowledgeUsage.LINGUISTIC_STYLE,),
+    EpistemicModality.EXTERNAL_DATA: (KnowledgeUsage.LINGUISTIC_STYLE,),
+    EpistemicModality.NORMATIVE: (KnowledgeUsage.NORMATIVE_LAW,),
+}
+
+
+class NormativeTier(IntEnum):
+    """Monotonic precedence hierarchy for laws, policies, and preferences."""
+
+    UNIVERSAL_SAFETY = 0
+    JURISDICTION_LAW = 1
+    LOCAL_OWNER_POLICY = 2
+    SOFT_PREFERENCE = 3
+
+
+class TrustTier(IntEnum):
+    """Authenticated principal authority level (utterance claims never elevate this)."""
+
+    UNTRUSTED = 0
+    GUEST = 1
+    MEMBER = 2
+    ADMIN = 3
+    SYSTEM = 4
+
+
+class AuthorityDecision(StrEnum):
+    """Structured governance verdict returned by the normative/authority gate."""
+
+    ALLOW = "allow"
+    CONFIRM_WITH_HIGHER_ROLE = "confirm_with_higher_role"
+    DENY = "deny"
+    DENY_AND_ALERT = "deny_and_alert"
+    EMERGENCY_OVERRIDE = "emergency_override"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -184,6 +256,23 @@ class Provenance(BaseModel):
     generation: int = 0
     attention_epoch: int = 0
     reflection_cycle: int = 0
+
+    # ── Epistemic Modality & Usage Firewall (ADR 009) ────────────────
+    epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED
+    allowed_uses: list[KnowledgeUsage] = Field(default_factory=list)
+    non_executable: bool = False
+
+    def effective_uses(self) -> frozenset[KnowledgeUsage]:
+        """Return active permitted uses, falling back to modality defaults."""
+        if self.allowed_uses:
+            return frozenset(self.allowed_uses)
+        return frozenset(DEFAULT_MODALITY_USES.get(self.epistemic_modality, ()))
+
+    def allows_use(self, use: KnowledgeUsage) -> bool:
+        """Return True iff *use* is permitted and (when procedural) not tainted."""
+        if use == KnowledgeUsage.PROCEDURAL_SKILL and self.non_executable:
+            return False
+        return use in self.effective_uses()
 
 
 # ═══════════════════════════════════════════════════════════════════════════

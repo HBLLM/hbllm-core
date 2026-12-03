@@ -1024,6 +1024,7 @@ def commit_propositions(
     batch_size: int = 100,
     link_temporal_events: bool = True,
     strict: bool = False,
+    epistemic_modality: Any | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
 
@@ -1031,6 +1032,20 @@ def commit_propositions(
     When ``strict`` is True a rejected or raising batch raises
     ``HCIRPersistenceError`` instead of being silently skipped.
     """
+    from hbllm.hcir.types import EpistemicModality
+
+    if epistemic_modality is not None:
+        mod_val = (
+            epistemic_modality
+            if isinstance(epistemic_modality, EpistemicModality)
+            else EpistemicModality(str(epistemic_modality))
+        )
+        if mod_val in (
+            EpistemicModality.FICTIONAL,
+            EpistemicModality.EXTERNAL_DATA,
+            EpistemicModality.HYPOTHETICAL,
+        ):
+            return (0, 0, 0)
     target_ws = (
         getattr(workspace, "persistent", None)
         if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")

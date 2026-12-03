@@ -24,7 +24,7 @@ from hbllm.hcir.graph import ConstructionNode, NodeLifecycle, SkillNode
 from hbllm.hcir.nodes import HCIRNodeType
 from hbllm.hcir.skills.library_learner import LibraryLearner, sanitize_stream_for_cross_seed
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.types import Provenance, Scope
+from hbllm.hcir.types import EpistemicModality, KnowledgeUsage, Provenance, Scope
 
 logger = logging.getLogger(__name__)
 
@@ -314,10 +314,33 @@ class LanguageSynthesisLearner:
         tenant_id: str | None = None,
         max_constructions: int = 48,
         max_skills: int = 12,
+        epistemic_modality: EpistemicModality = EpistemicModality.FACTUAL,
+        allowed_uses: Sequence[KnowledgeUsage] | None = None,
     ) -> SynthesisEvolutionStats:
         """Abstract surface constructions and feed realization traces to ``LibraryLearner``."""
         if not propositions or workspace is None:
             return SynthesisEvolutionStats()
+
+        uses_list = list(allowed_uses) if allowed_uses is not None else []
+        allow_skills = not (
+            epistemic_modality
+            in (
+                EpistemicModality.FICTIONAL,
+                EpistemicModality.EXTERNAL_DATA,
+                EpistemicModality.HYPOTHETICAL,
+            )
+            or (
+                allowed_uses is not None
+                and KnowledgeUsage.PROCEDURAL_SKILL not in uses_list
+                and KnowledgeUsage.FACTUAL_WORLD not in uses_list
+            )
+        )
+        cxn_prov = Provenance(
+            created_by="language_synthesis_evolution",
+            epistemic_modality=epistemic_modality,
+            allowed_uses=uses_list,
+            non_executable=not allow_skills,
+        )
 
         target_ws = (
             getattr(workspace, "persistent", None)
@@ -394,7 +417,7 @@ class LanguageSynthesisLearner:
                 bytecode_stream=_build_construction_bytecode(rel, tmpl).model_dump(),
                 alpha_success=alpha,
                 beta_failure=beta,
-                provenance=Provenance(created_by="language_synthesis_evolution"),
+                provenance=cxn_prov,
                 scope=node_scope,
             )
             cxn_ops.append(
@@ -404,7 +427,7 @@ class LanguageSynthesisLearner:
                     node_data=cxn.model_dump(),
                 )
             )
-            if rel not in seen_l1_rels:
+            if allow_skills and rel not in seen_l1_rels:
                 seen_l1_rels.add(rel)
                 l1_sk = _build_level1_relation_skill(rel, language=language, node_scope=node_scope)
                 cxn_ops.append(
@@ -453,7 +476,7 @@ class LanguageSynthesisLearner:
 
         skills_evolved = 0
         skills_committed = 0
-        if para_traces:
+        if para_traces and allow_skills:
             para_traces.sort(key=lambda st: len(st.instructions), reverse=True)
             bounded_traces = para_traces[: max(12, int(max_skills) * 2)]
             learner = LibraryLearner(tiered_workspace=workspace, tenant_id=tid)

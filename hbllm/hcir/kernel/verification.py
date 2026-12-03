@@ -696,6 +696,30 @@ class BranchModeVerifier:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+class NormativeMonotonicityVerifier:
+    """Enforces ADR 009 Tier 0 > Tier 1 > Tier 2 non-weakening monotonicity on constraints."""
+
+    def verify(
+        self,
+        transaction: HCIRTransaction,
+        workspace: HCIRWorkspaceState,
+    ) -> bool:
+        from hbllm.hcir.kernel.normative import NormativeEvaluator
+
+        ok, reason = NormativeEvaluator.verify_constraint_mutation(transaction, workspace)
+        if not ok:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="NormativeMonotonicityVerifier",
+                    assertion=reason,
+                    severity="error",
+                )
+            )
+            logger.warning("HCIR_NORMATIVE_VIOLATION: %s (tx=%s)", reason, transaction.id)
+            return False
+        return True
+
+
 def create_default_pipeline(
     default_scope: Scope | None = None,
     check_resources: list[str] | None = None,
@@ -703,7 +727,7 @@ def create_default_pipeline(
 ) -> list[Any]:
     """Create the default HCIR verification pipeline.
 
-    Order matters: BranchMode → Scope → Schema → Resource → Constitutional → Policy.
+    Order matters: BranchMode → Scope → Schema → Normative → Resource → Constitutional → Policy.
 
     Returns:
         Ordered list of verification stages.
@@ -715,6 +739,7 @@ def create_default_pipeline(
         BranchModeVerifier(),
         ScopeVerifier(default_scope=default_scope),
         SchemaVerifier(),
+        NormativeMonotonicityVerifier(),
         ResourceVerifier(check_resources=check_resources),
         c_verifier,
         PolicyVerifier(),

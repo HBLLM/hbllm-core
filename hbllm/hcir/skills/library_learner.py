@@ -21,7 +21,7 @@ from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.nodes import HCIRNodeType
 from hbllm.hcir.receipt import ExecutionReceipt
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.types import Provenance, Scope
+from hbllm.hcir.types import EpistemicModality, Provenance, Scope
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +206,8 @@ class WakeTraceRecord:
     capabilities_used: list[str] = field(default_factory=list)
     sanitized_for_transfer: bool = False
     domain: str = ""
+    epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED
+    non_executable: bool = False
 
 
 @dataclass
@@ -576,9 +578,21 @@ class LibraryLearner:
         tenant_id: str | None = None,
         capabilities_used: Sequence[str] = (),
         domain: str = "",
+        epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED,
+        non_executable: bool = False,
     ) -> None:
         """Buffer a wake-phase instruction stream for offline anti-unification."""
         if not success or len(stream.instructions) < 2:
+            return
+        if non_executable or epistemic_modality in (
+            EpistemicModality.FICTIONAL,
+            EpistemicModality.EXTERNAL_DATA,
+            EpistemicModality.HYPOTHETICAL,
+        ):
+            logger.debug(
+                "LibraryLearner skipped non-executable/fictional trace (modality=%s)",
+                epistemic_modality,
+            )
             return
         caps = list(capabilities_used) or [
             str(ins.params["capability"])
@@ -595,6 +609,8 @@ class LibraryLearner:
                 tenant_id=tenant_id,
                 capabilities_used=caps,
                 domain=domain,
+                epistemic_modality=epistemic_modality,
+                non_executable=non_executable,
             )
         )
 
