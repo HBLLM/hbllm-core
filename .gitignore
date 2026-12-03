@@ -33,7 +33,12 @@ env/
 *.db-shm
 *.db-wal
 *.db-journal
+*.sqlite
 *.sqlite3
+
+# Test / temp artifacts
+/test_data/
+/.hbllm_test/
 
 # Rust build artifacts
 /target/
