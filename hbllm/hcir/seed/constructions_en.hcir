@@ -403,6 +403,7 @@
           ("calculate" "math.eval")
           ("cat" "fs.read")
           ("check" "code.python_ast")
+          ("compose" "discourse.compose")
           ("compute" "math.eval")
           ("define" "knowledge.explain")
           ("delegate" "agents.delegate")
@@ -414,6 +415,7 @@
           ("discover" "math.discover")
           ("dispatch" "agents.delegate")
           ("display" "fs.read")
+          ("draft" "discourse.compose")
           ("evaluate" "world.evaluate_prediction_error")
           ("expand" "planning.expand")
           ("explain" "knowledge.explain")
@@ -457,7 +459,8 @@
           ("verify" "code.python_ast")
           ("view" "fs.read")
           ("websearch" "web.search")
-          ("why" "knowledge.explain_why"))))
+          ("why" "knowledge.explain_why")
+          ("write" "discourse.compose"))))
     (constructions
       (construction "en_imperative_act"
         :id "cxn_en_act"

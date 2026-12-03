@@ -21,6 +21,7 @@ MEMORY_CAPABILITIES: tuple[str, ...] = (
     "knowledge.explain",
     "knowledge.explain_why",
     "knowledge.explain_how",
+    "discourse.compose",
 )
 
 
@@ -38,12 +39,16 @@ class MemoryCapabilityExecutor:
         memory_backend: Any | None = None,
         ontology_store: Any | None = None,
         curiosity_controller: Any | None = None,
+        span_store: Any | None = None,
+        hybrid_span_index: Any | None = None,
     ) -> None:
         self._default_capability = default_capability
         self._tiered_workspace = tiered_workspace
         self._memory_backend = memory_backend
         self._ontology_store = ontology_store
         self._curiosity_controller = curiosity_controller
+        self._span_store = span_store
+        self._hybrid_span_index = hybrid_span_index
         self._explainer: Any | None = None
 
     @property
@@ -52,6 +57,7 @@ class MemoryCapabilityExecutor:
             self._memory_backend is not None
             or self._tiered_workspace is not None
             or self._ontology_store is not None
+            or self._span_store is not None
         )
 
     async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -71,6 +77,8 @@ class MemoryCapabilityExecutor:
             return await self._exec_knowledge_explain_why(params)
         if cap == "knowledge.explain_how":
             return await self._exec_knowledge_explain_how(params)
+        if cap == "discourse.compose":
+            return await self._exec_discourse_compose(params)
         return {"ok": False, "error": f"Unknown memory capability: {cap}"}
 
     async def _maybe_research_and_explain(
@@ -164,6 +172,49 @@ class MemoryCapabilityExecutor:
             "content": text,
             **meta,
         }
+
+    async def _exec_discourse_compose(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Compose a grounded multi-sentence narrative, essay, or summary via DiscourseComposer."""
+        from hbllm.hcir.capabilities.discourse_composer import (
+            DiscourseComposer,
+            extract_topic_and_style,
+        )
+
+        raw_text = str(params.get("raw_text", params.get("content", ""))).strip()
+        patient = str(params.get("patient", "")).strip()
+        destination = str(params.get("destination", "")).strip()
+        theme = str(params.get("theme", "")).strip()
+        topic, inferred_style = extract_topic_and_style(
+            raw_text,
+            patient=patient,
+            destination=destination,
+            theme=theme,
+        )
+        style = str(params.get("style", "") or inferred_style).strip() or "expository"
+        explicit_topic = str(params.get("topic", params.get("target", ""))).strip()
+        final_topic = explicit_topic or topic
+        if not final_topic:
+            return {"ok": False, "error": "discourse.compose requires a topic"}
+
+        tenant_id = str(
+            params.get("tenant_id")
+            or getattr(self._tiered_workspace, "tenant_id", None)
+            or "default"
+        )
+        composer = DiscourseComposer(
+            tiered_workspace=self._tiered_workspace,
+            ontology_store=self._ontology_store,
+            span_store=self._span_store,
+            hybrid_span_index=self._hybrid_span_index,
+        )
+        res = composer.compose(
+            topic=final_topic,
+            style=style,
+            tenant_id=tenant_id,
+            raw_text=raw_text,
+        )
+        res.setdefault("action", "composed")
+        return res
 
     async def _exec_memory_store(self, params: dict[str, Any]) -> dict[str, Any]:
         """Store a concept or belief into persistent memory via HCIRMemoryBackend."""

@@ -43,6 +43,9 @@ lexical_rules:
     tell: knowledge.explain
     detail: knowledge.explain
     summarize: knowledge.explain
+    write: discourse.compose
+    compose: discourse.compose
+    draft: discourse.compose
     why: knowledge.explain_why
     how: knowledge.explain_how
     websearch: web.search

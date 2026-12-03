@@ -436,6 +436,18 @@ class CommandDispatcher:
                 words = raw.split(maxsplit=1)
                 if len(words) > 1:
                     params["content"] = words[1]
+        elif capability == "discourse.compose":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            patient_ref = frame.get_role(ThematicRole.PATIENT)
+            dest_ref = frame.get_role(ThematicRole.DESTINATION)
+            theme_ref = frame.get_role(ThematicRole.THEME)
+            params["raw_text"] = raw
+            params["patient"] = (
+                (patient_ref.raw_text or patient_ref.concept_name) if patient_ref else ""
+            )
+            params["destination"] = (dest_ref.raw_text or dest_ref.concept_name) if dest_ref else ""
+            params["theme"] = (theme_ref.raw_text or theme_ref.concept_name) if theme_ref else ""
+            params["content"] = params["destination"] or target or raw
         elif capability == "knowledge.ingest":
             params["path"] = target or "."
         elif capability == "web.search":
