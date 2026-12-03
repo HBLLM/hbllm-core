@@ -940,6 +940,7 @@ class HCIRInterpreter:
                     frame.registers,
                     frame.bindings,
                     preserve_unbound_vars=raw_ins.opcode in (Opcode.UNIFY, Opcode.CALL),
+                    resolve_bound_var_dicts=raw_ins.opcode == Opcode.EXECUTE,
                 )
                 eff_ins = raw_ins.model_copy(update={"params": resolved_params})
                 if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE):
