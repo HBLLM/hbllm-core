@@ -120,19 +120,30 @@ class CognitiveSystem:
         """Attach or update a LexicalOntologyStore across language runtime, parsers, and capability executors."""
         self.dialogue_service.attach_ontology_store(store)
 
-    def _execute_language_turn(self, turn: Any, lang_rt: Any, speaker: str) -> Any:
+    def _execute_language_turn(
+        self,
+        turn: Any,
+        lang_rt: Any,
+        speaker: str,
+        *,
+        principal: Any | None = None,
+    ) -> Any:
         """Delegate post-parse cognitive actions to DialogueService."""
-        return self.dialogue_service.execute_language_turn(turn, lang_rt, speaker)
+        return self.dialogue_service.execute_language_turn(
+            turn, lang_rt, speaker, principal=principal
+        )
 
     def process_dialogue(
         self,
         dialogue: Any,
         speaker_id: str = "user",
         language: str | None = None,
+        *,
+        principal: Any | None = None,
     ) -> Any:
         """Delegate dialogue processing to DialogueService."""
         return self.dialogue_service.process_dialogue(
-            dialogue, speaker_id=speaker_id, language=language
+            dialogue, speaker_id=speaker_id, language=language, principal=principal
         )
 
     def consolidated_skills_count(self) -> int:

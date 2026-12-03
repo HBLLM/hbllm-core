@@ -1,11 +1,30 @@
+from __future__ import annotations
+
 import logging
 import os
+from collections.abc import Iterable
 from typing import Any
 
+from hbllm.hcir.kernel.normative import PrincipalContext
+from hbllm.hcir.types import TrustTier
 from hbllm.network.bus import InProcessBus
 from hbllm.network.messages import Message, MessageType
 
 logger = logging.getLogger("hbllm_assistant.telegram")
+
+
+def _parse_chat_id_env(var_name: str) -> set[int]:
+    raw = os.environ.get(var_name, "")
+    ids: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            ids.add(int(tok))
+        except ValueError:
+            logger.warning("Ignoring non-integer Telegram chat id in %s: %r", var_name, tok)
+    return ids
 
 
 class TelegramInterfaceNode:
@@ -14,10 +33,71 @@ class TelegramInterfaceNode:
     and passes them seamlessly into the HBLLM MessageBus.
     """
 
-    def __init__(self, node_id: str = "assistant_telegram"):
+    def __init__(
+        self,
+        node_id: str = "assistant_telegram",
+        *,
+        allowed_chat_ids: Iterable[int] | None = None,
+        owner_chat_ids: Iterable[int] | None = None,
+    ) -> None:
         self.node_id = node_id
         self.bot_app: Any = None
         self.bus: InProcessBus | None = None
+        self.owner_chat_ids: set[int] = (
+            {int(cid) for cid in owner_chat_ids}
+            if owner_chat_ids is not None
+            else _parse_chat_id_env("TELEGRAM_OWNER_CHAT_IDS")
+        )
+        self.allowed_chat_ids: set[int] = (
+            {int(cid) for cid in allowed_chat_ids}
+            if allowed_chat_ids is not None
+            else _parse_chat_id_env("TELEGRAM_ALLOWED_CHAT_IDS")
+        )
+        self.allowed_chat_ids.update(self.owner_chat_ids)
+
+    def is_chat_authorized(self, chat_id: int) -> bool:
+        """Fail-closed authorization check requiring explicit chat/owner allowlisting."""
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return False
+        return cid in self.allowed_chat_ids or cid in self.owner_chat_ids
+
+    def build_principal(self, chat_id: int) -> PrincipalContext:
+        """Build an authenticated ``PrincipalContext`` for a verified Telegram *chat_id*."""
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return PrincipalContext(
+                principal_id="telegram:invalid",
+                role_tag="intruder",
+                trust_tier=TrustTier.UNTRUSTED,
+                auth_method="none",
+                auth_confidence=0.0,
+            )
+        if cid in self.owner_chat_ids:
+            return PrincipalContext(
+                principal_id=f"telegram:{cid}",
+                role_tag="owner",
+                trust_tier=TrustTier.ADMIN,
+                auth_method="telegram_allowlist",
+                auth_confidence=1.0,
+            )
+        if cid in self.allowed_chat_ids:
+            return PrincipalContext(
+                principal_id=f"telegram:{cid}",
+                role_tag="member",
+                trust_tier=TrustTier.MEMBER,
+                auth_method="telegram_allowlist",
+                auth_confidence=0.95,
+            )
+        return PrincipalContext(
+            principal_id=f"telegram:{cid}",
+            role_tag="intruder",
+            trust_tier=TrustTier.UNTRUSTED,
+            auth_method="none",
+            auth_confidence=0.0,
+        )
 
     async def run(self, bus: InProcessBus) -> None:
         """
@@ -66,20 +146,39 @@ class TelegramInterfaceNode:
         except ImportError:
             logger.error("python-telegram-bot not installed. Please pip install it.")
 
-    async def publish_incoming(self, text: str, chat_id: int) -> None:
+    async def publish_incoming(self, text: str, chat_id: int) -> bool:
         """
-        Simulates an incoming text from Telegram to the core HBLLM brain.
+        Publish an incoming Telegram message to the core bus if *chat_id* is allowlisted.
         """
+        if not self.is_chat_authorized(chat_id):
+            logger.warning(
+                "[%s] Blocked unauthorized Telegram message from chat_id=%s",
+                self.node_id,
+                chat_id,
+            )
+            return False
         if not self.bus:
-            return
+            return False
 
+        principal = self.build_principal(chat_id)
         msg = Message(
             topic="router.query",
             type=MessageType.EVENT,
             source_node_id=self.node_id,
-            payload={"text": text, "chat_id": chat_id},
+            payload={
+                "text": text,
+                "chat_id": chat_id,
+                "principal": {
+                    "principal_id": principal.principal_id,
+                    "role_tag": principal.role_tag,
+                    "trust_tier": int(principal.trust_tier),
+                    "auth_method": principal.auth_method,
+                    "auth_confidence": principal.auth_confidence,
+                },
+            },
         )
         await self.bus.publish("router.query", msg)
+        return True
 
     async def _handle_reply(self, message: Message) -> None:
         """

@@ -40,7 +40,7 @@ from pydantic import BaseModel, Field
 from hbllm.config import HBLLMCoreConfig
 from hbllm.network.messages import Message, MessageType, QueryPayload
 from hbllm.security.audit_trail import AuditTrail
-from hbllm.serving.auth import JWTAuthMiddleware
+from hbllm.serving.auth import JWTAuthMiddleware, extract_principal_context
 from hbllm.serving.security import BodySizeLimitMiddleware, sanitize_input
 
 logging.basicConfig(
@@ -1531,6 +1531,7 @@ async def _try_pure_hcir_chat(
     text: str,
     *,
     session_id: str = "default_session",
+    principal: Any | None = None,
 ) -> tuple[str, float] | None:
     """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`."""
     from starlette.concurrency import run_in_threadpool
@@ -1542,14 +1543,18 @@ async def _try_pure_hcir_chat(
     try:
         override_system = _state.get("cognitive_system")
         if override_system is not None:
-            hcir_result = await run_in_threadpool(override_system.process_dialogue, text)
+            hcir_result = await run_in_threadpool(
+                lambda: override_system.process_dialogue(text, principal=principal)
+            )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
             if hcir_ok and hcir_text:
                 registry.record_session_turn(tenant_id, session_id, "user", text)
                 registry.record_session_turn(tenant_id, session_id, "assistant", hcir_text)
         else:
-            hcir_result = await registry.process_dialogue(tenant_id, text, session_id=session_id)
+            hcir_result = await registry.process_dialogue(
+                tenant_id, text, session_id=session_id, principal=principal
+            )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
         if str(getattr(hcir_result, "error_type", "") or "") == "persistence_failed":
@@ -1615,7 +1620,10 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
         )
 
     hcir_hit = await _try_pure_hcir_chat(
-        request.tenant_id, request.text, session_id=request.session_id
+        request.tenant_id,
+        request.text,
+        session_id=request.session_id,
+        principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
         resp_text, conf = hcir_hit
@@ -2624,7 +2632,10 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     correlation_id = str(uuid.uuid4())
 
     hcir_hit = await _try_pure_hcir_chat(
-        request.tenant_id, request.text, session_id=request.session_id
+        request.tenant_id,
+        request.text,
+        session_id=request.session_id,
+        principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
         hcir_text, _ = hcir_hit
@@ -2826,7 +2837,12 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 },
                 headers={"X-HBLLM-Engine": "hcir-large-io"},
             )
-        hcir_hit = await _try_pure_hcir_chat(tenant_id, last_user_msg, session_id=session_id)
+        hcir_hit = await _try_pure_hcir_chat(
+            tenant_id,
+            last_user_msg,
+            session_id=session_id,
+            principal=extract_principal_context(api_req),
+        )
         if hcir_hit is not None:
             hcir_text, _ = hcir_hit
             logger.info(

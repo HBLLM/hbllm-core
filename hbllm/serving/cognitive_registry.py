@@ -225,11 +225,15 @@ class CognitiveSystemRegistry:
         *,
         session_id: str = "default_session",
         speaker_id: str = "human",
+        principal: Any | None = None,
     ) -> Any:
         """Execute a synchronous HCIR dialogue turn on the tenant's owner thread."""
         result = await asyncio.wrap_future(
             self._submit(
-                tenant_id, lambda system: system.process_dialogue(text, speaker_id=speaker_id)
+                tenant_id,
+                lambda system: system.process_dialogue(
+                    text, speaker_id=speaker_id, principal=principal
+                ),
             )
         )
         if bool(getattr(result, "is_success", False)):

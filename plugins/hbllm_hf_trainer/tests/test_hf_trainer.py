@@ -188,3 +188,47 @@ def test_dialogue_answers_natural_questions_from_ingested_span_store() -> None:
         assert "[Source:" in turn.response_text
     finally:
         sys_obj.close()
+
+
+def test_hf_trainer_fictional_modality_blocks_world_facts_and_executable_skills() -> None:
+    """Fiction datasets learn linguistic constructions only; zero world beliefs or executable skills."""
+    from hbllm.hcir.graph import HCIRNodeType
+
+    sys_obj = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="hf_fiction_test",
+            tenant_id="tenant_fiction",
+            memory_dir=None,
+            enable_grounding=False,
+            enable_brain_llm=False,
+            load_core_priors=False,
+        )
+    )
+    try:
+        records = [
+            {
+                "id": "novel_ch1",
+                "text": (
+                    "Dragons breathe fire across the northern valley. "
+                    "To summon a storm, trace a silver circle and speak three runes. "
+                    "Alchemy turns lead into gold."
+                ),
+            }
+        ]
+        config = HFDatasetConfig(
+            dataset_name="synthetic/fantasy_novel",
+            id_field="id",
+            max_docs=5,
+            world_id="hf_fiction_test",
+            tenant_id="tenant_fiction",
+            epistemic_modality="fictional",
+        )
+        stats = HFHCIRTrainer().train(config, record_source=records, system=sys_obj)
+
+        assert stats.docs_ingested == 1
+        assert stats.spans_indexed >= 1
+        persistent = sys_obj.tiered_workspace.persistent.graph
+        assert persistent.nodes_by_type(HCIRNodeType.BELIEF) == []
+        assert persistent.nodes_by_type(HCIRNodeType.SKILL) == []
+    finally:
+        sys_obj.close()

@@ -311,7 +311,14 @@ class DialogueService:
                     return True
         return False
 
-    def execute_language_turn(self, turn: Any, lang_rt: Any, speaker: str) -> Any:
+    def execute_language_turn(
+        self,
+        turn: Any,
+        lang_rt: Any,
+        speaker: str,
+        *,
+        principal: Any | None = None,
+    ) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
         if not turn.is_success:
             return turn
@@ -391,7 +398,9 @@ class DialogueService:
                 return turn
 
             try:
-                receipt = self._run_async(dispatcher.dispatch(turn.semantic_frame))
+                receipt = self._run_async(
+                    dispatcher.dispatch(turn.semantic_frame, principal=principal)
+                )
                 if receipt.success:
                     result_summary = _format_capability_result(receipt)
                     turn.response_text = result_summary
@@ -452,6 +461,8 @@ class DialogueService:
         dialogue: Any,
         speaker_id: str = "user",
         language: str | None = None,
+        *,
+        principal: Any | None = None,
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
         from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
@@ -579,7 +590,7 @@ class DialogueService:
                         is_success=True,
                     )
             if turn.is_success:
-                turn = self.execute_language_turn(turn, lang_rt, speaker)
+                turn = self.execute_language_turn(turn, lang_rt, speaker, principal=principal)
         else:
             lang_rt._ref_resolver.next_turn()
             sub_turns: list[LanguageTurnResult] = []
@@ -588,7 +599,7 @@ class DialogueService:
                     seg, language=language, speaker=speaker, advance_turn=False
                 )
                 if sub.is_success:
-                    sub = self.execute_language_turn(sub, lang_rt, speaker)
+                    sub = self.execute_language_turn(sub, lang_rt, speaker, principal=principal)
                     sub_turns.append(sub)
                 else:
                     summary = prose_proc.ingest_prose(

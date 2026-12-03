@@ -362,6 +362,7 @@ class OutOfCoreTrainingCorpus:
         batch_size: int = 500,
         resume_hashes: set[str] | None = None,
         audit_contradictions: bool = True,
+        epistemic_modality: Any | None = None,
     ) -> ReadingCurriculumStats:
         """Run resumable out-of-core T4 reading consolidation over ingested spans."""
         ingestor = ReadingCurriculumIngestor()
@@ -375,6 +376,7 @@ class OutOfCoreTrainingCorpus:
             batch_size=max(1, int(batch_size)),
             resume_hashes=resume_hashes,
             audit_contradictions=audit_contradictions,
+            epistemic_modality=epistemic_modality,
         )
 
     def generate_evidence_sft_examples(

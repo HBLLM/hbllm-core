@@ -39,6 +39,7 @@ class HFDatasetConfig:
     audit_contradictions: bool = True
     world_id: str = "hf_knowledge"
     tenant_id: str = "default"
+    epistemic_modality: str = "factual"
     memory_dir: str | Path | None = None
     postgres_dsn: str | None = None
     streaming: bool = True
@@ -171,6 +172,7 @@ class HFHCIRTrainer:
                 max_propositions=config.max_propositions,
                 batch_size=config.batch_size,
                 audit_contradictions=config.audit_contradictions,
+                epistemic_modality=config.epistemic_modality,
             )
             total_props = (
                 curriculum_stats.taxonomic_extracted
@@ -226,6 +228,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--world-id", default="hf_knowledge", help="Target HCIR world_id")
     parser.add_argument("--tenant-id", default="default", help="Target tenant_id")
+    parser.add_argument(
+        "--epistemic-modality",
+        default="factual",
+        choices=("factual", "procedural", "fictional", "hypothetical", "observed", "external_data"),
+        help="Epistemic origin modality controlling world/skill/style usage boundaries",
+    )
     parser.add_argument("--memory-dir", default=None, help="Persistent directory or ':memory:'")
     parser.add_argument("--postgres-dsn", default=None, help="Optional PostgreSQL DSN")
     return parser
@@ -246,6 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_propositions=args.max_propositions,
         world_id=args.world_id,
         tenant_id=args.tenant_id,
+        epistemic_modality=args.epistemic_modality,
         memory_dir=args.memory_dir,
         postgres_dsn=args.postgres_dsn,
     )

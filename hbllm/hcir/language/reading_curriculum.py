@@ -1493,9 +1493,24 @@ def commit_procedural_definitions(
     author: str = "t4_reading_curriculum",
     source_label: str = "reading",
     tenant_id: str | None = None,
+    epistemic_modality: Any | None = None,
 ) -> int:
     """Extract and transactionally commit procedural definitions as `SkillNode` + `ConstructionNode`."""
+    from hbllm.hcir.types import EpistemicModality
     from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    if epistemic_modality is not None:
+        mod_val = (
+            epistemic_modality
+            if isinstance(epistemic_modality, EpistemicModality)
+            else EpistemicModality(str(epistemic_modality))
+        )
+        if mod_val in (
+            EpistemicModality.FICTIONAL,
+            EpistemicModality.EXTERNAL_DATA,
+            EpistemicModality.HYPOTHETICAL,
+        ):
+            return 0
 
     defs = extract_procedural_definitions(raw_text, source_file=source_label)
     if not defs:
@@ -1711,6 +1726,7 @@ class ReadingCurriculumIngestor:
         batch_size: int = 100,
         resume_hashes: set[str] | None = None,
         audit_contradictions: bool = True,
+        epistemic_modality: Any | None = None,
     ) -> ReadingCurriculumStats:
         """Stream persisted spans out-of-core (resumably) into HCIR without loading full corpora."""
         t0 = time.perf_counter()
@@ -1738,6 +1754,7 @@ class ReadingCurriculumIngestor:
                 author="t4_reading_curriculum",
                 batch_size=batch_size,
                 link_temporal_events=True,
+                epistemic_modality=epistemic_modality,
             )
             stats.nodes_committed += nc
             stats.edges_committed += ec
@@ -1790,6 +1807,7 @@ class ReadingCurriculumIngestor:
                     grant=grant,
                     author="t4_reading_curriculum",
                     source_label=source_tag,
+                    epistemic_modality=epistemic_modality,
                 )
                 if resume_hashes is not None:
                     resume_hashes.add(sp.content_hash)
@@ -1799,12 +1817,23 @@ class ReadingCurriculumIngestor:
         if sample_props:
             try:
                 from hbllm.hcir.language.synthesis_evolution import LanguageSynthesisLearner
+                from hbllm.hcir.types import EpistemicModality
 
+                synth_mod = (
+                    epistemic_modality
+                    if isinstance(epistemic_modality, EpistemicModality)
+                    else (
+                        EpistemicModality(str(epistemic_modality))
+                        if epistemic_modality is not None
+                        else EpistemicModality.FACTUAL
+                    )
+                )
                 LanguageSynthesisLearner().mine_and_evolve(
                     target_ws,
                     sample_props[:500],
                     grant=grant,
                     tenant_id=tenant_id,
+                    epistemic_modality=synth_mod,
                 )
             except Exception as exc:
                 logger.debug("Language synthesis evolution pass skipped: %s", exc)
