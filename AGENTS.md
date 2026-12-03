@@ -264,6 +264,7 @@ HBLLM/core/
     ├── adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md
     ├── adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md
     ├── adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
+    ├── adr/0009-epistemic-usage-normative-governance-and-principal-authority.md
     └── architecture/large-scale-io.md, homoiconic-vm-migration-plan.md, fuzzy-cognition-migration-plan.md
 ```
 

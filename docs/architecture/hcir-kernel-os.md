@@ -107,10 +107,21 @@ graph LR
 ```
 
 - **ConstitutionalVerifier**: Validates transactions against governance rules and `CommitAuthorityRegistry` grants
-- **TransactionManager**: Atomic commits with compensating rollbacks and verification stages (`ScopeVerifier`, `SchemaVerifier`, `ResourceVerifier`, `PolicyVerifier`, `BranchModeVerifier`)
+- **TransactionManager**: Atomic commits with compensating rollbacks and verification stages (`ScopeVerifier`, `SchemaVerifier`, `ResourceVerifier`, `PolicyVerifier`, `BranchModeVerifier`, `NormativeMonotonicityVerifier`)
 - **Governance Constraints**: Budget limits, capability checks, tenant isolation
 
 **Code:** `hbllm.hcir.kernel.governance.constitutional_verifier.ConstitutionalVerifier`, `hbllm.hcir.kernel.transaction_manager.TransactionManager`, `hbllm.hcir.kernel.commit_authority.CommitAuthorityRegistry`
+
+#### 3.1 Normative Governance, Epistemic Usage Boundaries & Principal Authority ([ADR 009](../adr/0009-epistemic-usage-normative-governance-and-principal-authority.md))
+
+The kernel enforces a crisp separation between **epistemic origin**, **normative law precedence**, and **authenticated principal authority**:
+
+- **Epistemic Modality & Prompt-Injection Taint Firewall (`hbllm.hcir.types`):** `EpistemicModality` (`OBSERVED`, `FACTUAL`, `PROCEDURAL`, `FICTIONAL`, `HYPOTHETICAL`, `NORMATIVE`, `EXTERNAL_DATA`) and `KnowledgeUsage` (`LINGUISTIC_STYLE`, `FACTUAL_WORLD`, `PROCEDURAL_SKILL`, `NORMATIVE_LAW`) tag ingested artifacts. `Provenance.non_executable` propagates through `LibraryLearner`, `LanguageSynthesisLearner`, and `ReadingCurriculumIngestor`, ensuring fictional prose (e.g., novels) yields `ConstructionNode` style patterns only — never factual world beliefs or executable `SkillNode`s.
+- **Monotonic Normative Law Hierarchy (`NormativeEvaluator`, `hbllm.hcir.kernel.normative`):** `ConstraintNode` policies resolve strictly by `NormativeTier`:
+  `UNIVERSAL_SAFETY (0) > JURISDICTION_LAW (1) > LOCAL_OWNER_POLICY (2) > SOFT_PREFERENCE (3)`.
+  Supports context-dependent `active_when` conditions (e.g., quiet hours, `emergency`), Tier-0 emergency break-glass (`AuthorityDecision.EMERGENCY_OVERRIDE`), and read-privacy gating.
+- **Authenticated Principal Authority & Anti-Spoofing:** Runtime decisions check verified `PrincipalContext` (`TrustTier`: `UNTRUSTED < GUEST < MEMBER < ADMIN < SYSTEM`, with role tags such as `owner`, `family`, `guest`, `unknown`, `intruder`) plus scoped, time-bounded `DelegationGrant`s. Unauthenticated or expired identities fail closed to `UNTRUSTED`; self-claimed identity strings in utterances never elevate `TrustTier`. Every decision records an immutable `EvidenceNode` audit trail.
+- **Verification & Dispatch Gate:** `NormativeMonotonicityVerifier` (registered in `create_default_pipeline()`, `hbllm.hcir.kernel.verification`) blocks transactions attempting to weaken higher-tier `ConstraintNode`s from a lower trust tier or remove safety constraints without `TrustTier.ADMIN` / `SYSTEM` authority. `CommandDispatcher` (`dispatch`, `dispatch_discourse`) evaluates `NormativeEvaluator` before executing any governed capability. Domain packs live cleanly in `plugins/hbllm_governance_packs/`.
 
 ### 4. Declarative Capabilities & Command Dispatch
 
