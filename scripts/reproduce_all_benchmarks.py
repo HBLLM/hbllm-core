@@ -59,7 +59,7 @@ class MasterReproducibilityRunner:
 
     def __init__(self, quick: bool = False, output_dir: Path | None = None) -> None:
         self.quick = quick
-        self.output_dir = output_dir or (_core_dir / "artifacts" / "reproducibility")
+        self.output_dir = output_dir or (_core_dir / "reports" / "reproducibility")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.results: dict[str, Any] = {}
 

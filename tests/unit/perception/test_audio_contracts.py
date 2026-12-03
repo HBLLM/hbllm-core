@@ -25,7 +25,6 @@ from hbllm.perception.providers.audio_evidence import (
     SoundSourceEvidence,
     SpeechEvidence,
 )
-from hbllm.perception.providers.audio_policy import AudioRecognitionPolicy
 from hbllm.perception.providers.audio_types import (
     AcousticSceneResult,
     AudioEmbedding,
@@ -495,40 +494,6 @@ class TestAudioAssessment:
         assert assessment.events[0].event_type == "doorbell"
         assert assessment.scene is not None
         assert assessment.scene.indoor
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Policy
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-class TestAudioRecognitionPolicy:
-    """Tests for AudioRecognitionPolicy — configurable thresholds."""
-
-    def test_default_thresholds(self) -> None:
-        policy = AudioRecognitionPolicy()
-        assert policy.speech_confidence_threshold == pytest.approx(0.5)
-        assert policy.event_confidence_threshold == pytest.approx(0.6)
-        assert policy.min_energy_db == pytest.approx(-40.0)
-
-    def test_strict_policy(self) -> None:
-        policy = AudioRecognitionPolicy.strict()
-        assert policy.speech_confidence_threshold > 0.5
-        assert policy.event_confidence_threshold > 0.6
-
-    def test_permissive_policy(self) -> None:
-        policy = AudioRecognitionPolicy.permissive()
-        assert policy.speech_confidence_threshold < 0.5
-        assert policy.event_confidence_threshold < 0.6
-
-    def test_critical_lower_than_normal(self) -> None:
-        policy = AudioRecognitionPolicy()
-        assert policy.critical_event_threshold < policy.event_confidence_threshold
-
-    def test_frozen(self) -> None:
-        policy = AudioRecognitionPolicy()
-        with pytest.raises(AttributeError):
-            policy.speech_confidence_threshold = 0.9  # type: ignore[misc]
 
 
 # ═══════════════════════════════════════════════════════════════════════════

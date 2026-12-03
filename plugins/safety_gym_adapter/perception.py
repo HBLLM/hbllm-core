@@ -10,13 +10,13 @@ from __future__ import annotations
 import logging
 import math
 
-from experiments.legacy_perception.spatial_grid import EpistemicSpatialGrid
 from hbllm.hcir.graph import (
     CognitiveGraph,
     EntityLifecycle,
     GoalNode,
     PhysicalEntityNode,
 )
+from hbllm.perception.spatial_grid import EpistemicSpatialGrid
 
 from .types import (
     SafetyObservation,

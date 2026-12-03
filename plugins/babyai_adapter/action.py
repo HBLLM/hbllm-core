@@ -14,7 +14,6 @@ import collections
 import logging
 from typing import Any
 
-from experiments.legacy_perception.spatial_grid import EpistemicSpatialGrid
 from hbllm.actions import CausalObstacleResolver, TopologicalFrontierNavigator
 from hbllm.hcir.graph import (
     ActionNode,
@@ -25,6 +24,7 @@ from hbllm.hcir.graph import (
 from hbllm.hcir.reasoning.operators.base import ProblemType, ReasoningProblem
 from hbllm.hcir.reasoning.operators.registry import create_default_operator_registry
 from hbllm.hcir.reasoning.unified_runtime import UnifiedReasoningRuntime
+from hbllm.perception.spatial_grid import EpistemicSpatialGrid
 
 from .types import (
     DIR_TO_VEC,

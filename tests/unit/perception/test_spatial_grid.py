@@ -4,12 +4,12 @@ Unit tests for EpistemicSpatialGrid and CausalObstacleResolver.
 
 from __future__ import annotations
 
-from experiments.legacy_perception.spatial_grid import EpistemicSpatialGrid
 from hbllm.actions.causal_planner import (
     CausalObstacleResolver,
     TopologicalFrontierNavigator,
 )
 from hbllm.hcir.graph import CognitiveGraph, PhysicalEntityNode
+from hbllm.perception.spatial_grid import EpistemicSpatialGrid
 
 
 def test_epistemic_spatial_grid_visibility_and_bounds() -> None:

@@ -189,7 +189,6 @@ exclude = [
     "^build/",
     "^dist/",
     "^plugins/(?!developmental_adapter)",
-    "^experiments/",
     "^scratch/",
     "^kaggle_submission/",
     "^environment_files/",

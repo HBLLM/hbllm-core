@@ -14,7 +14,7 @@ import ast
 import re
 from pathlib import Path
 
-from experiments.benchmarks.manifests.transformation_task_manifest import verify_manifest_integrity
+from benchmarks.transformation_task_manifest import verify_manifest_integrity
 
 
 def test_cryptographic_manifest_integrity():

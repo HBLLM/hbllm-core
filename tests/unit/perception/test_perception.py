@@ -7,7 +7,6 @@ import asyncio
 import pytest
 
 from hbllm.perception.event_log import EventLog
-from hbllm.perception.normalizer import EventNormalizer
 from hbllm.perception.reality_bus import (
     PerceptionEvent,
     PerceptionModality,
@@ -69,80 +68,6 @@ class TestRealityEventBus:
         await asyncio.sleep(0.05)
 
         assert len(received) == 1
-
-
-@pytest.mark.asyncio
-class TestEventNormalizer:
-    async def test_deduplication(self):
-        """Test that rapid identical events are coalesced."""
-        normalizer = EventNormalizer()
-        received = []
-        normalizer.subscribe(received.append)
-
-        # Same signature
-        e1 = PerceptionEvent(
-            entity_id="u1", event_type="type1", sub_type="sub1", modality=PerceptionModality.APP
-        )
-        e2 = PerceptionEvent(
-            entity_id="u1", event_type="type1", sub_type="sub1", modality=PerceptionModality.APP
-        )
-
-        await normalizer.handle_raw_event(e1)
-        await normalizer.handle_raw_event(e2)
-
-        # Only one should make it through
-        assert len(received) == 1
-
-    async def test_modality_budget_enforcement(self):
-        """Test that throttling works per modality."""
-        normalizer = EventNormalizer()
-        received = []
-        normalizer.subscribe(received.append)
-
-        # SENSOR budget is 60/min. We'll send 65 distinct events.
-        for i in range(65):
-            e = PerceptionEvent(
-                entity_id=f"u{i}",
-                event_type="motion",
-                sub_type=f"cam_{i}",
-                modality=PerceptionModality.SENSOR,
-            )
-            await normalizer.handle_raw_event(e)
-
-        assert len(received) == 60
-        assert normalizer._modality_counts[PerceptionModality.SENSOR.value] == 60
-
-    async def test_system_events_unlimited(self):
-        """Test that SYSTEM modality events are not throttled."""
-        normalizer = EventNormalizer()
-        received = []
-        normalizer.subscribe(received.append)
-
-        for i in range(100):
-            e = PerceptionEvent(
-                entity_id=f"sys_{i}",
-                event_type="os",
-                sub_type=f"evt_{i}",
-                modality=PerceptionModality.SYSTEM,
-            )
-            await normalizer.handle_raw_event(e)
-
-        assert len(received) == 100
-
-    async def test_routing_to_event_log(self, temp_event_log):
-        """Test that the normalizer automatically writes to the Truth Ledger."""
-        normalizer = EventNormalizer(event_log=temp_event_log)
-
-        e1 = PerceptionEvent(entity_id="test", event_type="t1", modality=PerceptionModality.APP)
-        e1.logical_clock = 1
-
-        await normalizer.handle_raw_event(e1)
-
-        # Read from log
-        events = list(temp_event_log.replay())
-        assert len(events) == 1
-        assert events[0].entity_id == "test"
-        assert events[0].logical_clock == 1
 
 
 class TestEventLog:

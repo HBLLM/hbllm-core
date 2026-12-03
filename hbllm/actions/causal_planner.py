@@ -12,8 +12,8 @@ from __future__ import annotations
 import collections
 import logging
 
-from experiments.legacy_perception.spatial_grid import EpistemicSpatialGrid
 from hbllm.hcir.graph import CognitiveGraph, EntityLifecycle, PhysicalEntityNode
+from hbllm.perception.spatial_grid import EpistemicSpatialGrid
 
 logger = logging.getLogger(__name__)
 

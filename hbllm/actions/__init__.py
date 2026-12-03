@@ -13,17 +13,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "hbllm.actions.causal_planner",
         "TopologicalFrontierNavigator",
     ),
-    "ComplexityDetector": ("hbllm.actions.complexity", "ComplexityDetector"),
     "ExecutionNode": ("hbllm.actions.execution_node", "ExecutionNode"),
     "LogicNode": ("hbllm.actions.logic_node", "LogicNode"),
-    "CancelTaskTool": ("hbllm.actions.scheduler_tools", "CancelTaskTool"),
-    "ScheduleEventTool": ("hbllm.actions.scheduler_tools", "ScheduleEventTool"),
-    "ScheduleRecurringTool": ("hbllm.actions.scheduler_tools", "ScheduleRecurringTool"),
     "ToolNode": ("hbllm.actions.tool_registry", "ToolNode"),
     "ToolRegistry": ("hbllm.actions.tool_registry", "ToolRegistry"),
     "ToolResult": ("hbllm.actions.tool_registry", "ToolResult"),
     "tool": ("hbllm.actions.tool_registry", "tool"),
-    "ToolRouterNode": ("hbllm.actions.tool_router", "ToolRouterNode"),
 }
 
 __all__ = sorted(_EXPORTS.keys())

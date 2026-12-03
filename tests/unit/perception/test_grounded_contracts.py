@@ -3,7 +3,6 @@
 Validates the stable contracts defined before any implementation:
     - VisualEmbedding space compatibility
     - EpistemicEvidenceProfile dimension independence
-    - RecognitionPolicy match/ambiguous/novel decisions
     - CandidateRanking margin/ambiguity calculation
     - PerceptionGateDecision level assignment
     - Evidence vs assessment separation
@@ -27,7 +26,6 @@ from hbllm.perception.providers.evidence import (
     VisualAssessment,
     VisualEvidence,
 )
-from hbllm.perception.providers.policy import RecognitionPolicy
 from hbllm.perception.providers.types import EmbeddingRef, VisualEmbedding, VisualRegion
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -201,49 +199,6 @@ class TestCandidateRanking:
         ranking = CandidateRanking.from_scores([0.9, 0.7, 0.5])
         assert ranking.best_score == 0.9
         assert ranking.second_score == 0.7
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# RecognitionPolicy
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-class TestRecognitionPolicy:
-    def test_clear_match(self) -> None:
-        policy = RecognitionPolicy(minimum_similarity=0.7, ambiguity_margin=0.1)
-        ranking = CandidateRanking(best_score=0.85, second_score=0.55, margin=0.3)
-        assert policy.is_match(ranking)
-        assert not policy.is_ambiguous(ranking)
-        assert not policy.is_novel(ranking)
-
-    def test_ambiguous(self) -> None:
-        policy = RecognitionPolicy(minimum_similarity=0.7, ambiguity_margin=0.1)
-        ranking = CandidateRanking(best_score=0.83, second_score=0.81, margin=0.02)
-        assert not policy.is_match(ranking)
-        assert policy.is_ambiguous(ranking)
-        assert not policy.is_novel(ranking)
-
-    def test_novel(self) -> None:
-        policy = RecognitionPolicy(novelty_threshold=0.5)
-        ranking = CandidateRanking(best_score=0.3, margin=0.3)
-        assert not policy.is_match(ranking)
-        assert policy.is_novel(ranking)
-
-    def test_below_similarity_not_match(self) -> None:
-        policy = RecognitionPolicy(minimum_similarity=0.7)
-        ranking = CandidateRanking(best_score=0.6, margin=0.5)
-        assert not policy.is_match(ranking)
-
-    def test_custom_thresholds(self) -> None:
-        """Policy can be customized per model/domain."""
-        strict = RecognitionPolicy(
-            minimum_similarity=0.9,
-            ambiguity_margin=0.2,
-            novelty_threshold=0.7,
-        )
-        ranking = CandidateRanking(best_score=0.85, margin=0.15)
-        assert not strict.is_match(ranking)  # Below 0.9
-        assert not strict.is_ambiguous(ranking)  # Below 0.9
 
 
 # ═══════════════════════════════════════════════════════════════════════════

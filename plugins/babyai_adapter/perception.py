@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from experiments.legacy_perception.spatial_grid import EpistemicSpatialGrid
 from hbllm.hcir.graph import (
     CognitiveGraph,
     EntityLifecycle,
@@ -19,6 +18,7 @@ from hbllm.hcir.graph import (
     HCIREdgeType,
     PhysicalEntityNode,
 )
+from hbllm.perception.spatial_grid import EpistemicSpatialGrid
 
 from .types import (
     DIR_TO_VEC,

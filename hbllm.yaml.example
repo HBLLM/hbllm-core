@@ -54,9 +54,3 @@ checkpoints_dir: ./checkpoints
 #   role: primary            # primary | replica | edge
 #   peers: []                # List of peer URLs for federation
 #   heartbeat_interval: 10.0
-
-# ── Adapter Registry (LoRA Hot-Swap) ────────────────────────────────────────
-# adapters:
-#   registry_path: data/adapters
-#   max_loaded: 3
-#   verify_checksums: true

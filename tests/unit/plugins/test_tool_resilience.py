@@ -214,40 +214,6 @@ class TestDecisionMakingAvailability:
         assert "calc" in tool_desc
         assert "weather" not in tool_desc
 
-    def test_orchestrator_planner_prompt_dynamic(self, registry):
-        """Verify the planner prompt uses actual available tools."""
-        from hbllm.actions.orchestrator import MultiAgentOrchestrator
-
-        mock_llm = MagicMock()
-        orch = MultiAgentOrchestrator(mock_llm, registry)
-
-        # All tools available
-        prompt = orch._build_planner_prompt()
-        assert "echo" in prompt
-        assert "calc" in prompt
-        assert "weather" in prompt
-
-        # Remove weather
-        registry.set_availability("weather", False, "offline")
-        prompt = orch._build_planner_prompt()
-        assert "echo" in prompt
-        assert "calc" in prompt
-        assert "weather" not in prompt
-
-    def test_orchestrator_no_tools_available(self, registry):
-        """When all tools are unavailable, prompt says NONE."""
-        from hbllm.actions.orchestrator import MultiAgentOrchestrator
-
-        mock_llm = MagicMock()
-        orch = MultiAgentOrchestrator(mock_llm, registry)
-
-        registry.set_availability("echo", False)
-        registry.set_availability("calc", False)
-        registry.set_availability("weather", False)
-
-        prompt = orch._build_planner_prompt()
-        assert "NONE" in prompt
-
 
 # ══════════════════════════════════════════════════════════════════════════
 # E. ToolMemory Recommendations with Availability

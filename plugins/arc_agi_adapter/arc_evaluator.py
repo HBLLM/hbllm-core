@@ -23,7 +23,7 @@ if str(_core_dir) not in sys.path:
 
 import numpy as np
 
-from experiments.benchmarks.evaluation.eval_harness import (
+from benchmarks.eval_harness import (
     DemonstrationTask,
     EvaluationSummary,
     InductiveEvaluationHarness,

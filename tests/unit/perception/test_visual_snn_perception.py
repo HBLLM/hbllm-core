@@ -8,9 +8,6 @@ import pytest
 from hbllm.hcir.snn.perception.gate import PerceptionProcessingLevel
 from hbllm.hcir.snn.perception.visual_ensemble import PerceptionEnsemble
 from hbllm.hcir.snn.perception.visual_signals import VisualSignalExtractor, VisualSignals
-from hbllm.perception.visual_perception_stream import (
-    VisualPerceptionStream,
-)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Visual Signal Extractor
@@ -155,72 +152,3 @@ class TestPerceptionEnsemble:
         assert "motion" in state
         assert "novelty" in state
         assert "stability" in state
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Visual Perception Stream
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-class TestVisualPerceptionStream:
-    def test_stream_without_perception(self) -> None:
-        """Stream without perception should still gate properly."""
-        stream = VisualPerceptionStream(perception=None)
-        assert stream.stats.total_frames == 0
-
-    @pytest.mark.asyncio
-    async def test_static_scene_mostly_skipped(self) -> None:
-        """Static scene should skip most frames."""
-        stream = VisualPerceptionStream(perception=None)
-
-        # Send 50 identical frames
-        frame = np.full((50, 50, 3), 128, dtype=np.uint8)
-        for _ in range(50):
-            await stream.process_frame(frame)
-
-        assert stream.stats.total_frames == 50
-        # Most frames should be skipped (no perception needed)
-        assert stream.stats.skipped_frames > 40
-
-    @pytest.mark.asyncio
-    async def test_scene_change_triggers_processing(self) -> None:
-        """Dramatic scene change should trigger some processing."""
-        stream = VisualPerceptionStream(perception=None)
-
-        # 10 dark frames
-        dark = np.zeros((50, 50, 3), dtype=np.uint8)
-        for _ in range(10):
-            await stream.process_frame(dark)
-
-        # Then 10 bright frames — should trigger processing eventually
-        bright = np.full((50, 50, 3), 255, dtype=np.uint8)
-        any_triggered = False
-        for _ in range(10):
-            result = await stream.process_frame(bright)
-            if result.decision.should_process:
-                any_triggered = True
-
-        assert any_triggered, "Scene change should trigger processing"
-
-    @pytest.mark.asyncio
-    async def test_stats_tracking(self) -> None:
-        """Stats should track frame counts."""
-        stream = VisualPerceptionStream(perception=None)
-        frame = np.random.randint(0, 255, (30, 30, 3), dtype=np.uint8)
-
-        for _ in range(5):
-            await stream.process_frame(frame)
-
-        assert stream.stats.total_frames == 5
-        assert stream.stats.skipped_frames + stream.stats.processed_frames == 5
-
-    @pytest.mark.asyncio
-    async def test_reset_clears_state(self) -> None:
-        """Reset should clear all accumulated state."""
-        stream = VisualPerceptionStream(perception=None)
-        frame = np.random.randint(0, 255, (30, 30, 3), dtype=np.uint8)
-        await stream.process_frame(frame)
-
-        stream.reset()
-        assert stream.stats.total_frames == 0
-        assert stream._frame_index == 0

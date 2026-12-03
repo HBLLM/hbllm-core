@@ -2,7 +2,6 @@
 
 import pytest
 
-from hbllm.actions.complexity import ComplexityDetector
 from hbllm.actions.tool_registry import (
     _TOOL_REGISTRY,
     ToolRegistry,
@@ -118,15 +117,3 @@ def multiply(a, b):
         code = "x = 42"
         with pytest.raises(ValueError, match="not found"):
             create_tool_from_code(code, "missing_func")
-
-
-class TestComplexityDetector:
-    def test_simple_question(self):
-        assert not ComplexityDetector.needs_multi_agent("What is Python?")
-
-    def test_complex_task(self):
-        msg = "Analyze the codebase, refactor the authentication module, and then write comprehensive tests"
-        assert ComplexityDetector.needs_multi_agent(msg)
-
-    def test_short_question_negative(self):
-        assert not ComplexityDetector.needs_multi_agent("How are you?")

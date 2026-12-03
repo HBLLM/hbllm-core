@@ -79,7 +79,7 @@ action, meta = system.engine.step(obs)
 print(f"Dispatched safe motor action={action}, phase={meta.get('phase')}")
 ```
 
-> **Legacy Node Bridges:** Earlier ROS2/MQTT MessageBus node implementations are archived in `experiments/legacy_actions/` (`ros2_node.py`, `iot_mqtt_node.py`). New integrations should register capabilities directly on `KernelServices.capability_resolver` or build a `DriverManager` adapter.
+> **Custom Hardware Integrations:** New hardware and IoT integrations should register capabilities directly on `KernelServices.capability_resolver` or build a `DriverManager` adapter (`hbllm.drivers`).
 
 ---
 
