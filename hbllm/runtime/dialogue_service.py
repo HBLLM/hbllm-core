@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import logging
 import re
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hbllm.hcir.language.core.semantic_frame import FrameType
@@ -24,23 +27,33 @@ _QUESTION_STOPWORDS = frozenset(
     "tell me about explain summarize happen happens happened".split()
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-_QUESTION_PREFIXES = (
-    "what ",
-    "how ",
-    "why ",
-    "who ",
-    "where ",
-    "when ",
-    "which ",
-    "tell me about ",
-    "explain ",
-    "summarize ",
-)
+_PROFILES_DIR = Path(__file__).resolve().parents[1] / "hcir" / "language" / "profiles"
 
 
-def _is_natural_question(text: str) -> bool:
-    stripped = text.strip().lower()
-    return stripped.endswith("?") or stripped.startswith(_QUESTION_PREFIXES)
+@lru_cache(maxsize=16)
+def _load_language_question_cues(language: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Load interrogative markers and particles dynamically from ``language/profiles/*.json``."""
+    profile_path = _PROFILES_DIR / f"{language}.json"
+    if not profile_path.is_file():
+        profile_path = _PROFILES_DIR / "en.json"
+    if not profile_path.is_file():
+        return frozenset(), frozenset()
+    try:
+        data = json.loads(profile_path.read_text(encoding="utf-8"))
+    except Exception:
+        return frozenset(), frozenset()
+    closed_class = data.get("closed_class") if isinstance(data, dict) else None
+    if not isinstance(closed_class, dict):
+        return frozenset(), frozenset()
+    raw_markers = closed_class.get("question_markers") or {}
+    raw_particles = closed_class.get("question_particles") or []
+    markers = frozenset(
+        str(k).strip().lower() for k in raw_markers.keys() if isinstance(k, str) and k.strip()
+    )
+    particles = frozenset(
+        str(p).strip().lower() for p in raw_particles if isinstance(p, str) and p.strip()
+    )
+    return markers, particles
 
 
 def _format_capability_result(receipt: Any) -> str:
@@ -258,6 +271,44 @@ class DialogueService:
             return None
         return "Based on ingested knowledge:\n" + "\n".join(excerpts), len(hits)
 
+    def _is_natural_question(self, text: str, *, language: str = "en") -> bool:
+        """Detect interrogatives via punctuation, language profile cues, and HCIR query constructions."""
+        stripped = text.strip().lower()
+        if not stripped:
+            return False
+        if stripped.endswith("?"):
+            return True
+
+        markers, particles = _load_language_question_cues(language)
+        tokens = stripped.split()
+        if not tokens:
+            return False
+        first_tok = tokens[0].rstrip("?,.:;")
+        if first_tok in markers:
+            return True
+        if particles and any(tok.rstrip("?,.:;") in particles for tok in tokens):
+            return True
+
+        # Also recognize query ConstructionNodes learned/seeded in HCIR graphs.
+        graphs = [self.workspace.graph]
+        if self.tiered_workspace is not None:
+            graphs.extend(
+                [self.tiered_workspace.brain.graph, self.tiered_workspace.persistent.graph]
+            )
+        for graph in graphs:
+            for node in graph.nodes_of_type("construction"):
+                if str(getattr(node, "intent_type", "")).lower() != "query":
+                    continue
+                triggers = [
+                    str(t).strip().lower() for t in (getattr(node, "trigger_tokens", None) or ())
+                ]
+                if first_tok in triggers:
+                    return True
+                tmpl = str(getattr(node, "syntactic_template", "") or "").strip().lower()
+                if tmpl and not tmpl.startswith("{") and tmpl.split()[0] == first_tok:
+                    return True
+        return False
+
     def execute_language_turn(self, turn: Any, lang_rt: Any, speaker: str) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
         if not turn.is_success:
@@ -464,7 +515,7 @@ class DialogueService:
 
         if len(segments) <= 1:
             turn = lang_rt.process_utterance(text, language=language, speaker=speaker)
-            if not turn.is_success and _is_natural_question(text):
+            if not turn.is_success and self._is_natural_question(text, language=language):
                 grounded = self._answer_from_span_store(text)
                 if grounded is not None:
                     from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
