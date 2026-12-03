@@ -303,6 +303,9 @@ def create_default_operator_registry(
     *,
     enable_fuzzy_reasoning: bool = False,
     enable_concept_predictions: bool = False,
+    span_store: Any | None = None,
+    hybrid_index: Any | None = None,
+    hierarchical_index: Any | None = None,
 ) -> OperatorRegistry:
     """Create and return an OperatorRegistry pre-loaded with standard reasoning operators."""
     from hbllm.hcir.reasoning.operators.abduction import AbductionOperator
@@ -338,5 +341,12 @@ def create_default_operator_registry(
     registry.register(EmbodiedCausalOperator())
     registry.register(SNNReasoningOperator())
     registry.register(MathematicalDiscoveryOperator())
-    registry.register(ContextNavigatorOperator())
+    ctx_nav = ContextNavigatorOperator()
+    if any(sub is not None for sub in (span_store, hybrid_index, hierarchical_index)):
+        ctx_nav.bind_substrates(
+            span_store=span_store,
+            hybrid_index=hybrid_index,
+            hierarchical_index=hierarchical_index,
+        )
+    registry.register(ctx_nav)
     return registry

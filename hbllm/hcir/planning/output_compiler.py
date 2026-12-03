@@ -20,7 +20,7 @@ import threading
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
@@ -822,6 +822,28 @@ class OutputCompiler:
                     and prev.status == UnitStatus.VERIFIED
                     and prev.spec_digest == spec.spec_digest()
                 ):
+                    resumed_txt = (
+                        prev.in_memory_content
+                        if prev.in_memory_content is not None
+                        else resume_from.get_unit_content(spec.unit_id, span_store=span_store)
+                    )
+                    if resumed_txt is not None:
+                        ver_resumed = self._contracts.validate_unit(
+                            tenant_id=blueprint.tenant_id,
+                            unit_id=spec.unit_id,
+                            content=resumed_txt,
+                            artifact_format=spec.artifact_format.value,
+                            dependency_unit_ids=spec.dependencies,
+                        )
+                        if any(v.severity == "HARD" for v in ver_resumed.violations):
+                            continue
+                        self._contracts.record_verified_unit(
+                            blueprint.tenant_id, spec.unit_id, ver_resumed
+                        )
+                        if self._enable_contradiction_check and self._contradiction_op is not None:
+                            r_asserts = _extract_assertion_lines(resumed_txt)
+                            if r_asserts:
+                                verified_unit_claims[spec.unit_id] = r_asserts
                     compiled_units[spec.unit_id] = prev
                     resumed_count += 1
 
@@ -876,9 +898,13 @@ class OutputCompiler:
                 max_context_tokens=8192,
             )
 
-        def _compile_single_unit(spec: ArtifactUnitSpec) -> tuple[CompiledArtifactUnit, int]:
+        def _compile_single_unit(
+            spec: ArtifactUnitSpec,
+            *,
+            initial_violations: tuple[ContractViolation, ...] = (),
+        ) -> tuple[CompiledArtifactUnit, int, tuple[str, ...]]:
             repairs_used = 0
-            prior_v: tuple[ContractViolation, ...] = ()
+            prior_v: tuple[ContractViolation, ...] = initial_violations
             content = ""
             attempts = 0
             max_attempts = 1 + self._max_repairs
@@ -887,6 +913,7 @@ class OutputCompiler:
             last_contradiction_v: list[ContractViolation] = []
             repair_records: list[RepairAttemptRecord] = []
             prompt_ctx_snapshot = ""
+            cand_assertions: tuple[str, ...] = ()
 
             while attempts < max_attempts:
                 attempts += 1
@@ -1078,8 +1105,9 @@ class OutputCompiler:
                         tenant_id=blueprint.tenant_id,
                     )
 
-            return cunit, repairs_used
+            return cunit, repairs_used, cand_assertions
 
+        spec_by_id = {u.unit_id: u for u in ordered_specs}
         for wave_idx, wave in enumerate(waves):
             if stop_after_wave is not None and wave_idx >= stop_after_wave:
                 break
@@ -1094,7 +1122,93 @@ class OutputCompiler:
                 ) as pool:
                     results_wave = list(pool.map(_compile_single_unit, pending_specs))
 
-            for cunit, rep_cnt in results_wave:
+            wave_ok_claims: dict[str, tuple[str, ...]] = {}
+            for cunit, rep_cnt, cand_asserts in sorted(
+                results_wave, key=lambda pair: (pair[0].ordinal, pair[0].unit_id)
+            ):
+                if (
+                    self._enable_contradiction_check
+                    and self._contradiction_op is not None
+                    and cunit.status == UnitStatus.VERIFIED
+                    and cand_asserts
+                    and wave_ok_claims
+                ):
+                    sib_v, _ = _check_contradiction_operator(
+                        unit_id=cunit.unit_id,
+                        candidate_claims=cand_asserts,
+                        verified_claims_by_unit=wave_ok_claims,
+                        tenant_id=blueprint.tenant_id,
+                        operator=self._contradiction_op,
+                    )
+                    if sib_v:
+                        if self._max_repairs > 0:
+                            cunit_rep, rep_extra, rep_asserts = _compile_single_unit(
+                                spec_by_id[cunit.unit_id],
+                                initial_violations=tuple(sib_v),
+                            )
+                            rep_cnt += 1 + rep_extra
+                            still_v, _ = (
+                                _check_contradiction_operator(
+                                    unit_id=cunit_rep.unit_id,
+                                    candidate_claims=rep_asserts,
+                                    verified_claims_by_unit=wave_ok_claims,
+                                    tenant_id=blueprint.tenant_id,
+                                    operator=self._contradiction_op,
+                                )
+                                if (cunit_rep.status == UnitStatus.VERIFIED and rep_asserts)
+                                else ([], [])
+                            )
+                            cunit = cunit_rep
+                            cand_asserts = rep_asserts
+                            sib_v = still_v
+                        if sib_v:
+                            cunit = replace(
+                                cunit,
+                                status=UnitStatus.FAILED,
+                                violations=tuple(list(cunit.violations) + sib_v),
+                            )
+                            verified_unit_claims.pop(cunit.unit_id, None)
+                            if target_ws is not None:
+                                art_upd = cunit.to_concept_node(
+                                    tenant_id=blueprint.tenant_id,
+                                    blueprint_id=blueprint.blueprint_id,
+                                )
+                                contra_ops: list[TransactionOperation] = [
+                                    TransactionOperation(
+                                        op=TransactionOp.UPSERT_NODE,
+                                        node_id=art_upd.id,
+                                        node_data=art_upd.model_dump(),
+                                    )
+                                ]
+                                for cv in sib_v:
+                                    other_uid = cv.contract_id.rsplit("::", 1)[-1]
+                                    other_nid = f"art::{blueprint.blueprint_id}::{other_uid}"
+                                    art_nid = f"art::{blueprint.blueprint_id}::{cunit.unit_id}"
+                                    if target_ws.get_node(other_nid) is not None:
+                                        contra_ops.append(
+                                            TransactionOperation(
+                                                op=TransactionOp.UPSERT_EDGE,
+                                                edge_data=HCIREdge(
+                                                    id=f"e::contra::{art_nid}::{other_nid}",
+                                                    edge_type=HCIREdgeType.CONTRADICTS,
+                                                    sources=[art_nid],
+                                                    targets=[other_nid],
+                                                    weight=1.0,
+                                                    provenance=Provenance(
+                                                        created_by="contradiction_operator",
+                                                        source_type="inferred",
+                                                        reason=cv.reason[:300],
+                                                    ),
+                                                ).model_dump(),
+                                            )
+                                        )
+                                target_ws.commit_operations(
+                                    contra_ops,
+                                    author="output_compiler",
+                                    tenant_id=blueprint.tenant_id,
+                                )
+                if cunit.status == UnitStatus.VERIFIED and cand_asserts:
+                    wave_ok_claims[cunit.unit_id] = cand_asserts
                 compiled_units[cunit.unit_id] = cunit
                 total_repairs += rep_cnt
 

@@ -312,6 +312,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         create_default_operator_registry(
             enable_fuzzy_reasoning=cfg.enable_fuzzy_reasoning,
             enable_concept_predictions=cfg.enable_concept_predictions,
+            span_store=getattr(services, "span_store", None),
         )
     )
     neuromod = NeuromodulationEngine()

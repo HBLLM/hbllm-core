@@ -64,7 +64,9 @@ class DiscoveredOption:
                     cost_estimate=5,
                 )
             )
-        yield_reg = "$r2" if self.action_sequence else "$r1"
+        yield_reg = (
+            "$r0" if self.bottleneck is not None else ("$r2" if self.action_sequence else "$r1")
+        )
         instructions.append(
             Instruction(opcode=Opcode.RETURN, params={"yield": [yield_reg]}, cost_estimate=0)
         )
