@@ -14,9 +14,11 @@ Zero external LLM dependency in the core pipeline.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-from collections.abc import Iterator, Sequence
+import re
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,9 @@ from hbllm.training.training_memory import TrainingMemory
 logger = logging.getLogger(__name__)
 
 
+_WS_RE = re.compile(r"\s+")
+
+
 @dataclass(frozen=True)
 class OutOfCoreIngestSummary:
     """Bounded summary returned after streaming raw training files into ``ISpanStore``."""
@@ -65,23 +70,63 @@ class OutOfCoreTrainingCorpus:
         self,
         *,
         db_path: str | Path | None = None,
+        span_store: ISpanStore | None = None,
         tenant_id: str = "training",
-        workspace: HCIRWorkspaceState | None = None,
+        workspace: Any | None = None,
+        hybrid_index: HybridSpanIndex | None = None,
+        hierarchical_index: HierarchicalCorpusIndex | None = None,
     ) -> None:
         self._db_path = str(db_path) if db_path is not None else None
         self.tenant_id = tenant_id
-        self.span_store: ISpanStore = (
-            SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
+        self._owns_span_store = span_store is None
+        if span_store is not None:
+            self.span_store = span_store
+        else:
+            self.span_store = (
+                SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
+            )
+        self.hybrid_index = hybrid_index or HybridSpanIndex(use_native=True)
+        self.hierarchical_index = hierarchical_index or HierarchicalCorpusIndex(
+            use_native_graph=True
         )
-        self.hybrid_index = HybridSpanIndex(use_native=True)
-        self.hierarchical_index = HierarchicalCorpusIndex(use_native_graph=True)
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
             hierarchical_index=self.hierarchical_index,
         )
-        self.workspace = workspace or HCIRWorkspaceState()
+        self.workspace: Any = workspace or HCIRWorkspaceState()
         self._span_refs: list[tuple[str, str]] = []
+
+    @classmethod
+    def from_cognitive_system(
+        cls,
+        system: Any,
+        *,
+        tenant_id: str | None = None,
+    ) -> OutOfCoreTrainingCorpus:
+        """Bind an ``OutOfCoreTrainingCorpus`` directly to a booted ``CognitiveSystem``."""
+        services = getattr(system, "services", None)
+        config = getattr(system, "config", None)
+        tiered = getattr(system, "tiered_workspace", None)
+        tid = tenant_id or getattr(config, "tenant_id", None) or "default"
+        persistent_ws = (
+            getattr(tiered, "persistent", None)
+            if tiered is not None
+            else getattr(system, "workspace", None)
+        )
+        return cls(
+            span_store=getattr(services, "span_store", None) if services is not None else None,
+            tenant_id=str(tid),
+            workspace=persistent_ws,
+            hybrid_index=getattr(services, "hybrid_span_index", None)
+            if services is not None
+            else None,
+            hierarchical_index=(
+                getattr(services, "hierarchical_corpus_index", None)
+                if services is not None
+                else None
+            ),
+        )
 
     @property
     def span_refs(self) -> tuple[tuple[str, str], ...]:
@@ -89,8 +134,10 @@ class OutOfCoreTrainingCorpus:
         return tuple(self._span_refs)
 
     def close(self) -> None:
-        if isinstance(self.span_store, SQLiteSpanStore):
-            self.span_store.close()
+        if self._owns_span_store:
+            close_fn = getattr(self.span_store, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def rehydrate_span_refs(self) -> int:
         """Reload lightweight ``(doc_id, span_id)`` cursors and search index after restart."""
@@ -191,6 +238,62 @@ class OutOfCoreTrainingCorpus:
                     docs_done += 1
             if docs_done >= max_docs:
                 break
+        return OutOfCoreIngestSummary(
+            tenant_id=self.tenant_id,
+            docs_ingested=docs_done,
+            spans_indexed=spans_done,
+            span_refs=tuple(self._span_refs),
+        )
+
+    def ingest_stream_records(
+        self,
+        records: Iterable[tuple[str, str]],
+        *,
+        max_docs: int = 100_000,
+        min_chars: int = 40,
+        max_chars: int = 200_000,
+        deduplicate: bool = True,
+        target_span_bytes: int = 4096,
+        min_span_bytes: int = 1024,
+        overlap_bytes: int = 128,
+        batch_size: int = 100,
+        on_batch: Callable[[int, int], None] | None = None,
+    ) -> OutOfCoreIngestSummary:
+        """Stream normalized ``(doc_id, text)`` pairs into ``ISpanStore`` with filtering & dedup."""
+        docs_done = 0
+        spans_done = 0
+        seen_digests: set[str] = set()
+        step = max(1, int(batch_size))
+
+        for raw_doc_id, raw_text in records:
+            if docs_done >= max_docs:
+                break
+            normalized = _WS_RE.sub(" ", str(raw_text)).strip()
+            if len(normalized) < min_chars or len(normalized) > max_chars:
+                continue
+            if deduplicate:
+                digest = hashlib.sha256(normalized.encode("utf-8", errors="ignore")).hexdigest()
+                if digest in seen_digests:
+                    continue
+                seen_digests.add(digest)
+            doc_id = (
+                str(raw_doc_id or f"stream_doc_{docs_done}").strip() or f"stream_doc_{docs_done}"
+            )
+            spans_done += self.ingest_document(
+                doc_id=doc_id,
+                content=normalized,
+                target_span_bytes=target_span_bytes,
+                min_span_bytes=min_span_bytes,
+                overlap_bytes=overlap_bytes,
+                build_hierarchy=False,
+            )
+            docs_done += 1
+            if on_batch is not None and docs_done % step == 0:
+                on_batch(docs_done, spans_done)
+
+        if on_batch is not None and docs_done > 0 and docs_done % step != 0:
+            on_batch(docs_done, spans_done)
+
         return OutOfCoreIngestSummary(
             tenant_id=self.tenant_id,
             docs_ingested=docs_done,

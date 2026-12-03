@@ -1,0 +1,13 @@
+{
+    "name": "hbllm-hf-trainer",
+    "version": "0.1.0",
+    "description": "Pure-HCIR Hugging Face streaming dataset ingestion and curriculum consolidation plugin (zero LLM/LoRA).",
+    "author": "HBLLM Core",
+    "entry_point": "trainer.py",
+    "manifest_version": 2,
+    "capabilities": [
+        "hf_dataset_ingest",
+        "hf_curriculum_consolidate"
+    ]
+}
+
