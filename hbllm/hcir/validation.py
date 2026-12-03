@@ -353,47 +353,38 @@ class GraphValidator:
                 for tgt in edge.targets:
                     adj.setdefault(src, []).append(tgt)
 
-        visited: set[str] = set()
-        in_stack: set[str] = set()
+        # 0 = unvisited, 1 = active on current DFS stack, 2 = completely explored
+        state: dict[str, int] = {}
 
         for start_node in adj:
-            if start_node in visited:
+            if state.get(start_node, 0) != 0:
                 continue
-            # Iterative DFS with explicit stack
+            path: list[str] = [start_node]
+            state[start_node] = 1
             stack: list[tuple[str, int]] = [(start_node, 0)]
-            path: list[str] = []
 
             while stack:
-                node, idx = stack.pop()
-
-                # Backtrack path to current depth
-                while len(path) > len(stack):
-                    removed = path.pop()
-                    in_stack.discard(removed)
-
-                if node in in_stack:
-                    # Cycle detected
-                    cycle_start = path.index(node) if node in path else -1
-                    cycle = path[cycle_start:] + [node] if cycle_start >= 0 else [node]
-                    report.add(
-                        ValidationIssue(
-                            severity=ValidationSeverity.ERROR,
-                            code="DEPENDENCY_CYCLE",
-                            message=f"Cycle detected in depends_on subgraph: {' → '.join(cycle)}.",
+                node, idx = stack[-1]
+                neighbors = adj.get(node, ())
+                if idx < len(neighbors):
+                    stack[-1] = (node, idx + 1)
+                    neighbor = neighbors[idx]
+                    nb_state = state.get(neighbor, 0)
+                    if nb_state == 1:
+                        cycle_start = path.index(neighbor) if neighbor in path else 0
+                        cycle = path[cycle_start:] + [neighbor]
+                        report.add(
+                            ValidationIssue(
+                                severity=ValidationSeverity.ERROR,
+                                code="DEPENDENCY_CYCLE",
+                                message=f"Cycle detected in depends_on subgraph: {' → '.join(cycle)}.",
+                            )
                         )
-                    )
-                    continue
-
-                if node in visited:
-                    continue
-
-                visited.add(node)
-                in_stack.add(node)
-                path.append(node)
-
-                for neighbor in adj.get(node, []):
-                    stack.append((neighbor, 0))
-
-            # Clean up in_stack
-            for n in path:
-                in_stack.discard(n)
+                    elif nb_state == 0:
+                        state[neighbor] = 1
+                        path.append(neighbor)
+                        stack.append((neighbor, 0))
+                else:
+                    stack.pop()
+                    path.pop()
+                    state[node] = 2

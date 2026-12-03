@@ -100,6 +100,16 @@ impl PyNativeGraph {
         *state = state.with_edge_added(edge);
     }
 
+    pub fn remove_node(&self, id: &str) {
+        let mut state = self.state.write();
+        *state = state.with_node_removed(id);
+    }
+
+    pub fn remove_edge(&self, id: &str) {
+        let mut state = self.state.write();
+        *state = state.with_edge_removed(id);
+    }
+
     pub fn get_node<'py>(&self, py: Python<'py>, id: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
         let state = self.state.read();
         if let Some(node) = state.get_node(id) {

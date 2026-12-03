@@ -150,6 +150,22 @@ impl TenantIndex {
                 }
             }
         }
+        rec.text_raw.clear();
+        rec.text_raw.shrink_to_fit();
+        rec.text_lower.clear();
+        rec.text_lower.shrink_to_fit();
+        rec.symbols_exact.clear();
+        rec.symbols_exact.shrink_to_fit();
+        rec.symbols_lower.clear();
+        rec.symbols_lower.shrink_to_fit();
+        rec.tf.clear();
+        rec.tf.shrink_to_fit();
+        rec.sym_keys.clear();
+        rec.sym_keys.shrink_to_fit();
+        rec.dense_vec.clear();
+        rec.dense_vec.shrink_to_fit();
+        rec.dense_norm = 0.0;
+        rec.doc_len = 0;
     }
 
     #[allow(clippy::too_many_arguments)]

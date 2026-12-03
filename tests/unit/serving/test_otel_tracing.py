@@ -171,44 +171,6 @@ class TestBusMetrics:
         assert isinstance(serialized, str)
 
 
-class TestProviderTracing:
-    """Tests that provider.py correctly imports and uses trace_span."""
-
-    def test_trace_span_import(self):
-        """Provider module should import trace_span without errors."""
-        from hbllm.serving.provider import trace_span as provider_trace
-
-        assert provider_trace is trace_span
-
-    def test_openai_provider_has_tracing(self):
-        """OpenAIProvider.generate should reference trace_span."""
-        import inspect
-
-        from hbllm.serving.provider import OpenAIProvider
-
-        source = inspect.getsource(OpenAIProvider.generate)
-        assert "trace_span" in source
-
-    def test_anthropic_provider_has_tracing(self):
-        """AnthropicProvider.generate should reference trace_span."""
-        import inspect
-
-        from hbllm.serving.provider import AnthropicProvider
-
-        source = inspect.getsource(AnthropicProvider.generate)
-        assert "trace_span" in source
-
-    def test_local_provider_has_tracing(self):
-        """LocalProvider should reference trace_span in its generation path."""
-        import inspect
-
-        from hbllm.serving.provider import LocalProvider
-
-        # trace_span is in _generate_sync, which generate() delegates to
-        source = inspect.getsource(LocalProvider._generate_sync)
-        assert "trace_span" in source
-
-
 class TestSafeStdoutWrapper:
     """Tests for the SafeStdoutWrapper."""
 

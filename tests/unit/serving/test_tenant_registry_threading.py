@@ -178,7 +178,7 @@ async def test_busy_tenant_eviction_and_cold_build_leave_loop_responsive(monkeyp
 
 @pytest.mark.asyncio
 async def test_live_tenant_backup_restores_acknowledged_fact(tmp_path: Path) -> None:
-    from hbllm.backup import BackupManager
+    from hbllm.persistence.backup import BackupManager
 
     data_dir = tmp_path / "data"
     backup = BackupManager(data_dir, tmp_path / "backups")

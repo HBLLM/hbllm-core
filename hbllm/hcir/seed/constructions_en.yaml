@@ -43,6 +43,9 @@ lexical_rules:
     tell: knowledge.explain
     detail: knowledge.explain
     summarize: knowledge.explain
+    write: discourse.compose
+    compose: discourse.compose
+    draft: discourse.compose
     why: knowledge.explain_why
     how: knowledge.explain_how
     websearch: web.search
@@ -118,6 +121,45 @@ lexical_rules:
   - object
   - noun
   - item
+  clause_starters_extra:
+  - there
+  sequential_connector_regex: \s*,?\s*\b(?:and\s+then|after\s+that|then)\b\s*,?\s*
+  context_disambiguation_rules:
+  - verbs:
+    - list
+    - show
+    regex: \b(?:agents?|peers?)\b
+    capability: agents.list
+  - verbs:
+    - status
+    regex: \b(?:agents?|peers?)\b
+    capability: agents.status
+  - verbs:
+    - remove
+    - drop
+    - delete
+    regex: \b(?:agents?|peers?)\b
+    capability: agents.remove
+  - verbs:
+    - evaluate
+    strip_verb_prefix: true
+    regex: (?:\d|[+\-*/=()^]|\b(?:sqrt|sin|cos|tan|log|exp|pi)\b)
+    capability: math.eval
+  - verbs:
+    - search
+    substrings:
+    - web
+    - internet
+    - online
+    capability: web.search
+  - verbs:
+    - fetch
+    - browse
+    - get
+    substrings:
+    - http://
+    - https://
+    capability: web.fetch
   spatial_relations:
     left of: LEFT_OF
     right of: RIGHT_OF

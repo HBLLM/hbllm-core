@@ -13,83 +13,39 @@ The telemetry layer is **strictly observational**: it has no influence on cognit
 
 ```mermaid
 graph TB
-    subgraph COGNITIVE["🧠 Cognitive Core"]
-        EC["ExecutiveController"]
-        RC["ReactiveController"]
-        DC["DeliberativeController"]
-        RFC["ReflectiveController"]
+    subgraph COGNITIVE["🧠 Cognitive Core (hbllm.hcir)"]
+        ER["ExecutiveRuntime"]
+        PIPE["CorticalPipeline (5 Stages)"]
+        VM["HCIRInterpreter (ISA v2)"]
     end
 
-    subgraph TELEMETRY["📊 Telemetry Layer"]
-        TL["CognitiveTimeline<br/>High-resolution event recording"]
-        RE["DecisionReplayEngine<br/>Deterministic replay"]
+    subgraph TELEMETRY["📊 Observability & Replay Layer"]
+        KT["KernelTelemetry<br/>Verification & tier probes"]
+        RD["ReplayDebugger<br/>Deterministic instruction replay"]
+        MC["MetricsCollector & Tracing<br/>hbllm.network.metrics / hbllm.observability"]
     end
 
-    EC --> TL
-    RC --> TL
-    DC --> TL
-    RFC --> TL
-    TL --> RE
+    ER --> KT
+    PIPE --> KT
+    VM --> RD
+    KT --> MC
 ```
 
 ## Components
 
-### 1. CognitiveTimeline (`telemetry/timeline.py`)
+### 1. Kernel Telemetry & Serving Cognitive Telemetry (`hbllm/hcir/kernel/telemetry.py`)
 
-A high-resolution ring buffer of chronological `TimelineEntry` objects.
+Tracks Pure-HCIR kernel execution invariants, transaction commit counts, verification stage timings, and per-tier workspace statistics.
 
-| Property | Details |
-|---|---|
-| **Max entries** | 10,000 (configurable) |
-| **Entry fields** | `entry_id`, `subsystem`, `event_name`, `data`, `provenance`, `timestamp` |
-| **Queries** | By recency, by subsystem, by time range |
-| **Export** | Time-range export to serializable dicts |
+### 2. Deterministic Instruction Replay (`hbllm/hcir/replay_debugger.py`)
 
-Each entry carries full causal `ProvenanceMetadata`, enabling post-hoc reconstruction of the exact event sequence for any turn.
+Captures and steps through deterministic HCIR `InstructionStream` execution (`ReplayDebugger`), enabling breakpoint inspection, register state diffs (`$r0..$r7`), and post-hoc replay.
 
-### 2. DecisionReplayEngine (`telemetry/replay.py`)
+### 3. Universal Causal Provenance (`hbllm/hcir/types.py`)
 
-Captures the **complete decision context** — not just the event, but everything the system knew at the time:
+Every HCIR graph node carries standardized **`Provenance`** (`hbllm.hcir.types`), recording source subsystem, transaction/event linkage, timestamp, epistemic confidence, and verification state across all four `TieredWorkspace` tiers.
 
-| Context Item | Purpose |
-|---|---|
-| **Input context** | The state that triggered the decision |
-| **Retrieved memories** | Memory snapshots that were available |
-| **Selected capabilities** | Tools and skills that were considered |
-| **Planner choices** | Strategy, depth, and parameters |
-| **Simulation outcomes** | Results from mental rehearsal |
-| **Execution result** | What actually happened |
-
-#### Replay Capabilities
-
-- **Time-range queries**: Retrieve all decisions within a window
-- **Correlation filtering**: Find all decisions in a session
-- **Causal chain tracing**: Follow `parent_event_id` links backward to root cause
-- **JSONL export/import**: Offline replay and debugging
-
-### 3. Universal Causal Provenance (`hbllm/telemetry/provenance.py` & `hbllm/hcir/types.py`)
-
-Every cognitive event carries standardized `ProvenanceMetadata` (`hbllm.telemetry.provenance`) alongside HCIR node `Provenance` (`hbllm.hcir.types`):
-
-```
-event_id            → Globally unique UUID4
-parent_event_id     → Causal parent for lineage tracing
-correlation_id      → Session/conversation grouping
-source              → Subsystem that produced this data
-timestamp           → POSIX creation time
-confidence          → [0.0, 1.0] confidence score
-expiry              → Absolute timestamp after which data is stale
-verification_state  → VERIFIED | UNVERIFIED | HYPOTHETICAL | STALE
-```
-
-This enables:
-
-- **Belief revision**: Stale or unverified facts are deprioritized
-- **Conflict resolution**: Overlapping sources are ranked by confidence
-- **Deterministic replay**: Parent/correlation chains reconstruct causality
-- **Distributed sync**: Event IDs prevent duplication
-
-### 4. Enterprise Metrics & Distributed Tracing (`network/metrics.py` & `observability/tracing.py`)
+### 4. Enterprise Metrics & Distributed Tracing (`hbllm/network/metrics.py` & `hbllm/observability/tracing.py`)
 
 Provides production-grade Prometheus metrics and OpenTelemetry tracing with graceful zero-dependency fallback:
 

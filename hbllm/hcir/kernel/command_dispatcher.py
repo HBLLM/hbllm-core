@@ -133,16 +133,40 @@ class CommandDispatcher:
             rules.get("trailing_action_strip_regex") or r"$^", flags=re.I
         )
         self._aux_verb_re = re.compile(rules.get("aux_verb_strip_regex") or r"$^", flags=re.I)
+        self._disambiguation_rules: list[
+            tuple[frozenset[str], re.Pattern[str] | None, tuple[str, ...], bool, str]
+        ] = []
+        for entry in rules.get("context_disambiguation_rules") or ():
+            if not isinstance(entry, dict):
+                continue
+            verbs = frozenset(str(v).lower() for v in (entry.get("verbs") or ()) if v)
+            cap_name = str(entry.get("capability") or "").strip()
+            if not verbs or not cap_name:
+                continue
+            raw_pat = entry.get("regex")
+            pat = re.compile(str(raw_pat)) if raw_pat else None
+            subs = tuple(str(s).lower() for s in (entry.get("substrings") or ()) if s)
+            strip_prefix = bool(entry.get("strip_verb_prefix", False))
+            self._disambiguation_rules.append((verbs, pat, subs, strip_prefix, cap_name))
 
     # ── Core Dispatch ─────────────────────────────────────────────────
 
-    async def dispatch(self, frame: SemanticFrame) -> CommandExecutionReceipt:
+    async def dispatch(
+        self,
+        frame: SemanticFrame,
+        *,
+        principal: Any | None = None,
+        jurisdiction: str = "",
+        runtime_context: dict[str, Any] | None = None,
+        delegations: Any = (),
+        source_provenance: Any | None = None,
+    ) -> CommandExecutionReceipt:
         """Dispatch a single COMMAND SemanticFrame to the appropriate capability.
 
         1. Extract verb (predicate) and target (PATIENT/THEME concept_name).
         2. Resolve verb → capability via VERB_CAPABILITY_MAP.
-        3. Build capability params from frame arguments.
-        4. Execute via CapabilityResolver.resolve_and_execute().
+        3. Evaluate ADR 009 epistemic taint, normative laws, and principal authority.
+        4. Build capability params and execute via CapabilityResolver.resolve_and_execute().
         5. Commit execution receipt as EvidenceNode.
         """
         command_id = f"cmd_{uuid.uuid4().hex[:8]}"
@@ -167,6 +191,63 @@ class CommandDispatcher:
         # 2. Build execution params from frame arguments
         target = self._extract_target(frame)
         params = self._build_params(frame, capability, target)
+
+        # 2b. Enforce ADR 009 epistemic taint, normative laws & principal authority gate
+        if (
+            principal is not None
+            or source_provenance is not None
+            or jurisdiction
+            or runtime_context is not None
+        ):
+            from hbllm.hcir.kernel.normative import NormativeEvaluator
+            from hbllm.hcir.types import AuthorityDecision
+
+            evaluator = NormativeEvaluator()
+            verdict = evaluator.evaluate_action(
+                self._workspace,
+                capability=capability,
+                target=target,
+                params=params,
+                principal=principal,
+                jurisdiction=jurisdiction,
+                runtime_context=runtime_context,
+                delegations=tuple(delegations or ()),
+                source_provenance=source_provenance,
+            )
+            if not verdict.allowed:
+                ev_id = evaluator.commit_audit_evidence(
+                    self._workspace,
+                    verdict,
+                    capability=capability,
+                    target=target,
+                    principal=principal,
+                )
+                latency = (time.monotonic() - t0) * 1000
+                return CommandExecutionReceipt(
+                    command_id=command_id,
+                    verb=verb,
+                    capability=capability,
+                    target=target,
+                    success=False,
+                    result={
+                        "ok": False,
+                        "authority_decision": verdict.decision.value,
+                        "requires_alert": verdict.requires_alert,
+                        "requires_confirmation_from": verdict.requires_confirmation_from,
+                        "violated_constraints": list(verdict.violated_constraint_ids),
+                    },
+                    error=verdict.reason,
+                    latency_ms=latency,
+                    evidence_node_id=ev_id,
+                )
+            if verdict.decision == AuthorityDecision.EMERGENCY_OVERRIDE:
+                evaluator.commit_audit_evidence(
+                    self._workspace,
+                    verdict,
+                    capability=capability,
+                    target=target,
+                    principal=principal,
+                )
 
         # 3. Execute through governed capability resolver
         try:
@@ -220,6 +301,12 @@ class CommandDispatcher:
     async def dispatch_discourse(
         self,
         frames: list[SemanticFrame],
+        *,
+        principal: Any | None = None,
+        jurisdiction: str = "",
+        runtime_context: dict[str, Any] | None = None,
+        delegations: Any = (),
+        source_provenance: Any | None = None,
     ) -> DiscourseExecutionResult:
         """Dispatch a multi-clause discourse sequentially.
 
@@ -232,7 +319,14 @@ class CommandDispatcher:
 
         t0 = time.monotonic()
         for frame in command_frames:
-            receipt = await self.dispatch(frame)
+            receipt = await self.dispatch(
+                frame,
+                principal=principal,
+                jurisdiction=jurisdiction,
+                runtime_context=runtime_context,
+                delegations=delegations,
+                source_provenance=source_provenance,
+            )
             result.receipts.append(receipt)
             if receipt.success:
                 result.successful += 1
@@ -248,39 +342,25 @@ class CommandDispatcher:
         """Resolve a verb lemma to a registered capability name."""
         verb_lower = verb.lower()
 
-        # Context-aware disambiguation:
-        # e.g. "search the web for X" -> web.search rather than fs.search
+        # Context-aware disambiguation driven declaratively by seed lexical rules
         if frame is not None:
             raw = getattr(frame.metadata, "raw_text", "").lower()
             target = self._extract_target(frame).lower()
-            has_agent_ref = bool(
-                re.search(r"\b(?:agents?|peers?)\b", raw)
-                or re.search(r"\b(?:agents?|peers?)\b", target)
-            )
-            if verb_lower in ("list", "show") and has_agent_ref:
-                if self._resolver is None or self._resolver.has_capability("agents.list"):
-                    return "agents.list"
-            if verb_lower == "status" and has_agent_ref:
-                if self._resolver is None or self._resolver.has_capability("agents.status"):
-                    return "agents.status"
-            if verb_lower in ("remove", "drop", "delete") and has_agent_ref:
-                if self._resolver is None or self._resolver.has_capability("agents.remove"):
-                    return "agents.remove"
-            if verb_lower == "evaluate":
-                tail = re.sub(r"^\s*evaluate\s+", "", raw).strip()
-                if re.search(r"(?:\d|[+\-*/=()^]|\b(?:sqrt|sin|cos|tan|log|exp|pi)\b)", tail):
-                    if self._resolver is None or self._resolver.has_capability("math.eval"):
-                        return "math.eval"
-            if verb_lower == "search" and any(
-                w in raw or w in target for w in ("web", "internet", "online")
-            ):
-                if self._resolver is None or self._resolver.has_capability("web.search"):
-                    return "web.search"
-            if verb_lower in ("fetch", "browse", "get") and any(
-                prefix in raw or prefix in target for prefix in ("http://", "https://")
-            ):
-                if self._resolver is None or self._resolver.has_capability("web.fetch"):
-                    return "web.fetch"
+            for verbs_set, pat, subs, strip_prefix, cap_name in self._disambiguation_rules:
+                if verb_lower not in verbs_set:
+                    continue
+                probe = (
+                    re.sub(rf"^\s*{re.escape(verb_lower)}\s+", "", raw).strip()
+                    if strip_prefix
+                    else raw
+                )
+                matched_re = pat is not None and bool(
+                    pat.search(probe) or (not strip_prefix and pat.search(target))
+                )
+                matched_sub = bool(subs) and any(s in probe or s in target for s in subs)
+                if matched_re or matched_sub:
+                    if self._resolver is None or self._resolver.has_capability(cap_name):
+                        return cap_name
             if verb_lower in self._explain_verbs:
                 why_hit = (
                     self._explain_why_prefix and raw.startswith(self._explain_why_prefix)
@@ -436,6 +516,18 @@ class CommandDispatcher:
                 words = raw.split(maxsplit=1)
                 if len(words) > 1:
                     params["content"] = words[1]
+        elif capability == "discourse.compose":
+            raw = getattr(frame.metadata, "raw_text", "").strip()
+            patient_ref = frame.get_role(ThematicRole.PATIENT)
+            dest_ref = frame.get_role(ThematicRole.DESTINATION)
+            theme_ref = frame.get_role(ThematicRole.THEME)
+            params["raw_text"] = raw
+            params["patient"] = (
+                (patient_ref.raw_text or patient_ref.concept_name) if patient_ref else ""
+            )
+            params["destination"] = (dest_ref.raw_text or dest_ref.concept_name) if dest_ref else ""
+            params["theme"] = (theme_ref.raw_text or theme_ref.concept_name) if theme_ref else ""
+            params["content"] = params["destination"] or target or raw
         elif capability == "knowledge.ingest":
             params["path"] = target or "."
         elif capability == "web.search":

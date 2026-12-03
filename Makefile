@@ -20,7 +20,7 @@ test-fast: ## Run unit tests excluding slow/heavy tests
 	$(PYTEST) tests/unit/ -q --tb=short --timeout=60 -n auto
 
 test-unit: ## Run unit tests only
-	$(PYTEST) tests/unit/ tests/modules/ -q --tb=short
+	$(PYTEST) tests/unit/ -q --tb=short
 
 test-integration: ## Run integration tests only
 	$(PYTEST) tests/integration/ -v --tb=short --timeout=120

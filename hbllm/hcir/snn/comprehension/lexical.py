@@ -18,10 +18,7 @@ _LEXICAL_RULES = load_constructions_spec("en").get("lexical_rules", {})
 
 
 import re  # noqa: F401 — used implicitly by callers for pattern work
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from hbllm.modules.domain_registry import DomainRegistry
+from typing import Any
 
 # ── Frozenset vocabularies ────────────────────────────────────────────────
 
@@ -47,8 +44,8 @@ _STOPWORDS: frozenset[str] = frozenset(
 )
 
 
-def populate_from_registry(domain_registry: DomainRegistry) -> None:
-    """Extend _TECHNICAL_TERMS with words extracted from DomainRegistry centroid texts.
+def populate_from_registry(domain_registry: Any) -> None:
+    """Extend _TECHNICAL_TERMS with words extracted from registry centroid texts.
 
     This makes entity detection domain-aware without adding per-word cost.
     Called once at startup.

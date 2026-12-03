@@ -5,7 +5,7 @@ description: "How to package, sign, distribute, and install modular HBLLM capabi
 
 # Packages (`.hbpkg`) & Skills SDK
 
-HBLLM provides a standardized archive format (`.hbpkg`), declarative neuro-symbolic skills (`hbllm.hcir.skills.declarative`), and `SKILL.md` definitions (`hbllm.skills`) for packaging, sharing, and hot-loading cognitive modules and procedural skills.
+HBLLM provides a standardized archive format (`.hbpkg`), declarative neuro-symbolic skills (`hbllm.hcir.skills.declarative`), and `SKILL.md` definitions (`hbllm.hbpkg`) for packaging, sharing, and hot-loading cognitive modules and procedural skills.
 
 ---
 
@@ -73,7 +73,7 @@ print(manifest.name, manifest.version)
 
 ## Declarative Skill Definitions (`SKILL.md`)
 
-Skills represent procedural knowledge that can be parsed, registered into `ProceduralMemory`, and invoked during planning.
+Skills represent procedural knowledge that can be parsed, registered into `HCIRSkillStore` / `TieredWorkspace`, and invoked during planning.
 
 ### Anatomy of a `SKILL.md`
 
@@ -112,8 +112,8 @@ parameters:
 
 ```python
 import asyncio
-from hbllm.skills.installer import SkillInstaller
-from hbllm.skills.parser import SkillParser
+from hbllm.hbpkg.installer import SkillInstaller
+from hbllm.hbpkg.parser import SkillParser
 
 
 async def main():

@@ -524,7 +524,11 @@ class WebCapabilityExecutor:
         if workspace is None:
             return 0
 
-        grant = self._grant or getattr(workspace, "system_grant", None)
+        grant = (
+            self._grant
+            or getattr(workspace, "system_grant", None)
+            or getattr(self._tiered_workspace, "system_grant", None)
+        )
 
         node_ops: list[TransactionOperation] = []
         edge_ops: list[TransactionOperation] = []
@@ -634,7 +638,13 @@ class WebCapabilityExecutor:
         all_ops = node_ops + edge_ops + revision_ops
         if all_ops:
             try:
-                workspace.commit_operations(all_ops, author="web_ingestion", grant=grant)
+                tx = workspace.commit_operations(all_ops, author="web_ingestion", grant=grant)
+                if getattr(tx, "is_committed", True) is False:
+                    logger.warning(
+                        "WebCapabilityExecutor: commit rejected (%s)",
+                        getattr(tx, "status", "rejected"),
+                    )
+                    return 0
             except Exception as exc:
                 logger.warning("WebCapabilityExecutor: failed to commit operations: %s", exc)
                 return 0

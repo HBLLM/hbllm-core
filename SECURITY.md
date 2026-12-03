@@ -209,5 +209,11 @@ security:
   encryption_key_file: data/encryption.key
 ```
 
+## 9. HCIR Cognitive OS Kernel & Serving Hardening
+
+- **Kernel Governance & Transactions:** All graph mutations commit through `TransactionManager` and pass `BranchModeVerifier`, `ScopeVerifier`, `SchemaVerifier`, `ResourceVerifier`, `ConstitutionalVerifier`, and `PolicyVerifier`. Unprivileged `UPSERT_EDGE` on `SYSTEM` edges and unvalidated `MODIFY_NODE` bytecode rewrites are rejected.
+- **VM & Sandbox Isolation:** ISA v2 `EXECUTE` syscalls enforce strict `SyscallAllowlist` gating and route through `CapabilityResolver.resolve_and_execute()`. Subprocess tool isolation uses JSON IPC (`SandboxedExecutor`), closed pipe ends, workspace path confinement, and non-networked audit hooks.
+- **Serving & Authentication:** Per-tenant `CognitiveSystemRegistry` isolates workspaces across tenants, `JWTAuthMiddleware` fails closed, telemetry/voice/plugin studio routes enforce tenant and admin authorization, and `SQLiteEventStore` supports full-envelope `hmac-v1` integrity verification.
+
 ---
 *For reporting vulnerabilities, please do not open a public issue. Email our security team directly.*

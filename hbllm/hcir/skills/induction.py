@@ -146,9 +146,12 @@ class SkillInductionEngine:
         skill_name: str = "induced_symbolic_skill",
         description: str = "",
         tenant_id: str | None = None,
+        existing_skills: Sequence[SkillNode] = (),
     ) -> SkillNode:
         """Bottom-up induce a domain-blind executable SkillNode from symbolic `(action_id, params)` steps."""
+        from hbllm.hcir.bytecode import Opcode
         from hbllm.hcir.planning.universal import PlannedStep, compile_symbolic_plan_to_stream
+        from hbllm.hcir.skills.library_learner import rewrite_stream_with_library
         from hbllm.hcir.types import Provenance, Scope
 
         planned = [
@@ -156,6 +159,23 @@ class SkillInductionEngine:
             for i, (aid, prm) in enumerate(steps)
         ]
         stream = compile_symbolic_plan_to_stream(planned, goal_id=goal_id, author="skill_induction")
+        if existing_skills:
+            stream = rewrite_stream_with_library(stream, existing_skills)
+        callee_skills = list(
+            dict.fromkeys(
+                str(ins.params["skill_id"])
+                for ins in stream.instructions
+                if ins.opcode == Opcode.CALL and ins.params.get("skill_id")
+            )
+        )
+        level_map = {
+            sk.id: int((sk.properties or {}).get("hierarchy_level", 1)) for sk in existing_skills
+        }
+        hierarchy_level = (
+            1 + max((level_map.get(sid, 1) for sid in callee_skills), default=0)
+            if callee_skills
+            else 1
+        )
         return SkillNode(
             id=f"skill_ind_{skill_name}",
             skill_name=skill_name,
@@ -171,6 +191,28 @@ class SkillInductionEngine:
                     {"action_id": aid, "params": dict(prm) if prm else None} for aid, prm in steps
                 ],
                 "goal_id": goal_id,
+                "hierarchy_level": hierarchy_level,
+                "callee_skills": callee_skills,
             },
             tags=["induced_symbolic", "bottom_up"],
         )
+
+    def emit_to_library_learner(
+        self,
+        steps: Sequence[tuple[str | int, dict[str, Any] | None]],
+        learner: Any,
+        *,
+        goal_id: str = "symbolic_goal",
+        domain: str = "induction",
+        tenant_id: str | None = None,
+    ) -> Any:
+        """Compile symbolic steps to an ISA v2 stream and feed them to ``LibraryLearner``."""
+        from hbllm.hcir.planning.universal import PlannedStep, compile_symbolic_plan_to_stream
+
+        planned = [
+            PlannedStep(action_id=aid, params=dict(prm) if prm else None, rule_id=f"s_{i}")
+            for i, (aid, prm) in enumerate(steps)
+        ]
+        stream = compile_symbolic_plan_to_stream(planned, goal_id=goal_id, author="skill_induction")
+        learner.record_stream(stream, tenant_id=tenant_id, domain=domain)
+        return stream

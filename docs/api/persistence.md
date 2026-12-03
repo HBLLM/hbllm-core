@@ -7,7 +7,7 @@ description: "API reference for PersistenceService, DBPool, SQLiteProfile, and B
 
 The **Persistence Subsystem** provides managed async connection pools, workload-tuned SQLite PRAGMAs, and disaster recovery snapshot capabilities.
 
-**Packages:** `hbllm.persistence`, `hbllm.backup`
+**Package:** `hbllm.persistence`
 
 ---
 
@@ -19,8 +19,8 @@ The **Persistence Subsystem** provides managed async connection pools, workload-
 | `DBPool` | `hbllm.persistence.db_pool` | Async SQLite connection pool with acquisition context managers |
 | `SQLiteProfile` | `hbllm.persistence.sqlite_profiles` | Tuned PRAGMA sets (WAL, mmap_size, cache_size, synchronous) |
 | `ProfileManager` | `hbllm.persistence.sqlite_profiles` | Workload-to-profile resolver |
-| `BackupManager` | `hbllm.backup` | Point-in-time database snapshotting, compression, and verification |
-| `BackupManifest` | `hbllm.backup` | Manifest metadata tracking backup ID, files, size, and SHA-256 checksum |
+| `BackupManager` | `hbllm.persistence.backup` | Point-in-time database snapshotting, compression, and verification |
+| `BackupManifest` | `hbllm.persistence.backup` | Manifest metadata tracking backup ID, files, size, and SHA-256 checksum |
 
 ---
 
@@ -47,7 +47,7 @@ await service.shutdown()
 ## `BackupManager`
 
 ```python
-from hbllm.backup import BackupManifest, BackupManager
+from hbllm.persistence.backup import BackupManifest, BackupManager
 
 manager = BackupManager(data_dir="./data", backup_dir="./backups")
 

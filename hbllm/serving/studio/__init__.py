@@ -1,10 +1,8 @@
 """
 Studio Sub-Router Package.
 
-Aggregates all studio endpoint modules into a single router that can be
-mounted on the FastAPI app. New feature modules are imported here;
-legacy endpoints from the original monolithic studio.py are preserved
-via the ``_legacy`` import.
+Aggregates all modular studio endpoint routers into a single router that is
+mounted on the FastAPI app.
 
 Usage in api.py::
 
@@ -17,7 +15,6 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 # Import sub-routers
-from hbllm.serving.studio._legacy import router as legacy_router
 from hbllm.serving.studio.cognitive import router as cognitive_router
 from hbllm.serving.studio.emotion import router as emotion_router
 from hbllm.serving.studio.hcir_epistemics import router as hcir_epistemics_router
@@ -34,7 +31,7 @@ from hbllm.serving.studio.voice import router as voice_router
 # Aggregate router
 router = APIRouter()
 
-# New modular sub-routers (take priority — they override stale legacy equivalents)
+# Modular sub-routers
 router.include_router(emotion_router, tags=["studio:emotion"])
 router.include_router(persona_router, tags=["studio:persona"])
 router.include_router(perception_router, tags=["studio:perception"])
@@ -47,7 +44,3 @@ router.include_router(learning_router, tags=["studio:learning"])
 router.include_router(voice_router, tags=["studio:voice"])
 router.include_router(plugins_router, tags=["studio:plugins"])
 router.include_router(rbac_router, tags=["studio:rbac"])
-
-# Legacy endpoints (remaining: swarm, temporal, synapsis, stats, memory-summary,
-# knowledge-summary, lora — general dashboard aggregation endpoints)
-router.include_router(legacy_router, tags=["studio:legacy"])

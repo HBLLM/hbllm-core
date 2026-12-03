@@ -34,7 +34,10 @@ class HealthResponse:
 async def health_check() -> Any:
     """Check server health and cognitive runtime status."""
     brain = _state.get("brain") or _state.get("cognitive_system")
-    node_count = len(brain.nodes) if brain and hasattr(brain, "nodes") else (1 if brain else 0)
+    reg = _state.get("cognitive_registry")
+    node_count = (
+        len(brain.nodes) if brain and hasattr(brain, "nodes") else (1 if (brain or reg) else 0)
+    )
     mode = _state.get("mode", "unknown")
     return {
         "status": "healthy",
@@ -56,7 +59,9 @@ async def health_ready() -> Any:
     checks: dict[str, Any] = {}
     overall_ready = True
 
-    brain = _state.get("brain") or _state.get("cognitive_system")
+    brain = (
+        _state.get("brain") or _state.get("cognitive_system") or _state.get("cognitive_registry")
+    )
     if brain:
         checks["brain"] = "ok"
     elif _state.get("mode") == "provider":

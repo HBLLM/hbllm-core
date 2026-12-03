@@ -32,12 +32,12 @@ DEFAULT_ALLOWED_EXECUTABLES = frozenset(
         "tail",
         "wc",
         "grep",
-        "rg",
     }
 )
 DEFAULT_TIMEOUT_SECONDS = 30.0
 _FORBIDDEN_CONTROL_CHARS = frozenset({"\x00", "\n", "\r"})
 _PATH_BOUND_EXECUTABLES = frozenset({"ls", "cat", "head", "tail", "wc"})
+_BLOCKED_EXEC_FLAGS = frozenset({"-f", "--file", "--exclude-from", "--pre", "--exec"})
 
 
 class TerminalExecutionNode:
@@ -88,20 +88,31 @@ class TerminalExecutionNode:
         await bus.subscribe("action.execute", self._handle_execution)
 
     def _validate_path_confinement(self, argv: list[str]) -> bool:
-        """Ensure path arguments do not escape workspace_dir or reference home/system paths."""
+        """Ensure path arguments do not escape workspace_dir or abuse flag file/exec options."""
         exe = argv[0]
         args = argv[1:]
         if exe == "echo" or exe == "pwd":
             return True
         for idx, arg in enumerate(args):
             if arg.startswith("-"):
+                flag_head, sep, flag_val = arg.partition("=")
+                if flag_head in _BLOCKED_EXEC_FLAGS or flag_head.startswith(
+                    ("-f", "--file=", "--pre=")
+                ):
+                    return False
+                if sep and flag_val:
+                    if flag_val.startswith("~"):
+                        return False
+                    resolved_flag = (self.workspace_dir / flag_val).resolve()
+                    if not resolved_flag.is_relative_to(self.workspace_dir):
+                        return False
                 continue
             looks_like_path = (
                 exe in _PATH_BOUND_EXECUTABLES
                 or "/" in arg
                 or ".." in arg
                 or arg.startswith("~")
-                or (exe in ("grep", "rg") and idx > 0)
+                or (exe == "grep" and idx > 0)
             )
             if not looks_like_path:
                 continue

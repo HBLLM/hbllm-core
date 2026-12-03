@@ -54,6 +54,9 @@ pub struct Deduplicator {
 impl Deduplicator {
     /// Create a new deduplicator with the given config.
     pub fn new(config: DedupConfig) -> Self {
+        assert!(config.num_bands > 0, "num_bands must be > 0");
+        assert!(config.num_perm > 0, "num_perm must be > 0");
+        assert!(config.shingle_size > 0, "shingle_size must be > 0");
         assert!(
             config.num_perm.is_multiple_of(config.num_bands),
             "num_perm ({}) must be divisible by num_bands ({})",

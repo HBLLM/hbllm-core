@@ -145,9 +145,114 @@ impl GraphState {
         }
     }
 
+    /// Returns a new GraphState with the edge removed and adjacency indices updated.
+    pub fn with_edge_removed(&self, id: &str) -> Self {
+        let Some(edge) = self.edges.get(id) else {
+            return self.clone();
+        };
+        let new_edges = self.edges.with_removed(id);
+
+        let mut new_outgoing = self.outgoing_index.clone();
+        for src in &edge.sources {
+            if let Some(list) = new_outgoing.get(src) {
+                let filtered: Vec<String> = list
+                    .iter()
+                    .filter(|eid| eid.as_str() != id)
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    new_outgoing = new_outgoing.with_removed(src);
+                } else {
+                    new_outgoing = new_outgoing.with_inserted(src.clone(), filtered);
+                }
+            }
+        }
+
+        let mut new_incoming = self.incoming_index.clone();
+        for tgt in &edge.targets {
+            if let Some(list) = new_incoming.get(tgt) {
+                let filtered: Vec<String> = list
+                    .iter()
+                    .filter(|eid| eid.as_str() != id)
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    new_incoming = new_incoming.with_removed(tgt);
+                } else {
+                    new_incoming = new_incoming.with_inserted(tgt.clone(), filtered);
+                }
+            }
+        }
+
+        Self {
+            nodes: self.nodes.clone(),
+            edges: new_edges,
+            outgoing_index: new_outgoing,
+            incoming_index: new_incoming,
+            type_index: self.type_index.clone(),
+        }
+    }
+
+    /// Returns a new GraphState with the node and all incident edges removed.
+    pub fn with_node_removed(&self, id: &str) -> Self {
+        let Some(node) = self.nodes.get(id) else {
+            return self.clone();
+        };
+        let node_type = node.node_type.clone();
+
+        let mut incident: Vec<String> = Vec::new();
+        if let Some(out_ids) = self.outgoing_index.get(id) {
+            incident.extend(out_ids.iter().cloned());
+        }
+        if let Some(in_ids) = self.incoming_index.get(id) {
+            for eid in in_ids {
+                if !incident.contains(eid) {
+                    incident.push(eid.clone());
+                }
+            }
+        }
+
+        let mut next = self.clone();
+        for eid in &incident {
+            next = next.with_edge_removed(eid);
+        }
+
+        let new_nodes = next.nodes.with_removed(id);
+        let new_outgoing = next.outgoing_index.with_removed(id);
+        let new_incoming = next.incoming_index.with_removed(id);
+        let new_type_index = if let Some(list) = next.type_index.get(&node_type) {
+            let filtered: Vec<String> = list
+                .iter()
+                .filter(|nid| nid.as_str() != id)
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                next.type_index.with_removed(&node_type)
+            } else {
+                next.type_index.with_inserted(node_type, filtered)
+            }
+        } else {
+            next.type_index
+        };
+
+        Self {
+            nodes: new_nodes,
+            edges: next.edges,
+            outgoing_index: new_outgoing,
+            incoming_index: new_incoming,
+            type_index: new_type_index,
+        }
+    }
+
     /// Applies a StateDelta to create the next immutable GraphState version.
     pub fn with_delta_applied(&self, delta: &StateDelta) -> Self {
         let mut next = self.clone();
+        for eid in &delta.removed_edge_ids {
+            next = next.with_edge_removed(eid);
+        }
+        for nid in &delta.removed_node_ids {
+            next = next.with_node_removed(nid);
+        }
         for node in &delta.added_nodes {
             next = next.with_node_added(node.clone());
         }
@@ -415,5 +520,33 @@ mod tests {
         let (sub_nodes, sub_edges) = g.subgraph_bfs("B", 1);
         assert_eq!(sub_nodes.len(), 3);
         assert_eq!(sub_edges.len(), 2);
+    }
+
+    #[test]
+    fn test_node_and_edge_removal_cleans_indices_and_hash() {
+        let g = GraphState::new()
+            .with_node_added(make_node("A", "Node"))
+            .with_node_added(make_node("B", "Node"))
+            .with_node_added(make_node("C", "Node"))
+            .with_edge_added(make_edge("e1", "NEXT", "A", "B"))
+            .with_edge_added(make_edge("e2", "NEXT", "B", "C"));
+
+        let g_no_e1 = g.with_edge_removed("e1");
+        assert_eq!(g_no_e1.edge_count(), 1);
+        assert!(!g_no_e1.contains_edge("e1"));
+        assert!(g_no_e1.edges_from("A").is_empty());
+        assert!(g_no_e1.edges_to("B").is_empty());
+        assert!(g_no_e1.bfs_path("A", "C", 5).is_empty());
+
+        let g_no_b = g.with_node_removed("B");
+        assert_eq!(g_no_b.node_count(), 2);
+        assert_eq!(g_no_b.edge_count(), 0);
+        assert!(!g_no_b.contains_node("B"));
+        assert_eq!(g_no_b.nodes_of_type("Node").len(), 2);
+
+        let g_direct = GraphState::new()
+            .with_node_added(make_node("A", "Node"))
+            .with_node_added(make_node("C", "Node"));
+        assert_eq!(g_no_b.canonical_hash(), g_direct.canonical_hash());
     }
 }

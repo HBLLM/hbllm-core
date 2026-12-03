@@ -1,8 +1,7 @@
 """
 Milestone 1 Integration Tests — Reactive Brain.
 
-Tests cover all M1 components from the v4 implementation plan:
-    - KV Prefix Cache warmup
+Tests cover SNN reactive components:
     - Izhikevich neurons + BaseNeuron hierarchy
     - Short-Term Plasticity (STP)
     - Winner-Take-All (WTA)
@@ -21,51 +20,8 @@ from __future__ import annotations
 import time
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 1. KV Prefix Cache
+# 1. Izhikevich Neurons + BaseNeuron
 # ═══════════════════════════════════════════════════════════════════════════
-from hbllm.model.kv_warmup import KVPrefixCache, PrefixIdentity
-
-
-class TestKVWarmup:
-    """Test KV prefix cache warmup infrastructure."""
-
-    def test_prefix_identity_cache_key(self) -> None:
-        """PrefixIdentity produces a stable cache key."""
-        identity = PrefixIdentity(
-            system_prompt="You are helpful.",
-            identity_prompt="I am HBLLM.",
-            tool_schemas="[]",
-            persona_block="default",
-        )
-        key = identity.cache_key
-        assert isinstance(key, str)
-        assert len(key) > 16
-
-        # Same inputs → same key
-        identity2 = PrefixIdentity(
-            system_prompt="You are helpful.",
-            identity_prompt="I am HBLLM.",
-            tool_schemas="[]",
-            persona_block="default",
-        )
-        assert identity2.cache_key == key
-
-    def test_prefix_identity_different_inputs(self) -> None:
-        """Different inputs → different cache keys."""
-        id1 = PrefixIdentity("a", "b", "c", "d")
-        id2 = PrefixIdentity("a", "b", "c", "DIFFERENT")
-        assert id1.cache_key != id2.cache_key
-
-    def test_kv_cache_get_miss(self) -> None:
-        """get_cached returns None for unknown keys."""
-        cache = KVPrefixCache()
-        assert cache.get_cached("nonexistent_key") is None
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 2. Izhikevich Neurons + BaseNeuron
-# ═══════════════════════════════════════════════════════════════════════════
-
 from hbllm.hcir.snn.lif import LIFConfig, LIFNeuron, SpikeEvent
 from hbllm.hcir.snn.neurons import (
     BaseNeuron,

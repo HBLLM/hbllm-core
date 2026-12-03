@@ -10,22 +10,16 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=1)
 def is_slow_cpu() -> bool:
-    """Detect whether the system lacks GPU acceleration (CUDA or Apple MPS).
+    """Detect whether host hardware is resource-constrained (CPU-only low core count).
 
-    Returns True on CPU-only hardware, False when a GPU is available.
-    The result is cached for the lifetime of the process.
+    Pure-HCIR requires zero PyTorch/GPU runtime; returns ``True`` when fewer than
+    2 logical CPU cores are exposed (e.g., edge/container single-core environments).
     """
-    try:
-        import torch
-
-        has_cuda = torch.cuda.is_available()
-        has_mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
-        return not (has_cuda or has_mps)
-    except ImportError:
-        return True
+    return (os.cpu_count() or 1) < 2

@@ -62,24 +62,24 @@ Health check endpoint for load balancers.
 
 Bound per-tenant onto each `CognitiveSystem`'s `KernelServices` (`span_store`, `hybrid_span_index`, `hierarchical_corpus_index`) via `CognitiveSystemRegistry.get_large_io_service(tenant_id)` (or `HBLLM_LARGE_IO_DB` when overridden), `LargeIOService` rehydrates persisted `SQLiteSpanStore` documents across restarts, automatically routes oversized `/v1/chat` and `/v1/chat/completions` payloads (`>= auto_threshold_chars`), and exposes four tenant-authenticated endpoints:
 
-| Endpoint | Purpose | Modes / Features |
-|---|---|---|
-| `POST /v1/large-io/ingest` | Stream text/code into P0 `SQLiteSpanStore` (`HBZ1`) + P1 `HierarchicalCorpusIndex` | Configurable `target_span_bytes`, `overlap_bytes`, deterministic zero-LLM default |
-| `POST /v1/large-io/query` | Navigate millions of tokens via `ContextNavigatorOperator` + `EvidenceBundle` | Supports all 6 `NavigatorTaskMode`s + optional `<= 16k` `BoundedLLMTransducerProvider` |
-| `POST /v1/large-io/compile` | Compile multi-unit verified artifact DAGs (`OutputCompiler`) | ContractRegistry + `ContradictionOperator` + `CompilerUnitVerifier`, local repair, streaming serialization |
-| `POST /v1/large-io/discover-math` | Run `MathematicalCorpusEngine` over ingested spans | Zero-hardcoded Peano rule synthesis, inductive proving, falsification, provenance graph commits & report |
+| Endpoint                          | Purpose                                                                            | Modes / Features                                                                                           |
+| --------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `POST /v1/large-io/ingest`        | Stream text/code into P0 `SQLiteSpanStore` (`HBZ1`) + P1 `HierarchicalCorpusIndex` | Configurable `target_span_bytes`, `overlap_bytes`, deterministic zero-LLM default                          |
+| `POST /v1/large-io/query`         | Navigate millions of tokens via `ContextNavigatorOperator` + `EvidenceBundle`      | Supports all 6 `NavigatorTaskMode`s + optional `<= 16k` `BoundedLLMTransducerProvider`                     |
+| `POST /v1/large-io/compile`       | Compile multi-unit verified artifact DAGs (`OutputCompiler`)                       | ContractRegistry + `ContradictionOperator` + `CompilerUnitVerifier`, local repair, streaming serialization |
+| `POST /v1/large-io/discover-math` | Run `MathematicalCorpusEngine` over ingested spans                                 | Zero-hardcoded Peano rule synthesis, inductive proving, falsification, provenance graph commits & report   |
 
 ### Kernel Math & Multi-Agent Orchestration Endpoints (Pure-HCIR)
 
 When external `hbllm_cloud` plugins are absent, core still exposes tenant-scoped Pure-HCIR capability endpoints alongside natural-language command dispatch via `/v1/chat` and `/v1/chat/completions` (`calculate`, `compute`, `prove`, `discover`, `plan`, `register agent`, `list agents`, `delegate ... to ...`):
 
-| Endpoint | Purpose | Kernel Capability |
-|---|---|---|
-| `POST /v1/math/eval` | AST-safe arithmetic / `SymTerm` equational evaluation | `math.eval` |
-| `GET /v1/kernel/agents` | List tenant-scoped peers in `MultiAgentCoordinator` | `agents.list` |
-| `POST /v1/kernel/agents/register` | Register a peer agent with declared capabilities | `agents.register` |
-| `POST /v1/kernel/agents/delegate` | Delegate a task to a peer agent or capability class | `agents.delegate` |
-| `DELETE /v1/kernel/agents/{agent_id}` | Remove a registered peer agent | `agents.remove` |
+| Endpoint                              | Purpose                                               | Kernel Capability |
+| ------------------------------------- | ----------------------------------------------------- | ----------------- |
+| `POST /v1/math/eval`                  | AST-safe arithmetic / `SymTerm` equational evaluation | `math.eval`       |
+| `GET /v1/kernel/agents`               | List tenant-scoped peers in `MultiAgentCoordinator`   | `agents.list`     |
+| `POST /v1/kernel/agents/register`     | Register a peer agent with declared capabilities      | `agents.register` |
+| `POST /v1/kernel/agents/delegate`     | Delegate a task to a peer agent or capability class   | `agents.delegate` |
+| `DELETE /v1/kernel/agents/{agent_id}` | Remove a registered peer agent                        | `agents.remove`   |
 
 ---
 
@@ -106,13 +106,13 @@ Request → APIVersionMiddleware → PrometheusMiddleware → HTTPRateLimitMiddl
        → Route Handler
 ```
 
-| Layer | Module | Purpose |
-|-------|--------|---------|
+| Layer          | Module                      | Purpose                                                    |
+| -------------- | --------------------------- | ---------------------------------------------------------- |
 | API Versioning | `middleware/api_version.py` | Validates `Accept-Version` header, injects `X-API-Version` |
-| Prometheus | `middleware/prometheus.py` | Request count, latency histogram, in-flight gauge |
-| Rate Limiting | `middleware/rate_limit.py` | Per-tenant token bucket (configurable RPM) |
-| Body Size | `serving/security.py` | Rejects oversized payloads (1–50 MB) |
-| JWT Auth | `serving/auth.py` | Token validation, identity injection |
+| Prometheus     | `middleware/prometheus.py`  | Request count, latency histogram, in-flight gauge          |
+| Rate Limiting  | `middleware/rate_limit.py`  | Per-tenant token bucket (configurable RPM)                 |
+| Body Size      | `serving/security.py`       | Rejects oversized payloads (1–50 MB)                       |
+| JWT Auth       | `serving/auth.py`           | Token validation, identity injection                       |
 
 ### JWT Authentication (`serving/auth.py`)
 
@@ -130,20 +130,20 @@ request.state.device_id  # Device (edge/IoT)
 
 ### Input Sanitization (`serving/security.py`)
 
-| Function | Protection |
-|----------|-----------|
-| `sanitize_input(text, max_length)` | Strip control chars (keeps `\n`, `\t`), truncate |
-| `detect_injection(text)` | Regex-based prompt injection detection with risk levels |
+| Function                           | Protection                                              |
+| ---------------------------------- | ------------------------------------------------------- |
+| `sanitize_input(text, max_length)` | Strip control chars (keeps `\n`, `\t`), truncate        |
+| `detect_injection(text)`           | Regex-based prompt injection detection with risk levels |
 
 ### Body Size Limits
 
 `BodySizeLimitMiddleware` prevents memory exhaustion from oversized payloads:
 
-| Route | Max Size |
-|-------|----------|
-| `/v1/chat` | 1 MB |
-| `/v1/upload`, `/v1/knowledge` | 50 MB |
-| Default | 5 MB |
+| Route                         | Max Size |
+| ----------------------------- | -------- |
+| `/v1/chat`                    | 1 MB     |
+| `/v1/upload`, `/v1/knowledge` | 50 MB    |
+| Default                       | 5 MB     |
 
 ### API Key Manager
 
@@ -161,11 +161,11 @@ validated = akm.validate("sk-prod-key")  # Returns ApiKey or None
 
 Three rate limiters are available:
 
-| Module | Use Case |
-|--------|----------|
+| Module                                                 | Use Case                                                                           |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | `middleware/rate_limit.py` → `HTTPRateLimitMiddleware` | **Primary** — Per-tenant HTTP rate limiting (token bucket, `HBLLM_RATE_LIMIT_RPM`) |
-| `serving/security.py` → `AuthRateLimiter` | Brute-force protection for auth endpoints (per-IP) |
-| `serving/rate_limiter.py` → `RateLimiter` | Per-tenant/user request throttling (application-level) |
+| `serving/security.py` → `AuthRateLimiter`              | Brute-force protection for auth endpoints (per-IP)                                 |
+| `serving/rate_limiter.py` → `RateLimiter`              | Per-tenant/user request throttling (application-level)                             |
 
 When the rate limit is exceeded, the middleware returns:
 
@@ -189,18 +189,6 @@ With `429 Too Many Requests` status and `Retry-After` header.
 
 > 📖 **[Full Security Architecture →](../security.md)** — Identity triplet, tenant guard, audit log, encryption at rest
 
-## KV Cache & Persistence
-
-**Module:** `hbllm.serving.kv_cache.KVCache`
-
-Manages pre-allocated key-value tensors for autoregressive decoding, featuring Sliding Window Attention (SWA), Attention Sinks, and persistent serialization.
-
-### Persistent Serialization
-
-The KV Cache can be serialized to disk to preserve active cognitive contexts between boots:
-- **`save_cache(file_path, model_config, tokenizer)`** — Saves active KV tensor histories to a `.kvc` file. Generates a unique SHA-256 integrity signature from the active architecture configuration (`num_layers`, `hidden_size`, `num_kv_heads`, `head_dim`, `vocab_size`, and SWA options).
-- **`load_cache(file_path, model_config, tokenizer)`** — Reloads KV history. Performs a strict integrity validation signature check. If there is any discrepancy (e.g. mismatched model dimensions or vocabularies), it raises a descriptive `ValueError` to prevent silent state corruption.
-
 ---
 
 ## Serving Architecture
@@ -209,13 +197,13 @@ The KV Cache can be serialized to disk to preserve active cognitive contexts bet
 
 Endpoints are organized into modular routers:
 
-| Router | Module | Endpoints |
-|---|---|---|
-| `health_router` | `routes/health.py` | `/health`, `/health/live`, `/health/ready`, `/routing/stats` |
-| `memory_router` | `routes/memory.py` | `/v1/memory/*`, `/v1/sync/*`, `/v1/feedback/*`, `/v1/knowledge/*`, `/v1/rules` |
-| `notifications_router`| `routes/notifications.py` | `/v1/notifications/*`, `/v1/notifications/stream` (SSE channel) |
-| `studio_router` | `studio/` | `/studio/cognitive/*`, `/studio/emotion/*`, `/studio/hcir/*`, `/studio/perception/*`, `/studio/persona/*` |
-| Core API | `api.py` | `/v1/chat/completions`, `/v1/chat`, `/v1/cognitive/telemetry`, `/v1/audio/*`, `/v1/benchmarks/*` |
+| Router                 | Module                    | Endpoints                                                                                                 |
+| ---------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `health_router`        | `routes/health.py`        | `/health`, `/health/live`, `/health/ready`, `/routing/stats`                                              |
+| `memory_router`        | `routes/memory.py`        | `/v1/memory/*`, `/v1/sync/*`, `/v1/feedback/*`, `/v1/knowledge/*`, `/v1/rules`                            |
+| `notifications_router` | `routes/notifications.py` | `/v1/notifications/*`, `/v1/notifications/stream` (SSE channel)                                           |
+| `studio_router`        | `studio/`                 | `/studio/cognitive/*`, `/studio/emotion/*`, `/studio/hcir/*`, `/studio/perception/*`, `/studio/persona/*` |
+| Core API               | `api.py`                  | `/v1/chat/completions`, `/v1/chat`, `/v1/cognitive/telemetry`, `/v1/audio/*`, `/v1/benchmarks/*`          |
 
 ### Dependency Injection
 
@@ -233,36 +221,34 @@ async def my_endpoint(brain=Depends(get_brain)):
 
 ### Module Map
 
-| Module | File | Purpose |
-|---|---|---|
-| REST API | `serving/api.py` | FastAPI app, core endpoints, middleware registration |
-| Cognitive Registry | `serving/cognitive_registry.py` | Per-tenant `CognitiveSystem` cache, session turn tracking, tenant rule listing |
-| Route: Health | `serving/routes/health.py` | Health probes, routing stats |
-| Route: Memory | `serving/routes/memory.py` | Memory, sync, feedback, knowledge |
-| Route: Notifications | `serving/routes/notifications.py` | REST + SSE notification streaming |
-| Studio: Cognitive | `serving/studio/cognitive.py` | Live cognitive graph and node inspection |
-| Studio: Epistemics | `serving/studio/hcir_epistemics.py`| Epistemic hypothesis and calibration visualizer |
-| Studio: Persona | `serving/studio/persona.py` | Persona traits and profile override endpoints |
-| Dependencies | `serving/deps.py` | `Depends()` injection for routes |
-| Chat | `serving/chat.py` | Chat completion logic and streaming |
-| MCP Server | `serving/mcp_server.py` | MCP tool provider |
-| Pipeline | `serving/pipeline.py` | Cognitive pipeline orchestration |
-| Providers | `serving/provider.py` | LLM provider abstraction (OpenAI, Anthropic, Local, Ollama) |
-| Auth | `serving/auth.py` | JWT authentication middleware |
-| Security | `serving/security.py` | Input sanitization, body limits, CORS, API keys |
-| Middleware: Rate Limit | `serving/middleware/rate_limit.py` | Per-tenant HTTP rate limiting |
-| Middleware: RBAC | `serving/middleware/rbac.py` | Role-based endpoint authorization |
-| Middleware: Headers | `serving/middleware/security_headers.py`| OWASP security headers injection |
-| Middleware: Prometheus | `serving/middleware/prometheus.py` | Prometheus metrics collection |
-| Middleware: Versioning | `serving/middleware/api_version.py` | API version headers |
-| KV Cache | `serving/kv_cache.py` | Efficient key-value cache for inference |
-| Cognitive Scheduler | `serving/cognitive_scheduler.py` | Background autonomous task queue |
-| Token Optimizer | `serving/token_optimizer.py` | Token budget management |
-| Self-Improve | `serving/self_improve.py` | Background self-improvement loop |
-| Launcher | `serving/launcher.py` | Server startup and configuration |
-| **Cognitive Daemon** | `serving/daemon.py` | Always-on cognitive process with autonomy heartbeat |
-| **Proactive Processor**| `serving/proactive.py` | Routes autonomy actions to user-facing output via SSE |
-| **Device Bridge** | `serving/device_bridge.py` | Cross-device session continuity and presence tracking |
+| Module                  | File                                     | Purpose                                                                        |
+| ----------------------- | ---------------------------------------- | ------------------------------------------------------------------------------ |
+| REST API                | `serving/api.py`                         | FastAPI app, core endpoints, middleware registration                           |
+| Cognitive Registry      | `serving/cognitive_registry.py`          | Per-tenant `CognitiveSystem` cache, session turn tracking, tenant rule listing |
+| Route: Health           | `serving/routes/health.py`               | Health probes, routing stats                                                   |
+| Route: Memory           | `serving/routes/memory.py`               | Memory, sync, feedback, knowledge                                              |
+| Route: Notifications    | `serving/routes/notifications.py`        | REST + SSE notification streaming                                              |
+| Studio: Cognitive       | `serving/studio/cognitive.py`            | Live cognitive graph and node inspection                                       |
+| Studio: Epistemics      | `serving/studio/hcir_epistemics.py`      | Epistemic hypothesis and calibration visualizer                                |
+| Studio: Persona         | `serving/studio/persona.py`              | Persona traits and profile override endpoints                                  |
+| Dependencies            | `serving/deps.py`                        | `Depends()` injection for routes                                               |
+| Chat                    | `serving/chat.py`                        | Chat completion logic and streaming                                            |
+| MCP Server              | `serving/mcp_server.py`                  | MCP tool provider                                                              |
+| Pipeline                | `serving/pipeline.py`                    | Cognitive pipeline orchestration                                               |
+| Auth                    | `serving/auth.py`                        | JWT authentication middleware                                                  |
+| Security                | `serving/security.py`                    | Input sanitization, body limits, CORS, API keys                                |
+| Middleware: Rate Limit  | `serving/middleware/rate_limit.py`       | Per-tenant HTTP rate limiting                                                  |
+| Middleware: RBAC        | `serving/middleware/rbac.py`             | Role-based endpoint authorization                                              |
+| Middleware: Headers     | `serving/middleware/security_headers.py` | OWASP security headers injection                                               |
+| Middleware: Prometheus  | `serving/middleware/prometheus.py`       | Prometheus metrics collection                                                  |
+| Middleware: Versioning  | `serving/middleware/api_version.py`      | API version headers                                                            |
+| Workspace Manager       | `serving/workspace_manager.py`           | Isolated per-tenant session workspaces                                         |
+| Cognitive Scheduler     | `serving/cognitive_scheduler.py`         | Background autonomous task queue                                               |
+| Token Optimizer         | `serving/token_optimizer.py`             | Context budget management                                                      |
+| Launcher                | `serving/launcher.py`                    | Server startup and configuration                                               |
+| **Cognitive Daemon**    | `serving/daemon.py`                      | Always-on cognitive process with autonomy heartbeat                            |
+| **Proactive Processor** | `serving/proactive.py`                   | Routes autonomy actions to user-facing output via SSE                          |
+| **Device Bridge**       | `serving/device_bridge.py`               | Cross-device session continuity and presence tracking                          |
 
 ---
 
@@ -282,14 +268,11 @@ Long-running daemon process that boots the canonical `CognitiveSystem` via `buil
 ### CLI Usage
 
 ```bash
-# Foreground (development)
+# Foreground (Pure-HCIR default)
 python -m hbllm.serving.daemon
 
-# With specific provider
-python -m hbllm.serving.daemon --provider openai/gpt-4o-mini
-
-# Local model
-python -m hbllm.serving.daemon --local --model-size 1.5b
+# Custom host/port
+python -m hbllm.serving.daemon --host 0.0.0.0 --port 8000
 
 # As a systemd service (journal-compatible logging)
 python -m hbllm.serving.daemon --mode systemd
@@ -301,7 +284,7 @@ python -m hbllm.serving.daemon --mode systemd
 from hbllm.serving.daemon import CognitiveDaemon
 
 daemon = CognitiveDaemon(
-    provider="openai/gpt-4o-mini",
+    provider="pure-hcir",
     host="0.0.0.0",
     port=8000,
     data_dir="data",
@@ -328,11 +311,11 @@ result through multiple channels.
 
 ### Delivery Channels
 
-| Channel | Class | Description |
-|---------|-------|-------------|
-| NotificationGateway | Persistent | Pollable notification store |
-| SSE Channel | Real-time | Per-tenant Server-Sent Events |
-| Bus broadcast | Internal | `proactive.output` topic |
+| Channel             | Class      | Description                   |
+| ------------------- | ---------- | ----------------------------- |
+| NotificationGateway | Persistent | Pollable notification store   |
+| SSE Channel         | Real-time  | Per-tenant Server-Sent Events |
+| Bus broadcast       | Internal   | `proactive.output` topic      |
 
 ### SSEChannel
 
@@ -397,12 +380,12 @@ bridge.stats()
 
 ### Bus Events
 
-| Topic | When |
-|-------|------|
-| `device.register` | New device connects |
-| `device.heartbeat` | Device sends presence ping |
-| `device.handoff` | Session transfer requested |
-| `device.inactive` | Device went stale (5-minute timeout) |
+| Topic              | When                                 |
+| ------------------ | ------------------------------------ |
+| `device.register`  | New device connects                  |
+| `device.heartbeat` | Device sends presence ping           |
+| `device.handoff`   | Session transfer requested           |
+| `device.inactive`  | Device went stale (5-minute timeout) |
 
 ## Speaker Identification API
 
@@ -446,9 +429,9 @@ curl -X DELETE http://localhost:8000/studio/voice/speakers/dumith?tenant_id=defa
 
 Core security modules that are platform-independent (no serving dependency):
 
-| Module | File | Purpose |
-|---|---|---|
-| Tenant Guard | `security/tenant_guard.py` | `contextvars`-based identity propagation, `@require_tenant` decorator |
-| Trust Interceptor | `security/trust.py` | MessageBus interceptor for signature verification, replay protection, and internal node trust |
-| Audit Log | `security/audit_log.py` | Append-only SQLite audit trail with identity context |
-| Encryption | `security/encryption.py` | Field-level symmetric encryption (XOR keystream + HMAC-SHA256) |
+| Module            | File                       | Purpose                                                                                       |
+| ----------------- | -------------------------- | --------------------------------------------------------------------------------------------- |
+| Tenant Guard      | `security/tenant_guard.py` | `contextvars`-based identity propagation, `@require_tenant` decorator                         |
+| Trust Interceptor | `security/trust.py`        | MessageBus interceptor for signature verification, replay protection, and internal node trust |
+| Audit Log         | `security/audit_log.py`    | Append-only SQLite audit trail with identity context                                          |
+| Encryption        | `security/encryption.py`   | Field-level symmetric encryption (XOR keystream + HMAC-SHA256)                                |

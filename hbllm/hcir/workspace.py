@@ -562,6 +562,7 @@ class HCIRWorkspaceState:
         )
         forked._graph = self._graph.fork()
         forked._graph._fork_base_version = self._snapshot_manager.current_version
+        forked._query_engine = InMemoryQueryEngine(forked._graph)
         forked._global_attention = self._global_attention.model_copy(deep=True)
         forked._resources = {
             k: ResourceBudget(

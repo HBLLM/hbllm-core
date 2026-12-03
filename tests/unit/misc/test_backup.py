@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from hbllm.backup import BackupManager, BackupManifest
+from hbllm.persistence.backup import BackupManager, BackupManifest
 
 
 @pytest.fixture

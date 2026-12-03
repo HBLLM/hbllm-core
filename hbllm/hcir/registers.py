@@ -148,8 +148,20 @@ def resolve_operands(
     *,
     preserve_unbound_vars: bool = False,
     skip_keys: frozenset[str] = DEFAULT_SKIP_KEYS,
+    resolve_bound_var_dicts: bool = False,
 ) -> Any:
     """Recursively substitute `$rN` and `?var` references without mutating inputs."""
+
+    def _lookup_binding(var_ref: Any) -> tuple[bool, Any]:
+        if bindings is None:
+            return False, None
+        vname = var_ref.name if isinstance(var_ref, SymbolicVar) else str(var_ref)
+        if vname in bindings:
+            return True, bindings[vname]
+        bare = vname.lstrip("?")
+        if bare in bindings:
+            return True, bindings[bare]
+        return False, None
 
     def _rec(item: Any) -> Any:
         if isinstance(item, RegisterRef):
@@ -157,15 +169,17 @@ def resolve_operands(
         if isinstance(item, str) and item in REGISTER_NAMES:
             return registers.get(item)
         if is_symbolic_var(item):
-            vname = item.name if isinstance(item, SymbolicVar) else str(item)
-            if bindings is not None:
-                if vname in bindings:
-                    return bindings[vname]
-                bare = vname.lstrip("?")
-                if bare in bindings:
-                    return bindings[bare]
+            found, bound_val = _lookup_binding(item)
+            if found:
+                return bound_val
             return item if preserve_unbound_vars else None
         if isinstance(item, dict):
+            if resolve_bound_var_dicts and len(item) == 1 and "var" in item:
+                var_ref = item["var"]
+                if is_symbolic_var(var_ref):
+                    found, bound_val = _lookup_binding(var_ref)
+                    if found:
+                        return bound_val
             return {k: (v if k in skip_keys else _rec(v)) for k, v in item.items()}
         if isinstance(item, list):
             return [_rec(x) for x in item]

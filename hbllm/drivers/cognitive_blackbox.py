@@ -40,6 +40,7 @@ from hbllm.drivers.base import (
     DriverInput,
     DriverModality,
 )
+from hbllm.drivers.knowledge_graph import KnowledgeGraph
 from hbllm.drivers.spatial_planner import (
     EntityGraph,
     HCIRSpatialEntityPlanner,
@@ -77,7 +78,6 @@ from hbllm.hcir.world.motor_calibration import (
     ActionDynamicsModel,
     StateMutationModel,
 )
-from hbllm.memory.knowledge_graph import KnowledgeGraph
 
 logger = logging.getLogger(__name__)
 

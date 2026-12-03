@@ -162,14 +162,24 @@ fn batch_cosine_similarity<'py>(
     py: Python<'py>,
     query: PyReadonlyArray1<'py, f64>,
     matrix: PyReadonlyArray2<'py, f64>,
-) -> Bound<'py, PyArray1<f64>> {
-    let q = query.as_slice().unwrap();
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let shape = matrix.shape();
     let (n_rows, n_cols) = (shape[0], shape[1]);
-    let mat = matrix.as_slice().unwrap();
-
-    let scores = cosine_similarity_batch(q, mat, n_rows, n_cols);
-    PyArray1::from_vec(py, scores)
+    let q_owned = query.as_array().as_standard_layout().to_owned();
+    if q_owned.len() != n_cols {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "query length ({}) must equal matrix column count ({})",
+            q_owned.len(),
+            n_cols
+        )));
+    }
+    let mat_owned = matrix.as_array().as_standard_layout().to_owned();
+    let scores = py.allow_threads(|| {
+        let q = q_owned.as_slice().unwrap_or(&[]);
+        let mat = mat_owned.as_slice().unwrap_or(&[]);
+        cosine_similarity_batch(q, mat, n_rows, n_cols)
+    });
+    Ok(PyArray1::from_vec(py, scores))
 }
 
 /// MD5 content hash for deduplication.

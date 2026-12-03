@@ -18,7 +18,6 @@ import argparse
 import asyncio
 import json
 import logging
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -32,124 +31,108 @@ logger = logging.getLogger(__name__)
 
 
 async def profile_memory() -> BenchmarkReport:
-    """Measure memory footprint of each memory system under load."""
-    report = BenchmarkReport(suite="profile_memory")
-
-    # Episodic Memory
+    """Measure throughput and storage footprint of Pure-HCIR TieredWorkspace + SpanStore."""
     import tempfile
 
-    from hbllm.memory.episodic import EpisodicMemory
+    from hbllm.hcir.graph import BeliefNode, SkillNode
+    from hbllm.hcir.stores.span_store import SQLiteSpanStore, ingest_text
+    from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
 
-    sizes = [100, 1_000, 10_000]
-    for n in sizes:
+    report = BenchmarkReport(suite="profile_memory")
+
+    for n in (100, 1_000):
         with tempfile.TemporaryDirectory() as tmp:
-            mem = EpisodicMemory(db_path=Path(tmp) / "ep.db")
-            await mem.init_db()
+            db_path = Path(tmp) / "hcir_events.db"
+            ev_store = SQLiteEventStore(db_path)
+            tw = TieredWorkspace(persistent_store=ev_store, tenant_id="prof")
             t0 = time.perf_counter()
-            for i in range(n):
-                await mem.store_turn(f"s{i % 10}", "user", f"Message number {i} " * 5)
+            ops = [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=f"b_{i}",
+                    node_data=BeliefNode(
+                        id=f"b_{i}",
+                        claim=f"fact_{i}: observation number {i}",
+                        belief_type="episodic_turn",
+                    ).model_dump(),
+                )
+                for i in range(n)
+            ]
+            tw.persistent.commit_operations(
+                ops, author="profiler", grant=tw.system_grant, tenant_id="prof"
+            )
             elapsed = time.perf_counter() - t0
-
-            await mem.close()
-
-            db_size = (Path(tmp) / "ep.db").stat().st_size
-
+            ev_store.close()
+            db_size = db_path.stat().st_size if db_path.exists() else 0
             report.add(
                 BenchmarkResult(
-                    name=f"EpisodicMemory — {n} turns",
-                    metric=f"ep_write_{n}",
+                    name=f"TieredWorkspace — {n} beliefs commit",
+                    metric=f"hcir_write_{n}",
                     value=round(elapsed * 1000, 2),
                     unit="ms",
                     metadata={"db_size_kb": round(db_size / 1024, 1)},
                 )
             )
-            report.add(
-                BenchmarkResult(
-                    name=f"EpisodicMemory DB — {n} turns",
-                    metric=f"ep_size_{n}",
-                    value=round(db_size / 1024, 1),
-                    unit="KB",
-                )
-            )
-
-    # Semantic Memory (TF-IDF mode)
-    from hbllm.memory.semantic import SemanticMemory
-
-    for n in [100, 1_000]:
-        sem_mem = SemanticMemory()
-        sem_mem._use_tfidf = True
-
-        t0 = time.perf_counter()
-        for i in range(n):
-            sem_mem.store(f"Document about topic {i} with various keywords and content")
-        write_time = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        sem_mem.search("topic keywords content")
-        search_time = time.perf_counter() - t0
-
-        vec_size = sys.getsizeof(sem_mem.vectors.tobytes()) if sem_mem.vectors is not None else 0
-
-        report.add(
-            BenchmarkResult(
-                name=f"SemanticMemory TF-IDF — {n} docs write",
-                metric=f"sem_write_{n}",
-                value=round(write_time * 1000, 2),
-                unit="ms",
-            )
-        )
-        report.add(
-            BenchmarkResult(
-                name=f"SemanticMemory TF-IDF — {n} docs search",
-                metric=f"sem_search_{n}",
-                value=round(search_time * 1000, 3),
-                unit="ms",
-            )
-        )
-        report.add(
-            BenchmarkResult(
-                name=f"SemanticMemory vectors — {n} docs",
-                metric=f"sem_vec_size_{n}",
-                value=round(vec_size / 1024, 1),
-                unit="KB",
-            )
-        )
-
-    # Procedural Memory
-    from hbllm.memory.procedural import ProceduralMemory
 
     with tempfile.TemporaryDirectory() as tmp:
-        proc_mem = ProceduralMemory(db_path=Path(tmp) / "proc.db")
-        await proc_mem.init_db()
+        span_db = Path(tmp) / "spans.db"
+        span_store = SQLiteSpanStore(span_db)
+        corpus_text = "\n".join(
+            f"Paragraph {i}: thermodynamic entropy increases in isolated systems."
+            for i in range(500)
+        ).encode("utf-8")
         t0 = time.perf_counter()
-        for i in range(500):
-            await proc_mem.store_skill(
-                "t1",
-                f"skill_{i}",
-                f"trigger {i}",
-                [{"step": j} for j in range(3)],
-            )
-        elapsed = time.perf_counter() - t0
-
+        ingest_text(span_store, corpus_text, tenant_id="prof", doc_id="doc_prof")
+        ingest_ms = (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter()
+        _ = span_store.list_document_spans("prof", "doc_prof")
+        read_ms = (time.perf_counter() - t0) * 1000
+        span_store.close()
         report.add(
             BenchmarkResult(
-                name="ProceduralMemory — 500 skills write",
-                metric="proc_write_500",
-                value=round(elapsed * 1000, 2),
+                name="SQLiteSpanStore — 500 lines ingest",
+                metric="span_ingest_500",
+                value=round(ingest_ms, 2),
+                unit="ms",
+            )
+        )
+        report.add(
+            BenchmarkResult(
+                name="SQLiteSpanStore — spans enumerate",
+                metric="span_list",
+                value=round(read_ms, 3),
                 unit="ms",
             )
         )
 
+    with tempfile.TemporaryDirectory() as tmp:
+        ev_store = SQLiteEventStore(Path(tmp) / "skills.db")
+        tw = TieredWorkspace(persistent_store=ev_store, tenant_id="prof")
         t0 = time.perf_counter()
-        await proc_mem.find_skill("t1", "skill_250")
-        search_time = time.perf_counter() - t0
-
-        await proc_mem.close()
+        s_ops = [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id=f"sk_{i}",
+                node_data=SkillNode(
+                    id=f"sk_{i}",
+                    skill_name=f"skill_{i}",
+                    description=f"procedure {i}",
+                ).model_dump(),
+            )
+            for i in range(250)
+        ]
+        tw.persistent.commit_operations(
+            s_ops, author="profiler", grant=tw.system_grant, tenant_id="prof"
+        )
+        elapsed = time.perf_counter() - t0
+        ev_store.close()
         report.add(
             BenchmarkResult(
-                name="ProceduralMemory — skill search",
-                metric="proc_search",
-                value=round(search_time * 1000, 3),
+                name="TieredWorkspace — 250 skills commit",
+                metric="hcir_skills_250",
+                value=round(elapsed * 1000, 2),
                 unit="ms",
             )
         )
@@ -222,8 +205,7 @@ async def profile_throughput() -> BenchmarkReport:
 
 
 async def profile_startup() -> BenchmarkReport:
-    """Time to start/stop core HCIR & memory nodes."""
-    from hbllm.memory.memory_node import MemoryNode
+    """Time to start/stop core HCIR nodes."""
     from hbllm.network.bus import InProcessBus
     from hbllm.serving.launcher import HCIRCognitiveNode
 
@@ -231,7 +213,6 @@ async def profile_startup() -> BenchmarkReport:
 
     node_classes: list[tuple[str, type[Any]]] = [
         ("HCIRCognitiveNode", HCIRCognitiveNode),
-        ("MemoryNode", MemoryNode),
     ]
 
     bus = InProcessBus()

@@ -14,8 +14,8 @@ HBLLM implements a zero-cloud-dependency, hardware-optimized persistence layer p
 ```mermaid
 graph TB
     subgraph "Cognitive Subsystems"
-        Mem["Memory Tiers (Episodic, Semantic, Procedural, Value)"]
-        HCIR["HCIR Event Log & Journal"]
+        Mem["TieredWorkspace (Working, Brain, Persistent, Meta)"]
+        HCIR["HCIR Event Log & Span Store"]
         Sec["Audit Trail & Trust Keys"]
     end
 
@@ -23,12 +23,12 @@ graph TB
         PS["PersistenceService"]
         Pool["DBPool (Async Connection Pool)"]
         Prof["SQLiteProfiles (Tuned PRAGMAs)"]
+        BM["BackupManager (hbllm.persistence.backup)"]
     end
 
-    subgraph "Backup Subsystem (hbllm.backup)"
-        BM["BackupManager"]
+    subgraph "Backup Artifacts"
         Snap["Atomic Snapshots (VACUUM INTO)"]
-        Arch["Encrypted & Checksummed .tar.gz Archives"]
+        Arch["Checksums & .tar.gz Archives"]
     end
 
     Mem & HCIR & Sec --> PS
@@ -88,14 +88,14 @@ async with pool.acquire() as conn:
 
 ## Automated Backup & Disaster Recovery
 
-**Module:** `hbllm.backup.BackupManager`
+**Module:** `hbllm.persistence.backup.BackupManager`
 
 The backup engine creates zero-downtime, point-in-time snapshots using SQLite's native `VACUUM INTO` mechanism, ensuring clean data consistency even during active writes.
 
 ### Creating a Snapshot
 
 ```python
-from hbllm.backup import BackupManager
+from hbllm.persistence.backup import BackupManager
 
 manager = BackupManager(data_dir="./data", backup_dir="./backups")
 archive_path = manager.create_backup(label="daily-snapshot")
@@ -106,7 +106,7 @@ print(f"Verification: {manager.verify_backup(archive_path)}")
 ### Restoring from a Backup
 
 ```python
-from hbllm.backup import BackupManager
+from hbllm.persistence.backup import BackupManager
 
 manager = BackupManager(data_dir="./data", backup_dir="./backups")
 manager.restore(archive_path="./backups/backup_daily-snapshot.tar.gz")

@@ -367,7 +367,13 @@ fn parse_adversarial_inputs(
     specs: Vec<SpecTupleIn>,
     root_moves: RootMoveIn,
 ) -> PyResult<ParsedAdversarialInputs> {
-    if board_len != height * width {
+    if height == 0 || width == 0 {
+        return Err(PyValueError::new_err("height and width must be > 0"));
+    }
+    let expected_len = height
+        .checked_mul(width)
+        .ok_or_else(|| PyValueError::new_err("height * width overflow"))?;
+    if board_len != expected_len {
         return Err(PyValueError::new_err(
             "board length must equal height * width",
         ));
@@ -417,17 +423,22 @@ fn parse_adversarial_inputs(
         )
         .collect();
 
-    let roots: Vec<RootMoveInput> = root_moves
-        .into_iter()
-        .map(|(fr, fc, tr, tc, tag_prio, is_probe)| RootMoveInput {
+    let mut roots: Vec<RootMoveInput> = Vec::with_capacity(root_moves.len());
+    for (fr, fc, tr, tc, tag_prio, is_probe) in root_moves {
+        if fr >= height || fc >= width || tr >= height || tc >= width {
+            return Err(PyValueError::new_err(
+                "root_moves coordinates out of board bounds",
+            ));
+        }
+        roots.push(RootMoveInput {
             fr,
             fc,
             tr,
             tc,
             tag_prio,
             is_probe,
-        })
-        .collect();
+        });
+    }
 
     Ok((classes, spec_items, roots))
 }

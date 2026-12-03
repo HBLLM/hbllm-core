@@ -196,13 +196,13 @@ def register_daemon_subcommands(subparsers: argparse._SubParsersAction) -> None:
 
     # run (foreground)
     run_p = sub.add_parser("run", help="Run cognitive daemon in foreground")
-    run_p.add_argument("--provider", default="openai/gpt-4o-mini", help="LLM Provider")
-    run_p.add_argument("--local", action="store_true", help="Run local model")
+    run_p.add_argument("--provider", default="pure-hcir", help="Execution engine identifier")
+    run_p.add_argument("--local", action="store_true", help="Run local Pure-HCIR runtime")
     run_p.add_argument("--port", type=int, default=8000, help="HTTP Port")
 
     # install
     install_p = sub.add_parser("install", help="Install persistent OS background daemon")
-    install_p.add_argument("--provider", default=None, help="Default LLM provider")
+    install_p.add_argument("--provider", default="pure-hcir", help="Execution engine identifier")
 
     # uninstall
     sub.add_parser("uninstall", help="Uninstall background daemon service")

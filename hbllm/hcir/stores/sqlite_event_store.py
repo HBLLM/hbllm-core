@@ -257,11 +257,10 @@ class SQLiteEventStore(IEventStore):
                 (self._chain_scheme,),
             )
             self._conn.commit()
-        self._chain_key = (
-            os.environ.get("HBLLM_EVENT_CHAIN_KEY", "").encode()
-            if self._chain_scheme == "hmac-v1"
-            else b""
-        )
+        env_key = os.environ.get("HBLLM_EVENT_CHAIN_KEY", "")
+        if self._chain_scheme == "hmac-v1" and not env_key:
+            raise ValueError("HBLLM_EVENT_CHAIN_KEY is required to open an hmac-v1 event store")
+        self._chain_key = env_key.encode() if self._chain_scheme == "hmac-v1" else b""
 
     def _hash_event(
         self,
@@ -465,18 +464,22 @@ class SQLiteEventStore(IEventStore):
             )
             prev_hash = row_hash
 
-        self._conn.execute("DELETE FROM hcir_events")
-        self._conn.executemany(
-            """
-            INSERT INTO hcir_events
-                (sequence, event_type, author, tenant_id, timestamp,
-                 data_json, content_hash, previous_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rebuilt_rows,
-        )
-        if self._batch_depth == 0:
-            self._conn.commit()
+        try:
+            self._conn.execute("DELETE FROM hcir_events")
+            self._conn.executemany(
+                """
+                INSERT INTO hcir_events
+                    (sequence, event_type, author, tenant_id, timestamp,
+                     data_json, content_hash, previous_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rebuilt_rows,
+            )
+            if self._batch_depth == 0:
+                self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         self._last_hash = prev_hash
         self._event_count = len(rebuilt_rows)
         return len(rows) - len(rebuilt_rows)
@@ -623,11 +626,13 @@ class SQLiteEventStore(IEventStore):
                 json.dumps(data or {}, default=str),
             ),
         )
-        self._conn.commit()
+        if self._batch_depth == 0:
+            self._conn.commit()
 
     def remove_edge_index(self, edge_id: str) -> None:
         self._conn.execute("DELETE FROM hcir_edges_index WHERE edge_id = ?", (edge_id,))
-        self._conn.commit()
+        if self._batch_depth == 0:
+            self._conn.commit()
 
     # ── Integrity verification ───────────────────────────────────────
 
@@ -653,9 +658,9 @@ class SQLiteEventStore(IEventStore):
                 timestamp=row["timestamp"],
             )
             stored = row["content_hash"]
-            if expected != stored and self._chain_scheme == "sha256-v0":
+            if expected != stored and self._chain_scheme == "sha256-v0" and len(stored) >= 16:
                 # Early v0 databases predate the author/tenant/timestamp
-                # envelope and may also store truncated digests.
+                # envelope and may also store truncated digests (>= 16 hex chars).
                 legacy = _compute_event_hash_legacy(
                     row["sequence"],
                     str(row["event_type"]),

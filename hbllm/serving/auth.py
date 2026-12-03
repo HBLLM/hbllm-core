@@ -14,11 +14,62 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import jwt
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
+from hbllm.hcir.kernel.normative import PrincipalContext
+from hbllm.hcir.types import TrustTier
+
 logger = logging.getLogger(__name__)
+
+_ROLE_TRUST_MAP: dict[str, TrustTier] = {
+    "system": TrustTier.SYSTEM,
+    "admin": TrustTier.ADMIN,
+    "owner": TrustTier.ADMIN,
+    "member": TrustTier.MEMBER,
+    "family": TrustTier.MEMBER,
+    "user": TrustTier.MEMBER,
+    "guest": TrustTier.GUEST,
+    "visitor": TrustTier.GUEST,
+    "untrusted": TrustTier.UNTRUSTED,
+    "unknown": TrustTier.UNTRUSTED,
+    "intruder": TrustTier.UNTRUSTED,
+}
+
+
+def _role_to_trust_tier(role: str, raw_tier: Any = None) -> TrustTier:
+    """Resolve a fail-closed ``TrustTier`` from verified JWT role and optional numeric tier."""
+    role_tier = _ROLE_TRUST_MAP.get(str(role or "").strip().lower(), TrustTier.UNTRUSTED)
+    if raw_tier is not None and not isinstance(raw_tier, bool):
+        try:
+            numeric = max(0, min(int(TrustTier.SYSTEM), int(raw_tier)))
+            return TrustTier(numeric)
+        except (TypeError, ValueError):
+            return role_tier
+    return role_tier
+
+
+def extract_principal_context(request: Request) -> PrincipalContext:
+    """Return the verified ``PrincipalContext`` attached to *request*, failing closed."""
+    existing = getattr(getattr(request, "state", None), "principal", None)
+    if isinstance(existing, PrincipalContext):
+        return existing
+    return PrincipalContext(
+        principal_id="anonymous",
+        role_tag="unknown",
+        trust_tier=TrustTier.UNTRUSTED,
+        auth_method="none",
+        auth_confidence=0.0,
+    )
+
+
+def require_authenticated_tenant(request: Request) -> str:
+    """Resolve authenticated tenant_id from request.state or fail closed with 401."""
+    tenant_id = getattr(request.state, "tenant_id", None)
+    if not tenant_id or not isinstance(tenant_id, str):
+        raise HTTPException(status_code=401, detail="Authenticated tenant context required")
+    return tenant_id
 
 
 class JWTAuthMiddleware(BaseHTTPMiddleware):
@@ -71,6 +122,15 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             tenant_id = request.state.tenant_id
             user_id = getattr(request.state, "user_id", "default")
             device_id = getattr(request.state, "device_id", "default")
+            role_tag = str(getattr(request.state, "role", "member") or "member")
+            if not isinstance(getattr(request.state, "principal", None), PrincipalContext):
+                request.state.principal = PrincipalContext(
+                    principal_id=str(user_id),
+                    role_tag=role_tag,
+                    trust_tier=_role_to_trust_tier(role_tag),
+                    auth_method="upstream_middleware",
+                    auth_confidence=0.9,
+                )
             from hbllm.security.tenant_guard import TenantContext
 
             async with TenantContext(tenant_id, user_id=user_id, device_id=device_id):
@@ -94,6 +154,14 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 request.state.tenant_id = tenant_id
                 request.state.user_id = user_id
                 request.state.device_id = device_id
+                request.state.role = "dev_local"
+                request.state.principal = PrincipalContext(
+                    principal_id=user_id,
+                    role_tag="dev_local",
+                    trust_tier=TrustTier.MEMBER,
+                    auth_method="dev_local",
+                    auth_confidence=0.5,
+                )
 
                 async with TenantContext(tenant_id, user_id=user_id, device_id=device_id):
                     return await call_next(request)
@@ -128,10 +196,27 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 )
             tenant_id = payload["tenant_id"]
 
-            # Securely inject the verified identity triplet into the request state
+            # Securely inject the verified identity triplet and PrincipalContext into request.state
             request.state.tenant_id = tenant_id
             request.state.user_id = payload.get("user_id", "default")
             request.state.device_id = payload.get("device_id", "default")
+            role_tag = str(payload.get("role", "member") or "member")
+            request.state.role = role_tag
+            raw_exp = payload.get("exp")
+            expires_at: float | None = None
+            if raw_exp is not None:
+                try:
+                    expires_at = float(raw_exp)
+                except (TypeError, ValueError):
+                    expires_at = None
+            request.state.principal = PrincipalContext(
+                principal_id=str(request.state.user_id),
+                role_tag=role_tag,
+                trust_tier=_role_to_trust_tier(role_tag, payload.get("trust_tier")),
+                auth_method="jwt",
+                auth_confidence=1.0,
+                expires_at=expires_at,
+            )
 
         except jwt.ExpiredSignatureError:
             return JSONResponse(status_code=401, content={"detail": "Token has expired"})

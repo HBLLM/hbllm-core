@@ -52,6 +52,11 @@ HBLLM is a **human-brain-inspired, event-sourced Cognitive OS and homoiconic neu
    - Never add hardcoded English/multilingual verb/keyword lists, regex rule tables, Python-only `SymbolicPredicate` subclasses for domain mechanics, high-level Python "cheat" capabilities behind `Opcode.EXECUTE`, or metadata-only `SkillNode`s lacking executable `bytecode_stream`s.
    - Express linguistic patterns as `ConstructionNode`s, causal rules as probabilistic `CausalPredicate`/`LearnedRuleNode`s, and behaviors as parameterized ISA v2 `InstructionStream`s stored in `TieredWorkspace` and composed via `UNIFY` + `CALL`.
 
+10. **Primary Cognitive Path — Observe, Learn, Compose & Execute (Minimal Role Seeds):**
+    > *"Never write functions or pre-train for every real-world scenario. Observe → Learn bottom-up → Use → Execute."*
+    - **Uniform Bottom-Up Learning:** Every domain (planning, wording/language, reasoning, physical devices) feeds ISA v2 `InstructionStream` traces into the single `LibraryLearner`, folding against pre-learned `SkillNode`s (`Opcode.CALL`) so higher-level skills compose bottom-up from prior knowledge.
+    - **Minimal Seed + Plugin Role Training:** Seed only the minimum knowledge needed to bootstrap learning, and deliver role-specific curricula via `plugins/` rather than core code (e.g., for a washing machine, an everyday user starts with basic button/action affordances and learns *when* to use them from experience; a technician uses a separate plugin training flow to learn fault diagnosis and repair on the exact same core).
+
 ---
 
 ## 2. The Cortical Epistemic Loop (`hbllm.hcir.world`)
@@ -210,7 +215,7 @@ for act_word in ("push", "move", "grab", "pull"):
 
 1. **No Single-Task Solvers or Game Hacks in Core:** Never insert task-specific heuristics or ARC-AGI solvers into `core/hbllm/`.
 2. **No Direct SQLite / DB Queries:** Never call `sqlite3.connect` / `aiosqlite.connect` outside `stores/`, `persistence/`, or `security/`. Route through `HCIRMemoryBackend` / `TieredWorkspace`.
-3. **No External LLM Imports in Core:** Never import `openai`, `anthropic`, `litellm`, `transformers`, `plugins.llm_scaffold`, or `hbllm.serving.provider` inside `hbllm/hcir/**`.
+3. **No External LLM Imports in Core:** Never import `openai`, `anthropic`, `litellm`, `transformers`, or `plugins.llm_scaffold` inside `hbllm/hcir/**` (and `hbllm/serving/` runs strictly Pure-HCIR with zero external LLM providers).
 4. **No Bypassing `ConstitutionalVerifier`:** Never commit unvalidated state or instantiate production `TransactionManager(..., verification_stages=[])`.
 5. **No Monkey-Patching / Band-Aid Fixes:** Always upgrade toward [ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md) and the [Migration Plan](docs/architecture/homoiconic-vm-migration-plan.md).
 6. **No Ad-Hoc Engine Attributes:** Never add `_last_*` or `_feedback_assimilated` fields on `AutonomousEpistemicEngine` or `view.state` (Rule 1.8).
@@ -244,7 +249,7 @@ HBLLM/core/
 │   │   ├── bytecode.py, interpreter.py, stdlib.py, compiler.py, fuzzy.py, nodes.py, graph.py
 │   │   ├── workspace_tiers.py, learning_loop.py, seed/, kernel/, stores/, adapters/, algorithms/
 │   │   ├── skills/                  # Declarative skill ASTs, induction & wake-sleep library learning
-│   │   ├── world/                   # 5-stage CorticalPipeline & 17 subpackages + TransitionKB
+│   │   ├── world/                   # 5-stage CorticalPipeline & subpackages + TransitionKB
 │   │   ├── grounding/               # Symbol Grounding Engine (features, tracking, concepts)
 │   │   ├── language/                # Non-LLM Multilingual Runtime (en/si/ta, Track T4 reading)
 │   │   ├── reasoning/               # UnifiedReasoningRuntime + 16 operators + MathCorpusEngine
@@ -252,13 +257,17 @@ HBLLM/core/
 │   │   ├── snn/                     # LIF, STDP, STP, WTA, oscillations, perception
 │   │   └── capabilities/            # Curiosity, BeliefConflictResolver, sandboxed executors
 │   ├── runtime/bootstrap.py         # Single composition root (build_cognitive_system)
-│   ├── drivers/cognitive_blackbox.py, runtime/, native/, network/, security/
-│   └── serving/                     # FastAPI/MCP server + per-tenant CognitiveSystemRegistry + LargeIOService
+│   ├── drivers/                     # CognitiveBlackbox, knowledge_graph, spatial_planner, hardware drivers
+│   ├── hbpkg/                       # .hbpkg packaging, SKILL.md parser & installer
+│   ├── persistence/                 # persistence service, db_pool, sqlite_profiles, backup
+│   ├── serving/                     # FastAPI/MCP server, CognitiveSystemRegistry, LargeIOService, WorkspaceManager
+│   └── config/, network/, observability/, perception/, plugin/, security/, training/, utils/
 ├── rust/, plugins/, benchmarks/suites/, graphify-out/, tests/
 └── docs/
     ├── adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md
     ├── adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md
     ├── adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
+    ├── adr/0009-epistemic-usage-normative-governance-and-principal-authority.md
     └── architecture/large-scale-io.md, homoiconic-vm-migration-plan.md, fuzzy-cognition-migration-plan.md
 ```
 
@@ -301,4 +310,5 @@ Before completing any task, verify:
 4. [ ] **Homoiconic Skills:** Do learned/induced `SkillNode`s carry parameterized executable `bytecode_stream`s?
 5. [ ] **LLM-Free & Semantic Orthogonality:** Zero LLM/skfuzzy imports, zero `FuzzyNode`, zero `confidence` inside `FuzzyAssertion`, only `priors.md` innate priors?
 6. [ ] **Internal Memory Governance:** No ad-hoc `_last_*` or `view.state` attributes?
-7. [ ] **Verified & Synced:** Relevant `pytest` + architecture tests passed, `AGENTS.md` `< 24 KB`, and `graphify update .` run after `.py` edits?
+7. [ ] **Observe–Learn–Execute & Minimal Seeds:** Are new real-world scenarios or roles handled via minimal seed knowledge + uniform bottom-up learning (or `plugins/`) rather than hardcoded scenario functions?
+8. [ ] **Verified & Synced:** Relevant `pytest` + architecture tests passed, `AGENTS.md` `< 24 KB`, and `graphify update .` run after `.py` edits?

@@ -64,8 +64,11 @@ class DiscoveredOption:
                     cost_estimate=5,
                 )
             )
+        yield_reg = (
+            "$r0" if self.bottleneck is not None else ("$r2" if self.action_sequence else "$r1")
+        )
         instructions.append(
-            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}, cost_estimate=0)
+            Instruction(opcode=Opcode.RETURN, params={"yield": [yield_reg]}, cost_estimate=0)
         )
         stream = InstructionStream(
             author="option_discovery",
@@ -131,6 +134,19 @@ class SymbolicOptionDiscovery:
         )
         self.discovered_options[oid] = opt
         return opt
+
+    def emit_to_library_learner(
+        self,
+        option: DiscoveredOption,
+        learner: Any,
+        *,
+        tenant_id: str | None = None,
+    ) -> None:
+        """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
+        skill_node = option.to_skill_node()
+        if skill_node.bytecode_stream is not None:
+            stream = InstructionStream.model_validate(skill_node.bytecode_stream)
+            learner.record_stream(stream, tenant_id=tenant_id, domain="option_discovery")
 
 
 OptionDiscoveryEngine = SymbolicOptionDiscovery

@@ -273,39 +273,3 @@ def test_registry_tracks_multiple_nodes():
     assert len(open_circuits) == 3
     for n in unhealthy:
         assert n in open_circuits
-
-
-# ── Memory Under Concurrent Access ──────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_episodic_concurrent_writes():
-    """EpisodicMemory handles concurrent writes without corruption."""
-    import tempfile
-    from pathlib import Path
-
-    from hbllm.memory.episodic import EpisodicMemory
-
-    with tempfile.TemporaryDirectory() as tmp:
-        mem = EpisodicMemory(db_path=Path(tmp) / "concurrent.db")
-        await mem.init_db()
-
-        async def writer(session: str, count: int):
-            for i in range(count):
-                await mem.store_turn(session, "user", f"msg_{i}")
-
-        # Use asyncio.wait_for to prevent hang on slow CI runners
-        # where SQLite lock contention can stall indefinitely
-        await asyncio.wait_for(
-            asyncio.gather(
-                writer("s1", 20),
-                writer("s2", 20),
-                writer("s3", 20),
-            ),
-            timeout=30.0,
-        )
-
-        assert await mem.get_turn_count() == 60
-        assert await mem.get_session_count() == 3
-
-        await mem.close()

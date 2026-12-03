@@ -42,6 +42,7 @@ autoscaling:
   targetMemoryUtilizationPercentage: 80
 
 env:
+  HBLLM_ENV: production
   HBLLM_LOG_LEVEL: INFO
   HBLLM_BUS_BACKEND: redis
   HBLLM_SECRET_BACKEND: vault
@@ -52,6 +53,9 @@ secrets:
   secretName: hbllm-production-secrets
   keys:
     - HBLLM_JWT_SECRET
+    - HBLLM_SECRET_KEY
+    - HBLLM_CSRF_SECRET
+    - HBLLM_ADMIN_PASS
     - HBLLM_DATABASE_URL
     - HBLLM_REDIS_URL
     - HBLLM_EXTERNAL_PROVIDER_KEY

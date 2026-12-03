@@ -58,9 +58,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from hbllm.hbpkg.installer import SkillInstaller
 from hbllm.hbpkg.manifest import HBPkgManifest
-from hbllm.skills.installer import SkillInstaller
-from hbllm.skills.parser import SkillParser
+from hbllm.hbpkg.parser import SkillParser
 
 logger = logging.getLogger(__name__)
 

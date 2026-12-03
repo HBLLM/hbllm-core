@@ -2,17 +2,17 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from hbllm_assistant.drivers.telegram_node import TelegramInterfaceNode
 
 from hbllm.network.bus import InProcessBus
 from hbllm.network.messages import Message, MessageType
+from plugins.hbllm_telegram import TelegramInterfaceNode
 
 
 @pytest.mark.asyncio
 async def test_telegram_node_routing_to_bus():
     bus = InProcessBus()
     await bus.start()
-    node = TelegramInterfaceNode(node_id="test_telegram")
+    node = TelegramInterfaceNode(node_id="test_telegram", allowed_chat_ids={123})
     await node.run(bus)
 
     # We subscribe to router.query to verify that incoming telegram messages reach the brain
@@ -40,7 +40,7 @@ async def test_telegram_node_routing_to_bus():
 async def test_telegram_node_routing_from_bus():
     bus = InProcessBus()
     await bus.start()
-    node = TelegramInterfaceNode(node_id="test_telegram")
+    node = TelegramInterfaceNode(node_id="test_telegram", allowed_chat_ids={123})
 
     # We mock out the actual telegram python-bot bot execution
     node.bot_app = MagicMock()

@@ -20,6 +20,7 @@ from hbllm.hcir.kernel.verification import create_default_pipeline
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
 from hbllm.runtime.dialogue_service import DialogueService, _format_capability_result
+from hbllm.runtime.store_wiring import open_runtime_stores
 
 logger = logging.getLogger("hbllm.runtime.bootstrap")
 
@@ -83,6 +84,8 @@ class CognitiveSystemConfig:
     load_core_priors: bool = True
     custom_verification_stages: list[Any] | None = None
     max_events_per_store: int | None = 2000
+    postgres_dsn: str | None = None
+    postgres_connection: Any | None = None
 
 
 @dataclass
@@ -117,19 +120,30 @@ class CognitiveSystem:
         """Attach or update a LexicalOntologyStore across language runtime, parsers, and capability executors."""
         self.dialogue_service.attach_ontology_store(store)
 
-    def _execute_language_turn(self, turn: Any, lang_rt: Any, speaker: str) -> Any:
+    def _execute_language_turn(
+        self,
+        turn: Any,
+        lang_rt: Any,
+        speaker: str,
+        *,
+        principal: Any | None = None,
+    ) -> Any:
         """Delegate post-parse cognitive actions to DialogueService."""
-        return self.dialogue_service.execute_language_turn(turn, lang_rt, speaker)
+        return self.dialogue_service.execute_language_turn(
+            turn, lang_rt, speaker, principal=principal
+        )
 
     def process_dialogue(
         self,
         dialogue: Any,
         speaker_id: str = "user",
         language: str | None = None,
+        *,
+        principal: Any | None = None,
     ) -> Any:
         """Delegate dialogue processing to DialogueService."""
         return self.dialogue_service.process_dialogue(
-            dialogue, speaker_id=speaker_id, language=language
+            dialogue, speaker_id=speaker_id, language=language, principal=principal
         )
 
     def consolidated_skills_count(self) -> int:
@@ -139,9 +153,10 @@ class CognitiveSystem:
     def close(self) -> None:
         """Release OS resources held by this system (idempotent).
 
-        Closes the persistent ``SQLiteEventStore`` and the per-system
-        ``LexicalOntologyStore`` connection.  A fresh system built on the
-        same ``memory_dir`` afterwards reopens cleanly.
+        Closes the persistent event store (SQLite or PostgreSQL), the
+        per-system ``LexicalOntologyStore``, and the span store connection.
+        A fresh system built on the same ``memory_dir`` or DSN afterwards
+        reopens cleanly.
         """
         if self._closed:
             return
@@ -182,23 +197,15 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     cfg = config or CognitiveSystemConfig()
 
     # 1. State hierarchy & storage (Persistent Tier binding defaults to ~/.hbllm/worlds/<world_id>)
-    resolved_mem_dir: Path | None = None
-    if cfg.memory_dir is _DEFAULT_DIR_MARKER:
-        resolved_mem_dir = Path.home() / ".hbllm" / "worlds" / cfg.world_id
-    elif cfg.memory_dir is not None:
-        resolved_mem_dir = Path(cfg.memory_dir)
-
-    persistent_store = None
-    if resolved_mem_dir is not None:
-        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
-
-        resolved_mem_dir.mkdir(parents=True, exist_ok=True)
-        persistent_store = SQLiteEventStore(
-            resolved_mem_dir / "persistent.db",
-            max_events=cfg.max_events_per_store,
-            synchronous_full=True,
-            tenant_id=cfg.tenant_id,
-        )
+    persistent_store, pg_span_store, span_store_db_path = open_runtime_stores(
+        cfg.memory_dir,
+        default_dir_marker=_DEFAULT_DIR_MARKER,
+        world_id=cfg.world_id,
+        tenant_id=cfg.tenant_id,
+        max_events_per_store=cfg.max_events_per_store,
+        postgres_dsn=cfg.postgres_dsn,
+        postgres_connection=cfg.postgres_connection,
+    )
 
     tiered_workspace = TieredWorkspace(
         persistent_store=persistent_store,
@@ -226,9 +233,8 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         verification_pipeline=pipeline,
         tiered_workspace=tiered_workspace,
         commit_authority_registry=authority_registry,
-        span_store_db_path=(
-            resolved_mem_dir / "spans.db" if resolved_mem_dir is not None else None
-        ),
+        span_store=pg_span_store,
+        span_store_db_path=span_store_db_path,
     )
     services.commit_authority_registry = authority_registry
 
@@ -306,6 +312,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         create_default_operator_registry(
             enable_fuzzy_reasoning=cfg.enable_fuzzy_reasoning,
             enable_concept_predictions=cfg.enable_concept_predictions,
+            span_store=getattr(services, "span_store", None),
         )
     )
     neuromod = NeuromodulationEngine()

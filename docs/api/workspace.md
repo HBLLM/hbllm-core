@@ -7,7 +7,7 @@ description: "API reference for WorkspaceManager, session directory structures, 
 
 The **Workspace Management Subsystem** provides filesystem scratchpad isolation, temporary code artifact execution areas, and session workspace lifecycles.
 
-**Package:** `hbllm.workspace`
+**Package:** `hbllm.serving.workspace_manager`
 
 ---
 
@@ -15,8 +15,8 @@ The **Workspace Management Subsystem** provides filesystem scratchpad isolation,
 
 | Class | Module | Role |
 |---|---|---|
-| `WorkspaceManager` | `hbllm.workspace.workspace_manager` | Allocates and isolates tenant and session directories |
-| `WorkspaceSession` | `hbllm.workspace.workspace_manager` | Context manager handling cleanup and artifact preservation |
+| `WorkspaceManager` | `hbllm.serving.workspace_manager` | Allocates and isolates tenant and session directories |
+| `WorkspaceSession` | `hbllm.serving.workspace_manager` | Context manager handling cleanup and artifact preservation |
 
 ---
 
@@ -24,7 +24,7 @@ The **Workspace Management Subsystem** provides filesystem scratchpad isolation,
 
 ```python
 from pathlib import Path
-from hbllm.workspace.workspace_manager import WorkspaceManager
+from hbllm.serving.workspace_manager import WorkspaceManager
 
 manager = WorkspaceManager(base_dir=Path("./workspace"))
 

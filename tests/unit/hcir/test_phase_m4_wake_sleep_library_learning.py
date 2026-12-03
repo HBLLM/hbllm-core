@@ -239,6 +239,7 @@ class TestWakeSleepConsolidationAndCallExecution:
                     implementation_id=f"test_{cap_name}",
                     executor=_TrackMotorExecutor(cap_name),
                     priority=100,
+                    tags=["safe", "internal"],
                 )
             )
         interp = HCIRInterpreter(system.workspace, services=system.services)

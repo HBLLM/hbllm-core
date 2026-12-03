@@ -356,6 +356,8 @@ from hbllm.hcir.stores.hybrid_span_index import (
     SpanSearchHit,
 )
 from hbllm.hcir.stores.json_graph_store import JsonFileGraphStore
+from hbllm.hcir.stores.postgres_event_store import PostgresEventStore
+from hbllm.hcir.stores.postgres_span_store import PostgresSpanStore
 from hbllm.hcir.stores.span_store import (
     DocumentManifest,
     InMemorySpanStore,
@@ -382,6 +384,8 @@ __all__ = [
     "InMemoryGraphStore",
     "InMemorySpanStore",
     "JsonFileGraphStore",
+    "PostgresEventStore",
+    "PostgresSpanStore",
     "PythonHybridSpanIndex",
     "SQLiteSpanStore",
     "SpanSearchHit",

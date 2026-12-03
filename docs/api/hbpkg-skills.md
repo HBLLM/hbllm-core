@@ -5,9 +5,9 @@ description: "API reference for PackageBuilder, PackageManifest, SkillInstaller,
 
 # Packages & Skills API
 
-The **Packages and Skills Subsystem** defines APIs for declarative neuro-symbolic skills (`hbllm.hcir.skills`) alongside `.hbpkg` package compilation, signing, and installation (`hbllm.hbpkg`, `hbllm.skills`).
+The **Packages and Skills Subsystem** defines APIs for declarative neuro-symbolic skills (`hbllm.hcir.skills`) alongside `.hbpkg` package compilation, signing, and installation (`hbllm.hbpkg`).
 
-**Packages:** `hbllm.hcir.skills`, `hbllm.hbpkg`, `hbllm.skills`
+**Packages:** `hbllm.hcir.skills`, `hbllm.hbpkg`
 
 ---
 
@@ -21,8 +21,8 @@ The **Packages and Skills Subsystem** defines APIs for declarative neuro-symboli
 | `HCIRSkillStore` | `hbllm.hcir.skills.skill_store` | Persistent lookup and invocation index for HCIR skill bytecode streams |
 | `HBPkgManifest` | `hbllm.hbpkg.manifest` | Dataclass representing `manifest.json` metadata, permissions & lifecycle hooks |
 | `Packager` | `hbllm.hbpkg.packager` | Compiles, verifies, and installs `.hbpkg` archives |
-| `SkillParser` | `hbllm.skills.parser` | Parses YAML frontmatter and markdown instructions from `SKILL.md` |
-| `SkillInstaller` | `hbllm.skills.installer` | Manages local package installation and version upgrades |
+| `SkillParser` | `hbllm.hbpkg.parser` | Parses YAML frontmatter and markdown instructions from `SKILL.md` |
+| `SkillInstaller` | `hbllm.hbpkg.installer` | Manages local package installation and version upgrades |
 
 ---
 
@@ -73,8 +73,8 @@ print(manifest.name, manifest.version)
 
 ```python
 import asyncio
-from hbllm.skills.installer import SkillInstaller
-from hbllm.skills.parser import SkillParser
+from hbllm.hbpkg.installer import SkillInstaller
+from hbllm.hbpkg.parser import SkillParser
 
 # Parse a markdown skill
 parser = SkillParser()

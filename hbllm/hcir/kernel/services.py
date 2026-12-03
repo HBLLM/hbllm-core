@@ -442,6 +442,20 @@ class KernelServices:
             )
 
         from hbllm.hcir.language.ontology_store import DEFAULT_ONTOLOGY_DB, LexicalOntologyStore
+        from hbllm.hcir.memory.hierarchical_index import HierarchicalCorpusIndex
+        from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+        from hbllm.hcir.stores.span_store import InMemorySpanStore, SQLiteSpanStore
+
+        if span_store is None:
+            span_store = (
+                SQLiteSpanStore(span_store_db_path)
+                if span_store_db_path is not None
+                else InMemorySpanStore()
+            )
+        if hybrid_span_index is None:
+            hybrid_span_index = HybridSpanIndex(use_native=True)
+        if hierarchical_corpus_index is None:
+            hierarchical_corpus_index = HierarchicalCorpusIndex(use_native_graph=True)
 
         ont_store = (
             LexicalOntologyStore(DEFAULT_ONTOLOGY_DB) if DEFAULT_ONTOLOGY_DB.exists() else None
@@ -453,6 +467,8 @@ class KernelServices:
                     default_capability=m_cap,
                     tiered_workspace=tiered_workspace,
                     ontology_store=ont_store,
+                    span_store=span_store,
+                    hybrid_span_index=hybrid_span_index,
                 ),
                 desc=f"Kernel-governed HCIR-native {m_cap} capability",
                 tags=["safe", "internal", "memory"],
@@ -500,20 +516,6 @@ class KernelServices:
                 desc=f"Kernel-governed multi-agent orchestration {a_cap} capability",
                 tags=["safe", "internal", "multi_agent"],
             )
-        from hbllm.hcir.memory.hierarchical_index import HierarchicalCorpusIndex
-        from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
-        from hbllm.hcir.stores.span_store import InMemorySpanStore, SQLiteSpanStore
-
-        if span_store is None:
-            span_store = (
-                SQLiteSpanStore(span_store_db_path)
-                if span_store_db_path is not None
-                else InMemorySpanStore()
-            )
-        if hybrid_span_index is None:
-            hybrid_span_index = HybridSpanIndex(use_native=True)
-        if hierarchical_corpus_index is None:
-            hierarchical_corpus_index = HierarchicalCorpusIndex(use_native_graph=True)
 
         for sys_cap, sys_exec in [
             *[

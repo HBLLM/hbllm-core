@@ -8,7 +8,6 @@ from hbllm.perception.providers.audio_types import SpeechResult, TemporalSpan
 from hbllm.perception.providers.types import VisualEmbedding
 from hbllm.runtime.adapters.action.system_adapter import SystemActionAdapter
 from hbllm.runtime.adapters.action.tts_adapter import TTSActionAdapter
-from hbllm.runtime.adapters.cognition.llm_adapter import LLMCognitionAdapter
 from hbllm.runtime.adapters.cognition.symbolic_adapter import SymbolicCognitionAdapter
 from hbllm.runtime.adapters.perception.audio_event_adapter import AudioEventPerceptionAdapter
 from hbllm.runtime.adapters.perception.sensor_adapter import TelemetrySensorAdapter
@@ -16,7 +15,6 @@ from hbllm.runtime.adapters.perception.speech_adapter import SpeechPerceptionAda
 from hbllm.runtime.adapters.perception.vision_adapter import VisionPerceptionAdapter
 from hbllm.runtime.providers.action import ActionIntent
 from hbllm.runtime.providers.cognition import CognitionRequest
-from hbllm.serving.provider import LLMProvider, LLMResponse
 
 
 class StubSiglipProvider:
@@ -48,23 +46,6 @@ class StubMoonshineProvider:
             confidence=0.96,
             temporal=TemporalSpan(start_time=100.0, end_time=102.0, duration=2.0),
         )
-
-
-class StubLLMProvider(LLMProvider):
-    @property
-    def name(self) -> str:
-        return "mock-qwen-3b"
-
-    async def generate(self, messages: list[dict[str, str]], **kwargs: object) -> LLMResponse:
-        return LLMResponse(
-            content="Plan: 1. Confirm lamp location. 2. Send power toggle intent.",
-            model="mock-qwen-3b",
-            usage={"total_tokens": 85},
-        )
-
-    async def stream(self, messages: list[dict[str, str]], **kwargs: object):
-        yield "Plan: "
-        yield "1. Confirm lamp location."
 
 
 @pytest.mark.asyncio
@@ -117,30 +98,6 @@ async def test_telemetry_sensor_adapter() -> None:
     readings = await adapter.observe()
     assert len(readings) >= 1
     assert any("system_os" in r["predicate"] for r in readings)
-
-    await adapter.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_llm_cognition_adapter() -> None:
-    stub_llm = StubLLMProvider()
-    adapter = LLMCognitionAdapter(underlying_provider=stub_llm)
-    await adapter.initialize()
-
-    assert adapter.capability.provider_type == "cognition"
-
-    req = CognitionRequest(
-        intent="plan_device_action",
-        cognitive_state_summary={"device": "lamp", "state": "off"},
-        goals=["toggle_lamp"],
-        constraints=["safety_check"],
-    )
-
-    thought = await adapter.reason(req)
-    assert thought.confidence >= 0.8
-    assert "Plan:" in thought.conclusion
-    assert thought.tokens_used == 85
-    assert len(thought.reasoning_trace) > 0
 
     await adapter.shutdown()
 

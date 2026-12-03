@@ -279,12 +279,20 @@ class SynapseGateway:
             return False
 
     async def _handle_revocation_event(self, message: Message) -> None:
-        """Disconnect and drop queues for a revoked node."""
+        """Disconnect and drop queues for a revoked node (tenant-scoped)."""
         revoked_node_id = message.payload.get("revoked_node_id")
         if not revoked_node_id:
             return
+        msg_tenant = getattr(message, "tenant_id", None)
+        if not msg_tenant:
+            logger.warning(
+                "SynapseGateway ignored revocation without tenant_id for %s", revoked_node_id
+            )
+            return
 
-        keys_to_disconnect = [k for k in self.active_connections if k[2] == revoked_node_id]
+        keys_to_disconnect = [
+            k for k in self.active_connections if k[0] == msg_tenant and k[2] == revoked_node_id
+        ]
 
         for key in keys_to_disconnect:
             ws = self.active_connections[key]
@@ -460,9 +468,19 @@ class SynapseGateway:
                     await self.bus.publish("edge.tool_result", tool_msg)
 
             elif msg_type in {"bridge_message", "instruction", "task_assignment", "command"}:
-                # High-level instruction/assignment from an edge HBLLM instance
+                # High-level instruction/assignment from an edge HBLLM instance (topic-allowlisted)
                 if self.bus:
-                    target_topic = data.get("topic", "edge.inbound")
+                    target_topic = str(data.get("topic", "edge.inbound") or "edge.inbound")
+                    _ALLOWED_EDGE_TOPICS = {"edge.inbound", "edge.tool_result", "router.query"}
+                    if not (
+                        target_topic in _ALLOWED_EDGE_TOPICS or target_topic.startswith("edge.")
+                    ):
+                        logger.warning(
+                            "SynapseGateway blocked disallowed edge topic %r from device %s",
+                            target_topic,
+                            device_id,
+                        )
+                        return
                     bridged_msg = Message(
                         type=data.get("msg_type", MessageType.INSTRUCTION),
                         source_node_id=f"edge_{device_id}",

@@ -92,6 +92,32 @@ _SKIP_SUBJECTS = frozenset(
     "whose i me him her us them and or but with from for to at by about more some many such "
     "each every all both either neither very also then thus".split()
 )
+_CONTRACTION_FRAGMENTS = frozenset({"ve", "re", "ll", "d", "m", "t", "s"})
+_NOISY_CONCEPT_TERMS = frozenset(
+    "the a an one only only_one able other another none nothing something anything "
+    "everything someone anyone everyone no_one this_one that_one each_other".split()
+)
+
+
+def _is_valid_concept_term(term: str) -> bool:
+    """Reject pronouns, bare determiners, contraction fragments, and noisy stubs."""
+    if (
+        not term
+        or len(term) < 2
+        or term.isdigit()
+        or _TRAILING_DIGITS_RE.search(term)
+        or term in _SKIP_SUBJECTS
+        or term in _NOISY_CONCEPT_TERMS
+    ):
+        return False
+    tokens = [t for t in term.split("_") if t]
+    if not tokens:
+        return False
+    if any(t in _CONTRACTION_FRAGMENTS for t in tokens):
+        return False
+    if all(t in (_SKIP_SUBJECTS | _NOISY_CONCEPT_TERMS) for t in tokens):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -230,7 +256,37 @@ def _split_sentences_safe(text: str) -> list[str]:
 
 
 _CORE_PARSER_SINGLETON: Any | None = None
+_CORE_MORPH_SINGLETON: Any | None = None
 _PARSER_CACHE: dict[tuple[str, int], Any] = {}
+
+
+def _get_english_morphology() -> Any:
+    global _CORE_MORPH_SINGLETON
+    if _CORE_MORPH_SINGLETON is None:
+        from hbllm.hcir.language.english.morphology import EnglishMorphology
+
+        _CORE_MORPH_SINGLETON = EnglishMorphology()
+    return _CORE_MORPH_SINGLETON
+
+
+def _is_pure_modifier_object(obj: str, ontology_store: Any | None = None) -> bool:
+    """Return True when single-word English object is purely an adjective/adverb (not a noun)."""
+    clean = obj.strip().lower()
+    if not clean or "_" in clean or " " in clean or not clean.isalpha():
+        return False
+    mt = _get_english_morphology().analyze(clean, _allow_fuzzy=False)
+    pos = str(getattr(mt.pos, "value", mt.pos))
+    alt_vals = {p.strip() for p in str(mt.features.get("alt_pos", "")).split(",") if p.strip()}
+    if pos in ("adj", "adv") and "noun" not in alt_vals:
+        return True
+    if ontology_store is not None:
+        entries = ontology_store.lookup(clean, language="en")
+        if entries:
+            pos_tags = {str(getattr(e, "pos", "")).lower() for e in entries}
+            mod_tags = {"a", "s", "adj", "adjective", "r", "adv", "adverb"}
+            if (pos_tags & mod_tags) and not (pos_tags & {"n", "noun"}):
+                return True
+    return False
 
 
 def _detect_script_language(text: str) -> str:
@@ -459,17 +515,12 @@ def extract_propositions_from_text(
         subj = _clean_term(subj_raw)
         obj = _clean_term(obj_raw)
         if (
-            not subj
-            or not obj
+            not _is_valid_concept_term(subj)
+            or not _is_valid_concept_term(obj)
             or subj == obj
-            or subj in _SKIP_SUBJECTS
-            or obj in _SKIP_SUBJECTS
-            or subj.isdigit()
-            or obj.isdigit()
-            or _TRAILING_DIGITS_RE.search(subj)
-            or _TRAILING_DIGITS_RE.search(obj)
-            or len(subj) < 2
-            or len(obj) < 2
+            or not rel
+            or len(rel) < 2
+            or rel in _CONTRACTION_FRAGMENTS
         ):
             return False
         final_rel = rel if polarity or rel.startswith("not_") else f"not_{rel}"
@@ -546,9 +597,15 @@ def extract_propositions_from_text(
                 obj = _extract_head_from_np(pat_raw) or _extract_object_label(pat_ref)
                 adj_mods = _extract_np_modifiers(pat_raw)
             if obj and obj not in _GARBAGE_OBJ:
+                rel_out = (
+                    "has_property"
+                    if not is_non_english
+                    and _is_pure_modifier_object(obj, ontology_store=ontology_store)
+                    else "is_a"
+                )
                 if _add(
                     subj,
-                    "is_a",
+                    rel_out,
                     obj,
                     orig_sent,
                     polarity=polarity,
@@ -967,6 +1024,7 @@ def commit_propositions(
     batch_size: int = 100,
     link_temporal_events: bool = True,
     strict: bool = False,
+    epistemic_modality: Any | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
 
@@ -974,6 +1032,20 @@ def commit_propositions(
     When ``strict`` is True a rejected or raising batch raises
     ``HCIRPersistenceError`` instead of being silently skipped.
     """
+    from hbllm.hcir.types import EpistemicModality
+
+    if epistemic_modality is not None:
+        mod_val = (
+            epistemic_modality
+            if isinstance(epistemic_modality, EpistemicModality)
+            else EpistemicModality(str(epistemic_modality))
+        )
+        if mod_val in (
+            EpistemicModality.FICTIONAL,
+            EpistemicModality.EXTERNAL_DATA,
+            EpistemicModality.HYPOTHETICAL,
+        ):
+            return (0, 0, 0)
     target_ws = (
         getattr(workspace, "persistent", None)
         if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")
@@ -1421,9 +1493,24 @@ def commit_procedural_definitions(
     author: str = "t4_reading_curriculum",
     source_label: str = "reading",
     tenant_id: str | None = None,
+    epistemic_modality: Any | None = None,
 ) -> int:
     """Extract and transactionally commit procedural definitions as `SkillNode` + `ConstructionNode`."""
+    from hbllm.hcir.types import EpistemicModality
     from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    if epistemic_modality is not None:
+        mod_val = (
+            epistemic_modality
+            if isinstance(epistemic_modality, EpistemicModality)
+            else EpistemicModality(str(epistemic_modality))
+        )
+        if mod_val in (
+            EpistemicModality.FICTIONAL,
+            EpistemicModality.EXTERNAL_DATA,
+            EpistemicModality.HYPOTHETICAL,
+        ):
+            return 0
 
     defs = extract_procedural_definitions(raw_text, source_file=source_label)
     if not defs:
@@ -1639,6 +1726,7 @@ class ReadingCurriculumIngestor:
         batch_size: int = 100,
         resume_hashes: set[str] | None = None,
         audit_contradictions: bool = True,
+        epistemic_modality: Any | None = None,
     ) -> ReadingCurriculumStats:
         """Stream persisted spans out-of-core (resumably) into HCIR without loading full corpora."""
         t0 = time.perf_counter()
@@ -1666,6 +1754,7 @@ class ReadingCurriculumIngestor:
                 author="t4_reading_curriculum",
                 batch_size=batch_size,
                 link_temporal_events=True,
+                epistemic_modality=epistemic_modality,
             )
             stats.nodes_committed += nc
             stats.edges_committed += ec
@@ -1718,11 +1807,36 @@ class ReadingCurriculumIngestor:
                     grant=grant,
                     author="t4_reading_curriculum",
                     source_label=source_tag,
+                    epistemic_modality=epistemic_modality,
                 )
                 if resume_hashes is not None:
                     resume_hashes.add(sp.content_hash)
 
         _flush_batch()
+
+        if sample_props:
+            try:
+                from hbllm.hcir.language.synthesis_evolution import LanguageSynthesisLearner
+                from hbllm.hcir.types import EpistemicModality
+
+                synth_mod = (
+                    epistemic_modality
+                    if isinstance(epistemic_modality, EpistemicModality)
+                    else (
+                        EpistemicModality(str(epistemic_modality))
+                        if epistemic_modality is not None
+                        else EpistemicModality.FACTUAL
+                    )
+                )
+                LanguageSynthesisLearner().mine_and_evolve(
+                    target_ws,
+                    sample_props[:500],
+                    grant=grant,
+                    tenant_id=tenant_id,
+                    epistemic_modality=synth_mod,
+                )
+            except Exception as exc:
+                logger.debug("Language synthesis evolution pass skipped: %s", exc)
 
         if audit_contradictions and hasattr(target_ws, "graph"):
             from hbllm.hcir.reasoning.operators.base import (

@@ -37,7 +37,7 @@ from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 import hbllm.hcir.algorithms as algorithms
 from hbllm.hcir.nodes import *
@@ -121,6 +121,8 @@ class HCIREdge(BaseModel):
     Constraint C1, Resource R1, and Capability Cap1" as a single
     relationship.
     """
+
+    model_config = ConfigDict(frozen=True)
 
     id: str = Field(default_factory=lambda: _new_id("e"))
     edge_type: HCIREdgeType

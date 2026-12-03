@@ -1,3 +1,3 @@
-"""HBLLM — Self-Expanding Modular LLM."""
+"""HBLLM — Pure-HCIR Homoiconic Cognitive OS."""
 
-__version__ = "1.0.0"
+__version__ = "0.1.0"

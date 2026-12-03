@@ -1,13 +1,13 @@
 ---
 title: "API Reference — Observability & Telemetry"
-description: "API reference for CognitiveTimeline, DecisionReplayEngine, ReplayDebugger, TracingMiddleware, and OpenTelemetry tracing helpers."
+description: "API reference for KernelTelemetry, ReplayDebugger, CognitiveTelemetry, MetricsCollector, TracingMiddleware, and OpenTelemetry tracing helpers."
 ---
 
 # Observability & Telemetry API
 
-The **Observability Subsystem** provides microsecond latency tracking, causal event replay, distributed tracing, and Prometheus metrics export.
+The **Observability Subsystem** provides microsecond latency tracking, deterministic instruction replay, distributed tracing, and Prometheus metrics export.
 
-**Packages:** `hbllm.telemetry`, `hbllm.observability`, `hbllm.hcir.replay_debugger`
+**Packages:** `hbllm.observability`, `hbllm.hcir.kernel.telemetry`, `hbllm.hcir.replay_debugger`, `hbllm.network.metrics`
 
 ---
 
@@ -15,53 +15,30 @@ The **Observability Subsystem** provides microsecond latency tracking, causal ev
 
 | Class / Function | Module | Role |
 |---|---|---|
-| `CognitiveTimeline` / `TimelineEntry` | `hbllm.telemetry.timeline` | Ring buffer recording chronological cognitive events & provenance |
-| `DecisionReplayEngine` / `DecisionRecord` | `hbllm.telemetry.replay` | Records and queries full decision context windows |
+| `KernelTelemetry` | `hbllm.hcir.kernel.telemetry` | Kernel verification, transaction latency, and tier-health metrics |
 | `ReplayDebugger` | `hbllm.hcir.replay_debugger` | Step-by-step deterministic replay over HCIR `InstructionStream`s with breakpoints |
+| `MetricsCollector` | `hbllm.network.metrics` | Prometheus-compatible pipeline, latency, and SNN spike/potential ring buffers |
 | `init_tracing` / `get_tracer` / `trace_span` | `hbllm.observability.tracing` | OpenTelemetry-compatible distributed trace span helpers |
 | `TracingMiddleware` | `hbllm.observability.middleware` | HTTP request telemetry and trace instrumentation |
 
 ---
 
-## `CognitiveTimeline`
-
-**Module:** `hbllm.telemetry.timeline.CognitiveTimeline`
+## `KernelTelemetry` & `ReplayDebugger`
 
 ```python
-from hbllm.telemetry.timeline import CognitiveTimeline, TimelineEntry
-
-timeline = CognitiveTimeline(max_entries=10_000)
-
-# Record an event with causal provenance
-entry: TimelineEntry = timeline.record(
-    subsystem="epistemic_revision",
-    event_name="belief_updated",
-    data={"belief_id": "b-12"},
-)
-
-# Query recent entries
-events = timeline.query(last_n=50)
-print(f"Recorded events: {len(events)}")
+from hbllm.hcir.kernel.telemetry import KernelTelemetry
+from hbllm.hcir.replay_debugger import ReplayDebugger
 ```
 
 ---
 
-## `DecisionReplayEngine` & `ReplayDebugger`
-
-**Modules:** `hbllm.telemetry.replay.DecisionReplayEngine`, `hbllm.hcir.replay_debugger.ReplayDebugger`
+## `MetricsCollector` (`hbllm.network.metrics`)
 
 ```python
-from hbllm.telemetry.replay import DecisionRecord, DecisionReplayEngine
+from hbllm.network.metrics import MetricsCollector
 
-engine = DecisionReplayEngine()
-engine.record(
-    DecisionRecord(
-        decision_type="plan_selection",
-        selected_capabilities=["motor.navigate"],
-        execution_result={"success": True},
-    )
-)
-records = engine.get_replay_window(start_time=0.0, end_time=1e12)
+collector = MetricsCollector.get_instance()
+collector.record_snn_potential("neuron_0", 0.42)
 ```
 
 ---

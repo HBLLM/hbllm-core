@@ -15,3 +15,7 @@ Before writing any code, classify what you are building:
 4. **No Python-Only Domain Predicate Subclasses:** Do not add new procedural `SymbolicPredicate` subclasses in `declarative.py` for domain checks; compose serializable `GraphPattern` / `SymbolicExpr` ASTs over `math.*` ALUs.
 5. **No Direct State or Engine Attribute Mutations:** Propose `TransactionOperation`s / `StageResult.operations` over `FrozenGraphView`; never write `view.state.<attr> = ...` or `engine._last_*`.
 
+## 3. Uniform Bottom-Up Learning (Domain-Agnostic Acquisition)
+- **One Learner for All Domains:** Never duplicate separate learning loops for planning, language wording/synthesis, reasoning, or device operation/diagnostics. Encode recurring experiences uniformly as ISA v2 `InstructionStream`s and feed them into the single `LibraryLearner` (`hbllm/hcir/skills/library_learner.py`).
+- **Build on Pre-Learned Knowledge:** During consolidation, always fold incoming traces against active pre-learned `SkillNode`s (`Opcode.CALL`) before running Plotkin LGG anti-unification + MDL promotion so higher-level skills compose bottom-up from lower-level skills regardless of domain.
+

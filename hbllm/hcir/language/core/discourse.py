@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from hbllm.hcir.language.english.normalizer import CLOSED_CLASS_VOCAB, COMMAND_VERB_VOCAB
@@ -27,29 +28,36 @@ _FILE_OR_DECIMAL_RE = re.compile(
 )
 _ABBREV_RE = re.compile(r"\b(?:e\.g\.|i\.e\.|etc\.|vs\.|dr\.|mr\.|mrs\.|ms\.|prof\.)", flags=re.I)
 
-_CLAUSE_STARTERS: frozenset[str] = COMMAND_VERB_VOCAB | frozenset(
-    {
-        "what",
-        "where",
-        "why",
-        "how",
-        "who",
-        "when",
-        "which",
-        "is",
-        "are",
-        "was",
-        "were",
-        "do",
-        "does",
-        "did",
-        "can",
-        "could",
-        "would",
-        "will",
-        "there",
-    }
-)
+_DEFAULT_SEQ_CONNECTOR_RE = r"\s*,?\s*\b(?:and\s+then|after\s+that|then)\b\s*,?\s*"
+
+
+@lru_cache(maxsize=1)
+def _lexical_rules() -> dict[str, Any]:
+    from hbllm.hcir.seed.loader import load_constructions_spec
+
+    return dict(load_constructions_spec("en").get("lexical_rules") or {})
+
+
+@lru_cache(maxsize=1)
+def _clause_starters() -> frozenset[str]:
+    rules = _lexical_rules()
+    q_starters = frozenset(str(w).lower() for w in (rules.get("question_starters") or ()))
+    extra = frozenset(str(w).lower() for w in (rules.get("clause_starters_extra") or ()))
+    return COMMAND_VERB_VOCAB | q_starters | extra
+
+
+@lru_cache(maxsize=1)
+def _single_turn_verbs() -> frozenset[str]:
+    rules = _lexical_rules()
+    verb_map = rules.get("verb_capability_map") or {}
+    return frozenset(str(v).lower() for v, cap in verb_map.items() if str(cap).startswith("math."))
+
+
+@lru_cache(maxsize=1)
+def _sequential_connector_re() -> re.Pattern[str]:
+    rules = _lexical_rules()
+    raw_pat = str(rules.get("sequential_connector_regex") or _DEFAULT_SEQ_CONNECTOR_RE)
+    return re.compile(raw_pat, flags=re.IGNORECASE)
 
 
 @dataclass
@@ -106,15 +114,7 @@ class DiscourseSegmenter:
 
         # Preserve single-turn math/discovery commands containing `;`-separated equations
         first_word = re.sub(r"[^a-zA-Z]", "", raw.split()[0]).lower() if raw.split() else ""
-        if first_word in (
-            "discover",
-            "prove",
-            "derive",
-            "calculate",
-            "compute",
-            "solve",
-            "simplify",
-        ):
+        if first_word in _single_turn_verbs():
             return [_restore(protected).strip()]
 
         # First split on newlines and semicolons
@@ -129,20 +129,18 @@ class DiscourseSegmenter:
                 if s:
                     primary_chunks.append(s)
 
-        # Next split sequential instruction connectors ('and then', 'after that', 'then')
+        # Next split sequential instruction connectors declared in language seed rules
         sequential_chunks: list[str] = []
+        seq_re = _sequential_connector_re()
         for chunk in primary_chunks:
-            parts = re.split(
-                r"\s*,?\s*\b(?:and\s+then|after\s+that|then)\b\s*,?\s*",
-                chunk,
-                flags=re.IGNORECASE,
-            )
+            parts = seq_re.split(chunk)
             if len(parts) > 1 and all(len(p.strip().split()) >= 2 for p in parts):
                 sequential_chunks.extend(p.strip() for p in parts if p.strip())
             else:
                 sequential_chunks.append(chunk)
 
         # Finally split clause-level 'and' ONLY when RHS starts a new action/query clause
+        clause_starters = _clause_starters()
         final_segments: list[str] = []
         for chunk in sequential_chunks:
             and_parts = re.split(r"\s*,?\s*\band\b\s+", chunk, flags=re.IGNORECASE)
@@ -159,7 +157,7 @@ class DiscourseSegmenter:
                         len(merged[-1].split()) >= 2
                         and len(rhs_words) >= 2
                         and (
-                            first_tok in _CLAUSE_STARTERS
+                            first_tok in clause_starters
                             or (
                                 first_tok in CLOSED_CLASS_VOCAB
                                 and len(rhs_words) >= 4

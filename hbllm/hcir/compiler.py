@@ -178,12 +178,24 @@ class HCIRCompiler:
         )
 
     def _collect_skill_nodes(self) -> list[SkillNode]:
-        seen = {
-            n.id: n
-            for ws in self._workspaces()
-            for n in ws.graph.nodes_by_type(HCIRNodeType.SKILL)
-            if isinstance(n, SkillNode)
-        }
+        seen: dict[str, SkillNode] = {}
+        for ws in self._workspaces():
+            for n in ws.graph.nodes_by_type(HCIRNodeType.SKILL):
+                if not isinstance(n, SkillNode):
+                    continue
+                if self._tenant_id:
+                    scope = getattr(n, "scope", None)
+                    node_tenant = getattr(scope, "tenant_id", None) if scope is not None else None
+                    sec = getattr(scope, "security_level", None) if scope is not None else None
+                    is_sys = str(getattr(sec, "value", sec) or "").lower() == "system"
+                    if not is_sys and node_tenant not in (
+                        None,
+                        self._tenant_id,
+                        "default",
+                        "system",
+                    ):
+                        continue
+                seen.setdefault(n.id, n)
         return list(seen.values())
 
     def _commit(self, ops: list[TransactionOperation], *, author: str = "compiler") -> None:
@@ -382,7 +394,17 @@ class HCIRCompiler:
 
             if defs := extract_procedural_definitions(defn_text, source_file="memory_recall"):
                 ops.extend(compile_procedural_definitions_to_ops(defs, tenant_id=self._tenant_id))
-                matched_skill = SkillNode.model_validate(ops[0].node_data)
+                skill_op = next(
+                    (
+                        op
+                        for op in ops
+                        if isinstance(op.node_data, Mapping)
+                        and op.node_data.get("node_type") == "skill"
+                    ),
+                    None,
+                )
+                if skill_op is not None:
+                    matched_skill = SkillNode.model_validate(skill_op.node_data)
 
         if matched_skill is not None:
             existing = next(

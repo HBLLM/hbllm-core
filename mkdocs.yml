@@ -129,6 +129,7 @@ nav:
       - ADR 006 (Fuzzy Symbolic Cognition): adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md
       - ADR 007 (Canonical .hcir Format): adr/0007-canonical-hcir-textual-representation.md
       - ADR 008 (Large-Scale Out-of-Core I/O): adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
+      - ADR 009 (Epistemic Usage, Normative Laws & Principal Authority): adr/0009-epistemic-usage-normative-governance-and-principal-authority.md
       - HCIR Cognitive OS Kernel: architecture/hcir-kernel-os.md
       - Large-Scale Out-of-Core I/O: architecture/large-scale-io.md
       - Canonical .hcir Format Spec: architecture/hcir-canonical-format.md

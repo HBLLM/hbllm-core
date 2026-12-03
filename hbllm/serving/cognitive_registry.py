@@ -62,6 +62,7 @@ class CognitiveSystemRegistry:
         max_tenants: int = 64,
         enable_grounding: bool = True,
         max_sessions: int = 1024,
+        postgres_dsn: str | None | object = _UNSET,
     ) -> None:
         self._lock = threading.RLock()
         self._systems: OrderedDict[str, _TenantRuntime] = OrderedDict()
@@ -87,6 +88,16 @@ class CognitiveSystemRegistry:
         else:
             self._base_dir = Path(str(base_memory_dir)).resolve()
 
+        if postgres_dsn is _UNSET:
+            env_dsn = os.environ.get("HBLLM_DATABASE_URL", "").strip()
+            self._postgres_dsn: str | None = (
+                env_dsn if env_dsn.startswith(("postgres://", "postgresql://")) else None
+            )
+        elif isinstance(postgres_dsn, str) and postgres_dsn.strip():
+            self._postgres_dsn = postgres_dsn.strip()
+        else:
+            self._postgres_dsn = None
+
     def _build(self, tenant_id: str, previous: Future[None] | None) -> Any:
         from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
@@ -101,6 +112,7 @@ class CognitiveSystemRegistry:
                 enable_logging=False,
                 enable_grounding=self._enable_grounding,
                 enable_brain_llm=False,
+                postgres_dsn=self._postgres_dsn,
             )
         )
 
@@ -213,11 +225,15 @@ class CognitiveSystemRegistry:
         *,
         session_id: str = "default_session",
         speaker_id: str = "human",
+        principal: Any | None = None,
     ) -> Any:
         """Execute a synchronous HCIR dialogue turn on the tenant's owner thread."""
         result = await asyncio.wrap_future(
             self._submit(
-                tenant_id, lambda system: system.process_dialogue(text, speaker_id=speaker_id)
+                tenant_id,
+                lambda system: system.process_dialogue(
+                    text, speaker_id=speaker_id, principal=principal
+                ),
             )
         )
         if bool(getattr(result, "is_success", False)):
@@ -234,7 +250,7 @@ class CognitiveSystemRegistry:
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute a governed kernel capability on the tenant's dedicated owner thread."""
-        payload = {"capability": capability, "tenant_id": tenant_id, **(params or {})}
+        payload = {**(params or {}), "capability": capability, "tenant_id": tenant_id}
 
         def _run(system: Any) -> dict[str, Any]:
             return asyncio.run(

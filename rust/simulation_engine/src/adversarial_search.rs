@@ -127,9 +127,21 @@ fn compute_rules_signature(
             | (((sp.sdc as i64) & 0xff) as u64) << 40
             | (((sp.max_s as i64) & 0xff) as u64) << 48
             | ((sp.req_clear as u64) << 56);
-        x ^= (sp.rej_steps.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        x ^= (sp.rej_exact.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= (((sp.ufdr as i64) & 0xffff) as u64) | ((((sp.udc as i64) & 0xffff) as u64) << 16);
         h = splitmix64(h ^ x);
+        for &v in &sp.rej_steps {
+            h = splitmix64(h ^ (v as u64));
+        }
+        for &v in &sp.acc_ranks {
+            h = splitmix64(h ^ 0x1111_0000_0000_0000u64 ^ (v as u64));
+        }
+        for &v in &sp.rej_ranks {
+            h = splitmix64(h ^ 0x2222_0000_0000_0000u64 ^ (v as u64));
+        }
+        for &(a, b, flg, c) in &sp.rej_exact {
+            let ex = (a as u64) ^ ((b as u64) << 16) ^ ((flg as u64) << 32) ^ ((c as u64) << 40);
+            h = splitmix64(h ^ ex);
+        }
     }
     h
 }
@@ -244,7 +256,7 @@ impl SearchState {
             .chain(spec_items.iter().map(|s| s.0.max(0) as usize))
             .max()
             .unwrap_or(0)
-            .max(16);
+            .clamp(16, 4096);
 
         let mut cid_to_slot = vec![usize::MAX; max_cid + 1];
         let mut slot_val = Vec::with_capacity(classes.len() + 1);
@@ -260,7 +272,7 @@ impl SearchState {
         let mut max_non_crit_val = 1.0f64;
         for cm in classes {
             let cid_u = cm.cid.max(0) as usize;
-            if cid_to_slot[cid_u] == usize::MAX {
+            if cid_u < cid_to_slot.len() && cid_to_slot[cid_u] == usize::MAX {
                 let slot = slot_val.len();
                 cid_to_slot[cid_u] = slot;
                 slot_val.push(cm.value);
@@ -1368,9 +1380,15 @@ pub fn run_adversarial_search_cached(
     time_budget_ms: f64,
     cache: &mut AdversarialSearchCache,
 ) -> (usize, usize, usize, usize, f64, i32) {
-    let budget = Duration::from_secs_f64((time_budget_ms / 1000.0).max(0.001));
+    let budget_secs = if time_budget_ms.is_finite() && time_budget_ms > 0.0 {
+        (time_budget_ms / 1000.0).clamp(0.001, 3600.0)
+    } else {
+        0.001
+    };
+    let budget = Duration::from_secs_f64(budget_secs);
     let deadline = Instant::now() + budget;
-    let allow_deep = max_depth >= 4;
+    let effective_max_depth = max_depth.clamp(1, (MAX_PLIES - 1) as i32);
+    let allow_deep = effective_max_depth >= 4;
     let sig = compute_rules_signature(classes, &spec_items)
         ^ if allow_deep { 0x9e37_79b9_7f4a_7c15 } else { 0 };
     let mut st = SearchState::new(
@@ -1408,7 +1426,7 @@ pub fn run_adversarial_search_cached(
     let mut completed_depth = 0i32;
     let mut ordered = root_moves;
 
-    for d in 1..=max_depth {
+    for d in 1..=effective_max_depth {
         let allow_to = d > 1;
         st.timed_out = false;
         if allow_to && Instant::now() >= st.deadline {

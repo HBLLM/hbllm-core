@@ -20,6 +20,8 @@ use rayon::prelude::*;
 use regex::Regex;
 
 const COMPRESSED_MAGIC: &[u8; 4] = b"HBZ1";
+const RAW_ESCAPE_MAGIC: &[u8; 4] = b"HBR0";
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 static HEADING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$").unwrap());
@@ -148,16 +150,27 @@ fn extract_structural_metadata(
     (section_stack.clone(), symbols, section_stack)
 }
 
+fn escape_raw_if_magic(data: &[u8]) -> Vec<u8> {
+    if data.starts_with(COMPRESSED_MAGIC) || data.starts_with(RAW_ESCAPE_MAGIC) {
+        let mut out = Vec::with_capacity(RAW_ESCAPE_MAGIC.len() + data.len());
+        out.extend_from_slice(RAW_ESCAPE_MAGIC);
+        out.extend_from_slice(data);
+        out
+    } else {
+        data.to_vec()
+    }
+}
+
 pub fn compress_blob_raw(data: &[u8], threshold: usize) -> Vec<u8> {
     if data.len() < threshold {
-        return data.to_vec();
+        return escape_raw_if_magic(data);
     }
     let mut enc = ZlibEncoder::new(Vec::with_capacity(data.len() / 2), Compression::fast());
     if enc.write_all(data).is_err() {
-        return data.to_vec();
+        return escape_raw_if_magic(data);
     }
     let Ok(compressed) = enc.finish() else {
-        return data.to_vec();
+        return escape_raw_if_magic(data);
     };
     if compressed.len() + COMPRESSED_MAGIC.len() + 8 <= data.len() {
         let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + compressed.len());
@@ -165,15 +178,25 @@ pub fn compress_blob_raw(data: &[u8], threshold: usize) -> Vec<u8> {
         out.extend_from_slice(&compressed);
         out
     } else {
-        data.to_vec()
+        escape_raw_if_magic(data)
     }
 }
 
 pub fn decompress_blob_raw(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-    if data.len() >= COMPRESSED_MAGIC.len() && &data[..COMPRESSED_MAGIC.len()] == COMPRESSED_MAGIC {
-        let mut dec = ZlibDecoder::new(&data[COMPRESSED_MAGIC.len()..]);
+    if data.starts_with(RAW_ESCAPE_MAGIC) {
+        return Ok(data[RAW_ESCAPE_MAGIC.len()..].to_vec());
+    }
+    if data.starts_with(COMPRESSED_MAGIC) {
+        let mut dec = ZlibDecoder::new(&data[COMPRESSED_MAGIC.len()..])
+            .take((MAX_DECOMPRESSED_BYTES + 1) as u64);
         let mut out = Vec::new();
         dec.read_to_end(&mut out)?;
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Decompressed span exceeds 64 MiB safety limit",
+            ));
+        }
         Ok(out)
     } else {
         Ok(data.to_vec())

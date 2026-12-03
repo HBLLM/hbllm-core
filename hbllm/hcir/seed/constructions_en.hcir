@@ -102,6 +102,8 @@
           (list " causes " "causes")
           (list " enable " "enables")
           (list " enables " "enables")))
+      ("clause_starters_extra"
+        (list "there"))
       ("comprehension_stopwords"
         (list "a"
           "an"
@@ -164,6 +166,33 @@
           "specifically"
           "unless"
           "without"))
+      ("context_disambiguation_rules"
+        (list
+          (map
+            ("capability" "agents.list")
+            ("regex" "\\b(?:agents?|peers?)\\b")
+            ("verbs" (list "list" "show")))
+          (map
+            ("capability" "agents.status")
+            ("regex" "\\b(?:agents?|peers?)\\b")
+            ("verbs" (list "status")))
+          (map
+            ("capability" "agents.remove")
+            ("regex" "\\b(?:agents?|peers?)\\b")
+            ("verbs" (list "remove" "drop" "delete")))
+          (map
+            ("capability" "math.eval")
+            ("regex" "(?:\\d|[+\\-*/=()^]|\\b(?:sqrt|sin|cos|tan|log|exp|pi)\\b)")
+            ("strip_verb_prefix" true)
+            ("verbs" (list "evaluate")))
+          (map
+            ("capability" "web.search")
+            ("substrings" (list "web" "internet" "online"))
+            ("verbs" (list "search")))
+          (map
+            ("capability" "web.fetch")
+            ("substrings" (list "http://" "https://"))
+            ("verbs" (list "fetch" "browse" "get")))))
       ("contradiction_stop_words"
         (list "a"
           "an"
@@ -313,6 +342,8 @@
           ("barrier" (list "door" "barrier"))
           ("goal" (list "goal"))
           ("tool" (list "key"))))
+      ("sequential_connector_regex"
+        "\\s*,?\\s*\\b(?:and\\s+then|after\\s+that|then)\\b\\s*,?\\s*")
       ("shift_words"
         (list "additionally"
           "after"
@@ -403,6 +434,7 @@
           ("calculate" "math.eval")
           ("cat" "fs.read")
           ("check" "code.python_ast")
+          ("compose" "discourse.compose")
           ("compute" "math.eval")
           ("define" "knowledge.explain")
           ("delegate" "agents.delegate")
@@ -414,6 +446,7 @@
           ("discover" "math.discover")
           ("dispatch" "agents.delegate")
           ("display" "fs.read")
+          ("draft" "discourse.compose")
           ("evaluate" "world.evaluate_prediction_error")
           ("expand" "planning.expand")
           ("explain" "knowledge.explain")
@@ -457,7 +490,8 @@
           ("verify" "code.python_ast")
           ("view" "fs.read")
           ("websearch" "web.search")
-          ("why" "knowledge.explain_why"))))
+          ("why" "knowledge.explain_why")
+          ("write" "discourse.compose"))))
     (constructions
       (construction "en_imperative_act"
         :id "cxn_en_act"

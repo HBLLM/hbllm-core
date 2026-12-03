@@ -250,7 +250,9 @@ async def sys_execute(
             "Deprecated/non-Layer-0 EXECUTE capability '%s'; migrate to ISA v2 bytecode", capability
         )
     try:
-        result = await executor.execute(exec_params)
+        result = await services.capability_resolver.resolve_and_execute(capability, exec_params)
+        if isinstance(result, dict) and "error" in result and "result" not in result:
+            return {"error": str(result["error"]), "capability": capability}
         payload: dict[str, Any] = {"result": result, "capability": capability}
         if verdict != "allowed":
             payload["deprecated_capability"] = True
@@ -283,8 +285,10 @@ async def sys_wait(
         deadline = time.monotonic() + (float(timeout_ms) / 1000.0)
         bus = getattr(services, "event_bus", None)
         while True:
-            matches = unify_pattern(workspace.graph, pattern, limit=1)
+            matches = unify_pattern(workspace.graph, pattern, limit=32)
+            matches = _filter_matches_by_tenant(matches, workspace, workspace.graph)
             if matches:
+                matches = matches[:1]
                 return {
                     "waited": True,
                     "resolved": True,
@@ -429,6 +433,36 @@ def _has_fuzzy_unify(pattern: Any, params: Mapping[str, Any], default_fuzzy: boo
     return isinstance(pattern, Mapping) and has_fuzzy_constraints(pattern)
 
 
+def _node_visible_for_tenant(node: Any, tenant: str | None) -> bool:
+    if not tenant:
+        return True
+    scope = getattr(node, "scope", None)
+    owner = getattr(scope, "tenant_id", None) or "default"
+    sec = getattr(scope, "security_level", None)
+    sec_val = str(getattr(sec, "value", sec) or "").lower()
+    return sec_val == "system" or owner in (tenant, "default")
+
+
+def _filter_matches_by_tenant(
+    matches: list[dict[str, Any]], workspace: HCIRWorkspaceState, target: Any
+) -> list[dict[str, Any]]:
+    tenant = workspace.tenant_id
+    if not tenant or not hasattr(target, "get_node"):
+        return matches
+    filtered: list[dict[str, Any]] = []
+    for m in matches:
+        ok = True
+        for val in m.values():
+            if isinstance(val, str) and not val.startswith("__"):
+                node = target.get_node(val)
+                if node is not None and not _node_visible_for_tenant(node, tenant):
+                    ok = False
+                    break
+        if ok:
+            filtered.append(m)
+    return filtered
+
+
 async def sys_unify(
     ins: Instruction, workspace: HCIRWorkspaceState, services: KernelServices
 ) -> dict[str, Any]:
@@ -449,6 +483,12 @@ async def sys_unify(
             min_degree=min_degree,
             limit=limit,
         )
+        if workspace.tenant_id and hasattr(target, "get_node"):
+            graded = [
+                m
+                for m in graded
+                if _filter_matches_by_tenant([dict(m.bindings)], workspace, target)
+            ]
         matches = [
             {
                 **m.bindings,
@@ -467,7 +507,9 @@ async def sys_unify(
             "profile_id": profile_id,
             "graded_matches": [m.model_dump() for m in graded],
         }
-    matches = unify_pattern(target, pattern, limit=limit)
+    matches = _filter_matches_by_tenant(
+        unify_pattern(target, pattern, limit=limit), workspace, target
+    )
     return {
         "matched": bool(matches),
         "matches": matches,
@@ -689,9 +731,14 @@ class HCIRInterpreter:
     ) -> tuple[Any | None, dict[str, Any]]:
         workspaces = self._candidate_workspaces(active_ws)
         if skill_id := params.get("skill_id"):
+            tenant = active_ws.tenant_id
             for ws in workspaces:
                 node = ws.get_node(str(skill_id))
-                if node is not None and getattr(node, "bytecode_stream", None) is not None:
+                if (
+                    node is not None
+                    and getattr(node, "bytecode_stream", None) is not None
+                    and _node_visible_for_tenant(node, tenant)
+                ):
                     return node, {}
             return None, {}
         if skill_name := params.get("skill_name"):
@@ -893,6 +940,7 @@ class HCIRInterpreter:
                     frame.registers,
                     frame.bindings,
                     preserve_unbound_vars=raw_ins.opcode in (Opcode.UNIFY, Opcode.CALL),
+                    resolve_bound_var_dicts=raw_ins.opcode == Opcode.EXECUTE,
                 )
                 eff_ins = raw_ins.model_copy(update={"params": resolved_params})
                 if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE):
@@ -1047,12 +1095,13 @@ class HCIRInterpreter:
                         _bind_output(stack.current, popped.return_bind, yield_val)
                     result = {"returned": True, "yield": raw_yield, "value": yield_val}
                 else:
-                    pre_commit_len = (
-                        len(self._services.transaction_manager.committed_log)
+                    last_tx_before = (
+                        self._services.transaction_manager.committed_log[-1].id
                         if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
                         and active_services.transaction_manager
                         is self._services.transaction_manager
-                        else 0
+                        and self._services.transaction_manager.committed_log
+                        else None
                     )
                     if (
                         eff_ins.opcode == Opcode.EXECUTE
@@ -1077,16 +1126,42 @@ class HCIRInterpreter:
                         is self._services.transaction_manager
                     ):
                         tm_main = self._services.transaction_manager
-                        own_committed_tx_ids.extend(
-                            tx.id for tx in tm_main.committed_log[pre_commit_len:]
-                        )
+                        new_ids: list[str] = []
+                        for tx in reversed(tm_main.committed_log):
+                            if tx.id == last_tx_before:
+                                break
+                            new_ids.append(tx.id)
+                        own_committed_tx_ids.extend(reversed(new_ids))
                         if result.get("committed") is False:
+                            err_msg = str(
+                                result.get(
+                                    "error",
+                                    f"Instruction {step_counter} ({raw_ins.opcode}) transaction rejected by pipeline",
+                                )
+                            )
                             own_rejected_txs.append(
                                 {
                                     "id": result.get("tx_id"),
-                                    "reason": "rejected_by_pipeline",
+                                    "reason": err_msg,
                                 }
                             )
+                            annotations.append(
+                                TransactionAnnotation(
+                                    author="interpreter",
+                                    assertion=err_msg,
+                                    severity="error",
+                                )
+                            )
+                            results.append(result)
+                            if atomic:
+                                self._rollback_own_commits(own_committed_tx_ids)
+                                return self._fail_result(
+                                    err_msg,
+                                    start_time,
+                                    total_tokens,
+                                    annotations,
+                                    [{"type": "stream_aborted", "results": results}],
+                                )
                     if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
                         executed_capabilities.append(str(eff_ins.params["capability"]))
                     if "error" not in result and "bind" in eff_ins.params:

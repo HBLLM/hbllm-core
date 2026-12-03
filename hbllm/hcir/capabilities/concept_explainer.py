@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +25,7 @@ from hbllm.hcir.nodes import HCIREdgeType
 logger = logging.getLogger(__name__)
 
 
-def _indefinite_article(word: str) -> str:
+def _indefinite_article(word: str, *, context_texts: Sequence[str] = ()) -> str:
     """Return 'A' or 'An' for the given word (title-cased), or empty for proper/mass nouns."""
     if not word:
         return "A"
@@ -32,12 +33,29 @@ def _indefinite_article(word: str) -> str:
     lower = clean.lower()
     from hbllm.hcir.language.english.realizer import MASS_NOUNS
 
+    parts = lower.split()
     if (
         clean[0].isupper()
         or lower in ("gandalf", "darcy", "mr. darcy", "saruman")
         or lower in MASS_NOUNS
+        or (len(parts) >= 2 and parts[-1] in MASS_NOUNS)
     ):
         return ""
+
+    # Data-driven bare-noun detection from corpus definitions/beliefs:
+    # if the concept acts as subject without an indefinite article, treat as uncountable/proper.
+    if context_texts:
+        pat_bare = re.compile(
+            rf"(?<![a-zA-Z])(?<!\ba\s)(?<!\ban\s)\b{re.escape(lower)}\s+"
+            rf"(?:is|are|was|were|causes|enables|requires|flows?|absorbs?)\b",
+            re.IGNORECASE,
+        )
+        pat_art = re.compile(rf"\b(?:a|an)\s+{re.escape(lower)}\b", re.IGNORECASE)
+        saw_bare = any(pat_bare.search(ctx) for ctx in context_texts if ctx)
+        saw_art = any(pat_art.search(ctx) for ctx in context_texts if ctx)
+        if saw_bare and not saw_art:
+            return ""
+
     if lower[0] in "aeiou":
         return "An"
     return "A"
@@ -491,8 +509,9 @@ class ConceptExplainer:
 
         sentences: list[str] = []
         name = snapshot.concept
-        article = _indefinite_article(name)
+        article = _indefinite_article(name, context_texts=[snapshot.definition, *snapshot.beliefs])
         prefix = f"{article} " if article else ""
+        display_name = (name[0].upper() + name[1:]) if (not prefix and name) else name
 
         # 1. Definition Sentence
         if snapshot.definition:
@@ -511,15 +530,18 @@ class ConceptExplainer:
             ):
                 sentences.append(f"{defn[0].upper() + defn[1:]}.")
             elif lower_defn.startswith("is ") or lower_defn.startswith("are "):
-                sentences.append(f"{prefix}{name} {defn}.")
+                sentences.append(f"{prefix}{display_name} {defn}.")
             else:
-                sentences.append(f"{prefix}{name} is {defn}.")
+                sentences.append(f"{prefix}{display_name} is {defn}.")
         else:
-            sentences.append(f"{prefix}{name} is a recognized conceptual entity.")
+            sentences.append(f"{prefix}{display_name} is a recognized conceptual entity.")
 
-        # 2. Taxonomy / Supercategory Sentence
-        if snapshot.hypernyms:
-            hyps = snapshot.hypernyms[:4]
+        # 2. Taxonomy / Supercategory Sentence (skip only when every hypernym is already stated in definition)
+        defn_low = (snapshot.definition or "").lower()
+        raw_hyps = snapshot.hypernyms[:4]
+        novel_hyps = [h for h in raw_hyps if not defn_low or h.lower() not in defn_low]
+        hyps = raw_hyps if novel_hyps else []
+        if hyps:
             if len(hyps) == 1:
                 cat_str = f"a type of {hyps[0]}"
             elif len(hyps) == 2:
@@ -558,11 +580,24 @@ class ConceptExplainer:
             c_str = f"{causes[0]} and {causes[1]}" if len(causes) == 2 else causes[0]
             causal_parts.append(f"is triggered or produced by {c_str}")
 
+        # Merge unique 'enables' assertions smoothly if present in recorded beliefs
+        consumed_enables = False
+        if snapshot.beliefs:
+            first_belief_raw = (
+                snapshot.beliefs[0].rstrip(".").replace("is_a", "is a").replace("_", " ")
+            )
+            en_prefix = f"{name.lower()} enables "
+            if first_belief_raw.lower().startswith(en_prefix):
+                en_obj = first_belief_raw[len(en_prefix) :].strip()
+                if en_obj:
+                    causal_parts.append(f"enables {en_obj}")
+                    consumed_enables = True
+
         if causal_parts:
             sentences.append(f"Operationally, it {' and '.join(causal_parts)}.")
 
         # 5. Contextual Knowledge & Stored Beliefs
-        if snapshot.beliefs:
+        if snapshot.beliefs and not consumed_enables:
             first_belief = snapshot.beliefs[0].rstrip(".").replace("is_a", "is a").replace("_", " ")
             sentences.append(f"Recorded knowledge notes that {first_belief}.")
 

@@ -34,11 +34,11 @@ class IdentityBridge:
         effective_device = device_id
 
         if tenant_context is not None:
-            if getattr(tenant_context, "tenant_id", None):
+            if tenant_context.tenant_id:
                 effective_tenant = tenant_context.tenant_id
-            if getattr(tenant_context, "user_id", None):
+            if tenant_context.user_id:
                 effective_user = tenant_context.user_id
-            if getattr(tenant_context, "device_id", None):
+            if tenant_context.device_id:
                 effective_device = tenant_context.device_id
 
         scope = Scope(

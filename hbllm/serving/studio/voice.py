@@ -95,9 +95,16 @@ async def studio_voice_list(backend: str = "kokoro") -> Any:
 
 
 @router.get("/studio/voice/config/{tenant_id}")
-async def studio_voice_get_config(tenant_id: str) -> Any:
+async def studio_voice_get_config(request: Request, tenant_id: str) -> Any:
     """Get voice config for a specific tenant."""
+    from fastapi import HTTPException
+
     from hbllm.perception.voice_config import VoiceRegistry
+    from hbllm.serving.studio.helpers import get_tenant_id
+
+    auth_tenant = get_tenant_id(request)
+    if auth_tenant != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant voice config access denied")
 
     data_dir = os.environ.get("HBLLM_DATA_DIR", "data")
     db_path = os.path.join(data_dir, "voice_preferences.db")

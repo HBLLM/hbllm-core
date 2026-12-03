@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import torch
-
 from hbllm.hcir.graph import HCIREdgeType
 from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
 from hbllm.hcir.nodes import BeliefNode, ConceptNode
@@ -23,18 +21,15 @@ from hbllm.hcir.planning.output_compiler import (
 from hbllm.hcir.reasoning.evidence_bundle import NavigatorTaskMode
 from hbllm.hcir.stores import SQLiteSpanStore, ingest_text
 from hbllm.hcir.workspace import HCIRWorkspaceState
-from hbllm.model.config import ModelConfig
-from hbllm.model.transformer import HBLLMForCausalLM
-from hbllm.training.cognitive_trainer import CognitiveConfig, CognitiveTrainer
 from hbllm.training.out_of_core_training import (
     OutOfCoreTrainingCorpus,
     compile_verified_training_datasets,
 )
-from hbllm.training.trainer import TrainingConfig
+from hbllm.training.training_memory import TrainingMemory
 
 
 class TestOutOfCoreTrainingCorpusAndReplay:
-    def test_streaming_jsonl_cognitive_trainer_and_hard_span_replay(self, tmp_path: Path) -> None:
+    def test_streaming_jsonl_training_memory_and_hard_span_replay(self, tmp_path: Path) -> None:
         jsonl_path = tmp_path / "corpus.jsonl"
         rows = [
             {
@@ -67,60 +62,36 @@ class TestOutOfCoreTrainingCorpusAndReplay:
             assert summary.spans_indexed >= 2
             assert len(corpus.span_refs) == summary.spans_indexed
 
-            model = HBLLMForCausalLM(
-                ModelConfig(
-                    name="tiny-train-ooc",
-                    vocab_size=256,
-                    hidden_size=64,
-                    num_layers=2,
-                    num_attention_heads=4,
-                    num_kv_heads=2,
-                    intermediate_size=128,
-                    max_position_embeddings=64,
-                )
-            )
-            ckpt_out = tmp_path / "cog_ckpt"
-            train_cfg = TrainingConfig(
-                max_steps=4,
-                micro_batch_size=1,
-                gradient_accumulation_steps=1,
-                checkpoint_dir=str(ckpt_out / "weights"),
-            )
-            cog_cfg = CognitiveConfig(
-                output_dir=str(ckpt_out),
-                cognitive_interval=1,
-                use_out_of_core_corpus=False,
-                span_store_path=str(db_path),
-                hcir_commit_curriculum=True,
-            )
-            trainer = CognitiveTrainer(model, train_cfg, cog_cfg, torch.device("cpu"))
-            trainer.out_of_core_corpus = corpus
-
-            input_ids = torch.randint(0, 256, (1, 16))
-            batch = {"input_ids": input_ids, "labels": input_ids.clone()}
+            memory = TrainingMemory()
             ref0 = [corpus.span_refs[0]]
             texts0 = corpus.read_span_batch(ref0)
-            metrics = trainer.cognitive_train_step(batch, texts0, span_refs=ref0)
-            assert "loss" in metrics
-            assert trainer.training_memory is not None
+            assert len(texts0) == 1
+            memory.record(
+                texts0[0],
+                loss=2.5,
+                step=1,
+                doc_id=ref0[0][0],
+                span_id=ref0[0][1],
+            )
 
             # Record explicit span-indexed hard loss entry for deterministic replay assertion
             hard_ref = corpus.span_refs[-1]
             hard_text = corpus.read_span_batch([hard_ref])[0]
-            trainer.training_memory.record(
+            memory.record(
                 hard_text,
                 loss=19.5,
-                step=trainer._step_count,
+                step=2,
                 doc_id=hard_ref[0],
                 span_id=hard_ref[1],
             )
-            hard_refs = trainer.training_memory.get_hard_span_refs(top_k=5)
+            hard_refs = memory.get_hard_span_refs(top_k=5)
             assert hard_refs[0][:2] == hard_ref
-            replay_texts = trainer.get_hard_replay_texts(top_k=1)
+            replay_texts = corpus.read_span_batch([(hard_refs[0][0], hard_refs[0][1])])
             assert replay_texts == [hard_text]
 
-            saved_dir = trainer.save_cognitive_checkpoint(loss=float(metrics["loss"]))
-            assert (saved_dir / "training_memory.json").exists()
+            mem_path = tmp_path / "cog_ckpt" / "training_memory.json"
+            memory.save(mem_path)
+            assert mem_path.exists()
         finally:
             corpus.close()
 

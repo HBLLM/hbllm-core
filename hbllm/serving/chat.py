@@ -17,7 +17,6 @@ from hbllm.actions.api_node import ApiNode
 from hbllm.actions.browser_node import BrowserNode
 from hbllm.actions.execution_node import ExecutionNode
 from hbllm.actions.logic_node import LogicNode
-from hbllm.memory.memory_node import MemoryNode
 from hbllm.network.bus import InProcessBus, MessageBus
 from hbllm.network.messages import Message, MessageType
 from hbllm.network.redis_bus import RedisBus
@@ -33,7 +32,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("chat")
-logging.getLogger("hbllm.model").setLevel(logging.WARNING)
 
 
 async def async_main(args: argparse.Namespace) -> None:
@@ -55,7 +53,6 @@ async def async_main(args: argparse.Namespace) -> None:
         await cog_sys.runtime.start()
 
     nodes = [
-        MemoryNode(node_id="memory_01", db_path="chat_memory.db"),
         VisionNode(node_id="vision_01"),
         AudioInputNode(node_id="audio_in_01", model_size="tiny"),
         AudioOutputNode(node_id="audio_out_01"),

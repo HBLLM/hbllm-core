@@ -1,0 +1,56 @@
+split: language_multilingual_heldout
+version: 1
+cases:
+  # ── 1. Sinhala Spatial Grounding (2) ──────────────────────────────────────
+  - id: si_1
+    language: si
+    category: multilingual_si
+    utterance: "බෝලය මේසය මත ඇත."
+    expect_substrings: ["understood"]
+  - id: si_2
+    language: si
+    category: multilingual_si
+    utterance: "බෝලය කොහෙද?"
+    expect_substrings: ["මේසය", "මත"]
+    expect_known: true
+
+  # ── 2. Tamil Spatial Grounding (2) ────────────────────────────────────────
+  - id: ta_1
+    language: ta
+    category: multilingual_ta
+    utterance: "பந்து மேசை மேல் உள்ளது."
+    expect_substrings: ["understood"]
+  - id: ta_2
+    language: ta
+    category: multilingual_ta
+    utterance: "பந்து எங்கே?"
+    expect_substrings: ["மேசை", "மீது"]
+    expect_known: true
+
+  # ── 3. Fuzzy Hedges & Gradable Relations (2) ──────────────────────────────
+  - id: fz_1
+    language: en
+    category: fuzzy_hedges
+    utterance: "The lantern is very close to the bench."
+    expect_substrings: ["understood"]
+  - id: fz_2
+    language: en
+    category: fuzzy_hedges
+    utterance: "Is the compass slightly smaller than the prism?"
+    expect_substrings: ["not have enough evidence", "smaller"]
+    expect_known: false
+
+  # ── 4. Unknown Instruction & OOV Epistemic Honesty (2) ────────────────────
+  - id: unk_1
+    language: en
+    category: unknown_instruction
+    utterance: "Explain blorfquax"
+    expect_substrings: ["do not have", "sufficient", "knowledge"]
+    expect_known: false
+  - id: unk_2
+    language: en
+    category: unknown_instruction
+    utterance: "What is zentharix?"
+    expect_substrings: ["do not know", "zentharix"]
+    expect_known: false
+

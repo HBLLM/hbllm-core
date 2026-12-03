@@ -1,9 +1,9 @@
 name: Deploy
 
 on:
-  # Auto-deploy to staging on main push
+  # Auto-deploy to staging on master push
   push:
-    branches: [main]
+    branches: [master]
 
   # Manual production deploy or rollback
   workflow_dispatch:

@@ -231,6 +231,9 @@ class EnglishMorphology:
     ) -> None:
         self._lexicon = lexicon or EnglishLexicon()
         self._normalizer = normalizer or OrthographicNormalizer(lexicon=self._lexicon)
+        self._ed_suffix_bias_cache: tuple[int, dict[tuple[bool, str], tuple[int, int]]] | None = (
+            None
+        )
         self._irregular_verbs = {
             "is": ("be", "present", "3s"),
             "are": ("be", "present", "pl"),
@@ -315,6 +318,55 @@ class EnglishMorphology:
         if self._lexicon.has_word(stem):
             return list(self._lexicon.lookup(stem))
         return []
+
+    @staticmethod
+    def _is_cvc_stem(stem: str) -> bool:
+        """Return True if *stem* ends in single consonant + single vowel + single non-doubled consonant."""
+        vowels = frozenset("aeiou")
+        if len(stem) < 3 or stem[-1] in (vowels | {"w", "x", "y"}) or stem[-2] not in vowels:
+            return False
+        return stem[-3] not in vowels or (len(stem) >= 4 and stem[-4:-2] == "qu")
+
+    def _get_ed_suffix_bias(self) -> dict[tuple[bool, str], tuple[int, int]]:
+        """Compute verb-only ``(silent_e_count, bare_count)`` suffix statistics keyed by CVC shape."""
+        words = self._lexicon.base_words()
+        if self._ed_suffix_bias_cache is not None and self._ed_suffix_bias_cache[0] == len(words):
+            return self._ed_suffix_bias_cache[1]
+
+        counts: dict[tuple[bool, str], list[int]] = {}
+        for w in words:
+            if len(w) < 4 or not w.isalpha():
+                continue
+            entries = self._lexicon.lookup(w)
+            if not any(getattr(e.pos, "value", str(e.pos)) == "verb" for e in entries):
+                continue
+            if w.endswith("e"):
+                stem = w[:-1]
+                key = (self._is_cvc_stem(stem), stem[-2:])
+                pair = counts.setdefault(key, [0, 0])
+                pair[0] += 1
+            else:
+                key = (self._is_cvc_stem(w), w[-2:])
+                pair = counts.setdefault(key, [0, 0])
+                pair[1] += 1
+
+        frozen = {k: (v[0], v[1]) for k, v in counts.items()}
+        self._ed_suffix_bias_cache = (len(words), frozen)
+        return frozen
+
+    def _infer_open_vocab_ed_stem(self, word: str) -> str:
+        """Infer past-tense stem dynamically from verb suffix priors and CVC phonology."""
+        if word.endswith("eed"):
+            return word
+        base = word[:-2]
+        base_e = word[:-1]
+        is_cvc = self._is_cvc_stem(base)
+        e_count, bare_count = self._get_ed_suffix_bias().get((is_cvc, base[-2:]), (0, 0))
+        if e_count > bare_count:
+            return base_e
+        if bare_count > e_count:
+            return base
+        return base_e if is_cvc else base
 
     @staticmethod
     def _alt_pos_str(entries: list[Any]) -> str:
@@ -574,7 +626,7 @@ class EnglishMorphology:
 
         # Open-vocabulary regular past verb fallback (e.g. invented verb "glorked")
         if word.endswith("ed") and len(word) > 4 and word not in _NON_VERB_ED_NOUNS:
-            stem = word[:-2] if not word.endswith("eed") else word
+            stem = self._infer_open_vocab_ed_stem(word)
             return MorphToken(
                 surface=token,
                 lemma=stem,

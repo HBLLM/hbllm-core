@@ -785,6 +785,7 @@ class TieredWorkspace:
         removed = source_ws.commit_operations(
             [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
             author=author,
+            grant=self.system_grant,
         )
         if not removed.is_committed:
             logger.warning(
@@ -1299,6 +1300,7 @@ class TieredWorkspace:
                 )
             ],
             author="tiered_workspace",
+            grant=self.system_grant,
         )
 
         logger.debug("Meta workspace stats updated: %s", stats)

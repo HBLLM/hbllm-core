@@ -46,9 +46,8 @@ graph TD
 In monolithic Python packages, top-level imports in `__init__.py` trigger eager execution across child modules. Historically, importing an edge plugin like `plugins.developmental_adapter` transitively pulled in `fastapi`, `redis`, `qdrant-client`, `asyncpg`, and `cryptography`.
 
 ### Resolution
-HBLLM core resolves this via **PEP 562 Lazy Module Exports** and the retirement of the monolithic `hbllm/brain` bus graph:
-- `hbllm/memory/__init__.py`: Memory backend nodes (`MemoryNode`, `ConceptExtractor`) are mapped to lazy import tuples loaded via `__getattr__`.
-- Top-level packages export `__getattr__` and `__dir__` instead of eagerly importing server or database extras:
+HBLLM core enforces strict module boundaries after retiring the monolithic `hbllm/brain` and legacy `hbllm/memory` stacks:
+- Top-level packages export `__getattr__` and `__dir__` (PEP 562) or keep lightweight imports so importing core modules never pulls in server or database extras (`fastapi`, `redis`, `qdrant-client`, `asyncpg`, `cryptography`):
 
 ```python
 def __getattr__(name: str) -> Any:
@@ -64,7 +63,7 @@ def __getattr__(name: str) -> Any:
 ### Result
 - Directly importing `plugins.developmental_adapter` or `hbllm.hcir` loads **0** heavy server or vector database modules.
 - Edge footprint memory overhead drops by $> 90\%$.
-- Lazy resolution preserves fast startup across `hbllm.memory` and `hbllm.hcir`.
+- Lazy resolution preserves fast startup across `hbllm.hcir` and `hbllm.runtime.bootstrap`.
 
 ---
 
@@ -79,7 +78,7 @@ To ensure boundaries are never violated by accidental imports in PRs, automated 
    - Core `dependencies` in `pyproject.toml` remain lean without server or vector-DB extras.
 2. **Zero-LLM Core & Substrate Hygiene (`test_m0_substrate_hygiene.py`):**
    - Enforces **`0` legacy `__path__.append` shadow shims** (`MAX_PATH_APPEND_SHIMS = 0`), shipped-wheel module resolution, and zero workspace-absent commit fallbacks.
-   - Verifies via AST inspection that `hbllm/hcir/**` imports **zero** LLM client libraries or external LLM scaffolds (`openai`, `anthropic`, `litellm`, `transformers`, `plugins.llm_scaffold`, `hbllm.serving.provider`).
+   - Verifies via AST inspection that `hbllm/hcir/**` imports **zero** LLM client libraries or external LLM scaffolds (`openai`, `anthropic`, `litellm`, `transformers`, `plugins.llm_scaffold`).
 3. **Permanent Homoiconic & Syscall Ratchets (`test_homoiconic_invariants.py`):**
    - Bars hardcoded lexical/color keyword tables in `compiler.py` and `world/`.
    - Verifies strict `SyscallAllowlist(strict=True)` enforcement in `sys_execute`, executable `bytecode_stream` emission on all `SkillNode` producers, serving/driver Pure-HCIR routing, and system-prior preservation during `consolidate_node_budget()`.

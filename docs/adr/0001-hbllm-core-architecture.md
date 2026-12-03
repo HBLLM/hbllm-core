@@ -1,9 +1,12 @@
 # ADR 001: HBLLM Core Master Cognitive System Architecture
 
-- **Status**: Accepted
+- **Status**: Superseded / Consolidated by [ADR 004: Pure-HCIR Cognitive OS](0004-pure-hcir-cognitive-os.md) & [ADR 005: Homoiconic Symbolic VM](0005-homoiconic-symbolic-vm-and-experience-first-cognition.md) (historical record retained)
 - **Deciders**: HBLLM Core Architecture Team
 - **Date**: 2026-07-17
 - **Technical Area**: Full HBLLM Core Engine (`core/hbllm`, `core/rust`, `core/plugins`)
+
+> [!NOTE]
+> **Historical Record:** Early packages mentioned below (`hbllm/brain`, `hbllm/memory`, `hbllm/telemetry`, `hbllm/model`) were subsequently consolidated into `hbllm.hcir` or retired in favor of Pure-HCIR subsystems. See [ADR 004](0004-pure-hcir-cognitive-os.md).
 
 ---
 

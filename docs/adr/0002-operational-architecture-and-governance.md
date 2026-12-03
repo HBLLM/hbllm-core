@@ -1,10 +1,13 @@
 # ADR 002: Long-Term Operational Architecture, Tripartite Executive & Digital Twin
 
-- **Status**: Implemented
+- **Status**: Consolidated by [ADR 004: Pure-HCIR Cognitive OS](0004-pure-hcir-cognitive-os.md) (historical record retained)
 - **Deciders**: HBLLM Core Architecture & Governance Team
 - **Date**: 2026-07-17
-- **Technical Area**: Executive Control, Provenance, Telemetry, Scheduling, and Operational Runtime (`core/hbllm/brain`, `core/hbllm/telemetry`)
+- **Technical Area**: Executive Control, Provenance, Telemetry, Scheduling, and Operational Runtime (originally `core/hbllm/brain`, `core/hbllm/telemetry`; now `core/hbllm/hcir/kernel`, `core/hbllm/observability`)
 - **Supercedes / Extends**: Extends [ADR 001](0001-hbllm-core-architecture.md)
+
+> [!NOTE]
+> **Historical Record:** `hbllm/brain` and `hbllm/telemetry` referenced in this 2026-07 ADR have since been consolidated into `hbllm.hcir.kernel`, `hbllm.observability`, and `hbllm.hcir.replay_debugger`.
 
 ---
 

@@ -9,3 +9,8 @@ The cognitive core of HBLLM (`core/hbllm/`) must ALWAYS embody domain-general in
 ## 2. Benchmark & Adapter Layering
 - **Adapters Outside Core:** Environment wrappers, competition-specific harnesses (e.g. `kaggle_submission/`, `benchmarks/`), and integration adapters (e.g. AI2-THOR, Safety Gym) belong outside the cognitive core.
 - **Solving Novel Domains:** When a benchmark or environment exposes a failure mode, strengthen universal Layer-0 math/physics ALUs or Layer-2 homoiconic skill/construction acquisition — NEVER write a bespoke solver or hardcode domain rules in `hbllm/`.
+
+## 3. Primary Path: Observe → Learn → Use → Execute (Minimal Seeds & Role Plugins)
+- **No Per-Scenario Hardcoding:** Do not write scenario-specific functions or pre-train for every real-world situation. HCIR's primary path is to **observe**, **learn uniformly bottom-up** (using previously learned `SkillNode`s/`ConstructionNode`s to compose higher-level knowledge), **use** that knowledge, and **execute**.
+- **Minimal Seed Knowledge:** Seed only the smallest foundational knowledge required to interact and bootstrap further learning in-environment.
+- **Role-Specific Training via Plugins:** When different roles operate on the same device or domain, start each role's training through its own minimal seed and learning workflow via `plugins/` while keeping core 100% shared and unchanged (e.g., on a washing machine, a normal user only needs minimal button/action affordances and learns when to apply them through use, whereas a technician plugin teaches diagnostic inspection and repair on top of the identical HCIR core).

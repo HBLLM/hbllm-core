@@ -30,7 +30,11 @@ async def bus():
 
 @pytest_asyncio.fixture
 async def lsp_plugin(bus):
-    plugin = LspBridge(node_id="test_lsp")
+    class _AllowPerm:
+        async def check(self, _node: str, _perm: str) -> bool:
+            return True
+
+    plugin = LspBridge(node_id="test_lsp", permission_engine=_AllowPerm())
     await plugin.start(bus)
     yield plugin
     await plugin.stop()

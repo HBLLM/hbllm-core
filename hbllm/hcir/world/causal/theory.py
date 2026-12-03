@@ -12,6 +12,7 @@ from typing import Any
 
 from hbllm.hcir.graph import ConceptNode, LearnedRuleNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import SecurityLevel
 from hbllm.hcir.world.causal.predicates import CausalPredicate
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 
@@ -113,6 +114,7 @@ class HCIRSymbolicWorldTheory:
             return 0
         from hbllm.hcir.workspace_tiers import TieredWorkspace
 
+        ws_tenant = getattr(workspace, "tenant_id", None)
         graphs: Sequence[Any] = (
             [workspace.persistent.graph, workspace.brain.graph, workspace.working_state.graph]
             if isinstance(workspace, TieredWorkspace)
@@ -121,6 +123,17 @@ class HCIRSymbolicWorldTheory:
         count = 0
         for g in graphs:
             for node in g.nodes.values():
+                if ws_tenant:
+                    scope = getattr(node, "scope", None)
+                    if scope is not None:
+                        sec = getattr(scope, "security_level", None)
+                        is_sys = (
+                            sec is not None
+                            and str(getattr(sec, "value", sec)) == SecurityLevel.SYSTEM.value
+                        )
+                        node_tenant = getattr(scope, "tenant_id", None)
+                        if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
+                            continue
                 if isinstance(node, LearnedRuleNode) and node.id not in self.learned_rules:
                     self.learned_rules[node.id] = node
                     count += 1

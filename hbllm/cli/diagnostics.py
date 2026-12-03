@@ -43,20 +43,25 @@ def check_cognitive_subsystems() -> dict[str, Any]:
     )
     from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
-    system = build_cognitive_system(CognitiveSystemConfig(world_id="diagnostics_check"))
-    tm = system.services.transaction_manager
-    verifier_present = any(
-        isinstance(stage, ConstitutionalVerifier) for stage in tm._verification_stages
+    system = build_cognitive_system(
+        CognitiveSystemConfig(world_id="diagnostics_check", memory_dir=None)
     )
-    substrate_health = system.workspace.graph.native_health()
+    try:
+        tm = system.services.transaction_manager
+        verifier_present = any(
+            isinstance(stage, ConstitutionalVerifier) for stage in tm._verification_stages
+        )
+        substrate_health = system.workspace.graph.native_health()
 
-    return {
-        "kernel_services": "online",
-        "verifier_attached": verifier_present,
-        "transaction_manager": "verified" if not tm.unverified else "unverified",
-        "memory_tiers": ["working", "brain", "persistent", "meta"],
-        "substrate": substrate_health,
-    }
+        return {
+            "kernel_services": "online",
+            "verifier_attached": verifier_present,
+            "transaction_manager": "verified" if not tm.unverified else "unverified",
+            "memory_tiers": ["working", "brain", "persistent", "meta"],
+            "substrate": substrate_health,
+        }
+    finally:
+        system.close()
 
 
 def run_diagnostics() -> dict[str, Any]:

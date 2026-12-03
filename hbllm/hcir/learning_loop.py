@@ -41,13 +41,16 @@ class SkillCompiler:
     ) -> SkillNode:
         """Compile a receipt into a parameterized `SkillNode` with executable `bytecode_stream`."""
         from hbllm.hcir.interpreter import SyscallAllowlist
+        from hbllm.hcir.skills.library_learner import sanitize_stream_for_cross_seed
 
         allowlist = SyscallAllowlist(strict=True)
         body: list[Instruction] = []
+        extracted_params: list[dict[str, Any]] = []
         if source_stream is not None and source_stream.instructions:
+            sanitized_stream, extracted_params = sanitize_stream_for_cross_seed(source_stream)
             body = [
                 ins.model_copy(deep=True)
-                for ins in source_stream.instructions
+                for ins in sanitized_stream.instructions
                 if ins.opcode != Opcode.RETURN
                 and (
                     ins.opcode != Opcode.EXECUTE
@@ -85,7 +88,7 @@ class SkillCompiler:
             id=f"skill_{uuid.uuid4().hex[:8]}",
             skill_name=skill_name,
             description=description or f"Auto-compiled skill from receipt {receipt.execution_id}",
-            parameters=[{"name": "target", "required": False, "default": None}],
+            parameters=extracted_params or [{"name": "target", "required": False, "default": None}],
             precondition_pattern={"capabilities": list(receipt.capabilities_used)},
             postcondition_pattern={"skill_name": skill_name, "target": "?target"},
             bytecode_stream=compiled_stream.model_dump(),
@@ -98,7 +101,7 @@ class SkillCompiler:
                 created_by="skill_compiler", reasoning_step=receipt.final_snapshot_version
             ),
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
-            tags=["compiled_skill", skill_name],
+            tags=["compiled_skill", "surface_sanitized", skill_name],
         )
 
 

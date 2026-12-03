@@ -65,15 +65,15 @@ async def store(self, content: str, metadata: dict, *, tenant_id: str, **kwargs)
 
 **Protected layers:**
 
-- `MemoryNode` — `handle_store()`, `handle_search()`
-- `SemanticMemory` — `store()`, `astore()`, `search()`
-- `BrainState` / `AsyncBrainState` — all KV store, message history, tool log, and checkpoint methods
+- `HCIRMemoryBackend` (`hbllm.hcir.adapters.hcir_memory_backend`) — `store_episode()`, `store_concept()`, `search_across_memory_types()`
+- `TieredWorkspace` (`hbllm.hcir.workspace_tiers`) — `Working`, `Brain`, `Persistent`, and `Meta` tiers scoped by `tenant_id`
+- `SQLiteSpanStore` / `SQLiteEventStore` (`hbllm.hcir.stores`) — all tenant-scoped span and ledger reads/writes
 
 ### Logical Data Isolation
 
 - Every message on the `CognitiveEventBus` carries a mandatory `tenant_id` and `session_id`.
-- The `MemoryNode` (Episodic, Semantic, Procedural) partitions all storage and vector databases by `tenant_id`. An agent reasoning on behalf of Tenant A cannot access or "remember" data from Tenant B.
-- The `WorkspaceNode` blackboard tracks thought hierarchies individually per session.
+- `TieredWorkspace`, `SQLiteEventStore`, and `SQLiteSpanStore` partition all storage, graph nodes, and span indexes by `tenant_id`. An agent reasoning on behalf of Tenant A cannot access or "remember" data from Tenant B.
+- `WorkspaceManager` (`hbllm.serving.workspace_manager`) isolates session scratchpad directories per tenant and session.
 
 *(Verified via automated tests: `test_integration.py::TestEndToEndPipeline::test_multi_tenant_isolation`, `test_e2e_tenant.py`, `test_identity_isolation.py`)*
 
@@ -204,7 +204,7 @@ has_pii = redactor.contains_pii("My SSN is 123-45-6789")
 
 - **Pre-processing** — Applied to all user inputs before they reach the cognitive pipeline.
 - **Post-processing** — Applied to all outputs before delivery to the user.
-- **Memory storage** — Applied before persisting to episodic or semantic memory.
+- **Memory storage** — Applied before persisting to `TieredWorkspace` or `SQLiteSpanStore`.
 - **Audit logging** — PII is redacted in audit trail entries.
 
 ## 7. Voice Authentication (`hbllm.security.voice_auth`)

@@ -16,7 +16,7 @@ class TestCognitiveDaemon:
         assert daemon.host == "0.0.0.0"
         assert daemon.port == 8000
         assert daemon.serve_http is True
-        assert daemon.provider == "openai/gpt-4o-mini"
+        assert daemon.provider == "pure-hcir"
 
     def test_custom_config(self):
         daemon = CognitiveDaemon(

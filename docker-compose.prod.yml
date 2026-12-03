@@ -26,6 +26,9 @@ services:
       - HBLLM_ENV=production
       - HBLLM_TENANT_MEMORY_DIR=/app/data/tenants
       - HBLLM_JWT_SECRET=${HBLLM_JWT_SECRET:?HBLLM_JWT_SECRET must be set}
+      - HBLLM_SECRET_KEY=${HBLLM_SECRET_KEY:?HBLLM_SECRET_KEY must be set}
+      - HBLLM_CSRF_SECRET=${HBLLM_CSRF_SECRET:?HBLLM_CSRF_SECRET must be set}
+      - HBLLM_ADMIN_PASS=${HBLLM_ADMIN_PASS:?HBLLM_ADMIN_PASS must be set}
       - HBLLM_BUS_BACKEND=redis
       - HBLLM_REDIS_URL=redis://redis:6379/0
       - HBLLM_DATABASE_URL=postgresql://hbllm:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/hbllm_brain

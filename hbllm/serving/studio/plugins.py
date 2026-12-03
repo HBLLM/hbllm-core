@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
+import re
 import shutil
+import urllib.parse
 import urllib.request
 import zipfile
 from io import BytesIO
@@ -27,6 +30,60 @@ from hbllm.serving.studio.helpers import get_brain
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MAX_PLUGIN_ARCHIVE_BYTES = 50 * 1024 * 1024
+
+
+def _validate_plugin_name(plugin_name: str, plugins_dir: pathlib.Path) -> pathlib.Path:
+    """Validate plugin_name is a safe single directory component inside plugins_dir."""
+    if (
+        not plugin_name
+        or not isinstance(plugin_name, str)
+        or plugin_name in (".", "..")
+        or ".." in plugin_name
+        or not _PLUGIN_NAME_RE.fullmatch(plugin_name)
+    ):
+        raise ValueError(f"Invalid plugin name: {plugin_name!r}")
+    base = plugins_dir.resolve()
+    target = (base / plugin_name).resolve()
+    if target.parent != base:
+        raise ValueError(f"Plugin path escapes plugins directory: {plugin_name!r}")
+    return target
+
+
+def _require_plugin_admin(request: Request) -> None:
+    """Require authenticated admin role for plugin lifecycle mutations in production."""
+    if os.environ.get("HBLLM_ENV", "development").lower() == "production":
+        role = getattr(getattr(request, "state", None), "role", None)
+        if role != "admin":
+            raise HTTPException(status_code=403, detail="Admin role required for plugin management")
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: pathlib.Path) -> None:
+    """Extract zip members only after verifying no member escapes target_dir (Zip Slip)."""
+    resolved_root = target_dir.resolve()
+    total_uncompressed = 0
+    for info in zf.infolist():
+        if info.file_size < 0:
+            raise ValueError("Invalid negative zip member size")
+        total_uncompressed += info.file_size
+        if total_uncompressed > _MAX_PLUGIN_ARCHIVE_BYTES:
+            raise ValueError("Plugin archive uncompressed size exceeds limit")
+        member_path = (resolved_root / info.filename).resolve()
+        if member_path != resolved_root and not member_path.is_relative_to(resolved_root):
+            raise ValueError(
+                f"Zip Slip path traversal detected in archive member: {info.filename!r}"
+            )
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    for info in zf.infolist():
+        member_path = (resolved_root / info.filename).resolve()
+        if info.is_dir():
+            member_path.mkdir(parents=True, exist_ok=True)
+        else:
+            member_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(member_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
 
 
 class PluginMarketplace:
@@ -62,8 +119,8 @@ class PluginMarketplace:
         download_url = plugin_info.get("download_url")
 
         try:
-            local_source = self.registry_path.parent / "plugins" / plugin_name
-            target_dir = self.plugins_dir / plugin_name
+            target_dir = _validate_plugin_name(plugin_name, self.plugins_dir)
+            local_source = (self.registry_path.parent / "plugins" / plugin_name).resolve()
             if target_dir.exists():
                 shutil.rmtree(target_dir)
 
@@ -71,14 +128,22 @@ class PluginMarketplace:
                 shutil.copytree(local_source, target_dir)
                 logger.info("Installed plugin %s locally from sentra-plugins", plugin_name)
             elif download_url:
+                parsed = urllib.parse.urlparse(str(download_url))
+                if parsed.scheme != "https" or not parsed.netloc:
+                    return {
+                        "status": "error",
+                        "error": "Only https:// plugin download URLs are permitted",
+                    }
                 req = urllib.request.Request(
-                    download_url, headers={"User-Agent": "HBLLM-Marketplace/1.0"}
+                    str(download_url), headers={"User-Agent": "HBLLM-Marketplace/1.0"}
                 )
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = resp.read()
+                with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
+                    data = resp.read(_MAX_PLUGIN_ARCHIVE_BYTES + 1)
+                if len(data) > _MAX_PLUGIN_ARCHIVE_BYTES:
+                    return {"status": "error", "error": "Plugin archive exceeds 50 MB limit"}
 
                 with zipfile.ZipFile(BytesIO(data)) as zf:
-                    zf.extractall(target_dir)
+                    _safe_extract_zip(zf, target_dir)
                 logger.info("Installed plugin %s from URL", plugin_name)
             else:
                 return {"status": "error", "error": "No download source available"}
@@ -93,7 +158,10 @@ class PluginMarketplace:
             return {"status": "error", "error": str(e)}
 
     def uninstall(self, plugin_name: str) -> dict[str, Any]:
-        target_dir = self.plugins_dir / plugin_name
+        try:
+            target_dir = _validate_plugin_name(plugin_name, self.plugins_dir)
+        except ValueError as e:
+            return {"status": "error", "error": str(e)}
         if not target_dir.exists():
             return {"status": "error", "error": "Not installed"}
         try:
@@ -130,10 +198,15 @@ async def list_plugins():
 
 
 @router.post("/api/plugins/{plugin_name}/toggle")
-async def toggle_plugin(plugin_name: str):
+async def toggle_plugin(request: Request, plugin_name: str):
+    _require_plugin_admin(request)
     pm = _state.get("plugin_manager")
     if not pm:
         raise HTTPException(status_code=503, detail="PluginManager not initialized")
+    try:
+        _validate_plugin_name(plugin_name, pathlib.Path(pm._plugin_dirs[0]))
+    except (ValueError, IndexError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     enabled = await pm.toggle_plugin(plugin_name)
     return {"plugin": plugin_name, "enabled": enabled}
@@ -152,6 +225,7 @@ async def marketplace_list():
 
 @router.post("/api/plugins/install")
 async def marketplace_install(request: Request):
+    _require_plugin_admin(request)
     pm = _state.get("plugin_manager")
     if not pm or not pm._plugin_dirs:
         raise HTTPException(status_code=503, detail="PluginManager not initialized")
@@ -159,16 +233,20 @@ async def marketplace_install(request: Request):
     plugin_name = body.get("name")
     if not plugin_name:
         return {"status": "error", "error": "Missing 'name'"}
-
     plugins_dir = pathlib.Path(pm._plugin_dirs[0])
+    try:
+        target_dir = _validate_plugin_name(str(plugin_name), plugins_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     mp = PluginMarketplace(plugins_dir)
-    result = await mp.install(plugin_name)
+    result = await mp.install(str(plugin_name))
 
     if result.get("status") == "installed":
         brain = get_brain()
         if brain and hasattr(brain, "plugin_manager") and brain.plugin_manager:
             try:
-                await brain.plugin_manager.load_bundle(plugins_dir / plugin_name)
+                await brain.plugin_manager.load_bundle(target_dir)
             except Exception as e:
                 logger.error("Failed to hot-load installed plugin %s: %s", plugin_name, e)
 
@@ -178,6 +256,7 @@ async def marketplace_install(request: Request):
 
 @router.delete("/api/plugins/uninstall")
 async def marketplace_uninstall(request: Request):
+    _require_plugin_admin(request)
     pm = _state.get("plugin_manager")
     if not pm or not pm._plugin_dirs:
         raise HTTPException(status_code=503, detail="PluginManager not initialized")
@@ -185,6 +264,11 @@ async def marketplace_uninstall(request: Request):
     plugin_name = body.get("name")
     if not plugin_name:
         return {"status": "error", "error": "Missing 'name'"}
+    plugins_dir = pathlib.Path(pm._plugin_dirs[0])
+    try:
+        _validate_plugin_name(str(plugin_name), plugins_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     info = pm._plugins.get(plugin_name)
     if info and info.loaded:
@@ -198,9 +282,8 @@ async def marketplace_uninstall(request: Request):
                 except Exception as e:
                     logger.error("Failed to unload bundle %s during uninstall: %s", plugin_name, e)
 
-    plugins_dir = pathlib.Path(pm._plugin_dirs[0])
     mp = PluginMarketplace(plugins_dir)
-    result = mp.uninstall(plugin_name)
+    result = mp.uninstall(str(plugin_name))
 
     pm.discover()
     return result

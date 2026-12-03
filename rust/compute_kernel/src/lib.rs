@@ -69,9 +69,9 @@ impl UniversalEngine {
                 "scale and bias must have at least out_features rows",
             ));
         }
-        let packed = packed.as_standard_layout();
-        let scale = scale.as_standard_layout();
-        let bias = bias.as_standard_layout();
+        let packed = packed.as_standard_layout().to_owned();
+        let scale = scale.as_standard_layout().to_owned();
+        let bias = bias.as_standard_layout().to_owned();
         let in_features = packed_in * 2; // 4-bit: 2 weights per byte
         let total = out_features * in_features;
 
@@ -172,10 +172,10 @@ impl UniversalEngine {
                 "scale and bias must have at least out_features rows",
             ));
         }
-        let x = x.as_standard_layout();
-        let packed = packed.as_standard_layout();
-        let scale = scale.as_standard_layout();
-        let bias = bias.as_standard_layout();
+        let x = x.as_standard_layout().to_owned();
+        let packed = packed.as_standard_layout().to_owned();
+        let scale = scale.as_standard_layout().to_owned();
+        let bias = bias.as_standard_layout().to_owned();
 
         let out = py.allow_threads(|| {
             let mut out = vec![0.0f32; out_features];
@@ -526,6 +526,8 @@ impl UniversalEngine {
     ) -> f32 {
         if is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vbmi")
         {
             Self::gemv_row_avx512(x, packed, scale, bias, group_size)
@@ -812,6 +814,8 @@ impl UniversalEngine {
     ) {
         if is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vbmi")
         {
             Self::dequantize_row_avx512(packed, out, scale, bias, group_size);
@@ -908,6 +912,7 @@ impl UniversalEngine {
     ///
     /// Processes 32 packed bytes (64 weights) per iteration using AVX2 intrinsics.
     #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
     unsafe fn dequantize_row_avx2(
         packed: &[u8],
         out: &mut [f32],
@@ -991,17 +996,28 @@ pub fn snn_step_lif_simd<'py>(
     let inp = current_input.as_array();
 
     let shape = mem.shape();
+    if ref_arr.shape() != shape || inp.shape() != shape {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "membrane, refractory, and current_input must have identical shapes",
+        ));
+    }
     let h = shape[0];
     let w = shape[1];
     let total = h * w;
+    let mem_owned = mem.as_standard_layout().to_owned();
+    let ref_owned = ref_arr.as_standard_layout().to_owned();
+    let inp_owned = inp.as_standard_layout().to_owned();
 
     let (spikes, new_mem, new_ref) = py.allow_threads(|| {
         let mut spikes = vec![0i32; total];
         let mut new_mem = vec![0.0f32; total];
         let mut new_ref = vec![0i32; total];
 
-        for (i, ((&m_in, &r_in), &cur_in)) in
-            mem.iter().zip(ref_arr.iter()).zip(inp.iter()).enumerate()
+        for (i, ((&m_in, &r_in), &cur_in)) in mem_owned
+            .iter()
+            .zip(ref_owned.iter())
+            .zip(inp_owned.iter())
+            .enumerate()
         {
             let mut m = m_in;
             let mut r = r_in;
@@ -1050,7 +1066,14 @@ pub fn forecast_hazard_density_simd<'py>(
     tracks: Vec<(i32, i32, i32, i32)>,
     horizon_steps: usize,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    let total = height * width;
+    if height == 0 || width == 0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "height and width must be > 0",
+        ));
+    }
+    let total = height.checked_mul(width).ok_or_else(|| {
+        PyErr::new::<pyo3::exceptions::PyValueError, _>("height * width overflow")
+    })?;
     let density = py.allow_threads(|| {
         let mut density = vec![0.0f32; total];
 
@@ -1343,7 +1366,7 @@ pub fn grid_cell_path_integrate_simd(
     delta_r: f32,
     delta_c: f32,
 ) -> (Vec<f32>, Vec<f32>) {
-    let n = phases_x.len();
+    let n = phases_x.len().min(phases_y.len());
     let two_pi = 2.0 * std::f32::consts::PI;
     let mut out_x = vec![0.0f32; n];
     let mut out_y = vec![0.0f32; n];

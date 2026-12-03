@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hbllm"
-version = "1.0.0"
-description = "HBLLM Core — Human Brain LLM cognitive architecture"
+version = "0.1.0"
+description = "HBLLM Core — Pure-HCIR Homoiconic Cognitive OS"
 requires-python = ">=3.11"
 license = {text = "GPL-3.0-only"}
 authors = [
@@ -44,23 +44,17 @@ Changelog = "https://github.com/hbllm/hbllm/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 local = [
-    # Core ML — only needed for local model loading
+    # Optional multimodal sensory encoders & symbolic solvers (outside HCIR core)
     "torch>=2.2.0",
     "transformers>=4.40.0",
     "onnxruntime>=1.17.0",
     "huggingface-hub>=0.22.0",
-    "datasets>=2.18.0",
-    "tokenizers>=0.15.0",
     "safetensors>=0.4.0",
     # Reasoning engines
     "z3-solver>=4.12.0",
-    # Training
-    "wandb>=0.16.0",
-    "accelerate>=0.28.0",
 ]
 gpu = [
     "hbllm[local]",
-    "deepspeed>=0.14.0",
     "chromadb>=0.4.0",
 ]
 embodiment = [
@@ -142,6 +136,8 @@ include = ["hbllm*"]
 
 [tool.setuptools.package-data]
 "hbllm.hcir.seed" = ["*.yaml", "*.hcir", "*.json"]
+"hbllm.hcir.language.profiles" = ["*.json"]
+"hbllm.benchmarks.tasks" = ["*.json"]
 
 [tool.ruff]
 target-version = "py311"
@@ -210,15 +206,34 @@ disable_error_code = [
 module = "hbllm.hcir.*"
 enable_error_code = ["attr-defined", "call-arg"]
 
+[[tool.mypy.overrides]]
+module = [
+    "hbllm.hcir.stores.*",
+    "hbllm.hcir.kernel.*",
+    "hbllm.runtime.bootstrap",
+    "hbllm.runtime.store_wiring",
+    "hbllm.serving.cognitive_registry",
+]
+enable_error_code = [
+    "attr-defined",
+    "call-arg",
+    "assignment",
+    "override",
+    "dict-item",
+    "index",
+    "operator",
+    "var-annotated",
+]
+
 
 [tool.bandit]
 exclude_dirs = ["tests"]
 skips = [
     "B104",  # hardcoded_bind_all_interfaces: binding 0.0.0.0 is intentional for server/daemon serving
     "B108",  # hardcoded_tmp_directory: /tmp used for benchmark files and OS adapter sandbox allowlist
-    "B310",  # urllib urlopen in legacy studio UI
+    "B310",  # urllib urlopen in perception/plugin helpers
     "B608",  # hardcoded_sql_expressions: dynamic parameter placeholders and internal table queries
-    "B614",  # pytorch_load: model checkpoint and KV cache tensor loading
-    "B615",  # huggingface_unsafe_download: HuggingFace hub downloads without pinned revision
+    "B614",  # pytorch_load: optional multimodal encoder weight loading
+    "B615",  # huggingface_unsafe_download: HuggingFace hub downloads for optional perception encoders
 ]
 
