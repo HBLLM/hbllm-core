@@ -86,8 +86,10 @@ def term_to_dict(term: SymTerm) -> dict[str, Any]:
     return {"op": term.op, "args": [term_to_dict(a) for a in term.args]}
 
 
-def term_from_dict(data: Mapping[str, Any]) -> SymTerm:
-    """Deserialize a ``SymTerm`` from its dict representation."""
+def term_from_dict(data: Mapping[str, Any] | str) -> SymTerm:
+    """Deserialize a ``SymTerm`` from its dict or variable-string representation."""
+    if isinstance(data, str):
+        return sym_var(data)
     if "var" in data:
         return sym_var(str(data["var"]))
     raw_args = data.get("args", ())

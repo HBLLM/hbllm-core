@@ -536,9 +536,11 @@ class ConceptExplainer:
         else:
             sentences.append(f"{prefix}{display_name} is a recognized conceptual entity.")
 
-        # 2. Taxonomy / Supercategory Sentence (skip hypernyms already stated in definition)
+        # 2. Taxonomy / Supercategory Sentence (skip only when every hypernym is already stated in definition)
         defn_low = (snapshot.definition or "").lower()
-        hyps = [h for h in snapshot.hypernyms[:4] if not defn_low or h.lower() not in defn_low]
+        raw_hyps = snapshot.hypernyms[:4]
+        novel_hyps = [h for h in raw_hyps if not defn_low or h.lower() not in defn_low]
+        hyps = raw_hyps if novel_hyps else []
         if hyps:
             if len(hyps) == 1:
                 cat_str = f"a type of {hyps[0]}"

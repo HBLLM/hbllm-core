@@ -111,7 +111,7 @@ def compile_operator_skill_stream(
     author: str = "math_theory_discovery",
 ) -> InstructionStream:
     """Compile a learned operator's rewrite clauses into a homoiconic ISA v2 stream."""
-    arg_vars = [{"var": f"?arg{i}"} for i in range(arity)]
+    arg_vars: list[Any] = [f"?arg{i}" for i in range(arity)]
     term_payload: dict[str, Any] = {
         "op": op_name,
         "args": arg_vars,
