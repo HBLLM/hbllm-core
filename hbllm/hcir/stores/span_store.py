@@ -67,6 +67,8 @@ except ImportError:
     _rust_scan_terms_lines = None
 
 _COMPRESSED_MAGIC = b"HBZ1"
+_RAW_ESCAPE_MAGIC = b"HBR0"
+_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
 
 def has_native_span_ops() -> bool:
@@ -74,23 +76,35 @@ def has_native_span_ops() -> bool:
     return _rust_chunk_and_extract is not None
 
 
+def _escape_raw_magic(payload: bytes) -> bytes:
+    if payload.startswith((_COMPRESSED_MAGIC, _RAW_ESCAPE_MAGIC)):
+        return _RAW_ESCAPE_MAGIC + payload
+    return payload
+
+
 def _compress_blob(payload: bytes, threshold: int = 256) -> bytes:
     if len(payload) < threshold:
-        return payload
+        return _escape_raw_magic(payload)
     if _rust_compress_blob is not None:
         return bytes(_rust_compress_blob(payload, threshold))
     comp = zlib.compress(payload, level=1)
     if len(comp) + len(_COMPRESSED_MAGIC) + 8 <= len(payload):
         return _COMPRESSED_MAGIC + comp
-    return payload
+    return _escape_raw_magic(payload)
 
 
 def _decompress_blob(payload: bytes) -> bytes:
+    if payload.startswith(_RAW_ESCAPE_MAGIC):
+        return payload[len(_RAW_ESCAPE_MAGIC) :]
     if not payload.startswith(_COMPRESSED_MAGIC):
         return payload
     if _rust_decompress_blob is not None:
         return bytes(_rust_decompress_blob(payload))
-    return zlib.decompress(payload[len(_COMPRESSED_MAGIC) :])
+    dec = zlib.decompressobj()
+    out = dec.decompress(payload[len(_COMPRESSED_MAGIC) :], _MAX_DECOMPRESSED_BYTES + 1)
+    if len(out) > _MAX_DECOMPRESSED_BYTES or dec.unconsumed_tail:
+        raise ValueError("Decompressed span exceeds 64 MiB safety limit")
+    return out
 
 
 def parallel_filter_matching_indices(texts: Sequence[str], pattern: str) -> list[int]:
@@ -340,6 +354,10 @@ class ISpanStore(ABC):
     @abstractmethod
     def delete_document(self, tenant_id: str, doc_id: str) -> int: ...
 
+    def delete_document_spans_from(self, tenant_id: str, doc_id: str, from_ordinal: int) -> int:
+        """Delete spans with ``ordinal >= from_ordinal`` when overwriting an existing document."""
+        return 0
+
     @abstractmethod
     def list_all_documents(self) -> list[tuple[str, str]]:
         """List all persisted ``(tenant_id, doc_id)`` pairs ordered deterministically."""
@@ -470,6 +488,22 @@ class InMemorySpanStore(ISpanStore):
             if entry is None:
                 return None
             return entry[2] if include_overlap else entry[1]
+
+    def delete_document_spans_from(self, tenant_id: str, doc_id: str, from_ordinal: int) -> int:
+        with self._lock:
+            key = (tenant_id, doc_id)
+            ids = self._doc_order.get(key, [])
+            kept: list[str] = []
+            removed = 0
+            for sid in ids:
+                entry = self._spans.get((tenant_id, sid))
+                if entry is not None and entry[0].ordinal >= from_ordinal:
+                    del self._spans[(tenant_id, sid)]
+                    removed += 1
+                else:
+                    kept.append(sid)
+            self._doc_order[key] = kept
+            return removed
 
     def list_document_spans(self, tenant_id: str, doc_id: str) -> list[VerbatimSpan]:
         with self._lock:
@@ -717,7 +751,10 @@ class SQLiteSpanStore(ISpanStore):
                 f"SELECT {col} FROM hcir_spans WHERE tenant_id = ? AND span_id = ?",  # nosec B608
                 (tenant_id, span_id),
             ).fetchone()
-            return _decompress_blob(bytes(row[0])) if row is not None else None
+            if row is None:
+                return None
+            raw = bytes(row[0])
+            return _decompress_blob(raw) if self._compress_blobs else raw
 
     def read_spans_bytes_batch(
         self,
@@ -740,7 +777,8 @@ class SQLiteSpanStore(ISpanStore):
                     (tenant_id, *batch_ids),
                 ).fetchall()
                 for r in rows:
-                    out[str(r[0])] = _decompress_blob(bytes(r[1]))
+                    raw = bytes(r[1])
+                    out[str(r[0])] = _decompress_blob(raw) if self._compress_blobs else raw
         return out
 
     def list_document_spans(self, tenant_id: str, doc_id: str) -> list[VerbatimSpan]:
@@ -782,6 +820,15 @@ class SQLiteSpanStore(ISpanStore):
                 source_uri=str(row[7]),
                 created_at=float(row[8]),
             )
+
+    def delete_document_spans_from(self, tenant_id: str, doc_id: str, from_ordinal: int) -> int:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM hcir_spans WHERE tenant_id = ? AND doc_id = ? AND ordinal >= ?",
+                (tenant_id, doc_id, int(from_ordinal)),
+            )
+            conn.commit()
+            return int(cur.rowcount)
 
     def delete_document(self, tenant_id: str, doc_id: str) -> int:
         with self._conn() as conn:
@@ -931,6 +978,8 @@ def ingest_stream(
         buf.clear()
 
     _flush()
+    if hasattr(store, "delete_document_spans_from"):
+        store.delete_document_spans_from(tenant_id, doc_id, ordinal)
     doc_hash = _manifest_digest_from_span_hashes(span_hashes)
 
     manifest = DocumentManifest(
@@ -1057,6 +1106,8 @@ def ingest_text(
                 _flush_native()
 
         _flush_native()
+        if hasattr(store, "delete_document_spans_from"):
+            store.delete_document_spans_from(tenant_id, doc_id, len(native_rows))
         manifest = DocumentManifest(
             tenant_id=tenant_id,
             doc_id=doc_id,

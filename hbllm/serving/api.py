@@ -136,19 +136,19 @@ class HealthResponse(BaseModel):
 class LargeIOIngestRequest(BaseModel):
     doc_id: str = Field(..., min_length=1)
     content: str = Field(..., min_length=1)
-    target_span_bytes: int = 6144
-    overlap_bytes: int = 256
-    max_spans_per_section: int = 12
+    target_span_bytes: int = Field(default=6144, ge=256, le=65536)
+    overlap_bytes: int = Field(default=256, ge=0, le=8192)
+    max_spans_per_section: int = Field(default=12, ge=1, le=256)
 
 
 class LargeIOQueryRequest(BaseModel):
     doc_id: str = Field(..., min_length=1)
     query: str = ""
     mode: str = "local"
-    top_k: int = 8
-    max_bundle_tokens: int = 4096
-    enum_pattern: str | None = None
-    agg_pattern: str | None = None
+    top_k: int = Field(default=8, ge=1, le=128)
+    max_bundle_tokens: int = Field(default=4096, ge=128, le=32768)
+    enum_pattern: str | None = Field(default=None, max_length=512)
+    agg_pattern: str | None = Field(default=None, max_length=512)
     seed_symbols: list[str] = Field(default_factory=list)
     use_transducer: bool = True
 
@@ -158,8 +158,8 @@ class LargeIOCompileRequest(BaseModel):
     doc_id: str = Field(..., min_length=1)
     title: str = "Compiled Artifact"
     target_format: str = "markdown"
-    units: list[dict[str, Any]]
-    contracts: list[dict[str, Any]] = Field(default_factory=list)
+    units: list[dict[str, Any]] = Field(..., max_length=256)
+    contracts: list[dict[str, Any]] = Field(default_factory=list, max_length=256)
     use_transducer: bool = False
     keep_in_memory: bool = True
 
@@ -167,17 +167,17 @@ class LargeIOCompileRequest(BaseModel):
 class LargeIOMathDiscoveryRequest(BaseModel):
     doc_id: str = Field(..., min_length=1)
     discover_theories: bool = True
-    max_proofs: int = 12
-    max_vars: int = 3
+    max_proofs: int = Field(default=12, ge=1, le=100)
+    max_vars: int = Field(default=3, ge=1, le=6)
     compile_report: bool = False
 
 
 class MathEvalRequest(BaseModel):
-    expression: str | None = None
+    expression: str | None = Field(default=None, max_length=4096)
     term: dict[str, Any] | None = None
-    rules: list[dict[str, Any]] = Field(default_factory=list)
+    rules: list[dict[str, Any]] = Field(default_factory=list, max_length=128)
     variables: dict[str, float] | None = None
-    fuel: int = 256
+    fuel: int = Field(default=256, ge=1, le=10000)
 
 
 class KernelAgentRegisterRequest(BaseModel):
@@ -270,9 +270,8 @@ async def _boot_brain(
     bus.add_interceptor(limiter.intercept)
     await bus.start()
 
-    # 2. Boot canonical Pure-HCIR CognitiveSystem & default registry
+    # 2. Boot per-tenant Pure-HCIR CognitiveSystemRegistry (no global _state['cognitive_system'])
     from hbllm.hcir.kernel.governance.policies.policy_engine import PolicyEngine
-    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
     from hbllm.serving.cognitive_registry import get_cognitive_registry
     from hbllm.serving.prompt_context import ServingConfig
     from hbllm.serving.provider import get_provider
@@ -293,19 +292,9 @@ async def _boot_brain(
         inject_symbolic_logic=not is_slow,
     )
 
-    cog_sys = build_cognitive_system(
-        CognitiveSystemConfig(
-            world_id="serving_default",
-            enable_grounding=not is_slow,
-            enable_autonomous_curiosity=True,
-        )
-    )
-    if cog_sys.runtime is not None:
-        await cog_sys.runtime.start()
-
     cognitive_registry = get_cognitive_registry()
     _state["cognitive_registry"] = cognitive_registry
-    _state["cognitive_system"] = cog_sys
+    _state.pop("cognitive_system", None)
 
     provider_name = os.getenv("HBLLM_PROVIDER")
     provider_model = os.getenv("HBLLM_PROVIDER_MODEL")
@@ -388,7 +377,7 @@ async def _boot_brain(
 
     registry = ServiceRegistry()
     plugin_dir = pathlib.Path(__file__).resolve().parent.parent.parent / "plugins"
-    pm = PluginManager(plugin_dirs=[plugin_dir], bus=bus, registry=registry, app=app, brain=cog_sys)
+    pm = PluginManager(plugin_dirs=[plugin_dir], bus=bus, registry=registry, app=app, brain=None)
     pm.discover()
     await pm.load_all()
 
@@ -452,9 +441,12 @@ async def _shutdown_brain() -> None:
     if device_bridge:
         await device_bridge.stop()
 
-    cog_sys = _state.get("cognitive_system")
-    if cog_sys is not None and getattr(cog_sys, "runtime", None) is not None:
-        await cog_sys.runtime.stop()
+    cog_sys = _state.pop("cognitive_system", None)
+    if cog_sys is not None:
+        if getattr(cog_sys, "runtime", None) is not None:
+            await cog_sys.runtime.stop()
+        if hasattr(cog_sys, "close"):
+            cog_sys.close()
 
     brain = _state.get("brain")
     if brain and hasattr(brain, "shutdown"):
@@ -1044,6 +1036,19 @@ _cors_origins_raw = os.environ.get(
 ).split(",")
 _cors_origins = validate_cors_config([o.strip() for o in _cors_origins_raw])
 
+# Starlette applies add_middleware() in LIFO order (last added runs outermost).
+# Execution order: CORS -> RequestID -> BodySizeLimit -> Prometheus -> APIVersion -> JWTAuth -> HTTPRateLimit -> route.
+from hbllm.serving.middleware.api_version import APIVersionMiddleware
+from hbllm.serving.middleware.prometheus import PrometheusMiddleware, prometheus_endpoint
+from hbllm.serving.middleware.rate_limit import HTTPRateLimitMiddleware
+
+_default_rpm = float(os.environ.get("HBLLM_RATE_LIMIT_RPM", "60"))
+app.add_middleware(HTTPRateLimitMiddleware, default_rpm=_default_rpm)
+app.add_middleware(JWTAuthMiddleware)
+app.add_middleware(APIVersionMiddleware)
+app.add_middleware(PrometheusMiddleware)
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -1051,25 +1056,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-API-Key"],
 )
-app.add_middleware(RequestIDMiddleware)
-app.add_middleware(BodySizeLimitMiddleware)
-app.add_middleware(JWTAuthMiddleware)
-
-# Per-tenant HTTP rate limiting (applied after auth resolves tenant_id)
-from hbllm.serving.middleware.rate_limit import HTTPRateLimitMiddleware
-
-_default_rpm = float(os.environ.get("HBLLM_RATE_LIMIT_RPM", "60"))
-app.add_middleware(HTTPRateLimitMiddleware, default_rpm=_default_rpm)
-
-# Prometheus metrics collection
-from hbllm.serving.middleware.prometheus import PrometheusMiddleware, prometheus_endpoint
-
-app.add_middleware(PrometheusMiddleware)
-
-# API versioning — validates Accept-Version, injects X-API-Version header
-from hbllm.serving.middleware.api_version import APIVersionMiddleware
-
-app.add_middleware(APIVersionMiddleware)
 
 
 @app.get("/metrics/prometheus", tags=["monitoring"])
@@ -2175,8 +2161,9 @@ async def run_benchmarks(api_req: Request, request: dict | None = None) -> Any:
 
 
 @app.get("/v1/cognitive/telemetry")
-async def get_cognitive_telemetry():
+async def get_cognitive_telemetry(api_req: Request) -> dict[str, Any]:
     """Get active HCIR cognitive telemetry: Goal nodes, skills, and workspace metrics."""
+    tenant_id = require_authenticated_tenant(api_req)
     try:
         from hbllm.hcir.graph import HCIRNodeType
         from hbllm.runtime.bootstrap import count_consolidated_skills
@@ -2224,7 +2211,8 @@ async def get_cognitive_telemetry():
         cog_sys = _state.get("cognitive_system")
         if cog_sys is not None:
             return collect(cog_sys)
-        return await get_cognitive_registry().run_on_tenant("default", collect)
+        registry = _state.get("cognitive_registry") or get_cognitive_registry()
+        return await registry.run_on_tenant(tenant_id, collect)
     except Exception as e:
         logger.error("Failed to fetch cognitive telemetry: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -3282,35 +3270,53 @@ async def _get_tenant_large_io_service(tenant_id: str) -> Any:
 @app.post("/v1/large-io/ingest")
 async def large_io_ingest(api_req: Request, request: LargeIOIngestRequest) -> dict[str, Any]:
     """Stream large text/code corpus out-of-core into P0/P1 HCIR structures."""
+    from starlette.concurrency import run_in_threadpool
+
     tenant_id = require_authenticated_tenant(api_req)
     svc = await _get_tenant_large_io_service(tenant_id)
-    return svc.ingest_document(
-        tenant_id=tenant_id,
-        doc_id=request.doc_id,
-        content=request.content,
-        target_span_bytes=request.target_span_bytes,
-        overlap_bytes=request.overlap_bytes,
-        max_spans_per_section=request.max_spans_per_section,
-    )
+    try:
+        return await run_in_threadpool(
+            svc.ingest_document,
+            tenant_id=tenant_id,
+            doc_id=request.doc_id,
+            content=request.content,
+            target_span_bytes=request.target_span_bytes,
+            overlap_bytes=request.overlap_bytes,
+            max_spans_per_section=request.max_spans_per_section,
+        )
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/v1/large-io/query")
 async def large_io_query(api_req: Request, request: LargeIOQueryRequest) -> dict[str, Any]:
     """Navigate indexed large corpus via P2 ContextNavigatorOperator (+ optional bounded P4)."""
+    import re
+
+    for pat in (request.enum_pattern, request.agg_pattern):
+        if pat is not None:
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid regex: {exc}") from exc
+
     tenant_id = require_authenticated_tenant(api_req)
     svc = await _get_tenant_large_io_service(tenant_id)
-    res = await svc.query_document(
-        tenant_id=tenant_id,
-        doc_id=request.doc_id,
-        query=request.query,
-        mode=request.mode,
-        top_k=request.top_k,
-        max_bundle_tokens=request.max_bundle_tokens,
-        enum_pattern=request.enum_pattern,
-        agg_pattern=request.agg_pattern,
-        seed_symbols=tuple(request.seed_symbols),
-        use_transducer=request.use_transducer,
-    )
+    try:
+        res = await svc.query_document(
+            tenant_id=tenant_id,
+            doc_id=request.doc_id,
+            query=request.query,
+            mode=request.mode,
+            top_k=request.top_k,
+            max_bundle_tokens=request.max_bundle_tokens,
+            enum_pattern=request.enum_pattern,
+            agg_pattern=request.agg_pattern,
+            seed_symbols=tuple(request.seed_symbols),
+            use_transducer=request.use_transducer,
+        )
+    except (ValueError, KeyError, re.error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     bundle = res["bundle"]
     return {
         "tenant_id": tenant_id,
@@ -3333,38 +3339,55 @@ async def large_io_query(api_req: Request, request: LargeIOQueryRequest) -> dict
 @app.post("/v1/large-io/compile")
 async def large_io_compile(api_req: Request, request: LargeIOCompileRequest) -> dict[str, Any]:
     """Compile and verify multi-unit large outputs via P3 OutputCompiler DAG."""
+    import re
+
+    from starlette.concurrency import run_in_threadpool
+
     from hbllm.hcir.planning.contract_registry import ContractKind, ContractRegistry, OutputContract
     from hbllm.hcir.planning.output_compiler import serialize_files
     from hbllm.serving.large_io_service import build_artifact_blueprint_from_dicts
 
     tenant_id = require_authenticated_tenant(api_req)
-    svc = await _get_tenant_large_io_service(tenant_id)
-    reg = ContractRegistry()
-    for idx, c in enumerate(request.contracts):
-        reg.register(
-            OutputContract(
-                contract_id=str(c.get("contract_id", f"c_{idx}")),
-                tenant_id=tenant_id,
-                kind=ContractKind(str(c["kind"]).lower()),
-                target_unit_ids=tuple(str(u) for u in (c.get("target_unit_ids") or ())),
-                spec=dict(c.get("spec") or {}),
-                enforcement=str(c.get("enforcement", "HARD")),
-            )
+    total_target_tokens = sum(max(0, int(u.get("target_tokens_est", 0))) for u in request.units)
+    if total_target_tokens > 2_000_000:
+        raise HTTPException(
+            status_code=400,
+            detail="Requested aggregate target_tokens_est exceeds 2,000,000 token HTTP limit",
         )
-    bp = build_artifact_blueprint_from_dicts(
-        blueprint_id=request.blueprint_id,
-        tenant_id=tenant_id,
-        doc_id=request.doc_id,
-        title=request.title,
-        target_format=request.target_format,
-        units_spec=request.units,
-    )
-    res = svc.compile_blueprint(
-        bp,
-        contract_registry=reg,
-        use_transducer=request.use_transducer,
-        keep_in_memory=request.keep_in_memory,
-    )
+    svc = await _get_tenant_large_io_service(tenant_id)
+    try:
+        reg = ContractRegistry()
+        for idx, c in enumerate(request.contracts):
+            reg.register(
+                OutputContract(
+                    contract_id=str(c.get("contract_id", f"c_{idx}")),
+                    tenant_id=tenant_id,
+                    kind=ContractKind(str(c["kind"]).lower()),
+                    target_unit_ids=tuple(str(u) for u in (c.get("target_unit_ids") or ())),
+                    spec=dict(c.get("spec") or {}),
+                    enforcement=str(c.get("enforcement", "HARD")),
+                )
+            )
+        bp = build_artifact_blueprint_from_dicts(
+            blueprint_id=request.blueprint_id,
+            tenant_id=tenant_id,
+            doc_id=request.doc_id,
+            title=request.title,
+            target_format=request.target_format,
+            units_spec=request.units,
+        )
+        res = await run_in_threadpool(
+            svc.compile_blueprint,
+            bp,
+            contract_registry=reg,
+            use_transducer=request.use_transducer,
+            keep_in_memory=request.keep_in_memory,
+        )
+    except (ValueError, KeyError, TypeError, re.error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    streamed_text = "".join(svc.stream_compiled(res)) if request.keep_in_memory else ""
+    files = serialize_files(res, span_store=svc.span_store) if request.keep_in_memory else {}
     return {
         "blueprint_id": res.blueprint_id,
         "tenant_id": tenant_id,
@@ -3373,8 +3396,8 @@ async def large_io_compile(api_req: Request, request: LargeIOCompileRequest) -> 
         "failed_count": res.failed_count,
         "total_tokens_est": res.total_tokens_est,
         "total_repairs": res.total_repairs,
-        "streamed_text": "".join(svc.stream_compiled(res)),
-        "files": serialize_files(res, span_store=svc.span_store),
+        "streamed_text": streamed_text,
+        "files": files,
     }
 
 
@@ -3383,16 +3406,22 @@ async def large_io_discover_math(
     api_req: Request, request: LargeIOMathDiscoveryRequest
 ) -> dict[str, Any]:
     """Extract math examples/conjectures from large corpus and synthesize/prove symbolic laws."""
+    from starlette.concurrency import run_in_threadpool
+
     tenant_id = require_authenticated_tenant(api_req)
     svc = await _get_tenant_large_io_service(tenant_id)
-    return svc.discover_math_theories(
-        tenant_id=tenant_id,
-        doc_id=request.doc_id,
-        discover_theories=request.discover_theories,
-        max_proofs=request.max_proofs,
-        max_vars=request.max_vars,
-        compile_report=request.compile_report,
-    )
+    try:
+        return await run_in_threadpool(
+            svc.discover_math_theories,
+            tenant_id=tenant_id,
+            doc_id=request.doc_id,
+            discover_theories=request.discover_theories,
+            max_proofs=request.max_proofs,
+            max_vars=request.max_vars,
+            compile_report=request.compile_report,
+        )
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 async def _exec_tenant_capability(
@@ -3403,7 +3432,7 @@ async def _exec_tenant_capability(
     registry = _state.get("cognitive_registry") or get_cognitive_registry()
     _state.setdefault("cognitive_registry", registry)
     override_system = _state.get("cognitive_system")
-    payload = {"capability": capability, "tenant_id": tenant_id, **params}
+    payload = {**params, "capability": capability, "tenant_id": tenant_id}
     if override_system is not None:
         return dict(
             await override_system.services.capability_resolver.resolve_and_execute(

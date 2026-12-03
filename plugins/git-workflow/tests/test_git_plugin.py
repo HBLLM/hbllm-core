@@ -29,7 +29,11 @@ async def bus():
 
 @pytest_asyncio.fixture
 async def git_plugin(bus):
-    plugin = GitWorkflow(node_id="test_git")
+    class _AllowPerm:
+        async def check(self, _node: str, _perm: str) -> bool:
+            return True
+
+    plugin = GitWorkflow(node_id="test_git", permission_engine=_AllowPerm())
     await plugin.start(bus)
     yield plugin
     await plugin.stop()

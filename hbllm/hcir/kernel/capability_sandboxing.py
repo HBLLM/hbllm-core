@@ -358,6 +358,9 @@ class SandboxedExecutor:
             if proc.is_alive():
                 proc.terminate()
                 proc.join(1)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(1)
             raise TimeoutError(f"sandboxed executor exceeded {timeout}s wall-clock") from None
         finally:
             parent_conn.close()
@@ -375,6 +378,17 @@ class SandboxedExecutor:
         raise RuntimeError(f"sandboxed executor failed ({exc_type}): {exc_msg}")
 
 
+def _recv_json_ipc(conn: Any, proc: Any) -> tuple:
+    """Read a JSON-encoded IPC message from the child without unpickling untrusted objects."""
+    import json
+
+    raw = conn.recv_bytes()
+    decoded = json.loads(raw.decode("utf-8"))
+    if not isinstance(decoded, list) or not decoded:
+        return ("err", "RuntimeError", f"invalid sandbox IPC frame from child {proc.exitcode}")
+    return tuple(decoded)
+
+
 def _await_child(proc: Any, conn: Any, timeout: float) -> tuple:
     """Block for the child's reply; terminate on wall-clock timeout."""
     import time
@@ -383,27 +397,33 @@ def _await_child(proc: Any, conn: Any, timeout: float) -> tuple:
     while time.monotonic() - start_time < timeout:
         if conn.poll(0.1):
             try:
-                res = conn.recv()
-            except EOFError:
+                res = _recv_json_ipc(conn, proc)
+            except (EOFError, OSError, ValueError):
                 res = ("err", "RuntimeError", f"child exited {proc.exitcode} without result")
             remaining = max(1.0, timeout - (time.monotonic() - start_time))
             proc.join(remaining)
             if proc.is_alive():
                 proc.terminate()
                 proc.join(1)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(1)
             return res
         if not proc.is_alive():
             # Child exited without data on pipe
             try:
                 if conn.poll(0.01):
-                    return conn.recv()
-            except (EOFError, OSError) as exc:
+                    return _recv_json_ipc(conn, proc)
+            except (EOFError, OSError, ValueError) as exc:
                 logger.debug("Sandbox pipe drain after child exit: %s", exc)
             return ("err", "RuntimeError", f"child exited with code {proc.exitcode} without result")
 
     if proc.is_alive():
         proc.terminate()
         proc.join(1)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(1)
     return ("err", "TimeoutError", "")
 
 
@@ -500,6 +520,9 @@ def _sandboxed_child_main(
 
     read_roots = _allowed_read_prefixes() if not allow_fs else ()
 
+    def _within_prefix(path_str: str, prefix: str) -> bool:
+        return path_str == prefix or path_str.startswith(prefix.rstrip(os.sep) + os.sep)
+
     def _audit(event: str, args: tuple) -> None:
         if event == "import":
             module_name = str(args[0]).split(".", 1)[0] if args else ""
@@ -522,25 +545,53 @@ def _sandboxed_child_main(
             "os.fork",
         }:
             raise PermissionError(f"sandbox denied subprocess operation: {event}")
-        if not allow_fs and event == "open":
-            path, mode = args[0], (args[1] if len(args) > 1 else "r")
-            resolved = os.path.realpath(str(path))
-            if any(m in str(mode) for m in ("w", "a", "x", "+")):
-                if not resolved.startswith(workdir):
-                    raise PermissionError(f"sandbox denied filesystem write: {path}")
-            elif not resolved.startswith(read_roots):
-                raise PermissionError(f"sandbox denied filesystem read: {path}")
+        if not allow_fs:
+            if event == "open":
+                path = args[0]
+                mode = args[1] if len(args) > 1 else "r"
+                flags = args[2] if len(args) > 2 else 0
+                resolved = os.path.realpath(str(path))
+                write_flags = (
+                    getattr(os, "O_WRONLY", 1)
+                    | getattr(os, "O_RDWR", 2)
+                    | getattr(os, "O_CREAT", 64)
+                    | getattr(os, "O_TRUNC", 512)
+                    | getattr(os, "O_APPEND", 1024)
+                )
+                is_write = (
+                    isinstance(mode, str) and any(m in mode for m in ("w", "a", "x", "+"))
+                ) or (mode is None and isinstance(flags, int) and bool(flags & write_flags))
+                if is_write:
+                    if not _within_prefix(resolved, workdir):
+                        raise PermissionError(f"sandbox denied filesystem write: {path}")
+                elif not any(_within_prefix(resolved, r) for r in read_roots):
+                    raise PermissionError(f"sandbox denied filesystem read: {path}")
+            elif event in {"os.unlink", "os.remove", "os.rmdir", "os.mkdir", "os.chmod"}:
+                resolved = os.path.realpath(str(args[0])) if args else ""
+                if not _within_prefix(resolved, workdir):
+                    raise PermissionError(f"sandbox denied filesystem mutation ({event}): {args}")
+            elif event == "os.rename":
+                for p in args[:2]:
+                    resolved = os.path.realpath(str(p))
+                    if not _within_prefix(resolved, workdir):
+                        raise PermissionError(f"sandbox denied filesystem rename: {p}")
 
     sys.addaudithook(_audit)
+
+    import json
+    import shutil
 
     try:
         executor, params = pickle.loads(payload)  # noqa: S301 # nosec B301
         result = asyncio.run(executor.execute(params))
-        conn.send(("ok", result))
+        conn.send_bytes(json.dumps(["ok", result], default=str).encode("utf-8"))
     except BaseException as exc:  # relay the failure to the parent
         try:
-            conn.send(("err", type(exc).__name__, str(exc)))
+            conn.send_bytes(
+                json.dumps(["err", type(exc).__name__, str(exc)], default=str).encode("utf-8")
+            )
         except OSError as send_exc:
             logger.debug("Sandbox child error relay failed: %s", send_exc)
     finally:
         conn.close()
+        shutil.rmtree(workdir, ignore_errors=True)

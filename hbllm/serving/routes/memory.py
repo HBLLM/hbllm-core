@@ -238,6 +238,9 @@ async def sync_episodic(api_req: Request, request: SyncEpisodicRequest) -> Any:
     staged_items: list[dict[str, Any]] = []
     for mem in request.memories:
         payload = dict(mem)
+        payload["tenant_id"] = tenant_id
+        payload["user_id"] = user_id
+        payload["device_id"] = device_id
         content_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -248,9 +251,6 @@ async def sync_episodic(api_req: Request, request: SyncEpisodicRequest) -> Any:
         if len(_sync_dedup_cache) > 10000:
             _sync_dedup_cache.pop()
 
-        payload["tenant_id"] = tenant_id
-        payload["user_id"] = user_id
-        payload["device_id"] = device_id
         staged_items.append(payload)
 
     if bus is not None:
@@ -312,6 +312,9 @@ async def sync_semantic(api_req: Request, request: SyncSemanticRequest) -> Any:
     staged_items: list[dict[str, Any]] = []
     for item in request.knowledge_items:
         payload = dict(item)
+        payload["tenant_id"] = tenant_id
+        payload["user_id"] = user_id
+        payload["device_id"] = device_id
         content_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -322,9 +325,6 @@ async def sync_semantic(api_req: Request, request: SyncSemanticRequest) -> Any:
         if len(_sync_dedup_cache) > 10000:
             _sync_dedup_cache.pop()
 
-        payload["tenant_id"] = tenant_id
-        payload["user_id"] = user_id
-        payload["device_id"] = device_id
         staged_items.append(payload)
 
     if bus is not None:
@@ -382,15 +382,16 @@ async def sync_semantic(api_req: Request, request: SyncSemanticRequest) -> Any:
 
 
 @router.post("/feedback")
-async def submit_feedback(request: FeedbackRequest) -> Any:
+async def submit_feedback(api_req: Request, request: FeedbackRequest) -> Any:
     """Submit user feedback on a response for continuous learning via CognitiveSystem."""
+    tenant_id = get_tenant_id(api_req)
     bus = _optional_brain_bus()
 
     if bus is not None:
         feedback_msg = Message(
             type=MessageType.FEEDBACK,
             source_node_id="api_server",
-            tenant_id=request.tenant_id,
+            tenant_id=tenant_id,
             topic="system.feedback",
             payload={
                 "message_id": request.message_id,
@@ -422,7 +423,7 @@ async def submit_feedback(request: FeedbackRequest) -> Any:
                     "response": request.response,
                     "comment": request.comment,
                 },
-                scope=Scope(tenant_id=request.tenant_id),
+                scope=Scope(tenant_id=tenant_id),
             )
             system.workspace.commit_operations(
                 [
@@ -432,10 +433,10 @@ async def submit_feedback(request: FeedbackRequest) -> Any:
                 ],
                 author="rlhf_feedback",
                 metadata={"reason": "api_feedback"},
-                tenant_id=request.tenant_id,
+                tenant_id=tenant_id,
             )
 
-        await _run_on_tenant_system(request.tenant_id, _commit_feedback)
+        await _run_on_tenant_system(tenant_id, _commit_feedback)
 
     return {
         "status": "accepted",

@@ -184,13 +184,39 @@ class LspBridge(HBLLMPlugin):
     HBLLM Plugin wrapping LSP language server processes.
     """
 
-    def __init__(self, node_id: str = "lsp_bridge", workspace_dir: str | None = None) -> None:
+    def __init__(
+        self,
+        node_id: str = "lsp_bridge",
+        workspace_dir: str | None = None,
+        permission_engine: Any | None = None,
+    ) -> None:
         super().__init__(
             node_id=node_id,
             capabilities=["lsp_diagnostics", "lsp_definition", "lsp_references"],
         )
-        self.workspace_dir = os.path.abspath(workspace_dir or os.getcwd())
+        self.workspace_dir = os.path.realpath(workspace_dir or os.getcwd())
+        self.permission_engine = permission_engine
         self.clients: dict[str, LspClient] = {}
+
+    async def _authorize(self, message: Message) -> Message | None:
+        if self.permission_engine is None:
+            return message.create_error("LspBridge denied: no PermissionEngine attached.")
+        if not await self.permission_engine.check(self.node_id, "filesystem"):
+            return message.create_error(
+                f"LspBridge denied: permission 'filesystem' not granted for '{self.node_id}'."
+            )
+        return None
+
+    def _confine_filepath(self, filepath: str) -> tuple[str | None, str | None]:
+        from pathlib import Path
+
+        if not filepath or "\x00" in filepath:
+            return None, "Invalid 'filepath'."
+        root = Path(self.workspace_dir).resolve()
+        candidate = (root / filepath).resolve()
+        if not candidate.is_relative_to(root):
+            return None, f"Path '{filepath}' escapes workspace directory."
+        return str(candidate), None
 
     def _get_lang_from_file(self, filepath: str) -> str | None:
         ext = os.path.splitext(filepath)[1].lower()
@@ -226,11 +252,16 @@ class LspBridge(HBLLMPlugin):
     @subscribe("lsp.diagnostics")
     async def on_lsp_diagnostics(self, message: Message) -> Message:
         """Retrieve diagnostics for a given file."""
+        if err_msg := await self._authorize(message):
+            return err_msg
         filepath = message.payload.get("filepath", "")
         if not filepath:
             return message.create_error("Missing 'filepath' in lsp.diagnostics payload")
+        safe_path, path_err = self._confine_filepath(str(filepath))
+        if path_err or safe_path is None:
+            return message.create_error(path_err or "Invalid filepath")
 
-        lang = self._get_lang_from_file(filepath)
+        lang = self._get_lang_from_file(safe_path)
         if not lang:
             return message.create_error(f"Unsupported file type for LSP: {filepath}")
 
@@ -239,9 +270,9 @@ class LspBridge(HBLLMPlugin):
             return message.create_error(f"LSP Server not available/installed for language: {lang}")
 
         # Send open notification to trigger diagnostic collection if not already opened
-        file_uri = f"file://{os.path.abspath(filepath)}"
+        file_uri = f"file://{safe_path}"
         try:
-            with open(filepath, errors="replace") as fh:
+            with open(safe_path, errors="replace") as fh:
                 file_text = fh.read()
         except OSError as e:
             return message.create_error(f"Cannot read file '{filepath}': {e}")
@@ -267,6 +298,8 @@ class LspBridge(HBLLMPlugin):
     @subscribe("lsp.definition")
     async def on_lsp_definition(self, message: Message) -> Message:
         """Find definition of symbol at file, line, column."""
+        if err_msg := await self._authorize(message):
+            return err_msg
         filepath = message.payload.get("filepath", "")
         line = message.payload.get("line")  # 0-indexed
         column = message.payload.get("column")  # 0-indexed
@@ -275,8 +308,11 @@ class LspBridge(HBLLMPlugin):
             return message.create_error(
                 "Missing 'filepath', 'line', or 'column' in lsp.definition payload"
             )
+        safe_path, path_err = self._confine_filepath(str(filepath))
+        if path_err or safe_path is None:
+            return message.create_error(path_err or "Invalid filepath")
 
-        lang = self._get_lang_from_file(filepath)
+        lang = self._get_lang_from_file(safe_path)
         if not lang:
             return message.create_error(f"Unsupported file type for LSP: {filepath}")
 
@@ -284,7 +320,7 @@ class LspBridge(HBLLMPlugin):
         if not client:
             return message.create_error(f"LSP Server not available/installed for language: {lang}")
 
-        file_uri = f"file://{os.path.abspath(filepath)}"
+        file_uri = f"file://{safe_path}"
         try:
             res = await client._send_request(
                 "textDocument/definition",
@@ -300,6 +336,8 @@ class LspBridge(HBLLMPlugin):
     @subscribe("lsp.references")
     async def on_lsp_references(self, message: Message) -> Message:
         """Find references of symbol at file, line, column."""
+        if err_msg := await self._authorize(message):
+            return err_msg
         filepath = message.payload.get("filepath", "")
         line = message.payload.get("line")
         column = message.payload.get("column")
@@ -308,8 +346,11 @@ class LspBridge(HBLLMPlugin):
             return message.create_error(
                 "Missing 'filepath', 'line', or 'column' in lsp.references payload"
             )
+        safe_path, path_err = self._confine_filepath(str(filepath))
+        if path_err or safe_path is None:
+            return message.create_error(path_err or "Invalid filepath")
 
-        lang = self._get_lang_from_file(filepath)
+        lang = self._get_lang_from_file(safe_path)
         if not lang:
             return message.create_error(f"Unsupported file type for LSP: {filepath}")
 
@@ -317,7 +358,7 @@ class LspBridge(HBLLMPlugin):
         if not client:
             return message.create_error(f"LSP Server not available/installed for language: {lang}")
 
-        file_uri = f"file://{os.path.abspath(filepath)}"
+        file_uri = f"file://{safe_path}"
         try:
             res = await client._send_request(
                 "textDocument/references",

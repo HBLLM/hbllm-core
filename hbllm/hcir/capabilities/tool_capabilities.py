@@ -52,7 +52,13 @@ class ToolCapabilityExecutor:
         return True
 
     async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
-        cap = str(params.get("capability", self._default_capability))
+        requested = params.get("capability")
+        if requested is not None and str(requested) != self._default_capability:
+            return {
+                "ok": False,
+                "error": f"Capability mismatch: executor bound to '{self._default_capability}', got '{requested}'",
+            }
+        cap = self._default_capability
         # The filesystem root is server-configured only; a caller-supplied
         # "root_dir" parameter is ignored (path-escape hardening).
         root = self._root_dir
@@ -77,16 +83,20 @@ class ToolCapabilityExecutor:
             target = _resolve_sandboxed_path(root, raw_path)
             if not target.is_file():
                 return {"ok": False, "error": f"Not a file: {raw_path}"}
-            max_bytes = int(params.get("max_bytes", self._max_read_bytes))
-            raw = target.read_bytes()
-            truncated = len(raw) > max_bytes
-            content = raw[:max_bytes].decode("utf-8", errors="replace")
+            max_bytes = max(
+                1, min(int(params.get("max_bytes", self._max_read_bytes)), self._max_read_bytes)
+            )
+            file_size = target.stat().st_size
+            with open(target, "rb") as fh:
+                raw = fh.read(max_bytes)
+            truncated = file_size > max_bytes
+            content = raw.decode("utf-8", errors="replace")
             return {
                 "ok": True,
                 "path": str(target.relative_to(root)),
                 "content": content,
                 "truncated": truncated,
-                "bytes": len(raw),
+                "bytes": file_size,
             }
         except PermissionError as exc:
             return {"ok": False, "error": str(exc)}
@@ -164,7 +174,8 @@ class ToolCapabilityExecutor:
         }
 
     async def _exec_git_status(self, root: Path, params: dict[str, Any]) -> dict[str, Any]:
-        timeout = float(params.get("timeout", 9.0))
+        timeout = max(0.5, min(float(params.get("timeout", 9.0)), 30.0))
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
@@ -187,6 +198,9 @@ class ToolCapabilityExecutor:
                 "stderr": stderr.decode("utf-8", errors="replace").strip(),
             }
         except TimeoutError:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
             return {"ok": False, "error": f"git status timed out after {timeout}s"}
         except OSError as exc:
             return {"ok": False, "error": f"git execution failed: {exc}"}

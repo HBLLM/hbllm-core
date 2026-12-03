@@ -234,7 +234,7 @@ class CognitiveSystemRegistry:
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute a governed kernel capability on the tenant's dedicated owner thread."""
-        payload = {"capability": capability, "tenant_id": tenant_id, **(params or {})}
+        payload = {**(params or {}), "capability": capability, "tenant_id": tenant_id}
 
         def _run(system: Any) -> dict[str, Any]:
             return asyncio.run(

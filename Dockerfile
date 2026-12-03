@@ -63,7 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     curl \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r hbllm && useradd -r -g hbllm -d /app -s /sbin/nologin hbllm
+    && groupadd -r -g 1000 hbllm && useradd -r -u 1000 -g hbllm -d /app -s /sbin/nologin hbllm
 
 WORKDIR /app
 

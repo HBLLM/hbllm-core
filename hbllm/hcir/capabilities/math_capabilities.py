@@ -382,7 +382,8 @@ def compute_term_eval(
     """Stateless bounded equational normalization of a `SymTerm` under explicit rules."""
     parsed_term = term_from_dict(term)
     parsed_rules = [RewriteRule.from_dict(r) for r in rules]
-    norm, steps = normalize_term(parsed_term, parsed_rules, fuel=max(1, int(fuel)))
+    bounded_fuel = max(1, min(int(fuel), 10_000))
+    norm, steps = normalize_term(parsed_term, parsed_rules, fuel=bounded_fuel)
     decoded = decode_peano(norm)
     return {
         "term": term_to_dict(norm),
@@ -419,6 +420,24 @@ def _safe_factorial(n: int | float) -> int:
     return math.factorial(int(n))
 
 
+def _safe_pow(base: Any, exp: Any, mod: Any | None = None) -> Any:
+    if (
+        isinstance(base, bool)
+        or isinstance(exp, bool)
+        or (mod is not None and isinstance(mod, bool))
+    ):
+        raise ValueError("Boolean operands are not permitted in pow()")
+    exp_f = float(exp)
+    base_f = float(base)
+    if not (math.isfinite(exp_f) and math.isfinite(base_f)):
+        raise ValueError("Non-finite operand in pow()")
+    if abs(exp_f) > 1000 or (abs(exp_f) > 10 and abs(base_f) > 1e6):
+        raise ValueError("Exponent exceeds bounded safety limit")
+    if mod is not None:
+        return pow(base, exp, mod)
+    return pow(base, exp)
+
+
 _SAFE_MATH_FUNCS: dict[str, Callable[..., Any]] = {
     "sqrt": math.sqrt,
     "sin": math.sin,
@@ -441,13 +460,30 @@ _SAFE_MATH_FUNCS: dict[str, Callable[..., Any]] = {
     "min": min,
     "max": max,
     "sum": sum,
-    "pow": pow,
+    "pow": _safe_pow,
 }
 
+_MAX_MATH_AST_DEPTH = 64
+_MAX_MATH_AST_NODES = 256
 
-def _eval_math_ast(node: ast.AST, variables: Mapping[str, float]) -> Any:
+
+def _eval_math_ast(
+    node: ast.AST,
+    variables: Mapping[str, float],
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Any:
+    if _depth > _MAX_MATH_AST_DEPTH:
+        raise ValueError("Math expression exceeds maximum nesting depth")
+    if _budget is None:
+        _budget = [_MAX_MATH_AST_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise ValueError("Math expression exceeds maximum AST node budget")
+
     if isinstance(node, ast.Expression):
-        return _eval_math_ast(node.body, variables)
+        return _eval_math_ast(node.body, variables, _depth=_depth + 1, _budget=_budget)
     if isinstance(node, ast.Constant):
         if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             return node.value
@@ -462,14 +498,12 @@ def _eval_math_ast(node: ast.AST, variables: Mapping[str, float]) -> Any:
         unary_fn = _SAFE_MATH_UNARYOPS.get(type(node.op))
         if unary_fn is None:
             raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
-        return unary_fn(_eval_math_ast(node.operand, variables))
+        return unary_fn(_eval_math_ast(node.operand, variables, _depth=_depth + 1, _budget=_budget))
     if isinstance(node, ast.BinOp):
-        left = _eval_math_ast(node.left, variables)
-        right = _eval_math_ast(node.right, variables)
+        left = _eval_math_ast(node.left, variables, _depth=_depth + 1, _budget=_budget)
+        right = _eval_math_ast(node.right, variables, _depth=_depth + 1, _budget=_budget)
         if isinstance(node.op, ast.Pow):
-            if abs(float(right)) > 1000 or (abs(float(right)) > 10 and abs(float(left)) > 1e6):
-                raise ValueError("Exponent exceeds bounded safety limit")
-            return left**right
+            return _safe_pow(left, right)
         bin_fn = _SAFE_MATH_BINOPS.get(type(node.op))
         if bin_fn is None:
             raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
@@ -480,10 +514,10 @@ def _eval_math_ast(node: ast.AST, variables: Mapping[str, float]) -> Any:
         fn = _SAFE_MATH_FUNCS.get(node.func.id)
         if fn is None:
             raise ValueError(f"Unknown mathematical function: {node.func.id}")
-        args = [_eval_math_ast(a, variables) for a in node.args]
+        args = [_eval_math_ast(a, variables, _depth=_depth + 1, _budget=_budget) for a in node.args]
         return fn(*args)
     if isinstance(node, (ast.List, ast.Tuple)):
-        return [_eval_math_ast(e, variables) for e in node.elts]
+        return [_eval_math_ast(e, variables, _depth=_depth + 1, _budget=_budget) for e in node.elts]
     raise ValueError(f"Unsupported math syntax: {type(node).__name__}")
 
 
@@ -503,7 +537,10 @@ def compute_math_eval(
 ) -> dict[str, Any]:
     """Safely evaluate arithmetic expressions (AST-only) or normalize `SymTerm` forms."""
     if term is not None:
-        out = compute_term_eval(term, rules=rules, fuel=fuel)
+        try:
+            out = compute_term_eval(term, rules=rules, fuel=fuel)
+        except (TypeError, ValueError, RecursionError) as exc:
+            return {"ok": False, "error": str(exc)}
         return {
             "ok": True,
             "expression": str(expression or out.get("formatted", "")),
@@ -523,14 +560,25 @@ def compute_math_eval(
     try:
         parsed = ast.parse(expr_str, mode="eval")
         val = _eval_math_ast(parsed, variables or {})
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError) as exc:
+        if isinstance(val, complex):
+            raise ValueError("Complex numeric results are not supported")
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError("Numeric result is non-finite")
+        if isinstance(val, float) and val.is_integer() and abs(val) < 1e15:
+            normalized_val: Any = int(val)
+        else:
+            normalized_val = val
+        rendered = _format_numeric_result(normalized_val)
+    except (
+        SyntaxError,
+        ValueError,
+        TypeError,
+        ZeroDivisionError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
         return {"ok": False, "expression": expr_str, "error": str(exc)}
 
-    if isinstance(val, float) and val.is_integer() and abs(val) < 1e15:
-        normalized_val: int | float = int(val)
-    else:
-        normalized_val = val
-    rendered = _format_numeric_result(normalized_val)
     return {
         "ok": True,
         "expression": expr_str,

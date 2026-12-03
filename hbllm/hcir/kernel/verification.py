@@ -177,7 +177,7 @@ class ScopeVerifier:
             )
         if op.op in (TransactionOp.ADD_EDGE, TransactionOp.UPSERT_EDGE):
             return self._verify_edge_scope(
-                op, workspace, transaction, effective, pending, ws_tenant
+                op, workspace, transaction, effective, privileged, pending, ws_tenant
             )
         if op.op == TransactionOp.REMOVE_EDGE:
             return self._verify_remove_edge(
@@ -320,6 +320,7 @@ class ScopeVerifier:
         workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
         effective: str,
+        privileged: bool,
         pending: dict[str, tuple[str, str]],
         ws_tenant: str | None,
     ) -> bool:
@@ -328,15 +329,24 @@ class ScopeVerifier:
             endpoint_ids = [
                 str(n) for n in [*op.edge_data.get("sources", []), *op.edge_data.get("targets", [])]
             ]
-        if op.op == TransactionOp.UPSERT_EDGE and op.edge_id:
-            existing_edge = workspace.get_edge(op.edge_id)
-            if existing_edge is not None:
-                endpoint_ids.extend([*existing_edge.sources, *existing_edge.targets])
-        elif op.op == TransactionOp.UPSERT_EDGE and op.edge_data:
-            eid = op.edge_data.get("id") or op.edge_id
+        existing_edge = None
+        if op.op == TransactionOp.UPSERT_EDGE:
+            eid = op.edge_id or (op.edge_data.get("id") if op.edge_data else None)
             existing_edge = workspace.get_edge(eid) if eid else None
             if existing_edge is not None:
                 endpoint_ids.extend([*existing_edge.sources, *existing_edge.targets])
+        if existing_edge is not None and not privileged:
+            existing_eps = [*existing_edge.sources, *existing_edge.targets]
+            if existing_eps and all(
+                (n := workspace.get_node(ep)) is not None
+                and n.scope.security_level == SecurityLevel.SYSTEM
+                for ep in existing_eps
+            ):
+                self._reject(
+                    transaction,
+                    f"Scope violation: UPSERT_EDGE on SYSTEM edge '{existing_edge.id}' requires SYSTEM grant",
+                )
+                return False
         for nid in endpoint_ids:
             if not self._edge_endpoint_ok(nid, workspace, effective, pending, ws_tenant):
                 self._reject(
@@ -493,6 +503,25 @@ class SchemaVerifier:
                     "MODIFY_NODE: changes may not alter 'id' or 'node_type'",
                 )
                 return False
+            bytecode_stream = op.changes.get("bytecode_stream")
+            if bytecode_stream is not None:
+                from hbllm.hcir.stream_verifier import verify_stream_data
+
+                existing_node = workspace.get_node(op.node_id)
+                params = op.changes.get(
+                    "parameters",
+                    getattr(existing_node, "parameters", None)
+                    if existing_node is not None
+                    else None,
+                )
+                for issue in verify_stream_data(bytecode_stream, parameters=params):
+                    if issue.severity == "error":
+                        self._reject(
+                            transaction,
+                            f"MODIFY_NODE: bytecode_stream instruction {issue.instruction_index}: "
+                            f"{issue.message}",
+                        )
+                        return False
 
         elif op.op == TransactionOp.REMOVE_NODE:
             if not op.node_id:

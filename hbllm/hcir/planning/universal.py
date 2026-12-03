@@ -1011,16 +1011,16 @@ class UniversalSymbolicPlanner:
     def _register_skill_node(self, skill: SkillNode, workspace: Any | None = None) -> None:
         existing = self.consolidated_skills.get(skill.id)
         if existing is not None:
-            # Frozen SkillNode: update performance counters on the registry entry.
-            object.__setattr__(existing, "alpha_success", existing.alpha_success + 1.0)
-            object.__setattr__(existing, "invocation_count", existing.invocation_count + 1)
-            total = max(1e-6, existing.alpha_success + existing.beta_failure)
-            object.__setattr__(
-                existing,
-                "success_rate",
-                max(0.0, min(1.0, existing.alpha_success / total)),
+            new_alpha = existing.alpha_success + 1.0
+            total = max(1e-6, new_alpha + existing.beta_failure)
+            target = existing.model_copy(
+                update={
+                    "alpha_success": new_alpha,
+                    "invocation_count": existing.invocation_count + 1,
+                    "success_rate": max(0.0, min(1.0, new_alpha / total)),
+                }
             )
-            target = existing
+            self.consolidated_skills[skill.id] = target
         else:
             if len(self.consolidated_skills) >= _MAX_SKILLS:
                 weakest = min(
@@ -1155,16 +1155,22 @@ class UniversalSymbolicPlanner:
             self.active_skill_id = None
         if skill is None:
             return
-        # SkillNode is frozen; update the in-memory performance counters on the
-        # live registry entry (persisted separately via skill store commits).
-        object.__setattr__(skill, "invocation_count", skill.invocation_count + 1)
+        new_alpha = skill.alpha_success
+        new_beta = skill.beta_failure
         revisit_loop = self._state_visit_counts.get(curr_sig, 0) >= 2
         if is_success or (goal_improved and not is_failure):
-            object.__setattr__(skill, "alpha_success", skill.alpha_success + 1.0)
+            new_alpha += 1.0
         elif is_failure or revisit_loop or changed_count == 0:
-            object.__setattr__(skill, "beta_failure", skill.beta_failure + 1.0)
-        total = max(1e-6, skill.alpha_success + skill.beta_failure)
-        object.__setattr__(skill, "success_rate", max(0.0, min(1.0, skill.alpha_success / total)))
+            new_beta += 1.0
+        total = max(1e-6, new_alpha + new_beta)
+        self.consolidated_skills[skill.id] = skill.model_copy(
+            update={
+                "invocation_count": skill.invocation_count + 1,
+                "alpha_success": new_alpha,
+                "beta_failure": new_beta,
+                "success_rate": max(0.0, min(1.0, new_alpha / total)),
+            }
+        )
 
     def _record_failed_prefixes(
         self,
@@ -1725,9 +1731,14 @@ class UniversalSymbolicPlanner:
             self.active_plan_queue.clear()
             self.replan_count += 1
             if self.active_skill_id and (sk := self.consolidated_skills.get(self.active_skill_id)):
-                object.__setattr__(sk, "beta_failure", sk.beta_failure + 1.0)
-                total = max(1e-6, sk.alpha_success + sk.beta_failure)
-                object.__setattr__(sk, "success_rate", max(0.0, min(1.0, sk.alpha_success / total)))
+                new_beta = sk.beta_failure + 1.0
+                total = max(1e-6, sk.alpha_success + new_beta)
+                self.consolidated_skills[sk.id] = sk.model_copy(
+                    update={
+                        "beta_failure": new_beta,
+                        "success_rate": max(0.0, min(1.0, sk.alpha_success / total)),
+                    }
+                )
             self.active_skill_id = None
 
     def _update_conflict_state(

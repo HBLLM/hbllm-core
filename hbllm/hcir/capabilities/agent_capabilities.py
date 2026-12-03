@@ -56,16 +56,18 @@ def _normalize_capabilities(raw: Any) -> list[str]:
 
 
 def _resolve_tenant_id(params: dict[str, Any], workspace: Any | None) -> str:
+    ws_tenant = getattr(workspace, "tenant_id", None)
+    if ws_tenant:
+        return str(ws_tenant)
     explicit = params.get("tenant_id")
     if explicit:
         return str(explicit)
-    ws_tenant = getattr(workspace, "tenant_id", None)
-    return str(ws_tenant or "default")
+    return "default"
 
 
 def _peer_visible_to_tenant(peer: AgentIdentity, tenant_id: str) -> bool:
     peer_tenant = str((peer.metadata or {}).get("tenant_id") or "default")
-    return tenant_id == "default" or peer_tenant in (tenant_id, "default")
+    return peer_tenant == tenant_id
 
 
 class AgentCapabilityExecutor:
@@ -160,6 +162,12 @@ class AgentCapabilityExecutor:
             raw_name = f"agent_{uuid.uuid4().hex[:6]}"
         slug = _SLUG_RE.sub("_", raw_name).strip("_").lower() or uuid.uuid4().hex[:8]
         agent_id = str(params.get("agent_id") or slug)
+        existing_peer = self._coordinator._peers.get(agent_id)
+        if existing_peer is not None and not _peer_visible_to_tenant(existing_peer, tenant_id):
+            return {
+                "ok": False,
+                "error": f"Agent ID '{agent_id}' is already registered to another tenant.",
+            }
         capabilities = _normalize_capabilities(
             params.get("capabilities") or params.get("required_capabilities")
         )
@@ -216,9 +224,7 @@ class AgentCapabilityExecutor:
         visible = [
             p
             for p in all_peers
-            if tenant_id == "default"
-            or str((p.get("metadata") or {}).get("tenant_id") or "default")
-            in (tenant_id, "default")
+            if str((p.get("metadata") or {}).get("tenant_id") or "default") == tenant_id
         ]
         if not visible:
             return {
