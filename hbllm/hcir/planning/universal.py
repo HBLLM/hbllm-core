@@ -85,7 +85,7 @@ from hbllm.hcir.planning.synergies import (
 )
 from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspaceGeometry
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.types import Provenance
+from hbllm.hcir.types import Provenance, SecurityLevel
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 _THREAD_LOOP = threading.local()
@@ -889,9 +889,21 @@ class UniversalSymbolicPlanner:
         elif getattr(workspace, "graph", None) is not None:
             graphs.append(workspace.graph)
 
+        ws_tenant = getattr(workspace, "tenant_id", None)
         hydrated = 0
         for g in graphs:
             for node in g.nodes.values():
+                if ws_tenant:
+                    scope = getattr(node, "scope", None)
+                    if scope is not None:
+                        sec = getattr(scope, "security_level", None)
+                        is_sys = (
+                            sec is not None
+                            and str(getattr(sec, "value", sec)) == SecurityLevel.SYSTEM.value
+                        )
+                        node_tenant = getattr(scope, "tenant_id", None)
+                        if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
+                            continue
                 if isinstance(node, ActionNode):
                     schema = ActionSchema.from_action_node(node)
                     if schema.action_id not in self.action_schemas:

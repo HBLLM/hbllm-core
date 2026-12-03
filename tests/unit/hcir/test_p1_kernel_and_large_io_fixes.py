@@ -239,3 +239,65 @@ async def test_interpreter_atomic_rolls_back_on_rejected_assert() -> None:
     assert res.success is False
     assert ws.get_node("g_atomic_ok") is None
     assert ws.get_node("c_atomic_forbidden_sys") is None
+
+
+def test_native_graph_adapter_removal_and_hash_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NativeGraphAdapter removal and canonical_hash match pure-Python fallback."""
+    from hbllm.hcir import native_adapter as na_mod
+    from hbllm.hcir.native_adapter import NativeGraphAdapter
+
+    native = NativeGraphAdapter()
+    assert native.is_native is True
+    monkeypatch.setattr(na_mod, "_PyNativeGraph", None)
+    py_fb = NativeGraphAdapter()
+    assert py_fb.is_native is False
+
+    for g in (native, py_fb):
+        g.add_node("n1", HCIRNodeType.CONCEPT, properties={"k": "v"})
+        g.add_node("n2", HCIRNodeType.CONCEPT)
+        g.add_node("n3", HCIRNodeType.CONCEPT)
+        g.add_edge("e1", HCIREdgeType.CAUSES, ["n1"], ["n2"], weight=1.0)
+        g.add_edge("e2", HCIREdgeType.CAUSES, ["n2"], ["n3"], weight=1.0)
+
+    assert native.canonical_hash() == py_fb.canonical_hash()
+    native.remove_node("n2")
+    py_fb.remove_node("n2")
+    assert native.node_count == py_fb.node_count == 2
+    assert native.edge_count == py_fb.edge_count == 0
+    assert (
+        native.nodes_of_type(HCIRNodeType.CONCEPT)
+        and len(native.nodes_of_type(HCIRNodeType.CONCEPT)) == 2
+    )
+    assert native.canonical_hash() == py_fb.canonical_hash()
+
+
+def test_tenant_filtered_workspace_hydration() -> None:
+    """UniversalSymbolicPlanner and HCIRSymbolicWorldTheory skip foreign-tenant nodes during hydration."""
+    from hbllm.hcir.graph import LearnedRuleNode, SkillNode
+    from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
+    from hbllm.hcir.world.causal.theory import HCIRSymbolicWorldTheory
+
+    ws = HCIRWorkspaceState(tenant_id="tenant_a")
+    ws.graph.add_node(SkillNode(id="skill_a", skill_name="a", scope=Scope(tenant_id="tenant_a")))
+    ws.graph.add_node(SkillNode(id="skill_b", skill_name="b", scope=Scope(tenant_id="tenant_b")))
+    ws.graph.add_node(ConceptNode(id="c_a", label="ca", scope=Scope(tenant_id="tenant_a")))
+    ws.graph.add_node(ConceptNode(id="c_b", label="cb", scope=Scope(tenant_id="tenant_b")))
+    ws.graph.add_node(
+        LearnedRuleNode(
+            id="r_b",
+            condition="x",
+            prediction="y",
+            scope=Scope(tenant_id="tenant_b"),
+        )
+    )
+
+    planner = UniversalSymbolicPlanner()
+    planner.hydrate_from_workspace(ws)
+    assert "skill_a" in planner.consolidated_skills
+    assert "skill_b" not in planner.consolidated_skills
+
+    theory = HCIRSymbolicWorldTheory()
+    theory.hydrate_from_workspace(ws)
+    assert "c_a" in theory.learned_concepts
+    assert "c_b" not in theory.learned_concepts
+    assert "r_b" not in theory.learned_rules

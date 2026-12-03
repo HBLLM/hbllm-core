@@ -241,18 +241,48 @@ for mod_name in critical_modules:
 from hbllm.serving.api import app
 assert app.title
 
-# Walk every shipped submodule in the wheel and verify no hbllm.*/experiments.* import is missing
+# Verify every shipped module in the wheel via AST import-graph checks (fast & hermetic)
+import ast
+
+hbllm_root = site_dir / "hbllm"
+shipped_modules = set()
+py_files = []
+for py_path in sorted(hbllm_root.rglob("*.py")):
+    rel = py_path.relative_to(site_dir)
+    parts = list(rel.with_suffix("").parts)
+    is_pkg = parts[-1] == "__init__"
+    mod_name = ".".join(parts[:-1] if is_pkg else parts)
+    shipped_modules.add(mod_name)
+    py_files.append((py_path, mod_name, is_pkg))
+
 failures = []
-for mod_info in pkgutil.walk_packages([str(site_dir / "hbllm")], prefix="hbllm."):
-    try:
-        importlib.import_module(mod_info.name)
-    except ModuleNotFoundError as exc:
-        missing_name = exc.name or ""
-        if missing_name.startswith("hbllm") or missing_name.startswith("experiments"):
-            failures.append(f"{{mod_info.name}}: {{exc}}")
-    except Exception:
-        # Non-import runtime errors (e.g. optional hardware drivers) are ignored; missing hbllm modules are fatal
-        pass
+for py_path, mod_name, is_pkg in py_files:
+    tree = ast.parse(py_path.read_text(encoding="utf-8", errors="ignore"), filename=str(py_path))
+    pkg_parts = mod_name.split(".") if is_pkg else mod_name.split(".")[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if name == "experiments" or name.startswith("experiments."):
+                    failures.append(f"{{mod_name}}: forbidden import {{name}}")
+                elif (name == "hbllm" or name.startswith("hbllm.")) and name not in shipped_modules:
+                    failures.append(f"{{mod_name}}: missing shipped module {{name}}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                up = node.level - 1
+                base_parts = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
+                target = ".".join(base_parts + ([node.module] if node.module else []))
+            else:
+                target = node.module or ""
+            if target == "experiments" or target.startswith("experiments."):
+                failures.append(f"{{mod_name}}: forbidden import from {{target}}")
+            elif target == "hbllm" or target.startswith("hbllm."):
+                if target not in shipped_modules:
+                    sub_ok = any(
+                        f"{{target}}.{{al.name}}" in shipped_modules for al in node.names
+                    )
+                    if not sub_ok:
+                        failures.append(f"{{mod_name}}: missing shipped module {{target}}")
 
 assert not failures, "Missing hbllm/experiments imports in wheel:\\n" + "\\n".join(failures)
 print("WHEEL_CLEAN_BOOT_OK")

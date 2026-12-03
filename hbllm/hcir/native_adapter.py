@@ -170,6 +170,20 @@ class NativeGraphAdapter:
 
     def remove_node(self, node_id: str) -> None:
         """Remove a node and clean up connected index entries."""
+        incident_eids: set[str] = set()
+        if self._native is not None:
+            for e in self._native.edges_from(node_id):
+                if "id" in e:
+                    incident_eids.add(str(e["id"]))
+            for e in self._native.edges_to(node_id):
+                if "id" in e:
+                    incident_eids.add(str(e["id"]))
+        else:
+            incident_eids.update(self._py_outgoing.get(node_id, []))
+            incident_eids.update(self._py_incoming.get(node_id, []))
+        for eid in incident_eids:
+            self.remove_edge(eid)
+
         self._removed_nodes.add(node_id)
         self._node_ids.discard(node_id)
         if self._native is not None and hasattr(self._native, "remove_node"):
