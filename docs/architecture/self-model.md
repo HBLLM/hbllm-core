@@ -205,7 +205,7 @@ During task planning, the system employs an **Epsilon-Greedy Multi-Armed Bandit*
 !!! info "Architecture Decision"
     See **[ADR 002: Operational Architecture](../adr/0002-operational-architecture-and-governance.md)** for the rationale behind separating persistent self-competence from live operational telemetry (historically named `DigitalTwin`, now unified into the Pure-HCIR kernel).
 
-In the Pure-HCIR Cognitive OS, live operational telemetry is decoupled from durable self-competence via **`KernelTelemetry`** (`hbllm.hcir.kernel.telemetry`), **`CognitiveTimeline`** (`hbllm.telemetry.timeline`), and ephemeral **`WorkspaceTier.META`** statistics (`TieredWorkspace.populate_meta_stats()`):
+In the Pure-HCIR Cognitive OS, live operational telemetry is decoupled from durable self-competence via **`KernelTelemetry`** (`hbllm.hcir.kernel.telemetry`), **`ReplayDebugger`** (`hbllm.hcir.replay_debugger`), and ephemeral **`WorkspaceTier.META`** statistics (`TieredWorkspace.populate_meta_stats()`):
 
 | Aspect | Durable Self-Competence | Live Operational Telemetry |
 |---|---|---|

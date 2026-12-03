@@ -92,8 +92,8 @@ flowchart TB
   - Optional `BoundedLLMTransducerProvider` enforces a hard `<= 16,384`-token prompt ceiling (`attach_bounded_transducer_from_env`); optional `OpenAICompatibleDenseVectorIndex` supplies LRU-cached embeddings (`attach_dense_vector_index_from_env`); `CompilerUnitVerifier` runs Tier-2 `run_sandboxed_command` syntax/test checks.
 - **Symbolic Math Discovery from `1M+` Corpora (`hbllm.hcir.reasoning.mathematical_corpus_bridge`):**
   - `MathematicalCorpusEngine` scans distant empirical examples, axioms, and conjectures across ingested spans using `ContextNavigatorOperator` and feeds them into `MathematicalDiscoveryOperator` / `MathematicalTheoryEngine` (fixed-point dependency Peano rule synthesis with zero hardcoded domain math functions, equational + structural induction proving, counterexample falsification, tenant-scoped `SkillNode` / `LearnedRuleNode` / `BeliefNode` + `DERIVED_FROM` commits, and verified report compilation).
-- **Out-of-Core Training & Verified SFT/DPO Export (`hbllm.training.out_of_core_training`, `hbllm.hcir.language.reading_curriculum`):**
-  - `OutOfCoreTrainingCorpus` replaces full-corpus in-memory raw text lists in `run_cognitive_pretrain` / `CognitiveTrainer` with streaming JSONL → `SQLiteSpanStore` ingestion and bounded per-batch reads (`TrainingMemory.get_hard_span_refs()`).
+- **Out-of-Core Training & Verified Dataset Export (`hbllm.training.out_of_core_training`, `hbllm.hcir.language.reading_curriculum`):**
+  - `OutOfCoreTrainingCorpus` streams JSONL corpora into `SQLiteSpanStore` with bounded per-batch reads and hard-span replay via `TrainingMemory.get_hard_span_refs()` (`plugins/hbllm_hf_trainer`).
   - `ReadingCurriculumIngestor.ingest_span_store(...)` performs resumable hash-checkpointed Track T4 reading + `ContradictionOperator` audits directly over `ISpanStore`.
-  - `compile_verified_training_datasets(...)`, `export_sft_examples(...)`, and `export_dpo_preference_pairs(...)` capture failed `OutputCompiler` repair attempts into verified Alpaca SFT and `(chosen, rejected)` DPO JSONL datasets.
+  - `compile_verified_training_datasets(...)`, `export_sft_examples(...)`, and `export_dpo_preference_pairs(...)` capture failed `OutputCompiler` repair attempts into verified instruction and preference JSONL datasets.
 

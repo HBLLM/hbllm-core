@@ -215,7 +215,7 @@ for act_word in ("push", "move", "grab", "pull"):
 
 1. **No Single-Task Solvers or Game Hacks in Core:** Never insert task-specific heuristics or ARC-AGI solvers into `core/hbllm/`.
 2. **No Direct SQLite / DB Queries:** Never call `sqlite3.connect` / `aiosqlite.connect` outside `stores/`, `persistence/`, or `security/`. Route through `HCIRMemoryBackend` / `TieredWorkspace`.
-3. **No External LLM Imports in Core:** Never import `openai`, `anthropic`, `litellm`, `transformers`, `plugins.llm_scaffold`, or `hbllm.serving.provider` inside `hbllm/hcir/**`.
+3. **No External LLM Imports in Core:** Never import `openai`, `anthropic`, `litellm`, `transformers`, or `plugins.llm_scaffold` inside `hbllm/hcir/**` (and `hbllm/serving/` runs strictly Pure-HCIR with zero external LLM providers).
 4. **No Bypassing `ConstitutionalVerifier`:** Never commit unvalidated state or instantiate production `TransactionManager(..., verification_stages=[])`.
 5. **No Monkey-Patching / Band-Aid Fixes:** Always upgrade toward [ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md) and the [Migration Plan](docs/architecture/homoiconic-vm-migration-plan.md).
 6. **No Ad-Hoc Engine Attributes:** Never add `_last_*` or `_feedback_assimilated` fields on `AutonomousEpistemicEngine` or `view.state` (Rule 1.8).
@@ -257,8 +257,11 @@ HBLLM/core/
 │   │   ├── snn/                     # LIF, STDP, STP, WTA, oscillations, perception
 │   │   └── capabilities/            # Curiosity, BeliefConflictResolver, sandboxed executors
 │   ├── runtime/bootstrap.py         # Single composition root (build_cognitive_system)
-│   ├── drivers/cognitive_blackbox.py, runtime/, native/, network/, security/
-│   └── serving/                     # FastAPI/MCP server + per-tenant CognitiveSystemRegistry + LargeIOService
+│   ├── drivers/                     # CognitiveBlackbox, knowledge_graph, spatial_planner, hardware drivers
+│   ├── hbpkg/                       # .hbpkg packaging, SKILL.md parser & installer
+│   ├── persistence/                 # persistence service, db_pool, sqlite_profiles, backup
+│   ├── serving/                     # FastAPI/MCP server, CognitiveSystemRegistry, LargeIOService, WorkspaceManager
+│   └── config/, network/, observability/, perception/, plugin/, security/, training/, utils/
 ├── rust/, plugins/, benchmarks/suites/, graphify-out/, tests/
 └── docs/
     ├── adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md

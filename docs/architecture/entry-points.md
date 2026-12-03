@@ -67,7 +67,7 @@ system: CognitiveSystem = build_cognitive_system(config)
 
 ### 2.3 Serving & Driver Entry Points
 
-- **`CognitiveSystemRegistry` (`hbllm.serving.cognitive_registry`):** Lazily provisions one isolated `CognitiveSystem` per `tenant_id` via `build_cognitive_system()`, backing `/v1/chat`, `/v1/chat/stream`, `/v1/chat/completions`, `/v1/chat/ws`, `GET /v1/memory/{session_id}`, and `GET /v1/rules` Pure-HCIR first (`X-HBLLM-Engine: pure-hcir`) before optional external `serving/provider.py` fallback.
+- **`CognitiveSystemRegistry` (`hbllm.serving.cognitive_registry`):** Lazily provisions one isolated `CognitiveSystem` per `tenant_id` via `build_cognitive_system()`, backing `/v1/chat`, `/v1/chat/stream`, `/v1/chat/completions`, `/v1/chat/ws`, `GET /v1/memory/{session_id}`, and `GET /v1/rules` 100% Pure-HCIR (`X-HBLLM-Engine: pure-hcir`).
 - **`CognitiveBlackbox` (`hbllm.drivers.cognitive_blackbox`):** Thin modality adapter wrapping per-source `CognitiveSystem` instances built via `build_cognitive_system()`, delegating `step()` / `adapt_to_observation()` / `reset()` directly into `AutonomousEpistemicEngine` with explicit `tenant_id` scoping.
 
 ---
@@ -91,7 +91,7 @@ Executable via `python -m hbllm [COMMAND] [ARGS]...` or `hbllm [COMMAND] [ARGS].
 | | `hbllm bench profile` | Profiles substrate & full `32×32` 5-stage cognitive step latency |
 | **`plugin`** | `hbllm plugin list` / `hbllm plugin new <name>` | Lists or scaffolds plugins under `plugins/` |
 | **Top-level** | `hbllm diagnostics` | Full runtime, Rust SIMD, and Cognitive OS check |
-| | `hbllm info` | Displays the 9 architectural invariants and 5-stage cortical loop |
+| | `hbllm info` | Displays the 10 architectural invariants and 5-stage cortical loop |
 | | `hbllm serve [--host ... --port ... --workers ...]` | Starts the FastAPI REST + MCP server (`uvicorn hbllm.serving.api:app`) |
 | | `hbllm agent` / `hbllm code "<prompt>"` | Developer CLI utilities |
 | | `hbllm daemon [run\|install\|uninstall\|status]` | Background daemon lifecycle management |

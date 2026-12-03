@@ -32,9 +32,8 @@ The following audit waves and architectural upgrades are implemented, verified, 
    - Run live `psycopg` integration tests in CI against a real PostgreSQL container exercising `PostgresEventStore`, `PostgresSpanStore`, and concurrent `CognitiveSystemRegistry` workers.
    - Transition `helm/hbllm/values-production.yaml` from `replicaCount: 1` + `Recreate` to `replicaCount >= 2` + `RollingUpdate` once PostgreSQL persistence is enabled in deployment tests.
    - Either wire `HBLLM_BUS_BACKEND=redis` in `_boot_brain()` + include `redis` in the runtime image (`Dockerfile`), or remove the dead configuration option.
-3. **Dead / Orphan Code & Dual-Stack Consolidation:**
-   - Audit and retire or wire the 21 zero-importer modules outside `hbllm/hcir/`, the 20/23 unused `hbllm/hcir/snn/` modules, and the 3 unused Rust crates (`hbllm_confidence`, `hbllm_policy_eval`, `hbllm_network_utils`).
-   - Consolidate or retire the legacy `hbllm/memory/` stack in favor of `TieredWorkspace` + `ISpanStore`.
+3. **Dead / Orphan Code & Dual-Stack Consolidation (Completed for Legacy LLM/Memory Packages):**
+   - Legacy `hbllm/memory/`, `hbllm/model/`, `hbllm/modules/`, `hbllm/data/`, `hbllm/knowledge/`, `hbllm/core/`, `hbllm/graph/`, `hbllm/telemetry/`, `hbllm/testing/`, `hbllm/experiment/`, `hbllm/execution/`, `hbllm/skills/`, `hbllm/workspace/`, and external LLM providers (`hbllm/serving/provider.py`, `LLMCognitionAdapter`) have been removed or relocated (`hbllm.drivers.knowledge_graph`, `hbllm.hbpkg`, `hbllm.persistence.backup`, `hbllm.serving.workspace_manager`). Next: evaluate the remaining unused `hbllm/hcir/snn/` submodules and unused Rust crates (`hbllm_confidence`, `hbllm_policy_eval`, `hbllm_network_utils`).
 4. **Decide SGE / `CorticalGroundingBridge` Fate:**
    - Either properly wire `CorticalGroundingBridge` into `UniversalSymbolicPlanner` (fixing `ctx=None` calls and deleted `HCIRSymbolicWorldTheory` references) and demonstrate `Δ > 0` on appearance/scale-shifted closed-loop tasks, or set `enable_grounding=False` by default.
 
@@ -48,7 +47,7 @@ The following audit waves and architectural upgrades are implemented, verified, 
    - `hbllm/hcir/planning/output_compiler.py`: detect same-wave sibling contradictions and run contract/contradiction checks on resumed units; align DPO `chosen`/`rejected` truncation limits.
    - `hbllm/hcir/validation.py` (`GraphValidator._check_dependency_cycles`): fix missed 2-node cycles when a node carries a sibling edge.
    - Bind `ContextNavigatorOperator` via `bind_substrates()` in the default operator registry.
-   - Secure `plugins/hbllm_telegram` (require allowlisted user/chat auth) and clean up stale `hbllm.experiment.statistics` imports in `babyai_adapter`.
+   - Secure `plugins/hbllm_telegram` (require allowlisted user/chat auth). (`babyai_adapter` `ExperimentStatistics` has been localized into `plugins/babyai_adapter/statistics.py`.)
 4. **Static Analysis Ratchet Expansion:**
    - Progressively move `hbllm.serving.*`, `hbllm.hcir.world.*`, `hbllm.hcir.planning.*`, and `hbllm.hcir.language.*` into strict `[[tool.mypy.overrides]]` in `pyproject.toml`.
    - Expand `tests/unit/architecture/test_structural_debt_ratchet.py` and `test_homoiconic_invariants.py` to scan all of `hbllm/hcir/**` and `adapters/`.

@@ -12,7 +12,7 @@ description: "Event-sourced, 100% LLM-free neuro-symbolic cognitive operating sy
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Rust](https://img.shields.io/badge/Rust-13%20Crates-orange.svg)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/Tests-377%20Core%20%2B%2080%20Plugin%20Suites-brightgreen.svg)](#)
+[![Tests](https://img.shields.io/badge/Tests-331%20Core%20%2B%2084%20Plugin%20Suites-brightgreen.svg)](#)
 [![Held-Out v2](https://img.shields.io/badge/Held--Out%20v2-94.2%25%20Zero--Shot-cyan.svg)](api/benchmarks.md)
 [![Large I/O](https://img.shields.io/badge/Large%20I%2FO-1M%2B%20In%20%2F%20500k%2B%20Out-purple.svg)](architecture/large-scale-io.md)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://github.com/hbllm/hbllm-core/blob/master/LICENSE.md)
@@ -53,7 +53,7 @@ Most AI frameworks bolt prompts and vector databases onto an external LLM and tr
 </div>
 <div class="feature-card">
 <h3>📚 Large-Scale Out-of-Core I/O</h3>
-<p>Lossless <code>SQLiteSpanStore</code> (<code>HBZ1</code>), Rust Rayon scans, <code>HierarchicalCorpusIndex</code>, <code>OutputCompiler</code> verified 500k+ DAGs, symbolic math discovery, and out-of-core SFT/DPO training with 0 core LLM calls. <a href="architecture/large-scale-io.md">Large-Scale I/O &rarr;</a></p>
+<p>Lossless <code>SQLiteSpanStore</code> (<code>HBZ1</code>), Rust Rayon scans, <code>HierarchicalCorpusIndex</code>, <code>OutputCompiler</code> verified 500k+ DAGs, symbolic math discovery, and out-of-core ingestion with 0 core LLM calls. <a href="architecture/large-scale-io.md">Large-Scale I/O &rarr;</a></p>
 </div>
 <div class="feature-card">
 <h3>⚡ Neuromorphic SNN Engine</h3>

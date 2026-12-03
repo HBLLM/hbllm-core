@@ -48,14 +48,14 @@ graph TB
 
 All memory is stored as typed HCIR graph nodes in the persistent workspace tier. Each node carries `Scope` (tenant isolation) and `Provenance` (creation metadata).
 
-| Node Type | Class | Replaces | Key Fields |
-|-----------|-------|----------|------------|
-| `EPISODE` | `EpisodeNode` | `EpisodicMemory` (SQLite) | `summary`, `outcome`, `reward` |
-| `CONCEPT` | `ConceptNode` | `SemanticMemory` (vectors) | `label`, `definition`, `domain` |
-| `SKILL` | `SkillNode` | `ProceduralMemory` (SQLite) | `skill_name`, `parameters`, `precondition_pattern`, `postcondition_pattern`, `bytecode_stream` (`ISA v2`), `alpha_success`, `beta_failure` |
-| `CONSTRUCTION` | `ConstructionNode` | Hardcoded regex/verb tables | `language`, `syntactic_template`, `slot_constraints`, `compiled_hcir_template` |
-| `VALUE` | `ValueNode` | `ValueMemory` (SQLite) | `dimension`, `weight` |
-| `BELIEF` | `BeliefNode` | `KnowledgeGraph` (JSON) | `claim`, `belief_type`, `evidence_sources` |
+| Node Type      | Class              | Replaces                    | Key Fields                                                                                                                                 |
+| -------------- | ------------------ | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `EPISODE`      | `EpisodeNode`      | `EpisodicMemory` (SQLite)   | `summary`, `outcome`, `reward`                                                                                                             |
+| `CONCEPT`      | `ConceptNode`      | `SemanticMemory` (vectors)  | `label`, `definition`, `domain`                                                                                                            |
+| `SKILL`        | `SkillNode`        | `ProceduralMemory` (SQLite) | `skill_name`, `parameters`, `precondition_pattern`, `postcondition_pattern`, `bytecode_stream` (`ISA v2`), `alpha_success`, `beta_failure` |
+| `CONSTRUCTION` | `ConstructionNode` | Hardcoded regex/verb tables | `language`, `syntactic_template`, `slot_constraints`, `compiled_hcir_template`                                                             |
+| `VALUE`        | `ValueNode`        | `ValueMemory` (SQLite)      | `dimension`, `weight`                                                                                                                      |
+| `BELIEF`       | `BeliefNode`       | `KnowledgeGraph` (JSON)     | `claim`, `belief_type`, `evidence_sources`                                                                                                 |
 
 ### Storage Example
 
@@ -96,12 +96,12 @@ skill_id = await backend.store_skill(
 
 Memory is organized into four tiers with different lifetimes and scopes:
 
-| Tier | Lifetime | Purpose | Contents |
-|------|----------|---------|----------|
-| **Working** | Task duration | Active reasoning frames | Task-specific nodes, scratchpad |
-| **Brain** | Session duration | Session context | Promoted working nodes, session state |
-| **Persistent** | Forever | Long-term memory | All memory types, knowledge graph |
-| **Meta** | Forever | Self-model | Performance stats, capability metrics |
+| Tier           | Lifetime         | Purpose                 | Contents                              |
+| -------------- | ---------------- | ----------------------- | ------------------------------------- |
+| **Working**    | Task duration    | Active reasoning frames | Task-specific nodes, scratchpad       |
+| **Brain**      | Session duration | Session context         | Promoted working nodes, session state |
+| **Persistent** | Forever          | Long-term memory        | All memory types, knowledge graph     |
+| **Meta**       | Forever          | Self-model              | Performance stats, capability metrics |
 
 ### Promotion Flow
 
@@ -140,14 +140,13 @@ This replaces the previous approach of querying each memory subsystem independen
 
 In the consolidated Pure-HCIR architecture, memory spans four specialized stores wired through `build_cognitive_system()`:
 
-| Store / Component | Module | Role |
-|---|---|---|
-| `TieredWorkspace` & `HCIRMemoryBackend` | `hbllm.hcir.workspace_tiers`, `hbllm.hcir.adapters.hcir_memory_backend` | **Active** — 4-tier graph storage, typed memory nodes, batch promotion, hygiene |
-| `SQLiteEventStore` | `hbllm.hcir.stores.sqlite_event_store` | **Active** — Persistent hash-chained event journal with `compact()` hysteresis |
-| `LexicalOntologyStore` | `hbllm.hcir.stores.ontology_store` | **Active** — SQLite lexical/taxonomic store (`lookup`, `is_a`, `fuzzy_lookup`) |
-| `TransitionKnowledgeBase` | `hbllm.hcir.world.causal.transition_kb` | **Active** — HCIR `BeliefNode` & `LearnedRuleNode` backing for empirical world transitions |
-| `PrefrontalWorkingMemory` | `hbllm.hcir.world.working_memory.memory` | **Active** — Episode-transient working state, inhibitions, and `procedural_library` |
-| `MemoryMigrationProxy` | `hbllm.hcir.adapters.memory_migration_proxy` | **Active** (Phase 5: `LEGACY_REMOVED`) |
+| Store / Component                       | Module                                                                  | Role                                                                                       |
+| --------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `TieredWorkspace` & `HCIRMemoryBackend` | `hbllm.hcir.workspace_tiers`, `hbllm.hcir.adapters.hcir_memory_backend` | **Active** — 4-tier graph storage, typed memory nodes, batch promotion, hygiene            |
+| `SQLiteEventStore`                      | `hbllm.hcir.stores.sqlite_event_store`                                  | **Active** — Persistent hash-chained event journal with `compact()` hysteresis             |
+| `LexicalOntologyStore`                  | `hbllm.hcir.stores.ontology_store`                                      | **Active** — SQLite lexical/taxonomic store (`lookup`, `is_a`, `fuzzy_lookup`)             |
+| `TransitionKnowledgeBase`               | `hbllm.hcir.world.causal.transition_kb`                                 | **Active** — HCIR `BeliefNode` & `LearnedRuleNode` backing for empirical world transitions |
+| `PrefrontalWorkingMemory`               | `hbllm.hcir.world.working_memory.memory`                                | **Active** — Episode-transient working state, inhibitions, and `procedural_library`        |
 
 ---
 
@@ -177,12 +176,12 @@ During idle periods, `ExecutiveRuntime.run_offline_consolidation()` (`hbllm.hcir
 
 ## Memory Topology (Scopes)
 
-| Scope | Tier | Sync Level | Description |
-|-------|------|------------|-------------|
-| **WORKING** | Working | Local-only | Per-task ephemeral state, never synced |
-| **EPISODIC** | Persistent | Swarm-wide | User interaction history |
-| **SEMANTIC** | Persistent | Global/Tenant | Shared domain knowledge |
-| **SENSITIVE** | Persistent | Local-only | PII, credentials (encrypted) |
+| Scope         | Tier       | Sync Level    | Description                            |
+| ------------- | ---------- | ------------- | -------------------------------------- |
+| **WORKING**   | Working    | Local-only    | Per-task ephemeral state, never synced |
+| **EPISODIC**  | Persistent | Swarm-wide    | User interaction history               |
+| **SEMANTIC**  | Persistent | Global/Tenant | Shared domain knowledge                |
+| **SENSITIVE** | Persistent | Local-only    | PII, credentials (encrypted)           |
 
 Access is enforced via Constitutional Governance (`ConstitutionalVerifier`) at the transaction level.
 
@@ -198,35 +197,14 @@ For corpora larger than practical neural context windows (`1M+` tokens), large t
 
 ---
 
-## Migration History
+## Migration History (Completed & Legacy Package Removed)
 
-The transition from legacy stores to HCIR was executed via a 5-phase migration:
+The transition from legacy SQLite stores (`hbllm/memory/`) to Pure-HCIR (`TieredWorkspace` + `HCIRMemoryBackend`) is complete and the legacy `hbllm/memory/` package has been removed:
 
-| Phase | Mode | Description |
-|-------|------|-------------|
-| 1 | READ_THROUGH | Legacy authoritative, HCIR warmed from legacy recalls |
-| 2 | DUAL_WRITE | Both written, legacy authoritative for reads |
-| 3 | SHADOW_READ | Both read in parallel, divergence tracked |
-| 4 | HCIR_PRIMARY | HCIR authoritative, legacy for rollback |
-| **5** | **LEGACY_REMOVED** | **HCIR only (current default)** |
-
-The `MemoryMigrationProxy` class manages phase transitions and can be rolled back if needed.
-
----
-
-## Appendix: Legacy Memory Module Structure
-
-> [!NOTE]
-> These files remain in the codebase for reference but are no longer instantiated by `MemorySystem`. They are only used as a fallback if HCIR initialization fails.
-
-| File | Class | Storage | Status |
-|------|-------|---------|--------|
-| `episodic.py` | `EpisodicMemory` | SQLite | Retired |
-| `semantic.py` | `SemanticMemory` | In-memory vectors | Retired |
-| `procedural.py` | `ProceduralMemory` | SQLite | Retired |
-| `value_memory.py` | `ValueMemory` | SQLite | Retired |
-| `knowledge_graph.py` | `KnowledgeGraph` | JSON | Retired |
-| `spatial_memory.py` | `SpatialMemory` | In-memory | Retired |
-| `temporal_patterns.py` | `TemporalPatternTracker` | SQLite | Retired |
-| `importance_scorer.py` | `ImportanceScorer` | In-memory | Retired |
-| `memory_node.py` | `MemoryNode` | Composite wrapper | Retired (fallback) |
+| Phase | Mode               | Description                                              |
+| ----- | ------------------ | -------------------------------------------------------- |
+| 1     | READ_THROUGH       | Legacy authoritative, HCIR warmed from legacy recalls    |
+| 2     | DUAL_WRITE         | Both written, legacy authoritative for reads             |
+| 3     | SHADOW_READ        | Both read in parallel, divergence tracked                |
+| 4     | HCIR_PRIMARY       | HCIR authoritative, legacy for rollback                  |
+| **5** | **LEGACY_REMOVED** | **Pure-HCIR exclusive; `hbllm/memory/` & proxy removed** |

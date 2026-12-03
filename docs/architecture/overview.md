@@ -104,7 +104,7 @@ graph TB
 | **Graph Substrate (Rust)** | `rust/hcir_graph`, `hbllm.native` | [Graph Substrate](graph_substrate.md) | [Rust Kernels](../api/rust-kernels.md) |
 | **Sandboxing & Security** | `hbllm.hcir.kernel.capability_sandboxing`, `hbllm.security` | [Sandboxing](sandboxing.md) | [Security](../security.md), [Governance API](../api/governance.md) |
 | **Developmental Learning** | `plugins/developmental_adapter` | [Developmental Learning](developmental-learning.md) | [Benchmarks](../api/benchmarks.md) |
-| **Boundaries & Telemetry** | `hbllm.telemetry`, `hbllm.observability` | [Packaging & Boundaries](packaging-and-boundaries.md), [Telemetry](telemetry-observability.md) | [Telemetry API](../api/telemetry.md) |
+| **Boundaries & Telemetry** | `hbllm.observability`, `hbllm.hcir.kernel.telemetry` | [Packaging & Boundaries](packaging-and-boundaries.md), [Telemetry](telemetry-observability.md) | [Telemetry API](../api/telemetry.md) |
 | **Message Bus & Federation** | `hbllm.network` | [Message Bus](message-bus.md), [Resilience](network-resilience.md), [Distributed Trust](distributed-trust.md) | [Network API](../api/network.md) |
 
 ---
@@ -112,7 +112,7 @@ graph TB
 ## 4. Serving, Driver & Boundary Unification
 
 Implemented across Pure-HCIR and Phase 3 (`M0`–`M6`):
-- **Single Pure-HCIR Serving & Driver Stack:** HTTP/WebSocket routes (`/v1/chat`, `/v1/chat/stream`, `/v1/chat/completions`, `/v1/chat/ws`, `/v1/memory/{session_id}`, `/v1/rules`) execute Pure-HCIR first per tenant via `CognitiveSystemRegistry` (`X-HBLLM-Engine: pure-hcir`) before optional brain/provider fallback; `CognitiveBlackbox` delegates `step()` / `adapt_to_observation()` / `reset()` over `build_cognitive_system()`.
+- **Single Pure-HCIR Serving & Driver Stack:** HTTP/WebSocket routes (`/v1/chat`, `/v1/chat/stream`, `/v1/chat/completions`, `/v1/chat/ws`, `/v1/memory/{session_id}`, `/v1/rules`) execute 100% Pure-HCIR per tenant via `CognitiveSystemRegistry` (`X-HBLLM-Engine: pure-hcir`) with zero external LLM providers; `CognitiveBlackbox` delegates `step()` / `adapt_to_observation()` / `reset()` over `build_cognitive_system()`.
 - **Unified Pure-HCIR Substrate:** Legacy `hbllm/brain/` and `FuzzyNode` have been retired (`hbllm.hcir.*` is the sole cognitive runtime across reasoning, language, grounding, and SNN, with **0** `__path__.append` shims enforced by `test_m0_substrate_hygiene.py` and `test_layering.py`).
 - **Permanent Phase 3 & Phase 4 Invariants:** `tests/unit/architecture/test_homoiconic_invariants.py` permanently enforces zero lexical/color tables in `compiler.py`/`world/`, strict `SyscallAllowlist(strict=True)` gating in `sys_execute`, executable `bytecode_stream` emission across all `SkillNode` producers, serving/driver unification, semantic orthogonality (`FuzzyAssertion` omits `confidence`, separate from `EpistemicBelief`), retirement of legacy `FuzzyNode` and `scikit-fuzzy` (`test_legacy_fuzzy_node_and_skfuzzy_retired`), and system-prior preservation during budget compaction.
 - **External Adapters:** Environment integrations (`arc_agi_adapter`, `crafter_adapter`, `babyai_adapter`, `sokoban_adapter`, `overcooked_adapter`, `nethack_adapter`, `ai2thor_adapter`, `safety_gym_adapter`, `alfworld_adapter`, `developmental_adapter`) live in `plugins/` without leaking domain logic into `hbllm/`.

@@ -153,21 +153,7 @@ The `HCIRMemoryBackend` stores episodic, semantic, procedural, value, and belief
 
 **Code:** `hbllm.hcir.adapters.hcir_memory_backend.HCIRMemoryBackend`
 
-### 6. Memory Migration Proxy
-
-The `MemoryMigrationProxy` managed the 5-phase transition from legacy SQLite stores to HCIR:
-
-| Phase | Mode | Behavior |
-|---|---|---|
-| 1 | READ_THROUGH | Legacy authoritative, HCIR warmed |
-| 2 | DUAL_WRITE | Both written, legacy reads |
-| 3 | SHADOW_READ | Both read, divergence tracked |
-| 4 | HCIR_PRIMARY | HCIR authoritative, legacy rollback |
-| **5** | **LEGACY_REMOVED** | **HCIR only (current default)** |
-
-**Code:** `hbllm.hcir.adapters.memory_migration_proxy.MemoryMigrationProxy`
-
-### 7. Bus Bridge (`HCIRBusBridge`)
+### 6. Bus Bridge (`HCIRBusBridge`)
 
 Bridges the HCIR workspace with the `MessageBus`, converting bus events into workspace mutations:
 
@@ -176,7 +162,7 @@ Bridges the HCIR workspace with the `MessageBus`, converting bus events into wor
 
 **Code:** `hbllm.hcir.adapters.hcir_bus_bridge.HCIRBusBridge`
 
-### 8. Consensus & Delta Transport
+### 7. Consensus & Delta Transport
 
 Coordinates multi-branch and distributed workspace state synchronization:
 
