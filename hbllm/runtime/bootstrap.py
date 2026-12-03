@@ -83,6 +83,8 @@ class CognitiveSystemConfig:
     load_core_priors: bool = True
     custom_verification_stages: list[Any] | None = None
     max_events_per_store: int | None = 2000
+    postgres_dsn: str | None = None
+    postgres_connection: Any | None = None
 
 
 @dataclass
@@ -139,9 +141,10 @@ class CognitiveSystem:
     def close(self) -> None:
         """Release OS resources held by this system (idempotent).
 
-        Closes the persistent ``SQLiteEventStore`` and the per-system
-        ``LexicalOntologyStore`` connection.  A fresh system built on the
-        same ``memory_dir`` afterwards reopens cleanly.
+        Closes the persistent event store (SQLite or PostgreSQL), the
+        per-system ``LexicalOntologyStore``, and the span store connection.
+        A fresh system built on the same ``memory_dir`` or DSN afterwards
+        reopens cleanly.
         """
         if self._closed:
             return
@@ -188,8 +191,26 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     elif cfg.memory_dir is not None:
         resolved_mem_dir = Path(cfg.memory_dir)
 
-    persistent_store = None
-    if resolved_mem_dir is not None:
+    persistent_store: Any = None
+    pg_span_store: Any = None
+    use_postgres = cfg.postgres_connection is not None or bool(
+        cfg.postgres_dsn and cfg.postgres_dsn.strip()
+    )
+    if use_postgres:
+        from hbllm.hcir.stores import PostgresEventStore, PostgresSpanStore
+
+        dsn_arg = cfg.postgres_dsn.strip() if cfg.postgres_dsn else None
+        persistent_store = PostgresEventStore(
+            dsn=dsn_arg,
+            connection=cfg.postgres_connection,
+            max_events=cfg.max_events_per_store,
+            tenant_id=cfg.tenant_id,
+        )
+        pg_span_store = PostgresSpanStore(
+            dsn=dsn_arg,
+            connection=cfg.postgres_connection,
+        )
+    elif resolved_mem_dir is not None:
         from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
 
         resolved_mem_dir.mkdir(parents=True, exist_ok=True)
@@ -226,8 +247,11 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         verification_pipeline=pipeline,
         tiered_workspace=tiered_workspace,
         commit_authority_registry=authority_registry,
+        span_store=pg_span_store,
         span_store_db_path=(
-            resolved_mem_dir / "spans.db" if resolved_mem_dir is not None else None
+            resolved_mem_dir / "spans.db"
+            if (not use_postgres and resolved_mem_dir is not None)
+            else None
         ),
     )
     services.commit_authority_registry = authority_registry

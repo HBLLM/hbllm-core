@@ -66,7 +66,7 @@ class _SQLiteAsPgConn:
     """Minimal DB-API 2.0 PostgreSQL adapter over in-memory SQLite for hermetic tests."""
 
     def __init__(self) -> None:
-        self._inner = sqlite3.connect(":memory:")
+        self._inner = sqlite3.connect(":memory:", check_same_thread=False)
         self.fail_executemany = False
 
     def cursor(self) -> _SQLiteAsPgCursor:
@@ -209,3 +209,53 @@ def test_postgres_span_store_roundtrip_hbr0_isolation_and_overwrite_prune() -> N
     assert len(store.list_document_spans("tenant_a", "doc_1")) == 1
     assert store.delete_document("tenant_b", "doc_1") == 1
     assert store.get_document_manifest("tenant_b", "doc_1") is None
+
+
+def test_bootstrap_wires_postgres_event_and_span_stores() -> None:
+    """build_cognitive_system wires PostgresEventStore & PostgresSpanStore when configured."""
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    conn = _SQLiteAsPgConn()
+    system = build_cognitive_system(
+        CognitiveSystemConfig(
+            memory_dir=None,
+            tenant_id="tenant-pg",
+            enable_grounding=False,
+            load_core_priors=False,
+            postgres_connection=conn,
+        )
+    )
+    try:
+        assert isinstance(system.tiered_workspace.persistent.event_store, PostgresEventStore)
+        assert isinstance(system.services.span_store, PostgresSpanStore)
+        ingest_text(
+            system.services.span_store,
+            "Hello PostgreSQL span store.",
+            tenant_id="tenant-pg",
+            doc_id="doc-1",
+        )
+        spans = system.services.span_store.list_document_spans("tenant-pg", "doc-1")
+        assert len(spans) == 1
+        assert spans[0].doc_id == "doc-1"
+    finally:
+        system.close()
+
+
+def test_cognitive_registry_uses_hbllm_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CognitiveSystemRegistry picks up postgresql:// HBLLM_DATABASE_URL automatically."""
+    import hbllm.hcir.stores.postgres_event_store as pg_event_mod
+    import hbllm.hcir.stores.postgres_span_store as pg_span_mod
+    from hbllm.serving.cognitive_registry import CognitiveSystemRegistry
+
+    monkeypatch.setenv("HBLLM_DATABASE_URL", "postgresql://hbllm:secret@localhost:5432/hbllm")
+    shared_conn = _SQLiteAsPgConn()
+    monkeypatch.setattr(pg_event_mod, "_open_pg_connection", lambda dsn: shared_conn)
+    monkeypatch.setattr(pg_span_mod, "_open_pg_connection", lambda dsn: shared_conn)
+
+    registry = CognitiveSystemRegistry(base_memory_dir=":memory:", enable_grounding=False)
+    try:
+        system = registry.get_or_create("tenant-alpha")
+        assert isinstance(system.tiered_workspace.persistent.event_store, PostgresEventStore)
+        assert isinstance(system.services.span_store, PostgresSpanStore)
+    finally:
+        registry.close_all()
