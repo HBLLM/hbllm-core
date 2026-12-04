@@ -139,19 +139,9 @@ class NativeAccelerationRegistry:
             "Fast 2D/3D visual and spatial perception rasterization kernels",
         ),
         (
-            "confidence",
-            "hbllm_confidence",
-            "Bayesian confidence calibration and distribution estimation",
-        ),
-        (
             "data_tools",
             "hbllm_data_tools_rs",
             "Zero-copy streaming JSON/Arrow serialization and data ingest",
-        ),
-        (
-            "policy_eval",
-            "hbllm_policy_eval",
-            "High-throughput rule matching and safety policy evaluation",
         ),
         (
             "concept_extract",
@@ -162,11 +152,6 @@ class NativeAccelerationRegistry:
             "knowledge_graph",
             "hbllm_knowledge_graph",
             "High-performance graph traversal and entity relation queries",
-        ),
-        (
-            "network_utils",
-            "hbllm_network_utils",
-            "Optimized packet serialization and protocol encoding",
         ),
     )
 

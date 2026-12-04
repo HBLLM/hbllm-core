@@ -137,25 +137,19 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
 
 
 def test_all_other_native_crates_abi() -> None:
-    """Verify remaining 9 Rust extension modules load and expose expected symbols."""
+    """Verify remaining 6 Rust extension modules load and expose expected symbols."""
     import hbllm_concept_extract
-    import hbllm_confidence
     import hbllm_data_tools_rs
     import hbllm_knowledge_graph
-    import hbllm_network_utils
     import hbllm_perception_rs
-    import hbllm_policy_eval
     import hbllm_structure_matcher
     import hbllm_tokenizer_rs
 
     expected = {
         hbllm_concept_extract: ("extract_text_keywords", "extract_query_rules"),
-        hbllm_confidence: ("estimate_confidence", "quick_score"),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
         hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
-        hbllm_network_utils: ("CircuitBreaker", "RateLimiter"),
         hbllm_perception_rs: ("VisionEngine", "ChangeDetector"),
-        hbllm_policy_eval: ("PolicySet",),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
     }

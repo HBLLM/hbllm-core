@@ -169,14 +169,6 @@ class TestNativeRustAccelerationIntegration:
             hbllm_hcir_graph, "NativeHCIRGraph"
         )
 
-    def test_native_confidence_loaded(self):
-        hbllm_confidence = pytest.importorskip("hbllm_confidence")
-
-        score = hbllm_confidence.quick_score(
-            "test query", "test response with detailed explanation"
-        )
-        assert 0.0 <= score <= 1.0
-
     def test_native_semantic_search_loaded(self):
         hbllm_semantic_search = pytest.importorskip("hbllm_semantic_search")
 

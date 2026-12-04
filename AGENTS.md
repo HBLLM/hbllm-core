@@ -225,7 +225,7 @@ for act_word in ("push", "move", "grab", "pull"):
 
 ## 6. Rust Substrate & Build Workflow (`rust/hcir_graph`)
 
-Native PyO3 acceleration lives across 13 crates under `core/rust/` (including `hcir_graph`, `simulation_engine`, `structure_matcher`, `perception`, `compute_kernel`), each with an identical Python fallback:
+Native PyO3 acceleration lives across 10 crates under `core/rust/` (including `hcir_graph`, `simulation_engine`, `structure_matcher`, `perception`, `compute_kernel`), each with an identical Python fallback:
 
 ```bash
 cd core/rust/hcir_graph && maturin develop --release

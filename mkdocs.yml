@@ -185,5 +185,5 @@ nav:
       - Workspace Management: api/workspace.md
       - Network & Swarms: api/network.md
       - Benchmarks & Profiling: api/benchmarks.md
-      - Rust Kernels (13 Crates): api/rust-kernels.md
+      - Rust Kernels (10 Crates): api/rust-kernels.md
   - Contributing: contributing.md

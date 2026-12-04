@@ -1,17 +1,17 @@
 ---
 title: "Rust Kernels — SIMD-Accelerated Native Extensions"
-description: "API reference for all 13 HBLLM Rust-accelerated native crates — compute kernels, tokenizer, data tools, semantic search, knowledge graph, policy evaluation, perception, network utilities, concept extraction, confidence calibration, HCIR graph substrate, simulation engine, and structure matcher."
+description: "API reference for all 10 HBLLM Rust-accelerated native crates — compute kernels, tokenizer, data tools, semantic search, knowledge graph, perception, concept extraction, HCIR graph substrate, simulation engine, and structure matcher."
 ---
 
 # Rust Kernels & SIMD Extensions
 
-HBLLM includes **13 native Rust crates** that provide SIMD-accelerated performance for CPU inference, data processing, tokenization, vector search, graph algorithms, policy evaluation, persistent HCIR graph operations, parallel counterfactual simulation, and analogical structure mapping. These extensions are optional — pure Python fallbacks exist across all components, but the native Rust extensions provide 5× to 100× throughput gains on CPU deployments (workstations, Apple Silicon, edge servers).
+HBLLM includes **10 native Rust crates** that provide SIMD-accelerated performance for CPU inference, data processing, tokenization, vector search, graph algorithms, perception, concept extraction, persistent HCIR graph operations, parallel counterfactual simulation, and analogical structure mapping. These extensions are optional — pure Python fallbacks exist across all components, but the native Rust extensions provide 5× to 100× throughput gains on CPU deployments (workstations, Apple Silicon, edge servers).
 
 **Location:** `rust/`
 
 ---
 
-## 13 Native Crates Index
+## 10 Native Crates Index
 
 Discovered at runtime by `NativeAccelerationRegistry` (`hbllm.native.registry`) and routed via `AdaptiveDispatcher` (`WorkloadProfile`):
 
@@ -22,11 +22,8 @@ Discovered at runtime by `NativeAccelerationRegistry` (`hbllm.native.registry`) 
 | **`data_tools`** | `rust/data_tools/` | `hbllm_data_tools_rs` | MinHash LSH deduplication, fast UTF-8 cleaning | 10–25× |
 | **`semantic_search`**| `rust/semantic_search/` | `hbllm_semantic_search` | `NativeHybridSpanIndex` (exact, symbol, BM25, TF-IDF RRF), `span_ops` UTF-8 chunking + `HBZ1` zlib compression + Rayon regex/term scans, SIMD cosine & TF-IDF | 20–50× |
 | **`knowledge_graph`**| `rust/knowledge_graph/` | `hbllm_knowledge_graph` | High-speed graph traversal, neighbor queries, shortest paths | 15–35× |
-| **`policy_eval`** | `rust/policy_eval/` | `hbllm_policy_eval` | Native AST policy evaluation and rule verification | 25–50× |
-| **`confidence`** | `rust/confidence/` | `hbllm_confidence` | Native epistemic uncertainty and confidence scoring | 10–20× |
 | **`concept_extract`**| `rust/concept_extract/` | `hbllm_concept_extract` | Fast episodic text pattern clustering & rule mining | 8–15× |
 | **`perception`** | `rust/perception/` | `hbllm_perception_rs` | Audio/visual preprocessing and vector projection | 12–25× |
-| **`network_utils`** | `rust/network_utils/` | `hbllm_network_utils` | High-throughput binary message framing & serialization | 15–30× |
 | **`hcir_graph`** | `rust/hcir_graph/` | `hbllm_hcir_graph` | Persistent chunked structural-sharing HCIR GraphState with BLAKE3 canonical hashing | 40–100× |
 | **`simulation_engine`** | `rust/simulation_engine/` | `hbllm_simulation_engine` | Resident state multi-branch counterfactual simulation & DAG transition cache | 25–80× |
 | **`structure_matcher`** | `rust/structure_matcher/` | `hbllm_structure_matcher` | Analogical & graded (`godel`/`product`/`lukasiewicz`) constraint satisfaction returning `(structure_valid, binding_valid, semantic_degree)` | 30–60× |
@@ -141,48 +138,19 @@ path = graph.shortest_path("Python", "SIMD")
 
 ---
 
-## 6. Policy Evaluator (`hbllm_policy_eval`)
-
-Fast AST-based compliance evaluation for `PolicyEngine`:
-
-```python
-from hbllm_policy_eval import PolicyRuleSet
-
-rules = PolicyRuleSet.from_yaml("policies/default_guardrails.yaml")
-decision = rules.evaluate(
-    action="file_write",
-    context={"path": "/etc/passwd", "tenant": "user-01"},
-)
-# Returns: {"allowed": False, "violated_rule": "no_system_path_mutation"}
-```
-
----
-
-## 7. Epistemic Confidence (`hbllm_confidence`)
-
-Native beta-distribution Bayesian updating and Expected Calibration Error (ECE) curves for the Epistemic Runtime.
-
----
-
-## 8. Concept Extractor (`hbllm_concept_extract`)
+## 6. Concept Extractor (`hbllm_concept_extract`)
 
 Fast recurring n-gram and association graph clustering from raw episodic conversation turns.
 
 ---
 
-## 9. Perception RS (`hbllm_perception_rs`)
+## 7. Perception RS (`hbllm_perception_rs`)
 
 Fast Fourier Transform (FFT), Mel-filterbank extraction, and voice audio framing.
 
 ---
 
-## 10. Network Utils (`hbllm_network_utils`)
-
-Zero-copy binary message framing, CRC32 checksumming, and protocol buffer serialization.
-
----
-
-## 11. HCIR Graph Substrate (`hbllm_hcir_graph`)
+## 8. HCIR Graph Substrate (`hbllm_hcir_graph`)
 
 Persistent, chunked structural-sharing graph state representation for HCIR. Provides $O(1)$ snapshots, sub-millisecond clone times, chunk-level copy-on-write isolation, and deterministic BLAKE3 canonical state hashing:
 
@@ -203,7 +171,7 @@ hash_val = graph.canonical_hash()
 
 ---
 
-## 12. Simulation Engine (`hbllm_simulation_engine`)
+## 9. Simulation Engine (`hbllm_simulation_engine`)
 
 Resident native cognitive runtime managing parallel multi-branch counterfactual simulation rollouts. Evaluates action sequences across isolated graph branches with zero Python FFI crossing per step, Rayon thread-pool parallelism, 3D bounding-box collision detection, and transition DAG memoization:
 
@@ -234,7 +202,7 @@ results = runtime.evaluate_rollout_branches(
 
 ---
 
-## 13. Structure Matcher (`hbllm_structure_matcher`)
+## 10. Structure Matcher (`hbllm_structure_matcher`)
 
 Analogical and graded constraint-satisfaction graph isomorphism engine (`min_degree`, `degree`, `profile_id` across `godel`, `product`, and `lukasiewicz`). Enforces crisp `structure_valid` and `binding_valid` while computing continuous `semantic_degree` rankings between pattern schemas and target graphs:
 
@@ -267,7 +235,7 @@ use_rust = native.should_execute_native(
 
 ## Building All Crates
 
-Build all 13 Rust extensions using `maturin`:
+Build all 10 Rust extensions using `maturin`:
 
 ```bash
 cd HBLLM/core

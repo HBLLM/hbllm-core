@@ -92,6 +92,7 @@ storage = [
     # Enterprise & Vector Database Backends
     "qdrant-client>=1.8.0",
     "asyncpg>=0.29.0",
+    "psycopg[binary]>=3.1.0",
     "pgvector>=0.2.5",
     "redis>=5.0.0",
 ]
@@ -167,7 +168,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 timeout = 300
 timeout_method = "thread"
-addopts = "--ignore=plugins/hbllm_telegram --ignore=tests/scratch"
+addopts = "--ignore=tests/scratch"
 markers = [
     "unit: Unit tests (single component, fast)",
     "integration: Integration tests (multi-component)",
