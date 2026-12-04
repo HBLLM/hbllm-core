@@ -562,7 +562,6 @@ class CorticalGroundingBridge:
             curr_grid = getattr(ctx, "curr_grid", None)
             if curr_grid is not None:
                 envelope.metadata["grid"] = curr_grid
-                envelope.metadata["bg_feature"] = getattr(ctx, "bg_feature", 0)
 
         needs_extract_entities: list[dict[str, Any]] = []
         for cand_id, state in entity_states.items():

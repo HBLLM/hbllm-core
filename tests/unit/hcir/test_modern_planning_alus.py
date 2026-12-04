@@ -621,3 +621,50 @@ def test_ssp_treats_other_entities_as_slip_risk_not_harmless_walls() -> None:
     )
     assert rs_hops is not None
     assert int(rs_hops[0][0]) == 2  # Left safe detour away from (2, 1)/(2, 3) squeeze!
+
+
+def test_segmenter_and_feature_extractor_auto_infer_nonzero_interior_field() -> None:
+    """Layer-0 segmentation & feature context auto-infer nonzero interior field without caller bg_feature."""
+    from hbllm.hcir.grounding.concepts.relational_graph_matcher import RelationalGraphMatcher
+    from hbllm.hcir.grounding.contracts.enums import ModalitySource, TrafficClass
+    from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
+    from hbllm.hcir.grounding.features.feature_extractor import _extract_grid_context
+    from hbllm.hcir.world.inferotemporal_segmentation import InferotemporalSegmentationEngine
+
+    # Small 6x6 walled grid: border wall=0 (20 cells > 14 floor cells=6), plus entities 3 and 7
+    grid = np.full((6, 6), 6, dtype=np.int32)
+    grid[0, :] = 0
+    grid[-1, :] = 0
+    grid[:, 0] = 0
+    grid[:, -1] = 0
+    grid[2, 2] = 3
+    grid[3, 3] = 7
+
+    tokens = InferotemporalSegmentationEngine.segment_objects(grid)
+    feats = {t.feature_id for t in tokens}
+    assert 6 not in feats
+    assert {3, 7}.issubset(feats)
+
+    tokens_filtered = InferotemporalSegmentationEngine.segment_objects(
+        grid, exclude_features={0, 7}
+    )
+    assert [t.feature_id for t in tokens_filtered] == [3]
+
+    scene_graph = RelationalGraphMatcher.build_scene_graph(grid)
+    assert 6 not in {node.feature_id for node in scene_graph.nodes.values()}
+
+    env = ObservationEnvelope(
+        observation_id="obs_field_test",
+        source_modality=ModalitySource.VISION,
+        source_channel_id="test",
+        traffic_class=TrafficClass.CLASS_HIGH_FREQ,
+        sequence_number=0,
+        wall_timestamp=1.0,
+        monotonic_timestamp=1.0,
+        payload_ref="hcir://test/grid",
+        clock_domain="test",
+        metadata={"grid": grid},
+    )
+    _, inferred_field, counts = _extract_grid_context(env)
+    assert inferred_field == 6
+    assert counts[0] == 20 and counts[6] == 14

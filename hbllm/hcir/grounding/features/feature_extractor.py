@@ -169,14 +169,14 @@ def _extract_palette_scale(envelope: ObservationEnvelope, entities: list[dict[st
 def _extract_grid_context(
     envelope: ObservationEnvelope,
 ) -> tuple[Any | None, int, dict[int, int]]:
-    """Extract normalized 2D lattice, background value, and global feature counts from metadata."""
+    """Extract normalized 2D lattice, dominant interior field value, and global feature counts."""
     meta = envelope.metadata or {}
     grid = meta.get("grid")
     if grid is None:
-        return None, int(meta.get("bg_feature", 0) or 0), {}
+        return None, 0, {}
     if hasattr(grid, "ndim") and hasattr(grid, "tolist"):
         if grid.ndim != 2 or grid.size == 0:
-            return None, int(meta.get("bg_feature", 0) or 0), {}
+            return None, 0, {}
         import numpy as np
 
         vals, cnts = np.unique(grid, return_counts=True)
@@ -186,7 +186,7 @@ def _extract_grid_context(
         rows = len(grid)
         cols = len(grid[0]) if rows > 0 else 0
         if rows <= 0 or cols <= 0:
-            return None, int(meta.get("bg_feature", 0) or 0), {}
+            return None, 0, {}
         counts = {}
         for r in range(rows):
             row = grid[r]
@@ -194,19 +194,35 @@ def _extract_grid_context(
                 val = int(row[c])
                 counts[val] = counts.get(val, 0) + 1
         grid_list = grid
-    bg_raw = meta.get("bg_feature")
-    if bg_raw is None and counts:
-        bg_val = max(counts, key=lambda k: counts[k])
-    else:
-        bg_val = int(bg_raw or 0)
-    return grid_list, bg_val, counts
+
+    field_val = max(counts, key=lambda k: counts[k]) if counts else 0
+    rows_n = len(grid_list)
+    cols_n = len(grid_list[0]) if rows_n > 0 else 0
+    if rows_n >= 4 and cols_n >= 4:
+        from collections import Counter
+
+        border = (
+            [int(v) for v in grid_list[0]]
+            + [int(v) for v in grid_list[-1]]
+            + [int(r[0]) for r in grid_list]
+            + [int(r[-1]) for r in grid_list]
+        )
+        b_val, b_cnt = Counter(border).most_common(1)[0]
+        int_vals = [int(v) for r in grid_list[1:-1] for v in r[1:-1]]
+        if int_vals and (b_cnt / len(border)) >= 0.55:
+            int_top = Counter(int_vals).most_common(1)[0][0]
+            if b_val != int_top:
+                non_wall = [v for v in int_vals if v != b_val]
+                if non_wall:
+                    field_val = Counter(non_wall).most_common(1)[0][0]
+    return grid_list, field_val, counts
 
 
 def _compute_entity_morphology_and_topology(
     ent: dict[str, Any],
     palette_scale: float,
     grid: Any | None = None,
-    bg_feature: int = 0,
+    field_val: int = 0,
     feature_counts: dict[int, int] | None = None,
 ) -> tuple[tuple[float, float, float, float], tuple[float, ...], tuple[float, ...], int]:
     """Compute handcrafted morphology (4D), topological invariants (14D), and spatial extent."""
@@ -247,13 +263,13 @@ def _compute_entity_morphology_and_topology(
         def _is_open(rr: int, cc: int) -> bool:
             if not (0 <= rr < H and 0 <= cc < W):
                 return False
-            return int(grid[rr][cc]) == bg_feature
+            return int(grid[rr][cc]) == field_val
 
         def _is_barrier_like(rr: int, cc: int) -> bool:
             if not (0 <= rr < H and 0 <= cc < W):
                 return True
             v = int(grid[rr][cc])
-            return v != bg_feature and counts_map.get(v, 1) >= high_thresh
+            return v != field_val and counts_map.get(v, 1) >= high_thresh
 
         n_open = 0
         n_same = 0
@@ -262,7 +278,7 @@ def _compute_entity_morphology_and_topology(
             nr, nc = r + dr, c + dc
             if 0 <= nr < H and 0 <= nc < W:
                 nv = int(grid[nr][nc])
-                if nv == bg_feature:
+                if nv == field_val:
                     n_open += 1
                 else:
                     if nv == raw_color:
@@ -292,7 +308,7 @@ def _compute_entity_morphology_and_topology(
                 rr8, cc8 = r + dr8, c + dc8
                 if 0 <= rr8 < H and 0 <= cc8 < W:
                     v8 = int(grid[rr8][cc8])
-                    if v8 != bg_feature and v8 != raw_color:
+                    if v8 != field_val and v8 != raw_color:
                         distinct_8.add(v8)
         heterogeneity_8 = len(distinct_8) / 8.0
 
@@ -320,7 +336,7 @@ def _compute_entity_morphology_and_topology(
 def _extract_raw_patch_and_scalars(
     ent: dict[str, Any],
     grid: Any | None = None,
-    bg_feature: int = 0,
+    field_val: int = 0,
     feature_counts: dict[int, int] | None = None,
     prev_grid: list[list[int]] | None = None,
 ) -> tuple[
@@ -368,7 +384,7 @@ def _extract_raw_patch_and_scalars(
                     cc = c0 + dx
                     if 0 <= cc < W:
                         v = int(grid_row[cc])
-                        if v == bg_feature:
+                        if v == field_val:
                             row_ch[px] = 0
                         elif v == raw_color:
                             row_ch[px] = 1
@@ -453,7 +469,7 @@ class SpatialGridFeatureExtractor:
         entities = envelope.metadata.get("entities", [])
         palette_scale = _extract_palette_scale(envelope, entities)
         has_grid = "grid" in envelope.metadata and envelope.metadata["grid"] is not None
-        grid, bg_val, counts = _extract_grid_context(envelope) if has_grid else (None, 0, {})
+        grid, field_val, counts = _extract_grid_context(envelope) if has_grid else (None, 0, {})
 
         for ent in entities:
             ent_id = str(ent.get("id", _gen_id("seg")))
@@ -461,7 +477,7 @@ class SpatialGridFeatureExtractor:
                 ent,
                 palette_scale=palette_scale,
                 grid=grid,
-                bg_feature=bg_val,
+                field_val=field_val,
                 feature_counts=counts if has_grid else None,
             )
             if has_grid:
@@ -741,14 +757,14 @@ class SNNPerceptualFeatureExtractor:
     def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
         features: list[PerceptualFeatureVector] = []
         entities = envelope.metadata.get("entities", [])
-        grid, bg_feature, feature_counts = _extract_grid_context(envelope)
+        grid, field_val, feature_counts = _extract_grid_context(envelope)
 
         for ent in entities:
             ent_id = str(ent.get("id", _gen_id("snn_seg")))
             patch_ch, delta_patch, scalars5, spatial, raw_color = _extract_raw_patch_and_scalars(
                 ent,
                 grid=grid,
-                bg_feature=bg_feature,
+                field_val=field_val,
                 feature_counts=feature_counts,
                 prev_grid=self._prev_grid,
             )
@@ -964,14 +980,14 @@ class LearnedPerceptualFeatureExtractor:
     def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
         features: list[PerceptualFeatureVector] = []
         entities = envelope.metadata.get("entities", [])
-        grid, bg_feature, feature_counts = _extract_grid_context(envelope)
+        grid, field_val, feature_counts = _extract_grid_context(envelope)
 
         for ent in entities:
             ent_id = str(ent.get("id", _gen_id("lrn_seg")))
             patch_ch, _, scalars5, spatial, raw_color = _extract_raw_patch_and_scalars(
                 ent,
                 grid=grid,
-                bg_feature=bg_feature,
+                field_val=field_val,
                 feature_counts=feature_counts,
             )
             normed, _, _, _, _, _, _ = self._forward_with_cache(patch_ch, scalars5)

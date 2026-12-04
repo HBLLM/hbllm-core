@@ -209,7 +209,7 @@ class RelationalGraphMatcher:
     def build_scene_graph(
         cls,
         grid: np.ndarray,
-        bg_color: int = 0,
+        bg_color: int | None = None,
         connectivity: int = 4,
     ) -> ObjectGraph:
         """Extract objects and compute all pair-wise relational edges."""

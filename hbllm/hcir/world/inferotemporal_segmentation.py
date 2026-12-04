@@ -14,6 +14,7 @@ Modeled on primate ventral visual stream (V1 -> V2 -> V4 -> TEO -> IT):
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -97,14 +98,31 @@ class VentralObjectToken:
         ]
 
 
+def _infer_dominant_field(grid: np.ndarray) -> int:
+    """Infer dominant background field value, excluding any enclosing outer wall band."""
+    H, W = grid.shape
+    if H >= 4 and W >= 4:
+        border = np.concatenate([grid[0, :], grid[-1, :], grid[:, 0], grid[:, -1]])
+        b_val, b_cnt = Counter(int(v) for v in border.tolist()).most_common(1)[0]
+        int_vals = [int(v) for v in grid[1:-1, 1:-1].ravel().tolist()]
+        if int_vals:
+            int_top = Counter(int_vals).most_common(1)[0][0]
+            if (b_cnt / len(border)) >= 0.55 and b_val != int_top:
+                non_wall = [v for v in int_vals if v != b_val]
+                if non_wall:
+                    return Counter(non_wall).most_common(1)[0][0]
+    vals, cnts = np.unique(grid, return_counts=True)
+    return int(vals[int(np.argmax(cnts))]) if vals.size > 0 else 0
+
+
 class InferotemporalSegmentationEngine:
     """Primate area IT ventral stream object parser and affordance centroid extractor."""
 
     @staticmethod
     def segment_objects(
         grid: np.ndarray,
-        background_feature: int = 0,
-        avatar_features: set[int] | None = None,
+        background_feature: int | None = None,
+        exclude_features: set[int] | None = None,
         min_area: int = 1,
         max_area: int = 256,
         connectivity: int = 4,
@@ -113,8 +131,8 @@ class InferotemporalSegmentationEngine:
 
         Args:
             grid: 2D numpy array representing the sensory visual frame.
-            background_feature: Color index representing empty background.
-            avatar_features: Features identified as the player's avatar (excluded).
+            background_feature: Color index representing background (auto-inferred when None).
+            exclude_features: Optional feature values excluded from segmentation.
             min_area: Minimum connected pixel count for valid object token.
             max_area: Maximum pixel count (to filter massive enclosing background walls).
             connectivity: 4 or 8 neighbor connectivity.
@@ -122,11 +140,14 @@ class InferotemporalSegmentationEngine:
         Returns:
             List of parsed VentralObjectTokens sorted by perceptual salience.
         """
-        if not isinstance(grid, np.ndarray) or grid.ndim != 2:
+        if not isinstance(grid, np.ndarray) or grid.ndim != 2 or grid.size == 0:
             return []
 
         H, W = grid.shape
-        av_set = avatar_features or set()
+        bg_val = (
+            _infer_dominant_field(grid) if background_feature is None else int(background_feature)
+        )
+        excl_set = exclude_features or set()
         total_cells = H * W
 
         tokens: list[VentralObjectToken] = []
@@ -142,7 +163,7 @@ class InferotemporalSegmentationEngine:
 
         for feat in unique_feats:
             feat_val = int(feat)
-            if feat_val == background_feature or feat_val in av_set:
+            if feat_val == bg_val or feat_val in excl_set:
                 continue
 
             binary_mask = grid == feat_val
@@ -206,90 +227,6 @@ class InferotemporalSegmentationEngine:
 
         tokens.sort(key=lambda t: t.salience_score, reverse=True)
         return tokens
-
-    @staticmethod
-    def extract_affordance_anchors(
-        grid: np.ndarray,
-        background_feature: int = 0,
-        avatar_features: set[int] | None = None,
-        quiescent_coords: set[tuple[int, int]] | None = None,
-        effective_coords: set[tuple[int, int]] | None = None,
-        quiescent_features: set[int] | None = None,
-        effective_features: set[int] | None = None,
-        visit_counts: dict[str, int] | None = None,
-    ) -> list[tuple[int, int, float]]:
-        """Extract prioritized (row, col, score) actuation targets based on ventral stream object tokens.
-
-        Args:
-            grid: 2D scene grid.
-            background_feature: Empty background index.
-            avatar_features: Self-avatar feature set.
-            quiescent_coords: Coordinates confirmed to cause zero environmental changes when actuated.
-            effective_coords: Coordinates confirmed to induce state mutations when actuated.
-            quiescent_features: Feature values confirmed ineffective.
-            effective_features: Feature values confirmed effective.
-            visit_counts: Visitation history for habituation / inhibition of return.
-
-        Returns:
-            List of (row, col, score) tuples sorted in descending priority.
-        """
-        tokens = InferotemporalSegmentationEngine.segment_objects(
-            grid,
-            background_feature=background_feature,
-            avatar_features=avatar_features,
-        )
-
-        quiescent_c = quiescent_coords or set()
-        effective_c = effective_coords or set()
-        quiescent_f = quiescent_features or set()
-        effective_f = effective_features or set()
-        visits = visit_counts or {}
-
-        candidates: list[tuple[int, int, float]] = []
-
-        for token in tokens:
-            ar, ac = token.anchor_coord
-            if (ar, ac) in quiescent_c:
-                continue
-
-            score = token.salience_score
-
-            # Boost if feature or coordinate has shown causal efficacy
-            if (ar, ac) in effective_c:
-                score += 150.0
-            if token.feature_id in effective_f:
-                score += 50.0
-            if token.feature_id in quiescent_f:
-                score -= 80.0
-
-            # Primate Inhibition of Return (IOR) based on past interaction attempts
-            v_count = visits.get(f"actuate_{ar}_{ac}", 0)
-            ior_penalty = float(v_count) * 25.0 + (float(v_count) ** 2) * 10.0
-            score -= ior_penalty
-
-            candidates.append((ar, ac, score))
-
-        candidates.sort(key=lambda x: x[2], reverse=True)
-        return candidates
-
-    @classmethod
-    def extract_manipulable_entities(
-        cls,
-        grid: np.ndarray,
-        background_feature: int = 0,
-        avatar_features: set[int] | None = None,
-        min_area: int = 1,
-        max_area: int = 256,
-    ) -> list[SpatialEntity]:
-        """Extract high-salience object tokens and lift them into typed SpatialEntity components."""
-        tokens = cls.segment_objects(
-            grid=grid,
-            background_feature=background_feature,
-            avatar_features=avatar_features,
-            min_area=min_area,
-            max_area=max_area,
-        )
-        return [t.to_spatial_entity(role=EntityRole.MANIPULABLE) for t in tokens]
 
     @classmethod
     def to_causal_predicate(cls) -> CausalPredicate:
