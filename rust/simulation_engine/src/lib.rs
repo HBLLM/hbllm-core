@@ -18,8 +18,9 @@ use crate::adversarial_search::{
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
     run_frontier_bfs as rust_frontier_bfs, run_geodesic_reach as rust_geodesic_reach,
-    run_multi_step_rules as rust_multi_step_rules, FactVal, GoalInput, PrecondVal, RuleInput,
-    TransitionGraphEngine,
+    run_multi_step_rules as rust_multi_step_rules,
+    run_stochastic_shortest_path as rust_stochastic_shortest_path, FactVal, GoalInput, PrecondVal,
+    RuleInput, TransitionGraphEngine,
 };
 use crate::rollout::{
     evaluate_parallel_rollouts as rust_eval_rollouts, ActionStep, BranchSpec,
@@ -723,6 +724,44 @@ fn search_multi_step_rules(
     }))
 }
 
+/// Stochastic Shortest-Path (SSP) Bellman risk-backup solver over empirical action kernels.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn solve_stochastic_shortest_path(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    target_cells: Vec<(usize, usize)>,
+    obstacles: Vec<bool>,
+    lethal_costs: Vec<f64>,
+    action_kernels: Vec<Vec<(i32, i32, f64)>>,
+    first_blocked: Vec<bool>,
+    adj_only: bool,
+    step_stride: i32,
+    max_iters: usize,
+    max_plan_len: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    Ok(py.allow_threads(move || {
+        rust_stochastic_shortest_path(
+            height,
+            width,
+            start_r,
+            start_c,
+            &target_cells,
+            &obstacles,
+            &lethal_costs,
+            &action_kernels,
+            &first_blocked,
+            adj_only,
+            step_stride,
+            max_iters,
+            max_plan_len,
+        )
+    }))
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -734,5 +773,6 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(search_frontier_bfs, m)?)?;
     m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
     m.add_function(wrap_pyfunction!(search_multi_step_rules, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_stochastic_shortest_path, m)?)?;
     Ok(())
 }

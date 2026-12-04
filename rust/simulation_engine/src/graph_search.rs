@@ -701,3 +701,200 @@ pub fn run_multi_step_rules(
 
     best_path.map(|p| (p, best_dist))
 }
+
+/// Stochastic Shortest-Path (SSP) Bellman risk-backup solver over empirical displacement kernels.
+#[allow(clippy::too_many_arguments)]
+pub fn run_stochastic_shortest_path(
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    target_cells: &[(usize, usize)],
+    obstacles: &[bool],
+    lethal_costs: &[f64],
+    action_kernels: &[Vec<(i32, i32, f64)>],
+    first_blocked: &[bool],
+    adj_only: bool,
+    step_stride: i32,
+    max_iters: usize,
+    max_plan_len: usize,
+) -> Option<Vec<usize>> {
+    let n_sq = height * width;
+    if height == 0
+        || width == 0
+        || start_r >= height
+        || start_c >= width
+        || obstacles.len() != n_sq
+        || lethal_costs.len() != n_sq
+        || action_kernels.is_empty()
+        || first_blocked.len() != action_kernels.len()
+        || max_plan_len == 0
+    {
+        return None;
+    }
+
+    let h_i = height as i32;
+    let w_i = width as i32;
+    let mut is_goal_sq = vec![false; n_sq];
+    if adj_only {
+        for r in 0..height {
+            for c in 0..width {
+                let sq = r * width + c;
+                if obstacles[sq] || lethal_costs[sq] > 0.0 {
+                    continue;
+                }
+                if target_cells.iter().any(|&(tr, tc)| {
+                    is_axial_adjacent(r as i32, c as i32, tr as i32, tc as i32, step_stride)
+                }) {
+                    is_goal_sq[sq] = true;
+                }
+            }
+        }
+    } else {
+        for &(tr, tc) in target_cells {
+            if tr < height && tc < width {
+                let sq = tr * width + tc;
+                if !obstacles[sq] {
+                    is_goal_sq[sq] = true;
+                }
+            }
+        }
+    }
+
+    if !is_goal_sq.iter().any(|&g| g) {
+        return None;
+    }
+
+    let inf = 1_000_000.0_f64;
+    let start_sq = start_r * width + start_c;
+    let mut val = vec![inf; n_sq];
+    for sq in 0..n_sq {
+        if is_goal_sq[sq] {
+            val[sq] = 0.0;
+        }
+    }
+
+    let eval_q = |sq: usize, a_idx: usize, v: &[f64]| -> f64 {
+        let cr = (sq / width) as i32;
+        let cc = (sq % width) as i32;
+        let kernel = &action_kernels[a_idx];
+        if kernel.is_empty() {
+            return inf;
+        }
+        let mut p_stay = 0.0_f64;
+        let mut exp_non_stay = 0.0_f64;
+        for &(dr, dc, prob) in kernel {
+            if prob <= 0.0 {
+                continue;
+            }
+            let nr = cr + dr;
+            let nc = cc + dc;
+            if nr < 0 || nr >= h_i || nc < 0 || nc >= w_i {
+                p_stay += prob;
+                continue;
+            }
+            let nxt_sq = (nr as usize) * width + (nc as usize);
+            if obstacles[nxt_sq] {
+                p_stay += prob;
+            } else if is_goal_sq[nxt_sq] {
+                exp_non_stay += 0.0;
+            } else if lethal_costs[nxt_sq] > 0.0 {
+                exp_non_stay += prob * lethal_costs[nxt_sq];
+            } else {
+                exp_non_stay += prob * v[nxt_sq];
+            }
+        }
+        if p_stay >= 0.999 {
+            return inf;
+        }
+        ((1.0 + exp_non_stay) / (1.0 - p_stay)).min(inf)
+    };
+
+    let iters = max_iters.max(1);
+    for _ in 0..iters {
+        let mut max_delta = 0.0_f64;
+        for sq in 0..n_sq {
+            if obstacles[sq] || lethal_costs[sq] > 0.0 {
+                continue;
+            }
+            if is_goal_sq[sq] && sq != start_sq {
+                continue;
+            }
+            let mut best_q = inf;
+            for (a_idx, &blk) in first_blocked.iter().enumerate() {
+                if sq == start_sq && blk {
+                    continue;
+                }
+                let q = eval_q(sq, a_idx, &val);
+                if q < best_q {
+                    best_q = q;
+                }
+            }
+            if sq != start_sq {
+                let delta = (val[sq] - best_q).abs();
+                if delta > max_delta {
+                    max_delta = delta;
+                }
+                val[sq] = best_q;
+            }
+        }
+        if max_delta < 1e-3 {
+            break;
+        }
+    }
+
+    let nominal_delta = |a_idx: usize| -> Option<(i32, i32)> {
+        action_kernels[a_idx]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(Ordering::Equal))
+            .map(|(dr, dc, _)| (dr, dc))
+    };
+
+    let mut path = Vec::new();
+    let mut cur_sq = start_sq;
+    let mut seen_rollout = vec![false; n_sq];
+    seen_rollout[cur_sq] = true;
+
+    for step_idx in 0..max_plan_len {
+        let mut best_a = usize::MAX;
+        let mut best_q = inf;
+        for (a_idx, &blk) in first_blocked.iter().enumerate() {
+            if step_idx == 0 && blk {
+                continue;
+            }
+            let q = eval_q(cur_sq, a_idx, &val);
+            if q < best_q - 1e-9 {
+                best_q = q;
+                best_a = a_idx;
+            }
+        }
+        if best_a == usize::MAX || best_q >= 0.9 * inf {
+            break;
+        }
+        let Some((dr, dc)) = nominal_delta(best_a) else {
+            break;
+        };
+        let nr = (cur_sq / width) as i32 + dr;
+        let nc = (cur_sq % width) as i32 + dc;
+        if nr < 0 || nr >= h_i || nc < 0 || nc >= w_i {
+            break;
+        }
+        let nxt_sq = (nr as usize) * width + (nc as usize);
+        if obstacles[nxt_sq] || lethal_costs[nxt_sq] > 0.0 {
+            break;
+        }
+        path.push(best_a);
+        if is_goal_sq[nxt_sq] || seen_rollout[nxt_sq] {
+            break;
+        }
+        seen_rollout[nxt_sq] = true;
+        cur_sq = nxt_sq;
+    }
+
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}

@@ -22,7 +22,9 @@ from hbllm.hcir.planning.adversarial_kinematics import (
     AdversarialSearchPlanner,
     TurnBasedKinematicModel,
 )
+from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
 from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
+from hbllm.hcir.planning.causal_chaining import detect_and_record_causal_unlocks
 from hbllm.hcir.planning.control_synergies import (
     assimilate_continuous_controller,
     build_exploration_candidates,
@@ -77,6 +79,7 @@ from hbllm.hcir.planning.universal_types import (
     execute_instruction_stream_sync,
 )
 from hbllm.hcir.planning.universal_workspace import UniversalWorkspaceMixin
+from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 
 __all__ = [
     "ActionSchema",
@@ -99,7 +102,10 @@ __all__ = [
 class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixin):
     """Task- and agent-agnostic bottom-up skill learner & multi-step symbolic planner."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, transition_kb: TransitionKnowledgeBase | None = None) -> None:
+        self.transition_kb = (
+            transition_kb if transition_kb is not None else TransitionKnowledgeBase()
+        )
         self.action_schemas: dict[str | int, ActionSchema] = {}
         self.rules: dict[str, SymbolicTransitionRule] = {}
         self.consolidated_skills: dict[str, SkillNode] = {}
@@ -134,6 +140,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._zero_motion_trials: dict[tuple[str | int, str], int] = {}
         self._coupled_features: set[int] = set()
         self._fatal_features: set[int] = set()
+        self._current_episode_fatal_features: set[int] = set()
         self._terminal_success_features: set[int] = set()
         self._fatal_shapes: set[tuple[int, int]] = set()
         self._terminal_success_shapes: set[tuple[int, int]] = set()
@@ -168,6 +175,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._adversarial_search = AdversarialSearchPlanner(self._turn_kinematics)
         self._turn_blocked_moves: dict[bytes, set[tuple[int, int, int, int]]] = {}
         self._turn_history_hashes: set[bytes] = set()
+        self._affordance_map = CoreSpatialAffordanceMap()
+        self._recent_causal_trigger: tuple[int, int] | None = None
+        self._causal_step_counter: int = 0
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
         """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
@@ -186,15 +196,182 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             return 0.0
         return max(0.0, 1.0 - (modes / total))
 
+    def feature_lethal_prob(self, feat: int) -> float:
+        """Return Bayesian Dirichlet posterior lethality probability P(lethal | obs) for `feat`."""
+        if feat in self._current_episode_fatal_features:
+            belief = self.transition_kb.get_belief(feat, scope="feature")
+            return max(0.85, belief.dirichlet_posterior().p_lethal if belief is not None else 0.85)
+        belief = self.transition_kb.get_belief(feat, scope="feature")
+        if belief is None:
+            return 0.95 if feat in self._fatal_features else 0.0
+        return belief.dirichlet_posterior().p_lethal
+
+    def feature_goal_prob(self, feat: int) -> float:
+        """Return Bayesian Dirichlet posterior terminal-goal probability for `feat`."""
+        belief = self.transition_kb.get_belief(feat, scope="feature")
+        if belief is None:
+            return 0.95 if feat in self._terminal_success_features else 0.0
+        return belief.dirichlet_posterior().p_goal
+
+    def feature_expected_risk(self, feat: int) -> float:
+        """Return calibrated expected terminal penalty for SSP risk-weighted graph planning."""
+        p_lethal = self.feature_lethal_prob(feat)
+        if p_lethal < 0.25 and feat not in self._fatal_features:
+            return 0.0
+        return 5000.0 * max(p_lethal, 0.5 if feat in self._fatal_features else 0.0)
+
+    def current_context_hard_fatal_features(self) -> set[int]:
+        """Return features verified lethal within the current context epoch or episode."""
+        hard = set(self._current_episode_fatal_features)
+        cur_epoch = self.transition_kb._context_epoch
+        for ff in self._fatal_features:
+            belief = self.transition_kb.get_belief(ff, scope="feature")
+            if belief is None:
+                continue
+            ep = belief.outcome_epochs.get(
+                TransitionOutcome.TERMINAL_FAIL.value, belief.verified_epoch
+            )
+            if ep == cur_epoch and belief.dirichlet_posterior().p_lethal >= 0.45:
+                hard.add(int(ff))
+        return hard
+
+    def _sync_role_views_from_kb(self) -> None:
+        """Synchronize compatibility role sets from Dirichlet posteriors in `TransitionKnowledgeBase`."""
+        for feat_key, belief in self.transition_kb._feature_beliefs.items():
+            if not isinstance(feat_key, int) or isinstance(feat_key, bool):
+                continue
+            post = belief.dirichlet_posterior()
+            if feat_key in self._current_episode_fatal_features or (
+                post.p_lethal >= 0.45
+                and post.p_lethal > post.p_goal
+                and not belief.resists_single_fatal_override()
+            ):
+                self._fatal_features.add(feat_key)
+                self._terminal_success_features.discard(feat_key)
+            elif post.p_goal >= 0.45 and post.p_goal > post.p_lethal:
+                self._terminal_success_features.add(feat_key)
+                self._fatal_features.discard(feat_key)
+            elif belief.resists_single_fatal_override():
+                self._fatal_features.discard(feat_key)
+
     def apply_mission_priors(self, goal_features: set[int], hazard_features: set[int]) -> None:
-        """Replace episode role sets with grounded linguistic mission priors."""
+        """Record grounded linguistic mission priors as strong Dirichlet beliefs in `TransitionKB`."""
+        self.transition_kb.begin_context_epoch()
+        self._current_episode_fatal_features.clear()
         if goal_features:
             self._terminal_success_features.clear()
-            self._terminal_success_features.update(goal_features)
+        for gf in goal_features:
+            self.transition_kb.retract_outcome(gf, TransitionOutcome.TERMINAL_FAIL, scope="feature")
+            self.transition_kb.record_outcome(
+                gf,
+                TransitionOutcome.TERMINAL_WIN,
+                scope="feature",
+                weight=3.0,
+                evidence="mission_prior",
+            )
+            self._terminal_success_features.add(int(gf))
+            self._fatal_features.discard(int(gf))
         self._fatal_features.clear()
-        self._fatal_features.update(hazard_features - goal_features)
+        for hf in hazard_features - goal_features:
+            self.transition_kb.retract_outcome(hf, TransitionOutcome.TERMINAL_WIN, scope="feature")
+            self.transition_kb.record_outcome(
+                hf,
+                TransitionOutcome.TERMINAL_FAIL,
+                scope="feature",
+                weight=3.0,
+                evidence="mission_prior",
+            )
+            self._fatal_features.add(int(hf))
+            self._current_episode_fatal_features.add(int(hf))
+        self._sync_role_views_from_kb()
         self._cross_seed_soft_fatal = False
         self.active_plan_queue.clear()
+
+    def _record_kb_outcomes(
+        self,
+        *,
+        p_entities: Sequence[Mapping[str, Any]],
+        p_er: int,
+        p_ec: int,
+        c_er: Any,
+        c_ec: Any,
+        b_key: tuple[str | int, str],
+        moved_grid: bool,
+        is_failure: bool,
+        is_success: bool,
+        before_fatal: set[int],
+        before_goal: set[int],
+    ) -> None:
+        """Record Dirichlet transition outcomes into `TransitionKnowledgeBase`."""
+        newly_fatal = self._fatal_features - before_fatal
+        newly_goal = self._terminal_success_features - before_goal
+        if is_failure:
+            for ff in newly_fatal:
+                self._current_episode_fatal_features.add(int(ff))
+                self.transition_kb.retract_outcome(
+                    int(ff), TransitionOutcome.TERMINAL_WIN, scope="feature"
+                )
+                self.transition_kb.record_outcome(
+                    int(ff), TransitionOutcome.TERMINAL_FAIL, scope="feature", weight=1.5
+                )
+        elif is_success:
+            for gf in newly_goal:
+                self._current_episode_fatal_features.discard(int(gf))
+                self.transition_kb.retract_outcome(
+                    int(gf), TransitionOutcome.TERMINAL_FAIL, scope="feature"
+                )
+                self.transition_kb.record_outcome(
+                    int(gf), TransitionOutcome.TERMINAL_WIN, scope="feature", weight=1.5
+                )
+        elif moved_grid and isinstance(c_er, int) and isinstance(c_ec, int):
+            dst = (int(c_er), int(c_ec))
+            for ent in p_entities:
+                cells = {
+                    (int(pt[0]), int(pt[1]))
+                    for pt in (ent.get("cells") or (ent.get("pos", ()),))
+                    if isinstance(pt, (list, tuple)) and len(pt) == 2
+                }
+                if dst in cells:
+                    ef = int(ent.get("feat", -1))
+                    if ef >= 0:
+                        self.transition_kb.record_outcome(
+                            ef, TransitionOutcome.TRAVERSED, scope="feature", weight=1.0
+                        )
+        elif (not moved_grid) and b_key in self._motion_vectors:
+            vr, vc = self._motion_vectors[b_key]
+            stepped = (p_er + vr, p_ec + vc)
+            for ent in p_entities:
+                cells = {
+                    (int(pt[0]), int(pt[1]))
+                    for pt in (ent.get("cells") or (ent.get("pos", ()),))
+                    if isinstance(pt, (list, tuple)) and len(pt) == 2
+                }
+                if stepped in cells:
+                    ef = int(ent.get("feat", -1))
+                    if ef >= 0:
+                        self.transition_kb.record_outcome(
+                            ef, TransitionOutcome.BLOCKED, scope="feature", weight=0.5
+                        )
+        self._sync_role_views_from_kb()
+
+    def observe_raw_lattice(
+        self,
+        raw_lattice: Any,
+        *,
+        ego_pos: tuple[int, int] | None = None,
+        prev_ego_pos: tuple[int, int] | None = None,
+        intended_vec: tuple[int, int] | None = None,
+        moved: bool = False,
+    ) -> None:
+        """Feed raw discrete observations into `CoreSpatialAffordanceMap` for affordance learning."""
+        self._affordance_map.observe_lattice(
+            raw_lattice,
+            ego_pos=ego_pos,
+            prev_ego_pos=prev_ego_pos,
+            intended_vec=intended_vec,
+            moved=moved,
+            transition_kb=self.transition_kb,
+        )
 
     def _assimilate_empirical_dynamics(
         self,
@@ -209,6 +386,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         params: Mapping[str, Any] | None = None,
         prev_metadata: Mapping[str, Any] | None = None,
         curr_metadata: Mapping[str, Any] | None = None,
+        curr_lattice: Any | None = None,
     ) -> None:
         """Induce domain-blind motion vectors, SE(2)/continuous dynamics, and fatal/goal priors."""
         b_key = (action_id, pkey)
@@ -314,6 +492,8 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 entity_probe_done=self._entity_probe_done,
                 separated_features=self._separated_features,
             )
+            before_fatal = set(self._fatal_features)
+            before_goal = set(self._terminal_success_features)
             attribute_terminal_collision(
                 p_entities=p_entities,
                 curr_pg=curr_pg if isinstance(curr_pg, Mapping) else None,
@@ -330,6 +510,19 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 fatal_shapes=self._fatal_shapes,
                 terminal_success_features=self._terminal_success_features,
                 terminal_success_shapes=self._terminal_success_shapes,
+            )
+            self._record_kb_outcomes(
+                p_entities=p_entities,
+                p_er=p_er,
+                p_ec=p_ec,
+                c_er=c_er,
+                c_ec=c_ec,
+                b_key=b_key,
+                moved_grid=moved_grid,
+                is_failure=is_failure,
+                is_success=is_success,
+                before_fatal=before_fatal,
+                before_goal=before_goal,
             )
 
         has_dynamic_entity = False
@@ -350,6 +543,37 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 for tr in self._entity_tracker.tracks.values()
             )
 
+        causal_unlocked = False
+        if isinstance(prev_pg, Mapping) and isinstance(curr_pg, Mapping):
+            self._causal_step_counter += 1
+            if not is_failure and not is_success:
+                self._recent_causal_trigger, causal_unlocked = detect_and_record_causal_unlocks(
+                    p_entities=prev_pg.get("entities") or (),
+                    c_entities=curr_pg.get("entities") or (),
+                    c_er=c_er,
+                    c_ec=c_ec,
+                    moved_grid=moved_grid,
+                    step_idx=self._causal_step_counter,
+                    recent_trigger=self._recent_causal_trigger,
+                    step_blocked_targets=self._step_blocked_targets,
+                    transition_kb=self.transition_kb,
+                )
+
+        if curr_lattice is not None:
+            ego_c_tup = (
+                (int(c_er), int(c_ec)) if isinstance(c_er, int) and isinstance(c_ec, int) else None
+            )
+            ego_p_tup = (
+                (int(p_er), int(p_ec)) if isinstance(p_er, int) and isinstance(p_ec, int) else None
+            )
+            self.observe_raw_lattice(
+                curr_lattice,
+                ego_pos=ego_c_tup,
+                prev_ego_pos=ego_p_tup,
+                intended_vec=self._motion_vectors.get(b_key),
+                moved=moved_grid,
+            )
+
         def _reset_unlock_conflict() -> None:
             self.conflict_level = 0.0
             self._steps_without_progress = 0
@@ -357,7 +581,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._last_sep_count = invalidate_unlocked_obstacles(
             curr_facts=curr_facts,
             last_sep_count=self._last_sep_count,
-            non_ego_mutated=non_ego_mutated,
+            non_ego_mutated=(non_ego_mutated or causal_unlocked),
             moved_grid=moved_grid,
             has_dynamic_entity=has_dynamic_entity,
             step_blocked_targets=self._step_blocked_targets,
@@ -382,6 +606,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         is_success: bool = False,
         prev_metadata: Mapping[str, Any] | None = None,
         curr_metadata: Mapping[str, Any] | None = None,
+        curr_lattice: Any | None = None,
         workspace: Any | None = None,
     ) -> ExperienceRecord:
         """Record an empirical transition outcome and run bottom-up rule + skill induction."""
@@ -498,6 +723,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             params=params,
             prev_metadata=prev_metadata,
             curr_metadata=curr_metadata,
+            curr_lattice=curr_lattice,
         )
         if is_failure:
             self._action_progress_bias[b_key] = -10.0
@@ -1755,17 +1981,24 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._turn_blocked_moves.clear()
         self._turn_history_hashes.clear()
         self._turn_kinematics.reset_episode_counters()
+        self._current_episode_fatal_features.clear()
+        self._recent_causal_trigger = None
+        self._causal_step_counter = 0
+        self._affordance_map.reset_episode()
         if retain_knowledge and not is_same_context:
             self.transition_graph.clear()
             self.experience_ledger.clear()
             self.failed_prefixes.clear()
             self._belief_tree.clear()
+            self.transition_kb.begin_context_epoch()
             self._cross_seed_soft_fatal = True
         if not retain_knowledge:
             self._belief_tree.clear()
             self._turn_kinematics = TurnBasedKinematicModel()
             self._adversarial_search = AdversarialSearchPlanner(self._turn_kinematics)
         if not retain_knowledge:
+            self.transition_kb.clear()
+            self._affordance_map.clear()
             self.rules.clear()
             self.consolidated_skills.clear()
             self.memory_beliefs.clear()

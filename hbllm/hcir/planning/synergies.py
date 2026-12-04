@@ -169,13 +169,16 @@ def find_unprobed_adjacent_action(
     entity_probe_done: set[tuple[tuple[int, int], int]],
     probed_entity_actions: Mapping[tuple[tuple[int, int], int], set[tuple[str | int, str]]],
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    moving_features: set[int] | None = None,
 ) -> PlanHop | None:
     """Return a single probe hop when `ego` is adjacent to an un-probed reachable entity."""
     mr, mc = ego
+    m_feats = moving_features or set()
     adj_entities = [
         e
         for e in entities
         if int(e.get("feat", -1)) not in fatal_features
+        and int(e.get("feat", -1)) not in m_feats
         and is_axial_adjacent((mr, mc), (int(e["pos"][0]), int(e["pos"][1])), step_stride)
     ]
     adj_entities.sort(
@@ -216,50 +219,87 @@ def rank_pursuit_targets(
     sep_count: int,
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
     moving_features: set[int] | None = None,
+    feature_risk_fn: Callable[[int], float] | None = None,
+    feature_goal_fn: Callable[[int], float] | None = None,
+    hard_fatal_features: set[int] | None = None,
+    feature_priority_boosts: Mapping[int, int] | None = None,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
-    """Rank reachable candidate target entities by Spelke priors and exploration novelty."""
+    """Rank reachable candidate target entities by Spelke priors, Dirichlet risk, and novelty."""
+    hard_fatal = hard_fatal_features if hard_fatal_features is not None else fatal_features
     fatal_cells: set[tuple[int, int]] = set(fatal_positions)
     for ent in entities:
         if not ent.get("reachable") and int(ent.get("feat", -1)) >= 0:
             separated_features.add(int(ent["feat"]))
-        if is_entity_of_kind(ent, fatal_features, fatal_shapes):
+        if is_entity_of_kind(ent, hard_fatal, fatal_shapes) or is_entity_of_kind(
+            ent, fatal_features, fatal_shapes
+        ):
             fatal_cells.update(extract_entity_footprint(ent))
 
-    candidates: list[tuple[tuple[int, ...], Mapping[str, Any]]] = []
-    for ent in entities:
-        if not ent.get("reachable") or is_entity_of_kind(ent, fatal_features, fatal_shapes):
-            continue
-        epos = (int(ent["pos"][0]), int(ent["pos"][1]))
-        ef = int(ent.get("feat", -1))
-        ent_c = extract_entity_footprint(ent)
-        if epos in fatal_positions or (ent_c and ent_c.issubset(fatal_positions)):
-            continue
-        step_blocked = (epos, ef) in step_blocked_targets
-        probed = probed_entity_actions.get((epos, ef), set())
-        unprobed_nm = (epos, ef) not in entity_probe_done and any(
-            (nm_aid, param_key_fn(nm_prm)) not in probed for nm_aid, nm_prm in non_motion
-        )
-        already_stepped = any((aid, param_key_fn(prm)) in probed for aid, prm, _ in move_acts)
-        is_goal = is_entity_of_kind(ent, terminal_success_features, terminal_success_shapes)
-        if step_blocked and not unprobed_nm:
-            continue
-        if already_stepped and not unprobed_nm and not is_goal:
-            continue
-        if ef in coupled_features and any(
-            int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
-            for o in entities
-        ):
-            continue
-        raw_gd = ent.get("geo_dist")
-        is_moving = bool(moving_features and ef in moving_features)
-        pri = (
-            0 if is_goal else 1,
-            1 if is_moving else 0,
-            0 if int(ent.get("count", 0)) == 1 else 1,
-            0 if not step_blocked else 1,
-            int(raw_gd if raw_gd is not None else 999),
-        )
-        candidates.append((pri, ent))
+    def _collect(allow_soft_suspects: bool) -> list[tuple[tuple[int, ...], Mapping[str, Any]]]:
+        out: list[tuple[tuple[int, ...], Mapping[str, Any]]] = []
+        for ent in entities:
+            if not ent.get("reachable"):
+                continue
+            if is_entity_of_kind(ent, hard_fatal, fatal_shapes):
+                continue
+            is_soft_fatal = is_entity_of_kind(ent, fatal_features, fatal_shapes)
+            if is_soft_fatal and not allow_soft_suspects:
+                continue
+            epos = (int(ent["pos"][0]), int(ent["pos"][1]))
+            ef = int(ent.get("feat", -1))
+            ent_c = extract_entity_footprint(ent)
+            if epos in fatal_positions or (ent_c and ent_c.issubset(fatal_positions)):
+                continue
+            step_blocked = (epos, ef) in step_blocked_targets
+            probed = probed_entity_actions.get((epos, ef), set())
+            unprobed_nm = (epos, ef) not in entity_probe_done and any(
+                (nm_aid, param_key_fn(nm_prm)) not in probed for nm_aid, nm_prm in non_motion
+            )
+            already_stepped = any((aid, param_key_fn(prm)) in probed for aid, prm, _ in move_acts)
+            is_goal = is_entity_of_kind(ent, terminal_success_features, terminal_success_shapes)
+            if step_blocked and not unprobed_nm:
+                continue
+            if already_stepped and not unprobed_nm and not is_goal:
+                continue
+            if ef in coupled_features and any(
+                int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
+                for o in entities
+            ):
+                continue
+            raw_gd = ent.get("geo_dist")
+            is_moving = bool(moving_features and ef in moving_features)
+            if (
+                is_moving
+                and not is_goal
+                and any(
+                    e2.get("reachable")
+                    and int(e2.get("feat", -1)) not in (moving_features or set())
+                    for e2 in entities
+                )
+            ):
+                continue
+            risk_q = int(round(100.0 * feature_risk_fn(ef))) if feature_risk_fn is not None else 0
+            goal_q = int(round(100.0 * feature_goal_fn(ef))) if feature_goal_fn is not None else 0
+            causal_boost = (
+                int(feature_priority_boosts.get(ef, 10))
+                if feature_priority_boosts is not None
+                else 10
+            )
+            pri = (
+                2 if is_soft_fatal else (0 if (is_goal or goal_q >= 45) else 1),
+                1 if is_moving else 0,
+                causal_boost,
+                risk_q,
+                0 if int(ent.get("count", 0)) == 1 else 1,
+                0 if not step_blocked else 1,
+                int(raw_gd if raw_gd is not None else 999),
+            )
+            out.append((pri, ent))
+        return out
+
+    candidates = _collect(allow_soft_suspects=False)
+    if not candidates and fatal_features != hard_fatal:
+        candidates = _collect(allow_soft_suspects=True)
 
     candidates.sort(key=lambda item: item[0])
     return candidates, fatal_cells

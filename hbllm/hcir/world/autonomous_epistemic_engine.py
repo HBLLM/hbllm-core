@@ -99,9 +99,9 @@ class AutonomousEpistemicEngine:
         self.tiered_workspace = tiered_workspace
         self.grounding_bridge: Any | None = None
 
-        self.planner = UniversalSymbolicPlanner()
-        self.working_memory = _WorkingMemoryView(universal_planner=self.planner)
         self.symbolic_theory = HCIRSymbolicWorldTheory(world_id=world_id)
+        self.planner = UniversalSymbolicPlanner(transition_kb=self.symbolic_theory.transition_kb)
+        self.working_memory = _WorkingMemoryView(universal_planner=self.planner)
         self.surprise_engine = SurpriseEngine()
         self.library_learner = LibraryLearner(tiered_workspace=tiered_workspace)
         self.episodic_cortex: Any | None = None
@@ -260,6 +260,9 @@ class AutonomousEpistemicEngine:
             is_success=eff_success,
             prev_metadata=self.prev_meta,
             curr_metadata=curr_meta,
+            curr_lattice=raw_lattice
+            if raw_lattice is not None
+            else getattr(observation, "lattice", None),
             workspace=self.tiered_workspace,
         )
         for sf in self.planner._terminal_success_features:
@@ -445,6 +448,13 @@ class AutonomousEpistemicEngine:
                 is_success=(terminal == TerminalSignal.SUCCESS or term_str == "success"),
                 raw_lattice=getattr(observation, "lattice", None),
             )
+        else:
+            raw_lat0 = getattr(observation, "lattice", None)
+            if raw_lat0 is not None:
+                pg0 = meta.get("perceptual_graph") if isinstance(meta, Mapping) else None
+                ego0 = pg0.get("ego") if isinstance(pg0, Mapping) else None
+                ego_tup0 = (int(ego0[0]), int(ego0[1])) if ego0 else None
+                self.planner.observe_raw_lattice(raw_lat0, ego_pos=ego_tup0)
 
         ws_for_vm = (
             self.services.workspace

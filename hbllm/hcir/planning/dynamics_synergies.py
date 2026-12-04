@@ -143,9 +143,11 @@ def classify_unparameterized_non_motion(
     ):
         return
     adjacent_wall = any(prev_facts.get(f"nbr_{d}") == -1 for d in ("u", "d", "l", "r"))
+    if adjacent_wall:
+        return
     if changed_count > 0:
         non_motion_actions.add(b_key)
-    elif not adjacent_wall:
+    else:
         trials = zero_motion_trials.get(b_key, 0) + 1
         zero_motion_trials[b_key] = trials
         if trials >= 1:

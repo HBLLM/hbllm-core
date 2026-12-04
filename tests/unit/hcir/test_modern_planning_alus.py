@@ -1,0 +1,314 @@
+"""Unit tests for all 5 domain-blind modern planning & world-model ALUs."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
+from hbllm.hcir.planning.causal_chaining import (
+    detect_and_record_causal_unlocks,
+    resolve_causal_precondition_boosts,
+)
+from hbllm.hcir.planning.spacetime_alu import plan_spacetime_reach
+from hbllm.hcir.planning.spatiotemporal import DynamicEntityTracker, TrackedEntityState
+from hbllm.hcir.planning.stochastic_alu import (
+    plan_stochastic_shortest_path,
+    solve_stochastic_shortest_path_py,
+)
+from hbllm.hcir.planning.synergies import rank_pursuit_targets
+from hbllm.hcir.planning.universal_types import canonical_param_key
+from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
+from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
+
+
+def test_bayesian_transition_kb_and_cross_seed_resilience() -> None:
+    """Engine shares TransitionKB with planner, updates Dirichlet posteriors, and avoids cross-seed deadlock."""
+    engine = AutonomousEpistemicEngine()
+    assert engine.planner.transition_kb is engine.symbolic_theory.transition_kb
+
+    # Record prior-epoch fatal outcome for feature 2 and 3 across randomized seeds
+    engine.planner.transition_kb.record_outcome(2, TransitionOutcome.TERMINAL_FAIL, weight=1.5)
+    engine.planner._sync_role_views_from_kb()
+    assert engine.planner.feature_lethal_prob(2) >= 0.45
+
+    engine.planner.reset_episode(retain_knowledge=True, is_same_context=False)
+    engine.planner.transition_kb.record_outcome(3, TransitionOutcome.TERMINAL_FAIL, weight=1.5)
+    engine.planner._sync_role_views_from_kb()
+
+    # Cross-seed epoch advance clears hard_fatal so randomized-role targets remain explorable by lowest risk
+    engine.planner.reset_episode(retain_knowledge=True, is_same_context=False)
+    assert 2 not in engine.planner.current_context_hard_fatal_features()
+    assert 3 not in engine.planner.current_context_hard_fatal_features()
+
+    entities = [
+        {"feat": 2, "pos": (1, 1), "count": 1, "reachable": True, "geo_dist": 2},
+        {"feat": 3, "pos": (1, 3), "count": 1, "reachable": True, "geo_dist": 2},
+    ]
+    cands, _ = rank_pursuit_targets(
+        entities=entities,
+        move_acts=[(1, None, (-1, 0))],
+        non_motion=[],
+        fatal_features=engine.planner._fatal_features,
+        fatal_shapes=set(),
+        terminal_success_features=set(),
+        terminal_success_shapes=set(),
+        fatal_positions=set(),
+        step_blocked_targets=set(),
+        entity_probe_done=set(),
+        probed_entity_actions={},
+        separated_features=set(),
+        coupled_features=set(),
+        sep_count=0,
+        param_key_fn=canonical_param_key,
+        feature_risk_fn=engine.planner.feature_lethal_prob,
+        feature_goal_fn=engine.planner.feature_goal_prob,
+        hard_fatal_features=engine.planner.current_context_hard_fatal_features(),
+    )
+    assert len(cands) == 2
+
+    # Clean traversal evidence eventually overrides a single false-positive fatal signal
+    for _ in range(6):
+        engine.planner.transition_kb.record_outcome(2, TransitionOutcome.TRAVERSED, weight=1.0)
+    engine.planner._sync_role_views_from_kb()
+    assert 2 not in engine.planner._fatal_features
+
+
+def test_ssp_bellman_rust_python_parity_and_hazard_clearance() -> None:
+    """Rust solve_stochastic_shortest_path matches Python fallback and routes safely around slip hazards."""
+    # 5x5 grid with a hazard at (2, 2); direct step north from (3, 1) passes (2, 1) right next to (2, 2).
+    # Under 30% orthogonal slip, stepping right via (2, 0) or (3, 0) has lower expected risk than skirting (2, 2)?
+    # Even clearer: bridge between two hazards at (2, 1) and (2, 3) vs safe wide detour around column 0!
+    h, w = 5, 5
+    obstacles = [False] * (h * w)
+    lethal_costs = [0.0] * (h * w)
+    lethal_costs[2 * w + 1] = 5000.0
+    lethal_costs[2 * w + 3] = 5000.0
+    # Wait: if moving up from (3, 2) through (2, 2), orthogonal E/W slip hits (2, 1) or (2, 3) -> death!
+    # Moving around through column 0 -> up -> row 0 -> goal (0, 2) stays safe from orthogonal fatal cliffs.
+    # Let's make row 2 column 0 open and put wall at (2, 4) so only col 0 or col 2 pass row 2.
+    obstacles[2 * w + 4] = True
+    # Only orthogonal slip for UP/DOWN moves
+    kernels = [
+        [(-1, 0, 0.7), (0, -1, 0.15), (0, 1, 0.15)],  # up
+        [(1, 0, 0.7), (0, -1, 0.15), (0, 1, 0.15)],  # down
+        [(0, -1, 0.7), (-1, 0, 0.15), (1, 0, 0.15)],  # left
+        [(0, 1, 0.7), (-1, 0, 0.15), (1, 0, 0.15)],  # right
+    ]
+    first_blk = [False, False, False, False]
+
+    py_path = solve_stochastic_shortest_path_py(
+        h, w, 4, 2, [(0, 2)], obstacles, lethal_costs, kernels, first_blk, False, 1, 128, 64
+    )
+    move_acts = [(0, None, (-1, 0)), (1, None, (1, 0)), (2, None, (0, -1)), (3, None, (0, 1))]
+    rs_hops = plan_stochastic_shortest_path(
+        start=(4, 2),
+        target_cells={(0, 2)},
+        shape=(h, w),
+        move_acts=move_acts,
+        obstacles={(2, 4)},
+        other_entities=set(),
+        fatal_cells={(2, 1), (2, 3)},
+        cell_risk_map={(2, 1): 5000.0, (2, 3): 5000.0},
+        motion_histograms={
+            (0, ""): {(-1, 0): 7, (0, -1): 2, (0, 1): 1},
+            (1, ""): {(1, 0): 7, (0, -1): 2, (0, 1): 1},
+            (2, ""): {(0, -1): 7, (-1, 0): 2, (1, 0): 1},
+            (3, ""): {(0, 1): 7, (-1, 0): 2, (1, 0): 1},
+        },
+        global_slip_rate=0.30,
+        first_step_blocked_fn=lambda _a, _p: False,
+        param_key_fn=canonical_param_key,
+        adj_only=False,
+        step_stride=1,
+        use_native=True,
+    )
+    assert py_path is not None and rs_hops is not None
+    assert py_path[0] == 2  # Left detour away from narrow hazardous (2,2) squeeze!
+    assert int(rs_hops[0][0]) == 2  # Native Rust matches Python SSP decision cleanly!
+
+
+def test_spacetime_astar_waits_or_ducks_past_mobile_agents() -> None:
+    """Space-Time A* waits/ducks into an alcove for a blocker and avoids a moving patroller."""
+    # Single-lane horizontal corridor at row 1 from c=0..5 with one alcove at (2, 2); goal at (1, 5).
+    obstacles = set()
+    for r in range(4):
+        for c in range(6):
+            if r == 0 or r == 3 or (r == 2 and c != 2):
+                obstacles.add((r, c))
+
+    tracks = {
+        # Neutral blocker moving left toward ego along row 1 (reaches (1,2) at t=3 after ego ducks into (2,2))
+        1: TrackedEntityState(track_id=1, feat=6, pos=(1.0, 5.0), vel=(0.0, -1.0)),
+    }
+    move_acts = [(0, None, (-1, 0)), (1, None, (1, 0)), (2, None, (0, -1)), (3, None, (0, 1))]
+    hops = plan_spacetime_reach(
+        start=(1, 0),
+        target_cells={(1, 5)},
+        shape=(4, 6),
+        move_acts=move_acts,
+        wait_action=(4, None),
+        obstacles=obstacles,
+        static_fatal_cells=set(),
+        static_other_entities=set(),
+        tracks=tracks,
+        intent_predictor=None,
+        fatal_features=set(),
+        fatal_shapes=set(),
+        first_step_blocked_fn=lambda _a, _p: False,
+    )
+    assert hops is not None
+    # Verify simulated ego path reaches (1, 5) and never collides with predicted blocker trajectory
+    er, ec = 1, 0
+    visited_alcove_or_waited = False
+    for aid, _, rid in hops:
+        if rid == "spacetime_wait":
+            visited_alcove_or_waited = True
+        else:
+            dr, dc = move_acts[int(aid)][2]
+            er, ec = er + dr, ec + dc
+            if (er, ec) == (2, 2):
+                visited_alcove_or_waited = True
+    assert (er, ec) == (1, 5)
+    assert visited_alcove_or_waited is True
+
+
+def test_causal_chaining_discovers_unlocks_and_boosts_preconditions() -> None:
+    """Causal rule detection captures distal removals + delayed unlocks and boosts preconditions."""
+    kb = TransitionKnowledgeBase()
+    # Trigger feat=2 consumed -> feat=11 distally removed simultaneously
+    p_ents = [
+        {"feat": 2, "pos": (1, 2), "cells": [(1, 2)], "reachable": True},
+        {"feat": 11, "pos": (4, 4), "cells": [(4, 4)], "reachable": False},
+    ]
+    c_ents: list[dict] = []
+    trig, unlocked = detect_and_record_causal_unlocks(
+        p_entities=p_ents,
+        c_entities=c_ents,
+        c_er=1,
+        c_ec=2,
+        moved_grid=True,
+        step_idx=5,
+        recent_trigger=None,
+        step_blocked_targets=set(),
+        transition_kb=kb,
+    )
+    assert unlocked is True
+    assert trig == (2, 5)
+    assert any(r.effect_signature == "removes_feature:11" for r in kb.query_causal_rules(2))
+
+    # Precondition feature 2 should be prioritized ahead of blocked/goal target 11
+    boosts = resolve_causal_precondition_boosts(
+        entities=p_ents,
+        transition_kb=kb,
+        step_blocked_targets={((4, 4), 11)},
+        goal_features={11},
+    )
+    assert boosts.get(2, 10) < 10
+
+    # Exports cleanly as HCIR LearnedRuleNode
+    ops = kb.to_transaction_operations()
+    assert any(
+        (op.node_id or "").startswith("kb_rule_")
+        and op.node_data
+        and op.node_data.get("prediction") == "removes_feature:11"
+        for op in ops
+    )
+
+
+def test_core_affordance_map_and_static_occlusion_permanence() -> None:
+    """AffordanceMap learns floor/wall roles + shroud dynamics and Tracker keeps outside-FOV static tracks."""
+    amap = CoreSpatialAffordanceMap()
+    kb = TransitionKnowledgeBase()
+
+    # 8x8 partial-obs grid: shroud=9 everywhere except 3x3 window around ego
+    g0 = np.full((8, 8), 9, dtype=int)
+    g0[1:4, 1:4] = 0
+    g0[1, 1:4] = 4  # wall at top
+    g0[2, 2] = 1  # ego at (2, 2)
+    g0[3, 3] = 5  # item at (3, 3)
+
+    amap.observe_lattice(g0, ego_pos=(2, 2), transition_kb=kb)
+    assert amap.shroud_val == 9
+    assert amap.visible_bounds == (1, 3, 1, 3)
+
+    # Move down from (2, 2) -> (3, 2) onto tile 0 -> feature 0 becomes traversable
+    g1 = np.full((8, 8), 9, dtype=int)
+    g1[2:5, 1:4] = 0
+    g1[3, 2] = 1
+    g1[3, 3] = 5
+    amap.observe_lattice(
+        g1, ego_pos=(3, 2), prev_ego_pos=(2, 2), intended_vec=(1, 0), moved=True, transition_kb=kb
+    )
+    assert 0 in amap.traversable_features
+
+    # Bump wall 4 moving up into (1, 2) twice -> feature 4 becomes impassable
+    for _ in range(2):
+        amap.observe_lattice(
+            g0,
+            ego_pos=(2, 2),
+            prev_ego_pos=(2, 2),
+            intended_vec=(-1, 0),
+            moved=False,
+            transition_kb=kb,
+        )
+    assert 4 in amap.impassable_features
+    assert amap.allocentric_grid is not None
+    assert amap.frontier_cells((2, 2))
+
+    # DynamicEntityTracker preserves static item (feat=5 at (0, 0)) outside visible_bounds=(2, 4, 2, 4)
+    tracker = DynamicEntityTracker(max_occlusion_ttl=4, max_static_occlusion_ttl=100)
+    tracker.observe(
+        {
+            "shape": (8, 8),
+            "entities": [
+                {"feat": 5, "pos": (0, 0), "cells": [(0, 0)], "size": 1, "reachable": True}
+            ],
+            "visible_bounds": (0, 2, 0, 2),
+        },
+        ego_pos=(1.0, 1.0),
+    )
+    for step_idx in range(10):
+        tracker.observe(
+            {
+                "shape": (8, 8),
+                "entities": [],
+                "visible_bounds": (3, 6, 3, 6),
+            },
+            ego_pos=(4.0, 4.0),
+        )
+    occ = tracker.occluded_entities()
+    assert len(occ) == 1 and int(occ[0]["feat"]) == 5
+
+    # Re-enter FOV where (0, 0) IS visible and item isn't there -> disconfirmed and dropped
+    tracker.observe(
+        {
+            "shape": (8, 8),
+            "entities": [],
+            "visible_bounds": (0, 2, 0, 2),
+        },
+        ego_pos=(1.0, 1.0),
+    )
+    assert tracker.occluded_entities() == []
+
+
+def test_wall_bump_with_moving_agent_does_not_misclassify_non_motion() -> None:
+    """Autonomous entity drift while ego bumps a wall must not mark movement actions non-motion."""
+    from hbllm.hcir.planning.dynamics_synergies import classify_unparameterized_non_motion
+
+    non_motion: set[tuple[str | int, str]] = set()
+    trials: dict[tuple[str | int, str], int] = {}
+    classify_unparameterized_non_motion(
+        prev_facts={"ego_r": 1, "ego_c": 1, "nbr_u": -1, "nbr_l": -1, "nbr_d": 0, "nbr_r": 0},
+        action_id=1,
+        b_key=(1, ""),
+        pkey="",
+        changed_count=2,  # autonomous patroller/blocker shifted elsewhere
+        is_failure=False,
+        is_success=False,
+        moved_any=False,
+        motion_vectors={},
+        actuator_bounds={},
+        zero_motion_trials=trials,
+        non_motion_actions=non_motion,
+    )
+    assert (1, "") not in non_motion

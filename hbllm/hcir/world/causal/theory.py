@@ -133,6 +133,7 @@ class HCIRSymbolicWorldTheory:
             else ([workspace.graph] if getattr(workspace, "graph", None) is not None else [])
         )
         count = 0
+        filtered_nodes: list[Any] = []
         for g in graphs:
             for node in g.nodes.values():
                 if ws_tenant:
@@ -146,12 +147,15 @@ class HCIRSymbolicWorldTheory:
                         node_tenant = getattr(scope, "tenant_id", None)
                         if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
                             continue
+                filtered_nodes.append(node)
                 if isinstance(node, LearnedRuleNode) and node.id not in self.learned_rules:
                     self.learned_rules[node.id] = node
                     count += 1
                 elif isinstance(node, ConceptNode) and node.id not in self.learned_concepts:
                     self.learned_concepts[node.id] = node
                     count += 1
+        if filtered_nodes:
+            count += self.transition_kb.hydrate_from_nodes(filtered_nodes)
         return count
 
 

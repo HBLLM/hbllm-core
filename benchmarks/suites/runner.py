@@ -828,7 +828,7 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
             if isinstance(prev_raw, np.ndarray) and prev_raw.shape == arr.shape:
                 newly_hidden = int(np.sum((prev_raw != cand) & (arr == cand)))
                 newly_revealed = int(np.sum((prev_raw == cand) & (arr != cand)))
-                if newly_hidden >= 3 and newly_revealed >= 3:
+                if newly_hidden >= 5 and newly_revealed >= 5:
                     shroud_val = cand
                     lifter_state["shroud_val"] = cand
             elif H >= 8 and W >= 8:
@@ -1068,6 +1068,18 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
             # Geodesic path avoids obstacle local minima while preserving sub-cell metric near target
             goal_dist = euclid if gd_val <= 2.0 else gd_val + (euclid % 1.0) * 0.25
 
+    vis_bounds: tuple[int, int, int, int] | None = None
+    if shroud_val is not None:
+        vis_mask_cur = arr != shroud_val
+        if vis_mask_cur.any():
+            rs_v, cs_v = np.where(vis_mask_cur)
+            vis_bounds = (
+                int(rs_v.min()),
+                int(rs_v.max()),
+                int(cs_v.min()),
+                int(cs_v.max()),
+            )
+
     terminal = getattr(obs, "terminal", None)
     perceptual_graph = {
         "shape": (H, W),
@@ -1078,6 +1090,7 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
         "barriers": sorted(barrier_cells),
         "entities": entities_meta,
         "frontiers": frontiers,
+        "visible_bounds": vis_bounds,
         "continuous": "agent_pos" in meta,
     }
     return SymbolicObservation(
