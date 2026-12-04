@@ -24,7 +24,7 @@ def test_decomposer_unobstructed_returns_primary_goal() -> None:
         workspace=ws,
         primary_goal=primary_goal,
         avatar_pos=(4, 4),
-        barrier_cells=set(),
+        blocked_nodes=set(),
         grid_shape=(8, 8),
         candidate_subgoals=[{"id": "switch_1", "position": (4, 2)}],
     )
@@ -45,13 +45,13 @@ def test_decomposer_obstructed_synthesizes_reachable_subgoal() -> None:
     ws.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary_goal)])
 
     # Wall completely blocking access to row 1
-    barrier_cells = {(2, c) for c in range(8)}
+    blocked_nodes = {(2, c) for c in range(8)}
 
     active_goal = decomposer.decompose_goal(
         workspace=ws,
         primary_goal=primary_goal,
         avatar_pos=(4, 4),
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=(8, 8),
         candidate_subgoals=[
             {"id": "switch_yellow", "position": (4, 2), "description": "Step on yellow switch"}
@@ -82,12 +82,12 @@ def test_decomposer_resolving_subgoal_advances_to_primary_goal() -> None:
     ws.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary_goal)])
 
     # 1. Obstructed -> returns subgoal
-    barrier_cells = {(2, c) for c in range(8)}
+    blocked_nodes = {(2, c) for c in range(8)}
     subgoal = decomposer.decompose_goal(
         workspace=ws,
         primary_goal=primary_goal,
         avatar_pos=(4, 4),
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=(8, 8),
         candidate_subgoals=[{"id": "key_blue", "position": (4, 2)}],
     )
@@ -95,14 +95,14 @@ def test_decomposer_resolving_subgoal_advances_to_primary_goal() -> None:
 
     # 2. Resolve the subgoal and open the door (clear barrier)
     decomposer.resolve_subgoal(ws, subgoal.id)
-    cleared_barriers = set()  # Door opens!
+    cleared_blocked: set[tuple[int, int]] = set()  # Door opens!
 
     # 3. Next decomposition step returns the primary goal!
     next_goal = decomposer.decompose_goal(
         workspace=ws,
         primary_goal=primary_goal,
         avatar_pos=(4, 2),
-        barrier_cells=cleared_barriers,
+        blocked_nodes=cleared_blocked,
         grid_shape=(8, 8),
     )
     assert next_goal.id == "g_exit"
@@ -169,14 +169,14 @@ def test_decompose_obstructed_goal_synthesizes_barrier_clearance() -> None:
     ws.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary_goal)])
 
     # Path from (0, 0) to (0, 4) is blocked by a wall of barriers dividing column 2
-    barrier_cells = {(r, 2) for r in range(5)}
+    blocked_nodes = {(r, 2) for r in range(5)}
     grid_shape = (5, 5)
 
     subgoal = decomposer.decompose_goal(
         workspace=ws,
         primary_goal=primary_goal,
         avatar_pos=(0, 0),
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=grid_shape,
         step_size=1,
     )

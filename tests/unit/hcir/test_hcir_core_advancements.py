@@ -175,11 +175,11 @@ def test_barrier_aware_epistemic_frontier_scoring() -> None:
     # Solid wall at row 3 (blocking South), except door at (3, 2)
     wall_cells = {(3, 0), (3, 1), (3, 3), (3, 4), (3, 5)}
 
-    # Detect frontiers with barrier awareness
+    # Detect frontiers with blocked-node awareness
     frontiers = EpistemicFrontierDetector.detect_frontiers(
         avatar_pos=avatar_pos,
         unobserved_mask=unobserved_mask,
-        barrier_cells=wall_cells,
+        blocked_nodes=wall_cells,
         grid_shape=grid_shape,
     )
 

@@ -30,7 +30,7 @@ class CutSetResult:
     is_partitioned: bool
     start_component: set[tuple[int, int]]
     goal_component: set[tuple[int, int]]
-    barrier_cut_set: set[tuple[int, int]]
+    cut_set: set[tuple[int, int]]
     best_gate_cell: tuple[int, int] | None
     approach_cell: (
         tuple[int, int] | None
@@ -102,17 +102,16 @@ class TopologicalCutSetAnalyzer:
     @staticmethod
     def get_reachable_component(
         start: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
         transition_deltas: Sequence[tuple[int, int]] | None = None,
     ) -> set[tuple[int, int]]:
         """Compute the flood-fill reachable connected component from start under calibrated operators."""
         H, W = grid_shape
         sr, sc = int(round(start[0])), int(round(start[1]))
-        effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
-        if (sr, sc) in effective_barriers or not (0 <= sr < H and 0 <= sc < W):
+        effective_blocked = set(blocked_nodes)
+        if (sr, sc) in effective_blocked or not (0 <= sr < H and 0 <= sc < W):
             return set()
 
         deltas = TopologicalCutSetAnalyzer._normalize_transition_deltas(
@@ -127,7 +126,7 @@ class TopologicalCutSetAnalyzer:
                 rust_comps = _rust_graph.topological_connected_components(
                     H,
                     W,
-                    [(int(r), int(c)) for r, c in effective_barriers if 0 <= r < H and 0 <= c < W],
+                    [(int(r), int(c)) for r, c in effective_blocked if 0 <= r < H and 0 <= c < W],
                 )
                 for comp in rust_comps:
                     comp_set = {(int(r), int(c)) for r, c in comp}
@@ -145,7 +144,7 @@ class TopologicalCutSetAnalyzer:
             for dr, dc in deltas:
                 nr, nc = r + dr, c + dc
                 if 0 <= nr < H and 0 <= nc < W:
-                    if (nr, nc) not in visited and (nr, nc) not in effective_barriers:
+                    if (nr, nc) not in visited and (nr, nc) not in effective_blocked:
                         visited.add((nr, nc))
                         queue.append((nr, nc))
 
@@ -155,30 +154,29 @@ class TopologicalCutSetAnalyzer:
     def analyze_cut_set(
         start: tuple[int, int],
         goal: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
-        movable_barriers: set[tuple[int, int]] | None = None,
+        movable_nodes: set[tuple[int, int]] | None = None,
         occupied_cells: set[tuple[int, int]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
         transition_deltas: Sequence[tuple[int, int]] | None = None,
     ) -> CutSetResult:
-        """Analyze whether start and goal are in disjoint components and locate the barrier cut-set."""
+        """Analyze whether start and goal are in disjoint components and locate the cut-set."""
         H, W = grid_shape
-        effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+        effective_blocked = set(blocked_nodes)
         c_start = TopologicalCutSetAnalyzer.get_reachable_component(
             start,
-            effective_barriers,
+            effective_blocked,
             grid_shape,
             step_size,
             transition_deltas=transition_deltas,
         )
-        barriers_for_goal = set(effective_barriers)
-        if goal in barriers_for_goal:
-            barriers_for_goal.remove(goal)
+        blocked_for_goal = set(effective_blocked)
+        if goal in blocked_for_goal:
+            blocked_for_goal.remove(goal)
         c_goal = TopologicalCutSetAnalyzer.get_reachable_component(
             goal,
-            barriers_for_goal,
+            blocked_for_goal,
             grid_shape,
             step_size,
             transition_deltas=transition_deltas,
@@ -193,19 +191,19 @@ class TopologicalCutSetAnalyzer:
                 is_partitioned=False,
                 start_component=c_start,
                 goal_component=c_goal,
-                barrier_cut_set=set(),
+                cut_set=set(),
                 best_gate_cell=None,
                 approach_cell=None,
             )
 
-        # Find barrier cells adjacent/coupled to c_start under active operators
+        # Find blocked cells adjacent/coupled to c_start under active operators
         deltas = TopologicalCutSetAnalyzer._normalize_transition_deltas(
             step_size, transition_deltas
         )
         if not deltas:
             deltas = [(-step_size, 0), (step_size, 0), (0, -step_size), (0, step_size)]
         cut_set: set[tuple[int, int]] = set()
-        barrier_to_approach: dict[tuple[int, int], tuple[int, int]] = {}
+        node_to_approach: dict[tuple[int, int], tuple[int, int]] = {}
         rev_deltas = list(
             dict.fromkeys(
                 [*((-dr, -dc) for dr, dc in deltas), *deltas, (-1, 0), (1, 0), (0, -1), (0, 1)]
@@ -215,24 +213,24 @@ class TopologicalCutSetAnalyzer:
         for r, c in c_start:
             for dr, dc in deltas:
                 nr, nc = r + dr, c + dc
-                if (nr, nc) in barrier_cells:
+                if (nr, nc) in effective_blocked:
                     adj_to_goal = any((nr + gdr, nc + gdc) in c_goal for gdr, gdc in rev_deltas)
                     if adj_to_goal:
                         cut_set.add((nr, nc))
-                        if (nr, nc) not in barrier_to_approach:
-                            barrier_to_approach[(nr, nc)] = (r, c)
+                        if (nr, nc) not in node_to_approach:
+                            node_to_approach[(nr, nc)] = (r, c)
 
         if not cut_set:
             return CutSetResult(
                 is_partitioned=True,
                 start_component=c_start,
                 goal_component=c_goal,
-                barrier_cut_set=set(),
+                cut_set=set(),
                 best_gate_cell=None,
                 approach_cell=None,
             )
 
-        # Rank cut_set cells: prioritize unoccupied gates, movable barriers, adjacency to c_goal, grid alignment, proximity
+        # Rank cut_set cells: prioritize unoccupied gates, movable nodes, adjacency to c_goal, grid alignment, proximity
         def gate_score(b_cell: tuple[int, int]) -> tuple[int, int, int, int, float]:
             br, bc = b_cell
             is_occ = (
@@ -246,8 +244,8 @@ class TopologicalCutSetAnalyzer:
                 )
                 else 0
             )
-            is_movable = 0 if (movable_barriers and b_cell in movable_barriers) else 1
-            # Check if b_cell is adjacent to c_goal (direct separating barrier)
+            is_movable = 0 if (movable_nodes and b_cell in movable_nodes) else 1
+            # Check if b_cell is adjacent to c_goal (direct separating bottleneck)
             adj_to_goal_comp = any(
                 (br + dr, bc + dc) in c_goal
                 for dr, dc in [
@@ -269,8 +267,8 @@ class TopologicalCutSetAnalyzer:
 
         ranked_gates = []
         for b_cell in cut_set:
-            if b_cell in barrier_to_approach:
-                appr = barrier_to_approach[b_cell]
+            if b_cell in node_to_approach:
+                appr = node_to_approach[b_cell]
                 score = gate_score(b_cell)
                 ranked_gates.append((score, b_cell, appr))
         ranked_gates.sort(key=lambda x: x[0])
@@ -283,7 +281,7 @@ class TopologicalCutSetAnalyzer:
             is_partitioned=True,
             start_component=c_start,
             goal_component=c_goal,
-            barrier_cut_set=cut_set,
+            cut_set=cut_set,
             best_gate_cell=best_gate,
             approach_cell=approach,
             all_gates=all_gates,
@@ -412,20 +410,19 @@ class TopologicalCutSetAnalyzer:
         start: tuple[int, int],
         goal: tuple[int, int],
         grid_shape: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         traversable_cells: set[tuple[int, int]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     ) -> MinCutMaxFlowResult:
-        """Compute the s-t min-cut and bottleneck barrier partition via Edmonds-Karp."""
+        """Compute the s-t min-cut and bottleneck partition via Edmonds-Karp."""
         H, W = grid_shape
-        effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+        effective_blocked = set(blocked_nodes)
         trav = (
             traversable_cells
             if traversable_cells is not None
-            else {(r, c) for r in range(H) for c in range(W) if (r, c) not in effective_barriers}
+            else {(r, c) for r in range(H) for c in range(W) if (r, c) not in effective_blocked}
         )
 
-        all_nodes: set[tuple[int, int]] = set(trav) | set(effective_barriers)
+        all_nodes: set[tuple[int, int]] = set(trav) | set(effective_blocked)
         if start not in all_nodes or goal not in all_nodes:
             return MinCutMaxFlowResult(
                 max_flow=0.0,
@@ -442,12 +439,12 @@ class TopologicalCutSetAnalyzer:
         deltas = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
         for r, c in all_nodes:
-            is_barrier_u = (r, c) in barrier_cells
+            is_blocked_u = (r, c) in effective_blocked
             for dr, dc in deltas:
                 nr, nc = r + dr, c + dc
                 if (nr, nc) in all_nodes:
-                    is_barrier_v = (nr, nc) in barrier_cells
-                    cap = 1.0 if (is_barrier_u or is_barrier_v) else INF_CAP
+                    is_blocked_v = (nr, nc) in effective_blocked
+                    cap = 1.0 if (is_blocked_u or is_blocked_v) else INF_CAP
                     capacities[(r, c)][(nr, nc)] = cap
 
         # Residual network copy
@@ -515,9 +512,9 @@ class TopologicalCutSetAnalyzer:
                 if v in sink_partition and orig_cap > 0:
                     cut_edges.append((u, v))
                     min_cut_capacity += orig_cap
-                    if u in barrier_cells:
+                    if u in effective_blocked:
                         critical_cut_cells.add(u)
-                    if v in barrier_cells:
+                    if v in effective_blocked:
                         critical_cut_cells.add(v)
 
         return MinCutMaxFlowResult(
@@ -533,26 +530,25 @@ class TopologicalCutSetAnalyzer:
     def analyze_manifold_topology(
         start: tuple[int, int],
         goal: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
-        movable_barriers: set[tuple[int, int]] | None = None,
+        movable_nodes: set[tuple[int, int]] | None = None,
         occupied_cells: set[tuple[int, int]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     ) -> ManifoldTopologyResult:
         """Perform comprehensive persistent homology and min-cut manifold analysis."""
-        effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+        effective_blocked = set(blocked_nodes)
         cut_res = TopologicalCutSetAnalyzer.analyze_cut_set(
             start=start,
             goal=goal,
-            blocked_nodes=effective_barriers,
+            blocked_nodes=effective_blocked,
             grid_shape=grid_shape,
             step_size=step_size,
-            movable_barriers=movable_barriers,
+            movable_nodes=movable_nodes,
             occupied_cells=occupied_cells,
         )
         H, W = grid_shape
-        trav = {(r, c) for r in range(H) for c in range(W) if (r, c) not in effective_barriers}
+        trav = {(r, c) for r in range(H) for c in range(W) if (r, c) not in effective_blocked}
         betti = TopologicalCutSetAnalyzer.compute_betti_invariants(grid_shape, trav)
         min_cut = None
         if cut_res.is_partitioned:
@@ -560,7 +556,7 @@ class TopologicalCutSetAnalyzer:
                 start=start,
                 goal=goal,
                 grid_shape=grid_shape,
-                blocked_nodes=effective_barriers,
+                blocked_nodes=effective_blocked,
                 traversable_cells=trav,
             )
         return ManifoldTopologyResult(

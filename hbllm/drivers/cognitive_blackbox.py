@@ -899,7 +899,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                         act_plan = self.spatial_planner.compute_safe_path(
                             start=eg.avatar.grid_pos,
                             goal=cand_act.grid_pos,
-                            barrier_cells=eg.barriers,
+                            blocked_nodes=eg.barriers,
                             grid_shape=eg.grid_shape,
                             step_size=eg.step_size,
                         )
@@ -939,7 +939,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                                 p = self.spatial_planner.compute_safe_path(
                                     start=eg.avatar.grid_pos,
                                     goal=t_pos,
-                                    barrier_cells=eg.barriers,
+                                    blocked_nodes=eg.barriers,
                                     grid_shape=eg.grid_shape,
                                     step_size=eg.step_size,
                                 )
@@ -974,7 +974,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                         workspace=self.workspace,
                         primary_goal=goal_node,
                         avatar_pos=eg.avatar.grid_pos,
-                        barrier_cells=eg.barriers,
+                        blocked_nodes=eg.barriers,
                         grid_shape=eg.grid_shape,
                         step_size=eg.step_size,
                     )
@@ -1443,7 +1443,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
             frontiers = EpistemicFrontierDetector.detect_frontiers(
                 avatar_pos=eg.avatar.grid_pos,
                 unobserved_mask=unobserved_mask,
-                barrier_cells=eg.barriers,
+                blocked_nodes=eg.barriers,
                 grid_shape=grid_shape,
                 step_size=eg.step_size,
             )
@@ -1451,7 +1451,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
             if frontier_cell is None:
                 frontier_cell = self.spatial_planner._find_nearest_unexplored_frontier(
                     start=eg.avatar.grid_pos,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                     visited_cells=state.explored_entity_positions,
@@ -1460,7 +1460,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                 safe_path = self.spatial_planner.compute_safe_path(
                     start=eg.avatar.grid_pos,
                     goal=frontier_cell,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                 )

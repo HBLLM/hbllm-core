@@ -27,7 +27,7 @@ def test_compound_precondition_decomposition() -> None:
         {"id": "shape_3", "property": "shape", "value": 3, "position": (7, 7)},
     ]
 
-    barrier_cells: set[tuple[int, int]] = set()
+    blocked_nodes: set[tuple[int, int]] = set()
     grid_shape = (10, 10)
 
     # Step 1: Decompose compound preconditions
@@ -38,7 +38,7 @@ def test_compound_precondition_decomposition() -> None:
         current_state=current_state,
         required_preconditions=required_preconditions,
         available_modifiers=available_modifiers,
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=grid_shape,
     )
 
@@ -59,7 +59,7 @@ def test_compound_precondition_decomposition() -> None:
         current_state=current_state,
         required_preconditions=required_preconditions,
         available_modifiers=available_modifiers,
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=grid_shape,
     )
 
@@ -79,7 +79,7 @@ def test_compound_precondition_decomposition() -> None:
         current_state=current_state,
         required_preconditions=required_preconditions,
         available_modifiers=available_modifiers,
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=grid_shape,
     )
 

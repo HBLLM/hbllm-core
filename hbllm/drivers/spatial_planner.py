@@ -279,7 +279,7 @@ class HCIRSpatialEntityPlanner:
                         transit_barriers,
                         (H, W),
                         step,
-                        movable_barriers=movable_barriers,
+                        movable_nodes=movable_barriers,
                     )
                     if cut_res.is_partitioned and cut_res.best_gate_cell and cut_res.approach_cell:
                         eg.cut_sets.append(cut_res)
@@ -933,7 +933,7 @@ class HCIRSpatialEntityPlanner:
                 path = self.compute_safe_path(
                     start=eg.avatar.grid_pos,
                     goal=target_pos,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                 )
@@ -1029,7 +1029,7 @@ class HCIRSpatialEntityPlanner:
                 path = self.compute_safe_path(
                     start=eg.avatar.grid_pos,
                     goal=cand_pos,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                 )
@@ -1052,7 +1052,7 @@ class HCIRSpatialEntityPlanner:
         if eg.avatar:
             frontier_cell = self._find_nearest_unexplored_frontier(
                 start=eg.avatar.grid_pos,
-                barrier_cells=eg.barriers,
+                blocked_nodes=eg.barriers,
                 grid_shape=eg.grid_shape,
                 step_size=eg.step_size,
                 visited_cells=explored_positions,
@@ -1061,7 +1061,7 @@ class HCIRSpatialEntityPlanner:
                 path = self.compute_safe_path(
                     start=eg.avatar.grid_pos,
                     goal=frontier_cell,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                 )
@@ -1087,7 +1087,7 @@ class HCIRSpatialEntityPlanner:
     def _find_nearest_unexplored_frontier(
         self,
         start: tuple[int, int],
-        barrier_cells: set[tuple[int, int]],
+        blocked_nodes: set[tuple[int, int]],
         grid_shape: tuple[int, int],
         step_size: int,
         visited_cells: set[tuple[int, int]],
@@ -1106,12 +1106,12 @@ class HCIRSpatialEntityPlanner:
                 nr, nc = cr + dr, cc + dc
                 if 0 <= nr < H and 0 <= nc < W and (nr, nc) not in seen:
                     seen.add((nr, nc))
-                    has_barrier = any(
-                        (nr + ro, nc + co) in barrier_cells
+                    has_blocked = any(
+                        (nr + ro, nc + co) in blocked_nodes
                         for ro in range(step)
                         for co in range(step)
                     )
-                    if not has_barrier:
+                    if not has_blocked:
                         is_visited = (nr, nc) in visited_cells or any(
                             math.hypot(nr - vr, nc - vc) < step * 0.75 for vr, vc in visited_cells
                         )
@@ -1279,25 +1279,24 @@ class HCIRSpatialEntityPlanner:
         self,
         start: tuple[int, int],
         goal: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
         footprint_offsets: list[tuple[int, int]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
         transition_kb: Any | None = None,
         grid: np.ndarray | None = None,
     ) -> list[tuple[int, int]]:
         """Computes a collision-free geodesic path accounting for carried object footprint offsets."""
         offsets = footprint_offsets or [(0, 0)]
-        effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+        effective_blocked = set(blocked_nodes)
         if self._learned_barriers:
-            effective_barriers.update(self._learned_barriers - {goal, start})
+            effective_blocked.update(self._learned_barriers - {goal, start})
         from hbllm.hcir.algorithms.geodesic import compute_geodesic_path
 
         return compute_geodesic_path(
             start=start,
             goal=goal,
-            blocked_nodes=effective_barriers,
+            blocked_nodes=effective_blocked,
             grid_shape=grid_shape,
             step_size=step_size,
             footprint_offsets=offsets,
@@ -1468,7 +1467,7 @@ class HCIRSpatialEntityPlanner:
             path = self.compute_safe_path(
                 start=start_pos,
                 goal=target,
-                barrier_cells=known_barriers,
+                blocked_nodes=known_barriers,
                 grid_shape=grid_shape,
                 step_size=step,
             )
@@ -1549,7 +1548,7 @@ class HCIRSpatialEntityPlanner:
             goal_path = self.compute_safe_path(
                 start=start_pos,
                 goal=goal_pos,
-                barrier_cells=eff_barriers,
+                blocked_nodes=eff_barriers,
                 grid_shape=grid_shape,
                 step_size=step,
             )
@@ -1573,7 +1572,7 @@ class HCIRSpatialEntityPlanner:
                 a_path = self.compute_safe_path(
                     start=t0_start,
                     goal=a_ent.grid_pos,
-                    barrier_cells=eff_barriers,
+                    blocked_nodes=eff_barriers,
                     grid_shape=grid_shape,
                     step_size=step,
                 )
@@ -1675,7 +1674,7 @@ class HCIRSpatialEntityPlanner:
             raw_path = self.compute_safe_path(
                 start=t_start,
                 goal=a_ent.grid_pos,
-                barrier_cells=eff_barriers,
+                blocked_nodes=eff_barriers,
                 grid_shape=grid_shape,
                 step_size=step,
             )
@@ -1712,7 +1711,7 @@ class HCIRSpatialEntityPlanner:
         final_raw_path = self.compute_safe_path(
             start=start_pos,
             goal=goal_pos,
-            barrier_cells=final_eff_barriers,
+            blocked_nodes=final_eff_barriers,
             grid_shape=grid_shape,
             step_size=step,
         )

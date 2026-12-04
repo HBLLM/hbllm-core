@@ -13,7 +13,7 @@ def test_unpartitioned_path() -> None:
     goal = (8, 8)
 
     res = TopologicalCutSetAnalyzer.analyze_cut_set(
-        start=start, goal=goal, barrier_cells=barriers, grid_shape=grid_shape
+        start=start, goal=goal, blocked_nodes=barriers, grid_shape=grid_shape
     )
     assert not res.is_partitioned
     assert goal in res.start_component
@@ -29,16 +29,33 @@ def test_partitioned_maze_detects_cut_set_and_gate() -> None:
     goal = (2, 8)
 
     res = TopologicalCutSetAnalyzer.analyze_cut_set(
-        start=start, goal=goal, barrier_cells=barriers, grid_shape=grid_shape
+        start=start, goal=goal, blocked_nodes=barriers, grid_shape=grid_shape
     )
     assert res.is_partitioned
     assert goal not in res.start_component
-    assert len(res.barrier_cut_set) > 0
+    assert len(res.cut_set) > 0
     # The best gate cell should be at column 5, closest to row 2
     assert res.best_gate_cell is not None
     assert res.best_gate_cell[1] == 5
     assert res.best_gate_cell[0] == 2  # Closest to (2, 8)
     assert res.approach_cell == (2, 4)  # Accessible cell adjacent to (2, 5)
+
+
+def test_analyze_manifold_topology_with_blocked_nodes() -> None:
+    """Verify analyze_manifold_topology, cut_set, best_gate_cell, and min-cut use blocked_nodes."""
+    grid_shape = (6, 6)
+    blocked = {(r, 3) for r in range(6)}
+    res = TopologicalCutSetAnalyzer.analyze_manifold_topology(
+        start=(2, 1),
+        goal=(2, 5),
+        blocked_nodes=blocked,
+        grid_shape=grid_shape,
+    )
+    assert res.cut_set_result.is_partitioned
+    assert len(res.cut_set_result.cut_set) > 0
+    assert res.cut_set_result.best_gate_cell == (2, 3)
+    assert res.min_cut_result is not None
+    assert len(res.min_cut_result.critical_cut_cells) > 0
 
 
 def test_compute_betti_invariants_deep_grid_no_recursion_error() -> None:

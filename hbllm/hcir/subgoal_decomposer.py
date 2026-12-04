@@ -70,16 +70,15 @@ class EpistemicFrontierDetector:
     def detect_frontiers(
         avatar_pos: tuple[int, int],
         unobserved_mask: np.ndarray,
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
         known_walls: set[tuple[int, int]] | None = None,
         deadlock_cells: set[tuple[int, int]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     ) -> list[tuple[tuple[int, int], float]]:
-        """Identify reachable cells bordering unobserved space, ranked by barrier-aware information gain.
+        """Identify reachable cells bordering unobserved space, ranked by obstacle-aware info gain.
 
-        Filters out unobserved cells that are known solid barriers and ensures candidate frontiers
+        Filters out unobserved cells that are known blocked nodes and ensures candidate frontiers
         have accessible orthogonal exposure to unobserved regions without corner occlusion.
 
         Returns a list of ((r, c), info_score) tuples sorted descending by score.
@@ -88,9 +87,9 @@ class EpistemicFrontierDetector:
         if not np.any(unobserved_mask):
             return []
 
-        all_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+        all_blocked = set(blocked_nodes)
         if known_walls:
-            all_barriers.update(known_walls)
+            all_blocked.update(known_walls)
         deadlocks = set(deadlock_cells) if deadlock_cells else set()
 
         candidates: list[tuple[tuple[int, int], float]] = []
@@ -103,12 +102,12 @@ class EpistemicFrontierDetector:
         while queue:
             curr_r, curr_c = queue.pop(0)
 
-            # Check direct orthogonal adjacency to valid (non-barrier) unobserved cells
+            # Check direct orthogonal adjacency to valid (non-blocked) unobserved cells
             cardinal_unobserved = 0
             for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
                 nr, nc = curr_r + dr, curr_c + dc
                 if 0 <= nr < H and 0 <= nc < W:
-                    if unobserved_mask[nr, nc] and (nr, nc) not in all_barriers:
+                    if unobserved_mask[nr, nc] and (nr, nc) not in all_blocked:
                         cardinal_unobserved += 1
 
             # Check diagonal adjacency only if not blocked by adjacent cardinal walls
@@ -116,12 +115,12 @@ class EpistemicFrontierDetector:
             for dr, dc in [(-1, -1), (-1, 1), (1, -1), (1, 1)]:
                 nr, nc = curr_r + dr, curr_c + dc
                 if 0 <= nr < H and 0 <= nc < W:
-                    if unobserved_mask[nr, nc] and (nr, nc) not in all_barriers:
-                        # Ensure both cardinal projections are not solid walls (corner pinch)
-                        if (curr_r + dr, curr_c) not in all_barriers or (
+                    if unobserved_mask[nr, nc] and (nr, nc) not in all_blocked:
+                        # Ensure both cardinal projections are not blocked nodes (corner pinch)
+                        if (curr_r + dr, curr_c) not in all_blocked or (
                             curr_r,
                             curr_c + dc,
-                        ) not in all_barriers:
+                        ) not in all_blocked:
                             diagonal_unobserved += 1
 
             total_open_unobserved = cardinal_unobserved + diagonal_unobserved
@@ -139,7 +138,7 @@ class EpistemicFrontierDetector:
                 if 0 <= nr < H and 0 <= nc < W:
                     if (
                         (nr, nc) not in visited
-                        and (nr, nc) not in all_barriers
+                        and (nr, nc) not in all_blocked
                         and not unobserved_mask[nr, nc]
                     ):
                         visited.add((nr, nc))
@@ -152,11 +151,11 @@ class EpistemicFrontierDetector:
             r_min, r_max = max(0, fr - rad), min(H, fr + rad + 1)
             c_min, c_max = max(0, fc - rad), min(W, fc + rad + 1)
 
-            # Count unobserved cells in window that are NOT known solid barriers
+            # Count unobserved cells in window that are NOT known blocked nodes
             traversable_unobserved = 0
             for r in range(r_min, r_max):
                 for c in range(c_min, c_max):
-                    if unobserved_mask[r, c] and (r, c) not in all_barriers:
+                    if unobserved_mask[r, c] and (r, c) not in all_blocked:
                         traversable_unobserved += 1
 
             # Deadlock proximity penalty
@@ -182,7 +181,7 @@ class HierarchicalGoalDecomposer:
         workspace: HCIRWorkspaceState,
         primary_goal: GoalNode,
         avatar_pos: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         candidate_subgoals: list[dict[str, Any]] | None = None,
         step_size: int = 1,
@@ -190,7 +189,6 @@ class HierarchicalGoalDecomposer:
         unobserved_mask: np.ndarray | None = None,
         resource_budget: int | None = None,
         recharge_stations: list[dict[str, Any]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
         transition_kb: Any | None = None,
         grid: np.ndarray | None = None,
     ) -> GoalNode:
@@ -213,16 +211,16 @@ class HierarchicalGoalDecomposer:
         goal_r, goal_c = int(target_pos[0]), int(target_pos[1])
 
         # 1. Check if primary goal has an unobstructed geodesic path through known space
-        known_obstacles = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
-        effective_barriers = set(known_obstacles)
+        known_obstacles = set(blocked_nodes)
+        effective_blocked = set(known_obstacles)
         if unobserved_mask is not None and np.any(unobserved_mask):
             unobserved_cells = set(zip(*np.where(unobserved_mask)))
-            effective_barriers.update(unobserved_cells)
+            effective_blocked.update(unobserved_cells)
 
         primary_path = PhysicsPredictor.compute_geodesic_path(
             start=avatar_pos,
             goal=(goal_r, goal_c),
-            blocked_nodes=effective_barriers,
+            blocked_nodes=effective_blocked,
             grid_shape=grid_shape,
             step_size=step_size,
             transition_kb=transition_kb,
@@ -271,7 +269,7 @@ class HierarchicalGoalDecomposer:
                 s_path = PhysicsPredictor.compute_geodesic_path(
                     start=avatar_pos,
                     goal=(s_r, s_c),
-                    blocked_nodes=effective_barriers,
+                    blocked_nodes=effective_blocked,
                     grid_shape=grid_shape,
                     step_size=step_size,
                     transition_kb=transition_kb,
@@ -330,7 +328,7 @@ class HierarchicalGoalDecomposer:
                 c_path = PhysicsPredictor.compute_geodesic_path(
                     start=avatar_pos,
                     goal=(cand_r, cand_c),
-                    blocked_nodes=effective_barriers,
+                    blocked_nodes=effective_blocked,
                     grid_shape=grid_shape,
                     step_size=step_size,
                     transition_kb=transition_kb,
@@ -544,8 +542,8 @@ class HierarchicalGoalDecomposer:
         current_state: dict[str, Any],
         required_preconditions: dict[str, Any],
         available_modifiers: list[dict[str, Any]],
-        barrier_cells: set[tuple[int, int]],
-        grid_shape: tuple[int, int],
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
     ) -> GoalNode:
         """Decompose a goal requiring multiple prerequisite state conditions.

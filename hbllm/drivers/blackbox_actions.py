@@ -180,7 +180,7 @@ class BlackboxActionMixin:
             safe_path = self.spatial_planner.compute_safe_path(
                 start=avatar_pos,
                 goal=target_pos,
-                barrier_cells=effective_barriers,
+                blocked_nodes=effective_barriers,
                 grid_shape=eg.grid_shape,
                 step_size=eg.step_size,
                 footprint_offsets=footprint_offsets,
