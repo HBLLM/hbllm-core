@@ -64,10 +64,6 @@ class ProjectionType(StrEnum):
         BASAL: Bottom-up evidence input (default for standard projections).
         APICAL: Top-down prediction/context input.
         MODULATORY: Neuromodulatory influence (gain control).
-
-    For ``DendriticNeuron`` targets, BASAL and APICAL projections
-    route to ``step_dual(basal=..., apical=...)`` respectively.
-    Standard neurons treat all projection types as somatic input.
     """
 
     BASAL = "basal"
@@ -212,9 +208,8 @@ class LayerProjection:
     """Weighted projection from a source layer to a target layer.
 
     Maps each source neuron's spike output to each target neuron's
-    input current via a weight matrix.  Supports optional STDP
-    plasticity for learnable connections and optional STP for
-    transient synaptic modulation.
+    input current via a weight matrix. Supports optional STDP / R-STDP
+    plasticity for learnable connections.
 
     The weight matrix has shape ``[source_size × target_size]``:
     ``weights[i][j]`` is the connection from source neuron *i*
@@ -229,9 +224,6 @@ class LayerProjection:
             with uniform weights ``1.0 / source_size``.
         stdp_rule: Optional STDP rule for learning. If None, weights
             are fixed.
-        stp_manager: Optional ``STPManager`` for transient synaptic
-            modulation.  When provided, effective weights are
-            ``permanent_weight × stp_factor``.
     """
 
     def __init__(
@@ -242,7 +234,6 @@ class LayerProjection:
         target_size: int,
         initial_weights: list[list[float]] | None = None,
         stdp_rule: Any | None = None,
-        stp_manager: Any | None = None,
         projection_type: ProjectionType = ProjectionType.BASAL,
     ) -> None:
         self.source_name = source_name
@@ -251,7 +242,6 @@ class LayerProjection:
         self.target_size = target_size
         self.projection_type = projection_type
         self._stdp_rule = stdp_rule
-        self._stp_manager = stp_manager
         self._global_step = 0
 
         # Initialize weight matrix
@@ -309,17 +299,7 @@ class LayerProjection:
                 continue
             for j in range(self.target_size):
                 pw = self._weights[i][j]
-                # Apply STP modulation if manager is configured
-                if self._stp_manager is not None:
-                    effective_w = self._stp_manager.get_effective_weight(
-                        permanent_weight=pw.weight,
-                        synapse_id=(i, j),
-                        timestamp=timestamp,
-                        spiked=True,
-                    )
-                else:
-                    effective_w = pw.weight
-                target_currents[j] += sign * spike.strength * effective_w
+                target_currents[j] += sign * spike.strength * pw.weight
                 pw.last_pre_time = timestamp
 
         return target_currents
@@ -329,13 +309,15 @@ class LayerProjection:
         source_spikes: list[SpikeEvent],
         target_spikes: list[SpikeEvent],
         timestamp: float,
+        reward_signal: float = 1.0,
     ) -> int:
-        """Apply STDP learning between source and target spikes.
+        """Apply R-STDP learning between source and target spikes.
 
         Args:
             source_spikes: Spike events from the source layer.
             target_spikes: Spike events from the target layer.
             timestamp: Current timestamp.
+            reward_signal: Dopaminergic reward scaling factor (1.0 = neutral).
 
         Returns:
             Number of weight updates applied.
@@ -373,6 +355,7 @@ class LayerProjection:
                 else:
                     delta = self._stdp_rule.learning_rate * 0.5
 
+                delta *= reward_signal
                 old = pw.weight
                 pw.weight = max(
                     self._stdp_rule.w_min,
@@ -557,6 +540,7 @@ class SpikingNetwork:
         input_currents: dict[str, list[float]],
         timestamp: float,
         learn: bool = True,
+        reward_signal: float = 1.0,
     ) -> dict[str, list[SpikeEvent]]:
         """Propagate spikes through all layers.
 
@@ -621,6 +605,7 @@ class SpikingNetwork:
                         all_spikes[proj.source_name],
                         all_spikes[proj.target_name],
                         timestamp,
+                        reward_signal=reward_signal,
                     )
 
         return all_spikes

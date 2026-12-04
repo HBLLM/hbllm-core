@@ -63,21 +63,27 @@ class SNNReasoningOperator:
         max_depth: int = 3,
         min_probability: float = 0.3,
         top_k: int = 5,
+        neuromodulation: Any | None = None,
     ) -> None:
         self._max_depth = max_depth
         self._min_probability = min_probability
         self._top_k = top_k
+        self._neuromodulation = neuromodulation
 
-        # Try to import the real ReasoningNetwork
+        # Instantiate real SNN ReasoningNetwork with R-STDP plasticity
         self._snn_network: Any = None
         try:
+            from hbllm.hcir.snn.plasticity import STDPRule
             from hbllm.hcir.snn.reasoning.reasoning_network import (
                 ReasoningNetwork,
             )
 
-            self._snn_network = ReasoningNetwork()
+            self._snn_network = ReasoningNetwork(
+                stdp_rule=STDPRule(learning_rate=0.005),
+                neuromodulation=neuromodulation,
+            )
             logger.info("SNNReasoningOperator using real ReasoningNetwork")
-        except (ImportError, Exception) as e:
+        except ImportError as e:
             logger.info(
                 "SNNReasoningOperator using fallback scoring (ReasoningNetwork unavailable: %s)", e
             )
@@ -267,6 +273,14 @@ class SNNReasoningOperator:
             evidence_refs=evidence_refs,
             provenance_chains=provenance_chains,
             operator_id=self.operator_id,
+            metadata={
+                "snn_network_active": self._snn_network is not None,
+                "stdp_updates": (
+                    self._snn_network.network.get_total_updates()
+                    if self._snn_network is not None
+                    else 0
+                ),
+            },
             resource_cost=ResourceCost(
                 wall_clock_ms=elapsed_ms,
                 nodes_read=view.node_count,
@@ -281,36 +295,41 @@ class SNNReasoningOperator:
         path: list[str],
         probability: float,
         fan_out: dict[str, int],
-    ) -> list[float]:
-        """Extract structural features for SNN evaluation.
+    ) -> dict[str, float]:
+        """Extract normalized structural features for ``ReasoningNetwork``.
 
         Features:
-            [0] depth_score: shorter chains = higher score
-            [1] probability: combined causal probability
-            [2] avg_fan_out: average outgoing edges per node (lower = more specific)
-            [3] specificity: 1/avg_fan_out (higher = more targeted)
+            ``chain_probability``: combined causal probability in ``[0, 1]``
+            ``chain_length``: normalized depth score (shorter = higher)
+            ``recency``: normalized specificity proxy ``1 / (1 + 0.2 * avg_fan)``
+            ``diversity``: ratio of unique nodes in the chain
         """
         depth = len(path) - 1
         depth_score = 1.0 / (1.0 + depth * 0.3)
 
         avg_fan = sum(fan_out.get(n, 1) for n in path) / max(1, len(path))
         specificity = 1.0 / (1.0 + avg_fan * 0.2)
+        diversity = min(1.0, len(set(path)) / max(1, len(path)))
 
-        return [depth_score, probability, avg_fan, specificity]
+        return {
+            "chain_probability": max(0.0, min(1.0, probability)),
+            "chain_length": depth_score,
+            "recency": specificity,
+            "diversity": diversity,
+        }
 
-    def _snn_evaluate(self, features: list[float]) -> float:
-        """Evaluate a causal chain using SNN or fallback scoring.
-
-        If a real ReasoningNetwork is available, delegates to it.
-        Otherwise uses a sigmoid-based weighted sum (LIF-inspired).
-        """
+    def _snn_evaluate(self, features: dict[str, float]) -> float:
+        """Evaluate a causal chain using ``ReasoningNetwork`` or fallback scoring."""
         if self._snn_network is not None:
-            try:
-                return float(self._snn_network.evaluate(features))
-            except Exception as exc:
-                logger.debug("Ignored non-fatal exception: %s", exc)
+            return float(self._snn_network.evaluate(features))
 
-        # Fallback: sigmoid-weighted sum
-        weights = [0.3, 0.4, -0.1, 0.2]
-        weighted_sum = sum(w * f for w, f in zip(weights, features))
+        # Fallback: sigmoid-weighted sum when ReasoningNetwork unavailable
+        weights = [0.4, 0.3, 0.2, 0.1]
+        vec = [
+            features.get("chain_probability", 0.0),
+            features.get("chain_length", 0.0),
+            features.get("recency", 0.0),
+            features.get("diversity", 0.0),
+        ]
+        weighted_sum = sum(w * f for w, f in zip(weights, vec))
         return _sigmoid(weighted_sum * 3.0)

@@ -306,6 +306,7 @@ def create_default_operator_registry(
     span_store: Any | None = None,
     hybrid_index: Any | None = None,
     hierarchical_index: Any | None = None,
+    neuromodulation: Any | None = None,
 ) -> OperatorRegistry:
     """Create and return an OperatorRegistry pre-loaded with standard reasoning operators."""
     from hbllm.hcir.reasoning.operators.abduction import AbductionOperator
@@ -339,7 +340,7 @@ def create_default_operator_registry(
     registry.register(SimulationOperator())
     registry.register(ActiveInferenceOperator())
     registry.register(EmbodiedCausalOperator())
-    registry.register(SNNReasoningOperator())
+    registry.register(SNNReasoningOperator(neuromodulation=neuromodulation))
     registry.register(MathematicalDiscoveryOperator())
     ctx_nav = ContextNavigatorOperator()
     if any(sub is not None for sub in (span_store, hybrid_index, hierarchical_index)):

@@ -1,22 +1,14 @@
 """
-SNN Reasoning modules.
+SNN Reasoning Modules.
 
-Provides higher-level reasoning layers built on top of the
-multi-layer SpikingNetwork framework.
-
-Components:
-    AssociationLayer   — discovers relationships between comprehension concepts
-    ReasoningNetwork   — SNN for evaluating causal chain quality
+Provides:
+    ReasoningNetwork — SNN causal chain evaluator with optional R-STDP plasticity
 """
 
-from hbllm.hcir.snn.reasoning.association import (
-    AssociationLayer,
-    ConceptAssociation,
-)
+from __future__ import annotations
+
 from hbllm.hcir.snn.reasoning.reasoning_network import ReasoningNetwork
 
 __all__ = [
-    "AssociationLayer",
-    "ConceptAssociation",
     "ReasoningNetwork",
 ]

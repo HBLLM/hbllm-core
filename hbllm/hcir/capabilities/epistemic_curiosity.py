@@ -52,12 +52,14 @@ class EpistemicCuriosityController:
         max_session_queries: int = 64,
         fetch_top_result: bool = True,
         grant: Any | None = None,
+        neuromodulation: Any | None = None,
     ) -> None:
         self._resolver = capability_resolver
         self._tiered_workspace = tiered_workspace
         self._uncertainty_threshold = uncertainty_threshold
         self._fetch_top_result = fetch_top_result
         self._grant = grant
+        self._neuromodulation = neuromodulation
         self._recent_queries: deque[str] = deque(maxlen=max_session_queries)
 
     def should_research(self, concept: str, uncertainty: float = 1.0) -> bool:
@@ -65,7 +67,11 @@ class EpistemicCuriosityController:
         clean = concept.strip().lower()
         if not clean or len(clean) < 2:
             return False
-        if uncertainty < self._uncertainty_threshold:
+        threshold = self._uncertainty_threshold
+        if self._neuromodulation is not None:
+            attention = float(self._neuromodulation.get_attention_factor())
+            threshold = min(0.95, max(0.25, threshold / max(0.5, attention)))
+        if uncertainty < threshold:
             return False
         if clean in self._recent_queries:
             return False
@@ -106,6 +112,8 @@ class EpistemicCuriosityController:
             )
         except Exception as exc:
             logger.warning("EpistemicCuriosity: web.search failed for '%s': %s", clean, exc)
+            if self._neuromodulation is not None:
+                self._neuromodulation.signal_novelty(0.6)
             return CuriosityResult(researched=False, concept=clean, error=str(exc))
 
         if not isinstance(search_res, dict) or not search_res.get("ok"):
@@ -114,6 +122,8 @@ class EpistemicCuriosityController:
                 if isinstance(search_res, dict)
                 else "invalid search result"
             )
+            if self._neuromodulation is not None:
+                self._neuromodulation.signal_novelty(0.6)
             return CuriosityResult(researched=False, concept=clean, error=str(err))
 
         total_ingested = int(search_res.get("propositions_ingested", 0))
@@ -159,6 +169,13 @@ class EpistemicCuriosityController:
             )
             if stored:
                 total_ingested = 1
+
+        if self._neuromodulation is not None:
+            if total_ingested > 0:
+                self._neuromodulation.signal_reward(0.25)
+                self._neuromodulation.signal_attention_focus(0.7)
+            else:
+                self._neuromodulation.signal_novelty(0.6)
 
         return CuriosityResult(
             researched=True,

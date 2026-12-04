@@ -56,22 +56,26 @@ class ReasoningNetwork:
     """SNN for evaluating causal reasoning chains.
 
     Uses a 3-layer ``SpikingNetwork`` to convert structural chain
-    features into a confidence score.  STDP plasticity (if provided)
-    allows the network to learn which chain structures correlate with
-    good downstream outcomes.
+    features into a confidence score.  Reward-modulated STDP plasticity
+    (when ``stdp_rule`` is provided) allows the network to adapt which
+    chain structures correlate with good downstream outcomes.
 
     Args:
         stdp_rule: Optional STDP rule for learnable projections.
         settle_steps: Number of simulation steps per evaluation
             (more steps = more accurate but slower). Default 3.
+        neuromodulation: Optional ``NeuromodulationEngine`` supplying
+            reward learning rate and threshold gain modulation.
     """
 
     def __init__(
         self,
         stdp_rule: Any | None = None,
         settle_steps: int = 3,
+        neuromodulation: Any | None = None,
     ) -> None:
         self._settle_steps = settle_steps
+        self._neuromodulation = neuromodulation
 
         self._network = SpikingNetwork(name="reasoning")
 
@@ -191,25 +195,36 @@ class ReasoningNetwork:
             chain_features.get("diversity", 0.0),
         ]
 
+        reward_factor = 1.0
+        if self._neuromodulation is not None:
+            reward_factor = float(self._neuromodulation.get_learning_rate_factor())
+            threshold_factor = float(self._neuromodulation.get_threshold_factor())
+            gain = 1.0 / max(0.5, threshold_factor)
+            input_currents = [val * gain for val in input_currents]
+
         t = time.time()
         last_result: dict[str, list] = {}
+        high_conf = 0.0
+        low_conf = 0.0
 
         for step in range(self._settle_steps):
             last_result = self._network.step(
                 {"evidence": input_currents},
                 t + step * 0.001,
                 learn=True,
+                reward_signal=reward_factor,
             )
+            conf_spikes = last_result.get("confidence")
+            if conf_spikes:
+                if conf_spikes[0].fired:
+                    high_conf += float(conf_spikes[0].strength)
+                if conf_spikes[1].fired:
+                    low_conf += float(conf_spikes[1].strength)
 
-        # Extract confidence from output layer
         if "confidence" not in last_result:
             return 0.0
 
-        conf_spikes = last_result["confidence"]
-        high_conf = conf_spikes[0].strength if conf_spikes[0].fired else 0.0
-        low_conf = conf_spikes[1].strength if conf_spikes[1].fired else 0.0
-
-        # If neither fired, use membrane potentials as a softer signal
+        # If neither fired across settle steps, use membrane potentials as a softer signal
         if high_conf == 0.0 and low_conf == 0.0:
             potentials = self._network.get_layer("confidence").get_potential_vector()
             threshold = self._network.get_layer("confidence").config.threshold

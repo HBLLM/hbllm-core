@@ -2,7 +2,7 @@
 
 Collects perception events from multiple modalities (audio, visual, system)
 in a sliding time window and produces fused context with correlation candidates
-for ComprehensionStream and HCIR.
+for HCIR, with optional spiking SNN salience gating.
 """
 
 from __future__ import annotations
@@ -22,6 +22,11 @@ from hbllm.perception.correlation_engine import (
 )
 
 if TYPE_CHECKING:
+    from hbllm.hcir.snn.perception.audio_ensemble import AudioPerceptionEnsemble
+    from hbllm.hcir.snn.perception.audio_signals import AudioSignals
+    from hbllm.hcir.snn.perception.gate import PerceptionGateDecision
+    from hbllm.hcir.snn.perception.visual_ensemble import PerceptionEnsemble
+    from hbllm.hcir.snn.perception.visual_signals import VisualSignals
     from hbllm.perception.correlation_transaction import CorrelationTransaction
 
 logger = logging.getLogger(__name__)
@@ -120,6 +125,9 @@ class PerceptionFuser:
         bus: Any = None,
         correlation_engine: CorrelationEngine | None = None,
         correlation_transaction: CorrelationTransaction | None = None,
+        enable_snn_gating: bool = False,
+        visual_ensemble: PerceptionEnsemble | None = None,
+        audio_ensemble: AudioPerceptionEnsemble | None = None,
     ) -> None:
         self.window_seconds = window_seconds
         self.min_modalities = min_modalities
@@ -129,6 +137,18 @@ class PerceptionFuser:
             max_temporal_gap=window_seconds,
         )
         self._correlation_transaction = correlation_transaction
+        self._enable_snn_gating = enable_snn_gating
+        self._visual_ensemble = visual_ensemble
+        self._audio_ensemble = audio_ensemble
+        if enable_snn_gating:
+            if self._visual_ensemble is None:
+                from hbllm.hcir.snn.perception.visual_ensemble import PerceptionEnsemble
+
+                self._visual_ensemble = PerceptionEnsemble()
+            if self._audio_ensemble is None:
+                from hbllm.hcir.snn.perception.audio_ensemble import AudioPerceptionEnsemble
+
+                self._audio_ensemble = AudioPerceptionEnsemble()
 
         # Sliding window of recent perception events
         self._window: deque[PerceptionEvent] = deque(maxlen=max_events)
@@ -141,6 +161,23 @@ class PerceptionFuser:
         self._total_events = 0
         self._total_fusions = 0
         self._total_correlations = 0
+        self._gated_dropped_events = 0
+
+    def gate_visual_signals(self, signals: VisualSignals) -> PerceptionGateDecision:
+        """Run visual signals through the SNN visual gating ensemble."""
+        if self._visual_ensemble is None:
+            from hbllm.hcir.snn.perception.visual_ensemble import PerceptionEnsemble
+
+            self._visual_ensemble = PerceptionEnsemble()
+        return self._visual_ensemble.step(signals)
+
+    def gate_audio_signals(self, signals: AudioSignals) -> PerceptionGateDecision:
+        """Run audio signals through the SNN audio gating ensemble."""
+        if self._audio_ensemble is None:
+            from hbllm.hcir.snn.perception.audio_ensemble import AudioPerceptionEnsemble
+
+            self._audio_ensemble = AudioPerceptionEnsemble()
+        return self._audio_ensemble.step(signals)
 
     def correlate_window(self) -> list[CorrelationCandidate]:
         """Compute cross-modal correlations among events in the window."""
@@ -205,12 +242,59 @@ class PerceptionFuser:
         if not content:
             return
 
+        gate_level: str | None = None
+        if self._enable_snn_gating:
+            if "visual_signals" in payload:
+                from hbllm.hcir.snn.perception.visual_signals import VisualSignals
+
+                raw_vis = payload["visual_signals"]
+                vis_sig = (
+                    raw_vis
+                    if isinstance(raw_vis, VisualSignals)
+                    else VisualSignals(
+                        motion=float(raw_vis.get("motion", 0.0)),
+                        intensity=float(raw_vis.get("intensity", 0.0)),
+                        edge=float(raw_vis.get("edge", 0.0)),
+                        color=float(raw_vis.get("color", 0.0)),
+                        texture=float(raw_vis.get("texture", 0.0)),
+                    )
+                )
+                decision = self.gate_visual_signals(vis_sig)
+                if not decision.should_process:
+                    self._gated_dropped_events += 1
+                    return
+                gate_level = decision.processing_level.value
+            elif "audio_signals" in payload:
+                from hbllm.hcir.snn.perception.audio_signals import AudioSignals
+
+                raw_aud = payload["audio_signals"]
+                aud_sig = (
+                    raw_aud
+                    if isinstance(raw_aud, AudioSignals)
+                    else AudioSignals(
+                        energy=float(raw_aud.get("energy", 0.0)),
+                        spectral_centroid=float(raw_aud.get("spectral_centroid", 0.0)),
+                        spectral_flux=float(raw_aud.get("spectral_flux", 0.0)),
+                        zero_crossing_rate=float(raw_aud.get("zero_crossing_rate", 0.0)),
+                        speech_likelihood=float(raw_aud.get("speech_likelihood", 0.0)),
+                    )
+                )
+                decision = self.gate_audio_signals(aud_sig)
+                if not decision.should_process:
+                    self._gated_dropped_events += 1
+                    return
+                gate_level = decision.processing_level.value
+
+        metadata = {k: v for k, v in payload.items() if k != "text"}
+        if gate_level is not None:
+            metadata["snn_gate_level"] = gate_level
+
         event = PerceptionEvent(
             modality=modality,
             content=content,
             confidence=payload.get("confidence", 1.0),
             source=message.source_node_id,
-            metadata={k: v for k, v in payload.items() if k != "text"},
+            metadata=metadata,
         )
 
         self._window.append(event)

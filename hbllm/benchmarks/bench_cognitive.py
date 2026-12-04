@@ -1,10 +1,11 @@
 """
-SNN Cognitive Benchmark — measures the SNN streams that differentiate HBLLM.
+SNN Cognitive Benchmark — measures the active Pure-HCIR SNN subsystems.
 
 Suites:
-  - ComprehensionStream: 5-channel SNN ensemble processing latency
-  - ExpressionStream: token savings across rendering tiers (broca/shallow/deep)
-  - ThoughtPlanner: symbolic outline generation overhead
+  - ReasoningNetwork: 3-layer spiking causal chain evaluation latency
+  - PerceptionEnsemble: 5-channel LIF visual salience gating latency
+  - MultilingualLanguageRuntime: instruction grounding latency
+  - HCIRInterpreter: bytecode VM execution latency
 
 Usage:
     Registered as 'cognitive' suite in runner.py
@@ -22,149 +23,115 @@ logger = logging.getLogger(__name__)
 
 
 class CognitiveBenchmark:
-    """Benchmark the SNN cognitive streams — HBLLM's core differentiator."""
+    """Benchmark the active SNN and Pure-HCIR cognitive streams."""
 
     async def run(self) -> BenchmarkReport:
         report = BenchmarkReport(suite="cognitive")
 
-        await self._bench_comprehension_ensemble(report)
-        await self._bench_comprehension_stream(report)
+        await self._bench_reasoning_network(report)
+        await self._bench_perception_gating(report)
         await self._bench_thought_planner(report)
         await self._bench_expression_tiers(report)
 
         report.comparisons = [
             {
-                "name": "Comprehension overhead",
+                "name": "SNN reasoning latency",
                 "hbllm": f"{report.results[0].value:.2f}ms" if report.results else "N/A",
                 "baseline": "0ms (no SNN)",
                 "delta": "< 1ms added",
             },
             {
-                "name": "Token savings (broca mode)",
-                "hbllm": "~80 tokens",
-                "baseline": "~600 tokens (deep)",
-                "delta": "87% reduction",
+                "name": "Perception gating savings",
+                "hbllm": "LIF spike-gated",
+                "baseline": "Full frame embedding",
+                "delta": "Skips static frames",
             },
         ]
 
         return report
 
-    async def _bench_comprehension_ensemble(self, report: BenchmarkReport) -> None:
-        """Benchmark the 5-channel SNN ensemble step() latency."""
+    async def _bench_reasoning_network(self, report: BenchmarkReport) -> None:
+        """Benchmark the 3-layer SNN ReasoningNetwork.evaluate() latency."""
         try:
-            from hbllm.hcir.snn.comprehension import ComprehensionEnsemble
+            from hbllm.hcir.snn.neuromodulation import NeuromodulationEngine
+            from hbllm.hcir.snn.plasticity import STDPRule
+            from hbllm.hcir.snn.reasoning import ReasoningNetwork
 
-            ensemble = ComprehensionEnsemble(domain="general")
-
-            # Warm up
-            for _ in range(10):
-                ensemble.step({"token": 1.0}, timestamp=0.0)
-            ensemble.reset()
-
-            # Benchmark 1000 token steps
-            latencies = []
-            tokens = (
-                "The quick brown fox jumps over the lazy dog and runs through the field".split()
+            neuromod = NeuromodulationEngine()
+            net = ReasoningNetwork(
+                stdp_rule=STDPRule(learning_rate=0.005),
+                neuromodulation=neuromod,
             )
-            total = len(tokens)
+            features = {
+                "chain_probability": 0.85,
+                "chain_length": 0.77,
+                "recency": 0.83,
+                "diversity": 1.0,
+            }
+            for _ in range(5):
+                net.evaluate(features)
 
-            for trial in range(50):
-                ensemble.reset()
+            latencies = []
+            for _ in range(100):
                 t0 = time.perf_counter()
-                for i, token in enumerate(tokens):
-                    ensemble.step({token: 1.0}, timestamp=float(i))
-                elapsed = time.perf_counter() - t0
-                latencies.append(elapsed * 1000)  # ms
+                net.evaluate(features)
+                latencies.append((time.perf_counter() - t0) * 1000)
 
             report.add(
                 BenchmarkResult(
-                    name="ComprehensionEnsemble step() (14 tokens avg)",
-                    metric="ensemble_step_avg",
+                    name="ReasoningNetwork.evaluate() avg",
+                    metric="reasoning_net_avg",
                     value=statistics.mean(latencies),
                     unit="ms",
-                    metadata={"tokens_per_run": total, "trials": 50},
-                )
-            )
-            report.add(
-                BenchmarkResult(
-                    name="ComprehensionEnsemble per-token cost",
-                    metric="ensemble_per_token",
-                    value=statistics.mean(latencies) / total,
-                    unit="ms/token",
+                    metadata={"trials": 100, "stdp_updates": net.network.get_total_updates()},
                 )
             )
         except Exception as e:
-            logger.warning("ComprehensionEnsemble benchmark skipped: %s", e)
+            logger.warning("ReasoningNetwork benchmark skipped: %s", e)
             report.add(
                 BenchmarkResult(
-                    name="ComprehensionEnsemble (skipped)",
-                    metric="ensemble_step_avg",
+                    name="ReasoningNetwork (skipped)",
+                    metric="reasoning_net_avg",
                     value=0,
                     unit="ms",
                     metadata={"error": str(e)},
                 )
             )
 
-    async def _bench_comprehension_stream(self, report: BenchmarkReport) -> None:
-        """Benchmark full ComprehensionStream.comprehend() latency."""
+    async def _bench_perception_gating(self, report: BenchmarkReport) -> None:
+        """Benchmark 5-channel visual SNN PerceptionEnsemble.step() latency."""
         try:
-            from hbllm.hcir.snn.comprehension import (
-                ComprehensionEnsemble,
-                ComprehensionStream,
-                LexicalBuffer,
-            )
+            from hbllm.hcir.snn.perception import PerceptionEnsemble
+            from hbllm.hcir.snn.perception.visual_signals import VisualSignals
 
-            ensemble = ComprehensionEnsemble(domain="general")
-            buffer = LexicalBuffer()
+            ensemble = PerceptionEnsemble()
+            sig = VisualSignals(motion=0.7, intensity=0.4, edge=0.5, color=0.2, texture=0.3)
 
-            # Use a dummy encoder
-            def dummy_encoder(text: str) -> list[float]:
-                return [0.1] * 384
-
-            stream = ComprehensionStream(
-                ensemble=ensemble,
-                lexical_buffer=buffer,
-                encoder=dummy_encoder,
-                domain_centroids={},
-            )
-
-            queries = [
-                "Write a Python function to calculate fibonacci numbers",
-                "What are the implications of quantum computing on cryptography?",
-                "Explain the difference between TCP and UDP protocols",
-                "How does photosynthesis work in C4 plants?",
-                "Design a database schema for an e-commerce platform",
-            ]
+            for i in range(5):
+                ensemble.step(sig, frame_index=i)
+            ensemble.reset()
 
             latencies = []
-            for query in queries:
+            for i in range(100):
                 t0 = time.perf_counter()
-                await stream.comprehend(query)
+                ensemble.step(sig, frame_index=i)
                 latencies.append((time.perf_counter() - t0) * 1000)
 
             report.add(
                 BenchmarkResult(
-                    name="ComprehensionStream.comprehend() avg",
-                    metric="comprehension_avg",
+                    name="PerceptionEnsemble.step() avg",
+                    metric="perception_gate_avg",
                     value=statistics.mean(latencies),
                     unit="ms",
-                    metadata={"queries": len(queries)},
-                )
-            )
-            report.add(
-                BenchmarkResult(
-                    name="ComprehensionStream.comprehend() p99",
-                    metric="comprehension_p99",
-                    value=sorted(latencies)[int(0.99 * len(latencies))],
-                    unit="ms",
+                    metadata={"trials": 100},
                 )
             )
         except Exception as e:
-            logger.warning("ComprehensionStream benchmark skipped: %s", e)
+            logger.warning("PerceptionEnsemble benchmark skipped: %s", e)
             report.add(
                 BenchmarkResult(
-                    name="ComprehensionStream (skipped)",
-                    metric="comprehension_avg",
+                    name="PerceptionEnsemble (skipped)",
+                    metric="perception_gate_avg",
                     value=0,
                     unit="ms",
                     metadata={"error": str(e)},
