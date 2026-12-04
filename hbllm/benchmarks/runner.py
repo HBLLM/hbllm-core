@@ -362,7 +362,7 @@ class SpecializationBenchmark:
                 name="Self-expandable",
                 metric="expandable",
                 value=1,
-                unit="bool (SpawnerNode)",
+                unit="bool (LibraryLearner)",
             )
         )
 
@@ -375,13 +375,13 @@ class SpecializationBenchmark:
             },
             {
                 "name": "New domain cost",
-                "hbllm": "4 MB (LoRA)",
+                "hbllm": "HCIR SkillNodes (< 1 MB)",
                 "baseline": "Full retrain",
                 "delta": "instant",
             },
             {
                 "name": "Domain isolation",
-                "hbllm": "Per-zone LoRA",
+                "hbllm": "Tenant-scoped TieredWorkspace",
                 "baseline": "Shared weights",
                 "delta": "no interference",
             },

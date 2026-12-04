@@ -191,7 +191,7 @@ class EnglishRealizer:
                 clean_pred = (pred or "").replace("property_", "").replace("_property", "")
                 if clean_pred and clean_pred not in ("property", "state", ""):
                     return f"I do not know the {clean_pred} of the {subj}."
-                return f"I do not know what {self._format_noun(subj, title=False)} is."
+                return f"I do not have sufficient knowledge to explain what {self._format_noun(subj, title=False)} is."
             elif q_target == "identity":
                 return f"I do not know who {subj} is."
             elif q_target == "verification":

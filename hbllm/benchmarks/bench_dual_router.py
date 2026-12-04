@@ -91,7 +91,7 @@ class DualRouterBenchmark:
         try:
             from hbllm.network.circuit_breaker import CircuitBreaker
 
-            cb = CircuitBreaker(failure_threshold=3, recovery_timeout=0.05)
+            cb = CircuitBreaker(node_id="bench_node", failure_threshold=3, recovery_timeout=0.05)
 
             t0 = time.perf_counter()
             for _ in range(3):
@@ -109,7 +109,7 @@ class DualRouterBenchmark:
 
             await asyncio.sleep(0.06)
             t0 = time.perf_counter()
-            can_try = cb.allow_request()
+            can_try = cb.can_execute()
             open_to_half = (time.perf_counter() - t0) * 1000
 
             report.add(
