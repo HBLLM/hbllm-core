@@ -880,12 +880,20 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
     if H >= 4 and W >= 4 and border_list:
         b_val, b_cnt = Counter(border_list).most_common(1)[0]
         interior = work_arr[1:-1, 1:-1]
+        interior_non_shroud = (
+            [int(v) for v in interior.ravel().tolist() if int(v) != shroud_val]
+            if shroud_val is not None
+            else [int(v) for v in interior.ravel().tolist()]
+        )
+        int_top = (
+            Counter(interior_non_shroud).most_common(1)[0][0] if interior_non_shroud else b_val
+        )
         int_mask = (
             (interior != b_val) & (interior != shroud_val)
             if shroud_val is not None
             else (interior != b_val)
         )
-        if (b_cnt / len(border_list)) >= 0.55 and int_mask.any():
+        if (b_cnt / len(border_list)) >= 0.55 and int_mask.any() and b_val != int_top:
             bg = Counter(interior[int_mask].tolist()).most_common(1)[0][0]
             wall_val = b_val
             has_wall = True
@@ -1085,8 +1093,7 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
         "shape": (H, W),
         "ego": mover_pos,
         "mover_feat": mover,
-        "bg_feature": int(bg),
-        "avatar_feature": int(mover) if mover is not None else None,
+        "ego_locked": bool(lifter_state.get("mover") is not None),
         "barriers": sorted(barrier_cells),
         "entities": entities_meta,
         "frontiers": frontiers,

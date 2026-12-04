@@ -1264,14 +1264,12 @@ class CorticalGroundingBridge:
     def ground_mission_instruction(
         self,
         instruction: str,
-        curr_grid: Any,
-        bg_feature: int,
-        avatar_features: set[int],
-        theory: Any,
         *,
+        theory: Any | None = None,
         entities: Sequence[Mapping[str, Any]] | None = None,
+        curr_grid: Any | None = None,
     ) -> dict[int, dict[str, float]]:
-        """Ground a natural-language mission or rule hint against active concepts and scene grid."""
+        """Ground a natural-language mission or rule hint against segmented entities, theory, or grid."""
         import numpy as np
 
         from hbllm.hcir.compiler import HCIRCompiler, IntentType
@@ -1287,40 +1285,85 @@ class CorticalGroundingBridge:
         is_goal_cmd = parsed_ast.intent == IntentType.ACT
         target_feat = compiler._resolve_feature_for_label(clean, theory) if is_goal_cmd else None
 
-        if isinstance(target_feat, int):
+        def _is_blocked_role(feat: int) -> bool:
+            if theory is None:
+                return False
+            is_bar = getattr(theory, "is_barrier", None)
+            if callable(is_bar) and bool(is_bar(feat)):
+                return True
+            is_av = getattr(theory, "is_avatar_feature", None)
+            return bool(callable(is_av) and is_av(feat))
+
+        if entities is not None:
+            present_vals = {
+                int(ent["feat"])
+                for ent in entities
+                if isinstance(ent.get("feat"), (int, np.integer))
+            }
+            if isinstance(target_feat, int) and (
+                target_feat not in present_vals or _is_blocked_role(target_feat)
+            ):
+                target_feat = None
+            if isinstance(target_feat, int):
+                self.state.dialogue_role_priors[target_feat] = {"goal": 0.96}
+                if theory is not None:
+                    for gf in list(theory.goal_features):
+                        if gf != target_feat:
+                            theory.retract_goal(gf, reason="mission_override")
+                    theory.induce_candidate_goal(target_feat, evidence="grounded_dialogue")
+                target_is_reachable = any(
+                    int(ent.get("feat", -1)) == target_feat and bool(ent.get("reachable"))
+                    for ent in entities
+                )
+                if target_is_reachable:
+                    for ent in entities:
+                        v_int = int(ent.get("feat", -1))
+                        sz = int(ent.get("size", 1))
+                        if (
+                            v_int >= 0
+                            and v_int != target_feat
+                            and sz <= 4
+                            and not _is_blocked_role(v_int)
+                        ):
+                            self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
+                return self.state.dialogue_role_priors
+        elif curr_grid is not None:
+            arr = np.asarray(curr_grid)
+            if arr.ndim == 2 and arr.size > 0:
+                vals_arr, cnts_arr = np.unique(arr, return_counts=True)
+                present_vals = {int(v) for v in vals_arr.tolist()}
+                mode_val = int(vals_arr[int(np.argmax(cnts_arr))])
+                if isinstance(target_feat, int) and (
+                    target_feat not in present_vals
+                    or target_feat == mode_val
+                    or _is_blocked_role(target_feat)
+                ):
+                    target_feat = None
+                if isinstance(target_feat, int):
+                    self.state.dialogue_role_priors[target_feat] = {"goal": 0.96}
+                    if theory is not None:
+                        for gf in list(theory.goal_features):
+                            if gf != target_feat:
+                                theory.retract_goal(gf, reason="mission_override")
+                        theory.induce_candidate_goal(target_feat, evidence="grounded_dialogue")
+                    for v_np, c_np in zip(vals_arr.tolist(), cnts_arr.tolist(), strict=False):
+                        v_int = int(v_np)
+                        if (
+                            v_int != target_feat
+                            and v_int != mode_val
+                            and int(c_np) <= 4
+                            and not _is_blocked_role(v_int)
+                        ):
+                            self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
+                    return self.state.dialogue_role_priors
+
+        if isinstance(target_feat, int) and not _is_blocked_role(target_feat):
             self.state.dialogue_role_priors[target_feat] = {"goal": 0.96}
             if theory is not None:
                 for gf in list(theory.goal_features):
                     if gf != target_feat:
                         theory.retract_goal(gf, reason="mission_override")
                 theory.induce_candidate_goal(target_feat, evidence="grounded_dialogue")
-            if curr_grid is not None:
-                arr = np.asarray(curr_grid)
-                if arr.ndim == 2:
-                    vals, cnts = np.unique(arr, return_counts=True)
-                    for v_np, c_np in zip(vals.tolist(), cnts.tolist(), strict=False):
-                        v_int = int(v_np)
-                        if (
-                            v_int != target_feat
-                            and v_int != bg_feature
-                            and v_int not in avatar_features
-                            and int(c_np) <= 4
-                            and (theory is None or not theory.is_barrier(v_int))
-                        ):
-                            self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
-            elif entities:
-                for ent in entities:
-                    v_int = int(ent.get("feat", -1))
-                    sz = int(ent.get("size", 1))
-                    if (
-                        v_int >= 0
-                        and v_int != target_feat
-                        and v_int != bg_feature
-                        and v_int not in avatar_features
-                        and sz <= 4
-                        and (theory is None or not theory.is_barrier(v_int))
-                    ):
-                        self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
         elif theory is not None:
             compiler.compile_utterance_to_causal_hypothesis(clean, theory=theory)
 

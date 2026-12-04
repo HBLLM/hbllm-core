@@ -229,11 +229,11 @@ def plan_stochastic_shortest_path(
     for rr, cc in obstacles:
         if 0 <= rr < H and 0 <= cc < W:
             obs_flat[rr * W + cc] = True
-    for rr, cc in other_entities:
-        if (rr, cc) not in target_cells and 0 <= rr < H and 0 <= cc < W:
-            obs_flat[rr * W + cc] = True
 
     lethal_flat = [0.0] * (H * W)
+    for rr, cc in other_entities:
+        if (rr, cc) not in target_cells and 0 <= rr < H and 0 <= cc < W:
+            lethal_flat[rr * W + cc] = max(lethal_flat[rr * W + cc], 500.0)
     for rr, cc in fatal_cells:
         if 0 <= rr < H and 0 <= cc < W:
             lethal_flat[rr * W + cc] = max(lethal_flat[rr * W + cc], 5000.0)

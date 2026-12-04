@@ -53,6 +53,7 @@ from hbllm.hcir.planning.stabilization_ilqr import (
 )
 from hbllm.hcir.planning.synergies import (
     detect_oscillating_partial_step,
+    extract_entity_footprint,
     plan_frontier_bfs,
     plan_multi_step_rules,
     rank_safe_fallback,
@@ -154,6 +155,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._dir_blocked_targets: set[tuple[tuple[int, int], int, tuple[int, int]]] = set()
         self._coupled_unsolvable: set[tuple[int, int, int, int, tuple[int, int]]] = set()
         self._separated_features: set[int] = set()
+        self._newly_unlocked_features: set[int] = set()
         self._last_sep_count: int | None = None
         self._last_non_ego_sig: tuple[Any, ...] | None = None
         self._metric_step_blocked: dict[tuple[float, float], set[tuple[str | int, str]]] = {}
@@ -390,19 +392,47 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
     ) -> None:
         """Induce domain-blind motion vectors, SE(2)/continuous dynamics, and fatal/goal priors."""
         b_key = (action_id, pkey)
+        prev_pg = (
+            prev_metadata.get("perceptual_graph") if isinstance(prev_metadata, Mapping) else None
+        )
+        curr_pg = (
+            curr_metadata.get("perceptual_graph") if isinstance(curr_metadata, Mapping) else None
+        )
         p_er, p_ec = prev_facts.get("ego_r"), prev_facts.get("ego_c")
         c_er, c_ec = curr_facts.get("ego_r"), curr_facts.get("ego_c")
-        moved_grid, dr_obs, dc_obs = calibrate_grid_displacement(
-            prev_facts=prev_facts,
-            curr_facts=curr_facts,
-            b_key=b_key,
-            pkey=pkey,
-            is_failure=is_failure,
-            is_success=is_success,
-            motion_vectors=self._motion_vectors,
-            non_motion_actions=self._non_motion_actions,
-            motion_histograms=self._motion_histograms,
-        )
+        prev_facts_adj: Mapping[str, Any] = prev_facts
+        skip_grid_cal = False
+        if isinstance(prev_pg, Mapping) and isinstance(curr_pg, Mapping):
+            p_mf = prev_pg.get("mover_feat")
+            c_mf = curr_pg.get("mover_feat")
+            if p_mf is not None and c_mf is not None and int(p_mf) != int(c_mf):
+                found_prev_pos: tuple[int, int] | None = None
+                for ent in prev_pg.get("entities") or ():
+                    if int(ent.get("feat", -1)) == int(c_mf) and int(ent.get("count", 0)) == 1:
+                        pos = ent.get("pos")
+                        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                            found_prev_pos = (int(pos[0]), int(pos[1]))
+                            break
+                if found_prev_pos is not None:
+                    p_er, p_ec = found_prev_pos
+                    prev_facts_adj = {**prev_facts, "ego_r": p_er, "ego_c": p_ec}
+                else:
+                    skip_grid_cal = True
+
+        if skip_grid_cal:
+            moved_grid, dr_obs, dc_obs = False, 0, 0
+        else:
+            moved_grid, dr_obs, dc_obs = calibrate_grid_displacement(
+                prev_facts=prev_facts_adj,
+                curr_facts=curr_facts,
+                b_key=b_key,
+                pkey=pkey,
+                is_failure=is_failure,
+                is_success=is_success,
+                motion_vectors=self._motion_vectors,
+                non_motion_actions=self._non_motion_actions,
+                motion_histograms=self._motion_histograms,
+            )
         if is_failure:
             self._cross_seed_soft_fatal = False
 
@@ -410,12 +440,12 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         cont_moved = False
         if not is_failure and not is_success:
             se2_moved = self._se2_model.assimilate(
-                prev_facts=prev_facts, curr_facts=curr_facts, action_id=action_id, pkey=pkey
+                prev_facts=prev_facts_adj, curr_facts=curr_facts, action_id=action_id, pkey=pkey
             )
             if se2_moved:
                 self._non_motion_actions.discard(b_key)
             cont_moved = assimilate_continuous_controller(
-                prev_facts=prev_facts,
+                prev_facts=prev_facts_adj,
                 curr_facts=curr_facts,
                 action_id=action_id,
                 params=params,
@@ -428,7 +458,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 self._non_motion_actions.discard(b_key)
 
         moved_metric = assimilate_metric_displacement(
-            prev_facts=prev_facts,
+            prev_facts=prev_facts_adj,
             curr_facts=curr_facts,
             b_key=b_key,
             changed_count=changed_count,
@@ -439,8 +469,17 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             metric_step_blocked=self._metric_step_blocked,
             non_motion_actions=self._non_motion_actions,
         )
+        prev_ego_locked = (
+            False if isinstance(prev_pg, Mapping) and prev_pg.get("ego_locked") is False else True
+        )
+        if (
+            not prev_ego_locked
+            and isinstance(curr_pg, Mapping)
+            and curr_pg.get("ego_locked") is True
+        ):
+            self._zero_motion_trials.clear()
         classify_unparameterized_non_motion(
-            prev_facts=prev_facts,
+            prev_facts=prev_facts_adj,
             action_id=action_id,
             b_key=b_key,
             pkey=pkey,
@@ -452,22 +491,16 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             actuator_bounds=self._actuator_bounds,
             zero_motion_trials=self._zero_motion_trials,
             non_motion_actions=self._non_motion_actions,
+            ego_locked=prev_ego_locked,
         )
         if moved_grid:
             discover_coupled_entity_features(
-                prev_facts=prev_facts,
+                prev_facts=prev_facts_adj,
                 curr_facts=curr_facts,
                 dr_obs=dr_obs,
                 dc_obs=dc_obs,
                 coupled_features=self._coupled_features,
             )
-
-        prev_pg = (
-            prev_metadata.get("perceptual_graph") if isinstance(prev_metadata, Mapping) else None
-        )
-        curr_pg = (
-            curr_metadata.get("perceptual_graph") if isinstance(curr_metadata, Mapping) else None
-        )
         non_ego_mutated = False
         if isinstance(curr_pg, Mapping):
             curr_non_ego = compute_non_ego_signature(curr_pg)
@@ -590,6 +623,18 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             entity_probe_done=self._entity_probe_done,
             on_unlock_fn=_reset_unlock_conflict,
         )
+        if isinstance(curr_pg, Mapping) and not is_failure and not is_success:
+            curr_reach_feats = {
+                int(e["feat"])
+                for e in (curr_pg.get("entities") or ())
+                if e.get("reachable") and isinstance(e.get("feat"), int)
+            }
+            just_unlocked = curr_reach_feats & self._separated_features
+            if just_unlocked:
+                self._newly_unlocked_features = set(just_unlocked)
+                self._separated_features.difference_update(just_unlocked)
+            else:
+                self._newly_unlocked_features.intersection_update(curr_reach_feats)
 
     def record_transition(
         self,
@@ -1614,6 +1659,95 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         if untried:
             untried.sort(key=lambda item: (-round(item[0], 6), item[1]))
             best_score, _, best_aid, best_prm = untried[0]
+            best_bkey = (best_aid, canonical_param_key(best_prm))
+            is_best_uncalibrated = (
+                best_prm is None
+                and best_bkey not in self._motion_vectors
+                and best_bkey not in self._metric_vectors
+                and best_bkey not in self._non_motion_actions
+                and best_bkey not in self._se2_model.effects
+            )
+            pg = (
+                observation.metadata.get("perceptual_graph")
+                if isinstance(observation.metadata, Mapping)
+                else None
+            )
+            if (
+                is_best_uncalibrated
+                and len(self._motion_vectors) >= 1
+                and isinstance(pg, Mapping)
+                and pg.get("ego")
+                and pg.get("shape")
+            ):
+                mr, mc = int(pg["ego"][0]), int(pg["ego"][1])
+                H, W = int(pg["shape"][0]), int(pg["shape"][1])
+                barriers = {tuple(pt) for pt in (pg.get("barriers") or ())}
+                caution_cells: set[tuple[int, int]] = set(self._fatal_positions)
+                all_entity_cells: set[tuple[int, int]] = set()
+                for ent in pg.get("entities") or ():
+                    fp = extract_entity_footprint(ent)
+                    all_entity_cells.update(fp)
+                    if int(ent.get("feat", -1)) not in self._terminal_success_features:
+                        caution_cells.update(fp)
+                adj_caution_here = sum(
+                    1
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                    if (mr + dr, mc + dc) in caution_cells
+                )
+                if adj_caution_here > 0:
+                    unparam_avail = {aid for aid, prm in candidates if prm is None}
+                    safe_moves: list[tuple[int, int, str, str | int]] = []
+                    for (m_aid, m_pk), (dr, dc) in self._motion_vectors.items():
+                        if m_pk != "" or m_aid not in unparam_avail:
+                            continue
+                        if (
+                            self.is_prefix_failed(start_sig, m_aid, None)
+                            or self._is_memory_blocked(observation.facts, m_aid)
+                            or self._is_fatal_step(observation, m_aid, None)
+                        ):
+                            continue
+                        nr, nc = mr + int(dr), mc + int(dc)
+                        if not (0 <= nr < H and 0 <= nc < W):
+                            continue
+                        if (
+                            (nr, nc) in barriers
+                            or (nr, nc) in all_entity_cells
+                            or (nr, nc) in self._fatal_positions
+                        ):
+                            continue
+                        edge_m = edges0.get((m_aid, ""))
+                        visits = (
+                            self._state_visit_counts.get(edge_m.next_sig, 0)
+                            if edge_m is not None
+                            else 0
+                        )
+                        if visits >= 3:
+                            continue
+                        adj_caution_next = sum(
+                            1
+                            for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                            if (nr + d2r, nc + d2c) in caution_cells
+                        )
+                        if adj_caution_next < adj_caution_here:
+                            safe_moves.append((adj_caution_next, visits, str(m_aid), m_aid))
+                    if safe_moves:
+                        safe_moves.sort(key=lambda item: (item[0], item[1], item[2]))
+                        chosen_aid = safe_moves[0][3]
+                        safe_step = PlannedStep(
+                            action_id=chosen_aid,
+                            params=None,
+                            rule_id="safe_calibration_step",
+                        )
+                        safe_stream = compile_symbolic_plan_to_stream(
+                            [safe_step], goal_id="epistemic_discovery"
+                        )
+                        return PlannedExecution(
+                            steps=[safe_step],
+                            goal_id="epistemic_discovery",
+                            instruction_stream=safe_stream,
+                            branch="safe_calibration_move",
+                            confidence=0.7,
+                        )
             multi_action = len(observation.resolved_action_ids()) > 1
             recent_noop_param = bool(
                 multi_action
@@ -1971,6 +2105,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._dir_blocked_targets.clear()
         self._coupled_unsolvable.clear()
         self._separated_features.clear()
+        self._newly_unlocked_features.clear()
         self._last_sep_count = None
         self._last_non_ego_sig = None
         self._metric_step_blocked.clear()

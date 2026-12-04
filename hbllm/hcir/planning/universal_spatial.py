@@ -26,6 +26,7 @@ from hbllm.hcir.planning.synergies import (
     extract_entity_footprint,
     filter_stochastic_mcts_candidates,
     find_unprobed_adjacent_action,
+    is_axial_adjacent,
     is_entity_of_kind,
     plan_geodesic_reach,
     rank_pursuit_targets,
@@ -354,6 +355,8 @@ class UniversalSpatialPlanMixin:
             feature_goal_fn=self.feature_goal_prob,
             hard_fatal_features=hard_fatal,
             feature_priority_boosts=causal_boosts,
+            obstacles=obstacles,
+            newly_unlocked_features=self._newly_unlocked_features,
         )
         # Prevent soft cross-seed suspects from self-poisoning Dijkstra when we chose to explore them
         candidate_feats = {int(ent.get("feat", -1)) for _, ent in candidates}
@@ -370,6 +373,7 @@ class UniversalSpatialPlanMixin:
         start_sig = observation.resolved_signature()
         all_entity_cells: set[tuple[int, int]] = set()
         moving_entity_cells: set[tuple[int, int]] = set()
+        multi_entity_cells: set[tuple[int, int]] = set()
         cell_risk_map: dict[tuple[int, int], float] = {}
         for e in entities:
             footprint = extract_entity_footprint(e)
@@ -377,6 +381,12 @@ class UniversalSpatialPlanMixin:
             ef_e = int(e.get("feat", -1))
             if ef_e in moving_features:
                 moving_entity_cells.update(footprint)
+            if ef_e not in self._terminal_success_features and (
+                int(e.get("count", 0)) >= 2 or int(e.get("size", 1)) >= 2
+            ):
+                multi_entity_cells.update(footprint)
+                for pt in footprint:
+                    cell_risk_map[pt] = max(cell_risk_map.get(pt, 0.0), 1000.0)
             risk_val = self.feature_expected_risk(ef_e)
             if risk_val > 0.0:
                 for pt in footprint:
@@ -419,6 +429,10 @@ class UniversalSpatialPlanMixin:
             target_cells = extract_entity_footprint(ent) or {tpos}
             ef = int(ent["feat"])
             adj_only = (tpos, ef) in self._step_blocked_targets
+            if adj_only and any(
+                is_axial_adjacent((mr, mc), pt, step_stride) for pt in target_cells
+            ):
+                continue
             other_entities = all_entity_cells - target_cells
 
             reach_hops: list[tuple[str | int, dict[str, Any] | None, str]] | None = None
@@ -464,6 +478,24 @@ class UniversalSpatialPlanMixin:
                 )
 
             if reach_hops is None:
+                risk_sources = fatal_cells | (multi_entity_cells - target_cells)
+                clearance_cells: set[tuple[int, int]] | None = None
+                if risk_sources:
+                    c_adj: set[tuple[int, int]] = set()
+                    for rr, cc in risk_sources:
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            pt = (rr + dr, cc + dc)
+                            if (
+                                0 <= pt[0] < H
+                                and 0 <= pt[1] < W
+                                and pt != (mr, mc)
+                                and pt not in target_cells
+                                and pt not in obstacles
+                                and pt not in risk_sources
+                            ):
+                                c_adj.add(pt)
+                    if c_adj:
+                        clearance_cells = c_adj
                 reach_hops = plan_geodesic_reach(
                     start=(mr, mc),
                     target_pos=tpos,
@@ -478,6 +510,8 @@ class UniversalSpatialPlanMixin:
                     first_step_blocked_fn=_first_step_blocked,
                     adj_only=adj_only,
                     step_stride=step_stride,
+                    slip_risk_cells=clearance_cells,
+                    slip_risk_penalty=(80 if slip_rate > 0.0 else 4),
                 )
 
             if used_spacetime and reach_hops:

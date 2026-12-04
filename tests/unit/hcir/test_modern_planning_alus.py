@@ -312,3 +312,312 @@ def test_wall_bump_with_moving_agent_does_not_misclassify_non_motion() -> None:
         non_motion_actions=non_motion,
     )
     assert (1, "") not in non_motion
+
+
+def test_mission_grounding_rejects_absent_feature_and_preserves_preconditions_when_goal_unreachable() -> (
+    None
+):
+    """Absent mission feature defaults do not poison entities; unreachable goals preserve tools/doors."""
+    from hbllm.hcir.world.causal.theory import HCIRSymbolicWorldTheory
+    from hbllm.hcir.world.grounding import CorticalGroundingBridge
+
+    bridge = CorticalGroundingBridge()
+
+    # Case A: MiniGrid LavaGap where color-code "green" (3) is absent from raw lattice
+    lava_grid = np.array(
+        [
+            [56, 56, 56, 56, 56, 56],
+            [56, 17, 0, 0, 0, 56],
+            [56, 0, 67, 0, 0, 56],
+            [56, 0, 67, 0, 0, 56],
+            [56, 0, 67, 0, 70, 56],
+            [56, 56, 56, 56, 56, 56],
+        ]
+    )
+    theory_lava = HCIRSymbolicWorldTheory()
+    priors_lava = bridge.ground_mission_instruction(
+        "avoid the lava and get to the green goal square",
+        theory=theory_lava,
+        entities=[
+            {"feat": 67, "size": 3, "reachable": True},
+            {"feat": 70, "size": 1, "reachable": True},
+        ],
+        curr_grid=lava_grid,
+    )
+    assert priors_lava == {}
+
+    # Case B: DoorKey cross-seed where theory already knows goal=69, but goal is behind door
+    doorkey_grid = np.array(
+        [
+            [87, 87, 87, 87, 87, 87],
+            [87, 52, 0, 90, 0, 87],
+            [87, 0, 0, 87, 0, 87],
+            [87, 0, 0, 87, 69, 87],
+            [87, 87, 87, 87, 87, 87],
+        ]
+    )
+    theory_dk = HCIRSymbolicWorldTheory()
+    theory_dk.goal_features.add(69)
+    priors_dk = bridge.ground_mission_instruction(
+        "use the key to open the door and then get to the goal",
+        theory=theory_dk,
+        entities=[
+            {"feat": 52, "size": 1, "reachable": True},
+            {"feat": 90, "size": 1, "reachable": True},
+            {"feat": 69, "size": 1, "reachable": False},
+        ],
+        curr_grid=doorkey_grid,
+    )
+    assert priors_dk.get(69, {}).get("goal", 0.0) >= 0.9
+    assert "hazard" not in priors_dk.get(52, {})
+    assert "hazard" not in priors_dk.get(90, {})
+
+    # Case C: Explicit reachable goal instruction keeps both goal and complementary hazard priors
+    lang_grid = np.array(
+        [
+            [5, 5, 5, 5, 5],
+            [5, 8, 0, 2, 5],
+            [5, 0, 1, 0, 5],
+            [5, 5, 5, 5, 5],
+        ]
+    )
+    theory_lang = HCIRSymbolicWorldTheory()
+    priors_lang = bridge.ground_mission_instruction(
+        "go to feature 8",
+        theory=theory_lang,
+        entities=[
+            {"feat": 8, "size": 1, "reachable": True},
+            {"feat": 2, "size": 1, "reachable": True},
+        ],
+        curr_grid=lang_grid,
+    )
+    assert priors_lang.get(8, {}).get("goal", 0.0) >= 0.9
+    assert priors_lang.get(2, {}).get("hazard", 0.0) >= 0.7
+
+
+def test_open_boundary_grid_does_not_invert_floor_into_barriers() -> None:
+    """Open-boundary grids whose floor touches borders must not classify floor as enclosing walls."""
+    from types import SimpleNamespace
+
+    from benchmarks.suites.runner import _lift_benchmark_observation
+
+    grid = np.array(
+        [
+            [21, 0, 0, 0, 0],
+            [10, 0, 0, 0, 10],
+            [10, 0, 0, 10, 0],
+            [0, 0, 0, 0, 0],
+            [0, 10, 0, 0, 61],
+        ]
+    )
+    obs = SimpleNamespace(
+        lattice=grid,
+        available_actions=(1, 2, 3, 4),
+        context_id="frozenlake_test",
+        metadata={},
+    )
+    lifted = _lift_benchmark_observation(obs, {})
+    pg = lifted.metadata["perceptual_graph"]
+    assert pg["barriers"] == []
+    assert pg["ego_locked"] is False
+    assert "bg_feature" not in pg and "avatar_feature" not in pg
+    goal_ents = [e for e in pg["entities"] if int(e["feat"]) == 61]
+    assert len(goal_ents) == 1 and goal_ents[0]["reachable"] is True
+
+
+def test_ego_identity_switch_recovers_true_displacement_without_corrupting_motion_vector() -> None:
+    """When lifter switches mover identity from false singleton to true ego, calibration uses true prev pos."""
+    from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
+
+    planner = UniversalSymbolicPlanner()
+    prev_facts = {"ego_r": 7, "ego_c": 4, "nbr_u": 0, "nbr_d": 0, "nbr_l": 0, "nbr_r": 0}
+    curr_facts = {"ego_r": 5, "ego_c": 3}
+    prev_pg = {
+        "mover_feat": 5,
+        "ego_locked": False,
+        "entities": [{"feat": 6, "pos": (6, 3), "count": 1}],
+    }
+    curr_pg = {
+        "mover_feat": 6,
+        "ego_locked": True,
+        "entities": [],
+    }
+    planner._assimilate_empirical_dynamics(
+        prev_facts=prev_facts,
+        curr_facts=curr_facts,
+        action_id=1,
+        pkey="",
+        changed_count=2,
+        is_failure=False,
+        is_success=False,
+        prev_metadata={"perceptual_graph": prev_pg},
+        curr_metadata={"perceptual_graph": curr_pg},
+    )
+    assert planner._motion_vectors[(1, "")] == (-1, 0)
+    assert (1, "") not in planner._non_motion_actions
+
+
+def test_safe_motor_babbling_steps_away_from_adjacent_unknown_entity_before_uncalibrated_probe() -> (
+    None
+):
+    """When adjacent to an unverified entity and testing an uncalibrated action, step to open floor first."""
+    from hbllm.hcir.planning.universal import SymbolicObservation, UniversalSymbolicPlanner
+
+    planner = UniversalSymbolicPlanner()
+    planner._motion_vectors = {(1, ""): (-1, 0), (2, ""): (1, 0)}
+    barriers = [(0, c) for c in range(5)] + [(4, c) for c in range(5)] + [(r, 0) for r in range(5)]
+    obs = SymbolicObservation(
+        facts={"ego_r": 1, "ego_c": 1},
+        available_actions=(1, 2, 3, 4),
+        metadata={
+            "perceptual_graph": {
+                "shape": (5, 5),
+                "ego": (1, 1),
+                "barriers": barriers,
+                "entities": [
+                    {
+                        "feat": 67,
+                        "pos": (1, 2),
+                        "cells": [(1, 2)],
+                        "size": 1,
+                        "count": 1,
+                        "reachable": True,
+                    }
+                ],
+            }
+        },
+    )
+    res = planner._plan_frontier_discovery(obs, [(3, None), (4, None), (1, None), (2, None)])
+    assert res is not None
+    assert res.branch == "safe_calibration_move"
+    assert res.steps[0].action_id == 2
+
+
+def test_rank_pursuit_targets_prefers_compact_singleton_and_wall_embedded_gate_and_clears_after_unlock() -> (
+    None
+):
+    """Compact singletons and wall-embedded gates outrank multi-cell hazards, and unlock clears probe locks."""
+    from hbllm.hcir.planning.dynamics_synergies import invalidate_unlocked_obstacles
+
+    entities = [
+        {"feat": 9, "pos": (2, 1), "size": 1, "count": 3, "reachable": True, "geo_dist": 2},
+        {"feat": 67, "pos": (2, 2), "size": 3, "count": 1, "reachable": True, "geo_dist": 2},
+        {"feat": 6, "pos": (4, 4), "size": 1, "count": 1, "reachable": True, "geo_dist": 5},
+        {"feat": 3, "pos": (2, 6), "size": 1, "count": 1, "reachable": True, "geo_dist": 4},
+    ]
+    cands, _ = rank_pursuit_targets(
+        entities=entities,
+        move_acts=[(1, None, (-1, 0))],
+        non_motion=[],
+        fatal_features=set(),
+        fatal_shapes=set(),
+        terminal_success_features=set(),
+        terminal_success_shapes=set(),
+        fatal_positions=set(),
+        step_blocked_targets=set(),
+        entity_probe_done=set(),
+        probed_entity_actions={},
+        separated_features=set(),
+        coupled_features=set(),
+        sep_count=1,
+        param_key_fn=canonical_param_key,
+        obstacles={(1, 6), (3, 6)},
+    )
+    ordered_feats = [int(ent["feat"]) for _, ent in cands]
+    assert ordered_feats == [3, 6, 67, 9]
+
+    gate_key = ((2, 6), 3)
+    step_blocked = {gate_key}
+    dir_blocked: set[tuple[tuple[int, int], int, tuple[int, int]]] = set()
+    probed: dict[tuple[tuple[int, int], int], set[tuple[str | int, str]]] = {gate_key: {(7, "")}}
+    probe_done = {gate_key}
+    invalidate_unlocked_obstacles(
+        curr_facts={"sep_count": 1},
+        last_sep_count=1,
+        non_ego_mutated=True,
+        moved_grid=True,
+        has_dynamic_entity=False,
+        step_blocked_targets=step_blocked,
+        dir_blocked_targets=dir_blocked,
+        probed_entity_actions=probed,
+        entity_probe_done=probe_done,
+        on_unlock_fn=lambda: None,
+    )
+    assert gate_key not in step_blocked
+    assert gate_key not in probe_done
+    assert gate_key not in probed
+
+    # When sep_count == 0 (open room), invalidate_unlocked_obstacles preserves already-probed entities
+    open_key = ((7, 7), 8)
+    step_blocked2 = {open_key}
+    dir_blocked2: set[tuple[tuple[int, int], int, tuple[int, int]]] = set()
+    probed2: dict[tuple[tuple[int, int], int], set[tuple[str | int, str]]] = {open_key: {(7, "")}}
+    probe_done2 = {open_key}
+    invalidate_unlocked_obstacles(
+        curr_facts={"sep_count": 0},
+        last_sep_count=0,
+        non_ego_mutated=True,
+        moved_grid=True,
+        has_dynamic_entity=False,
+        step_blocked_targets=step_blocked2,
+        dir_blocked_targets=dir_blocked2,
+        probed_entity_actions=probed2,
+        entity_probe_done=probe_done2,
+        on_unlock_fn=lambda: None,
+    )
+    assert open_key not in step_blocked2
+    assert open_key in probe_done2
+    assert open_key in probed2
+
+    # Newly unlocked feature salience ranks newly reachable feat=7 ahead of closer stale feat=12
+    cands_unlocked, _ = rank_pursuit_targets(
+        entities=[
+            {"feat": 12, "pos": (3, 3), "size": 1, "count": 1, "reachable": True, "geo_dist": 2},
+            {"feat": 7, "pos": (8, 8), "size": 1, "count": 1, "reachable": True, "geo_dist": 9},
+        ],
+        move_acts=[(1, None, (-1, 0))],
+        non_motion=[],
+        fatal_features=set(),
+        fatal_shapes=set(),
+        terminal_success_features=set(),
+        terminal_success_shapes=set(),
+        fatal_positions=set(),
+        step_blocked_targets=set(),
+        entity_probe_done=set(),
+        probed_entity_actions={},
+        separated_features=set(),
+        coupled_features=set(),
+        sep_count=0,
+        param_key_fn=canonical_param_key,
+        newly_unlocked_features={7},
+    )
+    assert [int(ent["feat"]) for _, ent in cands_unlocked] == [7, 12]
+
+
+def test_ssp_treats_other_entities_as_slip_risk_not_harmless_walls() -> None:
+    """Under slip, SSP penalizes other_entities so paths avoid squeezing between unverified entities."""
+    move_acts = [(0, None, (-1, 0)), (1, None, (1, 0)), (2, None, (0, -1)), (3, None, (0, 1))]
+    rs_hops = plan_stochastic_shortest_path(
+        start=(4, 2),
+        target_cells={(0, 2)},
+        shape=(5, 5),
+        move_acts=move_acts,
+        obstacles={(2, 4)},
+        other_entities={(2, 1), (2, 3)},
+        fatal_cells=set(),
+        cell_risk_map={},
+        motion_histograms={
+            (0, ""): {(-1, 0): 7, (0, -1): 2, (0, 1): 1},
+            (1, ""): {(1, 0): 7, (0, -1): 2, (0, 1): 1},
+            (2, ""): {(0, -1): 7, (-1, 0): 2, (1, 0): 1},
+            (3, ""): {(0, 1): 7, (-1, 0): 2, (1, 0): 1},
+        },
+        global_slip_rate=0.30,
+        first_step_blocked_fn=lambda _a, _p: False,
+        param_key_fn=canonical_param_key,
+        adj_only=False,
+        step_stride=1,
+        use_native=True,
+    )
+    assert rs_hops is not None
+    assert int(rs_hops[0][0]) == 2  # Left safe detour away from (2, 1)/(2, 3) squeeze!

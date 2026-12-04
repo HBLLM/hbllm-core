@@ -131,6 +131,7 @@ def classify_unparameterized_non_motion(
     actuator_bounds: Mapping[str | int, Any],
     zero_motion_trials: dict[BindingKey, int],
     non_motion_actions: set[BindingKey],
+    ego_locked: bool = True,
 ) -> None:
     """Classify unparameterized zero-displacement actions as non-motion away from walls."""
     if (
@@ -138,6 +139,7 @@ def classify_unparameterized_non_motion(
         or is_success
         or moved_any
         or pkey
+        or not ego_locked
         or b_key in motion_vectors
         or action_id in actuator_bounds
     ):
@@ -383,8 +385,12 @@ def invalidate_unlocked_obstacles(
         }
         step_blocked_targets.clear()
         dir_blocked_targets.clear()
+        has_locked_regions = sep_unlocked or (isinstance(c_sep, int) and c_sep > 0)
         for k in blocked_keys:
-            if k not in entity_probe_done:
+            if has_locked_regions:
+                entity_probe_done.discard(k)
+                probed_entity_actions.pop(k, None)
+            elif k not in entity_probe_done:
                 probed_entity_actions.pop(k, None)
         on_unlock_fn()
     return c_sep if isinstance(c_sep, int) else last_sep_count

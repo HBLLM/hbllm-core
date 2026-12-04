@@ -223,6 +223,8 @@ def rank_pursuit_targets(
     feature_goal_fn: Callable[[int], float] | None = None,
     hard_fatal_features: set[int] | None = None,
     feature_priority_boosts: Mapping[int, int] | None = None,
+    obstacles: set[tuple[int, int]] | None = None,
+    newly_unlocked_features: set[int] | None = None,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
     """Rank reachable candidate target entities by Spelke priors, Dirichlet risk, and novelty."""
     hard_fatal = hard_fatal_features if hard_fatal_features is not None else fatal_features
@@ -285,12 +287,23 @@ def rank_pursuit_targets(
                 if feature_priority_boosts is not None
                 else 10
             )
+            ent_size = int(ent.get("size", 1))
+            ent_count = int(ent.get("count", 0))
+            is_compact_singleton = ent_count == 1 and ent_size == 1
+            is_wall_gate = False
+            if sep_count > 0 and obstacles is not None and ent_size == 1:
+                r_e, c_e = epos
+                is_wall_gate = ((r_e - 1, c_e) in obstacles and (r_e + 1, c_e) in obstacles) or (
+                    (r_e, c_e - 1) in obstacles and (r_e, c_e + 1) in obstacles
+                )
             pri = (
                 2 if is_soft_fatal else (0 if (is_goal or goal_q >= 45) else 1),
                 1 if is_moving else 0,
                 causal_boost,
                 risk_q,
-                0 if int(ent.get("count", 0)) == 1 else 1,
+                0 if is_compact_singleton else (1 if ent_count == 1 else 2),
+                0 if (is_wall_gate and not step_blocked) else 1,
+                0 if (newly_unlocked_features and ef in newly_unlocked_features) else 1,
                 0 if not step_blocked else 1,
                 int(raw_gd if raw_gd is not None else 999),
             )
@@ -323,6 +336,7 @@ def plan_geodesic_reach(
     max_expansions: int = 2400,
     use_native: bool = True,
     slip_risk_cells: set[tuple[int, int]] | None = None,
+    slip_risk_penalty: int = 80,
 ) -> list[PlanHop] | None:
     """Compute a clean geometric shortest-path reach without banning valid corridor turns."""
     H, W = shape
@@ -402,7 +416,7 @@ def plan_geodesic_reach(
                     continue
                 step_penalty = compute_corner_step_penalty(target_pos, (dr, dc), obstacles)
             elif slip_risk_cells and nxt in slip_risk_cells:
-                step_penalty += 80
+                step_penalty += int(slip_risk_penalty)
             new_cost = cost + step_penalty
             if new_cost < best_cost.get(nxt, 10**9):
                 best_cost[nxt] = new_cost

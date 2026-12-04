@@ -404,17 +404,12 @@ class AutonomousEpistemicEngine:
                         and mission_clean != self.grounding_bridge.state.grounded_mission_text
                     ):
                         pg_m = meta.get("perceptual_graph") if isinstance(meta, Mapping) else None
-                        bg_f = int(pg_m.get("bg_feature", 0)) if isinstance(pg_m, Mapping) else 0
-                        av_f = pg_m.get("avatar_feature") if isinstance(pg_m, Mapping) else None
-                        av_set = {int(av_f)} if isinstance(av_f, int) else set()
                         pg_ents = pg_m.get("entities") if isinstance(pg_m, Mapping) else None
                         priors = self.grounding_bridge.ground_mission_instruction(
                             mission_clean,
-                            curr_grid=getattr(observation, "lattice", None),
-                            bg_feature=bg_f,
-                            avatar_features=av_set,
                             theory=self.symbolic_theory,
                             entities=pg_ents,
+                            curr_grid=getattr(observation, "lattice", None),
                         )
                         self.grounding_bridge.state.grounded_mission_text = mission_clean
                         goal_feats = {
