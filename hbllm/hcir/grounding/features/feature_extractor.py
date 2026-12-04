@@ -4,8 +4,20 @@ import hashlib
 import math
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+try:
+    from hbllm_compute import (
+        snn_continuous_encode_simd as _RUST_SNN_CONTINUOUS_ENCODE,
+    )
+    from hbllm_compute import (
+        snn_patch_forward_simd as _RUST_SNN_PATCH_FORWARD,
+    )
+except ImportError:
+    _RUST_SNN_CONTINUOUS_ENCODE = None
+    _RUST_SNN_PATCH_FORWARD = None
 
 from hbllm.hcir.grounding.contracts.enums import ModalitySource
 from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
@@ -688,6 +700,34 @@ class SNNPerceptualFeatureExtractor:
             str, tuple[list[list[int]], list[list[float]], tuple[float, ...]]
         ] = {}
         self._role_targets: dict[str, list[float]] = {}
+        self._flat_syn_patch: list[float] | None = None
+        self._flat_syn_delta: list[float] | None = None
+        self._flat_syn_kin: list[float] | None = None
+        self._continuous_proj_cache: dict[int, tuple[list[float], list[float]]] = {}
+
+    def _ensure_flat_weights(self) -> tuple[list[float], list[float], list[float]]:
+        if (
+            self._flat_syn_patch is None
+            or self._flat_syn_delta is None
+            or self._flat_syn_kin is None
+        ):
+            self._flat_syn_patch = [
+                float(val)
+                for neuron in self._syn_patch
+                for row in neuron
+                for px in row
+                for val in px
+            ]
+            self._flat_syn_delta = [
+                float(val) for neuron in self._syn_delta for row in neuron for val in row
+            ]
+            self._flat_syn_kin = [float(val) for neuron in self._syn_kin for val in neuron]
+        return self._flat_syn_patch, self._flat_syn_delta, self._flat_syn_kin
+
+    def _invalidate_flat_weights(self) -> None:
+        self._flat_syn_patch = None
+        self._flat_syn_delta = None
+        self._flat_syn_kin = None
 
     def reset_traces(self) -> None:
         """Clear persistent traces and short-term frame buffer on episode reset.
@@ -715,6 +755,26 @@ class SNNPerceptualFeatureExtractor:
         scalars5: tuple[float, ...],
         init_v: list[float] | None = None,
     ) -> tuple[tuple[float, ...], list[float]]:
+        if _RUST_SNN_PATCH_FORWARD is not None:
+            flat_patch, flat_delta, flat_kin = self._ensure_flat_weights()
+            p_bytes = [int(c) & 0x3 for row in patch_ch for c in row]
+            d_flat = [float(v) for row in delta_patch for v in row]
+            s_flat = [float(v) for v in scalars5]
+            normed_r, v_r = _RUST_SNN_PATCH_FORWARD(
+                p_bytes,
+                d_flat,
+                s_flat,
+                flat_patch,
+                flat_delta,
+                flat_kin,
+                self._syn_bias,
+                init_v,
+                self._decay,
+                self._num_steps,
+                0.85,
+            )
+            return tuple(float(x) for x in normed_r), [float(x) for x in v_r]
+
         m_dim = len(self._syn_bias)
         currents = [0.0] * m_dim
         for m in range(m_dim):
@@ -877,8 +937,62 @@ class SNNPerceptualFeatureExtractor:
             for idx, s_val in enumerate(scalars5):
                 sk_m[idx] = max(-2.5, min(2.5, sk_m[idx] + delta_m * 0.35 * s_val))
 
+        self._invalidate_flat_weights()
         updated, _ = self._forward_snn(patch_ch, delta_patch, scalars5, init_v=None)
         return updated
+
+    def extract_continuous(self, entity_id: str, values: Sequence[float]) -> tuple[float, ...]:
+        """Encode an arbitrary continuous feature vector via persistent spiking LIF traces."""
+        vals = [float(v) for v in values]
+        d_dim = len(vals)
+        if d_dim == 0:
+            return tuple(0.0 for _ in self._syn_bias)
+        m_dim = len(self._syn_bias)
+        proj = self._continuous_proj_cache.get(d_dim)
+        if proj is None:
+            weights = [
+                math.sin((m + 1) * (d + 1) * 0.61803398875) / math.sqrt(float(d_dim))
+                for m in range(m_dim)
+                for d in range(d_dim)
+            ]
+            bias = [0.05 * math.cos(float(m) * 0.5) for m in range(m_dim)]
+            self._continuous_proj_cache[d_dim] = (weights, bias)
+        else:
+            weights, bias = proj
+
+        prev_trace = self._membrane_traces.get(entity_id)
+        init_v = [0.35 * val for val in prev_trace] if prev_trace is not None else None
+        if _RUST_SNN_CONTINUOUS_ENCODE is not None:
+            normed_r, final_v_r = _RUST_SNN_CONTINUOUS_ENCODE(
+                vals, weights, bias, init_v, self._decay, self._num_steps, 0.85
+            )
+            normed = tuple(float(x) for x in normed_r)
+            final_v = [float(x) for x in final_v_r]
+        else:
+            currents = [
+                bias[m] + sum(weights[m * d_dim + d] * vals[d] for d in range(d_dim))
+                for m in range(m_dim)
+            ]
+            v = list(init_v) if init_v is not None else [0.0] * m_dim
+            rate = [0.0] * m_dim
+            step_inv = 1.0 / max(1, self._num_steps)
+            for _ in range(self._num_steps):
+                for m in range(m_dim):
+                    v[m] = self._decay * v[m] + 0.35 * currents[m]
+                    if v[m] >= 0.85:
+                        rate[m] += step_inv
+                        v[m] -= 0.85
+            raw = [0.6 * rate[m] + 0.4 * math.tanh(v[m]) for m in range(m_dim)]
+            mean = sum(raw) / m_dim
+            var = sum((r - mean) ** 2 for r in raw) / m_dim
+            std = math.sqrt(var + 1e-5)
+            normed = tuple(math.tanh((r - mean) / std) for r in raw)
+            final_v = v
+
+        if len(self._membrane_traces) >= 256:
+            self._membrane_traces.pop(next(iter(self._membrane_traces)))
+        self._membrane_traces[entity_id] = final_v
+        return normed
 
 
 class LearnedPerceptualFeatureExtractor:

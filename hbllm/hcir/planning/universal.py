@@ -80,6 +80,7 @@ from hbllm.hcir.planning.universal_types import (
     execute_instruction_stream_sync,
 )
 from hbllm.hcir.planning.universal_workspace import UniversalWorkspaceMixin
+from hbllm.hcir.snn.reflex import SpikingReflexArc
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 
 __all__ = [
@@ -181,6 +182,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._recent_causal_trigger: tuple[int, int] | None = None
         self._causal_step_counter: int = 0
         self._recalibration_probes: int = 0
+        self.reflex_arc = SpikingReflexArc()
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
         """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
@@ -857,6 +859,16 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             goal_improved=goal_improved,
             workspace=workspace,
         )
+        goal_sig = "|".join(sorted(g.goal_id for g in goals)) if goals else ""
+        self.reflex_arc.observe_outcome(
+            p_sig,
+            action_id,
+            params=params,
+            goal_sig=goal_sig,
+            is_success=is_success,
+            is_failure=is_failure,
+            is_surprising=(c_sig == p_sig and not is_success),
+        )
         return rec
 
     def _update_rule_contradictions_and_divergence(
@@ -1373,6 +1385,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         params: Mapping[str, Any] | None,
         *,
         _precomp: Mapping[str, Any] | None = None,
+        neuromod_explore: float = 1.0,
     ) -> float:
         """Compute EES Information Gain + memory prior + conflict-modulated progress + novelty."""
         if _precomp is not None:
@@ -1528,7 +1541,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                     lifted_bonus = 0.40 * mut_rate + 0.50 * max(0.0, mean_gd)
         return (
             0.65 * progress_weight * bias
-            + 0.35 * ig_bits
+            + 0.35 * float(neuromod_explore) * ig_bits
             + mem_prior
             + (0.0 if aid_globally_inert else first_try_bonus)
             + lifted_bonus
@@ -1603,6 +1616,8 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self,
         observation: SymbolicObservation,
         candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
+        *,
+        neuromod_explore: float = 1.0,
     ) -> PlannedExecution | None:
         from hbllm.hcir.world.epistemic_experiment import EpistemicExperimentSelector
 
@@ -1644,7 +1659,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         }
         untried = [
             (
-                self._score_candidate_exploration(observation, aid, prm, _precomp=precomp),
+                self._score_candidate_exploration(
+                    observation, aid, prm, _precomp=precomp, neuromod_explore=neuromod_explore
+                ),
                 idx,
                 aid,
                 prm,
@@ -1950,6 +1967,42 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 )
             self.active_plan_queue.clear()
 
+        # Track 3 & 4: Closed-loop neuromodulation + System-1 spiking reflex arc
+        neuromod = services.neuromodulation if services is not None else None
+        caution_factor = float(neuromod.get_threshold_factor()) if neuromod is not None else 1.0
+        explore_factor = float(neuromod.get_attention_factor()) if neuromod is not None else 1.0
+        goal_sig = (
+            "|".join(sorted(g.goal_id for g in observation.goals)) if observation.goals else ""
+        )
+        reflex = self.reflex_arc.evaluate(
+            state_sig,
+            avail_ids,
+            goal_sig=goal_sig,
+            neuromodulation=neuromod,
+        )
+        if (
+            reflex.habit_action is not None
+            and reflex.habit_action in avail_set
+            and not self.is_dead_end(state_sig, reflex.habit_action, reflex.habit_params)
+            and not self.is_prefix_failed(state_sig, reflex.habit_action, reflex.habit_params)
+            and not self._is_fatal_step(observation, reflex.habit_action, reflex.habit_params)
+        ):
+            step = PlannedStep(
+                action_id=reflex.habit_action,
+                params=reflex.habit_params,
+                rule_id="snn_system1_reflex",
+            )
+            stream = compile_symbolic_plan_to_stream([step], goal_id=goal_sig or "reflex")
+            return self._finalize_execution(
+                PlannedExecution(
+                    steps=[step],
+                    goal_id=goal_sig or "reflex",
+                    instruction_stream=stream,
+                    branch="snn_system1_reflex",
+                    confidence=reflex.habit_confidence,
+                )
+            )
+
         # 1. Rank & execute consolidated SkillNodes via Layer-0 ISA v2 VM
         skill_exec = self._plan_from_skills(
             observation,
@@ -2037,7 +2090,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             observation.candidate_bindings, avail_ids, avail_set
         )
 
-        front_exec = self._plan_frontier_discovery(observation, candidates)
+        front_exec = self._plan_frontier_discovery(
+            observation, candidates, neuromod_explore=explore_factor
+        )
         if front_exec is not None:
             return self._finalize_execution(front_exec)
 
@@ -2047,12 +2102,13 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             candidates=candidates,
             edges_here=self.transition_graph.get(state_sig, {}),
             prev_traj_sig=self.episode_trajectory[-1][0] if self.episode_trajectory else None,
-            conflict_level=self.conflict_level,
+            conflict_level=min(1.0, self.conflict_level * caution_factor),
             state_visit_counts=self._state_visit_counts,
             action_progress_bias=self._action_progress_bias,
             memory_prior_fn=lambda aid, prm: self._score_memory_prior(observation, aid, prm),
             unsafe_fn=lambda sg, aid, prm: (
-                self.is_dead_end(sg, aid, prm)
+                aid in reflex.vetoed_actions
+                or self.is_dead_end(sg, aid, prm)
                 or self.is_prefix_failed(sg, aid, prm)
                 or self._is_memory_blocked(observation.facts, aid)
                 or self._is_fatal_step(observation, aid, prm)
@@ -2098,6 +2154,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._state_visit_counts.clear()
         self._steps_without_progress = 0
         self.conflict_level = 0.0
+        self.reflex_arc.reset(retain_knowledge=retain_knowledge)
         self._pending_expected_effects.clear()
         self._fatal_positions.clear()
         self._probed_entity_actions.clear()

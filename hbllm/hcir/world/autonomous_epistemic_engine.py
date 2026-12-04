@@ -23,6 +23,7 @@ from hbllm.hcir.planning.universal import (
     canonical_state_signature,
 )
 from hbllm.hcir.skills.library_learner import LibraryLearner
+from hbllm.hcir.snn.eligibility import SpikingEligibilityTracker
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory, TransitionOutcome
 from hbllm.hcir.world.percept import (
@@ -116,6 +117,7 @@ class AutonomousEpistemicEngine:
         self.planner = UniversalSymbolicPlanner(transition_kb=self.symbolic_theory.transition_kb)
         self.working_memory = _WorkingMemoryView(universal_planner=self.planner)
         self.surprise_engine = SurpriseEngine()
+        self.eligibility_tracker = SpikingEligibilityTracker()
         self.library_learner = LibraryLearner(tiered_workspace=tiered_workspace)
         self.episodic_cortex: Any | None = None
         self.hydrated_constraints: dict[str, dict[str, Any]] = {}
@@ -350,6 +352,42 @@ class AutonomousEpistemicEngine:
         self.symbolic_theory.record_outcome(
             self.last_action_id, outcome, context_key=self.current_context_id
         )
+
+        # Track 2: continuous-time spiking eligibility traces for delayed causal attribution
+        self.eligibility_tracker.record_action(str(self.last_action_id), step=self.step_counter)
+        if eff_success or (
+            self.prev_sig is not None
+            and curr_sig != self.prev_sig
+            and self.last_surprise is not None
+            and self.last_surprise.is_surprising
+        ):
+            eff_tag = "terminal_win" if eff_success else f"state_shift:{curr_sig.hex()[:8]}"
+            self.eligibility_tracker.attribute_effect(
+                eff_tag,
+                step=self.step_counter,
+                transition_kb=self.symbolic_theory.transition_kb,
+            )
+
+        # Track 3: closed-loop neuromodulation updates from surprise/reward/progress
+        neuromod = self.services.neuromodulation if self.services is not None else None
+        if neuromod is not None:
+            if self.last_surprise is not None and self.last_surprise.is_surprising:
+                neuromod.signal_novelty(
+                    min(1.0, 0.55 + 0.45 * float(self.last_surprise.surprise_score))
+                )
+            if eff_success:
+                neuromod.signal_reward(0.4)
+                neuromod.signal_stress(0.1)
+            elif eff_failure:
+                neuromod.signal_reward(-0.5)
+                neuromod.signal_stress(0.85)
+            elif (
+                obs_goal_dist is not None
+                and self.planner._prev_goal_dist < float("inf")
+                and float(obs_goal_dist) < self.planner._prev_goal_dist
+            ):
+                neuromod.signal_reward(0.15)
+                neuromod.signal_attention_focus(0.65)
 
     def consolidate_skills(self) -> dict[str, Any]:
         """Generalize recurring rules and anti-unify wake streams via `LibraryLearner`."""
@@ -606,6 +644,7 @@ class AutonomousEpistemicEngine:
             retain_knowledge=bool(retain_dyn),
             is_same_context=bool(is_same_context),
         )
+        self.eligibility_tracker.reset(retain_coincidences=bool(retain_dyn))
         self.prev_facts = None
         self.prev_sig = None
         self.prev_meta = None
@@ -615,6 +654,8 @@ class AutonomousEpistemicEngine:
         self.last_execution = None
         if kind == EpisodeBoundaryKind.CONTEXT_RESET and not retain_dyn:
             self.surprise_engine.reset_ledger()
+            if self.services is not None and self.services.neuromodulation is not None:
+                self.services.neuromodulation.reset()
 
     def reset_episode(
         self,
@@ -628,6 +669,7 @@ class AutonomousEpistemicEngine:
         if self.tiered_workspace is not None:
             self.persist_to_workspace()
         self.planner.reset_episode(retain_knowledge=bool(keep))
+        self.eligibility_tracker.reset(retain_coincidences=bool(keep))
         self.prev_facts = None
         self.prev_sig = None
         self.prev_meta = None

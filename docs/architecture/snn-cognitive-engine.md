@@ -7,11 +7,13 @@ description: "Architecture of HBLLM's Spiking Neural Network subsystem (hbllm.hc
 
 > **Core Thesis:** Continuous temporal integration, salience gating, and online reward modulation require sub-millisecond spiking dynamics — not autoregressive LLM forward passes.
 
-The core **SNN Cognitive Engine** lives directly inside **`hbllm.hcir.snn`**. It powers:
+The core **SNN Cognitive Engine** lives directly inside **`hbllm.hcir.snn`** (backed by Rust SIMD ALUs in `hbllm_compute`). It powers:
 1. **`ReasoningNetwork`** inside `SNNReasoningOperator` (causal chain confidence scoring with neuromodulated R-STDP),
-2. **`NeuromodulationEngine`** inside `build_cognitive_system()` (modulating R-STDP learning/gain, `EpistemicCuriosityController` thresholds/feedback, and `ExecutiveRuntime` offline consolidation),
-3. **Spiking Perception Gating** (`PerceptionEnsemble` & `AudioPerceptionEnsemble`) inside `PerceptionFuser` and `AudioPerceptionRuntime`, and
-4. **`SNNPerceptualFeatureExtractor`** (`perception_mode="snn"`) in `hbllm.hcir.grounding.features`.
+2. **`NeuromodulationEngine`** inside `build_cognitive_system()` (modulating R-STDP learning/gain, `EpistemicCuriosityController`, `ExecutiveRuntime` offline consolidation, and closed-loop `AutonomousEpistemicEngine`/`UniversalSymbolicPlanner` caution & exploration),
+3. **Spiking Perception Gating & Feature Extraction** (`PerceptionEnsemble`, `AudioPerceptionEnsemble`, and `SNNPerceptualFeatureExtractor` via Rust `snn_patch_forward_simd` & `snn_continuous_encode_simd`),
+4. **`SpikingEligibilityTracker`** (`snn_eligibility_step_simd`) for continuous-time delayed causal attribution into `TransitionKnowledgeBase`,
+5. **`SpikingReflexArc`** (`LIFNeuron` Go/No-Go basal ganglia habits & hazard vetoes in `UniversalSymbolicPlanner`), and
+6. **`SpikingAssociativeIndex`** (`snn_sparse_wta_topk`) pre-activating candidate `SkillNode`s inside `HCIRInterpreter` (`Opcode.CALL`).
 
 ---
 

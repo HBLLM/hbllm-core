@@ -40,12 +40,25 @@ def test_native_compute_kernel_abi_and_ffi_bounds() -> None:
         "fast_astar_search",
         "kuramoto_phase_step_simd",
         "snn_step_lif_simd",
+        "snn_patch_forward_simd",
+        "snn_continuous_encode_simd",
+        "snn_eligibility_step_simd",
+        "snn_sparse_wta_topk",
         "grid_cell_path_integrate_simd",
         "forecast_hazard_density_simd",
         "causal_attribution_simd",
         "bitboard_simulate_rollout",
     ):
         assert hasattr(hbllm_compute, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_patch_forward_simd([], [], [], [], [], [], [])
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_continuous_encode_simd([], [], [])
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_eligibility_step_simd([1.0], -1.0, 1.0, [])
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_sparse_wta_topk([1], [], [], [])
 
     path = hbllm_compute.fast_astar_search(5, 5, (0, 0), (4, 4), [(2, 2)])
     assert path is not None and path[0] == (0, 0) and path[-1] == (4, 4)

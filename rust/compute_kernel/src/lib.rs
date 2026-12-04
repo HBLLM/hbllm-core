@@ -2,7 +2,7 @@ use numpy::ndarray::Array2;
 use numpy::{PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::prelude::*;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
@@ -1384,10 +1384,336 @@ pub fn grid_cell_path_integrate_simd(
     (out_x, out_y)
 }
 
+fn lif_integrate_and_normalize(
+    currents: &[f64],
+    init_v: Option<&[f32]>,
+    decay: f32,
+    num_steps: usize,
+    threshold: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let m_dim = currents.len();
+    let mut v: Vec<f64> = match init_v {
+        Some(iv) => iv.iter().map(|&x| x as f64).collect(),
+        None => vec![0.0f64; m_dim],
+    };
+    let mut rate = vec![0.0f64; m_dim];
+    let step_inv = 1.0f64 / (num_steps as f64);
+    let decay_f = decay as f64;
+    let thresh_f = threshold as f64;
+
+    for _ in 0..num_steps {
+        for m in 0..m_dim {
+            v[m] = decay_f * v[m] + 0.35 * currents[m];
+            if v[m] >= thresh_f {
+                rate[m] += step_inv;
+                v[m] -= thresh_f;
+            }
+        }
+    }
+
+    let raw: Vec<f64> = (0..m_dim)
+        .map(|m| 0.6 * rate[m] + 0.4 * v[m].tanh())
+        .collect();
+    let mean = raw.iter().sum::<f64>() / (m_dim as f64);
+    let var = raw
+        .iter()
+        .map(|r| {
+            let d = r - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (m_dim as f64);
+    let std = (var + 1e-5f64).sqrt();
+    let normed: Vec<f32> = raw
+        .iter()
+        .map(|r| ((r - mean) / std).tanh() as f32)
+        .collect();
+    let final_v: Vec<f32> = v.iter().map(|&val| val as f32).collect();
+    (normed, final_v)
+}
+
+/// Layer-0 ALU: 5x5x4 patch + delta + kinematic scalar spiking LIF forward pass.
+#[pyfunction]
+#[pyo3(signature = (patch_ch, delta_patch, scalars, syn_patch, syn_delta, syn_kin, syn_bias, init_v=None, decay=0.65, num_steps=4, threshold=0.85))]
+#[allow(clippy::too_many_arguments)]
+pub fn snn_patch_forward_simd(
+    patch_ch: Vec<u8>,
+    delta_patch: Vec<f32>,
+    scalars: Vec<f32>,
+    syn_patch: Vec<f32>,
+    syn_delta: Vec<f32>,
+    syn_kin: Vec<f32>,
+    syn_bias: Vec<f32>,
+    init_v: Option<Vec<f32>>,
+    decay: f32,
+    num_steps: usize,
+    threshold: f32,
+) -> PyResult<(Vec<f32>, Vec<f32>)> {
+    let m_dim = syn_bias.len();
+    if m_dim == 0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "syn_bias must not be empty",
+        ));
+    }
+    if patch_ch.len() != 25 || delta_patch.len() != 25 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "patch_ch and delta_patch must have length 25 (5x5)",
+        ));
+    }
+    if syn_patch.len() != m_dim * 100 || syn_delta.len() != m_dim * 25 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "syn_patch/syn_delta size mismatch with syn_bias",
+        ));
+    }
+    let s_dim = scalars.len();
+    if syn_kin.len() != m_dim * s_dim {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "syn_kin length must equal len(syn_bias) * len(scalars)",
+        ));
+    }
+    if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required",
+        ));
+    }
+    if let Some(ref iv) = init_v {
+        if iv.len() != m_dim {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "init_v length must match len(syn_bias)",
+            ));
+        }
+    }
+    for &ch in &patch_ch {
+        if ch >= 4 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "patch_ch channel index must be < 4",
+            ));
+        }
+    }
+
+    let mut currents = vec![0.0f64; m_dim];
+    for m in 0..m_dim {
+        let mut acc = syn_bias[m] as f64;
+        let sp_base = m * 100;
+        let sd_base = m * 25;
+        let sk_base = m * s_dim;
+        for idx25 in 0..25 {
+            let ch = patch_ch[idx25] as usize;
+            acc += syn_patch[sp_base + idx25 * 4 + ch] as f64;
+            let d_val = delta_patch[idx25] as f64;
+            if d_val != 0.0 {
+                acc += (syn_delta[sd_base + idx25] as f64) * d_val;
+            }
+        }
+        for idx in 0..s_dim {
+            acc += (syn_kin[sk_base + idx] as f64) * (scalars[idx] as f64);
+        }
+        currents[m] = acc;
+    }
+
+    Ok(lif_integrate_and_normalize(
+        &currents,
+        init_v.as_deref(),
+        decay,
+        num_steps,
+        threshold,
+    ))
+}
+
+/// Layer-0 ALU: General continuous vector spiking LIF encoder with persistent traces.
+#[pyfunction]
+#[pyo3(signature = (features, weights, bias, init_v=None, decay=0.65, num_steps=4, threshold=0.85))]
+pub fn snn_continuous_encode_simd(
+    features: Vec<f32>,
+    weights: Vec<f32>,
+    bias: Vec<f32>,
+    init_v: Option<Vec<f32>>,
+    decay: f32,
+    num_steps: usize,
+    threshold: f32,
+) -> PyResult<(Vec<f32>, Vec<f32>)> {
+    let m_dim = bias.len();
+    let d_dim = features.len();
+    if m_dim == 0 || d_dim == 0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "features and bias must not be empty",
+        ));
+    }
+    if weights.len() != m_dim * d_dim {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "weights length must equal len(bias) * len(features)",
+        ));
+    }
+    if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required",
+        ));
+    }
+    if let Some(ref iv) = init_v {
+        if iv.len() != m_dim {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "init_v length must match len(bias)",
+            ));
+        }
+    }
+
+    let mut currents = vec![0.0f64; m_dim];
+    for m in 0..m_dim {
+        let mut acc = bias[m] as f64;
+        let w_base = m * d_dim;
+        for d in 0..d_dim {
+            acc += (weights[w_base + d] as f64) * (features[d] as f64);
+        }
+        currents[m] = acc;
+    }
+
+    Ok(lif_integrate_and_normalize(
+        &currents,
+        init_v.as_deref(),
+        decay,
+        num_steps,
+        threshold,
+    ))
+}
+
+/// Layer-0 ALU: Exponential continuous-time spiking eligibility trace decay & update.
+#[pyfunction]
+#[pyo3(signature = (traces, dt_sec, tau_sec, fired_indices, spike_gain=1.0, prune_floor=0.05))]
+pub fn snn_eligibility_step_simd(
+    traces: Vec<f32>,
+    dt_sec: f32,
+    tau_sec: f32,
+    fired_indices: Vec<usize>,
+    spike_gain: f32,
+    prune_floor: f32,
+) -> PyResult<Vec<f32>> {
+    if dt_sec < 0.0 || tau_sec <= 0.0 || prune_floor < 0.0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "dt_sec >= 0, tau_sec > 0, and prune_floor >= 0 required",
+        ));
+    }
+    let decay = (-(dt_sec as f64) / (tau_sec as f64)).exp();
+    let mut out: Vec<f32> = traces
+        .into_iter()
+        .map(|val| ((val as f64) * decay) as f32)
+        .collect();
+    for idx in fired_indices {
+        if idx < out.len() {
+            out[idx] = (out[idx] + spike_gain).clamp(0.0, 4.0);
+        }
+    }
+    for val in &mut out {
+        if *val < prune_floor {
+            *val = 0.0;
+        }
+    }
+    Ok(out)
+}
+
+/// Layer-0 ALU: Sparse spiking / soft k-WTA associative retrieval over CSR token bags.
+#[pyfunction]
+#[pyo3(signature = (query_tokens, doc_offsets, doc_tokens, doc_weights, top_k=24, lateral_inhibition=0.2, threshold=0.05))]
+pub fn snn_sparse_wta_topk(
+    query_tokens: Vec<u64>,
+    doc_offsets: Vec<usize>,
+    doc_tokens: Vec<u64>,
+    doc_weights: Vec<f32>,
+    top_k: usize,
+    lateral_inhibition: f32,
+    threshold: f32,
+) -> PyResult<Vec<(usize, f32)>> {
+    if doc_offsets.is_empty() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "doc_offsets must contain at least one boundary element",
+        ));
+    }
+    if doc_tokens.len() != doc_weights.len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "doc_tokens and doc_weights must have equal length",
+        ));
+    }
+    if !(0.0..=1.0).contains(&lateral_inhibition) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "lateral_inhibition must be in [0.0, 1.0]",
+        ));
+    }
+    let mut prev_off = 0usize;
+    for &off in &doc_offsets {
+        if off < prev_off || off > doc_tokens.len() {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "doc_offsets must be non-decreasing and <= len(doc_tokens)",
+            ));
+        }
+        prev_off = off;
+    }
+
+    let n_docs = doc_offsets.len() - 1;
+    if n_docs == 0 || query_tokens.is_empty() || top_k == 0 {
+        return Ok(Vec::new());
+    }
+
+    let q_set: HashSet<u64> = query_tokens.into_iter().collect();
+    let mut raw_scores = vec![0.0f64; n_docs];
+    let mut pos_sum = 0.0f64;
+    let mut pos_count = 0usize;
+
+    for doc_idx in 0..n_docs {
+        let start = doc_offsets[doc_idx];
+        let end = doc_offsets[doc_idx + 1];
+        if start == end {
+            continue;
+        }
+        let mut s = 0.0f64;
+        for j in start..end {
+            if q_set.contains(&doc_tokens[j]) {
+                s += doc_weights[j] as f64;
+            }
+        }
+        if s > 0.0 {
+            let normed = s / (((end - start) as f64) + 1.0).sqrt();
+            raw_scores[doc_idx] = normed;
+            pos_sum += normed;
+            pos_count += 1;
+        }
+    }
+
+    if pos_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mean_pos = pos_sum / (pos_count as f64);
+    let inhib = (lateral_inhibition as f64) * mean_pos;
+    let thresh_f = threshold as f64;
+
+    let mut hits: Vec<(usize, f32)> = raw_scores
+        .into_iter()
+        .enumerate()
+        .filter_map(|(doc_idx, raw)| {
+            if raw <= 0.0 {
+                return None;
+            }
+            let act = (raw - inhib).max(0.0);
+            if act >= thresh_f {
+                Some((doc_idx, act as f32))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    hits.truncate(top_k);
+    Ok(hits)
+}
+
 #[pymodule]
 fn hbllm_compute(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<UniversalEngine>()?;
     m.add_function(wrap_pyfunction!(snn_step_lif_simd, m)?)?;
+    m.add_function(wrap_pyfunction!(snn_patch_forward_simd, m)?)?;
+    m.add_function(wrap_pyfunction!(snn_continuous_encode_simd, m)?)?;
+    m.add_function(wrap_pyfunction!(snn_eligibility_step_simd, m)?)?;
+    m.add_function(wrap_pyfunction!(snn_sparse_wta_topk, m)?)?;
     m.add_function(wrap_pyfunction!(forecast_hazard_density_simd, m)?)?;
     m.add_function(wrap_pyfunction!(causal_attribution_simd, m)?)?;
     m.add_function(wrap_pyfunction!(fast_astar_search, m)?)?;
@@ -1608,5 +1934,66 @@ mod tests {
         let (out_x, out_y) = grid_cell_path_integrate_simd(px, py, wl, 0.0, 1.0);
         assert!((out_x[0] - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         assert!((out_y[0] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_snn_patch_and_continuous_alus() {
+        let patch_ch = vec![1u8; 25];
+        let delta_patch = vec![0.0f32; 25];
+        let scalars = vec![0.5f32, 0.2, 0.1, 0.0, 0.0];
+        let m_dim = 8usize;
+        let syn_patch = vec![0.02f32; m_dim * 100];
+        let syn_delta = vec![0.01f32; m_dim * 25];
+        let syn_kin = vec![0.1f32; m_dim * 5];
+        let syn_bias: Vec<f32> = (0..m_dim).map(|m| 0.05 * (m as f32)).collect();
+        let (normed, v) = snn_patch_forward_simd(
+            patch_ch,
+            delta_patch,
+            scalars,
+            syn_patch,
+            syn_delta,
+            syn_kin,
+            syn_bias,
+            None,
+            0.65,
+            4,
+            0.85,
+        )
+        .unwrap();
+        assert_eq!(normed.len(), m_dim);
+        assert_eq!(v.len(), m_dim);
+
+        let feats = vec![1.0f32, -0.5, 0.25];
+        let weights: Vec<f32> = (0..(4 * 3))
+            .map(|i| 0.15 * ((i % 4) as f32 + 1.0))
+            .collect();
+        let bias = vec![0.1f32, -0.1, 0.2, 0.0];
+        let (cnorm, cv) =
+            snn_continuous_encode_simd(feats, weights, bias, None, 0.65, 4, 0.85).unwrap();
+        assert_eq!(cnorm.len(), 4);
+        assert_eq!(cv.len(), 4);
+    }
+
+    #[test]
+    fn test_snn_eligibility_and_sparse_wta_alus() {
+        let out = snn_eligibility_step_simd(vec![1.0, 0.04], 1.0, 2.0, vec![1], 0.8, 0.05).unwrap();
+        assert!((out[0] - (-0.5f64).exp() as f32).abs() < 1e-5);
+        assert!(out[1] > 0.7);
+
+        let pruned = snn_eligibility_step_simd(vec![0.05], 5.0, 1.0, vec![], 1.0, 0.05).unwrap();
+        assert_eq!(pruned[0], 0.0);
+
+        let hits = snn_sparse_wta_topk(
+            vec![10, 20],
+            vec![0, 2, 4],
+            vec![10, 20, 30, 40],
+            vec![1.0, 1.0, 1.0, 1.0],
+            2,
+            0.2,
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 0);
     }
 }
