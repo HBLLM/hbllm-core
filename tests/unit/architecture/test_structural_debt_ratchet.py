@@ -24,10 +24,7 @@ MAX_HBLLM_BROAD_SILENT_EXCEPT = 46
 MAX_SQLITE_CONNECT_CALLS = 22
 MAX_SQLITE_CONNECT_FILES = 8
 MAX_NEW_MODULE_LINES = 2600
-MAX_OVERSIZED_MODULE_LINES: dict[str, int] = {
-    "hbllm/drivers/cognitive_blackbox.py": 3770,
-    "hbllm/hcir/sexpr.py": 3580,
-}
+MAX_OVERSIZED_MODULE_LINES: dict[str, int] = {}
 
 
 def _iter_python_files(base: Path) -> list[Path]:

@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from hbllm.serving.prompt_context import ChatContext
 
 from fastapi import (
-    Depends,
     FastAPI,
     HTTPException,
     Request,
@@ -318,438 +317,18 @@ async def lifespan(app: FastAPI) -> Any:
         _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
 
     try:
-        await _boot_brain(app=app, model_size=model_size)
-        logger.info("Pure-HCIR serving pipeline active")
+        bus_type = os.getenv("HBLLM_BUS_BACKEND", "inprocess").strip().lower() or "inprocess"
+        redis_url = os.getenv("HBLLM_REDIS_URL", "").strip() or None
+        await _boot_brain(app=app, model_size=model_size, bus_type=bus_type, redis_url=redis_url)
+        logger.info("Pure-HCIR serving pipeline active (bus=%s)", bus_type)
     except (ImportError, RuntimeError, ConnectionError, OSError) as e:
         logger.error("Full pipeline boot degraded: %s — running stateless Pure-HCIR fallback.", e)
         _state["brain_degraded"] = True
         _state["mode"] = "hcir"
 
-    # ── Cloud features (SaaS layer) — graceful fallback for OSS mode ──
-    try:
-        from fastapi.staticfiles import StaticFiles
-        from hbllm_cloud.admin_api import create_admin_router  # type: ignore[import-not-found]
-        from hbllm_cloud.dashboard.routes import (  # type: ignore[import-not-found]
-            create_dashboard_router,
-        )
-        from hbllm_cloud.tenant_manager import TenantManager  # type: ignore[import-not-found]
+    from hbllm.serving.optional_routers import register_optional_routers
 
-        from hbllm.hcir.kernel.governance.policies.policy_engine import PolicyEngine
-        from hbllm.serving.security import ApiKeyManager
-
-        tm = TenantManager(db_path="data/tenants.db")
-        pe = PolicyEngine()
-        pe.load_from_yaml("config/policies.yaml")
-        akm = ApiKeyManager()
-        akm.load_from_env()
-
-        _state["tenant_manager"] = tm
-        _state["policy_engine"] = pe
-        _state["api_key_manager"] = akm
-
-        # REST API
-        admin_router = create_admin_router(tm, pe, akm)
-        app.include_router(admin_router, prefix="/v1/admin")
-
-        # Dashboard UI
-        dashboard_router = create_dashboard_router(tm, pe, akm)
-        app.include_router(dashboard_router, prefix="/admin")
-
-        # Static files
-        from pathlib import Path
-
-        import hbllm_cloud.dashboard as _dash_pkg  # type: ignore[import-not-found]
-
-        static_dir = Path(_dash_pkg.__file__).parent / "static"
-        if static_dir.exists():
-            app.mount("/admin/static", StaticFiles(directory=str(static_dir)), name="admin-static")
-
-        # Auth middleware (protects /admin/* except /admin/login and /admin/static)
-        from hbllm_cloud.dashboard.auth import (  # type: ignore[import-not-found]
-            DashboardAuthMiddleware,
-        )
-
-        app.add_middleware(DashboardAuthMiddleware)
-
-        # API security middleware (protects /v1/* with API key auth + rate limiting)
-        from hbllm_cloud.api_middleware import (  # type: ignore[import-not-found]
-            ApiSecurityMiddleware,
-        )
-
-        from hbllm.serving.security import SecurityRateLimiter
-
-        rate_limiter = SecurityRateLimiter(requests_per_minute=60.0, burst_size=10.0)
-        _state["rate_limiter"] = rate_limiter
-        app.add_middleware(
-            ApiSecurityMiddleware,
-            api_key_manager=akm,
-            rate_limiter=rate_limiter,
-            usage_tracker=_state.get("usage_tracker"),
-            billing=_state.get("billing"),
-        )
-
-        logger.info("☁️  Cloud features enabled (admin API, dashboard, auth, rate limiting)")
-    except ImportError:
-        logger.info("🔓 Running in open-source mode (no cloud features)")
-
-    # ── Knowledge Base + Usage + Billing ──
-    try:
-        from hbllm_cloud.billing import BillingManager  # type: ignore[import-not-found]
-        from hbllm_cloud.knowledge.api import (  # type: ignore[import-not-found]
-            create_knowledge_router,
-        )
-        from hbllm_cloud.knowledge.embeddings import (  # type: ignore[import-not-found]
-            EmbeddingsService,
-        )
-        from hbllm_cloud.knowledge.processor import (  # type: ignore[import-not-found]
-            DocumentProcessor,
-        )
-        from hbllm_cloud.knowledge.vector_store import VectorStore  # type: ignore[import-not-found]
-        from hbllm_cloud.usage import UsageTracker  # type: ignore[import-not-found]
-
-        embeddings_svc = EmbeddingsService(provider=os.getenv("HBLLM_EMBEDDING_PROVIDER", "openai"))
-        vector_store = VectorStore(db_path="data/vectors.db")
-        processor = DocumentProcessor()
-        usage_tracker = UsageTracker(db_path="data/usage.db")
-        billing = BillingManager()
-
-        _state["embeddings"] = embeddings_svc
-        _state["vector_store"] = vector_store
-        _state["processor"] = processor
-        _state["usage_tracker"] = usage_tracker
-        _state["billing"] = billing
-
-        # Knowledge Base API
-        kb_router = create_knowledge_router(vector_store, embeddings_svc, processor, usage_tracker)
-        app.include_router(kb_router)
-
-        # Usage & Billing endpoints
-        @app.get("/v1/usage")
-        async def get_usage(
-            days: int = 30, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            return usage_tracker.get_tenant_usage(tenant_id, days)
-
-        @app.get("/v1/usage/daily")
-        async def get_daily_usage(
-            days: int = 30, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            return {"daily": usage_tracker.get_daily_usage(tenant_id, days)}
-
-        @app.get("/v1/billing/plans")
-        async def list_plans() -> Any:
-            return {"plans": billing.list_plans()}
-
-        @app.get("/v1/billing")
-        async def get_billing(
-            days: int = 30, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            usage = usage_tracker.get_tenant_usage(tenant_id, days)
-            cost = usage_tracker.estimate_cost(tenant_id, days)
-            return {"usage": usage, "cost": cost}
-
-        logger.info("📊 Knowledge base, usage tracking, and billing enabled")
-    except ImportError as e:
-        logger.info("Knowledge/billing modules not available: %s", e)
-
-    # ── Tenant Portal (self-service UI) ──
-    try:
-        from fastapi.staticfiles import StaticFiles as SF2
-        from hbllm_cloud.portal.routes import create_portal_router  # type: ignore[import-not-found]
-
-        portal_router = create_portal_router(
-            tenant_manager=_state.get("tenant_manager"),
-            api_key_manager=_state.get("api_key_manager"),
-            vector_store=_state.get("vector_store"),
-            usage_tracker=_state.get("usage_tracker"),
-            billing=_state.get("billing"),
-            embeddings_service=_state.get("embeddings"),
-            processor=_state.get("processor"),
-        )
-        app.include_router(portal_router, prefix="/portal")
-
-        import hbllm_cloud.portal as _portal_pkg  # type: ignore[import-not-found]
-
-        portal_static = Path(_portal_pkg.__file__).parent / "static"
-        if portal_static.exists():
-            app.mount("/portal/static", SF2(directory=str(portal_static)), name="portal-static")
-
-        logger.info("🌐 Tenant portal enabled at /portal/")
-    except ImportError as e:
-        logger.info("Tenant portal not available: %s", e)
-
-    # ── High-Value Platform Features ──
-    try:
-        from hbllm_cloud.agents import AgentRegistry  # type: ignore[import-not-found]
-        from hbllm_cloud.extraction import DataExtractor  # type: ignore[import-not-found]
-        from hbllm_cloud.multilang import MultiLanguageService  # type: ignore[import-not-found]
-        from hbllm_cloud.workflows import WorkflowEngine  # type: ignore[import-not-found]
-
-        provider = _state.get("provider")
-        workflow_engine = WorkflowEngine(provider=provider)
-        extractor = DataExtractor(provider=provider)
-        agent_registry = AgentRegistry()
-        multilang = MultiLanguageService(provider=provider)
-
-        _state["workflow_engine"] = workflow_engine
-        _state["extractor"] = extractor
-        _state["agent_registry"] = agent_registry
-        _state["multilang"] = multilang
-
-        # ── Workflow Endpoints ──
-        @app.get("/v1/workflows/templates")
-        async def list_workflow_templates() -> Any:
-            return {"templates": workflow_engine.list_templates()}
-
-        @app.post("/v1/workflows/run")
-        async def run_workflow(request: Request) -> Any:
-            body = await request.json()
-            result = await workflow_engine.run(
-                template_id=body.get("template_id"),
-                steps=body.get("steps"),
-                variables=body.get("variables", {}),
-            )
-            return {
-                "workflow_id": result.workflow_id,
-                "steps_completed": result.steps_completed,
-                "outputs": result.outputs,
-                "tokens_used": result.tokens_used,
-                "duration_ms": result.duration_ms,
-            }
-
-        # ── Data Extraction Endpoints ──
-        @app.get("/v1/extract/schemas")
-        async def list_extraction_schemas() -> Any:
-            return {"schemas": extractor.list_schemas()}
-
-        @app.post("/v1/extract")
-        async def extract_data(
-            request: Request, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            body = await request.json()
-            result = await extractor.extract(
-                text=body["text"],
-                schema_id=body.get("schema_id"),
-                schema=body.get("schema"),
-                tenant_id=tenant_id,
-            )
-            return {
-                "schema_id": result.schema_id,
-                "data": result.data,
-                "confidence": result.confidence,
-                "tokens_used": result.tokens_used,
-            }
-
-        @app.post("/v1/classify")
-        async def classify_text(request: Request) -> Any:
-            body = await request.json()
-            return await extractor.classify(
-                text=body["text"],
-                categories=body["categories"],
-                multi_label=body.get("multi_label", False),
-            )
-
-        # ── Agent Endpoints ──
-        @app.post("/v1/agents")
-        async def create_agent(
-            request: Request, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            body = await request.json()
-            agent = agent_registry.create_agent(
-                tenant_id=tenant_id,
-                name=body["name"],
-                system_prompt=body["system_prompt"],
-                tools=body.get("tools", []),
-            )
-            return {"agent_id": agent.agent_id, "name": agent.name}
-
-        @app.get("/v1/agents")
-        async def list_agents(tenant_id: str = Depends(require_authenticated_tenant)) -> Any:
-            agents = agent_registry.list_agents(tenant_id)
-            return {"agents": [{"agent_id": a.agent_id, "name": a.name} for a in agents]}
-
-        @app.get("/v1/agents/tools")
-        async def list_agent_tools(
-            tenant_id: str = Depends(require_authenticated_tenant),
-        ) -> Any:
-            return {"tools": agent_registry.list_tools(tenant_id)}
-
-        @app.post("/v1/agents/{agent_id}/run")
-        async def run_agent(
-            agent_id: str,
-            request: Request,
-            tenant_id: str = Depends(require_authenticated_tenant),
-        ) -> Any:
-            body = await request.json()
-            context = {
-                "vector_store": _state.get("vector_store"),
-                "embeddings": _state.get("embeddings"),
-                "tenant_id": tenant_id,
-            }
-            result = await agent_registry.run_agent(
-                agent_id=agent_id,
-                user_message=body["message"],
-                provider=provider,
-                context=context,
-            )
-            return {
-                "response": result.response,
-                "tool_calls": result.tool_calls,
-                "iterations": result.iterations,
-                "tokens_used": result.tokens_used,
-            }
-
-        @app.post("/v1/agents/tools")
-        async def register_tool(
-            request: Request, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            body = await request.json()
-            tool = agent_registry.register_webhook_tool(
-                tenant_id=tenant_id,
-                name=body["name"],
-                description=body["description"],
-                webhook_url=body["webhook_url"],
-                parameters=body.get("parameters"),
-            )
-            return {"name": tool.name, "registered": True}
-
-        # ── Multi-language Endpoints ──
-        @app.post("/v1/detect-language")
-        async def detect_language(request: Request) -> Any:
-            body = await request.json()
-            lang = await multilang.detect_language(body["text"])
-            return {"language": lang, "name": multilang.SUPPORTED_LANGUAGES.get(lang, lang)}
-
-        @app.post("/v1/translate")
-        async def translate_text(request: Request) -> Any:
-            body = await request.json()
-            result = await multilang.translate(
-                text=body["text"],
-                target_lang=body["target_lang"],
-                source_lang=body.get("source_lang"),
-            )
-            return {
-                "translated": result.translated,
-                "source_lang": result.source_lang,
-                "target_lang": result.target_lang,
-                "tokens_used": result.tokens_used,
-            }
-
-        @app.get("/v1/languages")
-        async def list_languages() -> Any:
-            return {"languages": multilang.list_languages()}
-
-        # ── Embeddable Widget ──
-        import hbllm_cloud.widget as _widget_pkg  # type: ignore[import-not-found]
-        from fastapi.responses import FileResponse
-
-        widget_path = Path(_widget_pkg.__file__).parent / "hbllm-widget.js"
-
-        @app.get("/widget/hbllm-widget.js")
-        async def serve_widget() -> Any:
-            return FileResponse(
-                str(widget_path),
-                media_type="application/javascript",
-                headers={
-                    "Cache-Control": "public, max-age=3600",
-                    "Access-Control-Allow-Origin": "*",
-                },
-            )
-
-        logger.info(
-            "🚀 Platform features enabled (workflows, extraction, agents, multilang, widget)"
-        )
-    except ImportError as e:
-        logger.info("Platform features not available: %s", e)
-
-    # ── AGI Differentiators: Multi-Perspective Analysis + XAI ──
-    try:
-        from hbllm_cloud.multi_perspective import (  # type: ignore[import-not-found]
-            MultiPerspectiveAnalyzer,
-        )
-        from hbllm_cloud.xai import ExplainabilityEngine  # type: ignore[import-not-found]
-
-        provider = _state.get("provider")
-        mpa = MultiPerspectiveAnalyzer(provider=provider)
-        xai = ExplainabilityEngine(db_path="data/xai.db")
-
-        _state["multi_perspective"] = mpa
-        _state["xai"] = xai
-
-        # ── Multi-Perspective Analysis ──
-        @app.get("/v1/analyze/lenses")
-        async def list_lenses() -> Any:
-            return {"lenses": mpa.list_lenses()}
-
-        @app.post("/v1/analyze")
-        async def multi_perspective_analyze(
-            request: Request, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            body = await request.json()
-            result = await mpa.analyze(
-                query=body["query"],
-                lenses=body.get("lenses"),
-                context=body.get("context", ""),
-                tenant_id=tenant_id,
-            )
-            return {
-                "request_id": result.request_id,
-                "synthesis": result.synthesis,
-                "consensus_confidence": result.consensus_confidence,
-                "perspectives": [
-                    {
-                        "lens": p.lens_id,
-                        "name": p.lens_name,
-                        "icon": p.icon,
-                        "node_analog": p.node_analog,
-                        "analysis": p.analysis,
-                        "confidence": p.confidence,
-                        "processing_time_ms": p.processing_time_ms,
-                    }
-                    for p in result.perspectives
-                ],
-                "lenses_used": result.lenses_used,
-                "total_tokens": result.total_tokens,
-                "total_duration_ms": result.total_duration_ms,
-            }
-
-        @app.post("/v1/analyze/quick")
-        async def quick_analyze(request: Request) -> Any:
-            body = await request.json()
-            return await mpa.quick_analyze(
-                query=body["query"],
-                context=body.get("context", ""),
-            )
-
-        # ── Explainable AI (XAI) ──
-        @app.get("/v1/xai/traces")
-        async def get_traces(
-            limit: int = 50, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            return {"traces": xai.get_tenant_traces(tenant_id, limit)}
-
-        @app.get("/v1/xai/trace/{trace_id}")
-        async def get_trace(trace_id: str) -> Any:
-            trace = xai.get_trace(trace_id)
-            if not trace:
-                raise HTTPException(status_code=404, detail="Trace not found")
-            return trace
-
-        @app.get("/v1/xai/audit")
-        async def get_audit_log(
-            limit: int = 100, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            return {"audit_log": xai.get_audit_log(tenant_id, limit)}
-
-        @app.get("/v1/xai/compliance")
-        async def compliance_report(
-            days: int = 30, tenant_id: str = Depends(require_authenticated_tenant)
-        ) -> Any:
-            return xai.get_compliance_report(tenant_id, days)
-
-        logger.info("🧠 AGI features enabled (multi-perspective analysis, explainable AI)")
-    except ImportError as e:
-        logger.info("AGI features not available: %s", e)
+    register_optional_routers(app, _state)
 
     yield
 
@@ -1323,43 +902,56 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
         # Signal the SSE stream to end with an interruption marker
         await token_queue.put("__INTERRUPTED__")
 
-    await bus.subscribe("sensory.output.fragment", fragment_handler)
-    await bus.subscribe("sensory.output", output_handler)
-    await bus.subscribe("sensory.output.interrupted", interrupt_handler)
+    stream_subs = [
+        await bus.subscribe("sensory.output.fragment", fragment_handler),
+        await bus.subscribe("sensory.output", output_handler),
+        await bus.subscribe("sensory.output.interrupted", interrupt_handler),
+    ]
 
-    # Store user message in memory
-    memory_msg = Message(
-        type=MessageType.EVENT,
-        source_node_id="api_server",
-        tenant_id=request.tenant_id,
-        user_id=request.user_id,
-        device_id=request.device_id,
-        session_id=request.session_id,
-        topic="memory.store",
-        payload={
-            "session_id": request.session_id,
-            "tenant_id": request.tenant_id,
-            "user_id": request.user_id,
-            "device_id": request.device_id,
-            "role": "user",
-            "content": request.text,
-        },
-    )
-    await bus.publish("memory.store", memory_msg)
+    async def _cleanup_stream_subs() -> None:
+        for sub in stream_subs:
+            try:
+                await bus.unsubscribe(sub)
+            except Exception as exc:
+                logger.debug("chat_stream unsubscribe ignored: %s", exc)
 
-    # Send to router
-    query_msg = Message(
-        type=MessageType.QUERY,
-        source_node_id="api_server",
-        tenant_id=request.tenant_id,
-        user_id=request.user_id,
-        device_id=request.device_id,
-        session_id=request.session_id,
-        topic="router.query",
-        payload=QueryPayload(text=request.text).model_dump(),
-        correlation_id=correlation_id,
-    )
-    await bus.publish("router.query", query_msg)
+    try:
+        # Store user message in memory
+        memory_msg = Message(
+            type=MessageType.EVENT,
+            source_node_id="api_server",
+            tenant_id=request.tenant_id,
+            user_id=request.user_id,
+            device_id=request.device_id,
+            session_id=request.session_id,
+            topic="memory.store",
+            payload={
+                "session_id": request.session_id,
+                "tenant_id": request.tenant_id,
+                "user_id": request.user_id,
+                "device_id": request.device_id,
+                "role": "user",
+                "content": request.text,
+            },
+        )
+        await bus.publish("memory.store", memory_msg)
+
+        # Send to router
+        query_msg = Message(
+            type=MessageType.QUERY,
+            source_node_id="api_server",
+            tenant_id=request.tenant_id,
+            user_id=request.user_id,
+            device_id=request.device_id,
+            session_id=request.session_id,
+            topic="router.query",
+            payload=QueryPayload(text=request.text).model_dump(),
+            correlation_id=correlation_id,
+        )
+        await bus.publish("router.query", query_msg)
+    except Exception:
+        await _cleanup_stream_subs()
+        raise
 
     from hbllm.serving.prompt_context import ServingConfig
 
@@ -1387,6 +979,8 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
                     yield f"data: {_json.dumps({'token': chunk, 'done': False})}\n\n"
         except asyncio.CancelledError:
             pass
+        finally:
+            await _cleanup_stream_subs()
 
     return StreamingResponse(
         event_generator(),
@@ -1463,9 +1057,9 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
         if hcir_hit is not None:
             hcir_text, _ = hcir_hit
             logger.info(
-                "HCIR autonomy: success for tenant=%s input=%s",
+                "HCIR autonomy: success for tenant=%s input_chars=%d",
                 tenant_id,
-                last_user_msg[:80],
+                len(last_user_msg),
             )
             if not request.stream:
                 from fastapi.responses import JSONResponse
@@ -1588,7 +1182,13 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 await token_queue.put(text)
                 await token_queue.put(None)  # Signal completion
 
-        await bus.subscribe("sensory.output", stream_handler)
+        sub = await bus.subscribe("sensory.output", stream_handler)
+
+        async def _cleanup_completion_sub() -> None:
+            try:
+                await bus.unsubscribe(sub)
+            except Exception as exc:
+                logger.debug("chat_completions unsubscribe ignored: %s", exc)
 
         query_msg = Message(
             type=MessageType.QUERY,
@@ -1599,7 +1199,11 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
             payload=QueryPayload(text=text_prompt).model_dump(),
             correlation_id=correlation_id,
         )
-        await bus.publish("router.query", query_msg)
+        try:
+            await bus.publish("router.query", query_msg)
+        except Exception:
+            await _cleanup_completion_sub()
+            raise
 
         async def event_generator() -> Any:
             import json as _json
@@ -1628,6 +1232,8 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
 
             except asyncio.CancelledError:
                 pass
+            finally:
+                await _cleanup_completion_sub()
 
         return StreamingResponse(
             event_generator(),
@@ -1709,6 +1315,15 @@ async def chat_websocket(ws: WebSocket) -> None:
     await ws.accept()
     import json as _json
 
+    ws_sub_bus: Any = None
+    ws_sub: Any = None
+    pending_futures: dict[str, asyncio.Future[Message]] = {}
+
+    async def ws_output_handler(msg: Message) -> None:
+        fut = pending_futures.get(msg.correlation_id or "")
+        if fut is not None and not fut.done():
+            fut.set_result(msg)
+
     try:
         async with TenantContext(tenant_id, user_id=user_id, device_id=device_id):
             while True:
@@ -1752,55 +1367,59 @@ async def chat_websocket(ws: WebSocket) -> None:
                     await ws.close(code=1011)
                     return
 
+                if ws_sub is None or ws_sub_bus is not bus:
+                    if ws_sub_bus is not None and ws_sub is not None:
+                        try:
+                            await ws_sub_bus.unsubscribe(ws_sub)
+                        except Exception as exc:
+                            logger.debug("WebSocket old-bus unsubscribe ignored: %s", exc)
+                    ws_sub = await bus.subscribe("sensory.output", ws_output_handler)
+                    ws_sub_bus = bus
+
                 response_future: asyncio.Future[Message] = asyncio.get_event_loop().create_future()
-
-                async def output_handler(msg: Message) -> None:
-                    if msg.correlation_id == correlation_id and not response_future.done():
-                        response_future.set_result(msg)
-
-                await bus.subscribe("sensory.output", output_handler)
-
-                # Store user message
-                memory_msg = Message(
-                    type=MessageType.EVENT,
-                    source_node_id="api_server",
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    device_id=device_id,
-                    session_id=session_id,
-                    topic="memory.store",
-                    payload={
-                        "session_id": session_id,
-                        "tenant_id": tenant_id,
-                        "role": "user",
-                        "content": text,
-                        "user_id": user_id,
-                        "device_id": device_id,
-                    },
-                )
-                await bus.publish("memory.store", memory_msg)
-
-                # Route the query
-                query_msg = Message(
-                    type=MessageType.QUERY,
-                    source_node_id="api_server",
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    device_id=device_id,
-                    session_id=session_id,
-                    topic="router.query",
-                    payload=QueryPayload(text=text).model_dump(),
-                    correlation_id=correlation_id,
-                )
-                await bus.publish("router.query", query_msg)
-
-                from hbllm.serving.prompt_context import ServingConfig
-
-                config = _state.get("config") or ServingConfig()
-                api_timeout = config.api_timeout
+                pending_futures[correlation_id] = response_future
 
                 # Wait for response and stream it
                 try:
+                    # Store user message
+                    memory_msg = Message(
+                        type=MessageType.EVENT,
+                        source_node_id="api_server",
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        device_id=device_id,
+                        session_id=session_id,
+                        topic="memory.store",
+                        payload={
+                            "session_id": session_id,
+                            "tenant_id": tenant_id,
+                            "role": "user",
+                            "content": text,
+                            "user_id": user_id,
+                            "device_id": device_id,
+                        },
+                    )
+                    await bus.publish("memory.store", memory_msg)
+
+                    # Route the query
+                    query_msg = Message(
+                        type=MessageType.QUERY,
+                        source_node_id="api_server",
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        device_id=device_id,
+                        session_id=session_id,
+                        topic="router.query",
+                        payload=QueryPayload(text=text).model_dump(),
+                        correlation_id=correlation_id,
+                    )
+                    await bus.publish("router.query", query_msg)
+
+                    from hbllm.serving.prompt_context import ServingConfig
+
+                    config = _state.get("config") or ServingConfig()
+                    api_timeout = config.api_timeout
+
                     result_msg = await asyncio.wait_for(response_future, timeout=api_timeout)
                     response_text = result_msg.payload.get("text", "")
 
@@ -1840,6 +1459,8 @@ async def chat_websocket(ws: WebSocket) -> None:
 
                 except (TimeoutError, asyncio.TimeoutError):
                     await ws.send_json({"token": "", "done": True, "error": "timeout"})
+                finally:
+                    pending_futures.pop(correlation_id, None)
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected")
@@ -1852,6 +1473,13 @@ async def chat_websocket(ws: WebSocket) -> None:
                 "[Api] ─── CLI Entry Point ──────────────────────────────────────────────────────────: %s",
                 e,
             )
+    finally:
+        pending_futures.clear()
+        if ws_sub_bus is not None and ws_sub is not None:
+            try:
+                await ws_sub_bus.unsubscribe(ws_sub)
+            except Exception as exc:
+                logger.debug("WebSocket unsubscribe ignored: %s", exc)
 
 
 app.include_router(audio_router)
