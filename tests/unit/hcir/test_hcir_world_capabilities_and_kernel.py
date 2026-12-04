@@ -77,3 +77,24 @@ async def test_world_kernel_governed_capability_execution():
     out = await executor.execute({"action_intent": "throttle_down"})
     assert out["status"] == "simulated"
     assert "throttle_down" in out["claim"]
+
+
+def test_world_kernel_unifies_predictive_reality_with_transition_kb() -> None:
+    """Verify WorldKernel surfaces TransitionKB causal rules and empirical beliefs in predict()."""
+    from hbllm.hcir.world.causal.transition_kb import TransitionOutcome
+
+    ws = HCIRWorkspaceState()
+    kernel = WorldKernel(ws)
+    kernel.transition_kb.record_causal_rule(
+        trigger_key="open_valve",
+        effect_signature="pressure_drops",
+        confidence=0.94,
+    )
+    for _ in range(3):
+        kernel.transition_kb.record_outcome("open_valve", TransitionOutcome.TRAVERSED)
+
+    pred_node = kernel.predict(ActionNode(intent="open_valve"))
+    pred_state = pred_node.properties["predicted_state"]
+    assert pred_state["predicted_effects"] == ["pressure_drops"]
+    assert pred_state["traversability_posterior"] > 0.5
+    assert pred_node.uncertainty.confidence > 0.85

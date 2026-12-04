@@ -163,3 +163,33 @@ def test_fuzzy_and_transition_kb_weighted_cut_set_prefers_unlockable_gate() -> N
     )
     assert min_cut.max_flow < 20.0
     assert (5, 3) in min_cut.critical_cut_cells
+
+
+def test_rust_and_python_betti_invariants_parity(monkeypatch) -> None:
+    """Verify Rust compute_betti_invariants matches pure-Python topology invariants."""
+    import hbllm.hcir.topological_cut_set as tcs
+
+    # 5x5 loop + dead-end spur at (4, 2)
+    cells = {
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 0),
+        (1, 2),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (3, 2),
+        (4, 2),
+    }
+    rust_betti = TopologicalCutSetAnalyzer.compute_betti_invariants((5, 5), cells)
+    monkeypatch.setattr(tcs, "_rust_sim", None)
+    py_betti = TopologicalCutSetAnalyzer.compute_betti_invariants((5, 5), cells)
+
+    assert rust_betti.betti_0 == py_betti.betti_0 == 1
+    assert rust_betti.betti_1 == py_betti.betti_1 == 1
+    assert rust_betti.euler_characteristic == py_betti.euler_characteristic == 0
+    assert rust_betti.bottlenecks == py_betti.bottlenecks
+    assert sorted(sorted(c) for c in rust_betti.cavities) == sorted(
+        sorted(c) for c in py_betti.cavities
+    )

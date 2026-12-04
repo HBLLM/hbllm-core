@@ -141,9 +141,7 @@ def execute_planning_capability(
     elif cap_name == "planning.expand":
         primary_goal_data = params.get("primary_goal") or params.get("goal")
         avatar_pos = params.get("avatar_pos") or (0, 0)
-        blocked_nodes = set(
-            tuple(p) for p in params.get("blocked_nodes", params.get("barrier_cells", []))
-        )
+        blocked_nodes = {tuple(p) for p in params.get("blocked_nodes", [])}
         grid_shape = tuple(params.get("grid_shape", (10, 10)))
         candidate_subgoals = params.get("candidate_subgoals")
 

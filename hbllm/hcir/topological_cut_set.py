@@ -492,6 +492,30 @@ class TopologicalCutSetAnalyzer:
                 bottlenecks=set(),
             )
 
+        H, W = int(grid_shape[0]), int(grid_shape[1])
+        if (
+            _rust_sim is not None
+            and H > 0
+            and W > 0
+            and all(0 <= r < H and 0 <= c < W for r, c in traversable_cells)
+        ):
+            try:
+                trav_flat = [False] * (H * W)
+                for rr, cc in traversable_cells:
+                    trav_flat[rr * W + cc] = True
+                b0_r, b1_r, chi_r, cavs_r, bn_r = _rust_sim.compute_betti_invariants(
+                    H, W, trav_flat
+                )
+                return BettiInvariants(
+                    betti_0=int(b0_r),
+                    betti_1=int(b1_r),
+                    euler_characteristic=int(chi_r),
+                    cavities=[{(int(r), int(c)) for r, c in cav} for cav in cavs_r],
+                    bottlenecks={(int(r), int(c)) for r, c in bn_r},
+                )
+            except Exception as exc:
+                logger.debug("Rust compute_betti_invariants fallback: %s", exc)
+
         # Build adjacency graph
         adj: dict[tuple[int, int], list[tuple[int, int]]] = {cell: [] for cell in traversable_cells}
         edge_count = 0

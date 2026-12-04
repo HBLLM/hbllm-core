@@ -180,6 +180,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._affordance_map = CoreSpatialAffordanceMap()
         self._recent_causal_trigger: tuple[int, int] | None = None
         self._causal_step_counter: int = 0
+        self._recalibration_probes: int = 0
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
         """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
@@ -205,7 +206,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             return max(0.85, belief.dirichlet_posterior().p_lethal if belief is not None else 0.85)
         belief = self.transition_kb.get_belief(feat, scope="feature")
         if belief is None:
-            return 0.95 if feat in self._fatal_features else 0.0
+            return 0.95 if feat in self._fatal_features else (0.05 / 1.1)
         return belief.dirichlet_posterior().p_lethal
 
     def feature_goal_prob(self, feat: int) -> float:
@@ -2119,6 +2120,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._current_episode_fatal_features.clear()
         self._recent_causal_trigger = None
         self._causal_step_counter = 0
+        self._recalibration_probes = 0
         self._affordance_map.reset_episode()
         if retain_knowledge and not is_same_context:
             self.transition_graph.clear()

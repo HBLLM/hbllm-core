@@ -114,8 +114,14 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "search_geodesic_reach",
         "analyze_weighted_cut_set",
         "compute_weighted_min_cut",
+        "compute_betti_invariants",
     ):
         assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_betti_invariants(0, 0, [])
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_betti_invariants(2, 2, [True, False])
 
     with pytest.raises(ValueError):
         hbllm_simulation_engine.analyze_weighted_cut_set(0, 0, 0, 0, 0, 0, [], [], [], 1.5)

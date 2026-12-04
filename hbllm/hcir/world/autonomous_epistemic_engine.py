@@ -23,6 +23,7 @@ from hbllm.hcir.planning.universal import (
     canonical_state_signature,
 )
 from hbllm.hcir.skills.library_learner import LibraryLearner
+from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory, TransitionOutcome
 from hbllm.hcir.world.percept import (
     EmbodiedObservation,
@@ -49,9 +50,23 @@ def _normalize_facts_and_sig(
             obs.metadata,
         )
 
-    raw_facts = dict(getattr(obs, "facts", {}) or {})
-    lattice = getattr(obs, "lattice", None)
-    sig = getattr(obs, "state_signature", None)
+    if isinstance(obs, EmbodiedObservation):
+        raw_facts = dict(obs.facts)
+        lattice = obs.lattice
+        sig = obs.state_signature
+        avail = tuple(obs.available_actions)
+        meta = dict(obs.metadata)
+    else:
+        try:
+            obs_ns: Mapping[str, Any] = vars(obs)
+        except TypeError:
+            obs_ns = {}
+        raw_facts = dict(obs_ns.get("facts") or {})
+        lattice = obs_ns.get("lattice")
+        sig = obs_ns.get("state_signature")
+        avail = tuple(obs_ns.get("available_actions") or ())
+        meta = dict(obs_ns.get("metadata") or {})
+
     if sig is None:
         sig = (
             hash_payload_signature(lattice)
@@ -60,8 +75,6 @@ def _normalize_facts_and_sig(
         )
     if not raw_facts and lattice is not None:
         raw_facts = {"payload_sig": sig.hex()}
-    avail = tuple(getattr(obs, "available_actions", ()) or ())
-    meta = dict(getattr(obs, "metadata", {}) or {})
     return raw_facts, sig, avail, meta
 
 
@@ -163,7 +176,7 @@ class AutonomousEpistemicEngine:
         graphs: Sequence[Any] = (
             [workspace.persistent.graph, workspace.brain.graph, workspace.working_state.graph]
             if isinstance(workspace, TieredWorkspace)
-            else ([workspace.graph] if getattr(workspace, "graph", None) is not None else [])
+            else ([workspace.graph] if isinstance(workspace, HCIRWorkspaceState) else [])
         )
         for g in graphs:
             for node in g.nodes.values():
@@ -214,9 +227,14 @@ class AutonomousEpistemicEngine:
         if not isinstance(observation, (SymbolicObservation, EmbodiedObservation)):
             observation = EmbodiedObservation(lattice=observation)
         curr_facts, curr_sig, _, curr_meta = _normalize_facts_and_sig(observation)
+        obs_goals = (
+            observation.goals
+            if isinstance(observation, (SymbolicObservation, EmbodiedObservation))
+            else ()
+        )
         goals = tuple(
             g if isinstance(g, GoalSpec) else GoalSpec(goal_id="goal", target_facts=dict(g))
-            for g in (getattr(observation, "goals", ()) or ())
+            for g in obs_goals
             if isinstance(g, (GoalSpec, Mapping))
         )
         expected_state = dict(self.prev_facts)
@@ -241,12 +259,23 @@ class AutonomousEpistemicEngine:
             self.planner.active_plan_queue.clear()
             self.planner.replan_count += 1
 
-        eff_failure = bool(
-            is_failure or getattr(observation, "terminal", None) == TerminalSignal.FAILURE
+        obs_terminal = (
+            observation.terminal
+            if isinstance(observation, EmbodiedObservation)
+            else (
+                observation.metadata.get("terminal")
+                if isinstance(observation.metadata, Mapping)
+                else None
+            )
         )
-        eff_success = bool(
-            is_success or getattr(observation, "terminal", None) == TerminalSignal.SUCCESS
+        obs_goal_dist = (
+            observation.goal_distance
+            if isinstance(observation, (SymbolicObservation, EmbodiedObservation))
+            else None
         )
+        obs_lattice = observation.lattice if isinstance(observation, EmbodiedObservation) else None
+        eff_failure = bool(is_failure or obs_terminal == TerminalSignal.FAILURE)
+        eff_success = bool(is_success or obs_terminal == TerminalSignal.SUCCESS)
         self.planner.record_transition(
             prev_facts=self.prev_facts,
             action_id=self.last_action_id,
@@ -255,23 +284,19 @@ class AutonomousEpistemicEngine:
             prev_sig=self.prev_sig,
             curr_sig=curr_sig,
             goals=goals,
-            goal_distance=getattr(observation, "goal_distance", None),
+            goal_distance=obs_goal_dist,
             is_failure=eff_failure,
             is_success=eff_success,
             prev_metadata=self.prev_meta,
             curr_metadata=curr_meta,
-            curr_lattice=raw_lattice
-            if raw_lattice is not None
-            else getattr(observation, "lattice", None),
+            curr_lattice=raw_lattice if raw_lattice is not None else obs_lattice,
             workspace=self.tiered_workspace,
         )
         for sf in self.planner._terminal_success_features:
             self.symbolic_theory.induce_goal(sf, evidence="terminal_success")
         for ff in self.planner._fatal_features:
             self.symbolic_theory.lethal_features.add(ff)
-        curr_lattice = (
-            raw_lattice if raw_lattice is not None else getattr(observation, "lattice", None)
-        )
+        curr_lattice = raw_lattice if raw_lattice is not None else obs_lattice
         if (
             (eff_success or eff_failure)
             and self.prev_lattice is not None
@@ -300,7 +325,11 @@ class AutonomousEpistemicEngine:
                         if fi != bg_val and p_map.get(fi, 0) > 0:
                             self.symbolic_theory.lethal_features.add(fi)
                             self.planner._fatal_features.add(fi)
-        eff_tenant = getattr(self.tiered_workspace, "tenant_id", None) or "default"
+        eff_tenant = (
+            self.tiered_workspace.tenant_id
+            if self.tiered_workspace is not None and self.tiered_workspace.tenant_id
+            else "default"
+        )
         if eff_success:
             if (
                 self.last_execution is not None
@@ -324,7 +353,11 @@ class AutonomousEpistemicEngine:
 
     def consolidate_skills(self) -> dict[str, Any]:
         """Generalize recurring rules and anti-unify wake streams via `LibraryLearner`."""
-        eff_tenant = getattr(self.tiered_workspace, "tenant_id", None) or "default"
+        eff_tenant = (
+            self.tiered_workspace.tenant_id
+            if self.tiered_workspace is not None and self.tiered_workspace.tenant_id
+            else "default"
+        )
         generalized_rules = self.planner.generalize_rules(workspace=self.tiered_workspace)
         summary: dict[str, Any] = {"generalized_rules": generalized_rules, "promoted_count": 0}
         if len(self.library_learner.wake_traces) >= 2:
@@ -355,36 +388,40 @@ class AutonomousEpistemicEngine:
 
         # Normalize into SymbolicObservation
         facts, sig, avail, meta = _normalize_facts_and_sig(observation)
+        is_sym = isinstance(observation, SymbolicObservation)
+        is_emb = isinstance(observation, EmbodiedObservation)
         goals = tuple(
             g if isinstance(g, GoalSpec) else GoalSpec(goal_id="goal", target_facts=dict(g))
-            for g in (getattr(observation, "goals", ()) or ())
+            for g in (observation.goals if (is_sym or is_emb) else ())
             if isinstance(g, (GoalSpec, Mapping))
         )
-        bindings = tuple(getattr(observation, "candidate_bindings", ()) or ())
-        actuators = tuple(getattr(observation, "actuators", ()) or ())
+        bindings = tuple(observation.candidate_bindings) if is_sym else ()
+        actuators = tuple(observation.actuators) if is_sym else ()
         sym_obs = SymbolicObservation(
             facts=facts,
             available_actions=tuple(a if isinstance(a, ActionSchema) else a for a in avail),
             candidate_bindings=bindings,
             goals=goals,
-            goal_distance=getattr(observation, "goal_distance", None),
+            goal_distance=observation.goal_distance if (is_sym or is_emb) else None,
             state_signature=sig,
-            context_id=str(getattr(observation, "context_id", self.current_context_id)),
+            context_id=str(
+                observation.context_id if (is_sym or is_emb) else self.current_context_id
+            ),
             metadata=dict(meta or {}),
             actuators=actuators,
         )
 
+        raw_lat_obs = observation.lattice if is_emb else None
         # Stage 1: route perception through the grounding bridge when attached
         if self.grounding_bridge is not None:
             try:
-                entities = list(getattr(observation, "entities", ()) or ())
-                obs_meta = getattr(observation, "metadata", None)
+                entities = list(observation.entities) if is_emb else []
+                obs_meta = observation.metadata if (is_sym or is_emb) else None
                 if not entities and isinstance(obs_meta, Mapping):
                     entities = list(obs_meta.get("entities") or ())
-                if not entities:
-                    lattice = getattr(observation, "lattice", None)
-                    arr = np.asarray(lattice) if lattice is not None else None
-                    if arr is not None and arr.ndim == 2 and np.issubdtype(arr.dtype, np.number):
+                if not entities and raw_lat_obs is not None:
+                    arr = np.asarray(raw_lat_obs)
+                    if arr.ndim == 2 and np.issubdtype(arr.dtype, np.number):
                         from hbllm.hcir.primitives import segment_entities
 
                         entities = list(segment_entities(arr))
@@ -409,7 +446,7 @@ class AutonomousEpistemicEngine:
                             mission_clean,
                             theory=self.symbolic_theory,
                             entities=pg_ents,
-                            curr_grid=getattr(observation, "lattice", None),
+                            curr_grid=raw_lat_obs,
                         )
                         self.grounding_bridge.state.grounded_mission_text = mission_clean
                         goal_feats = {
@@ -428,7 +465,7 @@ class AutonomousEpistemicEngine:
                 logger.warning("grounding_bridge.process_perception failed", exc_info=True)
 
         # Assimilate outcome from previous action automatically on sequential steps
-        terminal = getattr(observation, "terminal", None)
+        terminal = observation.terminal if is_emb else None
         if terminal is None and isinstance(meta, Mapping):
             terminal = meta.get("terminal")
         term_str = (
@@ -441,19 +478,17 @@ class AutonomousEpistemicEngine:
                 sym_obs,
                 is_failure=(terminal == TerminalSignal.FAILURE or term_str == "failure"),
                 is_success=(terminal == TerminalSignal.SUCCESS or term_str == "success"),
-                raw_lattice=getattr(observation, "lattice", None),
+                raw_lattice=raw_lat_obs,
             )
-        else:
-            raw_lat0 = getattr(observation, "lattice", None)
-            if raw_lat0 is not None:
-                pg0 = meta.get("perceptual_graph") if isinstance(meta, Mapping) else None
-                ego0 = pg0.get("ego") if isinstance(pg0, Mapping) else None
-                ego_tup0 = (int(ego0[0]), int(ego0[1])) if ego0 else None
-                self.planner.observe_raw_lattice(raw_lat0, ego_pos=ego_tup0)
+        elif raw_lat_obs is not None:
+            pg0 = meta.get("perceptual_graph") if isinstance(meta, Mapping) else None
+            ego0 = pg0.get("ego") if isinstance(pg0, Mapping) else None
+            ego_tup0 = (int(ego0[0]), int(ego0[1])) if ego0 else None
+            self.planner.observe_raw_lattice(raw_lat_obs, ego_pos=ego_tup0)
 
         ws_for_vm = (
             self.services.workspace
-            if (self.services is not None and getattr(self.services, "workspace", None) is not None)
+            if (self.services is not None and self.services.workspace is not None)
             else (
                 self.tiered_workspace.working_state if self.tiered_workspace is not None else None
             )
@@ -490,8 +525,9 @@ class AutonomousEpistemicEngine:
         self.prev_facts = facts
         self.prev_sig = sig
         self.prev_meta = dict(meta or {}) if meta else None
-        raw_lat = getattr(observation, "lattice", None)
-        self.prev_lattice = raw_lat.copy() if hasattr(raw_lat, "copy") else raw_lat
+        self.prev_lattice = (
+            raw_lat_obs.copy() if isinstance(raw_lat_obs, np.ndarray) else raw_lat_obs
+        )
         self.last_action_id = chosen_id
         self.last_action_params = chosen_params
         self.last_execution = plan_exec
@@ -521,17 +557,37 @@ class AutonomousEpistemicEngine:
                 available_actions=tuple(available_actions),
                 metadata=kwargs,
             )
-        elif available_actions and not getattr(observation, "available_actions", ()):
+        elif (
+            isinstance(observation, EmbodiedObservation)
+            and available_actions
+            and not observation.available_actions
+        ):
             observation = EmbodiedObservation(
-                lattice=getattr(observation, "lattice", None),
-                facts=getattr(observation, "facts", {}),
+                lattice=observation.lattice,
+                facts=observation.facts,
                 available_actions=tuple(available_actions),
-                candidate_bindings=getattr(observation, "candidate_bindings", ()),
-                goals=getattr(observation, "goals", ()),
-                goal_distance=getattr(observation, "goal_distance", None),
-                state_signature=getattr(observation, "state_signature", None),
-                terminal=getattr(observation, "terminal", None),
-                metadata=getattr(observation, "metadata", {}),
+                entities=observation.entities,
+                goals=observation.goals,
+                goal_distance=observation.goal_distance,
+                state_signature=observation.state_signature,
+                terminal=observation.terminal,
+                metadata=observation.metadata,
+            )
+        elif (
+            isinstance(observation, SymbolicObservation)
+            and available_actions
+            and not observation.available_actions
+        ):
+            observation = SymbolicObservation(
+                facts=observation.facts,
+                available_actions=tuple(available_actions),
+                candidate_bindings=observation.candidate_bindings,
+                goals=observation.goals,
+                goal_distance=observation.goal_distance,
+                state_signature=observation.state_signature,
+                context_id=observation.context_id,
+                metadata=observation.metadata,
+                actuators=observation.actuators,
             )
         act, meta = self.step(observation)
         return act, meta.get("params"), meta

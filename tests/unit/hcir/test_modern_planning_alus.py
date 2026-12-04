@@ -668,3 +668,51 @@ def test_segmenter_and_feature_extractor_auto_infer_nonzero_interior_field() -> 
     _, inferred_field, counts = _extract_grid_context(env)
     assert inferred_field == 6
     assert counts[0] == 20 and counts[6] == 14
+
+
+def test_bayesian_lethal_prior_monotonicity_and_slip_recalibration() -> None:
+    """Verify unobserved Dirichlet lethal prior exceeds safely probed risk and duplicate vectors recalibrate."""
+    from hbllm.hcir.planning.universal import SymbolicObservation
+
+    engine = AutonomousEpistemicEngine()
+    planner = engine.planner
+
+    # Feature 99 has 0 observations (unobserved Dirichlet prior = 0.05/1.1)
+    p_unobserved = planner.feature_lethal_prob(99)
+    # Feature 9 has 1 safe traversal observation -> risk drops strictly below unobserved prior
+    planner.transition_kb.record_outcome(9, TransitionOutcome.TRAVERSED, weight=1.0)
+    p_safe = planner.feature_lethal_prob(9)
+    assert p_unobserved > 0.04
+    assert p_safe < p_unobserved
+
+    # Simulate duplicate calibrated motion vectors on two distinct actions from an initial slip
+    planner._motion_vectors[(1, "")] = (-1, 0)
+    planner._motion_vectors[(3, "")] = (-1, 0)
+    planner._motion_histograms[(1, "")] = {(-1, 0): 2}
+    planner._motion_histograms[(3, "")] = {(-1, 0): 1}
+
+    obs = SymbolicObservation(
+        facts={"ego_r": 4, "ego_c": 4, "sep_count": 0},
+        available_actions=(1, 3),
+        metadata={
+            "perceptual_graph": {
+                "ego": (4, 4),
+                "shape": (8, 8),
+                "barriers": [],
+                "entities": [
+                    {
+                        "feat": 8,
+                        "pos": (7, 7),
+                        "size": 1,
+                        "count": 1,
+                        "reachable": True,
+                        "geo_dist": 6,
+                    }
+                ],
+            }
+        },
+    )
+    plan_exec = planner.plan(obs, execute_in_vm=False)
+    assert plan_exec is not None
+    assert plan_exec.branch == "slip_recalibration"
+    assert plan_exec.steps[0].action_id == 3

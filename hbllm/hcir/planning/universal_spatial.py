@@ -327,6 +327,58 @@ class UniversalSpatialPlanMixin:
                 execute_in_vm=execute_in_vm,
             )
 
+        # 1b. Duplicate-vector slip recalibration on safe open interior cells
+        if len(move_acts) >= 2 and self._recalibration_probes < 4:
+            vec_groups: dict[tuple[int, int], list[tuple[str | int, dict[str, Any] | None]]] = {}
+            for aid, prm, vec in move_acts:
+                if prm is None:
+                    vec_groups.setdefault((int(vec[0]), int(vec[1])), []).append((aid, prm))
+            colliding = [grp for grp in vec_groups.values() if len(grp) >= 2]
+            if colliding:
+                recal_cands: list[tuple[int, str, str | int, dict[str, Any] | None]] = []
+                sig_now = observation.resolved_signature()
+                for grp in colliding:
+                    for aid, prm in grp:
+                        if (
+                            self._is_memory_blocked(observation.facts, aid)
+                            or self.is_prefix_failed(sig_now, aid, prm)
+                            or self._is_fatal_step(observation, aid, prm)
+                        ):
+                            continue
+                        n_obs = sum(self._motion_histograms.get((aid, ""), {}).values())
+                        if n_obs <= 2:
+                            recal_cands.append((n_obs, str(aid), aid, prm))
+                if recal_cands:
+                    caution_here: set[tuple[int, int]] = set(self._fatal_positions)
+                    for ent in entities:
+                        ef_c = int(ent.get("feat", -1))
+                        if ef_c not in self._terminal_success_features:
+                            caution_here.update(extract_entity_footprint(ent))
+                    step_s = max(1, step_stride)
+                    is_open_safe = all(
+                        (mr + dr * step_s, mc + dc * step_s) not in caution_here
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                    )
+                    if is_open_safe:
+                        recal_cands.sort(key=lambda item: (item[0], item[1]))
+                        _, _, r_aid, r_prm = recal_cands[0]
+                        self._recalibration_probes += 1
+                        return self._build_stream_execution(
+                            [
+                                PlannedStep(
+                                    action_id=r_aid,
+                                    params=r_prm,
+                                    rule_id="recalibrate_slip_action",
+                                )
+                            ],
+                            goal_id="slip_recalibration",
+                            branch="slip_recalibration",
+                            confidence=0.72,
+                            workspace=workspace,
+                            services=services,
+                            execute_in_vm=execute_in_vm,
+                        )
+
         # 2. Rank reachable candidate targets via Spelke priors & compose approach+interact synergies
         hard_fatal = self.current_context_hard_fatal_features()
         causal_boosts = resolve_causal_precondition_boosts(

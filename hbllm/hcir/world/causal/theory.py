@@ -13,6 +13,7 @@ from typing import Any
 from hbllm.hcir.graph import ConceptNode, LearnedRuleNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import SecurityLevel
+from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.causal.predicates import CausalPredicate
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 
@@ -66,9 +67,7 @@ class HCIRSymbolicWorldTheory:
 
     def prune_stale_hypotheses(self) -> int:
         """Implement `Prunable` protocol: prune contradictionary low-confidence rules."""
-        stale = [
-            rid for rid, rn in self.learned_rules.items() if getattr(rn, "confidence", 1.0) < 0.15
-        ]
+        stale = [rid for rid, rn in self.learned_rules.items() if rn.confidence < 0.15]
         for rid in stale:
             self.learned_rules.pop(rid, None)
         return len(stale)
@@ -95,15 +94,17 @@ class HCIRSymbolicWorldTheory:
             return 0
         from hbllm.hcir.workspace_tiers import TieredWorkspace
 
-        target_ws = workspace.brain if isinstance(workspace, TieredWorkspace) else workspace
+        is_tiered = isinstance(workspace, TieredWorkspace)
+        target_ws = workspace.brain if is_tiered else workspace
         ops = self.to_transaction_operations()
-        if not ops or not hasattr(target_ws, "commit_operations"):
+        if not ops or not isinstance(target_ws, HCIRWorkspaceState):
             return 0
-        eff_tenant = (
-            getattr(workspace, "tenant_id", None)
-            or getattr(target_ws, "tenant_id", None)
-            or "default"
+        ws_tenant = (
+            workspace.tenant_id
+            if isinstance(workspace, (TieredWorkspace, HCIRWorkspaceState))
+            else None
         )
+        eff_tenant = ws_tenant or target_ws.tenant_id or "default"
         for op in ops:
             if isinstance(op.node_data, dict):
                 scope_d = op.node_data.get("scope")
@@ -111,11 +112,7 @@ class HCIRSymbolicWorldTheory:
                     scope_d = {}
                     op.node_data["scope"] = scope_d
                 scope_d["tenant_id"] = eff_tenant
-        grant = (
-            getattr(workspace, "system_grant", None)
-            if isinstance(workspace, TieredWorkspace)
-            else None
-        )
+        grant = workspace.system_grant if is_tiered else None
         res = target_ws.commit_operations(
             ops, author="symbolic_world_theory", grant=grant, tenant_id=eff_tenant
         )
@@ -126,27 +123,28 @@ class HCIRSymbolicWorldTheory:
             return 0
         from hbllm.hcir.workspace_tiers import TieredWorkspace
 
-        ws_tenant = getattr(workspace, "tenant_id", None)
+        is_tiered = isinstance(workspace, TieredWorkspace)
+        ws_tenant = (
+            workspace.tenant_id
+            if isinstance(workspace, (TieredWorkspace, HCIRWorkspaceState))
+            else None
+        )
         graphs: Sequence[Any] = (
             [workspace.persistent.graph, workspace.brain.graph, workspace.working_state.graph]
-            if isinstance(workspace, TieredWorkspace)
-            else ([workspace.graph] if getattr(workspace, "graph", None) is not None else [])
+            if is_tiered
+            else ([workspace.graph] if isinstance(workspace, HCIRWorkspaceState) else [])
         )
         count = 0
         filtered_nodes: list[Any] = []
         for g in graphs:
             for node in g.nodes.values():
                 if ws_tenant:
-                    scope = getattr(node, "scope", None)
-                    if scope is not None:
-                        sec = getattr(scope, "security_level", None)
-                        is_sys = (
-                            sec is not None
-                            and str(getattr(sec, "value", sec)) == SecurityLevel.SYSTEM.value
-                        )
-                        node_tenant = getattr(scope, "tenant_id", None)
-                        if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
-                            continue
+                    scope = node.scope
+                    sec = scope.security_level
+                    is_sys = sec == SecurityLevel.SYSTEM or str(sec) == SecurityLevel.SYSTEM.value
+                    node_tenant = scope.tenant_id
+                    if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
+                        continue
                 filtered_nodes.append(node)
                 if isinstance(node, LearnedRuleNode) and node.id not in self.learned_rules:
                     self.learned_rules[node.id] = node

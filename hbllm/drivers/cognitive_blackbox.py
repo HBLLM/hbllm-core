@@ -183,6 +183,31 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
             self.workspace = default_sys.workspace
         self.learning_loop = LearningLoopEngine(self.workspace)
 
+    @staticmethod
+    def _is_interaction_action(action: DriverAction, state: AgentState) -> bool:
+        """Infer whether an action is an interaction/toggle from intent, instructions, or dynamics."""
+        if action.semantic_intent == SpatialActionIntent.INTERACT:
+            return True
+        explicit = state.domain_instructions.get("interaction_actions")
+        if explicit and action.action_id in explicit:
+            return True
+        if action.parameters:
+            return True
+        model = state.action_models.get(action.action_id)
+        if model is not None and getattr(model, "probes_tested", 0) > 0:
+            return int(getattr(model, "delta_r", 0)) == 0 and int(getattr(model, "delta_c", 0)) == 0
+        return False
+
+    @classmethod
+    def _is_movement_action(cls, action: DriverAction, state: AgentState) -> bool:
+        """Infer whether an action produces spatial displacement from calibrated models or intent."""
+        model = state.action_models.get(action.action_id)
+        if model is not None and getattr(model, "probes_tested", 0) > 0:
+            return int(getattr(model, "delta_r", 0)) != 0 or int(getattr(model, "delta_c", 0)) != 0
+        if action.semantic_intent == SpatialActionIntent.NAVIGATE:
+            return True
+        return not cls._is_interaction_action(action, state)
+
     @property
     def epistemic_engine(self) -> AutonomousEpistemicEngine:
         """Return the default AutonomousEpistemicEngine bound to this blackbox."""
@@ -714,11 +739,16 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
             if allow_skill_dispatch:
                 for skill in state.skill_registry:
                     try:
+                        interact_ids = frozenset(
+                            a.action_id
+                            for a in available_actions
+                            if self._is_interaction_action(a, state)
+                        )
                         if skill.can_handle(raw_grid, act_ids):
                             plan = skill.plan_as_driver_actions(
                                 raw_grid,
                                 current_level=getattr(state, "current_level", 0),
-                                interact_action_ids=frozenset({5, 6, 7}),
+                                interact_action_ids=interact_ids,
                             )
                             if plan:
                                 state.active_skill_queue = list(plan)
@@ -765,13 +795,9 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                 )
                 return state.active_skill_queue.pop(0)
 
-        # Check if environment is non-spatial or click-dominant:
-        has_movement = any(
-            isinstance(a.action_id, int) and a.action_id in (1, 2, 3, 4) for a in available_actions
-        )
-        has_click = any(
-            isinstance(a.action_id, int) and a.action_id == 6 for a in available_actions
-        )
+        # Check if environment is non-spatial or interaction-dominant:
+        has_movement = any(self._is_movement_action(a, state) for a in available_actions)
+        has_click = any(self._is_interaction_action(a, state) for a in available_actions)
         if not has_movement and has_click:
             return self._decide_abstract_transition_action(
                 available_actions, state, source_id=source_id, eg=eg
@@ -780,15 +806,25 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         if eg and eg.avatar:
             state.explored_entity_positions.add(eg.avatar.grid_pos)
 
-        # Multi-entity controllable switching check (Action 5):
-        # If the agent has hit consecutive obstacles, has no viable path to goal, and Action 5 is available:
-        has_action_5 = any(a.action_id == 5 for a in available_actions)
-        act5_action = next((a for a in available_actions if a.action_id == 5), None)
+        # Multi-entity controllable switching check via explicit or zero-displacement action:
+        explicit_switches = set(state.domain_instructions.get("switch_actions", ()))
+        switch_action = next(
+            (
+                a
+                for a in available_actions
+                if a.action_id in explicit_switches
+                or (
+                    not explicit_switches
+                    and self._is_interaction_action(a, state)
+                    and not a.parameters
+                )
+            ),
+            None,
+        )
         if (
-            has_action_5
-            and act5_action is not None
+            switch_action is not None
             and not state.carrying.holding
-            and state.last_action_id != 5
+            and state.last_action_id != switch_action.action_id
             and not state.current_plan
         ):
             if state.consecutive_blocked_moves >= 3 and state.controllable_switch_usage < 5:
@@ -796,11 +832,12 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                 state.consecutive_blocked_moves = 0
                 state.current_plan.clear()
                 logger.info(
-                    "CognitiveBlackbox[%s]: Cycling controllable entity focus via Action 5 (usage=%d).",
+                    "CognitiveBlackbox[%s]: Cycling controllable entity focus via action %s (usage=%d).",
                     source_id,
+                    switch_action.action_id,
                     state.controllable_switch_usage,
                 )
-                return act5_action
+                return switch_action
 
         # Sync state to workspace so planner can read it
         self.sync_state_to_workspace(source_id)
@@ -827,7 +864,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                 )
             )
         )
-        other_non_moves = [a for a in available_actions if a.action_id not in (1, 2, 3, 4, 5, 6)]
+        other_non_moves = [a for a in available_actions if self._is_interaction_action(a, state)]
         if (
             is_exploratory_plan
             and (has_click or bool(other_non_moves))
@@ -1063,16 +1100,16 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         or discrete switch/button state toggles) using novelty, information gain,
         and causal effectiveness while strictly penalizing quiescent and completed controls.
         """
-        click_action = None
-        for a in available_actions:
-            if (
-                getattr(a, "action_id", None) == 6
-                or getattr(a, "semantic_intent", None) == SpatialActionIntent.INTERACT
-            ):
-                click_action = a
-                break
+        click_action = next(
+            (a for a in available_actions if self._is_interaction_action(a, state)),
+            None,
+        )
         if click_action is None:
-            click_action = available_actions[0] if available_actions else DriverAction(action_id=6)
+            click_action = (
+                available_actions[0]
+                if available_actions
+                else DriverAction(action_id=0, semantic_intent=SpatialActionIntent.INTERACT)
+            )
 
         p_data = self._source_perception_data.get(source_id, {})
         grid = p_data.get("grid")
@@ -1258,7 +1295,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                         try:
                             pred = CounterfactualPlanner.predict_outcome(
                                 grid,
-                                action_id=click_action.action_id or 6,
+                                action_id=click_action.action_id,
                                 action_data={"x": cc, "y": cr},
                             )
                             if isinstance(pred, np.ndarray) and pred.shape == grid.shape:
@@ -1266,8 +1303,8 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                                 if novelty > best_cf_novelty:
                                     best_cf_novelty = novelty
                                     best_cf_idx = ci
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Counterfactual prediction skipped: %s", exc)
 
                     if best_cf_novelty > 0 and best_cf_idx != 0:
                         # Promote the counterfactually best candidate
@@ -1286,8 +1323,8 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                             candidates[0][1],
                             best_cf_novelty,
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Counterfactual evaluation block skipped: %s", exc)
 
             best_r, best_c, best_col, best_eid, _ = candidates[0]
 
@@ -1299,7 +1336,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         state.last_action_parameters = {"x": best_c, "y": best_r}
 
         return DriverAction(
-            action_id=click_action.action_id if click_action.action_id is not None else 6,
+            action_id=click_action.action_id,
             semantic_intent=SpatialActionIntent.INTERACT,
             parameters={"x": best_c, "y": best_r},
         )
@@ -1520,15 +1557,13 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                 else:
                     non_movement_actions.append(a)
 
-        # Check if click interaction is available
-        has_click = any(
-            isinstance(a.action_id, int) and a.action_id == 6 for a in available_actions
-        )
+        # Check if interaction action is available
+        has_click = any(self._is_interaction_action(a, state) for a in available_actions)
 
         # Prioritize: untested action probes first
         if untested:
             cand = untested[0]
-            if cand.action_id == 6:
+            if self._is_interaction_action(cand, state):
                 return self._decide_abstract_transition_action(
                     available_actions, state, source_id=source_id, eg=eg
                 )
@@ -1783,9 +1818,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
             state.consecutive_blocked_moves = 0
             state.controllable_switch_usage = 0
 
-        interaction_actions = set(state.domain_instructions.get("interaction_actions", [5, 6, 7]))
-        if action.semantic_intent == SpatialActionIntent.INTERACT or act_id in interaction_actions:
-            is_interaction = True
+        is_interaction = self._is_interaction_action(action, state)
 
         if act_id not in state.action_models:
             from hbllm.hcir.world.motor_calibration import ActionDynamicsModel
@@ -1979,11 +2012,14 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                                 confidence=1.0,
                             )
                             break
-        elif act_id == 5 and not state.carrying.holding:
+        elif (
+            action.semantic_intent == SpatialActionIntent.INTERACT
+            or act_id in set(state.domain_instructions.get("switch_actions", ()))
+        ) and not state.carrying.holding:
             state.consecutive_blocked_moves = 0
 
         # 5. Wire Abstract Transition System (ATS) & Affordance Engine
-        if is_interaction or act_id == 6:
+        if is_interaction or bool(action.parameters):
             grid_changed = info.get("grid_changed", False)
             if grid_changed:
                 state.quiescent_click_targets.clear()

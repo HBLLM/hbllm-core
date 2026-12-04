@@ -1331,9 +1331,198 @@ pub fn run_weighted_min_cut(
     ))
 }
 
+pub type BettiInvariantsOutput = (
+    usize,
+    usize,
+    i64,
+    Vec<Vec<(usize, usize)>>,
+    Vec<(usize, usize)>,
+);
+
+/// Pure Layer-0 persistent homology invariants, iterative Tarjan bottlenecks, and cavities.
+pub fn run_betti_invariants(
+    height: usize,
+    width: usize,
+    traversable: &[bool],
+) -> Result<BettiInvariantsOutput, String> {
+    let n_sq = height
+        .checked_mul(width)
+        .ok_or_else(|| "grid dimensions overflow".to_string())?;
+    if height == 0 || width == 0 {
+        return Err("height and width must be > 0".to_string());
+    }
+    if traversable.len() != n_sq {
+        return Err(format!(
+            "traversable length {} does not match height*width {}",
+            traversable.len(),
+            n_sq
+        ));
+    }
+
+    let mut vert_count = 0usize;
+    for &is_t in traversable {
+        if is_t {
+            vert_count += 1;
+        }
+    }
+    if vert_count == 0 {
+        return Ok((0, 0, 0, Vec::new(), Vec::new()));
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_sq];
+    let mut edge_count = 0usize;
+    for r in 0..height {
+        for c in 0..width {
+            let u = r * width + c;
+            if !traversable[u] {
+                continue;
+            }
+            if c + 1 < width {
+                let v = u + 1;
+                if traversable[v] {
+                    adj[u].push(v);
+                    adj[v].push(u);
+                    edge_count += 1;
+                }
+            }
+            if r + 1 < height {
+                let v = u + width;
+                if traversable[v] {
+                    adj[u].push(v);
+                    adj[v].push(u);
+                    edge_count += 1;
+                }
+            }
+        }
+    }
+
+    // 1. Connected components (b_0)
+    let mut visited = vec![false; n_sq];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut bfs_q = VecDeque::new();
+    for u in 0..n_sq {
+        if traversable[u] && !visited[u] {
+            let mut comp = Vec::new();
+            visited[u] = true;
+            bfs_q.push_back(u);
+            while let Some(curr) = bfs_q.pop_front() {
+                comp.push(curr);
+                for &nbr in &adj[curr] {
+                    if !visited[nbr] {
+                        visited[nbr] = true;
+                        bfs_q.push_back(nbr);
+                    }
+                }
+            }
+            components.push(comp);
+        }
+    }
+
+    let b_0 = components.len();
+    let chi = (vert_count as i64) - (edge_count as i64);
+    let b_1 = (edge_count + b_0).saturating_sub(vert_count);
+
+    // 2. Iterative Tarjan articulation points (bottlenecks)
+    let mut is_bottleneck = vec![false; n_sq];
+    let mut tin = vec![0usize; n_sq];
+    let mut low = vec![0usize; n_sq];
+    let mut timer = 0usize;
+    let mut stack: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for comp in &components {
+        if comp.is_empty() {
+            continue;
+        }
+        let root = comp[0];
+        timer += 1;
+        tin[root] = timer;
+        low[root] = timer;
+        stack.push((root, usize::MAX, 0, 0));
+
+        while let Some(&(u, p, edge_idx, children)) = stack.last() {
+            if edge_idx < adj[u].len() {
+                let v = adj[u][edge_idx];
+                if let Some(top) = stack.last_mut() {
+                    top.2 = edge_idx + 1;
+                }
+                if v == p {
+                    continue;
+                }
+                if tin[v] != 0 {
+                    low[u] = low[u].min(tin[v]);
+                } else {
+                    timer += 1;
+                    tin[v] = timer;
+                    low[v] = timer;
+                    stack.push((v, u, 0, 0));
+                }
+            } else {
+                stack.pop();
+                if p == usize::MAX {
+                    if children > 1 {
+                        is_bottleneck[u] = true;
+                    }
+                } else if let Some(parent_frame) = stack.last_mut() {
+                    let pu = parent_frame.0;
+                    let pp = parent_frame.1;
+                    low[pu] = low[pu].min(low[u]);
+                    if low[u] >= tin[pu] && pp != usize::MAX {
+                        is_bottleneck[pu] = true;
+                    }
+                    parent_frame.3 += 1;
+                }
+            }
+        }
+    }
+
+    let bottlenecks: Vec<(usize, usize)> = (0..n_sq)
+        .filter(|&sq| is_bottleneck[sq])
+        .map(|sq| (sq / width, sq % width))
+        .collect();
+
+    // 3. Dead-end cavities (walking from degree <= 1 nodes while degree <= 2 and non-bottleneck)
+    let mut seen_cavities: HashSet<Vec<usize>> = HashSet::new();
+    let mut cavities: Vec<Vec<(usize, usize)>> = Vec::new();
+    for de in 0..n_sq {
+        if !traversable[de] || adj[de].len() > 1 {
+            continue;
+        }
+        let mut cavity_sq: Vec<usize> = Vec::new();
+        let mut in_cav: HashSet<usize> = HashSet::new();
+        let mut curr = de;
+        let mut prev = usize::MAX;
+        while !is_bottleneck[curr] && adj[curr].len() <= 2 {
+            if !in_cav.insert(curr) {
+                break;
+            }
+            cavity_sq.push(curr);
+            let next_cell = adj[curr].iter().copied().find(|&n| n != prev);
+            let Some(nxt) = next_cell else {
+                break;
+            };
+            prev = curr;
+            curr = nxt;
+        }
+        if !cavity_sq.is_empty() {
+            let mut key = cavity_sq.clone();
+            key.sort_unstable();
+            if seen_cavities.insert(key) {
+                cavities.push(
+                    cavity_sq
+                        .into_iter()
+                        .map(|sq| (sq / width, sq % width))
+                        .collect(),
+                );
+            }
+        }
+    }
+
+    Ok((b_0, b_1, chi, cavities, bottlenecks))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{run_weighted_cut_set, run_weighted_min_cut};
+    use super::{run_betti_invariants, run_weighted_cut_set, run_weighted_min_cut};
 
     #[test]
     fn test_weighted_cut_set_unweighted_and_weighted() {
@@ -1382,5 +1571,27 @@ mod tests {
         assert!((max_flow - 6.25).abs() < 1e-6);
         assert!(!cut_edges.is_empty());
         assert!(crit.contains(&(1, 2)));
+    }
+
+    #[test]
+    fn test_betti_invariants_corridor_and_loop() {
+        let trav_corridor = vec![true; 2500];
+        let (b0, b1, chi, cavities, bottlenecks) =
+            run_betti_invariants(1, 2500, &trav_corridor).unwrap();
+        assert_eq!(b0, 1);
+        assert_eq!(b1, 0);
+        assert_eq!(chi, 1);
+        assert_eq!(bottlenecks.len(), 2498);
+        assert!(!cavities.is_empty());
+
+        // 3x3 hollow loop has V=8, E=8 -> b0=1, b1=1, chi=0
+        let mut loop_grid = vec![true; 9];
+        loop_grid[4] = false;
+        let (b0_l, b1_l, chi_l, cav_l, bn_l) = run_betti_invariants(3, 3, &loop_grid).unwrap();
+        assert_eq!(b0_l, 1);
+        assert_eq!(b1_l, 1);
+        assert_eq!(chi_l, 0);
+        assert!(cav_l.is_empty());
+        assert!(bn_l.is_empty());
     }
 }

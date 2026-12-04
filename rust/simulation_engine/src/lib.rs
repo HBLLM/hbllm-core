@@ -17,12 +17,12 @@ use crate::adversarial_search::{
 };
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
-    run_frontier_bfs as rust_frontier_bfs, run_geodesic_reach as rust_geodesic_reach,
-    run_multi_step_rules as rust_multi_step_rules,
+    run_betti_invariants as rust_betti_invariants, run_frontier_bfs as rust_frontier_bfs,
+    run_geodesic_reach as rust_geodesic_reach, run_multi_step_rules as rust_multi_step_rules,
     run_stochastic_shortest_path as rust_stochastic_shortest_path,
     run_weighted_cut_set as rust_weighted_cut_set, run_weighted_min_cut as rust_weighted_min_cut,
-    FactVal, GoalInput, PrecondVal, RuleInput, TransitionGraphEngine, WeightedCutSetOutput,
-    WeightedMinCutOutput,
+    BettiInvariantsOutput, FactVal, GoalInput, PrecondVal, RuleInput, TransitionGraphEngine,
+    WeightedCutSetOutput, WeightedMinCutOutput,
 };
 use crate::rollout::{
     evaluate_parallel_rollouts as rust_eval_rollouts, ActionStep, BranchSpec,
@@ -828,6 +828,18 @@ fn compute_weighted_min_cut(
     .map_err(PyValueError::new_err)
 }
 
+/// Persistent homology invariants, articulation bottlenecks, and dead-end cavities with GIL released.
+#[pyfunction]
+fn compute_betti_invariants(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    traversable: Vec<bool>,
+) -> PyResult<BettiInvariantsOutput> {
+    py.allow_threads(move || rust_betti_invariants(height, width, &traversable))
+        .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -842,5 +854,6 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_stochastic_shortest_path, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_weighted_cut_set, m)?)?;
     m.add_function(wrap_pyfunction!(compute_weighted_min_cut, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_betti_invariants, m)?)?;
     Ok(())
 }

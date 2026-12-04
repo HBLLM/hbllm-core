@@ -36,13 +36,6 @@ from hbllm.hcir.types import Provenance, Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 
-
-class _PhysicsPathAdapter:
-    compute_geodesic_path = staticmethod(compute_geodesic_path)
-
-
-PhysicsPredictor = _PhysicsPathAdapter
-
 logger = logging.getLogger(__name__)
 
 
@@ -279,7 +272,7 @@ class HierarchicalGoalDecomposer:
             unobserved_cells = set(zip(*np.where(unobserved_mask)))
             effective_blocked.update(unobserved_cells)
 
-        primary_path = PhysicsPredictor.compute_geodesic_path(
+        primary_path = compute_geodesic_path(
             start=avatar_pos,
             goal=(goal_r, goal_c),
             blocked_nodes=effective_blocked,
@@ -328,7 +321,7 @@ class HierarchicalGoalDecomposer:
                 if not s_pos:
                     continue
                 s_r, s_c = int(s_pos[0]), int(s_pos[1])
-                s_path = PhysicsPredictor.compute_geodesic_path(
+                s_path = compute_geodesic_path(
                     start=avatar_pos,
                     goal=(s_r, s_c),
                     blocked_nodes=effective_blocked,
@@ -387,7 +380,7 @@ class HierarchicalGoalDecomposer:
                     continue
 
                 # Check reachability of candidate
-                c_path = PhysicsPredictor.compute_geodesic_path(
+                c_path = compute_geodesic_path(
                     start=avatar_pos,
                     goal=(cand_r, cand_c),
                     blocked_nodes=effective_blocked,
@@ -544,7 +537,7 @@ class HierarchicalGoalDecomposer:
                     break
 
             if chosen_gate is None:
-                free_path = PhysicsPredictor.compute_geodesic_path(
+                free_path = compute_geodesic_path(
                     start=avatar_pos,
                     goal=(gr, gc),
                     blocked_nodes=set(),
@@ -570,7 +563,7 @@ class HierarchicalGoalDecomposer:
                                         and 0 <= ac < grid_shape[1]
                                         and (ar, ac) not in known_obstacles
                                     ):
-                                        adj_path = PhysicsPredictor.compute_geodesic_path(
+                                        adj_path = compute_geodesic_path(
                                             start=avatar_pos,
                                             goal=(ar, ac),
                                             blocked_nodes=known_obstacles,
@@ -740,141 +733,6 @@ class HierarchicalGoalDecomposer:
             d = math.hypot(t_pos[0] - avatar_pos[0], t_pos[1] - avatar_pos[1])
             return d <= tolerance
         return False
-
-    def decompose_pattern_alignment_into_subgoals(
-        self,
-        workspace: HCIRWorkspaceState,
-        primary_goal: GoalNode,
-        canvas_matrix: np.ndarray,
-        target_template: np.ndarray,
-        available_tools: list[dict[str, Any]],
-        current_tool_id: Any | None = None,
-        current_feature_value: Any | None = None,
-        feature_selectors: list[dict[str, Any]] | None = None,
-        # Backward-compatibility kwargs
-        current_palette_color: int | None = None,
-        palette_swatches: list[dict[str, Any]] | None = None,
-        **kwargs: Any,
-    ) -> GoalNode | None:
-        """Decompose a pattern alignment goal into tool selection, feature selection, and application subgoals.
-
-        Finds the tool and target feature value that maximize distance reduction between the
-        editable canvas and the reference template.
-        """
-        if canvas_matrix.shape != target_template.shape:
-            return None
-
-        diff_mask = canvas_matrix != target_template
-        if not np.any(diff_mask):
-            return None
-
-        active_feature = (
-            current_feature_value if current_feature_value is not None else current_palette_color
-        )
-        selectors = feature_selectors if feature_selectors is not None else palette_swatches
-
-        best_tool: dict[str, Any] | None = None
-        best_target_feature: Any | None = None
-        best_net_gain: int = -999999
-
-        for tool in available_tools:
-            mask = tool.get("mask")
-            if mask is None or mask.shape != canvas_matrix.shape:
-                continue
-
-            # Check mismatched pixels within this tool's application sector
-            sector_diff = mask & diff_mask
-            if not np.any(sector_diff):
-                continue
-
-            # Candidate feature: most frequent feature in target template within the sector
-            target_features = target_template[sector_diff]
-            if len(target_features) == 0:
-                continue
-            cand_feat = int(np.bincount(target_features).argmax())
-
-            # Evaluate net improvement if we stamp with cand_feat
-            corrects = int(
-                np.sum((canvas_matrix != cand_feat) & (target_template == cand_feat) & mask)
-            )
-            corrupts = int(
-                np.sum((canvas_matrix == cand_feat) & (target_template != cand_feat) & mask)
-            )
-            net_gain = corrects - corrupts
-
-            if net_gain > best_net_gain:
-                best_net_gain = net_gain
-                best_tool = tool
-                best_target_feature = cand_feat
-
-        if best_tool is None or best_target_feature is None or best_net_gain <= 0:
-            return None
-
-        tool_id = best_tool.get("tool_id")
-        # Step 1: Precondition - Feature selector match
-        if active_feature is not None and active_feature != best_target_feature:
-            selector_coord = None
-            if selectors:
-                for sw in selectors:
-                    sw_feat = sw.get("feature_id", sw.get("visual_id", sw.get("color")))
-                    if sw_feat == best_target_feature:
-                        selector_coord = sw.get("coord", sw.get("position"))
-                        break
-
-            subgoal_id = f"subgoal_select_feature_{best_target_feature}"
-            feature_subgoal = GoalNode(
-                id=subgoal_id,
-                description=f"Select feature value {best_target_feature} for pattern alignment",
-                priority=min(1.0, max(0.0, float(primary_goal.priority))),
-                resolved=False,
-                properties={
-                    "affordance": "SELECT_FEATURE",
-                    "target_feature": best_target_feature,
-                    "target_color": best_target_feature,  # backward compat
-                    "target_position": selector_coord,
-                    "parent_goal_id": primary_goal.id,
-                },
-            )
-            _commit_node(workspace, feature_subgoal)
-            return feature_subgoal
-
-        # Step 2: Precondition - Tool alignment match
-        if current_tool_id is not None and current_tool_id != tool_id:
-            subgoal_id = f"subgoal_align_tool_{tool_id}"
-            tool_subgoal = GoalNode(
-                id=subgoal_id,
-                description=f"Align tool selector to sector {tool_id}",
-                priority=min(1.0, max(0.0, float(primary_goal.priority))),
-                resolved=False,
-                properties={
-                    "affordance": "ALIGN_TOOL",
-                    "target_tool": tool_id,
-                    "nav_position": best_tool.get("nav_position"),
-                    "parent_goal_id": primary_goal.id,
-                },
-            )
-            _commit_node(workspace, tool_subgoal)
-            return tool_subgoal
-
-        # Step 3: Application - Apply stamp
-        subgoal_id = f"subgoal_apply_stamp_{tool_id}"
-        stamp_props: dict[str, Any] = {
-            "affordance": "APPLY_STAMP",
-            "target_tool": tool_id,
-            "parent_goal_id": primary_goal.id,
-        }
-        app_action = best_tool.get("application_action")
-        if app_action is not None:
-            stamp_props["action_id"] = app_action
-        stamp_subgoal = GoalNode(
-            id=subgoal_id,
-            description=f"Apply tool stamp for sector {tool_id}",
-            priority=min(1.0, max(0.0, float(primary_goal.priority))),
-            resolved=False,
-            properties=stamp_props,
-        )
-        _commit_node(workspace, stamp_subgoal)
-        return stamp_subgoal
 
     @staticmethod
     def decompose_with_skills(
