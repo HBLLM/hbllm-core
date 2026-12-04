@@ -814,29 +814,21 @@ pub fn run_stochastic_shortest_path(
     for _ in 0..iters {
         let mut max_delta = 0.0_f64;
         for sq in 0..n_sq {
-            if obstacles[sq] || lethal_costs[sq] > 0.0 {
-                continue;
-            }
-            if is_goal_sq[sq] && sq != start_sq {
+            if obstacles[sq] || lethal_costs[sq] > 0.0 || is_goal_sq[sq] {
                 continue;
             }
             let mut best_q = inf;
-            for (a_idx, &blk) in first_blocked.iter().enumerate() {
-                if sq == start_sq && blk {
-                    continue;
-                }
+            for a_idx in 0..action_kernels.len() {
                 let q = eval_q(sq, a_idx, &val);
                 if q < best_q {
                     best_q = q;
                 }
             }
-            if sq != start_sq {
-                let delta = (val[sq] - best_q).abs();
-                if delta > max_delta {
-                    max_delta = delta;
-                }
-                val[sq] = best_q;
+            let delta = (val[sq] - best_q).abs();
+            if delta > max_delta {
+                max_delta = delta;
             }
+            val[sq] = best_q;
         }
         if max_delta < 1e-3 {
             break;
@@ -881,7 +873,7 @@ pub fn run_stochastic_shortest_path(
             break;
         }
         let nxt_sq = (nr as usize) * width + (nc as usize);
-        if obstacles[nxt_sq] || lethal_costs[nxt_sq] > 0.0 {
+        if obstacles[nxt_sq] || (!is_goal_sq[nxt_sq] && lethal_costs[nxt_sq] > 0.0) {
             break;
         }
         path.push(best_a);

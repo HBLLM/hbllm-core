@@ -392,6 +392,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         prev_metadata: Mapping[str, Any] | None = None,
         curr_metadata: Mapping[str, Any] | None = None,
         curr_lattice: Any | None = None,
+        noop_attempts: int = 1,
     ) -> None:
         """Induce domain-blind motion vectors, SE(2)/continuous dynamics, and fatal/goal priors."""
         b_key = (action_id, pkey)
@@ -527,6 +528,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 probed_feature_actions=self._probed_feature_actions,
                 entity_probe_done=self._entity_probe_done,
                 separated_features=self._separated_features,
+                dr_obs=dr_obs,
+                dc_obs=dc_obs,
+                slip_rate=self._empirical_slip_rate(),
+                noop_attempts=noop_attempts,
             )
             before_fatal = set(self._fatal_features)
             before_goal = set(self._terminal_success_features)
@@ -772,6 +777,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             prev_metadata=prev_metadata,
             curr_metadata=curr_metadata,
             curr_lattice=curr_lattice,
+            noop_attempts=max(1, rec.noop_count),
         )
         if is_failure:
             self._action_progress_bias[b_key] = -10.0
@@ -1002,7 +1008,15 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
     ) -> bool:
         pkey = canonical_param_key(params)
         rec = self.experience_ledger.get((state_sig, action_id, pkey))
-        return rec is not None and rec.is_proven_dead_end
+        if rec is None:
+            return False
+        if rec.success_count > 0:
+            return False
+        if rec.fatal_count > 0:
+            return True
+        if self._empirical_slip_rate() > 0.03 and (action_id, pkey) in self._motion_vectors:
+            return rec.noop_count >= 3 and rec.mutation_count == 0
+        return rec.is_proven_dead_end
 
     def is_prefix_failed(
         self,
@@ -1714,7 +1728,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 )
                 if adj_caution_here > 0:
                     unparam_avail = {aid for aid, prm in candidates if prm is None}
-                    safe_moves: list[tuple[int, int, str, str | int]] = []
+                    safe_moves: list[tuple[int, int, int, str, str | int]] = []
                     for (m_aid, m_pk), (dr, dc) in self._motion_vectors.items():
                         if m_pk != "" or m_aid not in unparam_avail:
                             continue
@@ -1741,16 +1755,23 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                         )
                         if visits >= 3:
                             continue
+                        ortho_slip_risk = sum(
+                            1
+                            for sdr, sdc in ((int(dc), int(dr)), (-int(dc), -int(dr)))
+                            if (mr + sdr, mc + sdc) in caution_cells
+                        )
                         adj_caution_next = sum(
                             1
                             for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1))
                             if (nr + d2r, nc + d2c) in caution_cells
                         )
                         if adj_caution_next < adj_caution_here:
-                            safe_moves.append((adj_caution_next, visits, str(m_aid), m_aid))
+                            safe_moves.append(
+                                (ortho_slip_risk, adj_caution_next, visits, str(m_aid), m_aid)
+                            )
                     if safe_moves:
-                        safe_moves.sort(key=lambda item: (item[0], item[1], item[2]))
-                        chosen_aid = safe_moves[0][3]
+                        safe_moves.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+                        chosen_aid = safe_moves[0][4]
                         safe_step = PlannedStep(
                             action_id=chosen_aid,
                             params=None,

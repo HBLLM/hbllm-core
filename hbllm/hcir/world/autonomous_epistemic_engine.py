@@ -258,8 +258,10 @@ class AutonomousEpistemicEngine:
             and self.last_execution.steps[0].expected_effects
             and self.planner.active_plan_queue
         ):
-            self.planner.active_plan_queue.clear()
-            self.planner.replan_count += 1
+            exp_eff = self.last_execution.steps[0].expected_effects
+            if any(curr_facts.get(k, "__MISSING__") != v for k, v in exp_eff.items()):
+                self.planner.active_plan_queue.clear()
+                self.planner.replan_count += 1
 
         obs_terminal = (
             observation.terminal

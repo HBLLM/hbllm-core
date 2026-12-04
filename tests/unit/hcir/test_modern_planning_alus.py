@@ -716,3 +716,244 @@ def test_bayesian_lethal_prior_monotonicity_and_slip_recalibration() -> None:
     assert plan_exec is not None
     assert plan_exec.branch == "slip_recalibration"
     assert plan_exec.steps[0].action_id == 3
+
+
+def test_ssp_start_state_not_poisoned_rust_python_parity() -> None:
+    """`val[start_sq]` converges during SSP VI so start-adjacent neighbors are not poisoned."""
+    h, w = 4, 5
+    obstacles = [False] * (h * w)
+    obstacles[1 * w + 1] = True
+    obstacles[1 * w + 2] = True
+    lethal_costs = [0.0] * (h * w)
+    lethal_costs[2 * w + 2] = 5000.0
+    lethal_costs[3 * w + 2] = 5000.0
+    kernels = [
+        [(-1, 0, 0.7), (0, -1, 0.15), (0, 1, 0.15)],
+        [(1, 0, 0.7), (0, -1, 0.15), (0, 1, 0.15)],
+        [(0, -1, 0.7), (-1, 0, 0.15), (1, 0, 0.15)],
+        [(0, 1, 0.7), (-1, 0, 0.15), (1, 0, 0.15)],
+    ]
+    py_path = solve_stochastic_shortest_path_py(
+        h, w, 2, 1, [(0, 4)], obstacles, lethal_costs, kernels, [False] * 4, False, 1, 128, 64
+    )
+    move_acts = [(0, None, (-1, 0)), (1, None, (1, 0)), (2, None, (0, -1)), (3, None, (0, 1))]
+    rs_hops = plan_stochastic_shortest_path(
+        start=(2, 1),
+        target_cells={(0, 4)},
+        shape=(h, w),
+        move_acts=move_acts,
+        obstacles={(1, 1), (1, 2)},
+        other_entities=set(),
+        fatal_cells={(2, 2), (3, 2)},
+        cell_risk_map={(2, 2): 5000.0, (3, 2): 5000.0},
+        motion_histograms={
+            (0, ""): {(-1, 0): 7, (0, -1): 2, (0, 1): 1},
+            (1, ""): {(1, 0): 7, (0, -1): 2, (0, 1): 1},
+            (2, ""): {(0, -1): 7, (-1, 0): 2, (1, 0): 1},
+            (3, ""): {(0, 1): 7, (-1, 0): 2, (1, 0): 1},
+        },
+        global_slip_rate=0.30,
+        first_step_blocked_fn=lambda _a, _p: False,
+        param_key_fn=canonical_param_key,
+        adj_only=False,
+        step_stride=1,
+        use_native=True,
+    )
+    assert py_path is not None and rs_hops is not None
+    assert py_path[0] == 2
+    assert [int(h[0]) for h in rs_hops] == py_path
+
+
+def test_build_empirical_action_kernels_dirichlet_smoothing() -> None:
+    """Dirichlet smoothing preserves unobserved orthogonal slip probability when slip > 0.03."""
+    from collections.abc import Mapping
+
+    from hbllm.hcir.planning.stochastic_alu import build_empirical_action_kernels
+
+    move_acts = [(1, None, (-1, 0))]
+    hist: dict[tuple[str | int, str], Mapping[tuple[int, int], int]] = {
+        (1, ""): {(-1, 0): 5, (0, 1): 1}
+    }
+    smoothed = build_empirical_action_kernels(
+        move_acts, hist, global_slip_rate=0.25, param_key_fn=canonical_param_key
+    )
+    dist = {(dr, dc): p for dr, dc, p in smoothed[0]}
+    assert abs(sum(dist.values()) - 1.0) < 1e-9
+    assert dist[(0, -1)] > 0.01
+
+    det = build_empirical_action_kernels(
+        move_acts, hist, global_slip_rate=0.0, param_key_fn=canonical_param_key
+    )
+    det_dist = {(dr, dc): p for dr, dc, p in det[0]}
+    assert (0, -1) not in det_dist
+
+
+def test_slip_probe_and_dead_end_attribution_guards() -> None:
+    """Slips do not false-probe intended targets or false-block on a single no-op."""
+    from collections.abc import Mapping
+    from typing import Any
+
+    from hbllm.hcir.planning.dynamics_synergies import update_entity_probe_state
+    from hbllm.hcir.planning.universal import ExperienceRecord, UniversalSymbolicPlanner
+
+    probed_ent: dict[tuple[tuple[int, int], int], set[tuple[str | int, str]]] = {}
+    dir_blk: set[tuple[tuple[int, int], int, tuple[int, int]]] = set()
+    step_blk: set[tuple[tuple[int, int], int]] = set()
+    p_entities: list[Mapping[str, Any]] = [{"feat": 9, "pos": (3, 4), "reachable": True}]
+
+    # Slipped right (0, 1) when intending up (-1, 0): must NOT probe (3, 4)
+    update_entity_probe_state(
+        p_entities=p_entities,
+        p_er=4,
+        p_ec=4,
+        b_key=(1, ""),
+        moved_grid=True,
+        non_ego_mutated=False,
+        motion_vectors={(1, ""): (-1, 0)},
+        dir_blocked_targets=dir_blk,
+        step_blocked_targets=step_blk,
+        probed_entity_actions=probed_ent,
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        dr_obs=0,
+        dc_obs=1,
+        slip_rate=0.25,
+        noop_attempts=1,
+    )
+    assert ((3, 4), 9) not in probed_ent
+
+    # Single no-op under slip must NOT mark dir_blocked or probed
+    update_entity_probe_state(
+        p_entities=p_entities,
+        p_er=4,
+        p_ec=4,
+        b_key=(1, ""),
+        moved_grid=False,
+        non_ego_mutated=False,
+        motion_vectors={(1, ""): (-1, 0)},
+        dir_blocked_targets=dir_blk,
+        step_blocked_targets=step_blk,
+        probed_entity_actions=probed_ent,
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        dr_obs=0,
+        dc_obs=0,
+        slip_rate=0.25,
+        noop_attempts=1,
+    )
+    assert not dir_blk and ((3, 4), 9) not in probed_ent
+
+    # Three repeated no-ops DO confirm directional block
+    update_entity_probe_state(
+        p_entities=p_entities,
+        p_er=4,
+        p_ec=4,
+        b_key=(1, ""),
+        moved_grid=False,
+        non_ego_mutated=False,
+        motion_vectors={(1, ""): (-1, 0)},
+        dir_blocked_targets=dir_blk,
+        step_blocked_targets=step_blk,
+        probed_entity_actions=probed_ent,
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        dr_obs=0,
+        dc_obs=0,
+        slip_rate=0.25,
+        noop_attempts=3,
+    )
+    assert ((3, 4), 9, (-1, 0)) in dir_blk
+
+    planner = UniversalSymbolicPlanner()
+    planner._motion_vectors[(1, "")] = (-1, 0)
+    planner._motion_histograms[(1, "")] = {(-1, 0): 7, (0, 1): 3}
+    sig = b"s0"
+    planner.experience_ledger[(sig, 1, "")] = ExperienceRecord(noop_count=1)
+    assert not planner.is_dead_end(sig, 1, None)
+    planner.experience_ledger[(sig, 1, "")].noop_count = 3
+    assert planner.is_dead_end(sig, 1, None)
+
+
+def test_calibrate_grid_displacement_bipartite_tie_break() -> None:
+    """Tied empirical slip counts prefer unclaimed directions over claiming another action's mode."""
+    from hbllm.hcir.planning.dynamics_synergies import calibrate_grid_displacement
+
+    motion_vectors: dict[tuple[str | int, str], tuple[int, int]] = {(2, ""): (1, 0)}
+    histograms: dict[tuple[str | int, str], dict[tuple[int, int], int]] = {
+        (2, ""): {(1, 0): 8},
+        (3, ""): {(1, 0): 1},
+    }
+    non_motion: set[tuple[str | int, str]] = set()
+    moved, dr, dc = calibrate_grid_displacement(
+        prev_facts={"ego_r": 4, "ego_c": 4},
+        curr_facts={"ego_r": 4, "ego_c": 3},
+        b_key=(3, ""),
+        pkey="",
+        is_failure=False,
+        is_success=False,
+        motion_vectors=motion_vectors,
+        non_motion_actions=non_motion,
+        motion_histograms=histograms,
+    )
+    assert moved and (dr, dc) == (0, -1)
+    assert motion_vectors[(2, "")] == (1, 0)
+    assert motion_vectors[(3, "")] == (0, -1)
+
+
+def test_engine_active_plan_queue_retained_when_expected_effects_match() -> None:
+    """Surprise from derived facts must not clear `active_plan_queue` if `expected_effects` match."""
+    from collections import deque
+
+    from hbllm.hcir.bytecode import InstructionStream
+    from hbllm.hcir.planning.universal import PlannedExecution, PlannedStep, SymbolicObservation
+
+    engine = AutonomousEpistemicEngine(enable_logging=False)
+    step1 = PlannedStep(
+        action_id=4, params=None, rule_id="pursuit_hop", expected_effects={"ego_r": 2, "ego_c": 3}
+    )
+    step2 = PlannedStep(
+        action_id=2, params=None, rule_id="pursuit_hop", expected_effects={"ego_r": 3, "ego_c": 3}
+    )
+    engine.prev_facts = {"ego_r": 2, "ego_c": 2, "nbr_r": 0}
+    engine.last_action_id = 4
+    engine.last_execution = PlannedExecution(
+        steps=[step1, step2],
+        goal_id="g",
+        instruction_stream=InstructionStream(instructions=[]),
+        branch="topological_pursuit",
+        confidence=0.95,
+    )
+    engine.planner.active_plan_queue = deque([step2])
+
+    # Derived sensor fact shifts sharply, but expected_effects (ego_r=2, ego_c=3) match -> keep queue
+    engine.assimilate_feedback(
+        SymbolicObservation(
+            facts={"ego_r": 2, "ego_c": 3, "nbr_r": 9, "extra_a": 1, "extra_b": 2},
+            available_actions=(1, 2, 3, 4),
+        )
+    )
+    assert len(engine.planner.active_plan_queue) == 1
+
+    # Actual mismatch on expected_effects (ego_c stays 3 instead of 4) -> clear queue
+    step_bad = PlannedStep(
+        action_id=4, params=None, rule_id="pursuit_hop", expected_effects={"ego_r": 2, "ego_c": 4}
+    )
+    engine.prev_facts = {"ego_r": 2, "ego_c": 3}
+    engine.last_action_id = 4
+    engine.last_execution = PlannedExecution(
+        steps=[step_bad, step2],
+        goal_id="g",
+        instruction_stream=InstructionStream(instructions=[]),
+        branch="topological_pursuit",
+        confidence=0.95,
+    )
+    engine.assimilate_feedback(
+        SymbolicObservation(
+            facts={"ego_r": 2, "ego_c": 3, "nbr_r": 9, "extra_a": 1, "extra_b": 2},
+            available_actions=(1, 2, 3, 4),
+        )
+    )
+    assert len(engine.planner.active_plan_queue) == 0

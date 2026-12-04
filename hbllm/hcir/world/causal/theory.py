@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from hbllm.hcir.graph import ConceptNode, LearnedRuleNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
@@ -16,6 +16,13 @@ from hbllm.hcir.types import SecurityLevel
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.causal.predicates import CausalPredicate
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
+
+
+@runtime_checkable
+class _CommitWorkspace(Protocol):
+    tenant_id: str | None
+
+    def commit_operations(self, ops: Any, **kwargs: Any) -> Any: ...
 
 
 def invalidate_stale_context_ontology(theory: HCIRSymbolicWorldTheory) -> int:
@@ -97,11 +104,11 @@ class HCIRSymbolicWorldTheory:
         is_tiered = isinstance(workspace, TieredWorkspace)
         target_ws = workspace.brain if is_tiered else workspace
         ops = self.to_transaction_operations()
-        if not ops or not isinstance(target_ws, HCIRWorkspaceState):
+        if not ops or not isinstance(target_ws, _CommitWorkspace):
             return 0
         ws_tenant = (
             workspace.tenant_id
-            if isinstance(workspace, (TieredWorkspace, HCIRWorkspaceState))
+            if isinstance(workspace, (TieredWorkspace, _CommitWorkspace))
             else None
         )
         eff_tenant = ws_tenant or target_ws.tenant_id or "default"

@@ -26,39 +26,41 @@ def build_empirical_action_kernels(
 ) -> list[list[tuple[int, int, float]]]:
     """Build normalized displacement probability distributions per calibrated motion action."""
     slip_p = max(0.0, min(0.5, float(global_slip_rate)))
+    prior_weight = 2.0
     kernels: list[list[tuple[int, int, float]]] = []
     for aid, prm, (nom_dr, nom_dc) in move_acts:
         hist = motion_histograms.get((aid, param_key_fn(prm)), {})
-        total = sum(hist.values())
-        if total <= 0:
-            if slip_p > 0.03:
-                kernels.append(
-                    [
-                        (int(nom_dr), int(nom_dc), 1.0 - slip_p),
-                        (int(nom_dc), int(nom_dr), 0.5 * slip_p),
-                        (int(-nom_dc), int(-nom_dr), 0.5 * slip_p),
-                    ]
-                )
+        total = sum(cnt for cnt in hist.values() if cnt > 0)
+        nom_i = (int(nom_dr), int(nom_dc))
+        ortho_a = (int(nom_dc), int(nom_dr))
+        ortho_b = (-int(nom_dc), -int(nom_dr))
+        if slip_p > 0.03:
+            weights: dict[tuple[int, int], float] = {}
+            for dvec, prior_p in (
+                (nom_i, 1.0 - slip_p),
+                (ortho_a, 0.5 * slip_p),
+                (ortho_b, 0.5 * slip_p),
+            ):
+                weights[dvec] = weights.get(dvec, 0.0) + prior_weight * prior_p
+            for dvec, cnt in hist.items():
+                if cnt > 0:
+                    key = (int(dvec[0]), int(dvec[1]))
+                    weights[key] = weights.get(key, 0.0) + float(cnt)
+            w_sum = sum(weights.values())
+            if w_sum > 0.0:
+                kernels.append([(dr, dc, w / w_sum) for (dr, dc), w in weights.items() if w > 0.0])
             else:
-                kernels.append([(int(nom_dr), int(nom_dc), 1.0)])
-            continue
-
-        probs: dict[tuple[int, int], float] = {
-            (int(d[0]), int(d[1])): float(cnt) / float(total) for d, cnt in hist.items() if cnt > 0
-        }
-        # If global stochastic slip is active but this direction has only nominal samples so far,
-        # smooth in symmetric orthogonal wind outcomes so hazard clearance stays conservative.
-        if len(probs) == 1 and slip_p > 0.03:
-            only_dr, only_dc = next(iter(probs))
+                kernels.append([(nom_i[0], nom_i[1], 1.0)])
+        elif total <= 0:
+            kernels.append([(nom_i[0], nom_i[1], 1.0)])
+        else:
             kernels.append(
                 [
-                    (only_dr, only_dc, 1.0 - slip_p),
-                    (only_dc, only_dr, 0.5 * slip_p),
-                    (-only_dc, -only_dr, 0.5 * slip_p),
+                    (int(d[0]), int(d[1]), float(cnt) / float(total))
+                    for d, cnt in hist.items()
+                    if cnt > 0
                 ]
             )
-        else:
-            kernels.append([(dr, dc, p) for (dr, dc), p in probs.items()])
     return kernels
 
 
@@ -144,22 +146,17 @@ def solve_stochastic_shortest_path_py(
     for _ in range(max(1, max_iters)):
         max_delta = 0.0
         for sq in range(n_sq):
-            if obstacles[sq] or lethal_costs[sq] > 0.0:
-                continue
-            if is_goal[sq] and sq != start_sq:
+            if obstacles[sq] or lethal_costs[sq] > 0.0 or is_goal[sq]:
                 continue
             best_q = _SSP_INF
             for a_idx in range(n_acts):
-                if sq == start_sq and first_blocked[a_idx]:
-                    continue
                 q = _eval_q(sq, a_idx)
                 if q < best_q:
                     best_q = q
-            if sq != start_sq:
-                delta = abs(val[sq] - best_q)
-                if delta > max_delta:
-                    max_delta = delta
-                val[sq] = best_q
+            delta = abs(val[sq] - best_q)
+            if delta > max_delta:
+                max_delta = delta
+            val[sq] = best_q
         if max_delta < 1e-3:
             break
 
@@ -186,7 +183,7 @@ def solve_stochastic_shortest_path_py(
         if not (0 <= nr < height and 0 <= nc < width):
             break
         nxt_sq = nr * width + nc
-        if obstacles[nxt_sq] or lethal_costs[nxt_sq] > 0.0:
+        if obstacles[nxt_sq] or (not is_goal[nxt_sq] and lethal_costs[nxt_sq] > 0.0):
             break
         path.append(best_a)
         if is_goal[nxt_sq] or nxt_sq in seen_rollout:

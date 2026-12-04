@@ -328,7 +328,7 @@ class UniversalSpatialPlanMixin:
             )
 
         # 1b. Duplicate-vector slip recalibration on safe open interior cells
-        if len(move_acts) >= 2 and self._recalibration_probes < 4:
+        if len(move_acts) >= 2 and self._recalibration_probes < 6:
             vec_groups: dict[tuple[int, int], list[tuple[str | int, dict[str, Any] | None]]] = {}
             for aid, prm, vec in move_acts:
                 if prm is None:
@@ -338,6 +338,9 @@ class UniversalSpatialPlanMixin:
                 recal_cands: list[tuple[int, str, str | int, dict[str, Any] | None]] = []
                 sig_now = observation.resolved_signature()
                 for grp in colliding:
+                    max_grp_obs = max(
+                        sum(self._motion_histograms.get((a, ""), {}).values()) for a, _ in grp
+                    )
                     for aid, prm in grp:
                         if (
                             self._is_memory_blocked(observation.facts, aid)
@@ -345,8 +348,15 @@ class UniversalSpatialPlanMixin:
                             or self._is_fatal_step(observation, aid, prm)
                         ):
                             continue
-                        n_obs = sum(self._motion_histograms.get((aid, ""), {}).values())
-                        if n_obs <= 2:
+                        hist_a = self._motion_histograms.get((aid, ""), {})
+                        n_obs = sum(hist_a.values())
+                        sorted_counts = sorted(hist_a.values(), reverse=True)
+                        is_ambiguous = (
+                            len(sorted_counts) < 2
+                            or (sorted_counts[0] - sorted_counts[1]) <= 1
+                            or n_obs < max_grp_obs
+                        )
+                        if n_obs <= 4 and is_ambiguous:
                             recal_cands.append((n_obs, str(aid), aid, prm))
                 if recal_cands:
                     caution_here: set[tuple[int, int]] = set(self._fatal_positions)
@@ -355,11 +365,19 @@ class UniversalSpatialPlanMixin:
                         if ef_c not in self._terminal_success_features:
                             caution_here.update(extract_entity_footprint(ent))
                     step_s = max(1, step_stride)
-                    is_open_safe = all(
-                        (mr + dr * step_s, mc + dc * step_s) not in caution_here
-                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                    cardinals = (
+                        (mr - step_s, mc),
+                        (mr + step_s, mc),
+                        (mr, mc - step_s),
+                        (mr, mc + step_s),
                     )
-                    if is_open_safe:
+                    no_caution_adj = all(pt not in caution_here for pt in cardinals)
+                    open_nbrs = sum(
+                        1
+                        for rr, cc in cardinals
+                        if 0 <= rr < H and 0 <= cc < W and (rr, cc) not in obstacles
+                    )
+                    if no_caution_adj and open_nbrs >= 3:
                         recal_cands.sort(key=lambda item: (item[0], item[1]))
                         _, _, r_aid, r_prm = recal_cands[0]
                         self._recalibration_probes += 1
@@ -492,6 +510,15 @@ class UniversalSpatialPlanMixin:
                     cell_risk_map[pt] = max(cell_risk_map.get(pt, 0.0), risk_val)
 
         slip_rate = self._empirical_slip_rate()
+        neuromod = services.neuromodulation if services is not None else None
+        caution_scale = (
+            max(0.8, min(2.0, float(neuromod.get_threshold_factor())))
+            if neuromod is not None
+            else 1.0
+        )
+        if caution_scale != 1.0 and cell_risk_map:
+            for pt in cell_risk_map:
+                cell_risk_map[pt] *= caution_scale
 
         def _attach_pursuit_expected(steps_in: Sequence[PlannedStep]) -> list[PlannedStep]:
             cr, cc = mr, mc

@@ -71,8 +71,30 @@ def calibrate_grid_displacement(
     if motion_histograms is not None:
         hist = motion_histograms.setdefault(b_key, {})
         hist[vec] = hist.get(vec, 0) + 1
-        mode_vec = max(hist.items(), key=lambda kv: kv[1])[0]
-        motion_vectors[b_key] = mode_vec
+        weighted_cands: list[tuple[int, float, str, Vector2I, BindingKey]] = []
+        unparam_keys: list[BindingKey] = []
+        for k, k_hist in motion_histograms.items():
+            if k[1] != "" or not k_hist:
+                continue
+            unparam_keys.append(k)
+            k_total = max(1, sum(k_hist.values()))
+            for kv, kcnt in k_hist.items():
+                if kcnt > 0:
+                    weighted_cands.append((int(kcnt), float(kcnt) / float(k_total), str(k), kv, k))
+        # Assign unparameterized motion vectors via descending support without collisions first
+        weighted_cands.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+        claimed_keys: set[BindingKey] = set()
+        claimed_vecs: set[Vector2I] = set()
+        for _, _, _, cand_vec, cand_key in weighted_cands:
+            if cand_key in claimed_keys or cand_vec in claimed_vecs:
+                continue
+            motion_vectors[cand_key] = cand_vec
+            claimed_keys.add(cand_key)
+            claimed_vecs.add(cand_vec)
+        for cand_key in unparam_keys:
+            if cand_key not in claimed_keys:
+                k_hist = motion_histograms[cand_key]
+                motion_vectors[cand_key] = max(k_hist.items(), key=lambda kv: kv[1])[0]
     else:
         motion_vectors[b_key] = vec
     non_motion_actions.discard(b_key)
@@ -222,9 +244,13 @@ def update_entity_probe_state(
     probed_feature_actions: dict[int, set[BindingKey]],
     entity_probe_done: set[EntityPosKey],
     separated_features: set[int],
+    dr_obs: int = 0,
+    dc_obs: int = 0,
+    slip_rate: float = 0.0,
+    noop_attempts: int = 1,
 ) -> None:
     """Update directional blocks, reachability separations, and adjacent entity probes."""
-    if not moved_grid and b_key in motion_vectors:
+    if not moved_grid and b_key in motion_vectors and (slip_rate <= 0.03 or noop_attempts >= 3):
         vr, vc = motion_vectors[b_key]
         stepped_pos = (p_er + vr, p_ec + vc)
         all_vecs = set(motion_vectors.values())
@@ -250,7 +276,13 @@ def update_entity_probe_state(
         epos: Vector2I = (int(raw_pos[0]), int(raw_pos[1]))
         ent_cells = _extract_pg_entity_cells(ent) or {epos}
         if is_motion_act and motion_vec is not None:
-            if (p_er + motion_vec[0], p_ec + motion_vec[1]) in ent_cells:
+            if moved_grid:
+                if (p_er + dr_obs, p_ec + dc_obs) in ent_cells:
+                    probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
+            elif (slip_rate <= 0.03 or noop_attempts >= 3) and (
+                p_er + motion_vec[0],
+                p_ec + motion_vec[1],
+            ) in ent_cells:
                 probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
         elif any(abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells):
             probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
