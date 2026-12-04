@@ -225,6 +225,7 @@ def rank_pursuit_targets(
     feature_priority_boosts: Mapping[int, int] | None = None,
     obstacles: set[tuple[int, int]] | None = None,
     newly_unlocked_features: set[int] | None = None,
+    cut_set_cells: set[tuple[int, int]] | None = None,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
     """Rank reachable candidate target entities by Spelke priors, Dirichlet risk, and novelty."""
     hard_fatal = hard_fatal_features if hard_fatal_features is not None else fatal_features
@@ -290,12 +291,15 @@ def rank_pursuit_targets(
             ent_size = int(ent.get("size", 1))
             ent_count = int(ent.get("count", 0))
             is_compact_singleton = ent_count == 1 and ent_size == 1
-            is_wall_gate = False
-            if sep_count > 0 and obstacles is not None and ent_size == 1:
-                r_e, c_e = epos
-                is_wall_gate = ((r_e - 1, c_e) in obstacles and (r_e + 1, c_e) in obstacles) or (
-                    (r_e, c_e - 1) in obstacles and (r_e, c_e + 1) in obstacles
-                )
+            if cut_set_cells is not None:
+                is_wall_gate = epos in cut_set_cells
+            else:
+                is_wall_gate = False
+                if sep_count > 0 and obstacles is not None and ent_size == 1:
+                    r_e, c_e = epos
+                    is_wall_gate = (
+                        (r_e - 1, c_e) in obstacles and (r_e + 1, c_e) in obstacles
+                    ) or ((r_e, c_e - 1) in obstacles and (r_e, c_e + 1) in obstacles)
             pri = (
                 2 if is_soft_fatal else (0 if (is_goal or goal_q >= 45) else 1),
                 1 if is_moving else 0,

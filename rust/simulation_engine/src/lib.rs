@@ -19,8 +19,10 @@ use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB}
 use crate::graph_search::{
     run_frontier_bfs as rust_frontier_bfs, run_geodesic_reach as rust_geodesic_reach,
     run_multi_step_rules as rust_multi_step_rules,
-    run_stochastic_shortest_path as rust_stochastic_shortest_path, FactVal, GoalInput, PrecondVal,
-    RuleInput, TransitionGraphEngine,
+    run_stochastic_shortest_path as rust_stochastic_shortest_path,
+    run_weighted_cut_set as rust_weighted_cut_set, run_weighted_min_cut as rust_weighted_min_cut,
+    FactVal, GoalInput, PrecondVal, RuleInput, TransitionGraphEngine, WeightedCutSetOutput,
+    WeightedMinCutOutput,
 };
 use crate::rollout::{
     evaluate_parallel_rollouts as rust_eval_rollouts, ActionStep, BranchSpec,
@@ -762,6 +764,70 @@ fn solve_stochastic_shortest_path(
     }))
 }
 
+/// Weighted topological cut-set discovery over a 2D lattice with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn analyze_weighted_cut_set(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    goal_r: usize,
+    goal_c: usize,
+    blocked: Vec<bool>,
+    node_capacities: Vec<f64>,
+    deltas: Vec<(i32, i32)>,
+    goal_tolerance: f64,
+) -> PyResult<WeightedCutSetOutput> {
+    py.allow_threads(move || {
+        rust_weighted_cut_set(
+            height,
+            width,
+            start_r,
+            start_c,
+            goal_r,
+            goal_c,
+            &blocked,
+            &node_capacities,
+            &deltas,
+            goal_tolerance,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
+/// Weighted s-t min-cut / max-flow solver via Dinic's algorithm with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn compute_weighted_min_cut(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    goal_r: usize,
+    goal_c: usize,
+    traversable: Vec<bool>,
+    blocked: Vec<bool>,
+    node_capacities: Vec<f64>,
+) -> PyResult<WeightedMinCutOutput> {
+    py.allow_threads(move || {
+        rust_weighted_min_cut(
+            height,
+            width,
+            start_r,
+            start_c,
+            goal_r,
+            goal_c,
+            &traversable,
+            &blocked,
+            &node_capacities,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -774,5 +840,7 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
     m.add_function(wrap_pyfunction!(search_multi_step_rules, m)?)?;
     m.add_function(wrap_pyfunction!(solve_stochastic_shortest_path, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_weighted_cut_set, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_weighted_min_cut, m)?)?;
     Ok(())
 }

@@ -291,3 +291,28 @@ def test_cognitive_blackbox_decide_load_bearing_state_mutation():
     assert len(state.current_plan) > 0
     assert "mutation_BARRIER_OPEN" in state.current_plan[0].target_entity_id
     assert state.current_plan[0].target_pos == (2, 1)
+
+
+def test_cognitive_blackbox_harvests_skills_as_homoiconic_skill_nodes() -> None:
+    """Verify state-mutation and win skills are committed as SkillNodes with ISA v2 bytecode."""
+    from hbllm.hcir.graph import SkillNode
+
+    blackbox = CognitiveBlackbox()
+    state = blackbox.get_state("skill_env")
+    state.recent_action_history = [2, 4, 7]
+    state.recent_action_data_history = [None, None, {"x": 1}]
+
+    fb = DriverFeedback(
+        success=True,
+        reward=1.0,
+        terminated=True,
+        info={"barrier_opened": [(1, 2)]},
+    )
+    blackbox.update(DriverAction(action_id=7), fb, source_id="skill_env")
+
+    assert len(state.learned_skills) >= 1
+    for skill_id, skill in state.learned_skills.items():
+        assert skill.bytecode_stream.get("instructions")
+        node = blackbox.workspace.graph.get_node(skill_id)
+        assert isinstance(node, SkillNode)
+        assert node.bytecode_stream == skill.bytecode_stream

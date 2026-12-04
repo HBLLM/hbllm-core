@@ -55,7 +55,7 @@ class BlackboxPersistenceMixin:
             sub_seq = list(state.recent_action_history[-8:])
             sub_data = list(state.recent_action_data_history[-8:])
             skill_id = f"mut_{mutation.mutation_type}_{mutation.trigger_feature}"
-            state.learned_skills[skill_id] = HCIRSkill(
+            learned_skill = HCIRSkill(
                 skill_id=skill_id,
                 preconditions={
                     "trigger_pos": mutation.trigger_pos,
@@ -71,6 +71,8 @@ class BlackboxPersistenceMixin:
                 times_executed=1,
                 times_succeeded=1,
             )
+            state.learned_skills[skill_id] = learned_skill
+            self._commit_skill_to_workspace(learned_skill)
             logger.info(
                 "CognitiveBlackbox[%s]: Harvested procedural sub-skill '%s' (%d actions) producing %s -> %s",
                 source_id,
@@ -177,6 +179,27 @@ class BlackboxPersistenceMixin:
                 "var_state_mutations",
                 [m.to_dict() for m in state.state_mutations],
             )
+
+        # Synchronize any pending learned skills as homoiconic SkillNodes in workspace
+        for skill_id, skill in state.learned_skills.items():
+            if self.workspace.graph.get_node(skill_id) is None:
+                self._commit_skill_to_workspace(skill)
+
+    def _commit_skill_to_workspace(self: CognitiveBlackbox, skill: HCIRSkill) -> None:
+        """Persist an HCIRSkill as a homoiconic SkillNode inside the workspace graph."""
+        eff_tenant = getattr(self.workspace, "tenant_id", None) or self.tenant_id or "default"
+        node = skill.to_skill_node(tenant_id=eff_tenant)
+        self.workspace.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=node.id,
+                    node_data=node.model_dump(),
+                )
+            ],
+            author="cognitive_blackbox",
+            tenant_id=eff_tenant,
+        )
 
     def _upsert_var(self: CognitiveBlackbox, name: str, value: Any) -> None:
         """Upsert a WorldVariableNode into the workspace graph."""

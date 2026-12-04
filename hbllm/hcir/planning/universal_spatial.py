@@ -38,6 +38,7 @@ from hbllm.hcir.planning.universal_types import (
     SymbolicObservation,
     canonical_param_key,
 )
+from hbllm.hcir.topological_cut_set import TopologicalCutSetAnalyzer
 
 if TYPE_CHECKING:
     from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
@@ -334,6 +335,51 @@ class UniversalSpatialPlanMixin:
             step_blocked_targets=self._step_blocked_targets,
             goal_features=self._terminal_success_features,
         )
+        cut_set_cells: set[tuple[int, int]] | None = None
+        if sep_count > 0 and H * W <= 4096:
+            unreachable_goals: list[tuple[int, int]] = []
+            seen_ugoals: set[tuple[int, int]] = set()
+            for ent in entities:
+                if not ent.get("reachable"):
+                    upos = (int(ent["pos"][0]), int(ent["pos"][1]))
+                    if upos not in seen_ugoals:
+                        seen_ugoals.add(upos)
+                        unreachable_goals.append(upos)
+                        if len(unreachable_goals) >= 4:
+                            break
+            if unreachable_goals:
+                gate_probe_blocked = set(obstacles)
+                passability_degrees: dict[tuple[int, int], float] = {}
+                for ent in entities:
+                    if not ent.get("reachable"):
+                        continue
+                    ef_ent = int(ent.get("feat", -1))
+                    if ef_ent in self._terminal_success_features or int(ent.get("size", 1)) != 1:
+                        continue
+                    epos = (int(ent["pos"][0]), int(ent["pos"][1]))
+                    if epos == (mr, mc):
+                        continue
+                    gate_probe_blocked.add(epos)
+                    ev = self.transition_kb.evaluate_transition(ef_ent, locus=epos)
+                    mu = float(ev.prior_pass)
+                    if ev.mutates_state:
+                        mu = min(1.0, mu + 0.35)
+                    if (epos, ef_ent) in self._step_blocked_targets:
+                        mu *= 0.5
+                    passability_degrees[epos] = mu
+                cut_union: set[tuple[int, int]] = set()
+                for u_pos in unreachable_goals:
+                    cut_res = TopologicalCutSetAnalyzer.analyze_cut_set(
+                        start=(mr, mc),
+                        goal=u_pos,
+                        blocked_nodes=gate_probe_blocked,
+                        grid_shape=(H, W),
+                        step_size=step_stride,
+                        passability_degrees=passability_degrees or None,
+                    )
+                    if cut_res.cut_set:
+                        cut_union.update(cut_res.cut_set)
+                cut_set_cells = cut_union
         candidates, fatal_cells = rank_pursuit_targets(
             entities=entities,
             move_acts=move_acts,
@@ -357,6 +403,7 @@ class UniversalSpatialPlanMixin:
             feature_priority_boosts=causal_boosts,
             obstacles=obstacles,
             newly_unlocked_features=self._newly_unlocked_features,
+            cut_set_cells=cut_set_cells,
         )
         # Prevent soft cross-seed suspects from self-poisoning Dijkstra when we chose to explore them
         candidate_feats = {int(ent.get("feat", -1)) for _, ent in candidates}

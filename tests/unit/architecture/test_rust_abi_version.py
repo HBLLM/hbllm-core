@@ -112,8 +112,21 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "evaluate_support_stability",
         "search_frontier_bfs",
         "search_geodesic_reach",
+        "analyze_weighted_cut_set",
+        "compute_weighted_min_cut",
     ):
         assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.analyze_weighted_cut_set(0, 0, 0, 0, 0, 0, [], [], [], 1.5)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.analyze_weighted_cut_set(2, 2, 0, 0, 1, 1, [False], [], [], 1.5)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_weighted_min_cut(0, 0, 0, 0, 0, 0, [], [], [])
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_weighted_min_cut(
+            2, 2, 0, 0, 1, 1, [True, True], [False, False], []
+        )
 
     searcher = hbllm_simulation_engine.NativeAdversarialSearcher()
     with pytest.raises(ValueError):

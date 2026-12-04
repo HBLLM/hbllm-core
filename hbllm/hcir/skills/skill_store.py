@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,64 @@ class HCIRSkillRecord:
     avg_latency_ms: float = 0.0
     tenant_id: str = "default"
     source: str = ""
+
+
+def build_motor_skill_bytecode(
+    skill_id: str,
+    action_sequence: Sequence[int | str],
+    action_data_sequence: Sequence[dict[str, Any] | None] | None = None,
+    preconditions: Mapping[str, Any] | None = None,
+    expected_effect: Mapping[str, Any] | None = None,
+    *,
+    author: str = "hcir_skill_store",
+) -> dict[str, Any]:
+    """Compile an ordered motor/symbolic skill into a parameterized ISA v2 InstructionStream."""
+    instructions: list[Instruction] = []
+    if preconditions:
+        instructions.append(
+            Instruction(
+                opcode=Opcode.UNIFY,
+                params={"pattern": dict(preconditions), "bind": "$r0"},
+            )
+        )
+    if action_sequence:
+        data_seq = list(action_data_sequence or ())
+        for idx, act in enumerate(action_sequence):
+            act_data = data_seq[idx] if idx < len(data_seq) else None
+            params: dict[str, Any] = {
+                "skill": skill_id,
+                "step_index": idx,
+                "action_id": act,
+            }
+            if act_data is not None:
+                params["action_data"] = dict(act_data)
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.EXECUTE,
+                    params={"capability": "motor.dispatch", "params": params, "bind": "$r0"},
+                )
+            )
+    else:
+        instructions.append(
+            Instruction(
+                opcode=Opcode.QUERY,
+                params={"node_type": "skill", "label_contains": skill_id, "bind": "$r0"},
+            )
+        )
+    if expected_effect:
+        instructions.append(
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={"effect": dict(expected_effect), "bind": "$r0"},
+            )
+        )
+    instructions.append(
+        Instruction(
+            opcode=Opcode.RETURN,
+            params={"yield": ["$r0"]},
+        )
+    )
+    return InstructionStream(author=author, instructions=instructions).model_dump()
 
 
 def _build_skill_bytecode(name: str, steps: list[str], tools_used: list[str]) -> dict[str, Any]:
@@ -197,6 +256,69 @@ class HCIRSkillStore:
         )
         self._store(record)
         return record
+
+    def store_motor_skill(
+        self,
+        skill_id: str,
+        *,
+        action_sequence: Sequence[int | str] = (),
+        action_data_sequence: Sequence[dict[str, Any] | None] | None = None,
+        preconditions: Mapping[str, Any] | None = None,
+        expected_effect: Mapping[str, Any] | None = None,
+        confidence: float = 1.0,
+        times_executed: int = 0,
+        times_succeeded: int = 0,
+        tenant_id: str | None = None,
+        source: str = "cognitive_blackbox",
+    ) -> SkillNode:
+        """Persist a parameterized motor/symbolic skill directly as a homoiconic SkillNode."""
+        eff_tenant = tenant_id or self._tenant_id
+        stream_dict = build_motor_skill_bytecode(
+            skill_id,
+            action_sequence=action_sequence,
+            action_data_sequence=action_data_sequence,
+            preconditions=preconditions,
+            expected_effect=expected_effect,
+            author=source,
+        )
+        node = SkillNode(
+            id=skill_id,
+            name=skill_id,
+            skill_name=skill_id,
+            description=f"Motor/symbolic skill {skill_id}",
+            preconditions=[f"{k}={v!r}" for k, v in (preconditions or {}).items()],
+            postconditions=[f"{k}={v!r}" for k, v in (expected_effect or {}).items()],
+            success_rate=max(0.0, min(1.0, float(confidence))),
+            invocation_count=max(0, int(times_executed)),
+            bytecode_stream=stream_dict,
+            provenance=Provenance(created_by=source),
+            scope=Scope(tenant_id=eff_tenant),
+            tags=["motor_skill", "hcir_skill_store"],
+            properties={
+                "action_sequence": list(action_sequence),
+                "action_data_sequence": [
+                    dict(d) if d else None for d in (action_data_sequence or ())
+                ],
+                "preconditions_map": dict(preconditions or {}),
+                "expected_effect_map": dict(expected_effect or {}),
+                "times_executed": int(times_executed),
+                "times_succeeded": int(times_succeeded),
+                "confidence": float(confidence),
+                "source": source,
+            },
+        )
+        self._ws.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=node.id,
+                    node_data=node.model_dump(),
+                )
+            ],
+            author=source,
+            tenant_id=eff_tenant,
+        )
+        return node
 
     def get_skill(self, skill_id: str) -> HCIRSkillRecord | None:
         return self._records.get(skill_id)

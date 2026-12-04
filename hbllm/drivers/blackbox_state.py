@@ -252,11 +252,7 @@ class AgentState:
         skills: dict[str, HCIRSkill] = {}
         for sk_id, sk_data in data.get("learned_skills", {}).items():
             if isinstance(sk_data, dict):
-                skills[sk_id] = (
-                    HCIRSkill.from_dict(sk_data)
-                    if hasattr(HCIRSkill, "from_dict")
-                    else HCIRSkill(**sk_data)
-                )
+                skills[sk_id] = HCIRSkill.from_dict(sk_data)
 
         aff_rules: dict[str, ObjectAffordanceRule] = {}
         for r_k, r_v in data.get("learned_affordance_rules", {}).items():

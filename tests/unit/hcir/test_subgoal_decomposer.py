@@ -202,3 +202,116 @@ def test_induce_macro_actions_and_waypoints() -> None:
 
     waypoints = HierarchicalGoalDecomposer.extract_corridor_waypoints(path)
     assert waypoints == [(0, 0), (0, 4), (3, 4)]  # Start, Corner, End
+
+
+def test_decompose_obstacle_clearance_avoids_hardcoded_action_and_uses_learned_kb() -> None:
+    """Verify obstacle clearance has no hardcoded action 6, uses fuzzy cut-set weights, and resolves KB action."""
+    from hbllm.hcir.graph import LearnedRuleNode
+    from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
+
+    decomposer = HierarchicalGoalDecomposer()
+    ws = HCIRWorkspaceState()
+    primary_goal = GoalNode(
+        id="goal_reach",
+        description="Reach goal",
+        priority=1.0,
+        properties={"target_position": (0, 4)},
+    )
+    ws.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary_goal)])
+    blocked = {(r, 2) for r in range(5)}
+
+    # 1. Without any learned rule or KB action, no hardcoded action integer should be injected,
+    #    and fuzzy passability should prefer (3, 2) over closer (0, 2).
+    subgoal = decomposer.decompose_goal(
+        workspace=ws,
+        primary_goal=primary_goal,
+        avatar_pos=(0, 0),
+        blocked_nodes=blocked,
+        grid_shape=(5, 5),
+        passability_degrees={(3, 2): 0.9},
+    )
+    assert subgoal.id == "clear_barrier_3_2"
+    assert subgoal.properties["interaction_target"] == (3, 2)
+    assert subgoal.properties["target_position"] == (3, 1)
+    assert "action" not in subgoal.properties
+
+    # 2. With TransitionKB state-mutating action evidence, that learned action is resolved
+    kb = TransitionKnowledgeBase()
+    kb.record_action_outcome((3, 1), 9, TransitionOutcome.MUTATED_STATE, evidence="learned_open")
+    decomposer2 = HierarchicalGoalDecomposer()
+    ws2 = HCIRWorkspaceState()
+    ws2.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary_goal)])
+    subgoal2 = decomposer2.decompose_goal(
+        workspace=ws2,
+        primary_goal=primary_goal,
+        avatar_pos=(0, 0),
+        blocked_nodes=blocked,
+        grid_shape=(5, 5),
+        transition_kb=kb,
+    )
+    assert subgoal2.properties.get("action") == 9
+
+    # 3. With a workspace LearnedRuleNode encoding interaction action, resolve it too
+    decomposer3 = HierarchicalGoalDecomposer()
+    ws3 = HCIRWorkspaceState()
+    ws3.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary_goal)])
+    rule_node = LearnedRuleNode(
+        id="rule_interact_11",
+        condition="adjacent_to_gate",
+        prediction="gate_opens",
+        properties={"action_id": 11},
+    )
+    ws3.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=rule_node)])
+    subgoal3 = decomposer3.decompose_goal(
+        workspace=ws3,
+        primary_goal=primary_goal,
+        avatar_pos=(0, 0),
+        blocked_nodes=blocked,
+        grid_shape=(5, 5),
+    )
+    assert subgoal3.properties.get("action") == 11
+
+
+def test_hcir_skill_homoiconic_bytecode_and_decompose_with_skill_node() -> None:
+    """Verify HCIRSkill compiles ISA v2 bytecode, round-trips via SkillNode, and binds in decompose_with_skills."""
+    from hbllm.hcir.graph import SkillNode
+    from hbllm.hcir.subgoal_decomposer import HCIRSkill
+
+    skill = HCIRSkill(
+        skill_id="open_gate_skill",
+        preconditions={"has_key": True},
+        action_sequence=[4, 7],
+        action_data_sequence=[None, {"target": "gate"}],
+        expected_effect={"gate_open": True},
+        confidence=0.92,
+    )
+    opcodes = [ins["opcode"] for ins in skill.bytecode_stream["instructions"]]
+    assert opcodes == ["UNIFY", "EXECUTE", "EXECUTE", "ASSERT", "RETURN"]
+
+    node = skill.to_skill_node(tenant_id="t_test")
+    assert isinstance(node, SkillNode)
+    assert node.scope.tenant_id == "t_test"
+    assert node.bytecode_stream == skill.bytecode_stream
+    restored = HCIRSkill.from_skill_node(node)
+    assert restored.skill_id == "open_gate_skill"
+    assert restored.action_sequence == [4, 7]
+    assert restored.expected_effect == {"gate_open": True}
+
+    ws = HCIRWorkspaceState()
+    primary = GoalNode(id="g_main", description="Finish", priority=1.0)
+    ws.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node=primary)])
+    ws_node = skill.to_skill_node()
+    subgoals = HierarchicalGoalDecomposer.decompose_with_skills(
+        workspace=ws,
+        primary_goal=primary,
+        skills=[ws_node],
+        current_state={"gate_open": False},
+    )
+    assert len(subgoals) == 1
+    assert subgoals[0].properties["skill_node_id"] == "open_gate_skill"
+    assert isinstance(ws.graph.get_node("open_gate_skill"), SkillNode)
+    derived = [
+        e for e in ws.graph.edges_from(subgoals[0].id) if e.edge_type == HCIREdgeType.DERIVED_FROM
+    ]
+    assert len(derived) == 1
+    assert "open_gate_skill" in derived[0].targets

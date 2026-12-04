@@ -2149,7 +2149,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
 
             if state.recent_action_history:
                 macro_id = f"win_seq_len_{len(state.recent_action_history)}"
-                state.learned_skills[macro_id] = HCIRSkill(
+                win_skill = HCIRSkill(
                     skill_id=macro_id,
                     preconditions={"initial_pos": state.milestone_start_pos},
                     action_sequence=list(state.recent_action_history),
@@ -2159,6 +2159,8 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                     times_executed=1,
                     times_succeeded=1,
                 )
+                state.learned_skills[macro_id] = win_skill
+                self._commit_skill_to_workspace(win_skill)
                 logger.info(
                     "CognitiveBlackbox[%s]: Harvested macro winning skill '%s' (%d actions, reward=%.1f)",
                     source_id,
