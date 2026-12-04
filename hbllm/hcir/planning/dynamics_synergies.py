@@ -47,6 +47,7 @@ def calibrate_grid_displacement(
     is_success: bool,
     motion_vectors: dict[BindingKey, Vector2I],
     non_motion_actions: set[BindingKey],
+    motion_histograms: dict[BindingKey, dict[Vector2I, int]] | None = None,
 ) -> tuple[bool, int, int]:
     """Update discrete grid displacement calibration for unparameterized actions."""
     if is_failure or is_success:
@@ -66,7 +67,14 @@ def calibrate_grid_displacement(
     if (dr_obs == 0 and dc_obs == 0) or pkey:
         return False, dr_obs, dc_obs
 
-    motion_vectors[b_key] = (int(dr_obs), int(dc_obs))
+    vec = (int(dr_obs), int(dc_obs))
+    if motion_histograms is not None:
+        hist = motion_histograms.setdefault(b_key, {})
+        hist[vec] = hist.get(vec, 0) + 1
+        mode_vec = max(hist.items(), key=lambda kv: kv[1])[0]
+        motion_vectors[b_key] = mode_vec
+    else:
+        motion_vectors[b_key] = vec
     non_motion_actions.discard(b_key)
     return True, dr_obs, dc_obs
 
@@ -271,7 +279,9 @@ def attribute_terminal_collision(
         return
     vec = motion_vectors.get(b_key)
     hit_pos: Vector2I | None = None
-    if vec is not None:
+    if isinstance(c_er, int) and isinstance(c_ec, int) and (c_er, c_ec) != (p_er, p_ec):
+        hit_pos = (c_er, c_ec)
+    elif vec is not None:
         hit_pos = (p_er + vec[0], p_ec + vec[1])
     elif isinstance(c_er, int) and isinstance(c_ec, int):
         hit_pos = (c_er, c_ec)
@@ -288,11 +298,13 @@ def attribute_terminal_collision(
             shp = _extract_entity_shape(ent)
             if is_failure:
                 fatal_features.add(ef)
+                terminal_success_features.discard(ef)
                 fatal_positions.update(ent_cells)
                 if sz >= 2 and shp is not None:
                     fatal_shapes.add(shp)
             elif is_success:
                 terminal_success_features.add(ef)
+                fatal_features.discard(ef)
                 if sz >= 2 and shp is not None:
                     terminal_success_shapes.add(shp)
 
@@ -363,10 +375,14 @@ def invalidate_unlocked_obstacles(
     """Clear stale step-blocks when topological cut-sets shrink or static world state mutates."""
     c_sep = curr_facts.get("sep_count")
     sep_unlocked = isinstance(c_sep, int) and last_sep_count is not None and c_sep < last_sep_count
-    if sep_unlocked or (non_ego_mutated and not moved_grid and not has_dynamic_entity):
+    if sep_unlocked or (non_ego_mutated and not has_dynamic_entity):
+        blocked_keys = set(step_blocked_targets) | {
+            (pos, feat) for pos, feat, _ in dir_blocked_targets
+        }
         step_blocked_targets.clear()
         dir_blocked_targets.clear()
-        for k in [key for key in probed_entity_actions if key not in entity_probe_done]:
-            probed_entity_actions.pop(k, None)
+        for k in blocked_keys:
+            if k not in entity_probe_done:
+                probed_entity_actions.pop(k, None)
         on_unlock_fn()
     return c_sep if isinstance(c_sep, int) else last_sep_count

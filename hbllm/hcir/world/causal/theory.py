@@ -36,10 +36,22 @@ class HCIRSymbolicWorldTheory:
     goal_predicates: list[CausalPredicate] = field(default_factory=list)
     goal_features: set[Any] = field(default_factory=set)
     lethal_features: set[Any] = field(default_factory=set)
+    barrier_features: set[Any] = field(default_factory=set)
+    tool_barrier_affinities: dict[Any, Any] = field(default_factory=dict)
     action_effects: dict[Any, dict[str, Any]] = field(default_factory=dict)
 
     def induce_goal(self, feature_id: Any, evidence: str = "") -> None:
         self.goal_features.add(feature_id)
+
+    def induce_candidate_goal(self, feature_id: Any, evidence: str = "") -> None:
+        self.induce_goal(feature_id, evidence=evidence)
+        self.lethal_features.discard(feature_id)
+
+    def retract_goal(self, feature_id: Any, reason: str = "") -> None:
+        self.goal_features.discard(feature_id)
+
+    def is_barrier(self, feature_id: Any) -> bool:
+        return feature_id in self.barrier_features
 
     def record_causal_predicate(self, pred: CausalPredicate) -> None:
         self.causal_predicates.append(pred)

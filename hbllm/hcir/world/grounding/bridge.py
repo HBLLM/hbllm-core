@@ -6,6 +6,7 @@ import logging
 import math
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -1267,6 +1268,8 @@ class CorticalGroundingBridge:
         bg_feature: int,
         avatar_features: set[int],
         theory: Any,
+        *,
+        entities: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[int, dict[str, float]]:
         """Ground a natural-language mission or rule hint against active concepts and scene grid."""
         import numpy as np
@@ -1277,6 +1280,7 @@ class CorticalGroundingBridge:
         if not clean:
             return self.state.dialogue_role_priors
 
+        self.state.dialogue_role_priors.clear()
         self.process_dialogue(clean)
         compiler = HCIRCompiler(concept_store=self.concept_store, workspace=self.workspace)
         parsed_ast = compiler.parse_utterance(clean)
@@ -1304,6 +1308,19 @@ class CorticalGroundingBridge:
                             and (theory is None or not theory.is_barrier(v_int))
                         ):
                             self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
+            elif entities:
+                for ent in entities:
+                    v_int = int(ent.get("feat", -1))
+                    sz = int(ent.get("size", 1))
+                    if (
+                        v_int >= 0
+                        and v_int != target_feat
+                        and v_int != bg_feature
+                        and v_int not in avatar_features
+                        and sz <= 4
+                        and (theory is None or not theory.is_barrier(v_int))
+                    ):
+                        self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
         elif theory is not None:
             compiler.compile_utterance_to_causal_hypothesis(clean, theory=theory)
 

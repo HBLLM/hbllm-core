@@ -20,7 +20,7 @@ from hbllm.hcir.planning.stabilization_ilqr import prefers_ilqr_stabilization
 from hbllm.hcir.planning.synergies import (
     compose_reach_and_probe_synergy,
     compute_motion_stride,
-    extract_entity_cells,
+    extract_entity_footprint,
     filter_stochastic_mcts_candidates,
     find_unprobed_adjacent_action,
     plan_geodesic_reach,
@@ -88,14 +88,14 @@ class UniversalSpatialPlanMixin:
         best_h = h0
         ctr = 0
         expansions = 0
-        while pq and expansions < 420:
+        while pq and expansions < 1200:
             _, g_cost, _, (cx, cy), path = heapq.heappop(pq)
             expansions += 1
             cur_h = ((cx - gx) ** 2 + (cy - gy) ** 2) ** 0.5
             if cur_h <= 0.7 and path:
                 best_path = path
                 break
-            if len(path) >= 28:
+            if len(path) >= 64:
                 continue
             blocked_here = self._metric_step_blocked.get((cx, cy), set())
             for aid, prm, (dx, dy) in metric_acts:
@@ -316,6 +316,11 @@ class UniversalSpatialPlanMixin:
             )
 
         # 2. Rank reachable candidate targets via Spelke priors & compose approach+interact synergies
+        moving_features = {
+            int(tr.feat)
+            for tr in self._entity_tracker.tracks.values()
+            if abs(tr.vel[0]) > 0.15 or abs(tr.vel[1]) > 0.15
+        }
         candidates, fatal_cells = rank_pursuit_targets(
             entities=entities,
             move_acts=move_acts,
@@ -332,14 +337,83 @@ class UniversalSpatialPlanMixin:
             coupled_features=self._coupled_features,
             sep_count=sep_count,
             param_key_fn=canonical_param_key,
+            moving_features=moving_features,
         )
-        if not candidates:
+        if not candidates and self._cross_seed_soft_fatal and self._fatal_features:
+            reach_non_moving = [
+                e
+                for e in entities
+                if e.get("reachable")
+                and int(e.get("feat", -1)) not in moving_features
+                and int(e.get("count", 0)) == 1
+            ]
+            if reach_non_moving and all(
+                int(e.get("feat", -1)) in self._fatal_features for e in reach_non_moving
+            ):
+                self._fatal_features.clear()
+                self._cross_seed_soft_fatal = False
+                candidates, fatal_cells = rank_pursuit_targets(
+                    entities=entities,
+                    move_acts=move_acts,
+                    non_motion=non_motion,
+                    fatal_features=self._fatal_features,
+                    fatal_shapes=self._fatal_shapes,
+                    terminal_success_features=self._terminal_success_features,
+                    terminal_success_shapes=self._terminal_success_shapes,
+                    fatal_positions=self._fatal_positions,
+                    step_blocked_targets=self._step_blocked_targets,
+                    entity_probe_done=self._entity_probe_done,
+                    probed_entity_actions=self._probed_entity_actions,
+                    separated_features=self._separated_features,
+                    coupled_features=self._coupled_features,
+                    sep_count=sep_count,
+                    param_key_fn=canonical_param_key,
+                    moving_features=moving_features,
+                )
+
+        frontiers = list(pg.get("frontiers") or ())
+        if not candidates and not frontiers:
             return None
 
         start_sig = observation.resolved_signature()
-        entity_anchors = {
-            (int(e["pos"][0]), int(e["pos"][1])) for e in entities if len(e.get("pos", ())) == 2
-        }
+        all_entity_cells: set[tuple[int, int]] = set()
+        for e in entities:
+            all_entity_cells.update(extract_entity_footprint(e))
+
+        slip_risk_cells: set[tuple[int, int]] = set()
+        if self._empirical_slip_rate() > 0.05 or moving_features:
+            for fr, fc in fatal_cells:
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = fr + dr, fc + dc
+                    if 0 <= nr < H and 0 <= nc < W and (nr, nc) not in obstacles:
+                        slip_risk_cells.add((nr, nc))
+            for tr in self._entity_tracker.tracks.values():
+                if int(tr.feat) in moving_features and not tr.is_goal:
+                    tr_r, tr_c = int(round(tr.pos[0])), int(round(tr.pos[1]))
+                    for dr, dc in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = tr_r + dr, tr_c + dc
+                        if 0 <= nr < H and 0 <= nc < W:
+                            slip_risk_cells.add((nr, nc))
+
+        def _attach_pursuit_expected(steps_in: Sequence[PlannedStep]) -> list[PlannedStep]:
+            cr, cc = mr, mc
+            out: list[PlannedStep] = []
+            for st in steps_in:
+                exp_eff: dict[str, Any] = dict(st.expected_effects) if st.expected_effects else {}
+                if st.rule_id == "pursuit_hop" and not exp_eff:
+                    vec = self._motion_vectors.get((st.action_id, canonical_param_key(st.params)))
+                    if vec is not None:
+                        cr, cc = cr + vec[0], cc + vec[1]
+                        exp_eff = {"ego_r": cr, "ego_c": cc}
+                out.append(
+                    PlannedStep(
+                        action_id=st.action_id,
+                        params=st.params,
+                        rule_id=st.rule_id,
+                        expected_effects=exp_eff,
+                    )
+                )
+            return out
 
         def _first_step_blocked(aid: str | int, prm: dict[str, Any] | None) -> bool:
             return self.is_prefix_failed(start_sig, aid, prm) or self._is_fatal_step(
@@ -348,10 +422,10 @@ class UniversalSpatialPlanMixin:
 
         for _, ent in candidates:
             tpos = (int(ent["pos"][0]), int(ent["pos"][1]))
-            target_cells = extract_entity_cells(ent) or {tpos}
+            target_cells = extract_entity_footprint(ent) or {tpos}
             ef = int(ent["feat"])
             adj_only = (tpos, ef) in self._step_blocked_targets
-            other_entities = entity_anchors - {tpos}
+            other_entities = all_entity_cells - target_cells
 
             reach_hops = plan_geodesic_reach(
                 start=(mr, mc),
@@ -367,6 +441,7 @@ class UniversalSpatialPlanMixin:
                 first_step_blocked_fn=_first_step_blocked,
                 adj_only=adj_only,
                 step_stride=step_stride,
+                slip_risk_cells=slip_risk_cells,
             )
             found: list[PlannedStep] | None = (
                 [
@@ -427,6 +502,7 @@ class UniversalSpatialPlanMixin:
                         PlannedStep(action_id=aid, params=prm, rule_id=rid)
                         for aid, prm, rid in bound_hops
                     ]
+                found = _attach_pursuit_expected(found)
                 return self._build_stream_execution(
                     found,
                     goal_id=f"target_feat_{ef}",
@@ -438,6 +514,43 @@ class UniversalSpatialPlanMixin:
                 )
             elif not adj_only and 1 <= abs(mr - tpos[0]) + abs(mc - tpos[1]) <= step_stride:
                 self._step_blocked_targets.add((tpos, ef))
+
+        for raw_pt in frontiers:
+            fpos = (int(raw_pt[0]), int(raw_pt[1]))
+            if fpos == (mr, mc) or fpos in obstacles or fpos in fatal_cells:
+                continue
+            frontier_hops = plan_geodesic_reach(
+                start=(mr, mc),
+                target_pos=fpos,
+                target_feat=-2,
+                target_cells={fpos},
+                shape=(H, W),
+                move_acts=move_acts,
+                obstacles=obstacles,
+                fatal_cells=fatal_cells,
+                other_entities=all_entity_cells,
+                dir_blocked_targets=self._dir_blocked_targets,
+                first_step_blocked_fn=_first_step_blocked,
+                adj_only=False,
+                step_stride=step_stride,
+                slip_risk_cells=slip_risk_cells,
+            )
+            if frontier_hops:
+                f_steps = _attach_pursuit_expected(
+                    [
+                        PlannedStep(action_id=aid, params=prm, rule_id=rid)
+                        for aid, prm, rid in frontier_hops
+                    ]
+                )
+                return self._build_stream_execution(
+                    f_steps,
+                    goal_id="shroud_frontier",
+                    branch="shroud_frontier",
+                    confidence=0.72,
+                    workspace=workspace,
+                    services=services,
+                    execute_in_vm=execute_in_vm,
+                )
         return None
 
     def _resolve_continuous_goal_xy(

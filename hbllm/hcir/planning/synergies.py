@@ -73,6 +73,17 @@ def extract_entity_cells(ent_obj: Mapping[str, Any]) -> set[tuple[int, int]]:
     return {(int(pt[0]), int(pt[1])) for pt in raw if len(pt) == 2}
 
 
+def extract_entity_footprint(ent_obj: Mapping[str, Any]) -> set[tuple[int, int]]:
+    """Return all covered cells for an entity descriptor, falling back to its centroid anchor."""
+    raw = ent_obj.get("cells") or ()
+    cells = {
+        (int(pt[0]), int(pt[1])) for pt in raw if isinstance(pt, (list, tuple)) and len(pt) == 2
+    }
+    if cells:
+        return cells
+    return extract_entity_cells(ent_obj)
+
+
 def is_entity_of_kind(
     ent_obj: Mapping[str, Any],
     features: set[int],
@@ -204,6 +215,7 @@ def rank_pursuit_targets(
     coupled_features: set[int],
     sep_count: int,
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    moving_features: set[int] | None = None,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
     """Rank reachable candidate target entities by Spelke priors and exploration novelty."""
     fatal_cells: set[tuple[int, int]] = set(fatal_positions)
@@ -211,16 +223,15 @@ def rank_pursuit_targets(
         if not ent.get("reachable") and int(ent.get("feat", -1)) >= 0:
             separated_features.add(int(ent["feat"]))
         if is_entity_of_kind(ent, fatal_features, fatal_shapes):
-            fatal_cells.update(extract_entity_cells(ent))
+            fatal_cells.update(extract_entity_footprint(ent))
 
-    has_locked_or_sep = sep_count > 0 or bool(step_blocked_targets)
     candidates: list[tuple[tuple[int, ...], Mapping[str, Any]]] = []
     for ent in entities:
         if not ent.get("reachable") or is_entity_of_kind(ent, fatal_features, fatal_shapes):
             continue
         epos = (int(ent["pos"][0]), int(ent["pos"][1]))
         ef = int(ent.get("feat", -1))
-        ent_c = extract_entity_cells(ent)
+        ent_c = extract_entity_footprint(ent)
         if epos in fatal_positions or (ent_c and ent_c.issubset(fatal_positions)):
             continue
         step_blocked = (epos, ef) in step_blocked_targets
@@ -240,10 +251,10 @@ def rank_pursuit_targets(
         ):
             continue
         raw_gd = ent.get("geo_dist")
+        is_moving = bool(moving_features and ef in moving_features)
         pri = (
             0 if is_goal else 1,
-            0 if ef in separated_features else 1,
-            0 if (has_locked_or_sep and ent.get("paired")) else 1,
+            1 if is_moving else 0,
             0 if int(ent.get("count", 0)) == 1 else 1,
             0 if not step_blocked else 1,
             int(raw_gd if raw_gd is not None else 999),
@@ -271,10 +282,11 @@ def plan_geodesic_reach(
     step_stride: int,
     max_expansions: int = 2400,
     use_native: bool = True,
+    slip_risk_cells: set[tuple[int, int]] | None = None,
 ) -> list[PlanHop] | None:
     """Compute a clean geometric shortest-path reach without banning valid corridor turns."""
     H, W = shape
-    if use_native and _RUST_GEODESIC_FN is not None and H > 0 and W > 0:
+    if use_native and not slip_risk_cells and _RUST_GEODESIC_FN is not None and H > 0 and W > 0:
         sr, sc = start
         if 0 <= sr < H and 0 <= sc < W:
             obs_flat = [False] * (H * W)
@@ -349,6 +361,8 @@ def plan_geodesic_reach(
                 if (target_pos, target_feat, (dr, dc)) in dir_blocked_targets:
                     continue
                 step_penalty = compute_corner_step_penalty(target_pos, (dr, dc), obstacles)
+            elif slip_risk_cells and nxt in slip_risk_cells:
+                step_penalty += 80
             new_cost = cost + step_penalty
             if new_cost < best_cost.get(nxt, 10**9):
                 best_cost[nxt] = new_cost
@@ -371,7 +385,7 @@ def plan_frontier_bfs(
     param_registry: Mapping[str, dict[str, Any] | None],
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
     max_states: int = 2048,
-    max_depth: int = 24,
+    max_depth: int = 128,
     use_native: bool = True,
 ) -> list[PlanHop] | None:
     """BFS over `transition_graph` to the closest state offering unexplored non-stalled actions."""

@@ -127,6 +127,8 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._pending_expected_effects: dict[str, Any] = {}
         # Empirically calibrated domain-blind kinematics, affordances & constraints
         self._motion_vectors: dict[tuple[str | int, str], tuple[int, int]] = {}
+        self._motion_histograms: dict[tuple[str | int, str], dict[tuple[int, int], int]] = {}
+        self._cross_seed_soft_fatal: bool = False
         self._metric_vectors: dict[tuple[str | int, str], tuple[float, float]] = {}
         self._non_motion_actions: set[tuple[str | int, str]] = set()
         self._zero_motion_trials: dict[tuple[str | int, str], int] = {}
@@ -171,6 +173,29 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         """Attach a shared multi-agent blackboard so peer engines coordinate intents."""
         self._hierarchical.set_multi_agent_blackboard(blackboard)
 
+    def _empirical_slip_rate(self) -> float:
+        """Return empirical stochastic displacement divergence rate across calibrated actions."""
+        total = 0
+        modes = 0
+        for hist in self._motion_histograms.values():
+            if not hist:
+                continue
+            total += sum(hist.values())
+            modes += max(hist.values())
+        if total < 4:
+            return 0.0
+        return max(0.0, 1.0 - (modes / total))
+
+    def apply_mission_priors(self, goal_features: set[int], hazard_features: set[int]) -> None:
+        """Replace episode role sets with grounded linguistic mission priors."""
+        if goal_features:
+            self._terminal_success_features.clear()
+            self._terminal_success_features.update(goal_features)
+        self._fatal_features.clear()
+        self._fatal_features.update(hazard_features - goal_features)
+        self._cross_seed_soft_fatal = False
+        self.active_plan_queue.clear()
+
     def _assimilate_empirical_dynamics(
         self,
         *,
@@ -198,7 +223,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             is_success=is_success,
             motion_vectors=self._motion_vectors,
             non_motion_actions=self._non_motion_actions,
+            motion_histograms=self._motion_histograms,
         )
+        if is_failure:
+            self._cross_seed_soft_fatal = False
 
         se2_moved = False
         cont_moved = False
@@ -1572,18 +1600,19 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         if skill_exec is not None:
             return self._finalize_execution(skill_exec)
 
-        # 1b. Stochastic POMCP / MCTS belief-tree search
-        mcts_exec = self._plan_belief_mcts_step(
-            observation,
-            state_sig,
-            avail_ids,
-            avail_set,
-            workspace=workspace,
-            services=services,
-            execute_in_vm=execute_in_vm,
-        )
-        if mcts_exec is not None:
-            return self._finalize_execution(mcts_exec)
+        # 1b. Stochastic POMCP / MCTS belief-tree search (prioritized only with explicit goals)
+        if observation.goals:
+            mcts_exec = self._plan_belief_mcts_step(
+                observation,
+                state_sig,
+                avail_ids,
+                avail_set,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if mcts_exec is not None:
+                return self._finalize_execution(mcts_exec)
 
         # 2. Multi-step search over bottom-up induced SymbolicTransitionRules
         rule_exec = self._plan_multi_step_rules(
@@ -1628,6 +1657,19 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         )
         if topo_exec is not None:
             return self._finalize_execution(topo_exec)
+
+        if not observation.goals:
+            mcts_exec = self._plan_belief_mcts_step(
+                observation,
+                state_sig,
+                avail_ids,
+                avail_set,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
+            if mcts_exec is not None:
+                return self._finalize_execution(mcts_exec)
 
         # 3. Domain-blind candidate pool for exploration & frontier discovery
         candidates = build_exploration_candidates(
@@ -1683,7 +1725,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             )
         )
 
-    def reset_episode(self, *, retain_knowledge: bool = True) -> None:
+    def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Reset transient episode buffers while keeping learned rules/skills/failures."""
         self.episode_trajectory.clear()
         self.active_skill_id = None
@@ -1713,6 +1755,12 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._turn_blocked_moves.clear()
         self._turn_history_hashes.clear()
         self._turn_kinematics.reset_episode_counters()
+        if retain_knowledge and not is_same_context:
+            self.transition_graph.clear()
+            self.experience_ledger.clear()
+            self.failed_prefixes.clear()
+            self._belief_tree.clear()
+            self._cross_seed_soft_fatal = True
         if not retain_knowledge:
             self._belief_tree.clear()
             self._turn_kinematics = TurnBasedKinematicModel()
@@ -1727,6 +1775,8 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             self.failed_prefixes.clear()
             self.replan_count = 0
             self._motion_vectors.clear()
+            self._motion_histograms.clear()
+            self._cross_seed_soft_fatal = False
             self._metric_vectors.clear()
             self._non_motion_actions.clear()
             self._zero_motion_trials.clear()

@@ -818,19 +818,87 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
             metadata={**meta, "terminal": getattr(obs, "terminal", None)},
         )
 
-    vals, counts = np.unique(arr, return_counts=True)
-    bg = int(vals[int(np.argmax(counts))])
-    border_vals = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
-    wall_val = Counter(int(v) for v in border_vals.tolist()).most_common(1)[0][0]
-    has_wall = wall_val != bg and int(np.sum(arr == wall_val)) > max(6, arr.shape[0])
-
     H, W = arr.shape
+    prev_raw = lifter_state.get("prev_raw_arr")
+    shroud_val: int | None = lifter_state.get("shroud_val")
+    if shroud_val is None:
+        vals0, counts0 = np.unique(arr, return_counts=True)
+        if vals0.size > 0:
+            cand = int(vals0[int(np.argmax(counts0))])
+            if isinstance(prev_raw, np.ndarray) and prev_raw.shape == arr.shape:
+                newly_hidden = int(np.sum((prev_raw != cand) & (arr == cand)))
+                newly_revealed = int(np.sum((prev_raw == cand) & (arr != cand)))
+                if newly_hidden >= 3 and newly_revealed >= 3:
+                    shroud_val = cand
+                    lifter_state["shroud_val"] = cand
+            elif H >= 8 and W >= 8:
+                vis_mask0 = arr != cand
+                if vis_mask0.any() and int(np.sum(~vis_mask0)) >= int(0.40 * arr.size):
+                    rs0, cs0 = np.where(vis_mask0)
+                    r0_s, r1_s = int(rs0.min()), int(rs0.max())
+                    c0_s, c1_s = int(cs0.min()), int(cs0.max())
+                    h_span = r1_s - r0_s + 1
+                    w_span = c1_s - c0_s + 1
+                    is_one_cell_box = r0_s == 1 and r1_s == H - 2 and c0_s == 1 and c1_s == W - 2
+                    if (
+                        not is_one_cell_box
+                        and (h_span <= H - 3 or w_span <= W - 3)
+                        and len(np.unique(arr[vis_mask0])) >= 3
+                    ):
+                        shroud_val = cand
+                        lifter_state["shroud_val"] = cand
+
+    if shroud_val is not None:
+        alloc = lifter_state.get("allocentric_grid")
+        if not isinstance(alloc, np.ndarray) or alloc.shape != arr.shape:
+            alloc = arr.copy()
+        locked_mv = lifter_state.get("mover")
+        if isinstance(locked_mv, int):
+            stale_mv = (alloc == locked_mv) & (arr != locked_mv)
+            if stale_mv.any():
+                alloc[stale_mv] = int(lifter_state.get("bg_val", 0))
+        vis_mask = arr != shroud_val
+        alloc[vis_mask] = arr[vis_mask]
+        lifter_state["allocentric_grid"] = alloc
+        work_arr = alloc
+        sig = hashlib.blake2b(
+            np.ascontiguousarray(work_arr, dtype=np.int32).tobytes(), digest_size=12
+        ).digest()
+    else:
+        work_arr = arr
+    lifter_state["prev_raw_arr"] = arr.copy()
+
+    non_shroud_vals = work_arr[work_arr != shroud_val] if shroud_val is not None else work_arr
+    vals, counts = np.unique(non_shroud_vals, return_counts=True)
+    bg = int(vals[int(np.argmax(counts))]) if vals.size > 0 else 0
+    border_raw = np.concatenate([work_arr[0, :], work_arr[-1, :], work_arr[:, 0], work_arr[:, -1]])
+    border_list = [
+        int(v) for v in border_raw.tolist() if shroud_val is None or int(v) != shroud_val
+    ]
+    wall_val = Counter(border_list).most_common(1)[0][0] if border_list else bg
+    has_wall = wall_val != bg and int(np.sum(work_arr == wall_val)) > max(6, H)
+    if H >= 4 and W >= 4 and border_list:
+        b_val, b_cnt = Counter(border_list).most_common(1)[0]
+        interior = work_arr[1:-1, 1:-1]
+        int_mask = (
+            (interior != b_val) & (interior != shroud_val)
+            if shroud_val is not None
+            else (interior != b_val)
+        )
+        if (b_cnt / len(border_list)) >= 0.55 and int_mask.any():
+            bg = Counter(interior[int_mask].tolist()).most_common(1)[0][0]
+            wall_val = b_val
+            has_wall = True
+    lifter_state["bg_val"] = bg
+
     visited = np.zeros((H, W), dtype=bool)
     comps: list[tuple[int, int, tuple[int, int], tuple[int, int], list[tuple[int, int]]]] = []
     barrier_cells: set[tuple[int, int]] = set()
     for r in range(H):
         for c in range(W):
-            v = int(arr[r, c])
+            v = int(work_arr[r, c])
+            if shroud_val is not None and v == shroud_val:
+                continue
             if has_wall and v == wall_val:
                 barrier_cells.add((r, c))
             if visited[r, c] or v == bg or (has_wall and v == wall_val):
@@ -847,7 +915,7 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
                         0 <= nr < H
                         and 0 <= nc < W
                         and not visited[nr, nc]
-                        and int(arr[nr, nc]) == v
+                        and int(work_arr[nr, nc]) == v
                     ):
                         visited[nr, nc] = True
                         q.append((nr, nc))
@@ -864,23 +932,18 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
     prev_pos: dict[int, tuple[int, int]] = lifter_state.setdefault("prev_pos", {})
     locked_mover = lifter_state.get("mover")
     mover = locked_mover
-    if mover is None:
-        for f, pos in singletons.items():
-            if f in prev_pos and prev_pos[f] != pos:
-                mover = f
-                lifter_state["mover"] = f
-                break
-    elif mover not in singletons and getattr(obs, "terminal", None) is None:
-        for f, pos in singletons.items():
-            if f in prev_pos and prev_pos[f] != pos:
-                mover = f
-                lifter_state["mover"] = f
-                break
+    if mover is None or (mover not in singletons and getattr(obs, "terminal", None) is None):
+        moved_singletons = [
+            f for f, pos in singletons.items() if f in prev_pos and prev_pos[f] != pos
+        ]
+        if len(moved_singletons) == 1:
+            mover = moved_singletons[0]
+            lifter_state["mover"] = mover
     lifter_state["prev_pos"] = dict(singletons)
     if mover is None and singletons:
         if "agent_pos" in meta:
             ap0 = np.asarray(meta["agent_pos"], dtype=float)
-            guess_r = int(np.clip(round(9.5 - float(ap0[1])), 0, H - 1))
+            guess_r = int(np.clip(round((float(H) - 0.5) - float(ap0[1])), 0, H - 1))
             guess_c = int(np.clip(round(float(ap0[0]) - 0.5), 0, W - 1))
             mover = min(
                 singletons,
@@ -904,9 +967,25 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
                     continue
                 if (nr, nc) in barrier_cells:
                     continue
-                if int(arr[nr, nc]) == bg:
+                if int(work_arr[nr, nc]) == bg:
                     bfs_dist[(nr, nc)] = cd + 1
                     bq.append((nr, nc))
+
+    frontiers: list[tuple[int, int]] = []
+    if shroud_val is not None and mover_pos is not None:
+        cand_frontiers: list[tuple[int, tuple[int, int]]] = []
+        for (fr, fc), fd in bfs_dist.items():
+            if (fr, fc) == mover_pos:
+                continue
+            if any(
+                0 <= fr + dr < H
+                and 0 <= fc + dc < W
+                and int(work_arr[fr + dr, fc + dc]) == shroud_val
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+            ):
+                cand_frontiers.append((fd, (fr, fc)))
+        cand_frontiers.sort(key=lambda item: (item[0], item[1]))
+        frontiers = [pt for _, pt in cand_frontiers[:16]]
 
     entities_meta: list[dict[str, Any]] = []
     reach_count = 0
@@ -943,7 +1022,9 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
     def _cell_tok(rr: int, cc: int) -> int:
         if not (0 <= rr < H and 0 <= cc < W):
             return -1
-        val = int(arr[rr, cc])
+        val = int(work_arr[rr, cc])
+        if shroud_val is not None and val == shroud_val:
+            return -1
         if has_wall and val == wall_val:
             return -1
         return 0 if val == bg else val
@@ -982,7 +1063,7 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
         if reach_singletons:
             tr, tc = reach_singletons[0]["pos"]
             gd_val = float(reach_singletons[0]["geo_dist"])
-            gx, gy = float(tc) + 0.5, 9.5 - float(tr)
+            gx, gy = float(tc) + 0.5, (float(H) - 0.5) - float(tr)
             euclid = float(np.hypot(float(ap[0]) - gx, float(ap[1]) - gy))
             # Geodesic path avoids obstacle local minima while preserving sub-cell metric near target
             goal_dist = euclid if gd_val <= 2.0 else gd_val + (euclid % 1.0) * 0.25
@@ -992,8 +1073,11 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
         "shape": (H, W),
         "ego": mover_pos,
         "mover_feat": mover,
+        "bg_feature": int(bg),
+        "avatar_feature": int(mover) if mover is not None else None,
         "barriers": sorted(barrier_cells),
         "entities": entities_meta,
+        "frontiers": frontiers,
         "continuous": "agent_pos" in meta,
     }
     return SymbolicObservation(

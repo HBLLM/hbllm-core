@@ -343,7 +343,7 @@ class AutonomousEpistemicEngine:
         **_: Any,
     ) -> tuple[Any, dict[str, Any]]:
         """Run one Observe -> Record -> Plan -> Emit InstructionStream cognitive tick."""
-        if last_action is not None and self.last_action_id is None:
+        if last_action is not None:
             self.last_action_id = last_action
         if isinstance(observation, Mapping) and "facts" in observation:
             observation = SymbolicObservation(**dict(observation))
@@ -389,6 +389,43 @@ class AutonomousEpistemicEngine:
                     ctx=None,
                     extracted_entities=entities,
                 )
+                mission_raw = (
+                    meta.get("mission") or meta.get("instruction") or meta.get("rule_hint")
+                    if isinstance(meta, Mapping)
+                    else None
+                )
+                if isinstance(mission_raw, str):
+                    mission_clean = mission_raw.strip()
+                    if (
+                        mission_clean
+                        and mission_clean != self.grounding_bridge.state.grounded_mission_text
+                    ):
+                        pg_m = meta.get("perceptual_graph") if isinstance(meta, Mapping) else None
+                        bg_f = int(pg_m.get("bg_feature", 0)) if isinstance(pg_m, Mapping) else 0
+                        av_f = pg_m.get("avatar_feature") if isinstance(pg_m, Mapping) else None
+                        av_set = {int(av_f)} if isinstance(av_f, int) else set()
+                        pg_ents = pg_m.get("entities") if isinstance(pg_m, Mapping) else None
+                        priors = self.grounding_bridge.ground_mission_instruction(
+                            mission_clean,
+                            curr_grid=getattr(observation, "lattice", None),
+                            bg_feature=bg_f,
+                            avatar_features=av_set,
+                            theory=self.symbolic_theory,
+                            entities=pg_ents,
+                        )
+                        self.grounding_bridge.state.grounded_mission_text = mission_clean
+                        goal_feats = {
+                            int(f)
+                            for f, d in priors.items()
+                            if isinstance(f, int) and d.get("goal", 0.0) >= 0.5
+                        }
+                        haz_feats = {
+                            int(f)
+                            for f, d in priors.items()
+                            if isinstance(f, int) and d.get("hazard", 0.0) >= 0.5
+                        }
+                        if goal_feats or haz_feats:
+                            self.planner.apply_mission_priors(goal_feats, haz_feats)
             except Exception:
                 logger.warning("grounding_bridge.process_perception failed", exc_info=True)
 
@@ -495,12 +532,19 @@ class AutonomousEpistemicEngine:
         return act, meta.get("params"), meta
 
     def on_boundary(self, boundary: Any) -> None:
-        kind, retain_dyn, _ = resolve_boundary_flags(boundary)
+        kind, retain_dyn, is_same_context = resolve_boundary_flags(boundary)
         if retain_dyn:
             self.consolidate_skills()
+        self.library_learner.on_boundary(boundary)
+        if self.grounding_bridge is not None:
+            self.grounding_bridge.on_boundary(boundary)
+            self.grounding_bridge.state.grounded_mission_text = None
         if self.tiered_workspace is not None:
             self.persist_to_workspace()
-        self.planner.reset_episode(retain_knowledge=bool(retain_dyn))
+        self.planner.reset_episode(
+            retain_knowledge=bool(retain_dyn),
+            is_same_context=bool(is_same_context),
+        )
         self.prev_facts = None
         self.prev_sig = None
         self.prev_meta = None
