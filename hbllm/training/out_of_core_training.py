@@ -285,7 +285,8 @@ class OutOfCoreTrainingCorpus:
             if len(normalized) < min_chars or len(normalized) > max_chars:
                 continue
             if deduplicate:
-                digest = hashlib.sha256(normalized.encode("utf-8", errors="ignore")).hexdigest()
+                canon = _WS_RE.sub(" ", normalized).strip() if preserve_structure else normalized
+                digest = hashlib.sha256(canon.encode("utf-8", errors="ignore")).hexdigest()
                 if digest in seen_digests:
                     continue
                 seen_digests.add(digest)

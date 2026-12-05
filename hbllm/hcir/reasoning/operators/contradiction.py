@@ -31,7 +31,9 @@ from hbllm.hcir.graph import (
     PredictionErrorNode,
 )
 from hbllm.hcir.reasoning.contradiction_utils import (
+    _STOP_WORDS,
     MODAL_NEGATION_PAIRS,
+    _clean_token,
     detect_structural_contradiction,
 )
 from hbllm.hcir.reasoning.operators.base import (
@@ -249,34 +251,74 @@ class ContradictionOperator:
 
     @staticmethod
     def _detect_negation_contradictions(view: Any) -> list[dict[str, Any]]:
-        """Detect belief pairs with negation patterns."""
-        results: list[dict[str, Any]] = []
+        """Detect belief pairs with negation/antonym patterns via inverted token index."""
         beliefs: list[tuple[str, str]] = []  # (node_id, claim_lower)
-
         for node in view.nodes_by_type(HCIRNodeType.BELIEF):
             if isinstance(node, BeliefNode) and node.claim.strip():
                 beliefs.append((node.id, node.claim.strip().lower()))
 
+        if len(beliefs) < 2:
+            return []
+
+        # Build token inverted index so O(B^2) scans collapse to rare-token candidate pairs.
+        inv_index: dict[str, list[int]] = {}
+        claim_tokens: list[list[str]] = []
+        concise_indices: list[int] = []
+        low_content_indices: list[int] = []
+
+        for idx, (_, claim) in enumerate(beliefs):
+            words = [_clean_token(w) for w in claim.split() if _clean_token(w)]
+            non_stop = list(dict.fromkeys(w for w in words if w not in _STOP_WORDS))
+            tokens = non_stop if non_stop else list(dict.fromkeys(words))
+            claim_tokens.append(tokens)
+            for tok in tokens:
+                inv_index.setdefault(tok, []).append(idx)
+            if len(words) <= 2:
+                concise_indices.append(idx)
+            if len(non_stop) <= 1:
+                low_content_indices.append(idx)
+
+        candidate_pairs: set[tuple[int, int]] = set()
+        for idx, tokens in enumerate(claim_tokens):
+            if not tokens:
+                continue
+            # Pigeonhole principle for Strategy 1 & 2: at most one content token can differ,
+            # so any contradicting claim must appear in the buckets of the 2 rarest tokens.
+            sorted_toks = sorted(tokens, key=lambda t: len(inv_index.get(t, ())))
+            for tok in sorted_toks[:2]:
+                for other_idx in inv_index.get(tok, ()):
+                    if other_idx != idx:
+                        pair_idx = (idx, other_idx) if idx < other_idx else (other_idx, idx)
+                        candidate_pairs.add(pair_idx)
+
+        # Preserve Strategy 3 direct polarity check among concise phrases and low-content claims.
+        for group in (concise_indices, low_content_indices):
+            if len(group) > 250:
+                continue
+            for pos_i, i in enumerate(group):
+                for j in group[pos_i + 1 :]:
+                    candidate_pairs.add((i, j) if i < j else (j, i))
+
+        results: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
-
-        for i, (id_a, claim_a) in enumerate(beliefs):
-            for id_b, claim_b in beliefs[i + 1 :]:
-                pair = (min(id_a, id_b), max(id_a, id_b))
-                if pair in seen:
-                    continue
-
-                is_conflict, explanation, conf = detect_structural_contradiction(claim_a, claim_b)
-                if is_conflict:
-                    seen.add(pair)
-                    results.append(
-                        {
-                            "description": (f"Negation contradiction: '{claim_a}' vs '{claim_b}'"),
-                            "severity": conf,
-                            "strategy": "negation_pattern",
-                            "node_a": id_a,
-                            "node_b": id_b,
-                        }
-                    )
+        for i, j in sorted(candidate_pairs):
+            id_a, claim_a = beliefs[i]
+            id_b, claim_b = beliefs[j]
+            pair = (min(id_a, id_b), max(id_a, id_b))
+            if pair in seen:
+                continue
+            is_conflict, _explanation, conf = detect_structural_contradiction(claim_a, claim_b)
+            if is_conflict:
+                seen.add(pair)
+                results.append(
+                    {
+                        "description": f"Negation contradiction: '{claim_a}' vs '{claim_b}'",
+                        "severity": conf,
+                        "strategy": "negation_pattern",
+                        "node_a": id_a,
+                        "node_b": id_b,
+                    }
+                )
 
         return results
 

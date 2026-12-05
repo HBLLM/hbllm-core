@@ -12,25 +12,24 @@ pip install datasets
 
 ## Examples
 
-### 1. Stream Educational Subsets (`HuggingFaceFW/fineweb-edu`)
+### 1. Run the Curated Best Multi-Dataset Curriculum
+Streams balanced slices from `openstax_books`, `cosmopedia_openstax`, `wikipedia_simple`, `fineweb_edu` (`int_score >= 4`), `sciq`, `gsm8k`, and `hendrycks_math`:
+```bash
+python -m plugins.hbllm_hf_trainer --list-presets
+python -m plugins.hbllm_hf_trainer \
+  --curriculum best \
+  --max-docs 150 \
+  --world-id hf_curriculum \
+  --memory-dir ~/.hbllm/worlds/hf_curriculum
+```
+
+### 2. Stream a Named Preset (`openstax_books`, `fineweb_edu`, `wikipedia_simple`, `sciq`, etc.)
 ```bash
 python -m plugins.hbllm_hf_trainer \
-  --dataset HuggingFaceFW/fineweb-edu \
-  --subset sample-10BT \
-  --min-score-field int_score \
-  --min-score 4 \
+  --preset fineweb_edu \
   --max-docs 5000 \
   --max-propositions 25000 \
   --world-id fineweb_edu
-```
-
-### 2. Stream Synthetic Textbooks (`HuggingFaceTB/cosmopedia`)
-```bash
-python -m plugins.hbllm_hf_trainer \
-  --dataset HuggingFaceTB/cosmopedia \
-  --subset stanford \
-  --max-docs 5000 \
-  --world-id cosmopedia_knowledge
 ```
 
 ### 3. Stream Wikipedia (`wikimedia/wikipedia`) into PostgreSQL

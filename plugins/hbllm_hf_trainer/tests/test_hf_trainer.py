@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
-from plugins.hbllm_hf_trainer import HFDatasetConfig, HFHCIRTrainer, run_hf_training
+from plugins.hbllm_hf_trainer import (
+    DEFAULT_CURRICULUM_PRESETS,
+    HF_DATASET_PRESETS,
+    HFDatasetConfig,
+    HFHCIRTrainer,
+    config_from_preset,
+    run_hf_training,
+)
 
 
 def test_hf_trainer_filters_deduplicates_and_commits_propositions() -> None:
@@ -232,3 +240,147 @@ def test_hf_trainer_fictional_modality_blocks_world_facts_and_executable_skills(
         assert persistent.nodes_by_type(HCIRNodeType.SKILL) == []
     finally:
         sys_obj.close()
+
+
+def test_hf_presets_and_multi_dataset_curriculum_adapters() -> None:
+    """Preset configs and OpenStax/SciQ/GSM8K/Wikipedia/MATH adapters run hermetically."""
+    for name in DEFAULT_CURRICULUM_PRESETS:
+        assert name in HF_DATASET_PRESETS
+        cfg = config_from_preset(name, max_docs=5)
+        assert cfg.max_docs == 5
+
+    openstax_rows = [
+        {
+            "book_title": "College Physics",
+            "language": "en",
+            "chapters": [
+                {
+                    "title": "Capacitance",
+                    "abstract": "A capacitor is a passive component that stores electric energy.",
+                    "sections": [
+                        {
+                            "title": "Dielectrics",
+                            "paragraphs": [
+                                {
+                                    "text": "A dielectric is an electrical insulator that increases capacitance."
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            # Non-English book must be filtered by language_filter="en"
+            "book_title": "Fisica Universitaria",
+            "language": "es",
+            "chapters": [{"title": "Optica", "abstract": "La luz es una onda electromagnetica."}],
+        },
+    ]
+    sciq_rows = [
+        {
+            "question": "What process converts sunlight into chemical energy in plants?",
+            "correct_answer": "photosynthesis",
+            "support": "Photosynthesis is a metabolic process. Chlorophyll enables light absorption.",
+        }
+    ]
+    gsm8k_rows = [
+        {
+            "question": "A car travels 60 miles per hour for 3 hours. How far does it travel?",
+            "answer": "Distance = 60 * 3 = <<60*3=180>>180 miles.\n#### 180",
+        }
+    ]
+    wiki_rows = [
+        {
+            "id": "wiki_42",
+            "title": "Electron",
+            "text": "An electron is a subatomic particle with negative electric charge.",
+        }
+    ]
+
+    cfgs = [
+        config_from_preset("openstax_books", world_id="curr_test", tenant_id="t_curr", max_docs=5),
+        config_from_preset("sciq", world_id="curr_test", tenant_id="t_curr", max_docs=5),
+        config_from_preset("gsm8k", world_id="curr_test", tenant_id="t_curr", max_docs=5),
+        config_from_preset(
+            "wikipedia_simple", world_id="curr_test", tenant_id="t_curr", max_docs=5
+        ),
+    ]
+    report = HFHCIRTrainer().train_curriculum(
+        cfgs,
+        record_sources=[openstax_rows, sciq_rows, gsm8k_rows, wiki_rows],
+    )
+    assert (
+        report.total_docs_ingested == 5
+    )  # 2 openstax sections (es filtered) + 1 sciq + 1 gsm8k + 1 wiki
+    assert report.total_spans_indexed >= 5
+    assert report.total_propositions_committed >= 3
+    assert report.total_concepts_created >= 4
+
+
+def test_openstax_singular_paragraph_and_datasets_server_pagination(monkeypatch: Any) -> None:
+    """OpenStax singular 'paragraph' schema and mocked datasets-server pagination work."""
+    from plugins.hbllm_hf_trainer.presets import adapt_hf_row
+    from plugins.hbllm_hf_trainer.trainer import _iter_datasets_server_rows
+
+    book_row = {
+        "book_title": "Organic Chemistry",
+        "language": "en",
+        "chapters": [
+            {
+                "title": "Structure and Bonding",
+                "sections": [
+                    {"title": "Atoms", "paragraph": "Carbon forms four covalent bonds."},
+                    {"title": "Orbitals", "paragraph": "Atomic orbitals hold electrons."},
+                    {"title": "Bonds", "paragraph": "Sigma bonds align along the axis."},
+                ],
+            }
+        ],
+    }
+    secs = list(
+        adapt_hf_row(
+            book_row,
+            doc_prefix="ox",
+            row_index=0,
+            record_adapter="openstax_paragraphs",
+            max_sections_per_doc=2,
+        )
+    )
+    assert len(secs) == 2
+    assert "Carbon forms four covalent bonds." in secs[0][1]
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.offsets: list[int] = []
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def get(self, _url: str, *, params: dict[str, Any]) -> _FakeResp:
+            off = int(params["offset"])
+            self.offsets.append(off)
+            if off == 0:
+                return _FakeResp(
+                    200,
+                    {"rows": [{"row": {"id": f"r{i}", "text": "body"}} for i in range(2)]},
+                )
+            return _FakeResp(200, {"rows": []})
+
+    monkeypatch.setattr("plugins.hbllm_hf_trainer.trainer.httpx.Client", _FakeClient)
+    cfg = HFDatasetConfig(dataset_name="org/ds", max_docs=5, streaming_backend="datasets_server")
+    rows = list(_iter_datasets_server_rows(cfg, max_scan_rows=200))
+    assert [r["id"] for r in rows] == ["r0", "r1"]
