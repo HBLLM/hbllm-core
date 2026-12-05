@@ -355,6 +355,7 @@ class DiscourseComposer:
         style: str = "expository",
         tenant_id: str = "default",
         raw_text: str = "",
+        verbosity: float | None = None,
     ) -> dict[str, Any]:
         """Compose a grounded narrative or expository passage executing learned HCIR skills."""
         from hbllm.hcir.language.synthesis_evolution import LearnedDiscourseRealizer
@@ -366,6 +367,8 @@ class DiscourseComposer:
             _, inferred_style = extract_topic_and_style(raw_text, style_cues=cues)
             if inferred_style != "expository":
                 effective_style = inferred_style
+        if verbosity is not None and float(verbosity) <= 0.3 and effective_style == "expository":
+            effective_style = "summary"
         snapshot = None
         if (self._tiered_workspace is not None or self._ontology_store is not None) and clean_topic:
             from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer

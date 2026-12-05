@@ -53,6 +53,8 @@ class ChatResponse(BaseModel):
     confidence: float = 0.0
     provider_used: str | None = None
     usage: dict[str, int] | None = None
+    intervention_id: str | None = None
+    pending_intervention: bool = False
 
 
 class OpenAIMessage(BaseModel):
@@ -143,7 +145,7 @@ class KernelAgentDelegateRequest(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    """User feedback on a response (thumbs up/down for RLHF loop)."""
+    """User feedback on a response, execution, skill, or policy (ADR 010)."""
 
     tenant_id: str = Field(..., description="Tenant who sent the feedback")
     message_id: str = Field(..., description="Correlation ID of the response being rated")
@@ -151,11 +153,43 @@ class FeedbackRequest(BaseModel):
         ...,
         ge=-1,
         le=1,
-        description="-1 (bad) or 1 (good). Neutral (0) feedback is accepted but excluded from RLHF training.",
+        description="-1 (bad), 0 (neutral), 1 (good).",
     )
+    feedback_type: str = Field(
+        default="reward",
+        description="reward | correction | preference | clarification",
+    )
+    execution_id: str | None = Field(default=None, description="Linked command/execution ID")
+    skill_id: str | None = Field(default=None, description="Target SkillNode ID")
+    rule_id: str | None = Field(default=None, description="Target LearnedRuleNode ID")
+    intervention_id: str | None = Field(default=None, description="Linked HITL intervention ID")
     prompt: str | None = Field(default=None, description="Original prompt text")
     response: str | None = Field(default=None, description="Response text that was rated")
     comment: str | None = Field(default=None, description="Optional user comment")
+    corrected_action: dict[str, Any] | None = Field(
+        default=None, description="Corrected capability + params payload"
+    )
+    corrected_response: str | None = Field(default=None, description="Corrected response text")
+    preference_dimension: str | None = Field(
+        default=None, description="Soft Tier-3 ValueNode dimension"
+    )
+    preference_weight: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="Explicit preference weight [0.0, 1.0]"
+    )
+    scope_level: str = Field(
+        default="user", description="Personalization scope: user | device | tenant"
+    )
+    device_id: str | None = Field(default=None, description="Optional device scope ID")
+    fuzzy_target: dict[str, Any] | None = Field(
+        default=None,
+        description="Personal fuzzy threshold payload ({target_id, value, contextual_scope?})",
+    )
+    hard_policy: dict[str, Any] | None = Field(
+        default=None, description="ADMIN-only Tier-2 LOCAL_OWNER_POLICY ConstraintNode spec"
+    )
+    clarification: dict[str, Any] | None = Field(
+        default=None, description="Concept clarification payload ({concept, definition, domain})"
+    )
 
 
 class SyncEpisodicRequest(BaseModel):

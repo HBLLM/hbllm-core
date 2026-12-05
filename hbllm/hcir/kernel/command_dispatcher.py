@@ -63,6 +63,8 @@ class CommandExecutionReceipt:
     error: str = ""
     latency_ms: float = 0.0
     evidence_node_id: str | None = None
+    intervention_id: str | None = None
+    pending_intervention: bool = False
 
 
 @dataclass
@@ -107,9 +109,11 @@ class CommandDispatcher:
         workspace: Any | None = None,
         verb_map: dict[str, str] | None = None,
         language: str = "en",
+        intervention_service: Any | None = None,
     ) -> None:
         self._resolver = capability_resolver
         self._workspace = workspace
+        self._intervention_service = intervention_service
         from hbllm.hcir.seed.loader import load_constructions_spec
 
         self._language = language
@@ -199,29 +203,95 @@ class CommandDispatcher:
             or jurisdiction
             or runtime_context is not None
         ):
+            from hbllm.hcir.kernel.interventions import (
+                InterventionKind,
+                parse_required_trust_tier,
+            )
             from hbllm.hcir.kernel.normative import NormativeEvaluator
             from hbllm.hcir.types import AuthorityDecision
 
+            eff_delegations = list(delegations or ())
+            if self._intervention_service is not None and principal is not None:
+                eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                active_grants = self._intervention_service.list_active_delegations(
+                    tenant_id=eff_tenant,
+                    principal_id=getattr(principal, "principal_id", None),
+                )
+                eff_delegations.extend(active_grants)
+
             evaluator = NormativeEvaluator()
+            eval_workspace = (
+                getattr(self._intervention_service, "_tiered_workspace", None) or self._workspace
+            )
             verdict = evaluator.evaluate_action(
-                self._workspace,
+                eval_workspace,
                 capability=capability,
                 target=target,
                 params=params,
                 principal=principal,
                 jurisdiction=jurisdiction,
                 runtime_context=runtime_context,
-                delegations=tuple(delegations or ()),
+                delegations=tuple(eff_delegations),
                 source_provenance=source_provenance,
             )
             if not verdict.allowed:
                 ev_id = evaluator.commit_audit_evidence(
-                    self._workspace,
+                    eval_workspace,
                     verdict,
                     capability=capability,
                     target=target,
                     principal=principal,
                 )
+                if (
+                    verdict.decision == AuthorityDecision.CONFIRM_WITH_HIGHER_ROLE
+                    and self._intervention_service is not None
+                ):
+                    eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                    req_tier = parse_required_trust_tier(verdict.requires_confirmation_from)
+                    intv_record = self._intervention_service.request_intervention(
+                        kind=InterventionKind.AUTHORITY_ESCALATION,
+                        tenant_id=eff_tenant,
+                        capability=capability,
+                        target=target,
+                        params=params,
+                        reason=verdict.reason,
+                        required_trust_tier=req_tier,
+                        principal=principal,
+                        violated_constraints=verdict.violated_constraint_ids,
+                        execution_id=command_id,
+                        checkpoint_payload={
+                            "verb": verb,
+                            "capability": capability,
+                            "target": target,
+                            "params": dict(params),
+                            "command_id": command_id,
+                            "jurisdiction": jurisdiction,
+                            "runtime_context": dict(runtime_context or {}),
+                        },
+                    )
+                    latency = (time.monotonic() - t0) * 1000
+                    return CommandExecutionReceipt(
+                        command_id=command_id,
+                        verb=verb,
+                        capability=capability,
+                        target=target,
+                        success=False,
+                        result={
+                            "ok": False,
+                            "status": "pending_intervention",
+                            "intervention_id": intv_record.intervention_id,
+                            "authority_decision": verdict.decision.value,
+                            "requires_alert": verdict.requires_alert,
+                            "requires_confirmation_from": verdict.requires_confirmation_from,
+                            "violated_constraints": list(verdict.violated_constraint_ids),
+                        },
+                        error=verdict.reason,
+                        latency_ms=latency,
+                        evidence_node_id=ev_id,
+                        intervention_id=intv_record.intervention_id,
+                        pending_intervention=True,
+                    )
+
                 latency = (time.monotonic() - t0) * 1000
                 return CommandExecutionReceipt(
                     command_id=command_id,
@@ -655,6 +725,93 @@ class CommandDispatcher:
             params["instrument"] = instrument.concept_name
 
         return params
+
+    async def resume_intervention(
+        self,
+        intervention_id: str,
+        *,
+        tenant_id: str,
+        resolver: Any,
+        decision: Any,
+        modified_params: dict[str, Any] | None = None,
+        clarification: dict[str, Any] | None = None,
+        comment: str = "",
+        grant_ttl_seconds: float | None = None,
+    ) -> Any:
+        """Resolve a pending intervention and execute its checkpointed command if approved."""
+        from hbllm.hcir.kernel.interventions import (
+            InterventionResolutionResult,
+            ResolutionDecision,
+        )
+
+        if self._intervention_service is None:
+            return InterventionResolutionResult(
+                record=None,
+                accepted=False,
+                reason="InterventionService is not configured on CommandDispatcher.",
+                status_code=503,
+            )
+
+        dec = (
+            decision
+            if isinstance(decision, ResolutionDecision)
+            else ResolutionDecision(str(decision))
+        )
+        res = self._intervention_service.resolve_intervention(
+            intervention_id,
+            decision=dec,
+            resolver=resolver,
+            tenant_id=tenant_id,
+            modified_params=modified_params,
+            clarification=clarification,
+            comment=comment,
+            grant_ttl_seconds=grant_ttl_seconds,
+        )
+        if not res.accepted or res.record is None:
+            return res
+        if dec not in (ResolutionDecision.APPROVE, ResolutionDecision.MODIFY):
+            return res
+        if not res.record.capability:
+            return res
+
+        exec_params = dict(res.record.params)
+        if dec == ResolutionDecision.MODIFY and modified_params:
+            exec_params.update(dict(modified_params))
+        verb = str(res.record.checkpoint_payload.get("verb") or res.record.capability)
+        cmd_id = str(res.record.execution_id or f"cmd_{uuid.uuid4().hex[:8]}")
+        t0 = time.monotonic()
+        try:
+            exec_out = await self._resolver.resolve_and_execute(res.record.capability, exec_params)
+            latency = (time.monotonic() - t0) * 1000
+            success = exec_out.get("ok", False) if "ok" in exec_out else "error" not in exec_out
+            receipt = CommandExecutionReceipt(
+                command_id=cmd_id,
+                verb=verb,
+                capability=res.record.capability,
+                target=res.record.target,
+                success=bool(success),
+                result=exec_out,
+                error=str(exec_out.get("error", "")),
+                latency_ms=latency,
+                intervention_id=intervention_id,
+            )
+        except Exception as exc:
+            latency = (time.monotonic() - t0) * 1000
+            receipt = CommandExecutionReceipt(
+                command_id=cmd_id,
+                verb=verb,
+                capability=res.record.capability,
+                target=res.record.target,
+                success=False,
+                error=str(exc),
+                latency_ms=latency,
+                intervention_id=intervention_id,
+            )
+
+        placeholder_frame = SemanticFrame(frame_type=FrameType.COMMAND, predicate=verb)
+        receipt.evidence_node_id = self._commit_receipt(receipt, placeholder_frame)
+        res.execution_receipt = receipt
+        return res
 
     # ── Receipt Commit ────────────────────────────────────────────────
 
