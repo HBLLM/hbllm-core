@@ -1002,10 +1002,11 @@ class HybridSpanIndex:
                 dv,
             )
             sec_tup = tuple(str(p) for p in section_path)
-            self._section_paths[(tenant_id, span_id)] = sec_tup
             if hasattr(self._backend, "set_section_path"):
                 self._backend.set_section_path(str(tenant_id), str(span_id), sec_tup)
-            self._doc_spans[(tenant_id, doc_id)].add(span_id)
+            if self._disk_index_path is None:
+                self._section_paths[(tenant_id, span_id)] = sec_tup
+                self._doc_spans[(tenant_id, doc_id)].add(span_id)
 
     def remove_span(self, tenant_id: str, span_id: str) -> bool:
         with self._lock:

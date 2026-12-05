@@ -161,17 +161,14 @@ class CognitiveSystem:
         if self._closed:
             return
         self._closed = True
+        svc = self.services
+        p_ws = getattr(self.tiered_workspace, "persistent", None)
+        ont = getattr(svc, "ontology_store", None) or svc.extensions.get("ontology_store")
         stores = (
-            (
-                "persistent store",
-                getattr(getattr(self.tiered_workspace, "persistent", None), "event_store", None),
-            ),
-            (
-                "ontology store",
-                getattr(self.services, "ontology_store", None)
-                or self.services.extensions.get("ontology_store"),
-            ),
-            ("span store", getattr(self.services, "span_store", None)),
+            ("persistent store", getattr(p_ws, "event_store", None)),
+            ("ontology store", ont),
+            ("span store", getattr(svc, "span_store", None)),
+            ("hybrid span index", getattr(svc, "hybrid_span_index", None)),
         )
         for label, store_obj in stores:
             close_fn = getattr(store_obj, "close", None)

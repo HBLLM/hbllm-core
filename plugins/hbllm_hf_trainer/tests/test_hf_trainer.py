@@ -384,3 +384,94 @@ def test_openstax_singular_paragraph_and_datasets_server_pagination(monkeypatch:
     cfg = HFDatasetConfig(dataset_name="org/ds", max_docs=5, streaming_backend="datasets_server")
     rows = list(_iter_datasets_server_rows(cfg, max_scan_rows=200))
     assert [r["id"] for r in rows] == ["r0", "r1"]
+
+
+def test_parallel_hf_trainer_resume_disk_index_and_new_adapters(tmp_path: Path) -> None:
+    """ParallelHFTrainer runs multi-worker extraction, disk-backed index, and clean resume."""
+    from plugins.hbllm_hf_trainer import (
+        FULL_WEB_CURRICULUM_PRESETS,
+        ParallelHFTrainer,
+    )
+    from plugins.hbllm_hf_trainer.presets import adapt_hf_row
+
+    for name in FULL_WEB_CURRICULUM_PRESETS:
+        assert name in HF_DATASET_PRESETS
+
+    arc_docs = list(
+        adapt_hf_row(
+            {
+                "id": "arc1",
+                "question": "Which organ pumps blood through the circulatory system?",
+                "choices": {"label": ["A", "B"], "text": ["Liver", "Heart"]},
+                "answerKey": "B",
+            },
+            doc_prefix="arc",
+            row_index=0,
+            record_adapter="arc",
+        )
+    )
+    assert len(arc_docs) == 1 and "Heart" in arc_docs[0][1]
+
+    pub_docs = list(
+        adapt_hf_row(
+            {
+                "pubid": "p1",
+                "question": "Does insulin lower blood glucose?",
+                "context": {"contexts": ["Insulin facilitates cellular glucose uptake."]},
+                "long_answer": "Insulin lowers blood glucose concentration effectively.",
+            },
+            doc_prefix="pub",
+            row_index=0,
+            record_adapter="pubmedqa",
+        )
+    )
+    assert len(pub_docs) == 1 and "cellular glucose uptake" in pub_docs[0][1]
+
+    mem_dir = tmp_path / "hf_brain"
+    runner = ParallelHFTrainer(workers=2, chunk_docs=2, max_persistent_nodes=50_000)
+    sciq_rows = [
+        {
+            "question": "What gas do plants absorb during photosynthesis?",
+            "correct_answer": "carbon dioxide",
+            "support": "Plants absorb carbon dioxide through stomata during photosynthesis.",
+        },
+        {
+            "question": "What organelle conducts photosynthesis?",
+            "correct_answer": "chloroplast",
+            "support": "Chloroplasts convert light energy into chemical energy inside plant cells.",
+        },
+    ]
+    report = runner.train_full(
+        presets=("sciq", "arc_challenge"),
+        world_id="parallel_test",
+        tenant_id="t_par",
+        memory_dir=mem_dir,
+        record_sources=[
+            sciq_rows,
+            [
+                {
+                    "id": "arc_q1",
+                    "question": "What force keeps planets orbiting the Sun?",
+                    "choices": {"label": ["A", "B"], "text": ["Magnetism", "Gravity"]},
+                    "answerKey": "B",
+                }
+            ],
+        ],
+    )
+    assert report.total_docs_ingested == 3
+    assert report.total_spans_indexed == 3
+    assert (mem_dir / "spans.db").is_file()
+    assert (mem_dir / "span_index.db").is_file()
+    assert (mem_dir / "hf_seen_hashes.sqlite").is_file()
+    assert (mem_dir / "hf_training_checkpoint.json").is_file()
+
+    # Reopening on the same memory_dir skips already-completed presets cleanly.
+    resumed = runner.train_full(
+        presets=("sciq", "arc_challenge"),
+        world_id="parallel_test",
+        tenant_id="t_par",
+        memory_dir=mem_dir,
+        resume=True,
+    )
+    assert resumed.total_docs_ingested == 3
+    assert all(s.completed and s.elapsed_ms == 0.0 for s in resumed.per_dataset)

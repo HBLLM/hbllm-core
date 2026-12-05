@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hbllm.hcir.kernel.capability_resolver import (
@@ -459,7 +460,12 @@ class KernelServices:
                 else InMemorySpanStore()
             )
         if hybrid_span_index is None:
-            hybrid_span_index = HybridSpanIndex(use_native=True)
+            disk_idx_path = (
+                Path(span_store_db_path).with_name("span_index.db")
+                if span_store_db_path is not None
+                else None
+            )
+            hybrid_span_index = HybridSpanIndex(use_native=True, disk_index_path=disk_idx_path)
         if hierarchical_corpus_index is None:
             hierarchical_corpus_index = HierarchicalCorpusIndex(use_native_graph=True)
 

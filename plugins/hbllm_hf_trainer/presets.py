@@ -124,6 +124,130 @@ HF_DATASET_PRESETS: dict[str, HFDatasetPreset] = {
         text_field="problem",
         record_adapter="hendrycks_math",
     ),
+    "hendrycks_math_counting": HFDatasetPreset(
+        name="hendrycks_math_counting",
+        family="math_reasoning",
+        description="EleutherAI Hendrycks MATH (counting & probability) derivations.",
+        dataset_name="EleutherAI/hendrycks_math",
+        subset="counting_and_probability",
+        split="train",
+        text_field="problem",
+        record_adapter="hendrycks_math",
+    ),
+    "hendrycks_math_geometry": HFDatasetPreset(
+        name="hendrycks_math_geometry",
+        family="math_reasoning",
+        description="EleutherAI Hendrycks MATH (geometry) proofs & derivations.",
+        dataset_name="EleutherAI/hendrycks_math",
+        subset="geometry",
+        split="train",
+        text_field="problem",
+        record_adapter="hendrycks_math",
+    ),
+    "hendrycks_math_intermediate": HFDatasetPreset(
+        name="hendrycks_math_intermediate",
+        family="math_reasoning",
+        description="EleutherAI Hendrycks MATH (intermediate algebra) derivations.",
+        dataset_name="EleutherAI/hendrycks_math",
+        subset="intermediate_algebra",
+        split="train",
+        text_field="problem",
+        record_adapter="hendrycks_math",
+    ),
+    "hendrycks_math_number_theory": HFDatasetPreset(
+        name="hendrycks_math_number_theory",
+        family="math_reasoning",
+        description="EleutherAI Hendrycks MATH (number theory) proofs & derivations.",
+        dataset_name="EleutherAI/hendrycks_math",
+        subset="number_theory",
+        split="train",
+        text_field="problem",
+        record_adapter="hendrycks_math",
+    ),
+    "hendrycks_math_prealgebra": HFDatasetPreset(
+        name="hendrycks_math_prealgebra",
+        family="math_reasoning",
+        description="EleutherAI Hendrycks MATH (prealgebra) step-by-step solutions.",
+        dataset_name="EleutherAI/hendrycks_math",
+        subset="prealgebra",
+        split="train",
+        text_field="problem",
+        record_adapter="hendrycks_math",
+    ),
+    "hendrycks_math_precalculus": HFDatasetPreset(
+        name="hendrycks_math_precalculus",
+        family="math_reasoning",
+        description="EleutherAI Hendrycks MATH (precalculus) derivations.",
+        dataset_name="EleutherAI/hendrycks_math",
+        subset="precalculus",
+        split="train",
+        text_field="problem",
+        record_adapter="hendrycks_math",
+    ),
+    "openr1_math": HFDatasetPreset(
+        name="openr1_math",
+        family="math_reasoning",
+        description="OpenR1-Math-220k (93.7k verified mathematical problem & proof traces).",
+        dataset_name="open-r1/OpenR1-Math-220k",
+        subset="default",
+        split="train",
+        text_field="problem",
+        record_adapter="openr1_math",
+    ),
+    "arc_challenge": HFDatasetPreset(
+        name="arc_challenge",
+        family="science_qa",
+        description="AI2 ARC-Challenge grade-school science reasoning problems.",
+        dataset_name="allenai/ai2_arc",
+        subset="ARC-Challenge",
+        split="train",
+        text_field="question",
+        id_field="id",
+        record_adapter="arc",
+    ),
+    "arc_easy": HFDatasetPreset(
+        name="arc_easy",
+        family="science_qa",
+        description="AI2 ARC-Easy foundational science QA facts.",
+        dataset_name="allenai/ai2_arc",
+        subset="ARC-Easy",
+        split="train",
+        text_field="question",
+        id_field="id",
+        record_adapter="arc",
+    ),
+    "pubmedqa": HFDatasetPreset(
+        name="pubmedqa",
+        family="science_qa",
+        description="PubMedQA biomedical research contexts & conclusions.",
+        dataset_name="qiaojin/PubMedQA",
+        subset="pqa_labeled",
+        split="train",
+        text_field="question",
+        id_field="pubid",
+        record_adapter="pubmedqa",
+    ),
+    "cosmopedia_stanford": HFDatasetPreset(
+        name="cosmopedia_stanford",
+        family="textbooks",
+        description="HuggingFaceTB Cosmopedia Stanford university-level synthetic prose (1M+).",
+        dataset_name="HuggingFaceTB/cosmopedia",
+        subset="stanford",
+        split="train",
+        text_field="text",
+        record_adapter="markdown_prose",
+    ),
+    "cosmopedia_wikihow": HFDatasetPreset(
+        name="cosmopedia_wikihow",
+        family="procedural",
+        description="HuggingFaceTB Cosmopedia WikiHow procedural step-by-step guides (179k).",
+        dataset_name="HuggingFaceTB/cosmopedia",
+        subset="wikihow",
+        split="train",
+        text_field="text",
+        record_adapter="markdown_prose",
+        epistemic_modality="procedural",
+    ),
 }
 
 DEFAULT_CURRICULUM_PRESETS: tuple[str, ...] = (
@@ -134,6 +258,32 @@ DEFAULT_CURRICULUM_PRESETS: tuple[str, ...] = (
     "sciq",
     "gsm8k",
     "hendrycks_math",
+)
+
+FULL_WEB_CURRICULUM_PRESETS: tuple[str, ...] = (
+    # Phase 1: High-signal finite textbooks, science/biomedical QA, and math (complete coverage)
+    "openstax_books",
+    "sciq",
+    "pubmedqa",
+    "arc_challenge",
+    "arc_easy",
+    "gsm8k",
+    "hendrycks_math",
+    "hendrycks_math_prealgebra",
+    "hendrycks_math_counting",
+    "hendrycks_math_geometry",
+    "hendrycks_math_intermediate",
+    "hendrycks_math_number_theory",
+    "hendrycks_math_precalculus",
+    "openr1_math",
+    # Phase 2: Synthetic textbooks, procedural guides, Simple Wikipedia
+    "cosmopedia_openstax",
+    "cosmopedia_wikihow",
+    "wikipedia_simple",
+    "cosmopedia_stanford",
+    # Phase 3: Full Web & Encyclopedic Scale (6.4M Wikipedia-EN + 9.67M FineWeb-Edu)
+    "wikipedia_en",
+    "fineweb_edu",
 )
 
 
@@ -259,6 +409,57 @@ def adapt_hf_row(
         if problem and solution:
             hdr = f"# {m_type} ({level})" if level else f"# {m_type}"
             yield base_id, f"{hdr}\n\nProblem: {problem}\n\nSolution: {solution}"
+        return
+
+    if record_adapter == "openr1_math":
+        problem = str(row.get("problem") or "").strip()
+        solution = str(row.get("solution") or "").strip()
+        answer = _clean_line(row.get("answer", ""))
+        ptype = _clean_line(row.get("problem_type") or row.get("question_type") or "Mathematics")
+        if problem and (solution or answer):
+            body = f"# {ptype}\n\nProblem: {problem}"
+            if solution:
+                body += f"\n\nSolution: {solution}"
+            elif answer:
+                body += f"\n\nAnswer: {answer}"
+            yield base_id, body
+        return
+
+    if record_adapter == "arc":
+        question = str(row.get("question") or "").strip()
+        choices = row.get("choices") or {}
+        ans_key = str(row.get("answerKey") or "").strip()
+        ans_text = ""
+        if isinstance(choices, Mapping):
+            labels = list(choices.get("label") or [])
+            texts = list(choices.get("text") or [])
+            for lbl, txt in zip(labels, texts):
+                if str(lbl).strip() == ans_key:
+                    ans_text = str(txt).strip()
+                    break
+        if question and ans_text:
+            yield base_id, f"Question: {question}\n\nAnswer: {ans_text}"
+        return
+
+    if record_adapter == "pubmedqa":
+        question = str(row.get("question") or "").strip()
+        ctx = row.get("context") or {}
+        pubmed_parts: list[str] = []
+        if isinstance(ctx, Mapping):
+            contexts = ctx.get("contexts") or []
+            if isinstance(contexts, list):
+                pubmed_parts.extend(str(c).strip() for c in contexts if str(c).strip())
+        elif isinstance(ctx, str) and ctx.strip():
+            pubmed_parts.append(ctx.strip())
+        long_ans = str(row.get("long_answer") or "").strip()
+        sections_txt = "\n\n".join(pubmed_parts)
+        parts = [
+            p
+            for p in (f"# Biomedical QA: {question}" if question else "", sections_txt, long_ans)
+            if p
+        ]
+        if parts:
+            yield base_id, "\n\n".join(parts)
         return
 
     text = ""

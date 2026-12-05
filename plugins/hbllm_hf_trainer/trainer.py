@@ -307,6 +307,7 @@ class HFHCIRTrainer:
             cfg_kwargs["memory_dir"] = None
         elif config.memory_dir is not None:
             cfg_kwargs["memory_dir"] = config.memory_dir
+            cfg_kwargs["max_events_per_store"] = None
         return build_cognitive_system(CognitiveSystemConfig(**cfg_kwargs))
 
     def train(
@@ -461,9 +462,35 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--curriculum",
-        choices=("best",),
+        choices=("best", "full"),
         default=None,
-        help="Run a curated multi-dataset curriculum (best = all 7 textbooks/wiki/edu/qa/math presets)",
+        help=(
+            "Run a multi-dataset curriculum (best = 7-dataset slice; "
+            "full = parallel resumable training across all textbooks, QA, math, wiki, and FineWeb-Edu)"
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Worker processes for parallel proposition extraction (full curriculum)",
+    )
+    parser.add_argument(
+        "--chunk-docs",
+        type=int,
+        default=100,
+        help="Checkpointed commit batch size in documents (full curriculum)",
+    )
+    parser.add_argument(
+        "--max-persistent-nodes",
+        type=int,
+        default=750_000,
+        help="In-RAM CognitiveGraph guardrail before pure out-of-core span/index continuation",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Start fresh instead of resuming from hf_training_checkpoint.json",
     )
     parser.add_argument(
         "--dataset", default=None, help="HF Hub dataset ID (e.g. HuggingFaceTB/cosmopedia)"
@@ -509,6 +536,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"{preset.name:20s} [{preset.family}] {preset.dataset_name} ({preset.subset}) - {preset.description}"
             )
+        return 0
+    if args.curriculum == "full":
+        import sys
+
+        from plugins.hbllm_hf_trainer.parallel_trainer import ParallelHFTrainer
+
+        raw_argv = sys.argv[1:] if argv is None else list(argv)
+        explicit_cap = any(a == "--max-docs" or a.startswith("--max-docs=") for a in raw_argv)
+        doc_cap = args.max_docs if (explicit_cap or args.max_docs != 1_000) else None
+        if doc_cap == 0:
+            doc_cap = None
+        mem_target = args.memory_dir or "data/hf_trained_brain"
+        runner = ParallelHFTrainer(
+            workers=args.workers,
+            chunk_docs=args.chunk_docs,
+            max_persistent_nodes=args.max_persistent_nodes,
+            install_signal_handlers=True,
+        )
+
+        def _on_chunk(st: Any) -> None:
+            print(
+                f"  [hf-full] {st.preset_name:28s} rows={st.raw_rows_scanned:7d} "
+                f"docs={st.docs_ingested:7d} spans={st.spans_indexed:7d} "
+                f"props={st.propositions_committed:7d} nodes={st.nodes_committed:7d}",
+                flush=True,
+            )
+
+        full_report = runner.train_full(
+            max_docs_per_dataset=doc_cap,
+            world_id=args.world_id,
+            tenant_id=args.tenant_id,
+            memory_dir=mem_target,
+            postgres_dsn=args.postgres_dsn,
+            streaming_backend=args.streaming_backend,
+            resume=not args.no_resume,
+            on_chunk_done=_on_chunk,
+        )
+        print(
+            f"HF full curriculum {'paused' if full_report.interrupted else 'complete'}: "
+            f"datasets={len(full_report.per_dataset)} docs={full_report.total_docs_ingested} "
+            f"spans={full_report.total_spans_indexed} props={full_report.total_propositions_committed} "
+            f"nodes={full_report.total_concepts_created} memory_dir={full_report.memory_dir} "
+            f"elapsed_ms={full_report.elapsed_ms}",
+            flush=True,
+        )
         return 0
     if args.curriculum == "best":
         report = run_best_curriculum(

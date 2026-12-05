@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from plugins.hbllm_hf_trainer.parallel_trainer import (
+    ParallelDatasetStats,
+    ParallelHFTrainer,
+    ParallelTrainingReport,
+)
 from plugins.hbllm_hf_trainer.presets import (
     DEFAULT_CURRICULUM_PRESETS,
+    FULL_WEB_CURRICULUM_PRESETS,
     HF_DATASET_PRESETS,
     HFDatasetPreset,
 )
@@ -20,12 +26,16 @@ from plugins.hbllm_hf_trainer.trainer import (
 
 __all__ = [
     "DEFAULT_CURRICULUM_PRESETS",
+    "FULL_WEB_CURRICULUM_PRESETS",
     "HF_DATASET_PRESETS",
     "HFCurriculumReport",
     "HFDatasetConfig",
     "HFDatasetPreset",
     "HFHCIRTrainer",
     "HFTrainingStats",
+    "ParallelDatasetStats",
+    "ParallelHFTrainer",
+    "ParallelTrainingReport",
     "config_from_preset",
     "main",
     "run_best_curriculum",

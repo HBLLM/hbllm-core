@@ -1846,7 +1846,12 @@ class ReadingCurriculumIngestor:
             stats.store_hypernyms_added += hc
             pending_props.clear()
 
-        for tid, did in span_store.list_all_documents():
+        doc_pairs = (
+            [(tenant_id or "default", did) for did in doc_ids]
+            if doc_ids is not None and len(doc_ids) <= 5_000 and tenant_id is not None
+            else span_store.list_all_documents()
+        )
+        for tid, did in doc_pairs:
             if tenant_id is not None and tid != tenant_id:
                 continue
             if allowed_docs is not None and did not in allowed_docs:

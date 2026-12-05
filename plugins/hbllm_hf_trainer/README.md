@@ -23,7 +23,17 @@ python -m plugins.hbllm_hf_trainer \
   --memory-dir ~/.hbllm/worlds/hf_curriculum
 ```
 
-### 2. Stream a Named Preset (`openstax_books`, `fineweb_edu`, `wikipedia_simple`, `sciq`, etc.)
+### 2. Full-Scale Multi-Worker Resumable Training (`--curriculum full`)
+Runs multi-process proposition extraction + async HTTP/Parquet prefetching across all textbooks, science/biomedical QA, math (GSM8K, all 7 Hendrycks MATH topics, OpenR1-Math), Cosmopedia, Wikipedia (Simple & English `6.4M`), and FineWeb-Edu (`9.67M`) with disk-backed `HybridSpanIndex` and per-chunk checkpoints:
+```bash
+python -m plugins.hbllm_hf_trainer \
+  --curriculum full \
+  --memory-dir data/hf_trained_brain \
+  --workers 3
+```
+Interrupt anytime (`SIGINT`/`SIGTERM`) and re-run the same command to resume from the exact checkpoint offset.
+
+### 3. Stream a Named Preset (`openstax_books`, `fineweb_edu`, `wikipedia_simple`, `sciq`, etc.)
 ```bash
 python -m plugins.hbllm_hf_trainer \
   --preset fineweb_edu \
