@@ -37,7 +37,6 @@ from hbllm.hcir.nodes import (
     LearnedRuleNode,
     NodeLifecycle,
     SkillNode,
-    ValueNode,
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import (
@@ -47,6 +46,7 @@ from hbllm.hcir.types import (
     Provenance,
     ReliabilitySource,
     Scope,
+    SecurityLevel,
     TrustTier,
 )
 
@@ -88,6 +88,9 @@ class FeedbackSignal:
     corrected_response: str | None = None
     preference_dimension: str | None = None
     preference_weight: float | None = None
+    scope_level: str = "user"
+    device_id: str = "default"
+    fuzzy_target: dict[str, Any] | None = None
     hard_policy: dict[str, Any] | None = None
     clarification: dict[str, Any] | None = None
     principal: PrincipalContext | None = None
@@ -106,6 +109,7 @@ class FeedbackAssimilationResult:
     created_skill_id: str | None = None
     created_constraint_id: str | None = None
     created_value_id: str | None = None
+    created_fuzzy_id: str | None = None
     created_concept_id: str | None = None
     reason: str = ""
 
@@ -126,6 +130,7 @@ class FeedbackAssimilator:
         event_bus: KernelEventBus | None = None,
         learning_loop: LearningLoopEngine | None = None,
         library_learner: LibraryLearner | None = None,
+        personalization_service: Any | None = None,
         demotion_threshold: float = 0.35,
         min_failures_for_demotion: float = 3.0,
     ) -> None:
@@ -134,8 +139,20 @@ class FeedbackAssimilator:
         self._event_bus = event_bus
         self._learning_loop = learning_loop
         self._library_learner = library_learner
+        self._personalization = personalization_service
         self._demotion_threshold = float(demotion_threshold)
         self._min_failures_for_demotion = float(min_failures_for_demotion)
+
+    def _get_personalization_service(self) -> Any:
+        if self._personalization is None:
+            from hbllm.hcir.personalization import PersonalizationService
+
+            self._personalization = PersonalizationService(
+                workspace=self._workspace,
+                tiered_workspace=self._tiered_workspace,
+                event_bus=self._event_bus,
+            )
+        return self._personalization
 
     def attach_library_learner(self, library_learner: Any) -> None:
         """Attach a ``LibraryLearner`` for wake-sleep reward weighting."""
@@ -148,7 +165,7 @@ class FeedbackAssimilator:
         def _on_intervention_resolved(event: KernelEvent) -> None:
             data = event.data or {}
             decision = str(data.get("resolution_decision") or "").lower()
-            if decision not in ("approve", "deny", "clarify"):
+            if decision not in ("approve", "deny", "clarify", "modify"):
                 return
             tenant_id = str(data.get("tenant_id") or "default")
             raw_tier = data.get("resolver_trust_tier")
@@ -166,6 +183,27 @@ class FeedbackAssimilator:
             )
             res_payload = data.get("resolution_payload") or {}
             comment = str(res_payload.get("comment") or data.get("reason") or f"HITL {decision}")
+            pers_svc = self._get_personalization_service()
+            if decision == "modify":
+                mod_params = res_payload.get("modified_params")
+                if isinstance(mod_params, Mapping) and resolver_tier > TrustTier.UNTRUSTED:
+                    cap = str(data.get("capability") or "action")
+                    ctx_scope = str(data.get("target") or "default") or "default"
+                    for param_key, param_val in mod_params.items():
+                        if isinstance(param_val, (int, float)) and not isinstance(param_val, bool):
+                            pers_svc.update_fuzzy_threshold(
+                                tenant_id=tenant_id,
+                                target_id=f"{cap}:{param_key}",
+                                observed_value=float(param_val),
+                                principal=resolver,
+                                contextual_scope=ctx_scope,
+                                scope_level=SecurityLevel.USER,
+                                reason=(
+                                    f"Implicit threshold from HITL MODIFY {data.get('intervention_id')}"
+                                ),
+                            )
+                return
+
             if decision == "clarify":
                 clar = res_payload.get("clarification")
                 if not isinstance(clar, Mapping) or not clar:
@@ -187,6 +225,21 @@ class FeedbackAssimilator:
                 )
                 self.assimilate(signal)
                 return
+
+            if resolver_tier > TrustTier.UNTRUSTED:
+                profile = pers_svc.resolve_profile(tenant_id=tenant_id, principal=resolver)
+                caution_delta = 0.05 if decision == "deny" else -0.02
+                next_caution = max(
+                    0.15, min(1.0, float(profile.confirmation_caution) + caution_delta)
+                )
+                pers_svc.set_preference(
+                    tenant_id=tenant_id,
+                    dimension="confirmation_caution",
+                    weight=next_caution,
+                    principal=resolver,
+                    scope_level=SecurityLevel.USER,
+                    reason=f"Implicit caution adjustment from HITL {decision}",
+                )
 
             rating = -0.5 if decision == "deny" else 0.5
             signal = FeedbackSignal(
@@ -478,48 +531,86 @@ class FeedbackAssimilator:
         created_skill_id: str | None = None
         created_constraint_id: str | None = None
         created_value_id: str | None = None
+        created_fuzzy_id: str | None = None
         created_concept_id: str | None = None
         trust_gated = False
         notes: list[str] = []
 
-        # 1. Soft preference ValueNode (allowed for GUEST+)
+        eff_principal = signal.principal or PrincipalContext(
+            principal_id="default",
+            role_tag="member",
+            trust_tier=TrustTier.MEMBER,
+            auth_method="internal",
+            auth_confidence=1.0,
+        )
+        raw_scope = str(signal.scope_level or "user").strip().lower()
+        target_scope = (
+            SecurityLevel(raw_scope)
+            if raw_scope in ("user", "tenant", "device")
+            else SecurityLevel.USER
+        )
+        pers_svc = self._get_personalization_service()
+
+        # 1. Soft preference ValueNode (allowed for GUEST+ at USER/DEVICE, ADMIN+ at TENANT)
         if signal.preference_dimension:
             dim = str(signal.preference_dimension).strip()
             if dim:
-                val_id = f"val_pref_{_safe_slug(eff_tenant)}_{_safe_slug(dim)}"
-                existing_val = self._find_tenant_node(val_id, ValueNode, tenant_id=eff_tenant)
-                base_weight = existing_val.weight if existing_val is not None else 0.5
                 if signal.preference_weight is not None:
                     new_weight = max(0.0, min(1.0, float(signal.preference_weight)))
                 else:
+                    prof = pers_svc.resolve_profile(
+                        tenant_id=eff_tenant,
+                        principal=eff_principal,
+                        device_id=signal.device_id,
+                    )
+                    existing_pref = prof.preferences.get(dim)
+                    base_weight = existing_pref.weight if existing_pref is not None else 0.5
                     delta = 0.15 * float(signal.rating) if signal.rating != 0 else 0.1
                     new_weight = max(0.0, min(1.0, base_weight + delta))
-                val_node = ValueNode(
-                    id=val_id,
+                p_ok, _p_code, p_msg, p_node_id = pers_svc.set_preference(
+                    tenant_id=eff_tenant,
                     dimension=dim,
                     weight=new_weight,
-                    provenance=Provenance(
-                        created_by="feedback_assimilator",
-                        reason=signal.comment or f"Preference feedback on '{dim}'",
-                    ),
-                    scope=Scope(tenant_id=eff_tenant),
-                    tags=["human_preference", f"dim:{dim}"],
-                    properties={"last_feedback_id": signal.feedback_id},
+                    principal=eff_principal,
+                    scope_level=target_scope,
+                    device_id=signal.device_id,
+                    value_metadata={"last_feedback_id": signal.feedback_id},
+                    reason=signal.comment or f"Preference feedback on '{dim}'",
+                    now=signal.timestamp,
                 )
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE,
-                        node_id=val_node.id,
-                        node_data=val_node.model_dump(mode="json"),
-                    )
-                )
-                created_value_id = val_node.id
-                updated_ids.append(val_node.id)
+                if p_ok and p_node_id is not None:
+                    created_value_id = p_node_id
+                    updated_ids.append(p_node_id)
+                elif not p_ok:
+                    trust_gated = True
+                    notes.append(p_msg)
 
-        # GUEST stops here (soft preferences only)
+        # 1b. Personal fuzzy threshold adaptation (allowed for GUEST+ at USER/DEVICE)
+        if signal.fuzzy_target and isinstance(signal.fuzzy_target, Mapping):
+            f_target = str(signal.fuzzy_target.get("target_id") or "").strip()
+            f_val = signal.fuzzy_target.get("value")
+            if f_target and isinstance(f_val, (int, float)) and not isinstance(f_val, bool):
+                f_ctx = str(signal.fuzzy_target.get("contextual_scope") or "default")
+                f_ok, _f_code, f_msg, f_node_id = pers_svc.update_fuzzy_threshold(
+                    tenant_id=eff_tenant,
+                    target_id=f_target,
+                    observed_value=float(f_val),
+                    principal=eff_principal,
+                    contextual_scope=f_ctx,
+                    scope_level=target_scope,
+                    device_id=signal.device_id,
+                    reason=signal.comment or f"Fuzzy feedback on '{f_target}'",
+                    now=signal.timestamp,
+                )
+                if f_ok and f_node_id is not None:
+                    created_fuzzy_id = f_node_id
+                    updated_ids.append(f_node_id)
+                elif not f_ok:
+                    trust_gated = True
+                    notes.append(f_msg)
+
+        # GUEST stops here (soft preferences & personal fuzzy thresholds only)
         if eff_tier == TrustTier.GUEST:
-            if ops:
-                self._commit_ops(ops, tenant_id=eff_tenant, reason="guest_soft_preference")
             if (
                 signal.skill_id
                 or signal.rule_id
@@ -536,6 +627,7 @@ class FeedbackAssimilator:
                 trust_gated=trust_gated,
                 updated_node_ids=updated_ids,
                 created_value_id=created_value_id,
+                created_fuzzy_id=created_fuzzy_id,
                 reason=" ".join(notes) or "Soft preference updated.",
             )
 
@@ -718,6 +810,7 @@ class FeedbackAssimilator:
                         updated_node_ids=updated_ids,
                         created_skill_id=created_skill_id,
                         created_value_id=created_value_id,
+                        created_fuzzy_id=created_fuzzy_id,
                         created_concept_id=created_concept_id,
                         reason=c_reason,
                     )
@@ -752,6 +845,7 @@ class FeedbackAssimilator:
                         "created_skill_id": created_skill_id,
                         "created_constraint_id": created_constraint_id,
                         "created_value_id": created_value_id,
+                        "created_fuzzy_id": created_fuzzy_id,
                         "created_concept_id": created_concept_id,
                     },
                 )
@@ -766,6 +860,7 @@ class FeedbackAssimilator:
             created_skill_id=created_skill_id,
             created_constraint_id=created_constraint_id,
             created_value_id=created_value_id,
+            created_fuzzy_id=created_fuzzy_id,
             created_concept_id=created_concept_id,
             reason=" ".join(notes) or "Feedback assimilated into HCIR.",
         )

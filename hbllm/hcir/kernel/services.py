@@ -120,6 +120,7 @@ class _ServiceExtensions(MutableMapping[str, Any]):
         "autonomy_metrics",
         "intervention_service",
         "feedback_assimilator",
+        "personalization_service",
     )
 
     def __init__(self, services: KernelServices, entries: MutableMapping[str, Any]) -> None:
@@ -223,6 +224,7 @@ class KernelServices:
     hierarchical_corpus_index: Any | None = None
     intervention_service: Any | None = None
     feedback_assimilator: Any | None = None
+    personalization_service: Any | None = None
 
     # Extension point for future services
     extensions: MutableMapping[str, Any] = field(default_factory=dict)
@@ -544,16 +546,23 @@ class KernelServices:
 
         from hbllm.hcir.feedback import FeedbackAssimilator
         from hbllm.hcir.kernel.interventions import InterventionService
+        from hbllm.hcir.personalization import PersonalizationService
 
         intervention_svc = InterventionService(
             workspace=workspace,
             event_bus=event_bus,
             tiered_workspace=tiered_workspace,
         )
+        personalization_svc = PersonalizationService(
+            workspace=workspace,
+            tiered_workspace=tiered_workspace,
+            event_bus=event_bus,
+        )
         feedback_svc = FeedbackAssimilator(
             workspace=workspace,
             tiered_workspace=tiered_workspace,
             event_bus=event_bus,
+            personalization_service=personalization_svc,
         )
         feedback_svc.attach_event_bus(event_bus)
 
@@ -577,4 +586,5 @@ class KernelServices:
             hierarchical_corpus_index=hierarchical_corpus_index,
             intervention_service=intervention_svc,
             feedback_assimilator=feedback_svc,
+            personalization_service=personalization_svc,
         )

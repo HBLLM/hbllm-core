@@ -176,6 +176,14 @@ class FeedbackRequest(BaseModel):
     preference_weight: float | None = Field(
         default=None, ge=0.0, le=1.0, description="Explicit preference weight [0.0, 1.0]"
     )
+    scope_level: str = Field(
+        default="user", description="Personalization scope: user | device | tenant"
+    )
+    device_id: str | None = Field(default=None, description="Optional device scope ID")
+    fuzzy_target: dict[str, Any] | None = Field(
+        default=None,
+        description="Personal fuzzy threshold payload ({target_id, value, contextual_scope?})",
+    )
     hard_policy: dict[str, Any] | None = Field(
         default=None, description="ADMIN-only Tier-2 LOCAL_OWNER_POLICY ConstraintNode spec"
     )

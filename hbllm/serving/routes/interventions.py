@@ -238,10 +238,10 @@ async def get_intervention(request: Request, intervention_id: str) -> Any:
         return "ok", rec.to_dict()
 
     status_tag, result = await _run_on_tenant_system(tenant_id, _op)
-    if status_tag == "not_found" or result is None:
-        raise HTTPException(status_code=404, detail=f"Intervention '{intervention_id}' not found")
     if status_tag == "forbidden":
         raise HTTPException(status_code=403, detail="Insufficient clearance for this intervention")
+    if status_tag == "not_found" or result is None:
+        raise HTTPException(status_code=404, detail=f"Intervention '{intervention_id}' not found")
     return result
 
 

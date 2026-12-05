@@ -433,6 +433,7 @@ from hbllm.serving.routes import (
     interventions_router,
     memory_router,
     notification_router,
+    personalization_router,
 )
 from hbllm.serving.studio import router as studio_router
 
@@ -441,6 +442,7 @@ app.include_router(health_router)
 app.include_router(interventions_router)
 app.include_router(memory_router)
 app.include_router(notification_router)
+app.include_router(personalization_router)
 
 
 # Health, metrics, and routing stats are now in routes/health.py (health_router)

@@ -463,6 +463,18 @@ class DialogueService:
                 turn.epistemic_state.raw_belief_value = grounded_text
                 turn.epistemic_state.provenance = "out_of_core_span_store"
 
+        pers_svc = getattr(self.services, "personalization_service", None)
+        if (
+            pers_svc is not None
+            and principal is not None
+            and turn.is_success
+            and getattr(turn, "response_text", "")
+            and not getattr(turn, "pending_intervention", False)
+        ):
+            eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+            profile = pers_svc.resolve_profile(tenant_id=eff_tenant, principal=principal)
+            turn.response_text = pers_svc.apply_response_style(turn.response_text, profile)
+
         return turn
 
     def process_dialogue(

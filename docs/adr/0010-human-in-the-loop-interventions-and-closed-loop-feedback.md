@@ -36,6 +36,13 @@ Feedback updates the symbolic mind in `TieredWorkspace` deterministically with z
 - **Feedback Poisoning Firewall:** `UNTRUSTED` feedback is recorded strictly as non-executable `ReliabilitySource.REPORTED` telemetry; `GUEST` feedback is restricted to soft Tier-3 preferences.
 - **HITL Coupling & Wake–Sleep Weighting:** `FeedbackAssimilator` subscribes to `hitl.intervention.resolved` (so human `DENY` / `APPROVE` decisions calibrate future behavior), and `LibraryLearner.consolidate()` skips traces with `human_reward < 0` while boosting positively-rated traces (`human_reward >= 0.5`).
 
+### 2.3 Layered Pure-HCIR Personalization (`hbllm/hcir/personalization.py`)
+Personalization layers directly onto Tier-3 `ValueNode`s, ADR 006 `AdaptiveMembershipNode`s, and `SecurityLevel.USER` `SkillNode`s without duplicating profile databases:
+- **Deterministic Precedence Ladder:** `Device Override (SecurityLevel.DEVICE) > User Scope (SecurityLevel.USER) > Tenant Default (SecurityLevel.TENANT) > Core Defaults`, always bounded below ADR 009 Tiers `0–2`.
+- **ADR 009 Privacy & Write Firewall:** Every read runs through `NormativeEvaluator.evaluate_read_access` so personal `USER`/`DEVICE` nodes never leak across principals or to `UNTRUSTED`; only `ADMIN`+ may set `TENANT` defaults.
+- **Implicit Adaptation:** HITL `MODIFY` resolutions update personal `AdaptiveMembershipNode` centers/widths via EWMA; `DENY`/`APPROVE` gently calibrate `confirmation_caution`; `DialogueService` and `DiscourseComposer` adapt realization to the principal's `verbosity` while preserving provenance citations.
+- **Transparent APIs:** `/v1/personalization/profile` (`GET`, `PATCH`, `DELETE`) plus Studio `/api/persona/profile` Pure-HCIR resolution.
+
 ---
 
 ## 3. Rollout (`H0`–`H3`)

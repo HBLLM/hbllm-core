@@ -426,6 +426,9 @@ async def submit_feedback(api_req: Request, request: FeedbackRequest) -> Any:
         corrected_response=request.corrected_response,
         preference_dimension=request.preference_dimension,
         preference_weight=request.preference_weight,
+        scope_level=request.scope_level,
+        device_id=request.device_id or str(getattr(api_req.state, "device_id", None) or "default"),
+        fuzzy_target=request.fuzzy_target,
         hard_policy=request.hard_policy,
         clarification=request.clarification,
         principal=principal,
@@ -439,6 +442,7 @@ async def submit_feedback(api_req: Request, request: FeedbackRequest) -> Any:
                 tiered_workspace=getattr(system, "tiered_workspace", None),
                 event_bus=getattr(system.services, "event_bus", None),
                 library_learner=getattr(getattr(system, "engine", None), "library_learner", None),
+                personalization_service=getattr(system.services, "personalization_service", None),
             )
             system.services.feedback_assimilator = assimilator
         return assimilator.assimilate(signal)
@@ -457,6 +461,7 @@ async def submit_feedback(api_req: Request, request: FeedbackRequest) -> Any:
         "updated_node_ids": res.updated_node_ids,
         "created_skill_id": res.created_skill_id,
         "created_value_id": res.created_value_id,
+        "created_fuzzy_id": res.created_fuzzy_id,
         "created_constraint_id": res.created_constraint_id,
         "created_concept_id": res.created_concept_id,
     }
