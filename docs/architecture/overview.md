@@ -1,28 +1,29 @@
 ---
 title: "Architecture Overview — Pure-HCIR Cognitive OS"
-description: "System-wide architecture of HBLLM Core: 8 non-negotiable invariants, single composition root (build_cognitive_system), Pure-HCIR subsystems, Rust substrate, and external plugin boundaries."
+description: "System-wide architecture of HBLLM Core: 10 non-negotiable invariants, single composition root (build_cognitive_system), Pure-HCIR subsystems, Rust substrate, and external plugin boundaries."
 ---
 
 # Architecture Overview
 
 > [!NOTE]
-> For formal architectural decisions, see **[ADR 008: Large-Scale Out-of-Core Cognitive I/O](../adr/0008-large-scale-out-of-core-io-and-verified-cognition.md)**, **[ADR 007: Canonical `.hcir` Format](../adr/0007-canonical-hcir-textual-representation.md)**, **[ADR 006: Fuzzy Symbolic Cognition & Adaptive Semantics (Implemented `F0`–`F3`)](../adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md)**, **[ADR 005: Homoiconic Symbolic VM](../adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md)**, and **[ADR 004: Pure-HCIR Cognitive OS](../adr/0004-pure-hcir-cognitive-os.md)** alongside historical **[ADR 001](../adr/0001-hbllm-core-architecture.md)** and **[ADR 002](../adr/0002-operational-architecture-and-governance.md)**.
+> For formal architectural decisions, see **[ADR 009: Epistemic Usage, Normative Governance & Principal Authority](../adr/0009-epistemic-usage-normative-governance-and-principal-authority.md)**, **[ADR 008: Large-Scale Out-of-Core Cognitive I/O](../adr/0008-large-scale-out-of-core-io-and-verified-cognition.md)**, **[ADR 007: Canonical `.hcir` Format](../adr/0007-canonical-hcir-textual-representation.md)**, **[ADR 006: Fuzzy Symbolic Cognition & Adaptive Semantics (Implemented `F0`–`F3`)](../adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md)**, **[ADR 005: Homoiconic Symbolic VM](../adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md)**, and **[ADR 004: Pure-HCIR Cognitive OS](../adr/0004-pure-hcir-cognitive-os.md)** alongside historical **[ADR 001](../adr/0001-hbllm-core-architecture.md)** and **[ADR 002](../adr/0002-operational-architecture-and-governance.md)**.
 
 **HBLLM Core** is an event-sourced, neuro-symbolic **Cognitive OS** and **Homoiconic Symbolic VM** built around the **Human-Cognitive Intermediate Representation (`hbllm.hcir`)**. Rather than treating an autoregressive LLM as the runtime brain or scattering cognitive heuristics across procedural Python, HBLLM separates deterministic hardware ALUs and the constitutional kernel from experience-learned symbolic programs (`SkillNode`, `ConstructionNode`, `LearnedRuleNode`) inside `TieredWorkspace`.
 
 ---
 
-## 1. Nine Non-Negotiable Core Invariants
+## 1. Ten Non-Negotiable Core Invariants
 
 1. **State Ownership Invariant:** *Nodes emit intent. HCIR owns state.* All state changes are proposed as `TransactionOperation`s and committed atomically via `TransactionManager`.
 2. **Reasoning Invariant:** *Operators calculate. HCIR decides what becomes reality.* Reasoning operators and cortical stages receive immutable `FrozenGraphView` / `CognitiveContext` snapshots and return pure `CognitiveResult` / `StageResult.operations` structures.
 3. **Zero LLM Dependency in Core:** `hbllm.hcir` (`world`, `grounding`, `reasoning`, `language`, `snn`, `capabilities`, `kernel`) has **zero** LLM client or network imports (enforced by `tests/unit/architecture/test_m0_substrate_hygiene.py` and `tests/unit/architecture/test_homoiconic_invariants.py`).
-4. **Constitutional Governance:** Every mutation passes through `ConstitutionalVerifier` and verification pipeline stages (`ScopeVerifier`, `SchemaVerifier`, `ResourceVerifier`, `PolicyVerifier`, `BranchModeVerifier`) before commit, with `SecurityLevel.SYSTEM` / `"core_prior"` nodes protected from decay and budget eviction.
+4. **Constitutional Governance:** Every mutation passes through `ConstitutionalVerifier` and verification pipeline stages (`ScopeVerifier`, `SchemaVerifier`, `ResourceVerifier`, `PolicyVerifier`, `BranchModeVerifier`, `NormativeMonotonicityVerifier`) before commit, with `SecurityLevel.SYSTEM` / `"core_prior"` nodes protected from decay and budget eviction.
 5. **Multi-Tenant Memory Isolation:** Episodic, semantic, procedural, construction, and belief memories are partitioned strictly by `Scope` / `tenant_id` across every `TieredWorkspace` tier and HTTP/driver surface.
 6. **Target State Evolution:** Changes upgrade monotonically toward declarative HCIR programs, formal transactions, and dynamic causal posteriors — never monkey-patches or task-specific branches.
 7. **General Intelligence Directive:** The core remains strictly domain- and task-agnostic; environment adapters live externally in `plugins/` (see [Innate Priors](priors.md)).
 8. **Internal Memory Governance:** Learned world ontology lives in `HCIRSymbolicWorldTheory` (`TransitionKnowledgeBase`), transient state lives in `PrefrontalWorkingMemory`, and behaviors live as parameterized homoiconic `SkillNode` (`bytecode_stream`) and `ConstructionNode` entries in `TieredWorkspace` (no ad-hoc engine attributes).
 9. **Homoiconic Symbolic-First Invariant ("Code = CPU, Graph = Mind"):** Layer-0 Python/Rust implements strictly deterministic hardware ALUs and the 12-opcode register-unification VM with strict `SyscallAllowlist(strict=True)` enforcement — never hardcoded verb/color lexical tables, high-level Python `EXECUTE` escapes, or metadata-only `SkillNode`s lacking executable `bytecode_stream`s (enforced by `tests/unit/architecture/test_homoiconic_invariants.py`).
+10. **Primary Cognitive Path — Observe, Learn, Compose & Execute (Minimal Role Seeds):** Every domain feeds ISA v2 `InstructionStream` traces into the uniform `LibraryLearner` (`Opcode.CALL` bottom-up composition), bootstrapping from minimal `.hcir` seeds and delivering role curricula via `plugins/`.
 
 ---
 
@@ -58,7 +59,7 @@ graph TB
         subgraph REAS["Composable Reasoning, Planning &amp; SNN"]
             URR["UnifiedReasoningRuntime + 16 Operators (hcir.reasoning)"]
             OCMP["OutputCompiler + ContractRegistry DAG (hcir.planning)"]
-            SNN["LIF, STDP, WTA, Oscillations, Neuromodulation (hcir.snn)"]
+            SNN["LIF, R-STDP, Neuromodulation, Eligibility, Reflex, k-WTA Index (hcir.snn)"]
         end
 
         subgraph KERNEL["HCIR Kernel &amp; Memory Tiers (hcir.kernel)"]
@@ -75,7 +76,7 @@ graph TB
         SNN -.-> WORLD & GROUND & REAS
     end
 
-    subgraph RUST["Native Rust Substrate (13 PyO3 Crates)"]
+    subgraph RUST["Native Rust Substrate (10 PyO3 Crates)"]
         RG["hbllm_hcir_graph (Chunked CoW + BLAKE3)"]
         SIM["hbllm_simulation_engine &amp; hbllm_structure_matcher"]
         SIMD["hbllm_compute, hbllm_semantic_search (SpanOps + HybridIndex), hbllm_knowledge_graph, ..."]

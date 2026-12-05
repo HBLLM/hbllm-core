@@ -1,0 +1,1934 @@
+{
+  "git_sha": "e22ab96f8ba0dff5873f508521aa6a6d6ad6ebe6",
+  "config_hash": "20aa23c8ed28117e",
+  "timestamp": "20261205_071827",
+  "split": "dev",
+  "suite_name": "novelty",
+  "eval_tag": null,
+  "tasks": [
+    {
+      "task_id": "grid_nav_palette_swap_dev_system_handcrafted",
+      "family": "grid_invariance",
+      "split": "dev",
+      "steps": 20,
+      "max_budget": 100,
+      "seed_count": 10,
+      "steps_to_first_success": 33,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 4.19,
+      "p95_latency_ms": 14.16,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        33,
+        20,
+        20,
+        20,
+        20
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          900,
+          901,
+          902,
+          903,
+          904,
+          905,
+          906,
+          907,
+          908,
+          909
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          33,
+          20,
+          28,
+          31,
+          23,
+          25,
+          31,
+          25,
+          39,
+          24
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 28
+      },
+      "same_layout_replay": {
+        "seed": 900,
+        "success": true,
+        "final_steps": 20,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          33,
+          20,
+          20,
+          20,
+          20
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 900,
+        "success": true,
+        "final_steps": 20,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          33,
+          20,
+          20,
+          20,
+          20
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 22,
+        "oracle_success": true,
+        "oracle_steps": 16
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          900,
+          901,
+          902,
+          903,
+          904,
+          905,
+          906,
+          907,
+          908,
+          909
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          33,
+          15,
+          17,
+          22,
+          14,
+          14,
+          18,
+          17,
+          19,
+          15
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 24
+      }
+    },
+    {
+      "task_id": "grid_nav_nonzero_bg_dev_system_handcrafted",
+      "family": "grid_invariance",
+      "split": "dev",
+      "steps": 20,
+      "max_budget": 100,
+      "seed_count": 10,
+      "steps_to_first_success": 22,
+      "steps_to_stable_policy": 1,
+      "success_at_budget": true,
+      "total_deaths": 3,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.36,
+      "p95_latency_ms": 8.87,
+      "errors": [],
+      "episode_successes": [
+        false,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        13,
+        22,
+        20,
+        20,
+        20
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          910,
+          911,
+          912,
+          913,
+          914,
+          915,
+          916,
+          917,
+          918,
+          919
+        ],
+        "successes": [
+          false,
+          true,
+          true,
+          false,
+          false,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          13,
+          21,
+          21,
+          24,
+          23,
+          32,
+          31,
+          33,
+          30,
+          15
+        ],
+        "solve_rate": 0.7,
+        "wilson_95_ci": [
+          0.3968,
+          0.8922
+        ],
+        "total_deaths": 3,
+        "death_rate": 0.3,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 24
+      },
+      "same_layout_replay": {
+        "seed": 910,
+        "success": true,
+        "final_steps": 20,
+        "episodes": 5,
+        "successes": [
+          false,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          13,
+          22,
+          20,
+          20,
+          20
+        ],
+        "steps_to_stable_policy": 1,
+        "total_deaths": 1,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 910,
+        "success": true,
+        "final_steps": 20,
+        "episodes": 5,
+        "successes": [
+          false,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          13,
+          22,
+          20,
+          20,
+          20
+        ],
+        "steps_to_stable_policy": 1,
+        "total_deaths": 1,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 19,
+        "oracle_success": true,
+        "oracle_steps": 14
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          910,
+          911,
+          912,
+          913,
+          914,
+          915,
+          916,
+          917,
+          918,
+          919
+        ],
+        "successes": [
+          false,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          13,
+          12,
+          16,
+          25,
+          18,
+          17,
+          18,
+          16,
+          21,
+          11
+        ],
+        "solve_rate": 0.9,
+        "solve_rate_wilson_95_ci": [
+          0.5958,
+          0.9821
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 1,
+        "exploration_deaths": 0,
+        "skills_consolidated": 25
+      }
+    },
+    {
+      "task_id": "grid_nav_transposed_dev_system_handcrafted",
+      "family": "grid_invariance",
+      "split": "dev",
+      "steps": 13,
+      "max_budget": 100,
+      "seed_count": 10,
+      "steps_to_first_success": 22,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 1,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.81,
+      "p95_latency_ms": 7.69,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        22,
+        13,
+        13,
+        13,
+        13
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          920,
+          921,
+          922,
+          923,
+          924,
+          925,
+          926,
+          927,
+          928,
+          929
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          true
+        ],
+        "steps_per_seed": [
+          22,
+          26,
+          31,
+          26,
+          26,
+          20,
+          24,
+          23,
+          12,
+          16
+        ],
+        "solve_rate": 0.9,
+        "wilson_95_ci": [
+          0.5958,
+          0.9821
+        ],
+        "total_deaths": 1,
+        "death_rate": 0.1,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 23
+      },
+      "same_layout_replay": {
+        "seed": 920,
+        "success": true,
+        "final_steps": 13,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          22,
+          13,
+          13,
+          13,
+          13
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 920,
+        "success": true,
+        "final_steps": 13,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          22,
+          13,
+          13,
+          13,
+          13
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 17,
+        "oracle_success": true,
+        "oracle_steps": 13
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          920,
+          921,
+          922,
+          923,
+          924,
+          925,
+          926,
+          927,
+          928,
+          929
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          22,
+          15,
+          14,
+          17,
+          17,
+          12,
+          18,
+          14,
+          14,
+          11
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 27
+      }
+    },
+    {
+      "task_id": "grid_nav_action_relabel_dev_system_handcrafted",
+      "family": "grid_invariance",
+      "split": "dev",
+      "steps": 14,
+      "max_budget": 100,
+      "seed_count": 10,
+      "steps_to_first_success": 24,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 2,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.63,
+      "p95_latency_ms": 7.47,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        24,
+        14,
+        14,
+        14,
+        14
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          930,
+          931,
+          932,
+          933,
+          934,
+          935,
+          936,
+          937,
+          938,
+          939
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          false,
+          true,
+          true,
+          true,
+          false,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          24,
+          27,
+          30,
+          18,
+          26,
+          34,
+          29,
+          15,
+          22,
+          18
+        ],
+        "solve_rate": 0.8,
+        "wilson_95_ci": [
+          0.4902,
+          0.9433
+        ],
+        "total_deaths": 2,
+        "death_rate": 0.2,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 24
+      },
+      "same_layout_replay": {
+        "seed": 930,
+        "success": true,
+        "final_steps": 14,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          24,
+          14,
+          14,
+          14,
+          14
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 930,
+        "success": true,
+        "final_steps": 14,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          24,
+          14,
+          14,
+          14,
+          14
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 19,
+        "oracle_success": true,
+        "oracle_steps": 10
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          930,
+          931,
+          932,
+          933,
+          934,
+          935,
+          936,
+          937,
+          938,
+          939
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          24,
+          14,
+          21,
+          17,
+          12,
+          27,
+          17,
+          14,
+          15,
+          8
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 27
+      }
+    },
+    {
+      "task_id": "two_keys_chain_dev_system_handcrafted",
+      "family": "novel_mechanics",
+      "split": "dev",
+      "steps": 32,
+      "max_budget": 150,
+      "seed_count": 10,
+      "steps_to_first_success": 47,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 4.53,
+      "p95_latency_ms": 8.58,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        47,
+        33,
+        33,
+        32,
+        32
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          940,
+          941,
+          942,
+          943,
+          944,
+          945,
+          946,
+          947,
+          948,
+          949
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          47,
+          34,
+          29,
+          41,
+          37,
+          38,
+          48,
+          53,
+          43,
+          35
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 40
+      },
+      "same_layout_replay": {
+        "seed": 940,
+        "success": true,
+        "final_steps": 32,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          47,
+          33,
+          33,
+          32,
+          32
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 940,
+        "success": true,
+        "final_steps": 32,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          47,
+          33,
+          33,
+          32,
+          32
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 36,
+        "oracle_success": true,
+        "oracle_steps": 26
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          940,
+          941,
+          942,
+          943,
+          944,
+          945,
+          946,
+          947,
+          948,
+          949
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          47,
+          24,
+          19,
+          22,
+          22,
+          25,
+          25,
+          32,
+          20,
+          26
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 28
+      }
+    },
+    {
+      "task_id": "switch_gate_dev_system_handcrafted",
+      "family": "novel_mechanics",
+      "split": "dev",
+      "steps": 13,
+      "max_budget": 150,
+      "seed_count": 10,
+      "steps_to_first_success": 17,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.11,
+      "p95_latency_ms": 5.83,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        17,
+        14,
+        13,
+        13,
+        13
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          950,
+          951,
+          952,
+          953,
+          954,
+          955,
+          956,
+          957,
+          958,
+          959
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          17,
+          24,
+          20,
+          16,
+          19,
+          18,
+          20,
+          17,
+          18,
+          19
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 19
+      },
+      "same_layout_replay": {
+        "seed": 950,
+        "success": true,
+        "final_steps": 13,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          17,
+          14,
+          13,
+          13,
+          13
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 950,
+        "success": true,
+        "final_steps": 13,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          17,
+          14,
+          13,
+          13,
+          13
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 16,
+        "oracle_success": true,
+        "oracle_steps": 11
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          950,
+          951,
+          952,
+          953,
+          954,
+          955,
+          956,
+          957,
+          958,
+          959
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          17,
+          21,
+          16,
+          11,
+          16,
+          14,
+          15,
+          14,
+          14,
+          15
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 27
+      }
+    },
+    {
+      "task_id": "decoy_hazard_dev_system_handcrafted",
+      "family": "novel_mechanics",
+      "split": "dev",
+      "steps": 8,
+      "max_budget": 80,
+      "seed_count": 10,
+      "steps_to_first_success": 14,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 6,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 2.81,
+      "p95_latency_ms": 6.29,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        14,
+        9,
+        8,
+        8,
+        8
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          960,
+          961,
+          962,
+          963,
+          964,
+          965,
+          966,
+          967,
+          968,
+          969
+        ],
+        "successes": [
+          true,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+          false,
+          false,
+          true
+        ],
+        "steps_per_seed": [
+          14,
+          9,
+          7,
+          8,
+          10,
+          9,
+          12,
+          10,
+          11,
+          10
+        ],
+        "solve_rate": 0.4,
+        "wilson_95_ci": [
+          0.1682,
+          0.6873
+        ],
+        "total_deaths": 6,
+        "death_rate": 0.6,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": false,
+        "steps": 10
+      },
+      "same_layout_replay": {
+        "seed": 960,
+        "success": true,
+        "final_steps": 8,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          14,
+          9,
+          8,
+          8,
+          8
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 960,
+        "success": true,
+        "final_steps": 8,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          14,
+          9,
+          8,
+          8,
+          8
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 13,
+        "oracle_success": true,
+        "oracle_steps": 6
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          960,
+          961,
+          962,
+          963,
+          964,
+          965,
+          966,
+          967,
+          968,
+          969
+        ],
+        "successes": [
+          true,
+          false,
+          false,
+          false,
+          true,
+          true,
+          false,
+          true,
+          false,
+          false
+        ],
+        "steps": [
+          14,
+          8,
+          6,
+          4,
+          6,
+          5,
+          80,
+          10,
+          80,
+          80
+        ],
+        "solve_rate": 0.4,
+        "solve_rate_wilson_95_ci": [
+          0.1682,
+          0.6873
+        ],
+        "transfer_solve_rate": 0.3333,
+        "transfer_wilson_95_ci": [
+          0.1206,
+          0.6458
+        ],
+        "total_deaths": 3,
+        "exploration_deaths": 0,
+        "skills_consolidated": 23
+      }
+    },
+    {
+      "task_id": "perfect_maze_15x15_dev_system_handcrafted",
+      "family": "long_horizon_maze",
+      "split": "dev",
+      "steps": 36,
+      "max_budget": 250,
+      "seed_count": 10,
+      "steps_to_first_success": 48,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 4.14,
+      "p95_latency_ms": 8.13,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        48,
+        36,
+        36,
+        36,
+        36
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          970,
+          971,
+          972,
+          973,
+          974,
+          975,
+          976,
+          977,
+          978,
+          979
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          48,
+          76,
+          52,
+          56,
+          72,
+          64,
+          60,
+          68,
+          98,
+          44
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 64
+      },
+      "same_layout_replay": {
+        "seed": 970,
+        "success": true,
+        "final_steps": 36,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          48,
+          36,
+          36,
+          36,
+          36
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 970,
+        "success": true,
+        "final_steps": 36,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          48,
+          36,
+          36,
+          36,
+          36
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 37,
+        "oracle_success": true,
+        "oracle_steps": 36
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          970,
+          971,
+          972,
+          973,
+          974,
+          975,
+          976,
+          977,
+          978,
+          979
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          48,
+          65,
+          41,
+          37,
+          61,
+          53,
+          49,
+          57,
+          77,
+          33
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 28
+      }
+    }
+  ],
+  "family_scores": {
+    "grid_invariance": 0.7947,
+    "novel_mechanics": 0.8059,
+    "long_horizon_maze": 0.8724
+  },
+  "generality_score": 0.8243,
+  "cross_seed_transfer_score": 0.9167,
+  "lifelong_generality_score": 0.9259,
+  "total_deaths": 12,
+  "exploration_deaths": 0,
+  "mean_p50_latency_ms": 3.7,
+  "mean_p95_latency_ms": 8.38,
+  "baselines": {
+    "random": {
+      "generality_score": 0.0891,
+      "zero_shot_generality_score": 0.0891,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.2673,
+        "long_horizon_maze": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.05,
+      "zero_shot_wilson_95_ci": [
+        0.0196,
+        0.1216
+      ],
+      "total_deaths": 18,
+      "exploration_deaths": 18,
+      "same_layout_replay_generality_score": 0.1701,
+      "lifelong_generality_score": 0.1701,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.5104,
+        "long_horizon_maze": 0.0
+      },
+      "family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.2673,
+        "long_horizon_maze": 0.0
+      },
+      "solve_rate": 0.125,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    },
+    "fatal_memory_bfs": {
+      "generality_score": 0.0,
+      "zero_shot_generality_score": 0.0,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.0,
+        "long_horizon_maze": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.0,
+      "zero_shot_wilson_95_ci": [
+        0.0,
+        0.0458
+      ],
+      "total_deaths": 8,
+      "exploration_deaths": 8,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.0,
+        "long_horizon_maze": 0.0
+      },
+      "family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.0,
+        "long_horizon_maze": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0833,
+        "transfer_wilson_95_ci": [
+          0.0388,
+          0.1701
+        ]
+      }
+    },
+    "dyna_q": {
+      "generality_score": 0.1249,
+      "zero_shot_generality_score": 0.1249,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.3746,
+        "long_horizon_maze": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.0375,
+      "zero_shot_wilson_95_ci": [
+        0.0128,
+        0.1045
+      ],
+      "total_deaths": 20,
+      "exploration_deaths": 20,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.0,
+        "long_horizon_maze": 0.0
+      },
+      "family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.3746,
+        "long_horizon_maze": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0833,
+        "transfer_wilson_95_ci": [
+          0.0388,
+          0.1701
+        ]
+      }
+    },
+    "rules_known_planner": {
+      "generality_score": 0.3497,
+      "zero_shot_generality_score": 0.3497,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.5698,
+        "novel_mechanics": 0.4792,
+        "long_horizon_maze": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.15,
+      "zero_shot_wilson_95_ci": [
+        0.0879,
+        0.2441
+      ],
+      "total_deaths": 7,
+      "exploration_deaths": 7,
+      "same_layout_replay_generality_score": 0.3964,
+      "lifelong_generality_score": 0.3964,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.56,
+        "novel_mechanics": 0.6292,
+        "long_horizon_maze": 0.0
+      },
+      "family_scores": {
+        "grid_invariance": 0.5698,
+        "novel_mechanics": 0.4792,
+        "long_horizon_maze": 0.0
+      },
+      "solve_rate": 0.25,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.1528,
+        "transfer_wilson_95_ci": [
+          0.0875,
+          0.2532
+        ]
+      }
+    },
+    "object_centric_hypothesis": {
+      "generality_score": 0.3218,
+      "zero_shot_generality_score": 0.3218,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.4863,
+        "novel_mechanics": 0.4792,
+        "long_horizon_maze": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.0625,
+      "zero_shot_wilson_95_ci": [
+        0.027,
+        0.1381
+      ],
+      "total_deaths": 6,
+      "exploration_deaths": 6,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.0,
+        "long_horizon_maze": 0.0
+      },
+      "family_scores": {
+        "grid_invariance": 0.4863,
+        "novel_mechanics": 0.4792,
+        "long_horizon_maze": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0139,
+        "transfer_wilson_95_ci": [
+          0.0025,
+          0.0746
+        ]
+      }
+    },
+    "oracle": {
+      "generality_score": 0.9284,
+      "zero_shot_generality_score": 0.9284,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.931,
+        "novel_mechanics": 0.9541,
+        "long_horizon_maze": 0.9
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.9542,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.936,
+      "lifelong_generality_score": 0.936,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.9337,
+        "novel_mechanics": 0.9464,
+        "long_horizon_maze": 0.928
+      },
+      "family_scores": {
+        "grid_invariance": 0.931,
+        "novel_mechanics": 0.9541,
+        "long_horizon_maze": 0.9
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    },
+    "no_grounding": {
+      "generality_score": 0.3059,
+      "zero_shot_generality_score": 0.3059,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.3075,
+        "novel_mechanics": 0.4542,
+        "long_horizon_maze": 0.156
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.1125,
+      "zero_shot_wilson_95_ci": [
+        0.0603,
+        0.2002
+      ],
+      "total_deaths": 22,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.4871,
+      "lifelong_generality_score": 0.4871,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.0,
+        "novel_mechanics": 0.5333,
+        "long_horizon_maze": 0.928
+      },
+      "family_scores": {
+        "grid_invariance": 0.3075,
+        "novel_mechanics": 0.4542,
+        "long_horizon_maze": 0.156
+      },
+      "solve_rate": 0.25,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 1.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.1111,
+        "transfer_wilson_95_ci": [
+          0.0574,
+          0.2042
+        ]
+      }
+    },
+    "demonstration": {
+      "generality_score": 0.915,
+      "zero_shot_generality_score": 0.915,
+      "zero_shot_family_scores": {
+        "grid_invariance": 0.9038,
+        "novel_mechanics": 0.9151,
+        "long_horizon_maze": 0.926
+      },
+      "zero_shot_n_trials": 8,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.6756,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.9245,
+      "lifelong_generality_score": 0.9245,
+      "lifelong_family_scores": {
+        "grid_invariance": 0.9163,
+        "novel_mechanics": 0.9292,
+        "long_horizon_maze": 0.928
+      },
+      "family_scores": {
+        "grid_invariance": 0.9038,
+        "novel_mechanics": 0.9151,
+        "long_horizon_maze": 0.926
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    }
+  },
+  "env_hash": "aec58d7269d2cd6d",
+  "zero_shot": {
+    "generality_score": 0.8243,
+    "family_scores": {
+      "grid_invariance": 0.7947,
+      "novel_mechanics": 0.8059,
+      "long_horizon_maze": 0.8724
+    },
+    "family_solve_rates": {
+      "grid_invariance": 0.85,
+      "novel_mechanics": 0.8,
+      "long_horizon_maze": 1.0
+    },
+    "family_wilson_95_ci": {
+      "grid_invariance": [
+        0.7093,
+        0.9294
+      ],
+      "novel_mechanics": [
+        0.6269,
+        0.9049
+      ],
+      "long_horizon_maze": [
+        0.7225,
+        1.0
+      ]
+    },
+    "n_trials": 80,
+    "n_solved": 68,
+    "solve_rate": 0.85,
+    "wilson_95_ci": [
+      0.7559,
+      0.9121
+    ],
+    "total_deaths": 12,
+    "death_rate": 0.15,
+    "exploration_deaths": 0,
+    "exploration_death_rate": 0.0
+  },
+  "same_layout_replay": {
+    "generality_score": 0.9259,
+    "family_scores": {
+      "grid_invariance": 0.9163,
+      "novel_mechanics": 0.9333,
+      "long_horizon_maze": 0.928
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.12
+  },
+  "lifelong": {
+    "generality_score": 0.9259,
+    "family_scores": {
+      "grid_invariance": 0.9163,
+      "novel_mechanics": 0.9333,
+      "long_horizon_maze": 0.928
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.12
+  },
+  "one_shot_imitation": {
+    "generality_score": 0.915,
+    "family_scores": {
+      "grid_invariance": 0.9038,
+      "novel_mechanics": 0.9151,
+      "long_horizon_maze": 0.926
+    },
+    "solve_rate": 1.0
+  },
+  "cross_seed_transfer": {
+    "n_episodes": 80,
+    "n_transfer_episodes": 72,
+    "solve_rate": 0.9125,
+    "solve_rate_wilson_95_ci": [
+      0.8302,
+      0.957
+    ],
+    "transfer_solve_rate": 0.9167,
+    "transfer_wilson_95_ci": [
+      0.8299,
+      0.9612
+    ],
+    "family_solve_rates": {
+      "grid_invariance": 1.0,
+      "novel_mechanics": 0.7778,
+      "long_horizon_maze": 1.0
+    },
+    "family_wilson_95_ci": {
+      "grid_invariance": [
+        0.9036,
+        1.0
+      ],
+      "novel_mechanics": [
+        0.5924,
+        0.8939
+      ],
+      "long_horizon_maze": [
+        0.7009,
+        1.0
+      ]
+    },
+    "total_deaths": 4,
+    "exploration_deaths": 0,
+    "skills_consolidated": 209
+  }
+}

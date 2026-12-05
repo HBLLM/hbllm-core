@@ -1,0 +1,1163 @@
+{
+  "git_sha": "e22ab96f8ba0dff5873f508521aa6a6d6ad6ebe6",
+  "config_hash": "20aa23c8ed28117e",
+  "timestamp": "20261205_062254",
+  "split": "dev",
+  "suite_name": "independent",
+  "eval_tag": null,
+  "tasks": [
+    {
+      "task_id": "gym_frozenlake_independent_system_handcrafted",
+      "family": "external_gymnasium",
+      "split": "dev",
+      "steps": 8,
+      "max_budget": 60,
+      "seed_count": 10,
+      "steps_to_first_success": 14,
+      "steps_to_stable_policy": 1,
+      "success_at_budget": true,
+      "total_deaths": 3,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.91,
+      "p95_latency_ms": 14.98,
+      "errors": [],
+      "episode_successes": [
+        false,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        2,
+        14,
+        8,
+        8,
+        8
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          500,
+          501,
+          502,
+          503,
+          504,
+          505,
+          506,
+          507,
+          508,
+          509
+        ],
+        "successes": [
+          false,
+          false,
+          true,
+          true,
+          false,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          2,
+          2,
+          18,
+          16,
+          2,
+          14,
+          14,
+          14,
+          16,
+          14
+        ],
+        "solve_rate": 0.7,
+        "wilson_95_ci": [
+          0.3968,
+          0.8922
+        ],
+        "total_deaths": 3,
+        "death_rate": 0.3,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 11
+      },
+      "same_layout_replay": {
+        "seed": 500,
+        "success": true,
+        "final_steps": 8,
+        "episodes": 5,
+        "successes": [
+          false,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          2,
+          14,
+          8,
+          8,
+          8
+        ],
+        "steps_to_stable_policy": 1,
+        "total_deaths": 1,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 500,
+        "success": true,
+        "final_steps": 8,
+        "episodes": 5,
+        "successes": [
+          false,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          2,
+          14,
+          8,
+          8,
+          8
+        ],
+        "steps_to_stable_policy": 1,
+        "total_deaths": 1,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 12,
+        "oracle_success": true,
+        "oracle_steps": 8
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          500,
+          501,
+          502,
+          503,
+          504,
+          505,
+          506,
+          507,
+          508,
+          509
+        ],
+        "successes": [
+          false,
+          false,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          2,
+          2,
+          18,
+          8,
+          8,
+          8,
+          8,
+          8,
+          8,
+          8
+        ],
+        "solve_rate": 0.8,
+        "solve_rate_wilson_95_ci": [
+          0.4902,
+          0.9433
+        ],
+        "transfer_solve_rate": 0.8889,
+        "transfer_wilson_95_ci": [
+          0.565,
+          0.9801
+        ],
+        "total_deaths": 2,
+        "exploration_deaths": 0,
+        "skills_consolidated": 25
+      }
+    },
+    {
+      "task_id": "minigrid_empty_independent_system_handcrafted",
+      "family": "external_minigrid",
+      "split": "dev",
+      "steps": 6,
+      "max_budget": 60,
+      "seed_count": 10,
+      "steps_to_first_success": 12,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 4.29,
+      "p95_latency_ms": 31.94,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        12,
+        6,
+        6,
+        6,
+        6
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          510,
+          511,
+          512,
+          513,
+          514,
+          515,
+          516,
+          517,
+          518,
+          519
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 12
+      },
+      "same_layout_replay": {
+        "seed": 510,
+        "success": true,
+        "final_steps": 6,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          12,
+          6,
+          6,
+          6,
+          6
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 510,
+        "success": true,
+        "final_steps": 6,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          12,
+          6,
+          6,
+          6,
+          6
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 10,
+        "oracle_success": true,
+        "oracle_steps": 6
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          510,
+          511,
+          512,
+          513,
+          514,
+          515,
+          516,
+          517,
+          518,
+          519
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          12,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 17
+      }
+    },
+    {
+      "task_id": "minigrid_lavagap_independent_system_handcrafted",
+      "family": "external_minigrid",
+      "split": "dev",
+      "steps": 6,
+      "max_budget": 60,
+      "seed_count": 10,
+      "steps_to_first_success": 12,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 7.93,
+      "p95_latency_ms": 209.48,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        12,
+        6,
+        6,
+        6,
+        6
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          520,
+          521,
+          522,
+          523,
+          524,
+          525,
+          526,
+          527,
+          528,
+          529
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 12
+      },
+      "same_layout_replay": {
+        "seed": 520,
+        "success": true,
+        "final_steps": 6,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          12,
+          6,
+          6,
+          6,
+          6
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 520,
+        "success": true,
+        "final_steps": 6,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          12,
+          6,
+          6,
+          6,
+          6
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 10,
+        "oracle_success": true,
+        "oracle_steps": 6
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          520,
+          521,
+          522,
+          523,
+          524,
+          525,
+          526,
+          527,
+          528,
+          529
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          12,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 22
+      }
+    },
+    {
+      "task_id": "minigrid_doorkey_independent_system_handcrafted",
+      "family": "external_minigrid",
+      "split": "dev",
+      "steps": 7,
+      "max_budget": 80,
+      "seed_count": 10,
+      "steps_to_first_success": 25,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 8.9,
+      "p95_latency_ms": 139.86,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        25,
+        12,
+        7,
+        7,
+        7
+      ],
+      "zero_shot": {
+        "n": 10,
+        "seeds": [
+          530,
+          531,
+          532,
+          533,
+          534,
+          535,
+          536,
+          537,
+          538,
+          539
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          25,
+          17,
+          15,
+          14,
+          17,
+          17,
+          17,
+          21,
+          22,
+          30
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 20
+      },
+      "same_layout_replay": {
+        "seed": 530,
+        "success": true,
+        "final_steps": 7,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          25,
+          12,
+          7,
+          7,
+          7
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 530,
+        "success": true,
+        "final_steps": 7,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          25,
+          12,
+          7,
+          7,
+          7
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 13,
+        "oracle_success": true,
+        "oracle_steps": 7
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          530,
+          531,
+          532,
+          533,
+          534,
+          535,
+          536,
+          537,
+          538,
+          539
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          25,
+          12,
+          11,
+          9,
+          13,
+          8,
+          11,
+          6,
+          6,
+          11
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.7225,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.7009,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 26
+      }
+    }
+  ],
+  "family_scores": {
+    "external_gymnasium": 0.7238,
+    "external_minigrid": 0.8927
+  },
+  "generality_score": 0.8083,
+  "cross_seed_transfer_score": 0.9722,
+  "lifelong_generality_score": 0.9427,
+  "total_deaths": 3,
+  "exploration_deaths": 0,
+  "mean_p50_latency_ms": 6.26,
+  "mean_p95_latency_ms": 99.06,
+  "baselines": {
+    "random": {
+      "generality_score": 0.223,
+      "zero_shot_generality_score": 0.223,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.446
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 0.325,
+      "zero_shot_wilson_95_ci": [
+        0.2008,
+        0.4798
+      ],
+      "total_deaths": 20,
+      "exploration_deaths": 20,
+      "same_layout_replay_generality_score": 0.2948,
+      "lifelong_generality_score": 0.2948,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.5896
+      },
+      "family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.446
+      },
+      "solve_rate": 0.5,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    },
+    "fatal_memory_bfs": {
+      "generality_score": 0.0,
+      "zero_shot_generality_score": 0.0,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 0.0,
+      "zero_shot_wilson_95_ci": [
+        0.0,
+        0.0876
+      ],
+      "total_deaths": 5,
+      "exploration_deaths": 5,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0,
+        "transfer_wilson_95_ci": [
+          0.0,
+          0.0964
+        ]
+      }
+    },
+    "dyna_q": {
+      "generality_score": 0.056,
+      "zero_shot_generality_score": 0.056,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.112
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 0.1,
+      "zero_shot_wilson_95_ci": [
+        0.0396,
+        0.2305
+      ],
+      "total_deaths": 20,
+      "exploration_deaths": 20,
+      "same_layout_replay_generality_score": 0.2334,
+      "lifelong_generality_score": 0.2334,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.4667
+      },
+      "family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.112
+      },
+      "solve_rate": 0.25,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 2.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.2778,
+        "transfer_wilson_95_ci": [
+          0.1585,
+          0.4399
+        ]
+      }
+    },
+    "rules_known_planner": {
+      "generality_score": 0.0,
+      "zero_shot_generality_score": 0.0,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 0.0,
+      "zero_shot_wilson_95_ci": [
+        0.0,
+        0.0876
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0,
+        "transfer_wilson_95_ci": [
+          0.0,
+          0.0964
+        ]
+      }
+    },
+    "object_centric_hypothesis": {
+      "generality_score": 0.0,
+      "zero_shot_generality_score": 0.0,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 0.0,
+      "zero_shot_wilson_95_ci": [
+        0.0,
+        0.0876
+      ],
+      "total_deaths": 3,
+      "exploration_deaths": 3,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0,
+        "transfer_wilson_95_ci": [
+          0.0,
+          0.0964
+        ]
+      }
+    },
+    "oracle": {
+      "generality_score": 0.9418,
+      "zero_shot_generality_score": 0.9418,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.9333,
+        "external_minigrid": 0.9502
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.9124,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.9427,
+      "lifelong_generality_score": 0.9427,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.9333,
+        "external_minigrid": 0.9521
+      },
+      "family_scores": {
+        "external_gymnasium": 0.9333,
+        "external_minigrid": 0.9502
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    },
+    "no_grounding": {
+      "generality_score": 0.3141,
+      "zero_shot_generality_score": 0.3141,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.6282
+      },
+      "zero_shot_n_trials": 40,
+      "zero_shot_solve_rate": 0.475,
+      "zero_shot_wilson_95_ci": [
+        0.3294,
+        0.625
+      ],
+      "total_deaths": 20,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.3839,
+      "lifelong_generality_score": 0.3839,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.7677
+      },
+      "family_scores": {
+        "external_gymnasium": 0.0,
+        "external_minigrid": 0.6282
+      },
+      "solve_rate": 0.5,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.4444,
+        "transfer_wilson_95_ci": [
+          0.2954,
+          0.6042
+        ]
+      }
+    },
+    "demonstration": {
+      "generality_score": 0.9087,
+      "zero_shot_generality_score": 0.9087,
+      "zero_shot_family_scores": {
+        "external_gymnasium": 0.9,
+        "external_minigrid": 0.9174
+      },
+      "zero_shot_n_trials": 4,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.5101,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.9267,
+      "lifelong_generality_score": 0.9267,
+      "lifelong_family_scores": {
+        "external_gymnasium": 0.9167,
+        "external_minigrid": 0.9368
+      },
+      "family_scores": {
+        "external_gymnasium": 0.9,
+        "external_minigrid": 0.9174
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    }
+  },
+  "env_hash": "aec58d7269d2cd6d",
+  "zero_shot": {
+    "generality_score": 0.8083,
+    "family_scores": {
+      "external_gymnasium": 0.7238,
+      "external_minigrid": 0.8927
+    },
+    "family_solve_rates": {
+      "external_gymnasium": 0.7,
+      "external_minigrid": 1.0
+    },
+    "family_wilson_95_ci": {
+      "external_gymnasium": [
+        0.3968,
+        0.8922
+      ],
+      "external_minigrid": [
+        0.8865,
+        1.0
+      ]
+    },
+    "n_trials": 40,
+    "n_solved": 37,
+    "solve_rate": 0.925,
+    "wilson_95_ci": [
+      0.8014,
+      0.9742
+    ],
+    "total_deaths": 3,
+    "death_rate": 0.075,
+    "exploration_deaths": 0,
+    "exploration_death_rate": 0.0
+  },
+  "same_layout_replay": {
+    "generality_score": 0.9427,
+    "family_scores": {
+      "external_gymnasium": 0.9333,
+      "external_minigrid": 0.9521
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.25
+  },
+  "lifelong": {
+    "generality_score": 0.9427,
+    "family_scores": {
+      "external_gymnasium": 0.9333,
+      "external_minigrid": 0.9521
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.25
+  },
+  "one_shot_imitation": {
+    "generality_score": 0.9087,
+    "family_scores": {
+      "external_gymnasium": 0.9,
+      "external_minigrid": 0.9174
+    },
+    "solve_rate": 1.0
+  },
+  "cross_seed_transfer": {
+    "n_episodes": 40,
+    "n_transfer_episodes": 36,
+    "solve_rate": 0.95,
+    "solve_rate_wilson_95_ci": [
+      0.835,
+      0.9862
+    ],
+    "transfer_solve_rate": 0.9722,
+    "transfer_wilson_95_ci": [
+      0.8583,
+      0.9951
+    ],
+    "family_solve_rates": {
+      "external_gymnasium": 0.8889,
+      "external_minigrid": 1.0
+    },
+    "family_wilson_95_ci": {
+      "external_gymnasium": [
+        0.565,
+        0.9801
+      ],
+      "external_minigrid": [
+        0.8754,
+        1.0
+      ]
+    },
+    "total_deaths": 2,
+    "exploration_deaths": 0,
+    "skills_consolidated": 90
+  }
+}

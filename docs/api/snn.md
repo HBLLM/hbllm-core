@@ -1,11 +1,11 @@
 ---
 title: "API Reference — Neuromorphic SNN Subsystem"
-description: "API reference for HBLLM's Spiking Neural Network modules (hbllm.hcir.snn): LIFPopulation, SpikingNetwork, ComprehensionStream, STDP, WTACircuit, NeuromodulationEngine, OscillationManager, and SNN perception gating."
+description: "API reference for HBLLM's Spiking Neural Network modules (hbllm.hcir.snn): LIFNeuron, IzhikevichNeuron, SpikingNetwork, STDPRule, NeuromodulationEngine, ReasoningNetwork, SpikingEligibilityTracker, SpikingReflexArc, SpikingAssociativeIndex, and SNN perception gating."
 ---
 
 # SNN Neuromorphic Engine API
 
-The **SNN Neuromorphic Engine** provides spike-rate neural computation, low-power continuous perception gating, neuromodulation, and STDP plasticity inside the LLM-free HCIR substrate.
+The **SNN Neuromorphic Engine** provides spike-rate neural computation, low-power continuous perception gating, neuromodulation, delayed eligibility attribution, System-1 reflex vetoes, sparse k-WTA associative pre-activation, and R-STDP plasticity inside the LLM-free HCIR substrate (accelerated by Rust SIMD ALUs in `hbllm_compute`).
 
 **Canonical Package:** `hbllm.hcir.snn`
 
@@ -13,63 +13,63 @@ The **SNN Neuromorphic Engine** provides spike-rate neural computation, low-powe
 
 ## Subsystem Index
 
-| Class | Module | Role |
+| Class / Function | Module | Role |
 |---|---|---|
-| `LIFConfig` / `LIFNeuron` / `SpikingAccumulator` | `hbllm.hcir.snn.lif` | Leaky Integrate-and-Fire neuron dynamics and spike accumulation |
-| `IzhikevichNeuron` / `SpikeEvent` | `hbllm.hcir.snn.neurons` | Bursting/chattering neuron models and spike events |
-| `DendriticNeuron` | `hbllm.hcir.snn.dendrite` | Predictive-coding dendritic compartments |
-| `SpikingNetwork` | `hbllm.hcir.snn.network` | Multi-layer recurrent spiking neural network graph |
-| `STDP` / `STDPRule` | `hbllm.hcir.snn.plasticity` | Spike-Timing-Dependent Plasticity learning engine |
-| `STPManager` | `hbllm.hcir.snn.stp` | Short-Term Plasticity (depression/facilitation) |
-| `WTACircuit` | `hbllm.hcir.snn.wta` | Winner-Take-All lateral inhibition competitive circuit |
-| `PopulationEncoder` | `hbllm.hcir.snn.population` | Continuous state to population spike train encoder |
-| `NeuromodulationEngine` | `hbllm.hcir.snn.neuromodulation` | Global dopamine, serotonin, ACh, and noradrenaline dynamics |
-| `OscillationManager` | `hbllm.hcir.snn.oscillations` | Cortical oscillation clocks ($\theta, \alpha, \beta, \gamma$) |
-| `ComprehensionStream` | `hbllm.hcir.snn.comprehension.stream` | Continuous streaming comprehension ensemble |
-| `PerceptionEnsemble` | `hbllm.hcir.snn.perception.visual_ensemble` | 5-channel visual perception SNN gating |
-| `VisualSignalExtractor` | `hbllm.hcir.snn.perception.visual_signals` | Fast NumPy visual frame feature extraction |
-| `AudioPerceptionEnsemble` | `hbllm.hcir.snn.perception.audio_ensemble` | Acoustic perception gating ensemble |
-| `SNNPerceptualFeatureExtractor` | `hbllm.hcir.grounding.features.feature_extractor` | Spiking feature extractor for `perception_mode="snn"` |
+| `LIFConfig` / `LIFNeuron` / `SpikeEvent` / `SpikingAccumulator` | `hbllm.hcir.snn.lif` | Leaky Integrate-and-Fire neuron dynamics and spike accumulation |
+| `BaseNeuron` / `IzhikevichConfig` / `IzhikevichNeuron` | `hbllm.hcir.snn.neurons` | Bursting/chattering neuron models and dynamic neuron registry |
+| `SpikingNetwork` / `NeuronLayer` / `LayerProjection` | `hbllm.hcir.snn.network` | Multi-layer recurrent/feedforward spiking network with R-STDP |
+| `STDPRule` / `PlasticWeightMatrix` / `SynapticConnection` | `hbllm.hcir.snn.plasticity` | Spike-Timing-Dependent Plasticity weight updates |
+| `NeuromodulationEngine` / `NeuromodulatorState` | `hbllm.hcir.snn.neuromodulation` | Global 6-modulator engine (DA, 5-HT, NE, ACh, GABA, Glu) |
+| `ReasoningNetwork` | `hbllm.hcir.snn.reasoning.reasoning_network` | 3-layer spiking causal-chain scorer for `SNNReasoningOperator` |
+| `SpikingEligibilityTracker` / `DelayedCausalCandidate` | `hbllm.hcir.snn.eligibility` | Continuous-time delayed causal attribution (`TransitionKnowledgeBase`) |
+| `SpikingReflexArc` / `ReflexDecision` | `hbllm.hcir.snn.reflex` | Basal ganglia `LIFNeuron` Go/No-Go habit & hazard veto circuit |
+| `SpikingAssociativeIndex` | `hbllm.hcir.snn.associative_index` | CSR sparse k-WTA pre-activation for `SkillNode` / `ConstructionNode` lookup |
+| `PerceptionEnsemble` / `PerceptionGateDecision` | `hbllm.hcir.snn.perception.visual_ensemble` | 5-channel visual perception SNN gating |
+| `VisualSignalExtractor` / `VisualSignals` | `hbllm.hcir.snn.perception.visual_signals` | Fast NumPy visual frame feature extraction |
+| `AudioPerceptionEnsemble` / `extract_audio_signals` | `hbllm.hcir.snn.perception.audio_ensemble` | 4-channel acoustic perception gating ensemble |
+| `SNNPerceptualFeatureExtractor` | `hbllm.hcir.grounding.features.feature_extractor` | Spiking receptive-field extractor for `perception_mode="snn"` |
+| `snn_*_simd` (`5` ALUs) | `hbllm_compute` (Rust PyO3) | `snn_step_lif_simd`, `snn_patch_forward_simd`, `snn_continuous_encode_simd`, `snn_eligibility_step_simd`, `snn_sparse_wta_topk` |
 
 ---
 
 ## Key Interfaces
 
-### `LIFNeuron` & `SpikingAccumulator`
+### `LIFNeuron` & `NeuromodulationEngine`
 
 ```python
-import numpy as np
-from hbllm.hcir.snn.lif import LIFConfig, LIFNeuron
-
-config = LIFConfig(
-    tau_m=20.0,
-    v_thresh=-50.0,
-    v_reset=-70.0,
-    refractory_ms=2.0,
-)
-neuron = LIFNeuron(config=config)
-fired = neuron.step(input_current=2.5, dt_ms=1.0)
-print(f"Fired: {fired}, V_m={neuron.v_m:.2f}")
-```
-
-### `ComprehensionStream`
-
-```python
-from hbllm.hcir.snn.comprehension.stream import ComprehensionStream
-
-stream = ComprehensionStream()
-state = await stream.process_chunk("Critical alert: high latency on node-3")
-print(f"Understanding state: {state}")
-```
-
-### `NeuromodulationEngine`
-
-```python
-from hbllm.hcir.snn.neuromodulation import NeuromodulationEngine
+from hbllm.hcir.snn import LIFConfig, LIFNeuron, NeuromodulationEngine
 
 neuro = NeuromodulationEngine()
 neuro.signal_novelty(0.5)
 neuro.signal_reward(0.3)
+
+neuron = LIFNeuron(config=LIFConfig(threshold=0.85, decay_half_life=5.0, refractory_period=0.0))
+spike = neuron.step(input_current=1.1, timestamp=1.0)
+print(f"Fired: {spike.fired}, V_m={neuron.v:.2f}")
+```
+
+### `SpikingEligibilityTracker`
+
+```python
+from hbllm.hcir.snn import SpikingEligibilityTracker
+
+tracker = SpikingEligibilityTracker(max_traces=64, tau_steps=3.0)
+tracker.record_action("interact:switch_3", step=1, gain=1.0)
+candidates = tracker.attribute_effect("barrier_opened", step=3, min_trace=0.25)
+```
+
+### `SpikingReflexArc` & `SpikingAssociativeIndex`
+
+```python
+from hbllm.hcir.snn import SpikingAssociativeIndex, SpikingReflexArc
+
+reflex = SpikingReflexArc(habit_threshold=3)
+reflex.observe_outcome(b"sig", action_id=2, is_failure=True)
+decision = reflex.evaluate(b"sig", available_actions=[1, 2, 3, 4], neuromodulation=neuro)
+
+index = SpikingAssociativeIndex()
+index.build(skill_nodes)
+hits = index.retrieve({"intent": "navigate_to", "target": "exit"}, top_k=16)
 ```
 
 ### Visual Perception Gating

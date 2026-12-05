@@ -44,9 +44,9 @@ The compute kernel provides SIMD-optimized matrix operations for quantized autor
 
 ### Operations
 
-- **`gemv_4bit_simd`**: Dynamically dispatched fused register-level weight unpacking and matrix-vector multiplication for single-token autoregressive decoding.
-- **INT8 $\times$ FP16 MatMul**: Higher precision linear transformation for sensitive projection layers.
-- **Dynamic Dequantization**: Per-channel scaling and zero-point alignment.
+- **`UniversalEngine`:** Resident cognitive math & rollout dispatcher.
+- **SNN SIMD ALUs:** `snn_step_lif_simd`, `snn_patch_forward_simd`, `snn_continuous_encode_simd`, `snn_eligibility_step_simd`, and `snn_sparse_wta_topk` (accelerating `SNNPerceptualFeatureExtractor`, `SpikingEligibilityTracker`, and `SpikingAssociativeIndex`).
+- **Hazard, Path & Causal ALUs:** `forecast_hazard_density_simd`, `causal_attribution_simd`, `fast_astar_search`, `bitboard_simulate_rollout`, `kuramoto_phase_step_simd`, and `grid_cell_path_integrate_simd`.
 
 ---
 
@@ -169,11 +169,16 @@ snapshot = graph.snapshot()
 hash_val = graph.canonical_hash()
 ```
 
+Exported Layer-0 spatial & graph ALUs: `blake3_hash`, `topological_connected_components`, `fast_collision_cone_sweep`, and `fast_geodesic_astar`.
+
 ---
 
 ## 9. Simulation Engine (`hbllm_simulation_engine`)
 
-Resident native cognitive runtime managing parallel multi-branch counterfactual simulation rollouts. Evaluates action sequences across isolated graph branches with zero Python FFI crossing per step, Rayon thread-pool parallelism, 3D bounding-box collision detection, and transition DAG memoization:
+Resident native cognitive runtime managing parallel multi-branch counterfactual simulation rollouts, stochastic shortest-path value iteration, topological cut-set/Betti analysis, and Space-Time graph search (`NativeCognitiveRuntime`, `NativeAdversarialSearcher`, `NativeTransitionGraph`):
+
+- **SSP, Rollout & Graph Search ALUs:** `solve_stochastic_shortest_path` (with start-state Bellman backup), `evaluate_parallel_rollouts`, `evaluate_support_stability`, `search_turn_based_grid`, `search_frontier_bfs`, `search_geodesic_reach`, and `search_multi_step_rules`.
+- **Topological Bottleneck & Homology ALUs:** `analyze_weighted_cut_set`, `compute_weighted_min_cut`, and `compute_betti_invariants`.
 
 ```python
 from hbllm_simulation_engine import NativeCognitiveRuntime

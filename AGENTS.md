@@ -7,6 +7,7 @@
 > **Completed Phase 4 — Fuzzy Symbolic Cognition & Adaptive Semantics (`F0`–`F3`, [ADR 006](docs/adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md) & [Fuzzy Migration Plan](docs/architecture/fuzzy-cognition-migration-plan.md)).**
 > - **Implemented `F0`–`F3` on Phase 3 Foundation ([ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md), `M0`–`M6`):** *"Code = CPU/ALU & Constitutional Kernel; Graph = Symbolic Mind."* Layer-0 executes `math.fuzzy.*` ALUs (`FuzzyLogicProfile`: `godel`/`product`/`lukasiewicz`), dual-mode Python/Rust (`hbllm_structure_matcher`) `UNIFY` & `ALPHA_CUT` `BRANCH`, `SymbolicExpr.evaluate_degree`, and `BipolarEvidenceState`; SGE & language commit/consume versioned `AdaptiveMembershipModel`, `FuzzyAssertion` (`degree` separate from epistemic `posterior_belief`), declarative `RelationCompositionPolicy`, and multilingual hedges (`en`/`si`/`ta`) without `FuzzyNode`/`scikit-fuzzy` (`enable_fuzzy_grounding` / `enable_fuzzy_reasoning` in `CognitiveSystemConfig`, `reports/ablation/2026-11-26_adr006_fuzzy_2x2_ablation.md`, `32×32` `CPU p95 <= 43.72 ms`).
 > - **Phase 3 Sealed Baseline (`eval-phase3-final` on `072b4cb1`, 2026-11-26, `n=120`, `reports/heldout/LEDGER.md`):** `zero_shot=0.9417` (`113/120`, CI `[0.8845, 0.9715]`, generality `0.8359`, `2` deaths / `1.67%`), `cross_seed transfer=0.9035` (`114` eps, CI `[0.8354, 0.9453]`, `skills_consolidated=28,330`), `same_layout_replay=0.8979` (`6/6` tasks `5/5`, `0` LLM tokens); `widened_dev` (`9fbbf52e`): `zero_shot=0.7750` (`generality=0.7503`), `cross_seed transfer=0.9474`. Open audit history: `reports/audit/2026-11-24_full_project_audit.md`.
+> - **Latest `e22ab96f` Verification (`2026-12-05`, `reports/dev/LEDGER.md` & `reports/profile/profile_e22ab96f.json`, `0` exploration deaths):** `dev=0.9375` (`75/80`, XS `1.0000`, `100%` `snn` parity), `widened_dev=0.8917` (`107/120`, XS `0.9912`), `independent=0.9250` (`37/40`, XS `0.9722`), `novelty=0.8500` (`68/80`, XS `0.9167`); language held-out `24/24` + `8/8`; `10/10` Rust crates (`Decisional p95=0.333 ms`, `32×32` `CPU p95=3.95 ms`).
 
 ---
 
@@ -254,7 +255,7 @@ HBLLM/core/
 │   │   ├── language/                # Non-LLM Multilingual Runtime (en/si/ta, Track T4 reading)
 │   │   ├── reasoning/               # UnifiedReasoningRuntime + 16 operators + MathCorpusEngine
 │   │   ├── planning/                # UniversalSymbolicPlanner + OutputCompiler / ContractRegistry DAG
-│   │   ├── snn/                     # LIF, STDP, STP, WTA, oscillations, perception
+│   │   ├── snn/                     # LIF/Izhikevich, R-STDP, neuromodulation, eligibility, reflex, k-WTA index, perception
 │   │   └── capabilities/            # Curiosity, BeliefConflictResolver, sandboxed executors
 │   ├── runtime/bootstrap.py         # Single composition root (build_cognitive_system)
 │   ├── drivers/                     # CognitiveBlackbox, knowledge_graph, spatial_planner, hardware drivers

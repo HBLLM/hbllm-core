@@ -1,0 +1,1442 @@
+{
+  "git_sha": "e22ab96f8ba0dff5873f508521aa6a6d6ad6ebe6",
+  "config_hash": "20aa23c8ed28117e",
+  "timestamp": "20261205_055331",
+  "split": "dev",
+  "suite_name": "dev",
+  "eval_tag": null,
+  "tasks": [
+    {
+      "task_id": "grid_nav_dev_system_handcrafted",
+      "family": "grid",
+      "split": "dev",
+      "steps": 18,
+      "max_budget": 100,
+      "seed_count": 20,
+      "steps_to_first_success": 29,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 5,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.53,
+      "p95_latency_ms": 9.08,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        29,
+        19,
+        18,
+        18,
+        18
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false
+        ],
+        "steps_per_seed": [
+          29,
+          24,
+          24,
+          23,
+          25,
+          14,
+          19,
+          17,
+          24,
+          23,
+          1,
+          17,
+          16,
+          23,
+          26,
+          21,
+          25,
+          20,
+          21,
+          1
+        ],
+        "solve_rate": 0.75,
+        "wilson_95_ci": [
+          0.5313,
+          0.8881
+        ],
+        "total_deaths": 5,
+        "death_rate": 0.25,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 20
+      },
+      "same_layout_replay": {
+        "seed": 10,
+        "success": true,
+        "final_steps": 18,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          29,
+          19,
+          18,
+          18,
+          18
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 10,
+        "success": true,
+        "final_steps": 18,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          29,
+          19,
+          18,
+          18,
+          18
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 20,
+        "oracle_success": true,
+        "oracle_steps": 18
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          29,
+          16,
+          13,
+          12,
+          12,
+          7,
+          11,
+          10,
+          17,
+          14,
+          17,
+          20,
+          19,
+          16,
+          17,
+          14,
+          13,
+          11,
+          8,
+          14
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 36
+      }
+    },
+    {
+      "task_id": "grid_push_dev_system_handcrafted",
+      "family": "grid",
+      "split": "dev",
+      "steps": 6,
+      "max_budget": 100,
+      "seed_count": 20,
+      "steps_to_first_success": 11,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 3.64,
+      "p95_latency_ms": 15.85,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        11,
+        6,
+        6,
+        6,
+        6
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          11,
+          14,
+          19,
+          10,
+          17,
+          16,
+          19,
+          26,
+          22,
+          18,
+          18,
+          19,
+          19,
+          24,
+          13,
+          19,
+          19,
+          23,
+          18,
+          23
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 18
+      },
+      "same_layout_replay": {
+        "seed": 30,
+        "success": true,
+        "final_steps": 6,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          11,
+          6,
+          6,
+          6,
+          6
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 30,
+        "success": true,
+        "final_steps": 6,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          11,
+          6,
+          6,
+          6,
+          6
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 10,
+        "oracle_success": true,
+        "oracle_steps": 6
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          11,
+          7,
+          8,
+          6,
+          6,
+          4,
+          9,
+          13,
+          14,
+          12,
+          12,
+          9,
+          8,
+          8,
+          9,
+          8,
+          9,
+          11,
+          8,
+          13
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 35
+      }
+    },
+    {
+      "task_id": "continuous_reach_dev_system_handcrafted",
+      "family": "continuous",
+      "split": "dev",
+      "steps": 25,
+      "max_budget": 60,
+      "seed_count": 20,
+      "steps_to_first_success": 30,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 7.83,
+      "p95_latency_ms": 51.43,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        30,
+        25,
+        25,
+        25,
+        25
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          30,
+          31,
+          38,
+          34,
+          37,
+          29,
+          31,
+          30,
+          33,
+          29,
+          30,
+          37,
+          30,
+          33,
+          34,
+          38,
+          30,
+          31,
+          31,
+          30
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 32
+      },
+      "same_layout_replay": {
+        "seed": 50,
+        "success": true,
+        "final_steps": 25,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          30,
+          25,
+          25,
+          25,
+          25
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 50,
+        "success": true,
+        "final_steps": 25,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          30,
+          25,
+          25,
+          25,
+          25
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 30,
+        "oracle_success": true,
+        "oracle_steps": 25
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          30,
+          27,
+          34,
+          30,
+          33,
+          25,
+          27,
+          26,
+          29,
+          25,
+          26,
+          33,
+          26,
+          29,
+          30,
+          32,
+          26,
+          27,
+          27,
+          26
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 403
+      }
+    },
+    {
+      "task_id": "symbolic_rules_dev_system_handcrafted",
+      "family": "symbolic",
+      "split": "dev",
+      "steps": 26,
+      "max_budget": 80,
+      "seed_count": 20,
+      "steps_to_first_success": 66,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 4.03,
+      "p95_latency_ms": 19.74,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        66,
+        32,
+        30,
+        26,
+        26
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          70,
+          71,
+          72,
+          73,
+          74,
+          75,
+          76,
+          77,
+          78,
+          79,
+          80,
+          81,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          66,
+          69,
+          51,
+          66,
+          61,
+          65,
+          61,
+          68,
+          59,
+          67,
+          58,
+          78,
+          68,
+          69,
+          65,
+          58,
+          70,
+          66,
+          59,
+          69
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 65
+      },
+      "same_layout_replay": {
+        "seed": 70,
+        "success": true,
+        "final_steps": 26,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          66,
+          32,
+          30,
+          26,
+          26
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 70,
+        "success": true,
+        "final_steps": 26,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          66,
+          32,
+          30,
+          26,
+          26
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 35,
+        "oracle_success": true,
+        "oracle_steps": 14
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          70,
+          71,
+          72,
+          73,
+          74,
+          75,
+          76,
+          77,
+          78,
+          79,
+          80,
+          81,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          66,
+          37,
+          35,
+          35,
+          42,
+          36,
+          42,
+          38,
+          40,
+          35,
+          41,
+          33,
+          38,
+          37,
+          36,
+          39,
+          38,
+          37,
+          29,
+          34
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 36
+      }
+    }
+  ],
+  "family_scores": {
+    "grid": 0.8359,
+    "continuous": 0.7308,
+    "symbolic": 0.5959
+  },
+  "generality_score": 0.7209,
+  "cross_seed_transfer_score": 1.0,
+  "lifelong_generality_score": 0.8564,
+  "total_deaths": 5,
+  "exploration_deaths": 0,
+  "mean_p50_latency_ms": 4.76,
+  "mean_p95_latency_ms": 24.02,
+  "baselines": {
+    "random": {
+      "generality_score": 0.0292,
+      "zero_shot_generality_score": 0.0292,
+      "zero_shot_family_scores": {
+        "grid": 0.0,
+        "continuous": 0.0,
+        "symbolic": 0.0875
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.0125,
+      "zero_shot_wilson_95_ci": [
+        0.0022,
+        0.0675
+      ],
+      "total_deaths": 11,
+      "exploration_deaths": 11,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "grid": 0.0,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "family_scores": {
+        "grid": 0.0,
+        "continuous": 0.0,
+        "symbolic": 0.0875
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {}
+    },
+    "fatal_memory_bfs": {
+      "generality_score": 0.4171,
+      "zero_shot_generality_score": 0.4171,
+      "zero_shot_family_scores": {
+        "grid": 0.5013,
+        "continuous": 0.75,
+        "symbolic": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.3,
+      "zero_shot_wilson_95_ci": [
+        0.2106,
+        0.4077
+      ],
+      "total_deaths": 14,
+      "exploration_deaths": 14,
+      "same_layout_replay_generality_score": 0.4839,
+      "lifelong_generality_score": 0.4839,
+      "lifelong_family_scores": {
+        "grid": 0.66,
+        "continuous": 0.7917,
+        "symbolic": 0.0
+      },
+      "family_scores": {
+        "grid": 0.5013,
+        "continuous": 0.75,
+        "symbolic": 0.0
+      },
+      "solve_rate": 0.5,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.5,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.4605,
+        "transfer_wilson_95_ci": [
+          0.3531,
+          0.5718
+        ]
+      }
+    },
+    "dyna_q": {
+      "generality_score": 0.0797,
+      "zero_shot_generality_score": 0.0797,
+      "zero_shot_family_scores": {
+        "grid": 0.2392,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.0375,
+      "zero_shot_wilson_95_ci": [
+        0.0128,
+        0.1045
+      ],
+      "total_deaths": 9,
+      "exploration_deaths": 9,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "grid": 0.0,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "family_scores": {
+        "grid": 0.2392,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0132,
+        "transfer_wilson_95_ci": [
+          0.0023,
+          0.0708
+        ]
+      }
+    },
+    "rules_known_planner": {
+      "generality_score": 0.863,
+      "zero_shot_generality_score": 0.863,
+      "zero_shot_family_scores": {
+        "grid": 0.9461,
+        "continuous": 0.7152,
+        "symbolic": 0.9278
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.9625,
+      "zero_shot_wilson_95_ci": [
+        0.8955,
+        0.9872
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.8814,
+      "lifelong_generality_score": 0.8814,
+      "lifelong_family_scores": {
+        "grid": 0.94,
+        "continuous": 0.7917,
+        "symbolic": 0.9125
+      },
+      "family_scores": {
+        "grid": 0.9461,
+        "continuous": 0.7152,
+        "symbolic": 0.9278
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.9605,
+        "transfer_wilson_95_ci": [
+          0.8903,
+          0.9865
+        ]
+      }
+    },
+    "object_centric_hypothesis": {
+      "generality_score": 0.8033,
+      "zero_shot_generality_score": 0.8033,
+      "zero_shot_family_scores": {
+        "grid": 0.8263,
+        "continuous": 0.7152,
+        "symbolic": 0.8684
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.8375,
+      "zero_shot_wilson_95_ci": [
+        0.7416,
+        0.9025
+      ],
+      "total_deaths": 8,
+      "exploration_deaths": 8,
+      "same_layout_replay_generality_score": 0.2639,
+      "lifelong_generality_score": 0.2639,
+      "lifelong_family_scores": {
+        "grid": 0.0,
+        "continuous": 0.7917,
+        "symbolic": 0.0
+      },
+      "family_scores": {
+        "grid": 0.8263,
+        "continuous": 0.7152,
+        "symbolic": 0.8684
+      },
+      "solve_rate": 0.25,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.25,
+        "transfer_wilson_95_ci": [
+          0.1663,
+          0.3578
+        ]
+      }
+    },
+    "oracle": {
+      "generality_score": 0.8877,
+      "zero_shot_generality_score": 0.8877,
+      "zero_shot_family_scores": {
+        "grid": 0.9461,
+        "continuous": 0.7892,
+        "symbolic": 0.9278
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.9542,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.8814,
+      "lifelong_generality_score": 0.8814,
+      "lifelong_family_scores": {
+        "grid": 0.94,
+        "continuous": 0.7917,
+        "symbolic": 0.9125
+      },
+      "family_scores": {
+        "grid": 0.9461,
+        "continuous": 0.7892,
+        "symbolic": 0.9278
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    },
+    "no_grounding": {
+      "generality_score": 0.1375,
+      "zero_shot_generality_score": 0.1375,
+      "zero_shot_family_scores": {
+        "grid": 0.4125,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "zero_shot_n_trials": 80,
+      "zero_shot_solve_rate": 0.0125,
+      "zero_shot_wilson_95_ci": [
+        0.0022,
+        0.0675
+      ],
+      "total_deaths": 13,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "grid": 0.0,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "family_scores": {
+        "grid": 0.4125,
+        "continuous": 0.0,
+        "symbolic": 0.0
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0132,
+        "transfer_wilson_95_ci": [
+          0.0023,
+          0.0708
+        ]
+      }
+    },
+    "demonstration": {
+      "generality_score": 0.8187,
+      "zero_shot_generality_score": 0.8187,
+      "zero_shot_family_scores": {
+        "grid": 0.925,
+        "continuous": 0.75,
+        "symbolic": 0.7812
+      },
+      "zero_shot_n_trials": 4,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.5101,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.8547,
+      "lifelong_generality_score": 0.8547,
+      "lifelong_family_scores": {
+        "grid": 0.935,
+        "continuous": 0.7917,
+        "symbolic": 0.8375
+      },
+      "family_scores": {
+        "grid": 0.925,
+        "continuous": 0.75,
+        "symbolic": 0.7812
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    }
+  },
+  "env_hash": "aec58d7269d2cd6d",
+  "zero_shot": {
+    "generality_score": 0.7209,
+    "family_scores": {
+      "grid": 0.8359,
+      "continuous": 0.7308,
+      "symbolic": 0.5959
+    },
+    "family_solve_rates": {
+      "grid": 0.875,
+      "continuous": 1.0,
+      "symbolic": 1.0
+    },
+    "family_wilson_95_ci": {
+      "grid": [
+        0.7389,
+        0.9454
+      ],
+      "continuous": [
+        0.8389,
+        1.0
+      ],
+      "symbolic": [
+        0.8389,
+        1.0
+      ]
+    },
+    "n_trials": 80,
+    "n_solved": 75,
+    "solve_rate": 0.9375,
+    "wilson_95_ci": [
+      0.8619,
+      0.973
+    ],
+    "total_deaths": 5,
+    "death_rate": 0.0625,
+    "exploration_deaths": 0,
+    "exploration_death_rate": 0.0
+  },
+  "same_layout_replay": {
+    "generality_score": 0.8564,
+    "family_scores": {
+      "grid": 0.94,
+      "continuous": 0.7917,
+      "symbolic": 0.8375
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.0
+  },
+  "lifelong": {
+    "generality_score": 0.8564,
+    "family_scores": {
+      "grid": 0.94,
+      "continuous": 0.7917,
+      "symbolic": 0.8375
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.0
+  },
+  "one_shot_imitation": {
+    "generality_score": 0.8187,
+    "family_scores": {
+      "grid": 0.925,
+      "continuous": 0.75,
+      "symbolic": 0.7812
+    },
+    "solve_rate": 1.0
+  },
+  "cross_seed_transfer": {
+    "n_episodes": 80,
+    "n_transfer_episodes": 76,
+    "solve_rate": 1.0,
+    "solve_rate_wilson_95_ci": [
+      0.9542,
+      1.0
+    ],
+    "transfer_solve_rate": 1.0,
+    "transfer_wilson_95_ci": [
+      0.9519,
+      1.0
+    ],
+    "family_solve_rates": {
+      "grid": 1.0,
+      "continuous": 1.0,
+      "symbolic": 1.0
+    },
+    "family_wilson_95_ci": {
+      "grid": [
+        0.9082,
+        1.0
+      ],
+      "continuous": [
+        0.8318,
+        1.0
+      ],
+      "symbolic": [
+        0.8318,
+        1.0
+      ]
+    },
+    "total_deaths": 0,
+    "exploration_deaths": 0,
+    "skills_consolidated": 510
+  }
+}

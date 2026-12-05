@@ -53,6 +53,29 @@ Evaluated across `benchmarks/suites/dev.yaml`, `16×16 → 32×32` scale/appeara
 | **C** | Crisp | Fuzzy | `19/20` (`0.9500`) | `16/16` (`1.0000`) | `0/20` (`0.0000`) | **`20/20` (`1.0000`)** | `25.55 / 32.53` |
 | **D** | Fuzzy | Fuzzy | `19/20` (`0.9500`) | `16/16` (`1.0000`) | **`20/20` (`1.0000`)** | **`20/20` (`1.0000`)** | `30.01 / 43.72` |
 
+### Latest Closed-Loop, Language, SGE & Latency Results (`e22ab96f`, 2026-12-05)
+
+All closed-loop evaluations ran with `--fuzzy-grounding --fuzzy-reasoning` after Rust `hbllm_compute` / `hbllm_simulation_engine` ALU upgrades, SNN integration, and SSP planning fixes (**0 LLM tokens**, **0 exploration deaths** across `320` handcrafted closed-loop trials, **`287/320` = `0.8969`** combined zero-shot solve rate, reports archived in `reports/dev/`):
+
+| Suite (`perception_mode`) | Zero-Shot Solve (`solved/n`, 95% CI) | Generality | Cross-Seed Transfer (`xs`, `skills`) | Replay Generality | Expl. Deaths | Mean p50 / p95 (ms) | Report |
+|---|---|---|---|---|---|---|---|
+| **`dev` (`handcrafted`)** | **0.9375** (`75/80`, `[0.8619, 0.9730]`) | `0.7209` | **1.0000** (`76/76`, `510`) | `0.8564` | `0` | `4.76 / 24.02` | `reports/dev/dev_handcrafted_20261205_055331.json` |
+| **`dev` (`snn`)** | **0.9375** (`75/80`, `[0.8619, 0.9730]`) | `0.7209` | **1.0000** (`76/76`, `510`) | `0.8564` | `0` | `6.27 / 53.02` | `reports/dev/dev_snn_20261205_061612.json` |
+| **`independent` (`handcrafted`)** | **0.9250** (`37/40`, `[0.8014, 0.9742]`) | `0.8083` | **0.9722** (`35/36`, `90`) | `0.9427` | `0` | `6.26 / 99.06` | `reports/dev/dev_independent_handcrafted_20261205_062254.json` |
+| **`widened_dev` (`handcrafted`)** | **0.8917** (`107/120`, `[0.8234, 0.9356]`) | `0.8253` | **0.9912** (`113/114`, `596`) | `0.9117` | `0` | `6.88 / 49.37` | `reports/dev/dev_widened_dev_handcrafted_20261205_071044.json` |
+| **`novelty` (`handcrafted`)** | **0.8500** (`68/80`, `[0.7559, 0.9121]`) | `0.8243` | **0.9167** (`66/72`, `209`) | `0.9259` | `0` | `3.70 / 8.38` | `reports/dev/dev_novelty_handcrafted_20261205_071827.json` |
+
+- **Per-Family Breakdown (`e22ab96f`):**
+  - **`widened_dev` (`+0.1167` vs. `9fbbf52e`):** `partial_observability` **`1.0000`**, `multi_agent` **`1.0000`**, `continuous_control` **`1.0000`**, `language_goals` **`1.0000`**, `stochastic_dynamics` **`0.9000`** (`xs = 0.9474`), `long_horizon` `0.4500` (`xs = 1.0000`).
+  - **`independent`:** `external_minigrid` **`1.0000`** (`30/30`: `minigrid_empty`, `minigrid_lavagap`, `minigrid_doorkey`), `external_gymnasium` (`gym_frozenlake`) `0.7000` (`xs = 0.8889`).
+  - **`dev` (`handcrafted` & `snn`):** `grid_push_dev` **`1.0000`**, `continuous_reach_dev` **`1.0000`**, `symbolic_rules_dev` **`1.0000`**, `grid_nav_dev` `0.7500` (`15/20`); `snn` matches `handcrafted` at 100% solve/transfer parity.
+  - **`novelty`:** `palette_swap` **`1.0000`**, `two_keys_chain` **`1.0000`**, `switch_gate` **`1.0000`**, `perfect_maze_15x15` **`1.0000`**, `grid_nav_transposed` `0.9000`, `grid_nav_action_relabel` `0.8000`, `grid_nav_nonzero_bg` `0.7000`, `decoy_hazard` `0.4000`.
+- **Language Held-Out & SGE (`e22ab96f`, `0` LLM tokens):**
+  - `benchmarks/suites/language_heldout.yaml`: **`24/24` (`1.0000`)** across all 6 categories.
+  - `benchmarks/suites/language_multilingual_heldout.yaml`: **`8/8` (`1.0000`)** across all 4 categories (`fuzzy_hedges`, `multilingual_si`, `multilingual_ta`, `unknown_instruction`).
+  - `hbllm bench sge`: **`4/4`** scenarios passed in `383.82 ms` (`grid_spatial`, `robotics_manipulation`, `language_grounding`, `adversarial_surprise`; `0` errors).
+- **Strict Latency Profile (`hbllm bench profile --strict --out reports/profile/profile_e22ab96f.json`):** `10/10` Rust crates active; Decisional Cycle **`p50 = 0.266 ms / p95 = 0.333 ms`** (`<= 10.0 ms`, PASSED); `32×32` E2E **`CPU p50 = 2.49 ms / p95 = 3.95 ms`** and **`Wall p50 = 2.66 ms / p95 = 17.72 ms`** (`<= 45.0 ms`, PASSED).
+
 ### CLI Usage
 
 ```bash
