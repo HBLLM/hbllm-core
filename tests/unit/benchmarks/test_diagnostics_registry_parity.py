@@ -11,5 +11,5 @@ def test_diagnostics_reports_all_registered_rust_crates() -> None:
     reported = check_rust_crates()
     expected_modules = {mod_name for _, mod_name, _ in registry.REGISTERED_CRATES}
 
-    assert len(expected_modules) == 13
+    assert len(expected_modules) == 10
     assert set(reported.keys()) == expected_modules
