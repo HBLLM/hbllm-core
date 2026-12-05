@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 Vector2I = tuple[int, int]
@@ -47,6 +48,7 @@ def calibrate_grid_displacement(
     is_success: bool,
     motion_vectors: dict[BindingKey, Vector2I],
     non_motion_actions: set[BindingKey],
+    motion_histograms: dict[BindingKey, dict[Vector2I, int]] | None = None,
 ) -> tuple[bool, int, int]:
     """Update discrete grid displacement calibration for unparameterized actions."""
     if is_failure or is_success:
@@ -66,7 +68,36 @@ def calibrate_grid_displacement(
     if (dr_obs == 0 and dc_obs == 0) or pkey:
         return False, dr_obs, dc_obs
 
-    motion_vectors[b_key] = (int(dr_obs), int(dc_obs))
+    vec = (int(dr_obs), int(dc_obs))
+    if motion_histograms is not None:
+        hist = motion_histograms.setdefault(b_key, {})
+        hist[vec] = hist.get(vec, 0) + 1
+        weighted_cands: list[tuple[int, float, str, Vector2I, BindingKey]] = []
+        unparam_keys: list[BindingKey] = []
+        for k, k_hist in motion_histograms.items():
+            if k[1] != "" or not k_hist:
+                continue
+            unparam_keys.append(k)
+            k_total = max(1, sum(k_hist.values()))
+            for kv, kcnt in k_hist.items():
+                if kcnt > 0:
+                    weighted_cands.append((int(kcnt), float(kcnt) / float(k_total), str(k), kv, k))
+        # Assign unparameterized motion vectors via descending support without collisions first
+        weighted_cands.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+        claimed_keys: set[BindingKey] = set()
+        claimed_vecs: set[Vector2I] = set()
+        for _, _, _, cand_vec, cand_key in weighted_cands:
+            if cand_key in claimed_keys or cand_vec in claimed_vecs:
+                continue
+            motion_vectors[cand_key] = cand_vec
+            claimed_keys.add(cand_key)
+            claimed_vecs.add(cand_vec)
+        for cand_key in unparam_keys:
+            if cand_key not in claimed_keys:
+                k_hist = motion_histograms[cand_key]
+                motion_vectors[cand_key] = max(k_hist.items(), key=lambda kv: kv[1])[0]
+    else:
+        motion_vectors[b_key] = vec
     non_motion_actions.discard(b_key)
     return True, dr_obs, dc_obs
 
@@ -123,6 +154,7 @@ def classify_unparameterized_non_motion(
     actuator_bounds: Mapping[str | int, Any],
     zero_motion_trials: dict[BindingKey, int],
     non_motion_actions: set[BindingKey],
+    ego_locked: bool = True,
 ) -> None:
     """Classify unparameterized zero-displacement actions as non-motion away from walls."""
     if (
@@ -130,14 +162,17 @@ def classify_unparameterized_non_motion(
         or is_success
         or moved_any
         or pkey
+        or not ego_locked
         or b_key in motion_vectors
         or action_id in actuator_bounds
     ):
         return
     adjacent_wall = any(prev_facts.get(f"nbr_{d}") == -1 for d in ("u", "d", "l", "r"))
+    if adjacent_wall:
+        return
     if changed_count > 0:
         non_motion_actions.add(b_key)
-    elif not adjacent_wall:
+    else:
         trials = zero_motion_trials.get(b_key, 0) + 1
         zero_motion_trials[b_key] = trials
         if trials >= 1:
@@ -210,9 +245,14 @@ def update_entity_probe_state(
     probed_feature_actions: dict[int, set[BindingKey]],
     entity_probe_done: set[EntityPosKey],
     separated_features: set[int],
+    dr_obs: int = 0,
+    dc_obs: int = 0,
+    slip_rate: float = 0.0,
+    noop_attempts: int = 1,
+    non_motion_actions: AbstractSet[BindingKey] | None = None,
 ) -> None:
     """Update directional blocks, reachability separations, and adjacent entity probes."""
-    if not moved_grid and b_key in motion_vectors:
+    if not moved_grid and b_key in motion_vectors and (slip_rate <= 0.03 or noop_attempts >= 3):
         vr, vc = motion_vectors[b_key]
         stepped_pos = (p_er + vr, p_ec + vc)
         all_vecs = set(motion_vectors.values())
@@ -238,9 +278,17 @@ def update_entity_probe_state(
         epos: Vector2I = (int(raw_pos[0]), int(raw_pos[1]))
         ent_cells = _extract_pg_entity_cells(ent) or {epos}
         if is_motion_act and motion_vec is not None:
-            if (p_er + motion_vec[0], p_ec + motion_vec[1]) in ent_cells:
+            if moved_grid:
+                if (p_er + dr_obs, p_ec + dc_obs) in ent_cells:
+                    probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
+            elif (slip_rate <= 0.03 or noop_attempts >= 3) and (
+                p_er + motion_vec[0],
+                p_ec + motion_vec[1],
+            ) in ent_cells:
                 probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
-        elif any(abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells):
+        elif (non_motion_actions is None or b_key in non_motion_actions) and any(
+            abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells
+        ):
             probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
             if ef >= 0:
                 probed_feature_actions.setdefault(ef, set()).add(b_key)
@@ -271,7 +319,9 @@ def attribute_terminal_collision(
         return
     vec = motion_vectors.get(b_key)
     hit_pos: Vector2I | None = None
-    if vec is not None:
+    if isinstance(c_er, int) and isinstance(c_ec, int) and (c_er, c_ec) != (p_er, p_ec):
+        hit_pos = (c_er, c_ec)
+    elif vec is not None:
         hit_pos = (p_er + vec[0], p_ec + vec[1])
     elif isinstance(c_er, int) and isinstance(c_ec, int):
         hit_pos = (c_er, c_ec)
@@ -288,11 +338,13 @@ def attribute_terminal_collision(
             shp = _extract_entity_shape(ent)
             if is_failure:
                 fatal_features.add(ef)
+                terminal_success_features.discard(ef)
                 fatal_positions.update(ent_cells)
                 if sz >= 2 and shp is not None:
                     fatal_shapes.add(shp)
             elif is_success:
                 terminal_success_features.add(ef)
+                fatal_features.discard(ef)
                 if sz >= 2 and shp is not None:
                     terminal_success_shapes.add(shp)
 
@@ -363,10 +415,18 @@ def invalidate_unlocked_obstacles(
     """Clear stale step-blocks when topological cut-sets shrink or static world state mutates."""
     c_sep = curr_facts.get("sep_count")
     sep_unlocked = isinstance(c_sep, int) and last_sep_count is not None and c_sep < last_sep_count
-    if sep_unlocked or (non_ego_mutated and not moved_grid and not has_dynamic_entity):
+    if sep_unlocked or (non_ego_mutated and not has_dynamic_entity):
+        blocked_keys = set(step_blocked_targets) | {
+            (pos, feat) for pos, feat, _ in dir_blocked_targets
+        }
         step_blocked_targets.clear()
         dir_blocked_targets.clear()
-        for k in [key for key in probed_entity_actions if key not in entity_probe_done]:
-            probed_entity_actions.pop(k, None)
+        has_locked_regions = sep_unlocked or (isinstance(c_sep, int) and c_sep > 0)
+        for k in blocked_keys:
+            if has_locked_regions:
+                entity_probe_done.discard(k)
+                probed_entity_actions.pop(k, None)
+            elif k not in entity_probe_done:
+                probed_entity_actions.pop(k, None)
         on_unlock_fn()
     return c_sep if isinstance(c_sep, int) else last_sep_count

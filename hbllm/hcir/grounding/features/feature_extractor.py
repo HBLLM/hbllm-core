@@ -4,8 +4,20 @@ import hashlib
 import math
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+try:
+    from hbllm_compute import (
+        snn_continuous_encode_simd as _RUST_SNN_CONTINUOUS_ENCODE,
+    )
+    from hbllm_compute import (
+        snn_patch_forward_simd as _RUST_SNN_PATCH_FORWARD,
+    )
+except ImportError:
+    _RUST_SNN_CONTINUOUS_ENCODE = None
+    _RUST_SNN_PATCH_FORWARD = None
 
 from hbllm.hcir.grounding.contracts.enums import ModalitySource
 from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
@@ -169,14 +181,14 @@ def _extract_palette_scale(envelope: ObservationEnvelope, entities: list[dict[st
 def _extract_grid_context(
     envelope: ObservationEnvelope,
 ) -> tuple[Any | None, int, dict[int, int]]:
-    """Extract normalized 2D lattice, background value, and global feature counts from metadata."""
+    """Extract normalized 2D lattice, dominant interior field value, and global feature counts."""
     meta = envelope.metadata or {}
     grid = meta.get("grid")
     if grid is None:
-        return None, int(meta.get("bg_feature", 0) or 0), {}
+        return None, 0, {}
     if hasattr(grid, "ndim") and hasattr(grid, "tolist"):
         if grid.ndim != 2 or grid.size == 0:
-            return None, int(meta.get("bg_feature", 0) or 0), {}
+            return None, 0, {}
         import numpy as np
 
         vals, cnts = np.unique(grid, return_counts=True)
@@ -186,7 +198,7 @@ def _extract_grid_context(
         rows = len(grid)
         cols = len(grid[0]) if rows > 0 else 0
         if rows <= 0 or cols <= 0:
-            return None, int(meta.get("bg_feature", 0) or 0), {}
+            return None, 0, {}
         counts = {}
         for r in range(rows):
             row = grid[r]
@@ -194,19 +206,35 @@ def _extract_grid_context(
                 val = int(row[c])
                 counts[val] = counts.get(val, 0) + 1
         grid_list = grid
-    bg_raw = meta.get("bg_feature")
-    if bg_raw is None and counts:
-        bg_val = max(counts, key=lambda k: counts[k])
-    else:
-        bg_val = int(bg_raw or 0)
-    return grid_list, bg_val, counts
+
+    field_val = max(counts, key=lambda k: counts[k]) if counts else 0
+    rows_n = len(grid_list)
+    cols_n = len(grid_list[0]) if rows_n > 0 else 0
+    if rows_n >= 4 and cols_n >= 4:
+        from collections import Counter
+
+        border = (
+            [int(v) for v in grid_list[0]]
+            + [int(v) for v in grid_list[-1]]
+            + [int(r[0]) for r in grid_list]
+            + [int(r[-1]) for r in grid_list]
+        )
+        b_val, b_cnt = Counter(border).most_common(1)[0]
+        int_vals = [int(v) for r in grid_list[1:-1] for v in r[1:-1]]
+        if int_vals and (b_cnt / len(border)) >= 0.55:
+            int_top = Counter(int_vals).most_common(1)[0][0]
+            if b_val != int_top:
+                non_wall = [v for v in int_vals if v != b_val]
+                if non_wall:
+                    field_val = Counter(non_wall).most_common(1)[0][0]
+    return grid_list, field_val, counts
 
 
 def _compute_entity_morphology_and_topology(
     ent: dict[str, Any],
     palette_scale: float,
     grid: Any | None = None,
-    bg_feature: int = 0,
+    field_val: int = 0,
     feature_counts: dict[int, int] | None = None,
 ) -> tuple[tuple[float, float, float, float], tuple[float, ...], tuple[float, ...], int]:
     """Compute handcrafted morphology (4D), topological invariants (14D), and spatial extent."""
@@ -247,13 +275,13 @@ def _compute_entity_morphology_and_topology(
         def _is_open(rr: int, cc: int) -> bool:
             if not (0 <= rr < H and 0 <= cc < W):
                 return False
-            return int(grid[rr][cc]) == bg_feature
+            return int(grid[rr][cc]) == field_val
 
         def _is_barrier_like(rr: int, cc: int) -> bool:
             if not (0 <= rr < H and 0 <= cc < W):
                 return True
             v = int(grid[rr][cc])
-            return v != bg_feature and counts_map.get(v, 1) >= high_thresh
+            return v != field_val and counts_map.get(v, 1) >= high_thresh
 
         n_open = 0
         n_same = 0
@@ -262,7 +290,7 @@ def _compute_entity_morphology_and_topology(
             nr, nc = r + dr, c + dc
             if 0 <= nr < H and 0 <= nc < W:
                 nv = int(grid[nr][nc])
-                if nv == bg_feature:
+                if nv == field_val:
                     n_open += 1
                 else:
                     if nv == raw_color:
@@ -292,7 +320,7 @@ def _compute_entity_morphology_and_topology(
                 rr8, cc8 = r + dr8, c + dc8
                 if 0 <= rr8 < H and 0 <= cc8 < W:
                     v8 = int(grid[rr8][cc8])
-                    if v8 != bg_feature and v8 != raw_color:
+                    if v8 != field_val and v8 != raw_color:
                         distinct_8.add(v8)
         heterogeneity_8 = len(distinct_8) / 8.0
 
@@ -320,7 +348,7 @@ def _compute_entity_morphology_and_topology(
 def _extract_raw_patch_and_scalars(
     ent: dict[str, Any],
     grid: Any | None = None,
-    bg_feature: int = 0,
+    field_val: int = 0,
     feature_counts: dict[int, int] | None = None,
     prev_grid: list[list[int]] | None = None,
 ) -> tuple[
@@ -368,7 +396,7 @@ def _extract_raw_patch_and_scalars(
                     cc = c0 + dx
                     if 0 <= cc < W:
                         v = int(grid_row[cc])
-                        if v == bg_feature:
+                        if v == field_val:
                             row_ch[px] = 0
                         elif v == raw_color:
                             row_ch[px] = 1
@@ -453,7 +481,7 @@ class SpatialGridFeatureExtractor:
         entities = envelope.metadata.get("entities", [])
         palette_scale = _extract_palette_scale(envelope, entities)
         has_grid = "grid" in envelope.metadata and envelope.metadata["grid"] is not None
-        grid, bg_val, counts = _extract_grid_context(envelope) if has_grid else (None, 0, {})
+        grid, field_val, counts = _extract_grid_context(envelope) if has_grid else (None, 0, {})
 
         for ent in entities:
             ent_id = str(ent.get("id", _gen_id("seg")))
@@ -461,7 +489,7 @@ class SpatialGridFeatureExtractor:
                 ent,
                 palette_scale=palette_scale,
                 grid=grid,
-                bg_feature=bg_val,
+                field_val=field_val,
                 feature_counts=counts if has_grid else None,
             )
             if has_grid:
@@ -672,6 +700,34 @@ class SNNPerceptualFeatureExtractor:
             str, tuple[list[list[int]], list[list[float]], tuple[float, ...]]
         ] = {}
         self._role_targets: dict[str, list[float]] = {}
+        self._flat_syn_patch: list[float] | None = None
+        self._flat_syn_delta: list[float] | None = None
+        self._flat_syn_kin: list[float] | None = None
+        self._continuous_proj_cache: dict[int, tuple[list[float], list[float]]] = {}
+
+    def _ensure_flat_weights(self) -> tuple[list[float], list[float], list[float]]:
+        if (
+            self._flat_syn_patch is None
+            or self._flat_syn_delta is None
+            or self._flat_syn_kin is None
+        ):
+            self._flat_syn_patch = [
+                float(val)
+                for neuron in self._syn_patch
+                for row in neuron
+                for px in row
+                for val in px
+            ]
+            self._flat_syn_delta = [
+                float(val) for neuron in self._syn_delta for row in neuron for val in row
+            ]
+            self._flat_syn_kin = [float(val) for neuron in self._syn_kin for val in neuron]
+        return self._flat_syn_patch, self._flat_syn_delta, self._flat_syn_kin
+
+    def _invalidate_flat_weights(self) -> None:
+        self._flat_syn_patch = None
+        self._flat_syn_delta = None
+        self._flat_syn_kin = None
 
     def reset_traces(self) -> None:
         """Clear persistent traces and short-term frame buffer on episode reset.
@@ -699,6 +755,26 @@ class SNNPerceptualFeatureExtractor:
         scalars5: tuple[float, ...],
         init_v: list[float] | None = None,
     ) -> tuple[tuple[float, ...], list[float]]:
+        if _RUST_SNN_PATCH_FORWARD is not None:
+            flat_patch, flat_delta, flat_kin = self._ensure_flat_weights()
+            p_bytes = [int(c) & 0x3 for row in patch_ch for c in row]
+            d_flat = [float(v) for row in delta_patch for v in row]
+            s_flat = [float(v) for v in scalars5]
+            normed_r, v_r = _RUST_SNN_PATCH_FORWARD(
+                p_bytes,
+                d_flat,
+                s_flat,
+                flat_patch,
+                flat_delta,
+                flat_kin,
+                self._syn_bias,
+                init_v,
+                self._decay,
+                self._num_steps,
+                0.85,
+            )
+            return tuple(float(x) for x in normed_r), [float(x) for x in v_r]
+
         m_dim = len(self._syn_bias)
         currents = [0.0] * m_dim
         for m in range(m_dim):
@@ -741,14 +817,14 @@ class SNNPerceptualFeatureExtractor:
     def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
         features: list[PerceptualFeatureVector] = []
         entities = envelope.metadata.get("entities", [])
-        grid, bg_feature, feature_counts = _extract_grid_context(envelope)
+        grid, field_val, feature_counts = _extract_grid_context(envelope)
 
         for ent in entities:
             ent_id = str(ent.get("id", _gen_id("snn_seg")))
             patch_ch, delta_patch, scalars5, spatial, raw_color = _extract_raw_patch_and_scalars(
                 ent,
                 grid=grid,
-                bg_feature=bg_feature,
+                field_val=field_val,
                 feature_counts=feature_counts,
                 prev_grid=self._prev_grid,
             )
@@ -861,8 +937,62 @@ class SNNPerceptualFeatureExtractor:
             for idx, s_val in enumerate(scalars5):
                 sk_m[idx] = max(-2.5, min(2.5, sk_m[idx] + delta_m * 0.35 * s_val))
 
+        self._invalidate_flat_weights()
         updated, _ = self._forward_snn(patch_ch, delta_patch, scalars5, init_v=None)
         return updated
+
+    def extract_continuous(self, entity_id: str, values: Sequence[float]) -> tuple[float, ...]:
+        """Encode an arbitrary continuous feature vector via persistent spiking LIF traces."""
+        vals = [float(v) for v in values]
+        d_dim = len(vals)
+        if d_dim == 0:
+            return tuple(0.0 for _ in self._syn_bias)
+        m_dim = len(self._syn_bias)
+        proj = self._continuous_proj_cache.get(d_dim)
+        if proj is None:
+            weights = [
+                math.sin((m + 1) * (d + 1) * 0.61803398875) / math.sqrt(float(d_dim))
+                for m in range(m_dim)
+                for d in range(d_dim)
+            ]
+            bias = [0.05 * math.cos(float(m) * 0.5) for m in range(m_dim)]
+            self._continuous_proj_cache[d_dim] = (weights, bias)
+        else:
+            weights, bias = proj
+
+        prev_trace = self._membrane_traces.get(entity_id)
+        init_v = [0.35 * val for val in prev_trace] if prev_trace is not None else None
+        if _RUST_SNN_CONTINUOUS_ENCODE is not None:
+            normed_r, final_v_r = _RUST_SNN_CONTINUOUS_ENCODE(
+                vals, weights, bias, init_v, self._decay, self._num_steps, 0.85
+            )
+            normed = tuple(float(x) for x in normed_r)
+            final_v = [float(x) for x in final_v_r]
+        else:
+            currents = [
+                bias[m] + sum(weights[m * d_dim + d] * vals[d] for d in range(d_dim))
+                for m in range(m_dim)
+            ]
+            v = list(init_v) if init_v is not None else [0.0] * m_dim
+            rate = [0.0] * m_dim
+            step_inv = 1.0 / max(1, self._num_steps)
+            for _ in range(self._num_steps):
+                for m in range(m_dim):
+                    v[m] = self._decay * v[m] + 0.35 * currents[m]
+                    if v[m] >= 0.85:
+                        rate[m] += step_inv
+                        v[m] -= 0.85
+            raw = [0.6 * rate[m] + 0.4 * math.tanh(v[m]) for m in range(m_dim)]
+            mean = sum(raw) / m_dim
+            var = sum((r - mean) ** 2 for r in raw) / m_dim
+            std = math.sqrt(var + 1e-5)
+            normed = tuple(math.tanh((r - mean) / std) for r in raw)
+            final_v = v
+
+        if len(self._membrane_traces) >= 256:
+            self._membrane_traces.pop(next(iter(self._membrane_traces)))
+        self._membrane_traces[entity_id] = final_v
+        return normed
 
 
 class LearnedPerceptualFeatureExtractor:
@@ -964,14 +1094,14 @@ class LearnedPerceptualFeatureExtractor:
     def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
         features: list[PerceptualFeatureVector] = []
         entities = envelope.metadata.get("entities", [])
-        grid, bg_feature, feature_counts = _extract_grid_context(envelope)
+        grid, field_val, feature_counts = _extract_grid_context(envelope)
 
         for ent in entities:
             ent_id = str(ent.get("id", _gen_id("lrn_seg")))
             patch_ch, _, scalars5, spatial, raw_color = _extract_raw_patch_and_scalars(
                 ent,
                 grid=grid,
-                bg_feature=bg_feature,
+                field_val=field_val,
                 feature_counts=feature_counts,
             )
             normed, _, _, _, _, _, _ = self._forward_with_cache(patch_ch, scalars5)

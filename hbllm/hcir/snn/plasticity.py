@@ -9,8 +9,8 @@ Core components:
     STDPRule           — the timing-based weight update rule
     PlasticWeightMatrix — manages all connections for a neuron ensemble
 
-This module lives at the ``snn/`` level because it is shared by both
-the comprehension ensemble and the expression controller.
+This module lives at the ``snn/`` level because it is shared across
+adaptive SNN networks and neuromodulated R-STDP circuits.
 
 Design principles:
     1. STDP is biologically plausible: causal firing strengthens,
@@ -249,9 +249,8 @@ class STDPRule:
 class PlasticWeightMatrix:
     """Manages learnable weights for a set of signal→neuron connections.
 
-    Wraps the static ``_signal_weights`` dict from ``ComprehensionEnsemble``
-    (or ``ThoughtController``) with STDP-capable connections.  Falls back to
-    static weights for any connections not yet tracked.
+    Wraps a static weight dict from an SNN ensemble with STDP-capable connections.
+    Falls back to static weights for any connections not yet tracked.
 
     Args:
         static_weights: The original hardcoded weight dict.

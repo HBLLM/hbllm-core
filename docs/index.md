@@ -1,6 +1,6 @@
 ---
 title: "HBLLM Core — Pure-HCIR Cognitive OS"
-description: "Event-sourced, 100% LLM-free neuro-symbolic cognitive operating system: HCIR Kernel, 5-Stage Cortical World Model, Symbol Grounding Engine, Multilingual Language Runtime, Composable Reasoning, and 13 Native Rust Crates."
+description: "Event-sourced, 100% LLM-free neuro-symbolic cognitive operating system: HCIR Kernel, 5-Stage Cortical World Model, Symbol Grounding Engine, Multilingual Language Runtime, Composable Reasoning, and 10 Native Rust Crates."
 ---
 
 <!-- SEO Keywords: Pure-HCIR Cognitive OS, Neuro-Symbolic AI, Event-Sourced Graph Substrate, Active Inference, Symbol Grounding Engine, TransitionKnowledgeBase, Multilingual Non-LLM Parser, Python 3.11 AI Framework, Rust Acceleration, Multi-Tenant AI, Spiking Neural Networks -->
@@ -11,8 +11,8 @@ description: "Event-sourced, 100% LLM-free neuro-symbolic cognitive operating sy
 <div class="badges" markdown>
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
-[![Rust](https://img.shields.io/badge/Rust-13%20Crates-orange.svg)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/Tests-331%20Core%20%2B%2084%20Plugin%20Suites-brightgreen.svg)](#)
+[![Rust](https://img.shields.io/badge/Rust-10%20Crates-orange.svg)](https://www.rust-lang.org/)
+[![Tests](https://img.shields.io/badge/Tests-320%20Core%20%2B%2084%20Plugin%20Suites-brightgreen.svg)](#)
 [![Held-Out v2](https://img.shields.io/badge/Held--Out%20v2-94.2%25%20Zero--Shot-cyan.svg)](api/benchmarks.md)
 [![Large I/O](https://img.shields.io/badge/Large%20I%2FO-1M%2B%20In%20%2F%20500k%2B%20Out-purple.svg)](architecture/large-scale-io.md)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://github.com/hbllm/hbllm-core/blob/master/LICENSE.md)
@@ -28,7 +28,7 @@ Most AI frameworks bolt prompts and vector databases onto an external LLM and tr
 1. **State Ownership Invariant:** Subsystems propose `TransactionOperation`s; `TransactionManager` + `ConstitutionalVerifier` commit reality atomically into the 4-tier `TieredWorkspace`.
 2. **100% LLM-Free Core:** `hbllm/hcir/` enforces an AST-verified zero-LLM-import gate. World planning, causal discovery, language parsing/realization, and reasoning execute deterministically with **0 LLM tokens**.
 3. **Domain-Agnostic General Intelligence:** All core mechanisms operate over universal spatial, causal, topological, and linguistic structures — environment adapters live strictly in `plugins/`.
-4. **Native Rust Substrate:** 13 PyO3 crates accelerate persistent structural-sharing graph snapshots, BLAKE3 hashing, parallel counterfactual rollouts, subgraph isomorphism, SIMD math, and vector search.
+4. **Native Rust Substrate:** 10 PyO3 crates accelerate persistent structural-sharing graph snapshots, BLAKE3 hashing, parallel counterfactual/SSP/cut-set/Betti planning ALUs, subgraph isomorphism, SIMD SNN/math kernels, and hybrid span search.
 
 <div class="feature-grid">
 <div class="feature-card">
@@ -57,15 +57,15 @@ Most AI frameworks bolt prompts and vector databases onto an external LLM and tr
 </div>
 <div class="feature-card">
 <h3>⚡ Neuromorphic SNN Engine</h3>
-<p>LIF neurons, STDP plasticity, STP, WTA inhibition, cortical oscillations, <code>NeuromodulationEngine</code>, and low-latency spiking perception gating. <a href="architecture/snn-cognitive-engine.md">Architecture &rarr;</a></p>
+<p>LIF/Izhikevich neurons, R-STDP, <code>NeuromodulationEngine</code>, <code>SpikingEligibilityTracker</code>, <code>SpikingReflexArc</code>, <code>SpikingAssociativeIndex</code> (k-WTA), and Rust SIMD spiking perception gating. <a href="architecture/snn-cognitive-engine.md">Architecture &rarr;</a></p>
 </div>
 <div class="feature-card">
 <h3>🛠️ Governed Capabilities &amp; Curiosity</h3>
 <p><code>CommandDispatcher</code>, <code>ConceptExplainer</code>, <code>EpistemicCuriosityController</code>, bipolar <code>BeliefConflictResolver</code>, stateless <code>math.*</code> / <code>math.fuzzy.*</code> ALUs, two-tier sandboxing, and <code>AutonomyTracker</code>. <a href="architecture/capabilities-and-curiosity.md">Architecture &rarr;</a></p>
 </div>
 <div class="feature-card">
-<h3>🦀 13 Native Rust Crates</h3>
-<p>Chunked structural-sharing graph, parallel Rayon simulation engine, subgraph structure matcher, AVX-512/NEON SIMD compute, and fast BPE tokenizer. <a href="api/rust-kernels.md">API &rarr;</a></p>
+<h3>🦀 10 Native Rust Crates</h3>
+<p>Chunked structural-sharing graph, parallel Rayon simulation &amp; SSP/Betti planning ALUs, subgraph structure matcher, AVX-512/NEON SIMD compute &amp; SNN kernels, and fast BPE tokenizer. <a href="api/rust-kernels.md">API &rarr;</a></p>
 </div>
 <div class="feature-card">
 <h3>🛡️ Multi-Tenant Security &amp; Sandboxing</h3>
@@ -86,15 +86,15 @@ flowchart TB
         LANG["hcir.language<br/>MultilingualRuntime (en/si/ta), Construction Grammar &amp; Track T4"]
         WORLD["hcir.world<br/>5-Stage CorticalPipeline, Dirichlet TransitionKB, WorkingMemory"]
         SGE["hcir.grounding<br/>FeatureExtractors, Tracker, ConceptLearner, Committer"]
-        REAS["hcir.reasoning<br/>UnifiedReasoningRuntime + 14 Operators"]
-        SNN["hcir.snn<br/>LIF, STDP, WTA, Neuromodulation &amp; Perception"]
+        REAS["hcir.reasoning<br/>UnifiedReasoningRuntime + 16 Operators"]
+        SNN["hcir.snn<br/>LIF, R-STDP, Neuromodulation, Eligibility, Reflex, k-WTA &amp; Perception"]
         CAP["hcir.capabilities<br/>CommandDispatcher, ConceptExplainer, Curiosity, Layer-0 Math ALUs"]
         KERNEL["hcir.kernel &amp; TieredWorkspace<br/>ISA v2 VM, TransactionManager, ConstitutionalVerifier, SandboxManager, 4 Tiers"]
     end
 
     ROOT --> LANG & WORLD & SGE & REAS & SNN & CAP
     LANG & WORLD & SGE & REAS & CAP --> KERNEL
-    KERNEL <-->|"Verified PyO3 Accelerator"| RUST["13 Rust Crates (hcir_graph, simulation_engine, structure_matcher, ...)"]
+    KERNEL <-->|"Verified PyO3 Accelerator"| RUST["10 Rust Crates (hcir_graph, simulation_engine, structure_matcher, compute_kernel, ...)"]
     ROOT --- SERVE["hbllm.serving (Per-Tenant CognitiveSystemRegistry) &amp; CognitiveBlackbox / plugins/*_adapter"]
 ```
 
@@ -110,6 +110,19 @@ Measured on `benchmarks/suites/heldout.yaml` (`n = 120` trials, commit `072b4cb1
 | **Cross-Seed Transfer** | **90.35%** (`114` eps, `28,330` skills; `widened_dev`: `94.74%`) | `[0.8354, 0.9453]` |
 | **Same-Layout Replay** | **100.0%** (`6/6` tasks `5/5`, `generality = 0.8979`) | — |
 | **LLM Token Cost** | **0 tokens** | — |
+
+### Latest Verification Snapshot (`e22ab96f`, 2026-12-05)
+
+Measured with `--fuzzy-grounding --fuzzy-reasoning`, **0 LLM tokens**, and **0 exploration deaths** across `320` handcrafted closed-loop trials (`287/320` = **`0.8969`** combined zero-shot, see [`api/benchmarks.md`](api/benchmarks.md)):
+
+| Suite / Gate | Zero-Shot Solve | Cross-Seed Transfer | Notes |
+|---|---|---|---|
+| **`dev` (`handcrafted` / `snn`)** | **0.9375** (`75/80`) | **1.0000** (`76/76`, `510` skills) | `100%` solve & transfer parity across `handcrafted` and `snn` modes |
+| **`independent` (`handcrafted`)** | **0.9250** (`37/40`) | **0.9722** (`35/36`, `90` skills) | `external_minigrid = 1.0000` (`30/30`) |
+| **`widened_dev` (`handcrafted`)** | **0.8917** (`107/120`) | **0.9912** (`113/114`, `596` skills) | Up from `0.7750`; `stochastic_wind = 0.90` |
+| **`novelty` (`handcrafted`)** | **0.8500** (`68/80`) | **0.9167** (`66/72`, `209` skills) | `grid_invariance` XS `1.0000`, `maze_15x15 = 1.0` |
+| **Language Held-Out & SGE** | **`24/24`** + **`8/8`** | — | Pure-HCIR (`en`/`si`/`ta`, fuzzy hedges); `hbllm bench sge` **`4/4`** (`383.82 ms`) |
+| **Strict Latency (`hbllm bench profile`)** | `Decisional p95 = 0.333 ms` | `32×32 CPU p95 = 3.95 ms` | `Wall p50 = 2.66 ms / p95 = 17.72 ms` (`<= 45 ms`), `10/10` Rust crates active |
 
 ---
 

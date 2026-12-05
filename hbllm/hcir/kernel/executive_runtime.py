@@ -296,158 +296,181 @@ class ExecutiveRuntime:
             SleepConsolidatable,
         )
 
-        # 1. Hippocampal replay & mPFC schema consolidation (CLS)
-        if isinstance(self._episodic_cortex, Replayable):
+        neuromod = self._services.neuromodulation
+        replay_window = 3
+        if neuromod is not None:
+            neuromod.enter_sleep_mode()
+            consolidation_factor = float(neuromod.get_consolidation_aggressiveness())
+            replay_window = max(1, min(8, round(3 * consolidation_factor)))
 
-            def _replay_step() -> None:
-                trajs = getattr(self._episodic_cortex, "successful_trajectories", []) or getattr(
-                    self._episodic_cortex, "past_episodes", []
-                )
-                mpfc = getattr(self._engine, "mpfc_schema_engine", None)
-                for traj in trajs[-3:]:
-                    if traj:
-                        self._episodic_cortex.replay_forward_and_reverse(traj, terminal_reward=1.0)
-                        if mpfc is not None:
-                            mpfc.consolidate_replayed_trajectory(traj, terminal_reward=1.0)
+        try:
+            # 1. Hippocampal replay & mPFC schema consolidation (CLS)
+            if isinstance(self._episodic_cortex, Replayable):
 
-            self._run_guarded("Hippocampal replay", _replay_step)
+                def _replay_step() -> None:
+                    trajs = getattr(
+                        self._episodic_cortex, "successful_trajectories", []
+                    ) or getattr(self._episodic_cortex, "past_episodes", [])
+                    mpfc = getattr(self._engine, "mpfc_schema_engine", None)
+                    for traj in trajs[-replay_window:]:
+                        if traj:
+                            self._episodic_cortex.replay_forward_and_reverse(
+                                traj, terminal_reward=1.0
+                            )
+                            if mpfc is not None:
+                                mpfc.consolidate_replayed_trajectory(traj, terminal_reward=1.0)
 
-        # 2. Concept maintenance
-        if isinstance(self._concept_learner, ConceptMaintainable):
-            self._run_guarded("Concept maintenance", self._concept_learner.maintain)
+                self._run_guarded("Hippocampal replay", _replay_step)
 
-        # 3. Schema pruning
-        theory = getattr(self._engine, "symbolic_theory", None)
-        if isinstance(theory, Prunable):
-            self._run_guarded("Schema pruning", theory.prune_stale_hypotheses)
+            # 2. Concept maintenance
+            if isinstance(self._concept_learner, ConceptMaintainable):
+                self._run_guarded("Concept maintenance", self._concept_learner.maintain)
 
-        # 4. Procedural skill, option consolidation, & DreamCoder sleep library learning
-        if self._engine is not None:
-            wm = getattr(self._engine, "working_memory", None)
-            opt_eng = getattr(self._engine, "option_discovery", None)
-            discovered = getattr(opt_eng, "discovered_options", None)
-            if wm is not None and isinstance(discovered, dict):
+            # 3. Schema pruning
+            theory = getattr(self._engine, "symbolic_theory", None)
+            if isinstance(theory, Prunable):
+                self._run_guarded("Schema pruning", theory.prune_stale_hypotheses)
 
-                def _proc_step() -> None:
-                    for oid, opt in discovered.items():
-                        if oid not in getattr(wm, "procedural_library", {}) and callable(
-                            fn := getattr(opt, "to_declarative_skill", None)
-                        ):
-                            wm.register_procedural_skill(oid, fn())
+            # 4. Procedural skill, option consolidation, & DreamCoder sleep library learning
+            if self._engine is not None:
+                wm = getattr(self._engine, "working_memory", None)
+                opt_eng = getattr(self._engine, "option_discovery", None)
+                discovered = getattr(opt_eng, "discovered_options", None)
+                if wm is not None and isinstance(discovered, dict):
 
-                self._run_guarded("Procedural skill consolidation", _proc_step)
+                    def _proc_step() -> None:
+                        for oid, opt in discovered.items():
+                            if oid not in getattr(wm, "procedural_library", {}) and callable(
+                                fn := getattr(opt, "to_declarative_skill", None)
+                            ):
+                                wm.register_procedural_skill(oid, fn())
 
-        learner = self._library_learner or (
-            getattr(self._engine, "library_learner", None) if self._engine else None
-        )
-        if isinstance(learner, SleepConsolidatable):
+                    self._run_guarded("Procedural skill consolidation", _proc_step)
 
-            def _sleep_step() -> None:
-                if self._episodic_cortex is not None and callable(
-                    ingest_fn := getattr(learner, "ingest_episodic_trajectories", None)
-                ):
-                    ingest_fn(
-                        getattr(self._episodic_cortex, "successful_trajectories", None) or [],
-                        abstract_surface=True,
+            learner = self._library_learner or (
+                getattr(self._engine, "library_learner", None) if self._engine else None
+            )
+            if isinstance(learner, SleepConsolidatable):
+
+                def _sleep_step() -> None:
+                    if self._episodic_cortex is not None and callable(
+                        ingest_fn := getattr(learner, "ingest_episodic_trajectories", None)
+                    ):
+                        ingest_fn(
+                            getattr(self._episodic_cortex, "successful_trajectories", None) or [],
+                            abstract_surface=True,
+                        )
+                    learner.sleep_consolidation(
+                        self._services.tiered_workspace or self._services.workspace,
+                        tenant_id=self._state.tenant_id,
                     )
-                learner.sleep_consolidation(
-                    self._services.tiered_workspace or self._services.workspace,
-                    tenant_id=self._state.tenant_id,
+
+                self._run_guarded("Library learning sleep consolidation", _sleep_step)
+
+            # 5. Memory hygiene & principled forgetting
+            if self._services.tiered_workspace is not None:
+                self._run_guarded(
+                    "Memory hygiene", self._services.tiered_workspace.run_memory_hygiene_cycle
                 )
 
-            self._run_guarded("Library learning sleep consolidation", _sleep_step)
-
-        # 5. Memory hygiene & principled forgetting
-        if self._services.tiered_workspace is not None:
-            self._run_guarded(
-                "Memory hygiene", self._services.tiered_workspace.run_memory_hygiene_cycle
-            )
-
-        # 6. Propose and commit consolidation state
-        dest_ws = None
-        grant = None
-        tiered = self._services.tiered_workspace
-        if tiered is not None:
-            dest_ws = tiered.persistent
-            grant = tiered.system_grant
-        else:
-            dest_ws = self._services.workspace
-
-        tx = None
-        if dest_ws is not None:
-            ops: list[Any] = []
-            if isinstance(self._engine, Consolidatable):
-                ops = self._engine.to_transaction_operations()
-
-            from hbllm.hcir.nodes import ConceptNode
-            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-            from hbllm.hcir.types import Scope
-
-            marker = ConceptNode(
-                id=f"consolidation_marker_{self._consolidation_count + 1}",
-                label=f"consolidation_{self._consolidation_count + 1}",
-                definition="Offline idle consolidation snapshot",
-                domain="cognitive_maintenance",
-                scope=Scope(tenant_id=self._state.tenant_id),
-                properties={
-                    "timestamp": time.time(),
-                    "consolidation_index": self._consolidation_count + 1,
-                    "cycle_count": self._state.cycle_count,
-                },
-            )
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=marker.id,
-                    node_data=marker.model_dump(),
-                )
-            )
-            stale_marker_idx = self._consolidation_count + 1 - 5
-            if stale_marker_idx >= 1:
-                stale_id = f"consolidation_marker_{stale_marker_idx}"
-                if dest_ws.get_node(stale_id) is not None:
-                    ops.append(TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=stale_id))
-
-            filter_fn = getattr(self._engine, "_filter_unchanged_upserts", None)
-            if callable(filter_fn):
-                ops = filter_fn(dest_ws, ops)
-            if self._state.tenant_id and self._state.tenant_id != "default":
-                target_scope = Scope(tenant_id=self._state.tenant_id).model_dump()
-                for op in ops:
-                    nd = getattr(op, "node_data", None)
-                    if isinstance(nd, dict):
-                        sc = nd.get("scope")
-                        if not isinstance(sc, dict) or sc.get("tenant_id", "default") == "default":
-                            nd["scope"] = dict(target_scope)
-            batch_size = 400
-            for i in range(0, len(ops), batch_size):
-                tx = dest_ws.commit_operations(
-                    ops[i : i + batch_size],
-                    author="offline_consolidation",
-                    grant=grant,
-                    tenant_id=self._state.tenant_id,
-                )
+            # 6. Propose and commit consolidation state
+            dest_ws = None
+            grant = None
+            tiered = self._services.tiered_workspace
             if tiered is not None:
-                tiered.notify_commit()
+                dest_ws = tiered.persistent
+                grant = tiered.system_grant
+            else:
+                dest_ws = self._services.workspace
 
-        self._consolidation_count += 1
-        self._is_idle_consolidated = True
+            tx = None
+            if dest_ws is not None:
+                ops: list[Any] = []
+                if isinstance(self._engine, Consolidatable):
+                    ops = self._engine.to_transaction_operations()
 
-        self._record_journal_event(
-            author="offline_consolidation",
-            session_id=self._session_id,
-            data={
+                from hbllm.hcir.nodes import ConceptNode
+                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                from hbllm.hcir.types import Scope
+
+                marker = ConceptNode(
+                    id=f"consolidation_marker_{self._consolidation_count + 1}",
+                    label=f"consolidation_{self._consolidation_count + 1}",
+                    definition="Offline idle consolidation snapshot",
+                    domain="cognitive_maintenance",
+                    scope=Scope(tenant_id=self._state.tenant_id),
+                    properties={
+                        "timestamp": time.time(),
+                        "consolidation_index": self._consolidation_count + 1,
+                        "cycle_count": self._state.cycle_count,
+                    },
+                )
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=marker.id,
+                        node_data=marker.model_dump(),
+                    )
+                )
+                stale_marker_idx = self._consolidation_count + 1 - 5
+                if stale_marker_idx >= 1:
+                    stale_id = f"consolidation_marker_{stale_marker_idx}"
+                    if dest_ws.get_node(stale_id) is not None:
+                        ops.append(
+                            TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=stale_id)
+                        )
+
+                filter_fn = getattr(self._engine, "_filter_unchanged_upserts", None)
+                if callable(filter_fn):
+                    ops = filter_fn(dest_ws, ops)
+                if self._state.tenant_id and self._state.tenant_id != "default":
+                    target_scope = Scope(tenant_id=self._state.tenant_id).model_dump()
+                    for op in ops:
+                        nd = getattr(op, "node_data", None)
+                        if isinstance(nd, dict):
+                            sc = nd.get("scope")
+                            if (
+                                not isinstance(sc, dict)
+                                or sc.get("tenant_id", "default") == "default"
+                            ):
+                                nd["scope"] = dict(target_scope)
+                batch_size = 400
+                for i in range(0, len(ops), batch_size):
+                    tx = dest_ws.commit_operations(
+                        ops[i : i + batch_size],
+                        author="offline_consolidation",
+                        grant=grant,
+                        tenant_id=self._state.tenant_id,
+                    )
+                if tiered is not None:
+                    tiered.notify_commit()
+
+            self._consolidation_count += 1
+            self._is_idle_consolidated = True
+
+            journal_data: dict[str, Any] = {
                 "event": "offline_consolidation_completed",
                 "consolidation_count": self._consolidation_count,
+                "replay_window": replay_window,
                 "transaction_id": getattr(tx, "id", ""),
-            },
-        )
+            }
+            if neuromod is not None:
+                journal_data["neuromodulation"] = neuromod.state.to_dict()
 
-        logger.info(
-            "Offline consolidation #%d committed (author='offline_consolidation')",
-            self._consolidation_count,
-        )
-        return tx
+            self._record_journal_event(
+                author="offline_consolidation",
+                session_id=self._session_id,
+                data=journal_data,
+            )
+
+            logger.info(
+                "Offline consolidation #%d committed (author='offline_consolidation')",
+                self._consolidation_count,
+            )
+            return tx
+        finally:
+            if neuromod is not None:
+                neuromod.exit_sleep_mode()
 
     async def start_autonomous_loop(
         self,

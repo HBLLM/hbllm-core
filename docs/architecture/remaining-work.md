@@ -1,21 +1,20 @@
 # HBLLM — Remaining Work & Hugging Face Knowledge Ingestion Guide
 
-> **Baseline:** Branch `audit/2026-12-02-remediation` (20 commits on top of `master`, latest `07e19d01`, addressing P0–P3 remediation from `reports/audit/2026-12-02_full_project_audit.md` plus uniform bottom-up learning, domain-purity seed cleanup, and ADR 009 governance).
+> **Baseline:** Branch `feat/snn-planning-alu-and-benchmarks` (`e22ab96f`, `2026-12-05`, covering P0–P3 remediation, LOC decomposition, Rust SNN/planning ALUs, live SNN cognitive integration, and closed-loop SSP/probe/occlusion fixes).
 
 ---
 
-## 1. Completed Baseline (`audit/2026-12-02-remediation`)
+## 1. Completed Baseline (`feat/snn-planning-alu-and-benchmarks` through `e22ab96f`)
 
 The following audit waves and architectural upgrades are implemented, verified, and committed:
 
 - **P0 Security, Multi-Tenancy & Data Integrity (`e26845aa`):** Live HTTP routing via per-tenant `CognitiveSystemRegistry`, fixed FastAPI middleware ordering, `sys_execute()` routed through `capability_resolver.resolve_and_execute()`, JSON/msgpack `spawn` sandboxing, fail-closed `SQLiteEventStore` HMAC/chain verification, tenant scoping on `CALL`/`UNIFY`/`WAIT`/`POST /v1/feedback`, Studio/Edge topic lockdown, and aligned prod configs.
-- **P1 Core Correctness, Rust Safety, Packaging & ABI (`7ff4e130`, `bb074414`):** Rust `compute_kernel`/`simulation_engine`/`semantic_search`/`data_tools`/`perception` FFI hardening, true node/edge removal + BLAKE3 parity in `rust/hcir_graph` & `NativeGraphAdapter`, `fork()` query-engine rebind, out-of-core `HybridSpanIndex` RAM fix, wheel asset inclusion (`language/profiles/*.json`, `benchmarks/tasks/*.json`), fast wheel AST/import check, `13/13` Rust crate ABI gate, and `--strict` CI substrate gate (`Combined Decisional Cycle p95 = 0.190 ms`).
-- **P2 Architecture & Hygiene (`9a25a28c`, `b32e7d11`):** Tenant-filtered workspace hydration, cascading node removal in Python `NativeGraphAdapter`, `AGENTS.md` / `README.md` / `SECURITY.md` synchronization, CLI diagnostics & kernel status fixes.
-- **P3 Persistence, Strict Typing, Evals & Guardrails (`afa8aca8`, `5ffbde04`, `9e2c23aa`, `e894b004`):** `PostgresEventStore` & `PostgresSpanStore` implemented and wired into `bootstrap.py` (`store_wiring.py`) and `CognitiveSystemRegistry` (`HBLLM_DATABASE_URL`), strict `mypy` overrides enabled on `hbllm.hcir.stores.*`, `hbllm.hcir.kernel.*`, `hbllm.runtime.bootstrap`, `hbllm.runtime.store_wiring`, and `hbllm.serving.cognitive_registry`, multilingual held-out suite (`benchmarks/suites/language_multilingual_heldout.yaml`), and `MAX_NEW_MODULE_LINES = 2600` LOC ceilings on oversized modules.
-- **Hugging Face Streaming Trainer Plugin (`plugins/hbllm_hf_trainer`):** Deterministic CPU streaming adapter (`HFHCIRTrainer`, `HFDatasetConfig`, `run_hf_training`) feeding `OutOfCoreTrainingCorpus` and `ReadingCurriculumIngestor` with SHA-256 deduplication and quality score filtering.
-- **Uniform Bottom-Up Learning & Role-Training Plugin (`6feb42d2`):** Unified `LibraryLearner` (`Opcode.CALL` folding, `hierarchy_level`, `callee_skills`, `_hydrate_existing_skills` from `persistent`/`brain`), `LanguageSynthesisLearner` & `DiscourseComposer` unified onto `LibraryLearner`, `SkillCompiler` surface sanitization, bridges in `induction.py`/`skill_chunker.py`/`option_discovery.py`/`universal.py`, Invariant #10 added to `AGENTS.md`, and `plugins/hbllm_role_trainer/` (`RolePluginTrainer`) for minimal-seed role onboarding.
-- **Domain-Purity Seed Cleanup & Open-Relation Consolidation (`c067dc6f`):** Moved `context_disambiguation_rules`, `clause_starters_extra`, and `sequential_connector_regex` out of `command_dispatcher.py` and `language/core/discourse.py` into `hbllm/hcir/seed/constructions_en.{hcir,yaml}`; added morphological open-relation filtering (`_is_valid_open_relation`), automatic Level-1 → Level-2 language skill composition, and pure-adjective `has_property` reclassification (`_is_pure_modifier_object`).
-- **ADR 009 — Epistemic Usage Boundaries, Normative Law Hierarchy & Principal Authority (`07e19d01`, `G0`–`G3`):** Implemented `EpistemicModality`, `KnowledgeUsage`, and `non_executable` taint firewall (`hbllm/hcir/types.py`); strict-typed `NormativeEvaluator` (`hbllm/hcir/kernel/normative.py`: `Tier 0 > 1 > 2 > 3` monotonic precedence, `active_when`, `PrincipalContext` anti-spoofing, `DelegationGrant`, read privacy, Tier-0 emergency break-glass, `EvidenceNode` audit commits); `NormativeMonotonicityVerifier` in `create_default_pipeline()`; `CommandDispatcher` pre-execution gating; and `plugins/hbllm_governance_packs/` (`install_universal_safety_pack`, `install_jurisdiction_law_pack`, `install_home_authority_pack`).
+- **P1/P2/P3 Persistence, Strict Typing, Packaging & Governance (`7ff4e130..07e19d01`, `b54d59f1`, `37897257`):** `PostgresEventStore` & `PostgresSpanStore` wired via `HBLLM_DATABASE_URL`, SQLite disk-backed `HybridSpanIndex` postings, `MAX_NEW_MODULE_LINES = 2600`, strict `mypy` overrides (`983` clean files), uniform bottom-up `LibraryLearner`, `plugins/hbllm_role_trainer/`, ADR 009 (`NormativeEvaluator`, `NormativeMonotonicityVerifier`, `plugins/hbllm_governance_packs/`), `plugins/hbllm_telegram` allowlist auth, multilingual held-out (`8/8`) & English held-out (`24/24`).
+- **Modular Decomposition of 4 Oversized Modules & Pooling (`93c98cef`):** Decomposed `universal.py`, `cognitive_blackbox.py`, `sexpr.py`, and `api.py` below `<= 2,600 LOC` ceilings, replaced single-worker module executor with pooled VM execution, and fixed SSE/WebSocket streaming bus leaks.
+- **Legacy Sweep, Rust Crates (`13 -> 10`) & SNN Pruning (`37897257`, `66e55f9f`, `cd440139`):** Removed legacy LLM/memory stacks, duplicate `eval_harness.py` / `arc_evaluator.py`, legacy `barrier_cells` / `bg_feature` / `avatar_features` plumbing (`c6c5f877`, `ebbcc4ef`), 3 unused Rust crates (`hbllm_confidence`, `hbllm_policy_eval`, `hbllm_network_utils`), and 12 dead legacy SNN modules (`stp.py`, `wta.py`, `oscillations.py`, `dendrite.py`, `population.py`, `comprehension/`, `reasoning/association.py`, `reasoner.py`), tightening structural debt ratchets and unifying `WorldKernel`.
+- **Bayesian Risk, Rust Planning & Topology ALUs (`9935f09e`, `2c3a5bc1`, `12063dc5`, `66e55f9f`):** Dirichlet-smoothed `TransitionKnowledgeBase` risk posteriors, Rust `solve_stochastic_shortest_path`, Space-Time A*, causal chaining, weighted cut-set (`analyze_weighted_cut_set`, `compute_weighted_min_cut`), Rust Betti ALU (`compute_betti_invariants`), unified mission role grounding, and `SkillNode` unification.
+- **SNN Cognitive Wiring & 5 Rust SNN SIMD ALUs (`cd440139`, `071f2bd1`):** Wired `ReasoningNetwork` (`SNNReasoningOperator`), `NeuromodulationEngine` closed-loop meta-control across curiosity/consolidation/engine/planner, `PerceptionEnsemble`/`AudioPerceptionEnsemble` gating, `SNNPerceptualFeatureExtractor` (`snn_patch_forward_simd`, `snn_continuous_encode_simd`, achieving `100%` parity with `handcrafted`), `SpikingEligibilityTracker` (`snn_eligibility_step_simd`), `SpikingReflexArc` (`snn_step_lif_simd` Go/No-Go habits & hazard vetoes), and `SpikingAssociativeIndex` (`snn_sparse_wta_topk` CSR k-WTA pre-activation for `HCIRInterpreter` `Opcode.CALL`).
+- **SSP Start-State Bellman, Probe & Occlusion Fixes (`20474dff`, `e22ab96f`):** Fixed SSP start-state Bellman backup, slip attribution guards, plan-queue invalidation, uncalibrated probe guards, multi-step calibration escape BFS, and continuous sub-cell occlusion permanence — lifting `e22ab96f` closed-loop performance to `dev=0.9375` (XS `1.0000`, `100%` `snn` parity), `independent=0.9250` (`external_minigrid=1.0000`), `widened_dev=0.8917` (up from `0.7750`; `stochastic_wind=0.90`, XS `0.9912`), and `novelty=0.8500` (XS `0.9167`) with **`0` exploration deaths** across all `320` handcrafted trials (`Decisional p95=0.333 ms`, `32×32 CPU p95=3.95 ms`).
 
 ---
 
@@ -23,43 +22,29 @@ The following audit waves and architectural upgrades are implemented, verified, 
 
 ### Tier 1 — High-Impact Engineering & Production Scale
 
-1. **Modular Decomposition of the 4 LOC-Capped Modules (`<= 2,600 LOC` target):**
-   - `hbllm/hcir/planning/universal.py` (3,799 LOC) — split planning phases, skill compilation, and replace the module-global 1-worker `_EXECUTOR` with a per-system or context-scoped executor.
-   - `hbllm/drivers/cognitive_blackbox.py` (3,762 LOC) — split episode/runner adapters, state serialization, and telemetry helpers.
-   - `hbllm/hcir/sexpr.py` (3,573 LOC) — split iterative parser/serializer from node codecs and digest helpers.
-   - `hbllm/serving/api.py` (3,535 LOC) — split router modules (`chat`, `large_io`, `studio`, `admin`), classify fallback reasons explicitly, scrub raw utterances from `INFO` logs, and clean up streaming bus subscriptions on disconnect.
-2. **Live PostgreSQL & Multi-Replica Helm Readiness:**
+1. **Live PostgreSQL & Multi-Replica Helm Readiness:**
    - Run live `psycopg` integration tests in CI against a real PostgreSQL container exercising `PostgresEventStore`, `PostgresSpanStore`, and concurrent `CognitiveSystemRegistry` workers.
    - Transition `helm/hbllm/values-production.yaml` from `replicaCount: 1` + `Recreate` to `replicaCount >= 2` + `RollingUpdate` once PostgreSQL persistence is enabled in deployment tests.
    - Either wire `HBLLM_BUS_BACKEND=redis` in `_boot_brain()` + include `redis` in the runtime image (`Dockerfile`), or remove the dead configuration option.
-3. **Dead / Orphan Code & Dual-Stack Consolidation (Completed for Legacy LLM/Memory Packages):**
-   - Legacy `hbllm/memory/`, `hbllm/model/`, `hbllm/modules/`, `hbllm/data/`, `hbllm/knowledge/`, `hbllm/core/`, `hbllm/graph/`, `hbllm/telemetry/`, `hbllm/testing/`, `hbllm/experiment/`, `hbllm/execution/`, `hbllm/skills/`, `hbllm/workspace/`, and external LLM providers (`hbllm/serving/provider.py`, `LLMCognitionAdapter`) have been removed or relocated (`hbllm.drivers.knowledge_graph`, `hbllm.hbpkg`, `hbllm.persistence.backup`, `hbllm.serving.workspace_manager`). Next: evaluate the remaining unused `hbllm/hcir/snn/` submodules and unused Rust crates (`hbllm_confidence`, `hbllm_policy_eval`, `hbllm_network_utils`).
-4. **Decide SGE / `CorticalGroundingBridge` Fate:**
-   - Either properly wire `CorticalGroundingBridge` into `UniversalSymbolicPlanner` (fixing `ctx=None` calls and deleted `HCIRSymbolicWorldTheory` references) and demonstrate `Δ > 0` on appearance/scale-shifted closed-loop tasks, or set `enable_grounding=False` by default.
+2. **Decide `CorticalGroundingBridge` Fate (`enable_grounding`):**
+   - Measure appearance/scale-shifted closed-loop ablation with `CorticalGroundingBridge` (`Δ > 0` gate) or set `enable_grounding=False` by default.
 
-### Tier 2 — Domain Purity, Scaling & Static Analysis
+### Tier 2 — Domain Purity, Correctness & Static Analysis
 
-1. **Invariant #7 & #9 Purity & Scaling Cleanup:**
+1. **Invariant #7 & #9 Purity Cleanup:**
    - Relocate domain-specific chess evaluation heuristics (`adversarial_kinematics.py` and `rust/simulation_engine/src/adversarial_search.rs`) into `plugins/chess_adapter` (or learnable priors).
-   - Complete the 4-step unknown-instruction `QUERY`/`WAIT` resolution path across `compiler.py` and `TieredWorkspace` persistent/working tiers.
-   - Address `HybridSpanIndex` memory scaling (eviction/sharding or on-disk inverted index for >1M spans) so multi-million-document ingestion via `plugins/hbllm_hf_trainer/` does not exhaust RAM with Python posting lists.
-2. **Remaining Correctness Edge Cases:**
+   - Complete remaining multi-hop edge cases in `compiler.py` unknown-instruction `QUERY`/`WAIT` resolution across `TieredWorkspace`.
+2. **Remaining Edge Cases & Static Analysis Ratchets:**
    - `hbllm/hcir/planning/output_compiler.py`: detect same-wave sibling contradictions and run contract/contradiction checks on resumed units; align DPO `chosen`/`rejected` truncation limits.
    - `hbllm/hcir/validation.py` (`GraphValidator._check_dependency_cycles`): fix missed 2-node cycles when a node carries a sibling edge.
    - Bind `ContextNavigatorOperator` via `bind_substrates()` in the default operator registry.
-   - Secure `plugins/hbllm_telegram` (require allowlisted user/chat auth). (`babyai_adapter` `ExperimentStatistics` has been localized into `plugins/babyai_adapter/statistics.py`.)
-4. **Static Analysis Ratchet Expansion:**
-   - Progressively move `hbllm.serving.*`, `hbllm.hcir.world.*`, `hbllm.hcir.planning.*`, and `hbllm.hcir.language.*` into strict `[[tool.mypy.overrides]]` in `pyproject.toml`.
-   - Expand `tests/unit/architecture/test_structural_debt_ratchet.py` and `test_homoiconic_invariants.py` to scan all of `hbllm/hcir/**` and `adapters/`.
+   - Progressively move `hbllm.serving.*`, `hbllm.hcir.world.*`, `hbllm.hcir.planning.*`, and `hbllm.hcir.language.*` into strict `[[tool.mypy.overrides]]` in `pyproject.toml`, and expand `test_structural_debt_ratchet.py` / `test_homoiconic_invariants.py`.
 
-### Tier 3 — Algorithmic Capability & Benchmark Research
+### Tier 3 — Algorithmic Capability & Sealed Benchmark Milestone
 
-1. **Benchmark Triage & Sealed Held-Out v2 Refresh:**
-   - Triage the `dev` suite regression (`grid_nav`, `one_shot_imitation`), commit reproducible JSON reports for `widened_dev` and Large-IO (`500k+`/`1M+`), and cut a fresh sealed `eval-*` Held-Out v2 milestone.
-2. **Closed-Loop Generalization & Transfer:**
-   - Improve `widened_dev` scores on `long_horizon` (`0.35`) and `stochastic_dynamics` (`0.45`, `20.8%` deaths).
-   - Eliminate negative cross-seed transfer on `heldout` `partial_observability` (`80.0% -> 52.6%`).
-3. **External Baselines:**
+1. **Closed-Loop Remaining Zero-Shot Gaps & Fresh Held-Out v2 Tag:**
+   - Lift remaining zero-shot tails (`widened_dev` `long_horizon_dev=0.45`, `novelty` `decoy_hazard=0.40`, `dev` `grid_nav_dev=0.75`, `independent` `gym_frozenlake=0.70`) and cut a fresh sealed `eval-*` Held-Out v2 tag to refresh `reports/heldout/LEDGER.md`.
+2. **External Baselines:**
    - Add automated Stockfish Elo benchmarking for `plugins/chess_adapter` and expand mathematical theory-discovery evaluation beyond smoke tests.
 
 ---

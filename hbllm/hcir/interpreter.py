@@ -25,6 +25,7 @@ from hbllm.hcir.registers import (
     normalize_var_name,
     resolve_operands,
 )
+from hbllm.hcir.snn.associative_index import SpikingAssociativeIndex
 from hbllm.hcir.stores import EventType
 from hbllm.hcir.transactions import (
     HCIRTransaction,
@@ -653,6 +654,7 @@ class HCIRInterpreter:
         self._branch_tx_managers: dict[str, TransactionManager] = {}
         # B7: per-workspace executable-node index, invalidated by workspace version.
         self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
+        self._skill_assoc_index: dict[tuple[int, int], SpikingAssociativeIndex] = {}
 
     def _target_context(
         self, ins: Instruction, frame: CallFrame
@@ -761,69 +763,95 @@ class HCIRInterpreter:
             use_fuzzy = bool(params.get("fuzzy", self._enable_fuzzy_reasoning))
             profile_id = str(params.get("profile_id", "product"))
             min_deg = float(params.get("min_degree", 0.01))
-            ranked: list[tuple[tuple[float, float, int, str], Any, dict[str, Any]]] = []
-            for node in self._iter_executable_nodes(workspaces):
-                post = getattr(node, "postcondition_pattern", None)
-                if not isinstance(post, Mapping):
-                    continue
-                goal_b = unify_dicts(post, goal_pattern, registers=frame.registers)
-                if goal_b is None:
-                    continue
-                sem_deg = 1.0
-                if isinstance(pre := getattr(node, "precondition_pattern", None), Mapping):
-                    if pre and not (
-                        set(pre.keys()) <= {"symbolic_expr", "capabilities", "signature"}
-                    ):
-                        if use_fuzzy or has_fuzzy_constraints(pre):
-                            pre_graded = unify_pattern_graded(
-                                active_ws.graph,
-                                pre,
-                                initial_bindings=goal_b,
-                                registers=frame.registers,
-                                profile_id=profile_id,
-                                min_degree=min_deg,
-                                limit=1,
-                            )
-                            if not pre_graded:
-                                continue
-                            sem_deg = float(pre_graded[0].semantic_degree)
-                            goal_b = pre_graded[0].bindings
-                        else:
-                            pre_matches = unify_pattern(
-                                active_ws.graph,
-                                pre,
-                                initial_bindings=goal_b,
-                                registers=frame.registers,
-                                limit=1,
-                            )
-                            if not pre_matches:
-                                continue
-                            goal_b = pre_matches[0]
-                    elif (
-                        use_fuzzy
-                        and "symbolic_expr" in pre
-                        and (eval_ctx := params.get("eval_context")) is not None
-                    ):
-                        from hbllm.hcir.skills.declarative import SymbolicExpr
+            exec_nodes = list(self._iter_executable_nodes(workspaces))
+            candidate_nodes: list[Any] = exec_nodes
+            fallback_nodes: list[Any] = []
+            if len(exec_nodes) >= 24:
+                cache_key = (id(active_ws), active_ws.current_version)
+                assoc = self._skill_assoc_index.get(cache_key)
+                if assoc is None or assoc.size != len(exec_nodes):
+                    assoc = SpikingAssociativeIndex()
+                    assoc.build(exec_nodes)
+                    if len(self._skill_assoc_index) >= 32:
+                        self._skill_assoc_index.clear()
+                    self._skill_assoc_index[cache_key] = assoc
+                top_k = max(24, int(params.get("assoc_top_k", 32)))
+                pre_ids = {nid for nid, _ in assoc.retrieve(goal_pattern, top_k=top_k)}
+                if pre_ids:
+                    candidate_nodes = [n for n in exec_nodes if str(n.id) in pre_ids]
+                    fallback_nodes = [n for n in exec_nodes if str(n.id) not in pre_ids]
 
-                        expr_deg = SymbolicExpr.from_dict(pre["symbolic_expr"]).evaluate_degree(
-                            eval_ctx, profile_id=profile_id
-                        )
-                        if expr_deg < min_deg:
-                            continue
-                        sem_deg = expr_deg
-                if use_fuzzy and "symbolic_expr" not in (
-                    getattr(node, "precondition_pattern", None) or {}
-                ):
-                    node_props = getattr(node, "properties", None)
-                    if isinstance(node_props, Mapping) and isinstance(
-                        node_props.get("semantic_degree"), (int, float)
+            def _rank_candidates(
+                nodes_pool: list[Any],
+            ) -> list[tuple[tuple[float, float, int, str], Any, dict[str, Any]]]:
+                ranked_local: list[tuple[tuple[float, float, int, str], Any, dict[str, Any]]] = []
+                for node in nodes_pool:
+                    post = getattr(node, "postcondition_pattern", None)
+                    if not isinstance(post, Mapping):
+                        continue
+                    goal_b = unify_dicts(post, goal_pattern, registers=frame.registers)
+                    if goal_b is None:
+                        continue
+                    sem_deg = 1.0
+                    if isinstance(pre := getattr(node, "precondition_pattern", None), Mapping):
+                        if pre and not (
+                            set(pre.keys()) <= {"symbolic_expr", "capabilities", "signature"}
+                        ):
+                            if use_fuzzy or has_fuzzy_constraints(pre):
+                                pre_graded = unify_pattern_graded(
+                                    active_ws.graph,
+                                    pre,
+                                    initial_bindings=goal_b,
+                                    registers=frame.registers,
+                                    profile_id=profile_id,
+                                    min_degree=min_deg,
+                                    limit=1,
+                                )
+                                if not pre_graded:
+                                    continue
+                                sem_deg = float(pre_graded[0].semantic_degree)
+                                goal_b = pre_graded[0].bindings
+                            else:
+                                pre_matches = unify_pattern(
+                                    active_ws.graph,
+                                    pre,
+                                    initial_bindings=goal_b,
+                                    registers=frame.registers,
+                                    limit=1,
+                                )
+                                if not pre_matches:
+                                    continue
+                                goal_b = pre_matches[0]
+                        elif (
+                            use_fuzzy
+                            and "symbolic_expr" in pre
+                            and (eval_ctx := params.get("eval_context")) is not None
+                        ):
+                            from hbllm.hcir.skills.declarative import SymbolicExpr
+
+                            expr_deg = SymbolicExpr.from_dict(pre["symbolic_expr"]).evaluate_degree(
+                                eval_ctx, profile_id=profile_id
+                            )
+                            if expr_deg < min_deg:
+                                continue
+                            sem_deg = expr_deg
+                    if use_fuzzy and "symbolic_expr" not in (
+                        getattr(node, "precondition_pattern", None) or {}
                     ):
-                        sem_deg = min(
-                            sem_deg,
-                            max(0.0, min(1.0, float(node_props["semantic_degree"]))),
-                        )
-                ranked.append(((-sem_deg, *self._skill_rank_key(node)), node, goal_b))
+                        node_props = getattr(node, "properties", None)
+                        if isinstance(node_props, Mapping) and isinstance(
+                            node_props.get("semantic_degree"), (int, float)
+                        ):
+                            sem_deg = min(
+                                sem_deg,
+                                max(0.0, min(1.0, float(node_props["semantic_degree"]))),
+                            )
+                    ranked_local.append(((-sem_deg, *self._skill_rank_key(node)), node, goal_b))
+                return ranked_local
+
+            ranked = _rank_candidates(candidate_nodes)
+            if not ranked and fallback_nodes:
+                ranked = _rank_candidates(fallback_nodes)
             if ranked:
                 ranked.sort(key=lambda item: item[0])
                 return ranked[0][1], ranked[0][2]

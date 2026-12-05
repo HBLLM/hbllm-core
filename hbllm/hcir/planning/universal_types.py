@@ -26,22 +26,32 @@ from hbllm.hcir.types import Provenance
 _EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
 _EXECUTOR_LOCK = threading.Lock()
 _THREAD_LOOP = threading.local()
+_WORKER_LOOPS: list[asyncio.AbstractEventLoop] = []
 
 
 def _shutdown_worker_executor() -> None:
     global _EXECUTOR
-    ex = _EXECUTOR
+    with _EXECUTOR_LOCK:
+        ex = _EXECUTOR
+        _EXECUTOR = None
+        loops = list(_WORKER_LOOPS)
+        _WORKER_LOOPS.clear()
     if ex is not None:
         ex.shutdown(wait=False)
-        _EXECUTOR = None
+    for lp in loops:
+        if not lp.is_closed() and not lp.is_running():
+            lp.close()
 
 
 def _get_worker_executor() -> concurrent.futures.ThreadPoolExecutor:
-    """Lazily create a single worker executor for synchronous VM execution."""
+    """Lazily create a bounded worker executor pool for synchronous VM execution."""
     global _EXECUTOR
     with _EXECUTOR_LOCK:
         if _EXECUTOR is None:
-            _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            _EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="hcir-vm-worker",
+            )
             atexit.register(_shutdown_worker_executor)
         return _EXECUTOR
 
@@ -53,6 +63,8 @@ def _run_coro_on_worker(coro_fn: Any) -> Any:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         _THREAD_LOOP.loop = loop
+        with _EXECUTOR_LOCK:
+            _WORKER_LOOPS.append(loop)
     return loop.run_until_complete(coro_fn())
 
 

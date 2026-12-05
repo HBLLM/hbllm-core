@@ -308,17 +308,18 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     from hbllm.hcir.reasoning.unified_runtime import UnifiedReasoningRuntime
     from hbllm.hcir.snn.neuromodulation import NeuromodulationEngine
 
+    neuromod = NeuromodulationEngine()
+    services.neuromodulation = neuromod
     reasoning_rt = UnifiedReasoningRuntime(
         create_default_operator_registry(
             enable_fuzzy_reasoning=cfg.enable_fuzzy_reasoning,
             enable_concept_predictions=cfg.enable_concept_predictions,
             span_store=getattr(services, "span_store", None),
+            neuromodulation=neuromod,
         )
     )
-    neuromod = NeuromodulationEngine()
     lex_acq = LexiconAcquisitionLoop(workspace.graph)
     services.reasoning_runtime = reasoning_rt
-    services.neuromodulation = neuromod
     services.lexicon_acquisition = lex_acq
     services.extensions["enable_fuzzy_reasoning"] = bool(cfg.enable_fuzzy_reasoning)
 
@@ -328,6 +329,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         curiosity_ctrl = EpistemicCuriosityController(
             capability_resolver=services.capability_resolver,
             tiered_workspace=tiered_workspace,
+            neuromodulation=neuromod,
         )
         services.curiosity_controller = curiosity_ctrl
         services.epistemic_curiosity = curiosity_ctrl

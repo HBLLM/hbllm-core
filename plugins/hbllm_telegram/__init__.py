@@ -39,6 +39,8 @@ class TelegramInterfaceNode:
         *,
         allowed_chat_ids: Iterable[int] | None = None,
         owner_chat_ids: Iterable[int] | None = None,
+        allowed_user_ids: Iterable[int] | None = None,
+        owner_user_ids: Iterable[int] | None = None,
     ) -> None:
         self.node_id = node_id
         self.bot_app: Any = None
@@ -54,6 +56,17 @@ class TelegramInterfaceNode:
             else _parse_chat_id_env("TELEGRAM_ALLOWED_CHAT_IDS")
         )
         self.allowed_chat_ids.update(self.owner_chat_ids)
+        self.owner_user_ids: set[int] = (
+            {int(uid) for uid in owner_user_ids}
+            if owner_user_ids is not None
+            else _parse_chat_id_env("TELEGRAM_OWNER_USER_IDS")
+        )
+        self.allowed_user_ids: set[int] = (
+            {int(uid) for uid in allowed_user_ids}
+            if allowed_user_ids is not None
+            else _parse_chat_id_env("TELEGRAM_ALLOWED_USER_IDS")
+        )
+        self.allowed_user_ids.update(self.owner_user_ids)
 
     def is_chat_authorized(self, chat_id: int) -> bool:
         """Fail-closed authorization check requiring explicit chat/owner allowlisting."""
@@ -63,8 +76,20 @@ class TelegramInterfaceNode:
             return False
         return cid in self.allowed_chat_ids or cid in self.owner_chat_ids
 
-    def build_principal(self, chat_id: int) -> PrincipalContext:
-        """Build an authenticated ``PrincipalContext`` for a verified Telegram *chat_id*."""
+    def is_user_authorized(self, user_id: int | None) -> bool:
+        """Enforce explicit user allowlist when configured (chat-only allowlist if unset)."""
+        if not self.allowed_user_ids:
+            return True
+        if user_id is None:
+            return False
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        return uid in self.allowed_user_ids or uid in self.owner_user_ids
+
+    def build_principal(self, chat_id: int, *, user_id: int | None = None) -> PrincipalContext:
+        """Build an authenticated ``PrincipalContext`` for a verified Telegram chat/user."""
         try:
             cid = int(chat_id)
         except (TypeError, ValueError):
@@ -75,28 +100,44 @@ class TelegramInterfaceNode:
                 auth_method="none",
                 auth_confidence=0.0,
             )
-        if cid in self.owner_chat_ids:
+        uid: int | None = None
+        if user_id is not None:
+            try:
+                uid = int(user_id)
+            except (TypeError, ValueError):
+                return PrincipalContext(
+                    principal_id=f"telegram:{cid}:invalid",
+                    role_tag="intruder",
+                    trust_tier=TrustTier.UNTRUSTED,
+                    auth_method="none",
+                    auth_confidence=0.0,
+                )
+
+        if not self.is_chat_authorized(cid) or not self.is_user_authorized(uid):
+            pid = f"telegram:{cid}:{uid}" if uid is not None else f"telegram:{cid}"
             return PrincipalContext(
-                principal_id=f"telegram:{cid}",
+                principal_id=pid,
+                role_tag="intruder",
+                trust_tier=TrustTier.UNTRUSTED,
+                auth_method="none",
+                auth_confidence=0.0,
+            )
+
+        pid = f"telegram:{cid}:{uid}" if uid is not None else f"telegram:{cid}"
+        if cid in self.owner_chat_ids or (uid is not None and uid in self.owner_user_ids):
+            return PrincipalContext(
+                principal_id=pid,
                 role_tag="owner",
                 trust_tier=TrustTier.ADMIN,
                 auth_method="telegram_allowlist",
                 auth_confidence=1.0,
             )
-        if cid in self.allowed_chat_ids:
-            return PrincipalContext(
-                principal_id=f"telegram:{cid}",
-                role_tag="member",
-                trust_tier=TrustTier.MEMBER,
-                auth_method="telegram_allowlist",
-                auth_confidence=0.95,
-            )
         return PrincipalContext(
-            principal_id=f"telegram:{cid}",
-            role_tag="intruder",
-            trust_tier=TrustTier.UNTRUSTED,
-            auth_method="none",
-            auth_confidence=0.0,
+            principal_id=pid,
+            role_tag="member",
+            trust_tier=TrustTier.MEMBER,
+            auth_method="telegram_allowlist",
+            auth_confidence=0.95,
         )
 
     async def run(self, bus: InProcessBus) -> None:
@@ -129,9 +170,12 @@ class TelegramInterfaceNode:
             self.bot_app = Application.builder().token(token).build()
 
             async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:  # type: ignore
-                if update.message and update.message.text:
+                if update.message and update.message.text and update.effective_chat is not None:
+                    uid = update.effective_user.id if update.effective_user is not None else None
                     await self.publish_incoming(
-                        update.message.text, chat_id=update.effective_chat.id
+                        update.message.text,
+                        chat_id=update.effective_chat.id,
+                        user_id=uid,
                     )
 
             self.bot_app.add_handler(
@@ -146,49 +190,62 @@ class TelegramInterfaceNode:
         except ImportError:
             logger.error("python-telegram-bot not installed. Please pip install it.")
 
-    async def publish_incoming(self, text: str, chat_id: int) -> bool:
+    async def publish_incoming(
+        self, text: str, chat_id: int, *, user_id: int | None = None
+    ) -> bool:
         """
-        Publish an incoming Telegram message to the core bus if *chat_id* is allowlisted.
+        Publish an incoming Telegram message to the core bus if *chat_id* and *user_id* are allowlisted.
         """
-        if not self.is_chat_authorized(chat_id):
+        if not self.is_chat_authorized(chat_id) or not self.is_user_authorized(user_id):
             logger.warning(
-                "[%s] Blocked unauthorized Telegram message from chat_id=%s",
+                "[%s] Blocked unauthorized Telegram message from chat_id=%s user_id=%s",
                 self.node_id,
                 chat_id,
+                user_id,
             )
             return False
         if not self.bus:
             return False
 
-        principal = self.build_principal(chat_id)
+        principal = self.build_principal(chat_id, user_id=user_id)
+        payload: dict[str, Any] = {
+            "text": text,
+            "chat_id": chat_id,
+            "principal": {
+                "principal_id": principal.principal_id,
+                "role_tag": principal.role_tag,
+                "trust_tier": int(principal.trust_tier),
+                "auth_method": principal.auth_method,
+                "auth_confidence": principal.auth_confidence,
+            },
+        }
+        if user_id is not None:
+            payload["user_id"] = user_id
         msg = Message(
             topic="router.query",
             type=MessageType.EVENT,
             source_node_id=self.node_id,
-            payload={
-                "text": text,
-                "chat_id": chat_id,
-                "principal": {
-                    "principal_id": principal.principal_id,
-                    "role_tag": principal.role_tag,
-                    "trust_tier": int(principal.trust_tier),
-                    "auth_method": principal.auth_method,
-                    "auth_confidence": principal.auth_confidence,
-                },
-            },
+            payload=payload,
         )
         await self.bus.publish("router.query", msg)
         return True
 
     async def _handle_reply(self, message: Message) -> None:
         """
-        Placeholder: push HBLLM's internal string replies back out to the Telegram API.
+        Push HBLLM internal replies out to authorized Telegram chats only.
         """
         if message.payload.get("target") == "telegram":
             text = message.payload.get("text")
             chat_id = message.payload.get("chat_id")
+            if chat_id is None or not self.is_chat_authorized(chat_id):
+                logger.warning(
+                    "[%s] Blocked outbound Telegram reply to unauthorized chat_id=%s",
+                    self.node_id,
+                    chat_id,
+                )
+                return
 
-            if self.bot_app and self.bot_app.bot and chat_id and text:
+            if self.bot_app and self.bot_app.bot and text:
                 try:
                     await self.bot_app.bot.send_message(chat_id=chat_id, text=text)
                 except Exception as e:

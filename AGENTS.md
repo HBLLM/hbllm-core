@@ -4,9 +4,9 @@
 > This file is the authoritative reference for working on the HBLLM codebase. Read and uphold all architectural invariants, neuro-symbolic design rules, directory conventions, and engineering standards defined herein.
 
 > [!NOTE]
-> **Completed Phase 4 — Fuzzy Symbolic Cognition & Adaptive Semantics (`F0`–`F3`, [ADR 006](docs/adr/0006-fuzzy-symbolic-cognition-and-adaptive-semantics.md) & [Fuzzy Migration Plan](docs/architecture/fuzzy-cognition-migration-plan.md)).**
-> - **Implemented `F0`–`F3` on Phase 3 Foundation ([ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md), `M0`–`M6`):** *"Code = CPU/ALU & Constitutional Kernel; Graph = Symbolic Mind."* Layer-0 executes `math.fuzzy.*` ALUs (`FuzzyLogicProfile`: `godel`/`product`/`lukasiewicz`), dual-mode Python/Rust (`hbllm_structure_matcher`) `UNIFY` & `ALPHA_CUT` `BRANCH`, `SymbolicExpr.evaluate_degree`, and `BipolarEvidenceState`; SGE & language commit/consume versioned `AdaptiveMembershipModel`, `FuzzyAssertion` (`degree` separate from epistemic `posterior_belief`), declarative `RelationCompositionPolicy`, and multilingual hedges (`en`/`si`/`ta`) without `FuzzyNode`/`scikit-fuzzy` (`enable_fuzzy_grounding` / `enable_fuzzy_reasoning` in `CognitiveSystemConfig`, `reports/ablation/2026-11-26_adr006_fuzzy_2x2_ablation.md`, `32×32` `CPU p95 <= 43.72 ms`).
-> - **Phase 3 Sealed Baseline (`eval-phase3-final` on `072b4cb1`, 2026-11-26, `n=120`, `reports/heldout/LEDGER.md`):** `zero_shot=0.9417` (`113/120`, CI `[0.8845, 0.9715]`, generality `0.8359`, `2` deaths / `1.67%`), `cross_seed transfer=0.9035` (`114` eps, CI `[0.8354, 0.9453]`, `skills_consolidated=28,330`), `same_layout_replay=0.8979` (`6/6` tasks `5/5`, `0` LLM tokens); `widened_dev` (`9fbbf52e`): `zero_shot=0.7750` (`generality=0.7503`), `cross_seed transfer=0.9474`. Open audit history: `reports/audit/2026-11-24_full_project_audit.md`.
+> **Active Architectural Baseline (ADRs 005–009, `M0`–`M6`, `F0`–`F3`, `P0`–`P4`, `G0`–`G3`):** *"Code = CPU/ALU & Constitutional Kernel; Graph = Symbolic Mind."* Layer-0 executes `math.fuzzy.*` / Rust (`10` crates) / SNN ALUs without `FuzzyNode`/`scikit-fuzzy` ([Fuzzy Plan](docs/architecture/fuzzy-cognition-migration-plan.md)).
+> - **Sealed Phase 3 Baseline (`eval-phase3-final`, `072b4cb1`, `n=120`, `reports/heldout/LEDGER.md`):** `zero_shot=0.9417` (`113/120`, `2` deaths), `cross_seed=0.9035` (`28,330` skills), `replay=0.8979` (`6/6` `5/5`, `0` LLM tokens).
+> - **Latest Verification (`e22ab96f`, `2026-12-05`, `reports/dev/LEDGER.md` & `reports/profile/profile_e22ab96f.json`, `0` exploration deaths):** `dev=0.9375` (`75/80`, XS `1.0000`, `100%` `snn` parity), `widened_dev=0.8917` (`107/120`, XS `0.9912`), `independent=0.9250` (`37/40`, XS `0.9722`), `novelty=0.8500` (`68/80`, XS `0.9167`); language held-out `24/24` + `8/8`; `10/10` Rust crates (`Decisional p95=0.333 ms`, `32×32` `CPU p95=3.95 ms`).
 
 ---
 
@@ -72,13 +72,7 @@ All embodied and spatial problem solving follows the 5-stage active inference cy
 ```
 
 > [!IMPORTANT]
-> **Domain-Agnostic & Faculty Admission Gate:** Cortical faculties must rely solely on universal physical/topological/causal principles. Every newly admitted cortical or grounding faculty must pass R1 ablation (`Δ > 0` on `widened_dev`) and latency (`CPU p95 <= 45ms` at `32×32`) gates.
-
-> [!NOTE]
-> **Faculty Roster (`2026-11-24` / `2026-11-25` R1 Ablations):**
-> - **Stage owners (always kept):** `perception`, `assimilator`, `deliberation_engine`, `planner`, `motor`, `episodic_cortex`, `working_memory`, `symbolic_theory`.
-> - **Measured `keep` (`dev` + `widened_dev`):** `body_schema`, `habenular_ior`, `remote_causal`, `object_planner`, `prediction_budget`, `budget_governor`, `acc_conflict_monitor` (`Δgen=+0.0527`), `hazard_tracker` (`Δgen=+0.0238`), `subgoal_stack` (`Δgen=+0.0044`).
-> - **`experimental`:** `option_discovery` (`Δgen=0.0000`), `grounding_bridge` (`Δgen=0.0000`). (`world_kernel` = `unused`).
+> **Domain-Agnostic & Faculty Roster Gate:** New cortical/grounding faculties must use universal topological/causal principles and pass R1 ablation (`Δ > 0` on `widened_dev`) + latency (`CPU p95 <= 45ms` at `32×32`) gates (`reports/ablation/`). Keep: stage owners plus `body_schema`, `habenular_ior`, `remote_causal`, `object_planner`, `prediction_budget`, `budget_governor`, `acc_conflict_monitor`, `hazard_tracker`, `subgoal_stack` (`option_discovery`, `grounding_bridge` remain `experimental`).
 
 ---
 
@@ -225,7 +219,7 @@ for act_word in ("push", "move", "grab", "pull"):
 
 ## 6. Rust Substrate & Build Workflow (`rust/hcir_graph`)
 
-Native PyO3 acceleration lives across 13 crates under `core/rust/` (including `hcir_graph`, `simulation_engine`, `structure_matcher`, `perception`, `compute_kernel`), each with an identical Python fallback:
+Native PyO3 acceleration lives across 10 crates under `core/rust/` (including `hcir_graph`, `simulation_engine`, `structure_matcher`, `perception`, `compute_kernel`), each with an identical Python fallback:
 
 ```bash
 cd core/rust/hcir_graph && maturin develop --release
@@ -242,8 +236,8 @@ cd core/rust/hcir_graph && maturin develop --release
 HBLLM/core/
 ├── AGENTS.md                        # Authoritative project instructions (< 24 KB rule limit)
 ├── .agents/
-│   ├── rules/                       # Always-on agent rules (general_intelligence, homoiconic_symbolic_vm)
-│   └── skills/                      # On-demand skills (hcir-symbolic-vm, embodied-construction-grammar, ...)
+│   ├── rules/                       # Always-on rules (general_intelligence, homoiconic_symbolic_vm, governance_and_io)
+│   └── skills/                      # On-demand skills (hcir-symbolic-vm, rust-alu-and-snn-substrate, ...)
 ├── hbllm/
 │   ├── hcir/                        # Pure-HCIR Cognitive OS (0 LLM imports)
 │   │   ├── bytecode.py, interpreter.py, stdlib.py, compiler.py, fuzzy.py, nodes.py, graph.py
@@ -254,7 +248,7 @@ HBLLM/core/
 │   │   ├── language/                # Non-LLM Multilingual Runtime (en/si/ta, Track T4 reading)
 │   │   ├── reasoning/               # UnifiedReasoningRuntime + 16 operators + MathCorpusEngine
 │   │   ├── planning/                # UniversalSymbolicPlanner + OutputCompiler / ContractRegistry DAG
-│   │   ├── snn/                     # LIF, STDP, STP, WTA, oscillations, perception
+│   │   ├── snn/                     # LIF/Izhikevich, R-STDP, neuromodulation, eligibility, reflex, k-WTA index, perception
 │   │   └── capabilities/            # Curiosity, BeliefConflictResolver, sandboxed executors
 │   ├── runtime/bootstrap.py         # Single composition root (build_cognitive_system)
 │   ├── drivers/                     # CognitiveBlackbox, knowledge_graph, spatial_planner, hardware drivers
@@ -287,15 +281,13 @@ HBLLM/core/
 
 ## 9. Engineering Standards, Skills & Workflows
 
-- **Python 3.11+**, `from __future__ import annotations` at top of every `.py` file, strict static typing, Ruff/MyPy clean, preserve explanatory docstrings.
-- **Workspace Skills:** Activate the relevant skill in `.agents/skills/` before modifying the ISA/VM (`hcir-symbolic-vm`), compiler/language (`embodied-construction-grammar`), world/ALUs (`cortical-alu-and-world-migration`), skill induction/replay (`wake-sleep-skill-consolidation`), or running final checks (`hcir-architecture-verification`).
-- **Validation Commands (run from `HBLLM/core/`):**
+- **Python 3.11+**, `from __future__ import annotations` at top of `.py` files, strict static typing (`<= 2,600` LOC cap), Ruff/MyPy clean, preserve docstrings.
+- **Workspace Skills:** Activate `.agents/skills/` before editing the ISA/VM (`hcir-symbolic-vm`), Rust/SNN/planning ALUs (`rust-alu-and-snn-substrate`), compiler/language (`embodied-construction-grammar`), world/ALUs (`cortical-alu-and-world-migration`), skill induction (`wake-sleep-skill-consolidation`), or final verification (`hcir-architecture-verification`).
+- **Validation Commands (from `HBLLM/core/`):**
   ```bash
-  pytest tests/unit/hcir/ tests/unit/architecture/ -q
-  pytest tests/unit/ -k "epistemic or cortex or hcir" -q
-  python -m hbllm diagnostics
-  python -m hbllm bench dev --fuzzy-grounding --fuzzy-reasoning && python -m hbllm bench profile --strict
-  python -m hbllm kernel status
+  HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/hcir/ tests/unit/architecture/ -q
+  .venv/bin/python -m hbllm diagnostics && .venv/bin/python -m hbllm kernel status
+  .venv/bin/python -m hbllm bench dev --fuzzy-grounding --fuzzy-reasoning && .venv/bin/python -m hbllm bench profile --strict
   ```
 - **Ecosystem Context:** Multi-tenant admin web app (Laravel + Filament), cross-platform mobile (Flutter), Sentra adapters (`plugins/`).
 
@@ -304,11 +296,9 @@ HBLLM/core/
 ## 10. Quick Decision Checklist for Agents
 
 Before completing any task, verify:
-1. [ ] **Code = CPU, Graph = Mind:** Is new cognition expressed as homoiconic HCIR programs/constructions/posteriors rather than hardcoded Python `if/else` or lexical tables?
-2. [ ] **Migration Alignment:** Does the change move toward [ADR 005](docs/adr/0005-homoiconic-symbolic-vm-and-experience-first-cognition.md) and [`M0`–`M6`](docs/architecture/homoiconic-vm-migration-plan.md)?
-3. [ ] **State Ownership & Tenancy:** Are all mutations committed via `TransactionManager` / `commit_operations` with proper `tenant_id` scoping?
-4. [ ] **Homoiconic Skills:** Do learned/induced `SkillNode`s carry parameterized executable `bytecode_stream`s?
-5. [ ] **LLM-Free & Semantic Orthogonality:** Zero LLM/skfuzzy imports, zero `FuzzyNode`, zero `confidence` inside `FuzzyAssertion`, only `priors.md` innate priors?
-6. [ ] **Internal Memory Governance:** No ad-hoc `_last_*` or `view.state` attributes?
-7. [ ] **Observe–Learn–Execute & Minimal Seeds:** Are new real-world scenarios or roles handled via minimal seed knowledge + uniform bottom-up learning (or `plugins/`) rather than hardcoded scenario functions?
-8. [ ] **Verified & Synced:** Relevant `pytest` + architecture tests passed, `AGENTS.md` `< 24 KB`, and `graphify update .` run after `.py` edits?
+1. [ ] **Code = CPU, Graph = Mind:** Cognition lives as HCIR programs/constructions/posteriors rather than Python `if/else` or lexical tables?
+2. [ ] **State Ownership & Tenancy:** All mutations go via `TransactionManager` / `commit_operations` with strict `tenant_id` scoping?
+3. [ ] **Homoiconic Skills & Governance:** Learned `SkillNode`s carry executable `bytecode_stream`s; ADR 009 taint firewall & normative tiers enforced?
+4. [ ] **LLM-Free & Semantic Orthogonality:** Zero LLM/`skfuzzy`/`FuzzyNode`, `FuzzyAssertion` separate from `EpistemicBelief`, only `priors.md` innate priors?
+5. [ ] **Internal Memory & I/O Governance:** No ad-hoc `_last_*` / `view.state` attrs; large corpora routed via `ISpanStore` & disk-backed `HybridSpanIndex`?
+6. [ ] **Observe–Learn–Execute & Verified:** Minimal seed + uniform `LibraryLearner` (or `plugins/`); `.venv/bin/pytest`, `AGENTS.md` `< 24 KB`, and `graphify update .` run?

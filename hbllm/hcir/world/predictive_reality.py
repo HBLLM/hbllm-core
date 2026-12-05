@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.hcir.transactions import TransactionOperation
+from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.world_context import WorldModelScope
 from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
@@ -79,16 +80,31 @@ class PredictiveRealityModel:
         horizon_ms: int = 60000,
         provenance: PredictionProvenance | None = None,
         scope: WorldModelScope | None = None,
+        transition_kb: TransitionKnowledgeBase | None = None,
     ) -> EnsemblePrediction:
-        pred_state = dict(getattr(snapshot, "variables", {}) or {})
+        pred_state = dict(snapshot.variables)
         pred_state["last_intent"] = action_intent
+        confidence = 0.85
+
+        if transition_kb is not None:
+            rules = transition_kb.query_causal_rules(action_intent)
+            if rules:
+                pred_state["predicted_effects"] = [r.effect_signature for r in rules]
+                confidence = max(confidence, max(float(r.confidence) for r in rules))
+            belief = transition_kb.get_belief(action_intent, scope="feature")
+            if belief is not None and belief.total_observations() > 0.0:
+                post = belief.dirichlet_posterior()
+                pred_state["traversability_posterior"] = belief.traversability_posterior()
+                pred_state["lethal_prob"] = post.p_lethal
+                confidence = max(0.05, min(0.99, 1.0 - post.p_lethal))
+
         return EnsemblePrediction(
             prediction_id=f"pred_{uuid.uuid4().hex[:8]}",
             predicted_state=pred_state,
-            confidence=0.85,
+            confidence=confidence,
             provenance=provenance or PredictionProvenance(world_id=snapshot.world_id),
             horizon_ms=horizon_ms,
-            component_predictions={"symbolic_rules": (dict(pred_state), 0.85)},
+            component_predictions={"symbolic_rules": (dict(pred_state), confidence)},
         )
 
 

@@ -78,9 +78,16 @@ class TrackedEntityState:
 class DynamicEntityTracker:
     """Tracks moving entities, predicts collision cones, and maintains occluded beliefs."""
 
-    def __init__(self, *, max_assoc_dist: float = 2.5, max_occlusion_ttl: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        max_assoc_dist: float = 2.5,
+        max_occlusion_ttl: int = 4,
+        max_static_occlusion_ttl: int = 256,
+    ) -> None:
         self.max_assoc_dist = max_assoc_dist
         self.max_occlusion_ttl = max_occlusion_ttl
+        self.max_static_occlusion_ttl = max_static_occlusion_ttl
         self._next_id = 1
         self._step = 0
         self._last_shape_hw: tuple[int, int] = (32, 32)
@@ -126,11 +133,15 @@ class DynamicEntityTracker:
         fatal_shapes: set[tuple[int, int]] | None = None,
         goal_features: set[int] | None = None,
         goal_shapes: set[tuple[int, int]] | None = None,
+        visible_bounds: tuple[int, int, int, int] | None = None,
+        shroud_cells: set[tuple[int, int]] | None = None,
     ) -> None:
         """Associate current visible entities with prior tracks and project occluded ones."""
         if not isinstance(pg, Mapping):
             return
         self._step += 1
+        eff_vis_bounds = visible_bounds if visible_bounds is not None else pg.get("visible_bounds")
+        eff_shroud_cells = shroud_cells if shroud_cells is not None else pg.get("shroud_cells")
         f_feats = fatal_features or set()
         f_shapes = fatal_shapes or set()
         g_feats = goal_features or set()
@@ -140,9 +151,10 @@ class DynamicEntityTracker:
         h_lim = max(1, int(shape_hw[0]))
         w_lim = max(1, int(shape_hw[1]))
         self._last_shape_hw = (h_lim, w_lim)
+        is_continuous = bool(pg.get("continuous"))
         eff_assoc = (
             max(self.max_assoc_dist, min(12.0, 0.15 * float(max(h_lim, w_lim))))
-            if pg.get("continuous")
+            if is_continuous
             else self.max_assoc_dist
         )
 
@@ -295,33 +307,72 @@ class DynamicEntityTracker:
                 is_goal=is_goal,
             )
 
-        # Retain Spelke object permanence for occluded objects that disappeared unexpectedly
+        # Retain Spelke object permanence for occluded objects that disappeared outside visible FOV
         for tid in unmatched_tracks:
             prev = self.tracks[tid]
             age = self._step - prev.last_seen_step
-            if age > self.max_occlusion_ttl:
-                continue
+            moved = math.hypot(prev.vel[0], prev.vel[1]) > 0.15
             pred_r = max(0.0, min(float(h_lim - 1), prev.pos[0] + prev.vel[0]))
             pred_c = max(0.0, min(float(w_lim - 1), prev.pos[1] + prev.vel[1]))
-            # Prune if ego is already standing on the expected occluded position (disconfirmed)
-            if ego_pos is not None and math.hypot(ego_pos[0] - pred_r, ego_pos[1] - pred_c) < 0.75:
-                continue
-            moved = math.hypot(prev.vel[0], prev.vel[1]) > 0.15
-            # Only maintain permanence for tracked movers or safety/goal objects (size >= 1)
-            if not (moved or prev.is_fatal or prev.is_goal):
+            ego_overlapping = (
+                ego_pos is not None and math.hypot(ego_pos[0] - pred_r, ego_pos[1] - pred_c) < 0.75
+            )
+            # Prune if ego is already standing on the expected occluded position (disconfirmed/consumed)
+            if ego_overlapping and not is_continuous:
                 continue
             pr_i, pc_i = int(round(pred_r)), int(round(pred_c))
+            is_hidden_now = False
+            if eff_shroud_cells is not None and (pr_i, pc_i) in eff_shroud_cells:
+                is_hidden_now = True
+            elif (
+                isinstance(eff_vis_bounds, (list, tuple))
+                and len(eff_vis_bounds) == 4
+                and not (
+                    int(eff_vis_bounds[0]) <= pr_i <= int(eff_vis_bounds[1])
+                    and int(eff_vis_bounds[2]) <= pc_i <= int(eff_vis_bounds[3])
+                )
+            ):
+                is_hidden_now = True
+
+            if moved:
+                if age > self.max_occlusion_ttl:
+                    continue
+            else:
+                # If visible inside FOV and gone without ego stepping on it, disconfirm it.
+                if (
+                    eff_vis_bounds is not None
+                    and not is_hidden_now
+                    and not (is_continuous and ego_overlapping)
+                ):
+                    continue
+                if not (
+                    is_hidden_now
+                    or prev.is_fatal
+                    or prev.is_goal
+                    or (is_continuous and ego_overlapping)
+                ):
+                    continue
+                ttl = (
+                    6
+                    if (is_continuous and ego_overlapping)
+                    else (
+                        self.max_static_occlusion_ttl if is_hidden_now else self.max_occlusion_ttl
+                    )
+                )
+                if age > ttl:
+                    continue
+
             is_fatal, is_goal = self._entity_fatal_or_goal(
                 prev.feat, prev.size, prev.shape, f_feats, f_shapes, g_feats, g_shapes
             )
             updated[tid] = TrackedEntityState(
                 track_id=tid,
                 feat=prev.feat,
-                pos=(pred_r, pred_c),
+                pos=(pred_r, pred_c) if moved else prev.pos,
                 vel=prev.vel,
                 size=prev.size,
                 shape=prev.shape,
-                cells=((pr_i, pc_i),),
+                cells=((pr_i, pc_i),) if moved else (prev.cells or ((pr_i, pc_i),)),
                 last_seen_step=prev.last_seen_step,
                 occluded=True,
                 reachable=prev.reachable,

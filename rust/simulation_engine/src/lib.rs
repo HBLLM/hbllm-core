@@ -17,9 +17,12 @@ use crate::adversarial_search::{
 };
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
-    run_frontier_bfs as rust_frontier_bfs, run_geodesic_reach as rust_geodesic_reach,
-    run_multi_step_rules as rust_multi_step_rules, FactVal, GoalInput, PrecondVal, RuleInput,
-    TransitionGraphEngine,
+    run_betti_invariants as rust_betti_invariants, run_frontier_bfs as rust_frontier_bfs,
+    run_geodesic_reach as rust_geodesic_reach, run_multi_step_rules as rust_multi_step_rules,
+    run_stochastic_shortest_path as rust_stochastic_shortest_path,
+    run_weighted_cut_set as rust_weighted_cut_set, run_weighted_min_cut as rust_weighted_min_cut,
+    BettiInvariantsOutput, FactVal, GoalInput, PrecondVal, RuleInput, TransitionGraphEngine,
+    WeightedCutSetOutput, WeightedMinCutOutput,
 };
 use crate::rollout::{
     evaluate_parallel_rollouts as rust_eval_rollouts, ActionStep, BranchSpec,
@@ -723,6 +726,120 @@ fn search_multi_step_rules(
     }))
 }
 
+/// Stochastic Shortest-Path (SSP) Bellman risk-backup solver over empirical action kernels.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn solve_stochastic_shortest_path(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    target_cells: Vec<(usize, usize)>,
+    obstacles: Vec<bool>,
+    lethal_costs: Vec<f64>,
+    action_kernels: Vec<Vec<(i32, i32, f64)>>,
+    first_blocked: Vec<bool>,
+    adj_only: bool,
+    step_stride: i32,
+    max_iters: usize,
+    max_plan_len: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    Ok(py.allow_threads(move || {
+        rust_stochastic_shortest_path(
+            height,
+            width,
+            start_r,
+            start_c,
+            &target_cells,
+            &obstacles,
+            &lethal_costs,
+            &action_kernels,
+            &first_blocked,
+            adj_only,
+            step_stride,
+            max_iters,
+            max_plan_len,
+        )
+    }))
+}
+
+/// Weighted topological cut-set discovery over a 2D lattice with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn analyze_weighted_cut_set(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    goal_r: usize,
+    goal_c: usize,
+    blocked: Vec<bool>,
+    node_capacities: Vec<f64>,
+    deltas: Vec<(i32, i32)>,
+    goal_tolerance: f64,
+) -> PyResult<WeightedCutSetOutput> {
+    py.allow_threads(move || {
+        rust_weighted_cut_set(
+            height,
+            width,
+            start_r,
+            start_c,
+            goal_r,
+            goal_c,
+            &blocked,
+            &node_capacities,
+            &deltas,
+            goal_tolerance,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
+/// Weighted s-t min-cut / max-flow solver via Dinic's algorithm with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn compute_weighted_min_cut(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    start_r: usize,
+    start_c: usize,
+    goal_r: usize,
+    goal_c: usize,
+    traversable: Vec<bool>,
+    blocked: Vec<bool>,
+    node_capacities: Vec<f64>,
+) -> PyResult<WeightedMinCutOutput> {
+    py.allow_threads(move || {
+        rust_weighted_min_cut(
+            height,
+            width,
+            start_r,
+            start_c,
+            goal_r,
+            goal_c,
+            &traversable,
+            &blocked,
+            &node_capacities,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
+/// Persistent homology invariants, articulation bottlenecks, and dead-end cavities with GIL released.
+#[pyfunction]
+fn compute_betti_invariants(
+    py: Python<'_>,
+    height: usize,
+    width: usize,
+    traversable: Vec<bool>,
+) -> PyResult<BettiInvariantsOutput> {
+    py.allow_threads(move || rust_betti_invariants(height, width, &traversable))
+        .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -734,5 +851,9 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(search_frontier_bfs, m)?)?;
     m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
     m.add_function(wrap_pyfunction!(search_multi_step_rules, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_stochastic_shortest_path, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_weighted_cut_set, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_weighted_min_cut, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_betti_invariants, m)?)?;
     Ok(())
 }

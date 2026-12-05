@@ -59,9 +59,9 @@ flowchart TB
 **Modules:** `hbllm.hcir.stores.span_store`, `hbllm.hcir.stores.hybrid_span_index`, `rust/semantic_search/src/span_ops.rs`
 
 - **Lossless Disjoint Tiling:** `ingest_text` / `ingest_stream` partition byte streams into contiguous canonical slices (`[byte_start, byte_end)`) aligned on Markdown headings, function/class headers, paragraphs, and valid UTF-8 codepoint boundaries, storing optional overlap separately in `[context_byte_start, context_byte_end)`.
-- **Transparent `HBZ1` Compression & Connection Pooling:** `SQLiteSpanStore` reuses a thread-locked connection cleanly (with `weakref.finalize` cleanup) and compresses payloads `>= 256` bytes with `HBZ1`-prefixed zlib frames when space is saved while passing legacy or corrupted raw bytes straight through so BLAKE3 tamper detection (`reconstruct_bytes(..., verify_hashes=True)`) remains exact.
+- **Transparent `HBZ1` Compression, Pooling & PostgreSQL Parity:** `SQLiteSpanStore` reuses a thread-locked connection cleanly (with `weakref.finalize` cleanup) and `PostgresSpanStore` activates automatically when `HBLLM_DATABASE_URL` points to PostgreSQL. Both compress payloads `>= 256` bytes with `HBZ1`-prefixed zlib frames when space is saved while passing legacy or corrupted raw bytes straight through so BLAKE3 tamper detection (`reconstruct_bytes(..., verify_hashes=True)`) remains exact.
 - **Batched Multi-Span I/O:** `read_spans_bytes_batch` and `read_spans_text_batch` execute chunked `IN (...)` queries (`450` IDs/batch) for fast reconstruction, global sweeps, and training replay.
-- **Four-Channel Incremental Hybrid Search:** `NativeHybridSpanIndex` fuses exact substring offsets, case-preserving symbol postings, BM25 lexical scores, and TF-IDF cosine via Reciprocal Rank Fusion (`RRF`), with optional `DenseVectorIndex` support (`encode_span` / `encode_query`).
+- **Four-Channel Incremental & Disk-Backed Hybrid Search:** `NativeHybridSpanIndex` fuses exact substring offsets, case-preserving symbol postings, BM25 lexical scores, and TF-IDF cosine via Reciprocal Rank Fusion (`RRF`), with SQLite disk-backed postings in `HybridSpanIndex` for bounded-RAM multi-million-span ingestion plus optional `DenseVectorIndex` support (`encode_span` / `encode_query`).
 
 ---
 

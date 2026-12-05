@@ -1,0 +1,76 @@
+{
+  "git_sha": "e22ab96f",
+  "substrate": {
+    "results": [
+      {
+        "name": "Graph Snapshotting (500 nodes)",
+        "python_latency_ms": 7.604,
+        "rust_latency_ms": 0.014,
+        "speedup": 533.3,
+        "parity_verified": true,
+        "details": {
+          "node_count": 500
+        }
+      },
+      {
+        "name": "Topological Components (32x32 Grid)",
+        "python_latency_ms": 2.324,
+        "rust_latency_ms": 0.087,
+        "speedup": 26.8,
+        "parity_verified": true,
+        "details": {
+          "components": 1
+        }
+      },
+      {
+        "name": "Collision Cone Sweep (5 Trajectories)",
+        "python_latency_ms": 0.002,
+        "rust_latency_ms": 0.001,
+        "speedup": 1.8,
+        "parity_verified": true,
+        "details": {
+          "intercept_step": 1
+        }
+      },
+      {
+        "name": "A* Geodesic Path (30x30 Maze)",
+        "python_latency_ms": 7.915,
+        "rust_latency_ms": 0.164,
+        "speedup": 48.1,
+        "parity_verified": true,
+        "details": {
+          "path_length": 57
+        }
+      }
+    ],
+    "total_native_p50_ms": 0.266,
+    "total_native_p95_ms": 0.333,
+    "budget_met": true,
+    "native_available": true
+  },
+  "e2e_32x32": {
+    "grid_shape": [
+      32,
+      32
+    ],
+    "steps": 40,
+    "e2e_p50_ms": 2.661,
+    "e2e_p95_ms": 17.72,
+    "e2e_max_ms": 186.334,
+    "target_p95_budget_ms": 45.0,
+    "budget_met": true,
+    "stage_summaries": [
+      {
+        "stage": "universal_cognitive_step",
+        "p50_ms": 2.661,
+        "p95_ms": 17.72,
+        "max_ms": 186.334,
+        "mean_ms": 11.947
+      }
+    ],
+    "e2e_cpu_p50_ms": 2.489,
+    "e2e_cpu_p95_ms": 3.946,
+    "e2e_cpu_max_ms": 5.188,
+    "git_sha": "e22ab96f"
+  }
+}

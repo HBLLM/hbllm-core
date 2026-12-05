@@ -24,6 +24,7 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope, UncertaintyVector
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.active_inference import ActiveInferenceEngine
+from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 from hbllm.hcir.world.counterfactual_graph import CounterfactualGraph
 from hbllm.hcir.world.digital_twin import DigitalTwinRegistry
 from hbllm.hcir.world.prediction_promotion import PredictionPromotion
@@ -66,6 +67,7 @@ class WorldKernel:
         self.active_inference = ActiveInferenceEngine()
         self.verification_gate = VerificationGate()
         self.promotion = PredictionPromotion(self.verification_gate)
+        self.transition_kb = TransitionKnowledgeBase()
         self._epistemic_engine: Any | None = None
 
     def _commit_upsert(self, node: Any, author: str) -> None:
@@ -94,6 +96,8 @@ class WorldKernel:
     @epistemic_engine.setter
     def epistemic_engine(self, engine: Any) -> None:
         self._epistemic_engine = engine
+        if engine is not None and hasattr(engine, "symbolic_theory"):
+            self.transition_kb = engine.symbolic_theory.transition_kb
 
     def get_current_world_state(self) -> WorldStateSummary:
         """Aggregate current world variables and physical entities from workspace graph."""
@@ -166,6 +170,7 @@ class WorldKernel:
                             distribution=dist,
                         )
                     )
+        self.transition_kb.hydrate_from_nodes(list(self._workspace.graph.nodes.values()))
 
     def predict(
         self,
@@ -200,7 +205,12 @@ class WorldKernel:
             entity_states=snapshot.entity_states,
         )
 
-        ensemble_pred = self.predictive_reality.predict(snapshot, action.intent, time_horizon_ms)
+        ensemble_pred = self.predictive_reality.predict(
+            snapshot,
+            action.intent,
+            time_horizon_ms,
+            transition_kb=self.transition_kb,
+        )
 
         node_id = f"pred_{uuid.uuid4().hex[:8]}"
         pred_node = PredictionNode(
@@ -260,6 +270,7 @@ class WorldKernel:
             action_intent=action_intent,
             horizon_ms=horizon_ms,
             scope=scope,
+            transition_kb=self.transition_kb,
         )
         disagreement = self.predictive_reality.disagreement_analyzer.analyze_disagreement(
             pred.component_predictions
@@ -330,6 +341,14 @@ class WorldKernel:
                 author=author,
             )
 
+        self.transition_kb.record_outcome(
+            action.intent,
+            TransitionOutcome.MUTATED_STATE
+            if surprise_eval.is_surprising
+            else TransitionOutcome.TRAVERSED,
+            scope="feature",
+            evidence="world_kernel_observe",
+        )
         return surprise_eval, latent_belief
 
     def induce_latent_variable(

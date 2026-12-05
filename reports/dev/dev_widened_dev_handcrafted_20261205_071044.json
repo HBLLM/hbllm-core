@@ -1,0 +1,2045 @@
+{
+  "git_sha": "e22ab96f8ba0dff5873f508521aa6a6d6ad6ebe6",
+  "config_hash": "20aa23c8ed28117e",
+  "timestamp": "20261205_071044",
+  "split": "dev",
+  "suite_name": "widened_dev",
+  "eval_tag": null,
+  "tasks": [
+    {
+      "task_id": "partial_obs_dev_system_handcrafted",
+      "family": "partial_observability",
+      "split": "dev",
+      "steps": 17,
+      "max_budget": 140,
+      "seed_count": 20,
+      "steps_to_first_success": 23,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 6.51,
+      "p95_latency_ms": 53.32,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        23,
+        20,
+        17,
+        17,
+        17
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          1000,
+          1001,
+          1002,
+          1003,
+          1004,
+          1005,
+          1006,
+          1007,
+          1008,
+          1009,
+          1010,
+          1011,
+          1012,
+          1013,
+          1014,
+          1015,
+          1016,
+          1017,
+          1018,
+          1019
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          23,
+          26,
+          20,
+          21,
+          21,
+          17,
+          37,
+          25,
+          40,
+          12,
+          15,
+          32,
+          27,
+          26,
+          21,
+          47,
+          23,
+          22,
+          17,
+          22
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 25
+      },
+      "same_layout_replay": {
+        "seed": 1000,
+        "success": true,
+        "final_steps": 17,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          23,
+          20,
+          17,
+          17,
+          17
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 1000,
+        "success": true,
+        "final_steps": 17,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          23,
+          20,
+          17,
+          17,
+          17
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 23,
+        "oracle_success": true,
+        "oracle_steps": 15
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          1000,
+          1001,
+          1002,
+          1003,
+          1004,
+          1005,
+          1006,
+          1007,
+          1008,
+          1009,
+          1010,
+          1011,
+          1012,
+          1013,
+          1014,
+          1015,
+          1016,
+          1017,
+          1018,
+          1019
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          23,
+          24,
+          25,
+          15,
+          16,
+          12,
+          35,
+          20,
+          37,
+          6,
+          12,
+          27,
+          24,
+          24,
+          15,
+          30,
+          28,
+          19,
+          13,
+          20
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 39
+      }
+    },
+    {
+      "task_id": "stochastic_wind_dev_system_handcrafted",
+      "family": "stochastic_dynamics",
+      "split": "dev",
+      "steps": 19,
+      "max_budget": 120,
+      "seed_count": 20,
+      "steps_to_first_success": 24,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 2,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 6.63,
+      "p95_latency_ms": 39.75,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        24,
+        20,
+        19,
+        19,
+        19
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          1020,
+          1021,
+          1022,
+          1023,
+          1024,
+          1025,
+          1026,
+          1027,
+          1028,
+          1029,
+          1030,
+          1031,
+          1032,
+          1033,
+          1034,
+          1035,
+          1036,
+          1037,
+          1038,
+          1039
+        ],
+        "successes": [
+          true,
+          false,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          24,
+          2,
+          21,
+          28,
+          18,
+          30,
+          31,
+          51,
+          21,
+          19,
+          32,
+          33,
+          33,
+          36,
+          17,
+          19,
+          4,
+          34,
+          27,
+          26
+        ],
+        "solve_rate": 0.9,
+        "wilson_95_ci": [
+          0.699,
+          0.9721
+        ],
+        "total_deaths": 2,
+        "death_rate": 0.1,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 25
+      },
+      "same_layout_replay": {
+        "seed": 1020,
+        "success": true,
+        "final_steps": 19,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          24,
+          20,
+          19,
+          19,
+          19
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 1020,
+        "success": true,
+        "final_steps": 19,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          24,
+          20,
+          19,
+          19,
+          19
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 25,
+        "oracle_success": true,
+        "oracle_steps": 18
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          1020,
+          1021,
+          1022,
+          1023,
+          1024,
+          1025,
+          1026,
+          1027,
+          1028,
+          1029,
+          1030,
+          1031,
+          1032,
+          1033,
+          1034,
+          1035,
+          1036,
+          1037,
+          1038,
+          1039
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          24,
+          24,
+          10,
+          20,
+          11,
+          26,
+          35,
+          19,
+          45,
+          11,
+          25,
+          19,
+          17,
+          15,
+          11,
+          15,
+          17,
+          20,
+          13,
+          15
+        ],
+        "solve_rate": 0.95,
+        "solve_rate_wilson_95_ci": [
+          0.7639,
+          0.9911
+        ],
+        "transfer_solve_rate": 0.9474,
+        "transfer_wilson_95_ci": [
+          0.7536,
+          0.9906
+        ],
+        "total_deaths": 1,
+        "exploration_deaths": 0,
+        "skills_consolidated": 40
+      }
+    },
+    {
+      "task_id": "other_agents_dev_system_handcrafted",
+      "family": "multi_agent",
+      "split": "dev",
+      "steps": 24,
+      "max_budget": 120,
+      "seed_count": 20,
+      "steps_to_first_success": 46,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 5.67,
+      "p95_latency_ms": 31.97,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        46,
+        25,
+        26,
+        24,
+        24
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          1040,
+          1041,
+          1042,
+          1043,
+          1044,
+          1045,
+          1046,
+          1047,
+          1048,
+          1049,
+          1050,
+          1051,
+          1052,
+          1053,
+          1054,
+          1055,
+          1056,
+          1057,
+          1058,
+          1059
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          46,
+          45,
+          26,
+          22,
+          26,
+          24,
+          20,
+          33,
+          20,
+          22,
+          21,
+          21,
+          31,
+          24,
+          22,
+          49,
+          36,
+          32,
+          19,
+          48
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 29
+      },
+      "same_layout_replay": {
+        "seed": 1040,
+        "success": true,
+        "final_steps": 24,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          46,
+          25,
+          26,
+          24,
+          24
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 1040,
+        "success": true,
+        "final_steps": 24,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          46,
+          25,
+          26,
+          24,
+          24
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 26,
+        "oracle_success": true,
+        "oracle_steps": 15
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          1040,
+          1041,
+          1042,
+          1043,
+          1044,
+          1045,
+          1046,
+          1047,
+          1048,
+          1049,
+          1050,
+          1051,
+          1052,
+          1053,
+          1054,
+          1055,
+          1056,
+          1057,
+          1058,
+          1059
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          46,
+          25,
+          25,
+          23,
+          27,
+          27,
+          21,
+          25,
+          20,
+          25,
+          21,
+          24,
+          21,
+          24,
+          23,
+          25,
+          25,
+          22,
+          19,
+          24
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 35
+      }
+    },
+    {
+      "task_id": "long_horizon_dev_system_handcrafted",
+      "family": "long_horizon",
+      "split": "dev",
+      "steps": 34,
+      "max_budget": 220,
+      "seed_count": 20,
+      "steps_to_first_success": 43,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 11,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 11.77,
+      "p95_latency_ms": 135.68,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        43,
+        37,
+        34,
+        34,
+        34
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          1060,
+          1061,
+          1062,
+          1063,
+          1064,
+          1065,
+          1066,
+          1067,
+          1068,
+          1069,
+          1070,
+          1071,
+          1072,
+          1073,
+          1074,
+          1075,
+          1076,
+          1077,
+          1078,
+          1079
+        ],
+        "successes": [
+          true,
+          false,
+          true,
+          true,
+          false,
+          false,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true
+        ],
+        "steps_per_seed": [
+          43,
+          25,
+          56,
+          47,
+          32,
+          32,
+          55,
+          50,
+          32,
+          37,
+          37,
+          34,
+          29,
+          49,
+          31,
+          46,
+          31,
+          43,
+          33,
+          53
+        ],
+        "solve_rate": 0.45,
+        "wilson_95_ci": [
+          0.2582,
+          0.6579
+        ],
+        "total_deaths": 11,
+        "death_rate": 0.55,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": false,
+        "steps": 40
+      },
+      "same_layout_replay": {
+        "seed": 1060,
+        "success": true,
+        "final_steps": 34,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          43,
+          37,
+          34,
+          34,
+          34
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 1060,
+        "success": true,
+        "final_steps": 34,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          43,
+          37,
+          34,
+          34,
+          34
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 39,
+        "oracle_success": true,
+        "oracle_steps": 28
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          1060,
+          1061,
+          1062,
+          1063,
+          1064,
+          1065,
+          1066,
+          1067,
+          1068,
+          1069,
+          1070,
+          1071,
+          1072,
+          1073,
+          1074,
+          1075,
+          1076,
+          1077,
+          1078,
+          1079
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          43,
+          40,
+          46,
+          40,
+          45,
+          55,
+          43,
+          41,
+          42,
+          55,
+          52,
+          43,
+          50,
+          46,
+          55,
+          38,
+          59,
+          35,
+          50,
+          39
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 44
+      }
+    },
+    {
+      "task_id": "continuous_multi_step_dev_system_handcrafted",
+      "family": "continuous_control",
+      "split": "dev",
+      "steps": 45,
+      "max_budget": 120,
+      "seed_count": 20,
+      "steps_to_first_success": 50,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 6.47,
+      "p95_latency_ms": 20.19,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        50,
+        45,
+        45,
+        45,
+        45
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          1080,
+          1081,
+          1082,
+          1083,
+          1084,
+          1085,
+          1086,
+          1087,
+          1088,
+          1089,
+          1090,
+          1091,
+          1092,
+          1093,
+          1094,
+          1095,
+          1096,
+          1097,
+          1098,
+          1099
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          50,
+          51,
+          57,
+          52,
+          56,
+          53,
+          49,
+          52,
+          56,
+          57,
+          56,
+          55,
+          52,
+          53,
+          53,
+          56,
+          50,
+          57,
+          62,
+          57
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 54
+      },
+      "same_layout_replay": {
+        "seed": 1080,
+        "success": true,
+        "final_steps": 45,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          50,
+          45,
+          45,
+          45,
+          45
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 1080,
+        "success": true,
+        "final_steps": 45,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          50,
+          45,
+          45,
+          45,
+          45
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 48,
+        "oracle_success": true,
+        "oracle_steps": 45
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          1080,
+          1081,
+          1082,
+          1083,
+          1084,
+          1085,
+          1086,
+          1087,
+          1088,
+          1089,
+          1090,
+          1091,
+          1092,
+          1093,
+          1094,
+          1095,
+          1096,
+          1097,
+          1098,
+          1099
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          50,
+          47,
+          53,
+          48,
+          52,
+          49,
+          45,
+          48,
+          52,
+          53,
+          52,
+          51,
+          48,
+          49,
+          49,
+          52,
+          46,
+          53,
+          58,
+          53
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 403
+      }
+    },
+    {
+      "task_id": "language_goal_dev_system_handcrafted",
+      "family": "language_goals",
+      "split": "dev",
+      "steps": 4,
+      "max_budget": 80,
+      "seed_count": 20,
+      "steps_to_first_success": 8,
+      "steps_to_stable_policy": 0,
+      "success_at_budget": true,
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "p50_latency_ms": 4.23,
+      "p95_latency_ms": 15.28,
+      "errors": [],
+      "episode_successes": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "episode_steps": [
+        8,
+        6,
+        4,
+        4,
+        4
+      ],
+      "zero_shot": {
+        "n": 20,
+        "seeds": [
+          1100,
+          1101,
+          1102,
+          1103,
+          1104,
+          1105,
+          1106,
+          1107,
+          1108,
+          1109,
+          1110,
+          1111,
+          1112,
+          1113,
+          1114,
+          1115,
+          1116,
+          1117,
+          1118,
+          1119
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps_per_seed": [
+          8,
+          9,
+          8,
+          9,
+          7,
+          9,
+          12,
+          12,
+          8,
+          11,
+          9,
+          9,
+          13,
+          9,
+          10,
+          9,
+          10,
+          11,
+          9,
+          9
+        ],
+        "solve_rate": 1.0,
+        "wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "total_deaths": 0,
+        "death_rate": 0.0,
+        "exploration_deaths": 0,
+        "exploration_death_rate": 0.0,
+        "success": true,
+        "steps": 10
+      },
+      "same_layout_replay": {
+        "seed": 1100,
+        "success": true,
+        "final_steps": 4,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          8,
+          6,
+          4,
+          4,
+          4
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "lifelong": {
+        "seed": 1100,
+        "success": true,
+        "final_steps": 4,
+        "episodes": 5,
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          8,
+          6,
+          4,
+          4,
+          4
+        ],
+        "steps_to_stable_policy": 0,
+        "total_deaths": 0,
+        "exploration_deaths": 0
+      },
+      "one_shot_imitation": {
+        "success": true,
+        "steps": 8,
+        "oracle_success": true,
+        "oracle_steps": 4
+      },
+      "cross_seed_transfer": {
+        "seeds": [
+          1100,
+          1101,
+          1102,
+          1103,
+          1104,
+          1105,
+          1106,
+          1107,
+          1108,
+          1109,
+          1110,
+          1111,
+          1112,
+          1113,
+          1114,
+          1115,
+          1116,
+          1117,
+          1118,
+          1119
+        ],
+        "successes": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "steps": [
+          8,
+          5,
+          4,
+          5,
+          3,
+          5,
+          8,
+          8,
+          4,
+          7,
+          5,
+          5,
+          9,
+          5,
+          6,
+          5,
+          6,
+          7,
+          5,
+          5
+        ],
+        "solve_rate": 1.0,
+        "solve_rate_wilson_95_ci": [
+          0.8389,
+          1.0
+        ],
+        "transfer_solve_rate": 1.0,
+        "transfer_wilson_95_ci": [
+          0.8318,
+          1.0
+        ],
+        "total_deaths": 0,
+        "exploration_deaths": 0,
+        "skills_consolidated": 35
+      }
+    }
+  ],
+  "family_scores": {
+    "partial_observability": 0.9118,
+    "stochastic_dynamics": 0.8343,
+    "multi_agent": 0.8777,
+    "long_horizon": 0.6134,
+    "continuous_control": 0.7742,
+    "language_goals": 0.9403
+  },
+  "generality_score": 0.8253,
+  "cross_seed_transfer_score": 0.9912,
+  "lifelong_generality_score": 0.9117,
+  "total_deaths": 13,
+  "exploration_deaths": 0,
+  "mean_p50_latency_ms": 6.88,
+  "mean_p95_latency_ms": 49.37,
+  "baselines": {
+    "random": {
+      "generality_score": 0.1382,
+      "zero_shot_generality_score": 0.1382,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.3708,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.4583
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.0333,
+      "zero_shot_wilson_95_ci": [
+        0.013,
+        0.0826
+      ],
+      "total_deaths": 39,
+      "exploration_deaths": 39,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.0
+      },
+      "family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.3708,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.4583
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {}
+    },
+    "fatal_memory_bfs": {
+      "generality_score": 0.218,
+      "zero_shot_generality_score": 0.218,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.6608,
+        "language_goals": 0.6473
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.1833,
+      "zero_shot_wilson_95_ci": [
+        0.1243,
+        0.262
+      ],
+      "total_deaths": 42,
+      "exploration_deaths": 42,
+      "same_layout_replay_generality_score": 0.6083,
+      "lifelong_generality_score": 0.6083,
+      "lifelong_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.925,
+        "multi_agent": 0.9375,
+        "long_horizon": 0.0,
+        "continuous_control": 0.8125,
+        "language_goals": 0.975
+      },
+      "family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.6608,
+        "language_goals": 0.6473
+      },
+      "solve_rate": 0.6667,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 1.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.4561,
+        "transfer_wilson_95_ci": [
+          0.3676,
+          0.5475
+        ]
+      }
+    },
+    "dyna_q": {
+      "generality_score": 0.1546,
+      "zero_shot_generality_score": 0.1546,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.1732,
+        "stochastic_dynamics": 0.2708,
+        "multi_agent": 0.2042,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.2792
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.0583,
+      "zero_shot_wilson_95_ci": [
+        0.0285,
+        0.1155
+      ],
+      "total_deaths": 43,
+      "exploration_deaths": 43,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.0
+      },
+      "family_scores": {
+        "partial_observability": 0.1732,
+        "stochastic_dynamics": 0.2708,
+        "multi_agent": 0.2042,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.2792
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.1491,
+        "transfer_wilson_95_ci": [
+          0.0952,
+          0.2259
+        ]
+      }
+    },
+    "rules_known_planner": {
+      "generality_score": 0.3887,
+      "zero_shot_generality_score": 0.3887,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.6932,
+        "multi_agent": 0.9224,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.7169
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.3333,
+      "zero_shot_wilson_95_ci": [
+        0.2553,
+        0.4217
+      ],
+      "total_deaths": 20,
+      "exploration_deaths": 20,
+      "same_layout_replay_generality_score": 0.2882,
+      "lifelong_generality_score": 0.2882,
+      "lifelong_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.7917,
+        "multi_agent": 0.9375,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.0
+      },
+      "family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.6932,
+        "multi_agent": 0.9224,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.7169
+      },
+      "solve_rate": 0.3333,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.3246,
+        "transfer_wilson_95_ci": [
+          0.2456,
+          0.415
+        ]
+      }
+    },
+    "object_centric_hypothesis": {
+      "generality_score": 0.3766,
+      "zero_shot_generality_score": 0.3766,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.6932,
+        "multi_agent": 0.9224,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.6438
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.3083,
+      "zero_shot_wilson_95_ci": [
+        0.2327,
+        0.3958
+      ],
+      "total_deaths": 23,
+      "exploration_deaths": 23,
+      "same_layout_replay_generality_score": 0.0,
+      "lifelong_generality_score": 0.0,
+      "lifelong_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.0
+      },
+      "family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.6932,
+        "multi_agent": 0.9224,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.6438
+      },
+      "solve_rate": 0.0,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": null,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0,
+        "transfer_wilson_95_ci": [
+          0.0,
+          0.0326
+        ]
+      }
+    },
+    "oracle": {
+      "generality_score": 0.9139,
+      "zero_shot_generality_score": 0.9139,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.9468,
+        "stochastic_dynamics": 0.8861,
+        "multi_agent": 0.9473,
+        "long_horizon": 0.9301,
+        "continuous_control": 0.8046,
+        "language_goals": 0.9684
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.9833,
+      "zero_shot_wilson_95_ci": [
+        0.9413,
+        0.9954
+      ],
+      "total_deaths": 2,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.9221,
+      "lifelong_generality_score": 0.9221,
+      "lifelong_family_scores": {
+        "partial_observability": 0.9464,
+        "stochastic_dynamics": 0.925,
+        "multi_agent": 0.9375,
+        "long_horizon": 0.9364,
+        "continuous_control": 0.8125,
+        "language_goals": 0.975
+      },
+      "family_scores": {
+        "partial_observability": 0.9468,
+        "stochastic_dynamics": 0.8861,
+        "multi_agent": 0.9473,
+        "long_horizon": 0.9301,
+        "continuous_control": 0.8046,
+        "language_goals": 0.9684
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    },
+    "no_grounding": {
+      "generality_score": 0.1983,
+      "zero_shot_generality_score": 0.1983,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.3036,
+        "stochastic_dynamics": 0.3958,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.4906
+      },
+      "zero_shot_n_trials": 120,
+      "zero_shot_solve_rate": 0.0833,
+      "zero_shot_wilson_95_ci": [
+        0.0459,
+        0.1466
+      ],
+      "total_deaths": 34,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.1604,
+      "lifelong_generality_score": 0.1604,
+      "lifelong_family_scores": {
+        "partial_observability": 0.0,
+        "stochastic_dynamics": 0.0,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.9625
+      },
+      "family_scores": {
+        "partial_observability": 0.3036,
+        "stochastic_dynamics": 0.3958,
+        "multi_agent": 0.0,
+        "long_horizon": 0.0,
+        "continuous_control": 0.0,
+        "language_goals": 0.4906
+      },
+      "solve_rate": 0.1667,
+      "lifelong_curve": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "mean_steps_to_stable_policy": 2.0,
+      "cross_seed_transfer": {
+        "transfer_solve_rate": 0.0702,
+        "transfer_wilson_95_ci": [
+          0.036,
+          0.1324
+        ]
+      }
+    },
+    "demonstration": {
+      "generality_score": 0.8945,
+      "zero_shot_generality_score": 0.8945,
+      "zero_shot_family_scores": {
+        "partial_observability": 0.9179,
+        "stochastic_dynamics": 0.8958,
+        "multi_agent": 0.8917,
+        "long_horizon": 0.9114,
+        "continuous_control": 0.8,
+        "language_goals": 0.95
+      },
+      "zero_shot_n_trials": 6,
+      "zero_shot_solve_rate": 1.0,
+      "zero_shot_wilson_95_ci": [
+        0.6097,
+        1.0
+      ],
+      "total_deaths": 0,
+      "exploration_deaths": 0,
+      "same_layout_replay_generality_score": 0.9083,
+      "lifelong_generality_score": 0.9083,
+      "lifelong_family_scores": {
+        "partial_observability": 0.9393,
+        "stochastic_dynamics": 0.9208,
+        "multi_agent": 0.8917,
+        "long_horizon": 0.9227,
+        "continuous_control": 0.8125,
+        "language_goals": 0.9625
+      },
+      "family_scores": {
+        "partial_observability": 0.9179,
+        "stochastic_dynamics": 0.8958,
+        "multi_agent": 0.8917,
+        "long_horizon": 0.9114,
+        "continuous_control": 0.8,
+        "language_goals": 0.95
+      },
+      "solve_rate": 1.0,
+      "lifelong_curve": [
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "mean_steps_to_stable_policy": 0.0,
+      "cross_seed_transfer": {}
+    }
+  },
+  "env_hash": "aec58d7269d2cd6d",
+  "zero_shot": {
+    "generality_score": 0.8253,
+    "family_scores": {
+      "partial_observability": 0.9118,
+      "stochastic_dynamics": 0.8343,
+      "multi_agent": 0.8777,
+      "long_horizon": 0.6134,
+      "continuous_control": 0.7742,
+      "language_goals": 0.9403
+    },
+    "family_solve_rates": {
+      "partial_observability": 1.0,
+      "stochastic_dynamics": 0.9,
+      "multi_agent": 1.0,
+      "long_horizon": 0.45,
+      "continuous_control": 1.0,
+      "language_goals": 1.0
+    },
+    "family_wilson_95_ci": {
+      "partial_observability": [
+        0.8389,
+        1.0
+      ],
+      "stochastic_dynamics": [
+        0.699,
+        0.9721
+      ],
+      "multi_agent": [
+        0.8389,
+        1.0
+      ],
+      "long_horizon": [
+        0.2582,
+        0.6579
+      ],
+      "continuous_control": [
+        0.8389,
+        1.0
+      ],
+      "language_goals": [
+        0.8389,
+        1.0
+      ]
+    },
+    "n_trials": 120,
+    "n_solved": 107,
+    "solve_rate": 0.8917,
+    "wilson_95_ci": [
+      0.8234,
+      0.9356
+    ],
+    "total_deaths": 13,
+    "death_rate": 0.1083,
+    "exploration_deaths": 0,
+    "exploration_death_rate": 0.0
+  },
+  "same_layout_replay": {
+    "generality_score": 0.9117,
+    "family_scores": {
+      "partial_observability": 0.9393,
+      "stochastic_dynamics": 0.9208,
+      "multi_agent": 0.9,
+      "long_horizon": 0.9227,
+      "continuous_control": 0.8125,
+      "language_goals": 0.975
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.0
+  },
+  "lifelong": {
+    "generality_score": 0.9117,
+    "family_scores": {
+      "partial_observability": 0.9393,
+      "stochastic_dynamics": 0.9208,
+      "multi_agent": 0.9,
+      "long_horizon": 0.9227,
+      "continuous_control": 0.8125,
+      "language_goals": 0.975
+    },
+    "solve_rate": 1.0,
+    "mean_steps_to_stable_policy": 0.0
+  },
+  "one_shot_imitation": {
+    "generality_score": 0.8945,
+    "family_scores": {
+      "partial_observability": 0.9179,
+      "stochastic_dynamics": 0.8958,
+      "multi_agent": 0.8917,
+      "long_horizon": 0.9114,
+      "continuous_control": 0.8,
+      "language_goals": 0.95
+    },
+    "solve_rate": 1.0
+  },
+  "cross_seed_transfer": {
+    "n_episodes": 120,
+    "n_transfer_episodes": 114,
+    "solve_rate": 0.9917,
+    "solve_rate_wilson_95_ci": [
+      0.9543,
+      0.9985
+    ],
+    "transfer_solve_rate": 0.9912,
+    "transfer_wilson_95_ci": [
+      0.952,
+      0.9984
+    ],
+    "family_solve_rates": {
+      "partial_observability": 1.0,
+      "stochastic_dynamics": 0.9474,
+      "multi_agent": 1.0,
+      "long_horizon": 1.0,
+      "continuous_control": 1.0,
+      "language_goals": 1.0
+    },
+    "family_wilson_95_ci": {
+      "partial_observability": [
+        0.8318,
+        1.0
+      ],
+      "stochastic_dynamics": [
+        0.7536,
+        0.9906
+      ],
+      "multi_agent": [
+        0.8318,
+        1.0
+      ],
+      "long_horizon": [
+        0.8318,
+        1.0
+      ],
+      "continuous_control": [
+        0.8318,
+        1.0
+      ],
+      "language_goals": [
+        0.8318,
+        1.0
+      ]
+    },
+    "total_deaths": 1,
+    "exploration_deaths": 0,
+    "skills_consolidated": 596
+  }
+}

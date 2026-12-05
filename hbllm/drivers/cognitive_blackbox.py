@@ -25,9 +25,6 @@ import logging
 import math
 import uuid
 from collections import defaultdict
-from collections.abc import Callable
-from dataclasses import asdict, dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +47,6 @@ from hbllm.drivers.spatial_planner import (
 from hbllm.hcir.graph import (
     ActionNode,
     GoalNode,
-    WorldVariableNode,
 )
 from hbllm.hcir.learning_loop import LearningLoopEngine
 from hbllm.hcir.receipt import ExecutionReceipt
@@ -62,7 +58,6 @@ from hbllm.hcir.subgoal_decomposer import (
     HCIRSkill,
     HierarchicalGoalDecomposer,
 )
-from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.active_inference import ActiveInferenceEngine
 from hbllm.hcir.world.affordance_discovery import (
@@ -75,505 +70,43 @@ from hbllm.hcir.world.causal_discovery import (
     WorldCausalGraph,
 )
 from hbllm.hcir.world.motor_calibration import (
-    ActionDynamicsModel,
     StateMutationModel,
 )
 
 logger = logging.getLogger(__name__)
 
 
-# ── Perception Lifter Protocol ────────────────────────────────────────────
-# A lifter converts raw perception data (from driver.get_perception_data())
-# into internal HCIR types (SpatialEntity, barriers). This is the boundary
-# where domain-specific interpretation happens. Lifters are registered
-# per source type and called ONLY inside the blackbox — never by drivers.
+from hbllm.drivers.blackbox_actions import BlackboxActionMixin as BlackboxActionMixin
+from hbllm.drivers.blackbox_lifters import (
+    PerceptionLifterFn as PerceptionLifterFn,
+)
+from hbllm.drivers.blackbox_lifters import (
+    default_grid_2d_lifter as default_grid_2d_lifter,
+)
+from hbllm.drivers.blackbox_persistence import (
+    BlackboxPersistenceMixin as BlackboxPersistenceMixin,
+)
+from hbllm.drivers.blackbox_state import (
+    AgentPhase as AgentPhase,
+)
+from hbllm.drivers.blackbox_state import (
+    AgentState as AgentState,
+)
+from hbllm.drivers.blackbox_state import (
+    CarryingState as CarryingState,
+)
 
-PerceptionLifterFn = Callable[
-    [dict[str, Any], "AgentState"],
-    tuple[list[SpatialEntity], set[tuple[int, int]]],
+__all__ = [
+    "AgentPhase",
+    "AgentState",
+    "CarryingState",
+    "CognitiveBlackbox",
+    "PerceptionLifterFn",
+    "default_grid_2d_lifter",
 ]
 
 
-def default_grid_2d_lifter(
-    perception_data: dict[str, Any],
-    state: AgentState,
-) -> tuple[list[SpatialEntity], set[tuple[int, int]]]:
-    """Domain-agnostic perception lifter for 2D grid modalities.
-
-    Extracts spatial entities and barriers using empirical feature memory:
-    - Segments connected components of non-background cells.
-    - Estimates background feature from perimeter distribution.
-    - Identifies avatar from state.avatar_feature or perception data.
-    - Dynamically maps entity roles:
-        * Feature in learned_target_features -> EntityRole.GOAL
-        * Feature in learned_obstacle_features -> barriers
-        * Unknown features -> EntityRole.UNKNOWN
-    """
-    grid = perception_data.get("grid")
-    if grid is None:
-        return [], set()
-    if not isinstance(grid, np.ndarray):
-        grid = np.array(grid)
-    if grid.ndim != 2:
-        return [], set()
-
-    H, W = grid.shape
-
-    # Update avatar feature if provided in perception data
-    if perception_data.get("avatar_feature") is not None:
-        state.avatar_feature = perception_data.get("avatar_feature")
-    elif perception_data.get("avatar_color") is not None:
-        state.avatar_feature = perception_data.get("avatar_color")
-
-    # Estimate background feature from perimeter mode
-    perimeter = np.concatenate([grid[0, :], grid[-1, :], grid[:, 0], grid[:, -1]])
-    vals, counts = np.unique(perimeter, return_counts=True)
-    if state.avatar_feature is not None and len(vals) > 1:
-        other_idx = [i for i, v in enumerate(vals) if v != state.avatar_feature]
-        bg_val = (
-            int(vals[other_idx[np.argmax(counts[other_idx])]])
-            if other_idx
-            else int(vals[np.argmax(counts)])
-        )
-    else:
-        bg_val = int(vals[np.argmax(counts)]) if len(vals) > 0 else 0
-
-    barriers: set[tuple[int, int]] = set()
-    for r in range(H):
-        for c in range(W):
-            if int(grid[r, c]) in state.learned_obstacle_features:
-                barriers.add((r, c))
-
-    visited = np.zeros((H, W), dtype=bool)
-    entities: list[SpatialEntity] = []
-
-    # 1. Lift Avatar Entity if known
-    if state.avatar_feature is not None:
-        avatar_pts = np.argwhere(grid == state.avatar_feature)
-        if len(avatar_pts) > 0:
-            for ar, ac in avatar_pts:
-                visited[ar, ac] = True
-            min_r, min_c = avatar_pts.min(axis=0)
-            max_r, max_c = avatar_pts.max(axis=0)
-            cr, cc = avatar_pts.mean(axis=0)
-            avatar_ent = SpatialEntity(
-                id="agent",
-                role=EntityRole.AGENT,
-                centroid=(float(cr), float(cc)),
-                grid_pos=(int(round(cr)), int(round(cc))),
-                area=len(avatar_pts),
-                bounding_box=(int(min_r), int(max_r), int(min_c), int(max_c)),
-                feature_id=state.avatar_feature,
-                properties={
-                    "cells": [tuple(p) for p in avatar_pts],
-                    "feature": state.avatar_feature,
-                },
-            )
-            entities.append(avatar_ent)
-
-    # 2. Lift Other Connected Components
-    foreground_features = {
-        int(grid[r, c])
-        for r in range(H)
-        for c in range(W)
-        if int(grid[r, c]) != bg_val and int(grid[r, c]) not in state.learned_obstacle_features
-    }
-    grid_has_learned_targets = bool(foreground_features & state.learned_target_features)
-
-    for r in range(H):
-        for c in range(W):
-            if visited[r, c]:
-                continue
-            val = int(grid[r, c])
-            if val == bg_val:
-                visited[r, c] = True
-                continue
-            if val in state.learned_obstacle_features:
-                visited[r, c] = True
-                continue
-
-            # Connected component flood fill
-            cells: list[tuple[int, int]] = []
-            queue = [(r, c)]
-            visited[r, c] = True
-            while queue:
-                cr, cc = queue.pop()
-                cells.append((cr, cc))
-                for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
-                    if 0 <= nr < H and 0 <= nc < W and not visited[nr, nc]:
-                        if int(grid[nr, nc]) == val:
-                            visited[nr, nc] = True
-                            queue.append((nr, nc))
-
-            min_r = min(p[0] for p in cells)
-            max_r = max(p[0] for p in cells)
-            min_c = min(p[1] for p in cells)
-            max_c = max(p[1] for p in cells)
-
-            # Check if this component is an outer border frame or massive wall partition
-            is_outer_frame = (
-                (min_r <= 1 and max_r >= H - 2 and min_c <= 1 and max_c >= W - 2)
-                or (max_r - min_r >= H - 2 and max_c - min_c >= W - 2)
-                or (len(cells) > H * W * 0.35)
-            )
-            if is_outer_frame:
-                barriers.update(cells)
-                continue
-
-            centroid = (
-                sum(p[0] for p in cells) / len(cells),
-                sum(p[1] for p in cells) / len(cells),
-            )
-            grid_pos = (int(round(centroid[0])), int(round(centroid[1])))
-
-            if val in state.learned_target_features:
-                role = EntityRole.GOAL
-                ent_id = f"goal_{val}_{len(entities)}"
-            elif (not grid_has_learned_targets) and (1 <= len(cells) <= max(64, int(H * W * 0.08))):
-                # Gestalt Visual Saliency: isolated, rare foreground cluster hypothesized as candidate goal
-                role = EntityRole.GOAL
-                ent_id = f"cand_goal_{val}_{len(entities)}"
-            else:
-                role = EntityRole.UNKNOWN
-                ent_id = f"entity_{val}_{len(entities)}"
-
-            saliency = 1.0 / math.log2(2 + len(cells))
-            ent = SpatialEntity(
-                id=ent_id,
-                role=role,
-                centroid=centroid,
-                grid_pos=grid_pos,
-                area=len(cells),
-                bounding_box=(min_r, max_r, min_c, max_c),
-                feature_id=val,
-                properties={"cells": cells, "feature": val, "saliency": saliency},
-            )
-            sig_key = ent.get_signature_key()
-            if sig_key in state.learned_affordance_rules:
-                ent.role = state.learned_affordance_rules[sig_key].role
-            elif sig_key in state.learned_obstacle_signatures:
-                barriers.update(cells)
-                continue
-            elif sig_key in state.learned_cargo_signatures:
-                ent.role = EntityRole.MANIPULABLE
-            elif sig_key in state.learned_target_signatures:
-                ent.role = EntityRole.GOAL
-
-            entities.append(ent)
-
-    return entities, barriers
-
-
-class AgentPhase(StrEnum):
-    """Lifecycle phases of the cognitive agent."""
-
-    EPISTEMIC_LEARNING = "epistemic_learning"  # Exploring to learn world rules
-    EXPLOITATION = "exploitation"  # Executing learned plan
-    SOFT_RESTART_PENDING = "soft_restart_pending"  # Waiting to restart with accumulated knowledge
-    COMPLETED = "completed"
-
-
-@dataclass
-class CarryingState:
-    """State of the agent's carried payload."""
-
-    holding: bool = False
-    offset: tuple[float, float] = (0.0, 0.0)
-    entity_id: str | None = None
-
-
-class AgentState:
-    """All mutable cognitive agent state, owned by the blackbox (not plugins).
-
-    Domain-agnostic perceptual state, empirical action models, and exploration frontiers:
-    - learned_obstacle_features: Set of perceptual features recognized as impassable.
-    - learned_target_features: Set of perceptual features recognized as goals or items.
-    - learned_traversable_features: Set of perceptual features recognized as open pathways.
-    - avatar_feature: Perceptual feature identifying the controllable agent entity.
-    - action_models: Empirical dynamics models f(action) -> (delta_r, delta_c, confidence).
-    - step_size: Inferred lattice stride or movement quantization.
-    - explored_entity_positions: Historical coordinates of explored entities and waypoints.
-    - explored_entity_ids: IDs of evaluated entities.
-    """
-
-    def __init__(
-        self,
-        phase: AgentPhase = AgentPhase.EPISTEMIC_LEARNING,
-        carrying: CarryingState | None = None,
-        delivered_positions: set[tuple[int, int]] | None = None,
-        learned_obstacle_features: set[Any] | None = None,
-        learned_target_features: set[Any] | None = None,
-        learned_traversable_features: set[Any] | None = None,
-        current_plan: list[SequencePlanStep] | None = None,
-        step_count: int = 0,
-        total_reward: float = 0.0,
-        action_models: dict[int, Any] | None = None,
-        avatar_feature: Any | None = None,
-        step_size: int = 1,
-        explored_entity_positions: set[tuple[int, int]] | None = None,
-        explored_entity_ids: set[str] | None = None,
-        last_action_id: int | None = None,
-        last_action_blocked: bool = False,
-        domain_instructions: dict[str, Any] | None = None,
-        state_mutations: list[StateMutationModel] | None = None,
-        active_condition: str | None = None,
-        quiescent_click_targets: set[tuple[int, int]] | None = None,
-        effective_features: set[Any] | None = None,
-        completed_control_targets: set[tuple[int, int]] | None = None,
-        click_target_usage: dict[tuple[int, int], int] | None = None,
-        entity_usage: dict[str, int] | None = None,
-        last_click_target: tuple[int, int, Any, str] | None = None,
-        last_action_parameters: dict[str, Any] | None = None,
-        conditionally_locked_goals: set[tuple[int, int]] | None = None,
-        consecutive_blocked_moves: int = 0,
-        controllable_switch_usage: int = 0,
-        consecutive_movement_steps: int = 0,
-        learned_skills: dict[str, HCIRSkill] | None = None,
-        active_skill_queue: list[DriverAction] | None = None,
-        active_skill_name: str | None = None,
-        active_skill_hypothesis_id: str | None = None,
-        active_skill_step: int = 0,
-        skill_quiescence_count: int = 0,
-        failed_skill_hypotheses: set[str] | None = None,
-        epistemic_probe_count: int = 0,
-        last_level_observed: int = 0,
-        current_level: int = 0,
-        failed_trajectories: list[list[int]] | None = None,
-        recent_action_history: list[int] | None = None,
-        recent_action_data_history: list[dict[str, Any] | None] | None = None,
-        milestone_start_pos: tuple[int, int] | None = None,
-        last_attempt_won: bool = False,
-        learned_target_signatures: set[str] | None = None,
-        learned_obstacle_signatures: set[str] | None = None,
-        learned_cargo_signatures: set[str] | None = None,
-        learned_affordance_rules: dict[str, ObjectAffordanceRule] | None = None,
-        skill_registry: list[BaseHierarchicalSkill] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self.phase = phase
-        self.carrying = carrying if carrying is not None else CarryingState()
-        self.delivered_positions = set(delivered_positions or [])
-        self.learned_obstacle_features = set(learned_obstacle_features or [])
-        self.learned_target_features = set(learned_target_features or [])
-        self.learned_traversable_features = set(learned_traversable_features or [])
-        self.current_plan = list(current_plan or [])
-        self.step_count = step_count
-        self.total_reward = total_reward
-        self.action_models = dict(action_models or {})
-        self.avatar_feature = avatar_feature
-        self.step_size = max(1, step_size)
-        self.explored_entity_positions = set(explored_entity_positions or [])
-        self.explored_entity_ids = set(explored_entity_ids or [])
-        self.last_action_id = last_action_id
-        self.last_action_blocked = last_action_blocked
-        self.domain_instructions = dict(domain_instructions or {})
-        self.state_mutations: list[StateMutationModel] = list(state_mutations or [])
-        self.active_condition = active_condition
-        self.quiescent_click_targets: set[tuple[int, int]] = set(quiescent_click_targets or [])
-        self.effective_features: set[Any] = set(effective_features or [])
-        self.completed_control_targets: set[tuple[int, int]] = set(completed_control_targets or [])
-        self.click_target_usage: dict[tuple[int, int], int] = dict(click_target_usage or {})
-        self.entity_usage: dict[str, int] = dict(entity_usage or {})
-        self.last_click_target = last_click_target
-        self.last_action_parameters = last_action_parameters
-        self.conditionally_locked_goals: set[tuple[int, int]] = set(
-            conditionally_locked_goals or []
-        )
-        self.consecutive_blocked_moves = consecutive_blocked_moves
-        self.controllable_switch_usage = controllable_switch_usage
-        self.consecutive_movement_steps = consecutive_movement_steps
-        self.learned_skills: dict[str, HCIRSkill] = dict(learned_skills or {})
-        self.active_skill_queue: list[DriverAction] = list(active_skill_queue or [])
-        self.active_skill_name: str | None = active_skill_name
-        self.active_skill_hypothesis_id: str | None = active_skill_hypothesis_id
-        self.active_skill_step: int = active_skill_step
-        self.skill_quiescence_count: int = skill_quiescence_count
-        self.failed_skill_hypotheses: set[str] = set(failed_skill_hypotheses or [])
-        self.epistemic_probe_count: int = epistemic_probe_count
-
-        # Solver stagnation detection — tracks when an active skill stops making progress
-        self.solver_stagnation_counter: int = 0
-        self.solver_last_grid_hash: int = 0
-        self.solver_switch_count: int = 0
-        self.solver_max_stagnation: int = 8  # steps without grid change before abandoning skill
-        self.last_level_observed: int = last_level_observed
-        self.current_level: int = current_level
-        self.failed_trajectories: list[list[int]] = list(failed_trajectories or [])
-        self.recent_action_history: list[int] = list(recent_action_history or [])
-        self.recent_action_data_history: list[dict[str, Any] | None] = list(
-            recent_action_data_history or []
-        )
-        self.milestone_start_pos = milestone_start_pos
-        self.last_attempt_won = last_attempt_won
-        self.learned_target_signatures: set[str] = set(learned_target_signatures or [])
-        self.learned_obstacle_signatures: set[str] = set(learned_obstacle_signatures or [])
-        self.learned_cargo_signatures: set[str] = set(learned_cargo_signatures or [])
-        self.learned_affordance_rules: dict[str, ObjectAffordanceRule] = dict(
-            learned_affordance_rules or {}
-        )
-        self.skill_registry: list[BaseHierarchicalSkill] = list(skill_registry or [])
-
-    def get_active_condition(self) -> str:
-        """Derive the active environmental/motor condition string."""
-        if self.active_condition:
-            return self.active_condition
-        if self.carrying and self.carrying.holding:
-            return "carrying"
-        return "default"
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize AgentState to a JSON-compatible dictionary."""
-        models_dict = {}
-        for a, m in self.action_models.items():
-            if hasattr(m, "to_dict"):
-                models_dict[str(a)] = m.to_dict()
-            else:
-                models_dict[str(a)] = {
-                    "action_id": getattr(m, "action_id", int(a)),
-                    "delta_r": getattr(m, "delta_r", 0),
-                    "delta_c": getattr(m, "delta_c", 0),
-                    "confidence": getattr(m, "confidence", 0.5),
-                    "probes_tested": getattr(m, "probes_tested", 1),
-                }
-        return {
-            "phase": self.phase.value if hasattr(self.phase, "value") else str(self.phase),
-            "step_count": self.step_count,
-            "total_reward": self.total_reward,
-            "avatar_feature": self.avatar_feature,
-            "step_size": self.step_size,
-            "learned_obstacle_features": list(self.learned_obstacle_features),
-            "learned_target_features": list(self.learned_target_features),
-            "learned_traversable_features": list(self.learned_traversable_features),
-            "explored_entity_positions": [list(p) for p in self.explored_entity_positions],
-            "explored_entity_ids": list(self.explored_entity_ids),
-            "delivered_positions": [list(p) for p in self.delivered_positions],
-            "action_models": models_dict,
-            "last_action_id": self.last_action_id,
-            "last_action_blocked": self.last_action_blocked,
-            "domain_instructions": dict(self.domain_instructions),
-            "state_mutations": [m.to_dict() for m in self.state_mutations],
-            "active_condition": self.active_condition,
-            "quiescent_click_targets": [list(p) for p in self.quiescent_click_targets],
-            "effective_features": list(self.effective_features),
-            "completed_control_targets": [list(p) for p in self.completed_control_targets],
-            "click_target_usage": {
-                f"{r}_{c}": count for (r, c), count in self.click_target_usage.items()
-            },
-            "entity_usage": dict(self.entity_usage),
-            "last_action_parameters": self.last_action_parameters,
-            "conditionally_locked_goals": [list(p) for p in self.conditionally_locked_goals],
-            "consecutive_blocked_moves": self.consecutive_blocked_moves,
-            "controllable_switch_usage": self.controllable_switch_usage,
-            "consecutive_movement_steps": self.consecutive_movement_steps,
-            "failed_trajectories": [list(t) for t in self.failed_trajectories],
-            "learned_target_signatures": list(self.learned_target_signatures),
-            "learned_obstacle_signatures": list(self.learned_obstacle_signatures),
-            "learned_cargo_signatures": list(self.learned_cargo_signatures),
-            "learned_affordance_rules": {
-                k: v.to_dict() if hasattr(v, "to_dict") else asdict(v)
-                for k, v in self.learned_affordance_rules.items()
-            },
-            "learned_skills": {
-                k: v.to_dict() if hasattr(v, "to_dict") else asdict(v)
-                for k, v in self.learned_skills.items()
-            },
-            "failed_skill_hypotheses": list(self.failed_skill_hypotheses),
-            "epistemic_probe_count": self.epistemic_probe_count,
-            "last_level_observed": self.last_level_observed,
-            "current_level": self.current_level,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> AgentState:
-        """Hydrate AgentState from a serialized dictionary."""
-        action_models = {}
-        for a_str, md in data.get("action_models", {}).items():
-            try:
-                a_id = int(a_str)
-                action_models[a_id] = ActionDynamicsModel.from_dict(md)
-            except Exception:
-                continue
-
-        mutations = [
-            StateMutationModel.from_dict(mut_data)
-            for mut_data in data.get("state_mutations", [])
-            if isinstance(mut_data, dict)
-        ]
-
-        skills: dict[str, HCIRSkill] = {}
-        for sk_id, sk_data in data.get("learned_skills", {}).items():
-            if isinstance(sk_data, dict):
-                skills[sk_id] = (
-                    HCIRSkill.from_dict(sk_data)
-                    if hasattr(HCIRSkill, "from_dict")
-                    else HCIRSkill(**sk_data)
-                )
-
-        aff_rules: dict[str, ObjectAffordanceRule] = {}
-        for r_k, r_v in data.get("learned_affordance_rules", {}).items():
-            if isinstance(r_v, dict):
-                aff_rules[r_k] = ObjectAffordanceRule.from_dict(r_v)
-
-        phase_val = data.get("phase", AgentPhase.EPISTEMIC_LEARNING)
-        try:
-            phase = AgentPhase(phase_val)
-        except Exception:
-            phase = AgentPhase.EPISTEMIC_LEARNING
-
-        click_usage: dict[tuple[int, int], int] = {}
-        for k, v in data.get("click_target_usage", {}).items():
-            try:
-                parts = k.split("_")
-                click_usage[(int(parts[0]), int(parts[1]))] = int(v)
-            except Exception:
-                continue
-
-        return cls(
-            phase=phase,
-            step_count=data.get("step_count", 0),
-            total_reward=float(data.get("total_reward", 0.0)),
-            avatar_feature=data.get("avatar_feature"),
-            step_size=int(data.get("step_size", 1)),
-            learned_obstacle_features=set(data.get("learned_obstacle_features", [])),
-            learned_target_features=set(data.get("learned_target_features", [])),
-            learned_traversable_features=set(data.get("learned_traversable_features", [])),
-            explored_entity_positions={tuple(p) for p in data.get("explored_entity_positions", [])},
-            explored_entity_ids=set(data.get("explored_entity_ids", [])),
-            delivered_positions={tuple(p) for p in data.get("delivered_positions", [])},
-            action_models=action_models,
-            last_action_id=data.get("last_action_id"),
-            last_action_blocked=bool(data.get("last_action_blocked", False)),
-            domain_instructions=data.get("domain_instructions", {}),
-            state_mutations=mutations,
-            active_condition=data.get("active_condition"),
-            quiescent_click_targets={tuple(p) for p in data.get("quiescent_click_targets", [])},
-            effective_features=set(data.get("effective_features", [])),
-            completed_control_targets={tuple(p) for p in data.get("completed_control_targets", [])},
-            click_target_usage=click_usage,
-            entity_usage=dict(data.get("entity_usage", {})),
-            last_action_parameters=data.get("last_action_parameters"),
-            conditionally_locked_goals={
-                tuple(p) for p in data.get("conditionally_locked_goals", []) if len(p) >= 2
-            },
-            consecutive_blocked_moves=int(data.get("consecutive_blocked_moves", 0)),
-            controllable_switch_usage=int(data.get("controllable_switch_usage", 0)),
-            consecutive_movement_steps=int(data.get("consecutive_movement_steps", 0)),
-            learned_skills=skills,
-            learned_target_signatures=set(data.get("learned_target_signatures", [])),
-            learned_obstacle_signatures=set(data.get("learned_obstacle_signatures", [])),
-            learned_cargo_signatures=set(data.get("learned_cargo_signatures", [])),
-            learned_affordance_rules=aff_rules,
-            failed_trajectories=[
-                list(t) for t in data.get("failed_trajectories", []) if isinstance(t, list)
-            ],
-            failed_skill_hypotheses=set(data.get("failed_skill_hypotheses", [])),
-            epistemic_probe_count=int(data.get("epistemic_probe_count", 0)),
-            last_level_observed=int(data.get("last_level_observed", 0)),
-            current_level=int(data.get("current_level", 0)),
-        )
-
-
-class CognitiveBlackbox:
+class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
     """Self-contained cognitive engine. All state lives here, not in plugins.
 
     Drivers provide raw observations. The blackbox does ALL interpretation,
@@ -649,6 +182,31 @@ class CognitiveBlackbox:
             default_sys = self.get_cognitive_system("default")
             self.workspace = default_sys.workspace
         self.learning_loop = LearningLoopEngine(self.workspace)
+
+    @staticmethod
+    def _is_interaction_action(action: DriverAction, state: AgentState) -> bool:
+        """Infer whether an action is an interaction/toggle from intent, instructions, or dynamics."""
+        if action.semantic_intent == SpatialActionIntent.INTERACT:
+            return True
+        explicit = state.domain_instructions.get("interaction_actions")
+        if explicit and action.action_id in explicit:
+            return True
+        if action.parameters:
+            return True
+        model = state.action_models.get(action.action_id)
+        if model is not None and getattr(model, "probes_tested", 0) > 0:
+            return int(getattr(model, "delta_r", 0)) == 0 and int(getattr(model, "delta_c", 0)) == 0
+        return False
+
+    @classmethod
+    def _is_movement_action(cls, action: DriverAction, state: AgentState) -> bool:
+        """Infer whether an action produces spatial displacement from calibrated models or intent."""
+        model = state.action_models.get(action.action_id)
+        if model is not None and getattr(model, "probes_tested", 0) > 0:
+            return int(getattr(model, "delta_r", 0)) != 0 or int(getattr(model, "delta_c", 0)) != 0
+        if action.semantic_intent == SpatialActionIntent.NAVIGATE:
+            return True
+        return not cls._is_interaction_action(action, state)
 
     @property
     def epistemic_engine(self) -> AutonomousEpistemicEngine:
@@ -829,183 +387,6 @@ class CognitiveBlackbox:
             registered = list(self._source_skill_registries.get(source_id, []))
             self._source_states[source_id] = AgentState(skill_registry=registered)
         return self._source_states[source_id]
-
-    def record_state_mutation(
-        self,
-        mutation: StateMutationModel,
-        source_id: str = "default",
-    ) -> None:
-        """Record or reinforce a learned state mutation model."""
-        state = self.get_state(source_id)
-        for existing in state.state_mutations:
-            if (
-                existing.trigger_type == mutation.trigger_type
-                and existing.trigger_pos == mutation.trigger_pos
-                and existing.trigger_feature == mutation.trigger_feature
-                and existing.mutation_type == mutation.mutation_type
-            ):
-                existing.record_observation(mutation.posterior_value)
-                return
-        state.state_mutations.append(mutation)
-        logger.info(
-            "CognitiveBlackbox[%s]: Induced StateMutationModel(%s at pos=%s feat=%s: %s -> %s)",
-            source_id,
-            mutation.mutation_type,
-            mutation.trigger_pos,
-            mutation.trigger_feature,
-            mutation.prior_value,
-            mutation.posterior_value,
-        )
-
-        # Harvest procedural sub-skill from recent actions leading to this mutation
-        if state.recent_action_history:
-            sub_seq = list(state.recent_action_history[-8:])
-            sub_data = list(state.recent_action_data_history[-8:])
-            skill_id = f"mut_{mutation.mutation_type}_{mutation.trigger_feature}"
-            state.learned_skills[skill_id] = HCIRSkill(
-                skill_id=skill_id,
-                preconditions={
-                    "trigger_pos": mutation.trigger_pos,
-                    "trigger_feature": mutation.trigger_feature,
-                },
-                action_sequence=sub_seq,
-                action_data_sequence=sub_data,
-                expected_effect={
-                    "mutation_type": mutation.mutation_type,
-                    "posterior_value": mutation.posterior_value,
-                },
-                confidence=0.85,
-                times_executed=1,
-                times_succeeded=1,
-            )
-            logger.info(
-                "CognitiveBlackbox[%s]: Harvested procedural sub-skill '%s' (%d actions) producing %s -> %s",
-                source_id,
-                skill_id,
-                len(sub_seq),
-                mutation.prior_value,
-                mutation.posterior_value,
-            )
-
-    # ── Workspace Graph Synchronization ───────────────────────────────────
-
-    def sync_state_to_workspace(self, source_id: str = "default") -> None:
-        """Push current agent state into workspace graph variables.
-
-        This enables the spatial planner and subgoal decomposer to read
-        agent state from the workspace graph without parameter threading.
-        """
-        state = self.get_state(source_id)
-
-        # Carrying state
-        self._upsert_var(
-            "var_carrying_state",
-            {
-                "holding": state.carrying.holding,
-                "offset": list(state.carrying.offset),
-                "entity_id": state.carrying.entity_id,
-            },
-        )
-
-        # Delivered positions
-        self._upsert_var("var_delivered_positions", [list(p) for p in state.delivered_positions])
-
-        # Sync with epistemic engine symbolic world theory (single source of truth)
-        if source_id in self._epistemic_engines:
-            ee = self._epistemic_engines[source_id]
-            if hasattr(ee, "symbolic_theory"):
-                state.learned_target_features.update(ee.symbolic_theory.goal_features)
-                state.learned_obstacle_features.update(ee.symbolic_theory.lethal_features)
-                for tg in state.learned_target_features:
-                    ee.symbolic_theory.induce_goal(tg, evidence="blackbox_state")
-                for ob in state.learned_obstacle_features:
-                    ee.symbolic_theory.lethal_features.add(ob)
-
-        # Learned target features
-        if state.learned_target_features:
-            self._upsert_var("var_target_features", list(state.learned_target_features))
-            self._upsert_var("var_target_entity_features", list(state.learned_target_features))
-
-        # Learned obstacle features
-        if state.learned_obstacle_features:
-            self._upsert_var("var_obstacle_features", list(state.learned_obstacle_features))
-
-        # Learned traversable features
-        if state.learned_traversable_features:
-            self._upsert_var("var_traversable_features", list(state.learned_traversable_features))
-
-        # Learned compound signatures & affordance rules
-        if state.learned_target_signatures:
-            self._upsert_var("var_target_signatures", list(state.learned_target_signatures))
-        if state.learned_cargo_signatures:
-            self._upsert_var("var_cargo_signatures", list(state.learned_cargo_signatures))
-        if state.learned_obstacle_signatures:
-            self._upsert_var("var_obstacle_signatures", list(state.learned_obstacle_signatures))
-        if state.learned_affordance_rules:
-            self._upsert_var(
-                "var_affordance_rules",
-                {
-                    k: v.to_dict() if hasattr(v, "to_dict") else asdict(v)
-                    for k, v in state.learned_affordance_rules.items()
-                },
-            )
-
-        # Action capabilities (inferred dynamically from motor models / registered actions)
-        has_interactive = any(
-            (m.delta_r == 0 and m.delta_c == 0 and getattr(m, "probes_tested", 0) > 0)
-            for m in state.action_models.values()
-        )
-        self._upsert_var(
-            "var_action_capabilities",
-            {
-                "has_interaction": has_interactive,
-                "pickup_drop": has_interactive,
-            },
-        )
-
-        # Step size
-        self._upsert_var("var_step_size", state.step_size)
-
-        # Explored entity positions and IDs
-        if state.explored_entity_positions:
-            self._upsert_var(
-                "var_explored_entity_positions",
-                [list(p) for p in state.explored_entity_positions],
-            )
-        if state.explored_entity_ids:
-            self._upsert_var(
-                "var_explored_entity_ids",
-                list(state.explored_entity_ids),
-            )
-
-        # Learned state mutations
-        if state.state_mutations:
-            self._upsert_var(
-                "var_state_mutations",
-                [m.to_dict() for m in state.state_mutations],
-            )
-
-    def _upsert_var(self, name: str, value: Any) -> None:
-        """Upsert a WorldVariableNode into the workspace graph."""
-        from hbllm.hcir.types import Scope
-
-        eff_tenant = getattr(self.workspace, "tenant_id", None) or self.tenant_id or "default"
-        existing = self.workspace.graph.get_node(name)
-        if isinstance(existing, WorldVariableNode):
-            op = TransactionOperation(
-                op=TransactionOp.MODIFY_NODE, node_id=name, changes={"value": value}
-            )
-        else:
-            node = WorldVariableNode(
-                id=name,
-                variable_name=name,
-                value=value,
-                scope=Scope(tenant_id=eff_tenant),
-            )
-            op = TransactionOperation(
-                op=TransactionOp.UPSERT_NODE, node_id=name, node_data=node.model_dump()
-            )
-        self.workspace.commit_operations([op], author="cognitive_blackbox", tenant_id=eff_tenant)
 
     # ── Observation (Input) ───────────────────────────────────────────────
 
@@ -1358,11 +739,16 @@ class CognitiveBlackbox:
             if allow_skill_dispatch:
                 for skill in state.skill_registry:
                     try:
+                        interact_ids = frozenset(
+                            a.action_id
+                            for a in available_actions
+                            if self._is_interaction_action(a, state)
+                        )
                         if skill.can_handle(raw_grid, act_ids):
                             plan = skill.plan_as_driver_actions(
                                 raw_grid,
                                 current_level=getattr(state, "current_level", 0),
-                                interact_action_ids=frozenset({5, 6, 7}),
+                                interact_action_ids=interact_ids,
                             )
                             if plan:
                                 state.active_skill_queue = list(plan)
@@ -1409,13 +795,9 @@ class CognitiveBlackbox:
                 )
                 return state.active_skill_queue.pop(0)
 
-        # Check if environment is non-spatial or click-dominant:
-        has_movement = any(
-            isinstance(a.action_id, int) and a.action_id in (1, 2, 3, 4) for a in available_actions
-        )
-        has_click = any(
-            isinstance(a.action_id, int) and a.action_id == 6 for a in available_actions
-        )
+        # Check if environment is non-spatial or interaction-dominant:
+        has_movement = any(self._is_movement_action(a, state) for a in available_actions)
+        has_click = any(self._is_interaction_action(a, state) for a in available_actions)
         if not has_movement and has_click:
             return self._decide_abstract_transition_action(
                 available_actions, state, source_id=source_id, eg=eg
@@ -1424,15 +806,25 @@ class CognitiveBlackbox:
         if eg and eg.avatar:
             state.explored_entity_positions.add(eg.avatar.grid_pos)
 
-        # Multi-entity controllable switching check (Action 5):
-        # If the agent has hit consecutive obstacles, has no viable path to goal, and Action 5 is available:
-        has_action_5 = any(a.action_id == 5 for a in available_actions)
-        act5_action = next((a for a in available_actions if a.action_id == 5), None)
+        # Multi-entity controllable switching check via explicit or zero-displacement action:
+        explicit_switches = set(state.domain_instructions.get("switch_actions", ()))
+        switch_action = next(
+            (
+                a
+                for a in available_actions
+                if a.action_id in explicit_switches
+                or (
+                    not explicit_switches
+                    and self._is_interaction_action(a, state)
+                    and not a.parameters
+                )
+            ),
+            None,
+        )
         if (
-            has_action_5
-            and act5_action is not None
+            switch_action is not None
             and not state.carrying.holding
-            and state.last_action_id != 5
+            and state.last_action_id != switch_action.action_id
             and not state.current_plan
         ):
             if state.consecutive_blocked_moves >= 3 and state.controllable_switch_usage < 5:
@@ -1440,11 +832,12 @@ class CognitiveBlackbox:
                 state.consecutive_blocked_moves = 0
                 state.current_plan.clear()
                 logger.info(
-                    "CognitiveBlackbox[%s]: Cycling controllable entity focus via Action 5 (usage=%d).",
+                    "CognitiveBlackbox[%s]: Cycling controllable entity focus via action %s (usage=%d).",
                     source_id,
+                    switch_action.action_id,
                     state.controllable_switch_usage,
                 )
-                return act5_action
+                return switch_action
 
         # Sync state to workspace so planner can read it
         self.sync_state_to_workspace(source_id)
@@ -1471,7 +864,7 @@ class CognitiveBlackbox:
                 )
             )
         )
-        other_non_moves = [a for a in available_actions if a.action_id not in (1, 2, 3, 4, 5, 6)]
+        other_non_moves = [a for a in available_actions if self._is_interaction_action(a, state)]
         if (
             is_exploratory_plan
             and (has_click or bool(other_non_moves))
@@ -1543,7 +936,7 @@ class CognitiveBlackbox:
                         act_plan = self.spatial_planner.compute_safe_path(
                             start=eg.avatar.grid_pos,
                             goal=cand_act.grid_pos,
-                            barrier_cells=eg.barriers,
+                            blocked_nodes=eg.barriers,
                             grid_shape=eg.grid_shape,
                             step_size=eg.step_size,
                         )
@@ -1583,7 +976,7 @@ class CognitiveBlackbox:
                                 p = self.spatial_planner.compute_safe_path(
                                     start=eg.avatar.grid_pos,
                                     goal=t_pos,
-                                    barrier_cells=eg.barriers,
+                                    blocked_nodes=eg.barriers,
                                     grid_shape=eg.grid_shape,
                                     step_size=eg.step_size,
                                 )
@@ -1618,7 +1011,7 @@ class CognitiveBlackbox:
                         workspace=self.workspace,
                         primary_goal=goal_node,
                         avatar_pos=eg.avatar.grid_pos,
-                        barrier_cells=eg.barriers,
+                        blocked_nodes=eg.barriers,
                         grid_shape=eg.grid_shape,
                         step_size=eg.step_size,
                     )
@@ -1707,16 +1100,16 @@ class CognitiveBlackbox:
         or discrete switch/button state toggles) using novelty, information gain,
         and causal effectiveness while strictly penalizing quiescent and completed controls.
         """
-        click_action = None
-        for a in available_actions:
-            if (
-                getattr(a, "action_id", None) == 6
-                or getattr(a, "semantic_intent", None) == SpatialActionIntent.INTERACT
-            ):
-                click_action = a
-                break
+        click_action = next(
+            (a for a in available_actions if self._is_interaction_action(a, state)),
+            None,
+        )
         if click_action is None:
-            click_action = available_actions[0] if available_actions else DriverAction(action_id=6)
+            click_action = (
+                available_actions[0]
+                if available_actions
+                else DriverAction(action_id=0, semantic_intent=SpatialActionIntent.INTERACT)
+            )
 
         p_data = self._source_perception_data.get(source_id, {})
         grid = p_data.get("grid")
@@ -1902,7 +1295,7 @@ class CognitiveBlackbox:
                         try:
                             pred = CounterfactualPlanner.predict_outcome(
                                 grid,
-                                action_id=click_action.action_id or 6,
+                                action_id=click_action.action_id,
                                 action_data={"x": cc, "y": cr},
                             )
                             if isinstance(pred, np.ndarray) and pred.shape == grid.shape:
@@ -1910,8 +1303,8 @@ class CognitiveBlackbox:
                                 if novelty > best_cf_novelty:
                                     best_cf_novelty = novelty
                                     best_cf_idx = ci
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Counterfactual prediction skipped: %s", exc)
 
                     if best_cf_novelty > 0 and best_cf_idx != 0:
                         # Promote the counterfactually best candidate
@@ -1930,8 +1323,8 @@ class CognitiveBlackbox:
                             candidates[0][1],
                             best_cf_novelty,
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Counterfactual evaluation block skipped: %s", exc)
 
             best_r, best_c, best_col, best_eid, _ = candidates[0]
 
@@ -1943,7 +1336,7 @@ class CognitiveBlackbox:
         state.last_action_parameters = {"x": best_c, "y": best_r}
 
         return DriverAction(
-            action_id=click_action.action_id if click_action.action_id is not None else 6,
+            action_id=click_action.action_id,
             semantic_intent=SpatialActionIntent.INTERACT,
             parameters={"x": best_c, "y": best_r},
         )
@@ -2087,7 +1480,7 @@ class CognitiveBlackbox:
             frontiers = EpistemicFrontierDetector.detect_frontiers(
                 avatar_pos=eg.avatar.grid_pos,
                 unobserved_mask=unobserved_mask,
-                barrier_cells=eg.barriers,
+                blocked_nodes=eg.barriers,
                 grid_shape=grid_shape,
                 step_size=eg.step_size,
             )
@@ -2095,7 +1488,7 @@ class CognitiveBlackbox:
             if frontier_cell is None:
                 frontier_cell = self.spatial_planner._find_nearest_unexplored_frontier(
                     start=eg.avatar.grid_pos,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                     visited_cells=state.explored_entity_positions,
@@ -2104,7 +1497,7 @@ class CognitiveBlackbox:
                 safe_path = self.spatial_planner.compute_safe_path(
                     start=eg.avatar.grid_pos,
                     goal=frontier_cell,
-                    barrier_cells=eg.barriers,
+                    blocked_nodes=eg.barriers,
                     grid_shape=eg.grid_shape,
                     step_size=eg.step_size,
                 )
@@ -2164,15 +1557,13 @@ class CognitiveBlackbox:
                 else:
                     non_movement_actions.append(a)
 
-        # Check if click interaction is available
-        has_click = any(
-            isinstance(a.action_id, int) and a.action_id == 6 for a in available_actions
-        )
+        # Check if interaction action is available
+        has_click = any(self._is_interaction_action(a, state) for a in available_actions)
 
         # Prioritize: untested action probes first
         if untested:
             cand = untested[0]
-            if cand.action_id == 6:
+            if self._is_interaction_action(cand, state):
                 return self._decide_abstract_transition_action(
                     available_actions, state, source_id=source_id, eg=eg
                 )
@@ -2427,9 +1818,7 @@ class CognitiveBlackbox:
             state.consecutive_blocked_moves = 0
             state.controllable_switch_usage = 0
 
-        interaction_actions = set(state.domain_instructions.get("interaction_actions", [5, 6, 7]))
-        if action.semantic_intent == SpatialActionIntent.INTERACT or act_id in interaction_actions:
-            is_interaction = True
+        is_interaction = self._is_interaction_action(action, state)
 
         if act_id not in state.action_models:
             from hbllm.hcir.world.motor_calibration import ActionDynamicsModel
@@ -2623,11 +2012,14 @@ class CognitiveBlackbox:
                                 confidence=1.0,
                             )
                             break
-        elif act_id == 5 and not state.carrying.holding:
+        elif (
+            action.semantic_intent == SpatialActionIntent.INTERACT
+            or act_id in set(state.domain_instructions.get("switch_actions", ()))
+        ) and not state.carrying.holding:
             state.consecutive_blocked_moves = 0
 
         # 5. Wire Abstract Transition System (ATS) & Affordance Engine
-        if is_interaction or act_id == 6:
+        if is_interaction or bool(action.parameters):
             grid_changed = info.get("grid_changed", False)
             if grid_changed:
                 state.quiescent_click_targets.clear()
@@ -2793,7 +2185,7 @@ class CognitiveBlackbox:
 
             if state.recent_action_history:
                 macro_id = f"win_seq_len_{len(state.recent_action_history)}"
-                state.learned_skills[macro_id] = HCIRSkill(
+                win_skill = HCIRSkill(
                     skill_id=macro_id,
                     preconditions={"initial_pos": state.milestone_start_pos},
                     action_sequence=list(state.recent_action_history),
@@ -2803,6 +2195,8 @@ class CognitiveBlackbox:
                     times_executed=1,
                     times_succeeded=1,
                 )
+                state.learned_skills[macro_id] = win_skill
+                self._commit_skill_to_workspace(win_skill)
                 logger.info(
                     "CognitiveBlackbox[%s]: Harvested macro winning skill '%s' (%d actions, reward=%.1f)",
                     source_id,
@@ -3129,634 +2523,3 @@ class CognitiveBlackbox:
             )
 
     # ── Knowledge Graph Persistence ───────────────────────────────────────
-
-    def save_knowledge(
-        self,
-        path_or_dir: str | Path,
-        source_id: str = "default",
-        **metadata: Any,
-    ) -> Path:
-        """Persist learned knowledge graph and state for a domain/environment.
-
-        Uses core KnowledgeGraph.save_to_disk() to write the entity-relation
-        graph containing motor models, obstacle/target classifications,
-        and affordance invariants.
-
-        Args:
-            path_or_dir: Target file path (.json) or directory to save inside.
-            source_id: Environment/source identifier (e.g. 'cd82', 'arc_agi').
-
-        Returns:
-            The Path where knowledge was written.
-        """
-        p = Path(path_or_dir)
-        if p.is_dir() or p.suffix != ".json":
-            p.mkdir(parents=True, exist_ok=True)
-            target_path = p / f"{source_id}_knowledge_graph.json"
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            target_path = p
-
-        kg = self.get_knowledge_graph(source_id)
-        state = self.get_state(source_id)
-
-        # Fallback/sync from active source if source_id state is empty
-        if (
-            not state.action_models
-            and not state.learned_obstacle_features
-            and state.avatar_feature is None
-        ):
-            for fallback_id in ["default"]:
-                if fallback_id in self._source_states and fallback_id != source_id:
-                    fb_state = self._source_states[fallback_id]
-                    if (
-                        fb_state.action_models
-                        or fb_state.learned_obstacle_features
-                        or fb_state.avatar_feature is not None
-                    ):
-                        state = fb_state
-                        self._source_states[source_id] = fb_state
-                        break
-
-        # Project all current state features into KnowledgeGraph before saving
-        if state.avatar_feature is not None:
-            av_id = int(state.avatar_feature)
-            kg.add_entity(
-                label=f"feat_{av_id}",
-                entity_type="perceptual_feature",
-                attributes={"feature_id": av_id, "role": "avatar"},
-            )
-            kg.add_relation(
-                source_label=f"feat_{av_id}",
-                target_label="avatar",
-                relation_type="is_a",
-                weight=1.0,
-            )
-        for ob in state.learned_obstacle_features:
-            ob_id = int(ob)
-            if state.avatar_feature is not None and ob_id == int(state.avatar_feature):
-                continue
-            kg.add_entity(
-                label=f"feat_{ob_id}",
-                entity_type="perceptual_feature",
-                attributes={"feature_id": ob_id, "role": "obstacle"},
-            )
-            kg.add_relation(
-                source_label=f"feat_{ob_id}",
-                target_label="obstacle",
-                relation_type="is_a",
-                weight=1.0,
-            )
-        for tg in state.learned_target_features:
-            tg_id = int(tg)
-            if state.avatar_feature is not None and tg_id == int(state.avatar_feature):
-                continue
-            kg.add_entity(
-                label=f"feat_{tg_id}",
-                entity_type="perceptual_feature",
-                attributes={"feature_id": tg_id, "role": "target"},
-            )
-            kg.add_relation(
-                source_label=f"feat_{tg_id}",
-                target_label="target",
-                relation_type="is_a",
-                weight=1.0,
-            )
-        for tr in state.learned_traversable_features:
-            tr_id = int(tr)
-            kg.add_entity(
-                label=f"feat_{tr_id}",
-                entity_type="perceptual_feature",
-                attributes={"feature_id": tr_id, "role": "traversable"},
-            )
-            kg.add_relation(
-                source_label=f"feat_{tr_id}",
-                target_label="traversable",
-                relation_type="is_a",
-                weight=1.0,
-            )
-        for a_id, m in state.action_models.items():
-            conf = float(getattr(m, "confidence", 0.5))
-            dr = int(getattr(m, "delta_r", 0))
-            dc = int(getattr(m, "delta_c", 0))
-            if conf < 0.5 or abs(dr) > 10 or abs(dc) > 10:
-                continue
-            kg.add_entity(
-                label=f"action_{a_id}",
-                entity_type="motor_action",
-                attributes={
-                    "action_id": a_id,
-                    "delta_r": dr,
-                    "delta_c": dc,
-                    "confidence": conf,
-                    "probes_tested": getattr(m, "probes_tested", 1),
-                },
-            )
-            kg.add_relation(
-                source_label=f"env_{source_id}",
-                target_label=f"action_{a_id}",
-                relation_type="affords_action",
-                weight=getattr(m, "confidence", 0.5),
-                metadata={"delta_r": getattr(m, "delta_r", 0), "delta_c": getattr(m, "delta_c", 0)},
-            )
-
-        # Project abstract affordance rules into KnowledgeGraph
-        for sig_key, rule in state.learned_affordance_rules.items():
-            rule_dict = rule.to_dict() if hasattr(rule, "to_dict") else asdict(rule)
-            kg.add_entity(
-                label=f"affordance_{sig_key}",
-                entity_type="affordance_rule",
-                attributes=rule_dict,
-            )
-            kg.add_relation(
-                source_label=f"env_{source_id}",
-                target_label=f"affordance_{sig_key}",
-                relation_type="affords_rule",
-                weight=float(rule_dict.get("confidence", 0.9)),
-            )
-
-        if state.avatar_feature is not None:
-            state.learned_target_features.discard(state.avatar_feature)
-            state.learned_obstacle_features.discard(state.avatar_feature)
-
-        # Ensure environment entity reflects latest metadata without dumping transient state
-        kg.add_entity(
-            label=f"env_{source_id}",
-            entity_type="environment",
-            attributes={
-                "source_id": source_id,
-                "step_size": state.step_size,
-                "step_count": state.step_count,
-                "total_reward": state.total_reward,
-                "avatar_feature": state.avatar_feature,
-                **metadata,
-            },
-        )
-
-        kg.save_to_disk(target_path)
-        logger.info(
-            "Saved KnowledgeGraph for source '%s' to %s (%d entities, %d relations)",
-            source_id,
-            target_path,
-            kg.entity_count,
-            kg.relation_count,
-        )
-        return target_path
-
-    def load_knowledge(
-        self,
-        path_or_dir: str | Path,
-        source_id: str = "default",
-    ) -> bool:
-        """Load previously learned knowledge graph from disk into core blackbox.
-
-        Restores verified domain invariants:
-        - Calibrated action dynamics models (dr, dc, confidence)
-        - Discovered obstacle/hazard features
-        - Discovered target/goal features
-        - Discovered traversable floor features
-        - Inferred controllable avatar feature
-        - Lattice step size
-        - Abstract object affordance rules
-
-        Args:
-            path_or_dir: File path or directory containing saved knowledge graphs.
-            source_id: Environment/source identifier.
-
-        Returns:
-            True if knowledge was found and loaded successfully, False otherwise.
-        """
-        p = Path(path_or_dir)
-        if p.is_dir():
-            target_path = p / f"{source_id}_knowledge_graph.json"
-            if not target_path.exists():
-                alt_path = p / f"{source_id}_kg.json"
-                if alt_path.exists():
-                    target_path = alt_path
-                else:
-                    return False
-        else:
-            target_path = p
-            if not target_path.exists():
-                return False
-
-        try:
-            loaded_kg = KnowledgeGraph.load_from_disk(target_path)
-        except Exception as e:
-            logger.warning("Failed to load KnowledgeGraph from %s: %s", target_path, e)
-            return False
-
-        self._knowledge_graphs[source_id] = loaded_kg
-        state = self.get_state(source_id)
-
-        # Clear episode-specific transient caches so fresh layouts are not contaminated
-        state.explored_entity_positions.clear()
-        state.explored_entity_ids.clear()
-        state.delivered_positions.clear()
-        state.step_count = 0
-        state.total_reward = 0.0
-        state.current_plan.clear()
-        state.recent_action_history.clear()
-        state.recent_action_data_history.clear()
-        state.failed_trajectories.clear()
-        self.spatial_planner.reset(is_retry=False)
-
-        # Environment metadata
-        env_ent = loaded_kg.get_entity(f"env_{source_id}")
-        if env_ent:
-            state.step_size = int(env_ent.attributes.get("step_size", state.step_size))
-            if (
-                "avatar_feature" in env_ent.attributes
-                and env_ent.attributes["avatar_feature"] is not None
-            ):
-                state.avatar_feature = env_ent.attributes["avatar_feature"]
-
-        # Extract entities and relations from KnowledgeGraph
-        for ent in loaded_kg._entities.values():
-            if ent.entity_type == "motor_action":
-                act_id = ent.attributes.get("action_id")
-                if act_id is not None:
-                    dr = int(ent.attributes.get("delta_r", 0))
-                    dc = int(ent.attributes.get("delta_c", 0))
-                    conf = float(ent.attributes.get("confidence", 0.8))
-                    if abs(dr) <= 10 and abs(dc) <= 10:
-                        state.action_models[int(act_id)] = ActionDynamicsModel(
-                            action_id=int(act_id),
-                            delta_r=dr,
-                            delta_c=dc,
-                            confidence=conf,
-                            probes_tested=int(ent.attributes.get("probes_tested", 1)),
-                        )
-            elif ent.entity_type == "affordance_rule":
-                sig_key = ent.attributes.get("signature_key")
-                if sig_key:
-                    try:
-                        state.learned_affordance_rules[sig_key] = ObjectAffordanceRule(
-                            **ent.attributes
-                        )
-                    except Exception:
-                        pass
-
-        # Extract obstacle, target, traversable, avatar from relations
-        for rel in loaded_kg._relations.values():
-            if rel.relation_type == "is_a":
-                src_ent = loaded_kg._entities.get(rel.source_id)
-                tgt_ent = loaded_kg._entities.get(rel.target_id)
-                if src_ent and tgt_ent and "feature_id" in src_ent.attributes:
-                    feat = src_ent.attributes["feature_id"]
-                    if tgt_ent.label == "obstacle":
-                        state.learned_obstacle_features.add(feat)
-                    elif tgt_ent.label == "target":
-                        state.learned_target_features.add(feat)
-                    elif tgt_ent.label == "traversable":
-                        state.learned_traversable_features.add(feat)
-                    elif tgt_ent.label == "avatar":
-                        state.avatar_feature = feat
-
-        # Reconcile: obstacles can never be traversable, and avatar cannot be target or obstacle
-        state.learned_traversable_features.difference_update(state.learned_obstacle_features)
-        if state.avatar_feature is not None:
-            state.learned_target_features.discard(state.avatar_feature)
-            state.learned_obstacle_features.discard(state.avatar_feature)
-
-        # Sanitize motor models against corrupted displacements
-        for m in state.action_models.values():
-            if abs(m.delta_r) > 10 or abs(m.delta_c) > 10:
-                m.delta_r = 0
-                m.delta_c = 0
-                m.confidence = 0.3
-
-        # Sync state to workspace and spatial planner
-        self.sync_state_to_workspace(source_id)
-        if hasattr(self.spatial_planner, "step_size"):
-            self.spatial_planner.step_size = state.step_size
-
-        logger.info(
-            "Loaded KnowledgeGraph for source '%s' from %s: "
-            "avatar=%s, %d action models, %d obstacles, %d targets, %d traversable",
-            source_id,
-            target_path,
-            state.avatar_feature,
-            len(state.action_models),
-            len(state.learned_obstacle_features),
-            len(state.learned_target_features),
-            len(state.learned_traversable_features),
-        )
-        return True
-
-    # ── Internal Helpers ──────────────────────────────────────────────────
-
-    def _plan_step_to_action(
-        self,
-        step: SequencePlanStep,
-        eg: EntityGraph,
-        state: AgentState,
-        available_actions: list[DriverAction],
-        source_id: str = "default",
-    ) -> DriverAction:
-        """Convert a high-level plan step into a concrete driver action."""
-        if not eg.avatar:
-            return self._decide_exploratory_action(
-                available_actions, state, eg, source_id=source_id
-            )
-
-        # Invariant check: If step is DROP but agent is NOT holding anything, discard DROP step
-        is_drop = step.action_type in (SpatialActionIntent.DROP, "DROP")
-        if is_drop and not getattr(state.carrying, "holding", False):
-            if state.current_plan:
-                state.current_plan.pop(0)
-                if state.current_plan:
-                    return self._plan_step_to_action(
-                        state.current_plan[0], eg, state, available_actions, source_id=source_id
-                    )
-            state.current_plan = self.spatial_planner.plan_sequence(eg=eg, workspace=self.workspace)
-            if state.current_plan:
-                return self._plan_step_to_action(
-                    state.current_plan[0], eg, state, available_actions, source_id=source_id
-                )
-
-        # Target item existence check for PICKUP steps
-        if step.action_type in (SpatialActionIntent.PICKUP, "PICKUP"):
-            tgt_ent = eg.entities.get(step.target_entity_id)
-            if tgt_ent is None or tgt_ent.is_delivered:
-                has_item_near = any(
-                    e.role == EntityRole.MANIPULABLE
-                    and not e.is_delivered
-                    and math.hypot(
-                        e.grid_pos[0] - step.target_pos[0], e.grid_pos[1] - step.target_pos[1]
-                    )
-                    <= max(4.0, float(eg.step_size) * 1.5)
-                    for e in eg.entities.values()
-                )
-                if not has_item_near:
-                    # Target item is gone; skip this pickup and its associated drop step
-                    if state.current_plan:
-                        state.current_plan.pop(0)
-                        if state.current_plan and state.current_plan[0].action_type in (
-                            SpatialActionIntent.DROP,
-                            "DROP",
-                        ):
-                            state.current_plan.pop(0)
-                        if state.current_plan:
-                            return self._plan_step_to_action(
-                                state.current_plan[0],
-                                eg,
-                                state,
-                                available_actions,
-                                source_id=source_id,
-                            )
-                    state.current_plan = self.spatial_planner.plan_sequence(
-                        eg=eg, workspace=self.workspace
-                    )
-                    if state.current_plan:
-                        return self._plan_step_to_action(
-                            state.current_plan[0], eg, state, available_actions, source_id=source_id
-                        )
-
-        avatar_pos = eg.avatar.grid_pos
-        target_pos = step.target_pos
-        state.explored_entity_positions.add(avatar_pos)
-
-        # Compute delta to target
-        dr = target_pos[0] - avatar_pos[0]
-        dc = target_pos[1] - avatar_pos[1]
-
-        step_sz = max(1, eg.step_size)
-        if abs(dr) < step_sz and abs(dc) < step_sz:
-            if step.target_entity_id:
-                state.explored_entity_ids.add(step.target_entity_id)
-            state.explored_entity_positions.add(target_pos)
-
-            # If the step requires an interaction/manipulation action at the target entity
-            is_navigation = not step.action_type or step.action_type in (
-                SpatialActionIntent.NAVIGATE,
-                "NAVIGATE",
-                "MOVE",
-            )
-            if not is_navigation:
-                # Approach facing orientation check:
-                # Only needed for PICKUP of an unheld item when approach_facing is specified
-                is_pickup = step.action_type in (SpatialActionIntent.PICKUP, "PICKUP")
-                face_dr, face_dc = getattr(step, "approach_facing", None) or (0, 0)
-                if (
-                    is_pickup
-                    and (face_dr != 0 or face_dc != 0)
-                    and not getattr(step, "_facing_oriented", False)
-                ):
-                    face_act_id = self.spatial_planner.get_action_for_delta(
-                        face_dr, face_dc, state.action_models
-                    )
-                    if face_act_id is not None and state.last_action_id != face_act_id:
-                        step._facing_oriented = True
-                        for a in available_actions:
-                            if a.action_id == face_act_id:
-                                return a
-
-                action = self._resolve_driver_action(
-                    step.action_type, available_actions, state, source_id=source_id
-                )
-                if action is not None:
-                    if state.current_plan:
-                        state.current_plan.pop(0)
-                    return action
-
-            # Advance plan for completed waypoint/movement
-            if state.current_plan:
-                state.current_plan.pop(0)
-                if state.current_plan:
-                    return self._plan_step_to_action(
-                        state.current_plan[0], eg, state, available_actions, source_id=source_id
-                    )
-            return self._decide_exploratory_action(
-                available_actions, state, eg, source_id=source_id
-            )
-
-        # Geodesic collision-free navigation toward target
-        footprint_offsets: list[tuple[int, int]] | None = (
-            [(int(round(step.carried_offset[0])), int(round(step.carried_offset[1])))]
-            if hasattr(step, "carried_offset") and step.carried_offset != (0, 0)
-            else None
-        )
-        safe_path = None
-        _spatio_nav = next(
-            (s for s in state.skill_registry if s.skill_name == "spatiotemporal"), None
-        )
-        has_dynamic_hazards = _spatio_nav is not None and (
-            bool(getattr(_spatio_nav, "hazard_features", None))
-            or bool(getattr(eg, "dynamic_hazards", None))
-        )
-        curr_step = getattr(state, "step_count", getattr(state, "step_counter", 0))
-        effective_barriers = set(eg.barriers)
-        if (
-            hasattr(self.spatial_planner, "_learned_barriers")
-            and self.spatial_planner._learned_barriers
-        ):
-            effective_barriers.update(
-                self.spatial_planner._learned_barriers - {target_pos, avatar_pos}
-            )
-
-        if has_dynamic_hazards:
-            safe_path = _spatio_nav.plan_space_time_path(
-                start=avatar_pos,
-                goal=target_pos,
-                current_t=curr_step,
-                grid_shape=eg.grid_shape,
-                static_barriers=effective_barriers,
-            )
-
-        if not safe_path:
-            safe_path = self.spatial_planner.compute_safe_path(
-                start=avatar_pos,
-                goal=target_pos,
-                barrier_cells=effective_barriers,
-                grid_shape=eg.grid_shape,
-                step_size=eg.step_size,
-                footprint_offsets=footprint_offsets,
-            )
-
-        step_dr, step_dc = dr, dc
-        if safe_path and len(safe_path) > 1:
-            next_cell = safe_path[1]
-            # Dynamic safety verification at next time step t+1
-            if (
-                has_dynamic_hazards
-                and _spatio_nav is not None
-                and not _spatio_nav.is_cell_safe_at_time(next_cell[0], next_cell[1], curr_step + 1)
-            ):
-                next_cell = avatar_pos  # wait while dynamic hazard crosses
-
-            if next_cell == avatar_pos:
-                # Stand still / wait for hazard to pass
-                for a in available_actions:
-                    if a.action_id in (0, 7):
-                        return a
-
-            if (
-                next_cell not in eg.barriers
-                and next_cell not in self.spatial_planner._learned_barriers
-            ):
-                step_dr = next_cell[0] - avatar_pos[0]
-                step_dc = next_cell[1] - avatar_pos[1]
-                action_id = self.spatial_planner.get_action_for_delta(
-                    step_dr,
-                    step_dc,
-                    state.action_models,
-                    condition=state.get_active_condition(),
-                )
-                if action_id is not None:
-                    # Dynamic Action Macro Induction (Phase D):
-                    # If this straight run continues along a corridor without hazards or turning,
-                    # chunk remaining straight steps into state.active_skill_queue.
-                    if (
-                        len(safe_path) > 2
-                        and not has_dynamic_hazards
-                        and not state.active_skill_queue
-                    ):
-                        runs = HierarchicalGoalDecomposer.induce_macro_actions(
-                            safe_path, step_size=eg.step_size
-                        )
-                        if runs and runs[0][1] > 1:
-                            macro_len = min(runs[0][1], 8)
-                            match_act = next(
-                                (a for a in available_actions if a.action_id == action_id), None
-                            )
-                            if match_act is not None:
-                                for _ in range(macro_len - 1):
-                                    state.active_skill_queue.append(match_act)
-                                return match_act
-
-                    for a in available_actions:
-                        if a.action_id == action_id:
-                            return a
-
-        # Fallback to direct displacement matching ONLY if not moving into a known barrier
-        action_id = self.spatial_planner.get_action_for_delta(
-            dr, dc, state.action_models, condition=state.get_active_condition()
-        )
-        if action_id is not None:
-            blocked_act_id = (
-                state.last_action_id if getattr(state, "last_action_blocked", False) else None
-            )
-            if action_id != blocked_act_id:
-                m = state.action_models.get(action_id)
-                if m:
-                    m_dr, m_dc = (
-                        m.get_displacement(state.get_active_condition())
-                        if hasattr(m, "get_displacement")
-                        else (getattr(m, "delta_r", 0), getattr(m, "delta_c", 0))
-                    )
-                    dest = (avatar_pos[0] + m_dr, avatar_pos[1] + m_dc)
-                    if (
-                        dest not in eg.barriers
-                        and dest not in self.spatial_planner._learned_barriers
-                    ):
-                        for a in available_actions:
-                            if a.action_id == action_id:
-                                return a
-
-        # Fallback to intelligent exploratory action rather than blind action 0/1
-        return self._decide_exploratory_action(available_actions, state, eg, source_id=source_id)
-
-    def _resolve_driver_action(
-        self,
-        requested_type: str,
-        available_actions: list[DriverAction],
-        state: AgentState,
-        source_id: str = "default",
-    ) -> DriverAction | None:
-        """Dynamically resolve an action matching requested intent from registered drivers.
-
-        Resolution order:
-        1. Registered driver for this source_id (if registered).
-        2. Custom action resolver registered for this source_id (if any).
-        3. Semantic intent declared by DriverAction.semantic_intent.
-        4. In-place / zero-displacement action from learned motor calibration.
-        5. Any available action not classified as a directional movement action in learned models.
-        """
-        # 1. Registered driver resolution
-        driver = self._registered_drivers.get(source_id)
-        if driver is not None and hasattr(driver, "resolve_action"):
-            res = driver.resolve_action(requested_type, available_actions, context={"state": state})
-            if res is not None:
-                return res
-
-        # 2. Custom driver-registered resolver if provided
-        resolver = self._action_resolvers.get(source_id)
-        if resolver is not None:
-            res = resolver(requested_type, available_actions, state)
-            if res is not None:
-                return res
-
-        normalized_req = str(requested_type).strip().lower()
-
-        # 3. Semantic intent declared by driver actions
-        for a in available_actions:
-            if a.semantic_intent:
-                norm_intent = a.semantic_intent.strip().lower()
-                if (
-                    norm_intent == normalized_req
-                    or normalized_req in norm_intent
-                    or norm_intent in normalized_req
-                ):
-                    return a
-
-        # 4. Learned zero-displacement in-place action from motor models
-        for a in available_actions:
-            m = state.action_models.get(a.action_id)
-            if (
-                m is not None
-                and m.delta_r == 0
-                and m.delta_c == 0
-                and getattr(m, "probes_tested", 0) > 0
-            ):
-                return a
-
-        # 5. Any available action not classified as a directional movement action in learned models
-        directional_ids = {
-            act_id for act_id, m in state.action_models.items() if m.delta_r != 0 or m.delta_c != 0
-        }
-        for a in available_actions:
-            if a.action_id not in directional_ids:
-                return a
-
-        return None

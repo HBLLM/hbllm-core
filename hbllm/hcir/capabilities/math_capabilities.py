@@ -111,7 +111,7 @@ def compute_topology_cuts(
         if cell not in visited:
             visited.update(
                 TopologicalCutSetAnalyzer.get_reachable_component(
-                    start=cell, barrier_cells=barriers, grid_shape=(h, w)
+                    start=cell, blocked_nodes=barriers, grid_shape=(h, w)
                 )
             )
             partitions += 1

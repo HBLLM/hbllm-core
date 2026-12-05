@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,23 +24,23 @@ from hbllm.hcir.graph import (
     GoalNode,
     HCIREdge,
     HCIREdgeType,
+    HCIRNode,
+    LearnedRuleNode,
+    SkillNode,
     WorldVariableNode,
 )
+from hbllm.hcir.skills.skill_store import build_motor_skill_bytecode
+from hbllm.hcir.topological_cut_set import TopologicalCutSetAnalyzer
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import Provenance, Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
-
-
-class _PhysicsPathAdapter:
-    compute_geodesic_path = staticmethod(compute_geodesic_path)
-
-
-PhysicsPredictor = _PhysicsPathAdapter
+from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 
 logger = logging.getLogger(__name__)
 
 
-def _commit_node(workspace: HCIRWorkspaceState, node: GoalNode) -> None:
-    """Propose a subgoal node through the workspace commit authority."""
+def _commit_node(workspace: HCIRWorkspaceState, node: HCIRNode) -> None:
+    """Propose an HCIR node through the workspace commit authority."""
     workspace.commit_operations(
         [
             TransactionOperation(
@@ -47,6 +49,57 @@ def _commit_node(workspace: HCIRWorkspaceState, node: GoalNode) -> None:
         ],
         author="hierarchical_goal_decomposer",
     )
+
+
+def _resolve_interaction_action(
+    workspace: HCIRWorkspaceState,
+    transition_kb: Any | None,
+    interaction_action: int | str | None,
+) -> int | str | None:
+    """Resolve an interaction action from explicit args, TransitionKB, or LearnedRuleNodes."""
+    if interaction_action is not None:
+        return interaction_action
+
+    if isinstance(transition_kb, TransitionKnowledgeBase):
+        for (_locus, act_id), belief in transition_kb._pos_action_beliefs.items():
+            mut_cnt = belief.counts.get(TransitionOutcome.MUTATED_STATE.value, 0.0)
+            disp_cnt = belief.counts.get(TransitionOutcome.DISPLACED_OTHER.value, 0.0)
+            if (mut_cnt > 0.0 or disp_cnt > 0.0) and isinstance(act_id, (int, str)):
+                return act_id
+
+        for rule in transition_kb.query_causal_rules():
+            for tok in rule.precondition_tokens:
+                if tok.startswith("action_id:") or tok.startswith("action:"):
+                    raw_val = tok.split(":", 1)[1].strip()
+                    if raw_val.lstrip("-").isdigit():
+                        return int(raw_val)
+                    if raw_val:
+                        return raw_val
+            trig = rule.trigger_key
+            if isinstance(trig, dict):
+                act = trig.get("action_id", trig.get("action"))
+                if isinstance(act, (int, str)) and not isinstance(act, bool):
+                    return act
+            elif isinstance(trig, (tuple, list)) and len(trig) == 2:
+                head, tail = trig
+                if head in ("action", "interact") and isinstance(tail, (int, str)):
+                    return tail
+                if (
+                    isinstance(head, (tuple, list))
+                    and len(head) == 2
+                    and isinstance(tail, (int, str))
+                    and not isinstance(tail, bool)
+                ):
+                    return tail
+
+    for node in workspace.graph.nodes.values():
+        if isinstance(node, LearnedRuleNode):
+            props = node.properties or {}
+            act = props.get("action_id", props.get("action"))
+            if isinstance(act, (int, str)) and not isinstance(act, bool):
+                return act
+
+    return None
 
 
 def _commit_edge(workspace: HCIRWorkspaceState, edge: HCIREdge) -> None:
@@ -70,16 +123,15 @@ class EpistemicFrontierDetector:
     def detect_frontiers(
         avatar_pos: tuple[int, int],
         unobserved_mask: np.ndarray,
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
         known_walls: set[tuple[int, int]] | None = None,
         deadlock_cells: set[tuple[int, int]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     ) -> list[tuple[tuple[int, int], float]]:
-        """Identify reachable cells bordering unobserved space, ranked by barrier-aware information gain.
+        """Identify reachable cells bordering unobserved space, ranked by obstacle-aware info gain.
 
-        Filters out unobserved cells that are known solid barriers and ensures candidate frontiers
+        Filters out unobserved cells that are known blocked nodes and ensures candidate frontiers
         have accessible orthogonal exposure to unobserved regions without corner occlusion.
 
         Returns a list of ((r, c), info_score) tuples sorted descending by score.
@@ -88,27 +140,27 @@ class EpistemicFrontierDetector:
         if not np.any(unobserved_mask):
             return []
 
-        all_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+        all_blocked = set(blocked_nodes)
         if known_walls:
-            all_barriers.update(known_walls)
+            all_blocked.update(known_walls)
         deadlocks = set(deadlock_cells) if deadlock_cells else set()
 
         candidates: list[tuple[tuple[int, int], float]] = []
         visited = {avatar_pos}
-        queue = [avatar_pos]
+        queue: deque[tuple[int, int]] = deque([avatar_pos])
 
         frontier_cells: list[tuple[int, int]] = []
 
         # BFS from avatar to find physically reachable cells
         while queue:
-            curr_r, curr_c = queue.pop(0)
+            curr_r, curr_c = queue.popleft()
 
-            # Check direct orthogonal adjacency to valid (non-barrier) unobserved cells
+            # Check direct orthogonal adjacency to valid (non-blocked) unobserved cells
             cardinal_unobserved = 0
             for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
                 nr, nc = curr_r + dr, curr_c + dc
                 if 0 <= nr < H and 0 <= nc < W:
-                    if unobserved_mask[nr, nc] and (nr, nc) not in all_barriers:
+                    if unobserved_mask[nr, nc] and (nr, nc) not in all_blocked:
                         cardinal_unobserved += 1
 
             # Check diagonal adjacency only if not blocked by adjacent cardinal walls
@@ -116,12 +168,12 @@ class EpistemicFrontierDetector:
             for dr, dc in [(-1, -1), (-1, 1), (1, -1), (1, 1)]:
                 nr, nc = curr_r + dr, curr_c + dc
                 if 0 <= nr < H and 0 <= nc < W:
-                    if unobserved_mask[nr, nc] and (nr, nc) not in all_barriers:
-                        # Ensure both cardinal projections are not solid walls (corner pinch)
-                        if (curr_r + dr, curr_c) not in all_barriers or (
+                    if unobserved_mask[nr, nc] and (nr, nc) not in all_blocked:
+                        # Ensure both cardinal projections are not blocked nodes (corner pinch)
+                        if (curr_r + dr, curr_c) not in all_blocked or (
                             curr_r,
                             curr_c + dc,
-                        ) not in all_barriers:
+                        ) not in all_blocked:
                             diagonal_unobserved += 1
 
             total_open_unobserved = cardinal_unobserved + diagonal_unobserved
@@ -139,7 +191,7 @@ class EpistemicFrontierDetector:
                 if 0 <= nr < H and 0 <= nc < W:
                     if (
                         (nr, nc) not in visited
-                        and (nr, nc) not in all_barriers
+                        and (nr, nc) not in all_blocked
                         and not unobserved_mask[nr, nc]
                     ):
                         visited.add((nr, nc))
@@ -152,11 +204,11 @@ class EpistemicFrontierDetector:
             r_min, r_max = max(0, fr - rad), min(H, fr + rad + 1)
             c_min, c_max = max(0, fc - rad), min(W, fc + rad + 1)
 
-            # Count unobserved cells in window that are NOT known solid barriers
+            # Count unobserved cells in window that are NOT known blocked nodes
             traversable_unobserved = 0
             for r in range(r_min, r_max):
                 for c in range(c_min, c_max):
-                    if unobserved_mask[r, c] and (r, c) not in all_barriers:
+                    if unobserved_mask[r, c] and (r, c) not in all_blocked:
                         traversable_unobserved += 1
 
             # Deadlock proximity penalty
@@ -182,7 +234,7 @@ class HierarchicalGoalDecomposer:
         workspace: HCIRWorkspaceState,
         primary_goal: GoalNode,
         avatar_pos: tuple[int, int],
-        barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
         grid_shape: tuple[int, int] = (64, 64),
         candidate_subgoals: list[dict[str, Any]] | None = None,
         step_size: int = 1,
@@ -190,9 +242,10 @@ class HierarchicalGoalDecomposer:
         unobserved_mask: np.ndarray | None = None,
         resource_budget: int | None = None,
         recharge_stations: list[dict[str, Any]] | None = None,
-        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
         transition_kb: Any | None = None,
         grid: np.ndarray | None = None,
+        passability_degrees: Mapping[tuple[int, int], float] | None = None,
+        interaction_action: int | str | None = None,
     ) -> GoalNode:
         """Analyze reachability of primary goal and return the active prerequisite GoalNode.
 
@@ -213,16 +266,16 @@ class HierarchicalGoalDecomposer:
         goal_r, goal_c = int(target_pos[0]), int(target_pos[1])
 
         # 1. Check if primary goal has an unobstructed geodesic path through known space
-        known_obstacles = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
-        effective_barriers = set(known_obstacles)
+        known_obstacles = set(blocked_nodes)
+        effective_blocked = set(known_obstacles)
         if unobserved_mask is not None and np.any(unobserved_mask):
             unobserved_cells = set(zip(*np.where(unobserved_mask)))
-            effective_barriers.update(unobserved_cells)
+            effective_blocked.update(unobserved_cells)
 
-        primary_path = PhysicsPredictor.compute_geodesic_path(
+        primary_path = compute_geodesic_path(
             start=avatar_pos,
             goal=(goal_r, goal_c),
-            blocked_nodes=effective_barriers,
+            blocked_nodes=effective_blocked,
             grid_shape=grid_shape,
             step_size=step_size,
             transition_kb=transition_kb,
@@ -268,10 +321,10 @@ class HierarchicalGoalDecomposer:
                 if not s_pos:
                     continue
                 s_r, s_c = int(s_pos[0]), int(s_pos[1])
-                s_path = PhysicsPredictor.compute_geodesic_path(
+                s_path = compute_geodesic_path(
                     start=avatar_pos,
                     goal=(s_r, s_c),
-                    blocked_nodes=effective_barriers,
+                    blocked_nodes=effective_blocked,
                     grid_shape=grid_shape,
                     step_size=step_size,
                     transition_kb=transition_kb,
@@ -327,10 +380,10 @@ class HierarchicalGoalDecomposer:
                     continue
 
                 # Check reachability of candidate
-                c_path = PhysicsPredictor.compute_geodesic_path(
+                c_path = compute_geodesic_path(
                     start=avatar_pos,
                     goal=(cand_r, cand_c),
-                    blocked_nodes=effective_barriers,
+                    blocked_nodes=effective_blocked,
                     grid_shape=grid_shape,
                     step_size=step_size,
                     transition_kb=transition_kb,
@@ -463,76 +516,104 @@ class HierarchicalGoalDecomposer:
                 return frontier_subgoal
 
         # 4. Obstacle clearance precondition synthesis:
-        # If path to goal is occluded by barrier cells, synthesize an interaction subgoal at the blocking cell
+        # Analyze separating cut-set with fuzzy/KB passability weights; fall back to geodesic scan.
         goal_pos = primary_goal.properties.get("target_position")
         if goal_pos is not None:
             gr, gc = int(goal_pos[0]), int(goal_pos[1])
-            free_path = PhysicsPredictor.compute_geodesic_path(
+            cut_res = TopologicalCutSetAnalyzer.analyze_cut_set(
                 start=avatar_pos,
                 goal=(gr, gc),
-                blocked_nodes=set(),
+                blocked_nodes=known_obstacles,
                 grid_shape=grid_shape,
                 step_size=step_size,
+                passability_degrees=passability_degrees,
                 transition_kb=transition_kb,
                 grid=grid,
             )
-            if free_path:
-                for pr, pc in free_path:
-                    if (pr, pc) in known_obstacles:
-                        clear_subgoal_id = f"clear_barrier_{pr}_{pc}"
-                        if clear_subgoal_id not in self.completed_subgoals:
-                            adj_cells = [
-                                (pr - step_size, pc),
-                                (pr + step_size, pc),
-                                (pr, pc - step_size),
-                                (pr, pc + step_size),
-                            ]
-                            for ar, ac in adj_cells:
-                                if (
-                                    0 <= ar < grid_shape[0]
-                                    and 0 <= ac < grid_shape[1]
-                                    and (ar, ac) not in known_obstacles
-                                ):
-                                    adj_path = PhysicsPredictor.compute_geodesic_path(
-                                        start=avatar_pos,
-                                        goal=(ar, ac),
-                                        blocked_nodes=known_obstacles,
-                                        grid_shape=grid_shape,
-                                        step_size=step_size,
-                                        transition_kb=transition_kb,
-                                        grid=grid,
-                                    )
-                                    if adj_path:
-                                        clear_subgoal = GoalNode(
-                                            id=clear_subgoal_id,
-                                            description=f"Clear obstructing barrier at {(pr, pc)}",
-                                            priority=min(
-                                                1.0, max(0.0, float(primary_goal.priority))
-                                            ),
-                                            resolved=False,
-                                            properties={
-                                                "target_position": (ar, ac),
-                                                "interaction_target": (pr, pc),
-                                                "affordance": "INTERACTION",
-                                                "action": 6,
-                                            },
+            chosen_gate: tuple[tuple[int, int], tuple[int, int]] | None = None
+            for (pr, pc), (ar, ac) in cut_res.all_gates:
+                if f"clear_barrier_{pr}_{pc}" not in self.completed_subgoals:
+                    chosen_gate = ((pr, pc), (ar, ac))
+                    break
+
+            if chosen_gate is None:
+                free_path = compute_geodesic_path(
+                    start=avatar_pos,
+                    goal=(gr, gc),
+                    blocked_nodes=set(),
+                    grid_shape=grid_shape,
+                    step_size=step_size,
+                    transition_kb=transition_kb,
+                    grid=grid,
+                )
+                if free_path:
+                    for pr, pc in free_path:
+                        if (pr, pc) in known_obstacles:
+                            clear_subgoal_id = f"clear_barrier_{pr}_{pc}"
+                            if clear_subgoal_id not in self.completed_subgoals:
+                                adj_cells = [
+                                    (pr - step_size, pc),
+                                    (pr + step_size, pc),
+                                    (pr, pc - step_size),
+                                    (pr, pc + step_size),
+                                ]
+                                for ar, ac in adj_cells:
+                                    if (
+                                        0 <= ar < grid_shape[0]
+                                        and 0 <= ac < grid_shape[1]
+                                        and (ar, ac) not in known_obstacles
+                                    ):
+                                        adj_path = compute_geodesic_path(
+                                            start=avatar_pos,
+                                            goal=(ar, ac),
+                                            blocked_nodes=known_obstacles,
+                                            grid_shape=grid_shape,
+                                            step_size=step_size,
+                                            transition_kb=transition_kb,
+                                            grid=grid,
                                         )
-                                        _commit_node(workspace, clear_subgoal)
-                                        dep_edge = HCIREdge(
-                                            edge_type=HCIREdgeType.DEPENDS_ON,
-                                            sources=[primary_goal.id],
-                                            targets=[clear_subgoal_id],
-                                            weight=1.0,
-                                        )
-                                        _commit_edge(workspace, dep_edge)
-                                        logger.info(
-                                            "HierarchicalGoalDecomposer: Obstructed goal '%s' synthesized obstacle clearance '%s' at (%d, %d)",
-                                            primary_goal.id,
-                                            clear_subgoal_id,
-                                            pr,
-                                            pc,
-                                        )
-                                        return clear_subgoal
+                                        if adj_path:
+                                            chosen_gate = ((pr, pc), (ar, ac))
+                                            break
+                            if chosen_gate is not None:
+                                break
+
+            if chosen_gate is not None:
+                (pr, pc), (ar, ac) = chosen_gate
+                clear_subgoal_id = f"clear_barrier_{pr}_{pc}"
+                clear_props: dict[str, Any] = {
+                    "target_position": (ar, ac),
+                    "interaction_target": (pr, pc),
+                    "affordance": "INTERACTION",
+                }
+                resolved_action = _resolve_interaction_action(
+                    workspace, transition_kb, interaction_action
+                )
+                if resolved_action is not None:
+                    clear_props["action"] = resolved_action
+                clear_subgoal = GoalNode(
+                    id=clear_subgoal_id,
+                    description=f"Clear obstructing node at {(pr, pc)}",
+                    priority=min(1.0, max(0.0, float(primary_goal.priority))),
+                    resolved=False,
+                    properties=clear_props,
+                )
+                _commit_node(workspace, clear_subgoal)
+                dep_edge = HCIREdge(
+                    edge_type=HCIREdgeType.DEPENDS_ON,
+                    sources=[primary_goal.id],
+                    targets=[clear_subgoal_id],
+                    weight=1.0,
+                )
+                _commit_edge(workspace, dep_edge)
+                logger.info(
+                    "HierarchicalGoalDecomposer: Obstructed goal '%s' synthesized obstacle clearance '%s' at (%d, %d)",
+                    primary_goal.id,
+                    clear_subgoal_id,
+                    pr,
+                    pc,
+                )
+                return clear_subgoal
 
         return primary_goal
 
@@ -544,8 +625,8 @@ class HierarchicalGoalDecomposer:
         current_state: dict[str, Any],
         required_preconditions: dict[str, Any],
         available_modifiers: list[dict[str, Any]],
-        barrier_cells: set[tuple[int, int]],
-        grid_shape: tuple[int, int],
+        blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+        grid_shape: tuple[int, int] = (64, 64),
         step_size: int = 1,
     ) -> GoalNode:
         """Decompose a goal requiring multiple prerequisite state conditions.
@@ -653,154 +734,29 @@ class HierarchicalGoalDecomposer:
             return d <= tolerance
         return False
 
-    def decompose_pattern_alignment_into_subgoals(
-        self,
-        workspace: HCIRWorkspaceState,
-        primary_goal: GoalNode,
-        canvas_matrix: np.ndarray,
-        target_template: np.ndarray,
-        available_tools: list[dict[str, Any]],
-        current_tool_id: Any | None = None,
-        current_feature_value: Any | None = None,
-        feature_selectors: list[dict[str, Any]] | None = None,
-        # Backward-compatibility kwargs
-        current_palette_color: int | None = None,
-        palette_swatches: list[dict[str, Any]] | None = None,
-        **kwargs: Any,
-    ) -> GoalNode | None:
-        """Decompose a pattern alignment goal into tool selection, feature selection, and application subgoals.
-
-        Finds the tool and target feature value that maximize distance reduction between the
-        editable canvas and the reference template.
-        """
-        if canvas_matrix.shape != target_template.shape:
-            return None
-
-        diff_mask = canvas_matrix != target_template
-        if not np.any(diff_mask):
-            return None
-
-        active_feature = (
-            current_feature_value if current_feature_value is not None else current_palette_color
-        )
-        selectors = feature_selectors if feature_selectors is not None else palette_swatches
-
-        best_tool: dict[str, Any] | None = None
-        best_target_feature: Any | None = None
-        best_net_gain: int = -999999
-
-        for tool in available_tools:
-            mask = tool.get("mask")
-            if mask is None or mask.shape != canvas_matrix.shape:
-                continue
-
-            # Check mismatched pixels within this tool's application sector
-            sector_diff = mask & diff_mask
-            if not np.any(sector_diff):
-                continue
-
-            # Candidate feature: most frequent feature in target template within the sector
-            target_features = target_template[sector_diff]
-            if len(target_features) == 0:
-                continue
-            cand_feat = int(np.bincount(target_features).argmax())
-
-            # Evaluate net improvement if we stamp with cand_feat
-            corrects = int(
-                np.sum((canvas_matrix != cand_feat) & (target_template == cand_feat) & mask)
-            )
-            corrupts = int(
-                np.sum((canvas_matrix == cand_feat) & (target_template != cand_feat) & mask)
-            )
-            net_gain = corrects - corrupts
-
-            if net_gain > best_net_gain:
-                best_net_gain = net_gain
-                best_tool = tool
-                best_target_feature = cand_feat
-
-        if best_tool is None or best_target_feature is None or best_net_gain <= 0:
-            return None
-
-        tool_id = best_tool.get("tool_id")
-        # Step 1: Precondition - Feature selector match
-        if active_feature is not None and active_feature != best_target_feature:
-            selector_coord = None
-            if selectors:
-                for sw in selectors:
-                    sw_feat = sw.get("feature_id", sw.get("visual_id", sw.get("color")))
-                    if sw_feat == best_target_feature:
-                        selector_coord = sw.get("coord", sw.get("position"))
-                        break
-
-            subgoal_id = f"subgoal_select_feature_{best_target_feature}"
-            feature_subgoal = GoalNode(
-                id=subgoal_id,
-                description=f"Select feature value {best_target_feature} for pattern alignment",
-                priority=min(1.0, max(0.0, float(primary_goal.priority))),
-                resolved=False,
-                properties={
-                    "affordance": "SELECT_FEATURE",
-                    "target_feature": best_target_feature,
-                    "target_color": best_target_feature,  # backward compat
-                    "target_position": selector_coord,
-                    "parent_goal_id": primary_goal.id,
-                },
-            )
-            _commit_node(workspace, feature_subgoal)
-            return feature_subgoal
-
-        # Step 2: Precondition - Tool alignment match
-        if current_tool_id is not None and current_tool_id != tool_id:
-            subgoal_id = f"subgoal_align_tool_{tool_id}"
-            tool_subgoal = GoalNode(
-                id=subgoal_id,
-                description=f"Align tool selector to sector {tool_id}",
-                priority=min(1.0, max(0.0, float(primary_goal.priority))),
-                resolved=False,
-                properties={
-                    "affordance": "ALIGN_TOOL",
-                    "target_tool": tool_id,
-                    "nav_position": best_tool.get("nav_position"),
-                    "parent_goal_id": primary_goal.id,
-                },
-            )
-            _commit_node(workspace, tool_subgoal)
-            return tool_subgoal
-
-        # Step 3: Application - Apply stamp
-        subgoal_id = f"subgoal_apply_stamp_{tool_id}"
-        stamp_subgoal = GoalNode(
-            id=subgoal_id,
-            description=f"Apply tool stamp for sector {tool_id}",
-            priority=min(1.0, max(0.0, float(primary_goal.priority))),
-            resolved=False,
-            properties={
-                "affordance": "APPLY_STAMP",
-                "target_tool": tool_id,
-                "action_id": best_tool.get("application_action", 5),
-                "parent_goal_id": primary_goal.id,
-            },
-        )
-        _commit_node(workspace, stamp_subgoal)
-        return stamp_subgoal
-
     @staticmethod
     def decompose_with_skills(
         workspace: HCIRWorkspaceState,
         primary_goal: GoalNode,
-        skills: list[HCIRSkill],
+        skills: Sequence[HCIRSkill | SkillNode],
         current_state: dict[str, Any],
     ) -> list[GoalNode]:
         """Synthesize an ordered sequence of subgoals matching available skills against unmet preconditions.
 
-        Builds a dependency graph of subgoals in the HCIR workspace where each subgoal represents
-        an executable skill step, linked via HCIREdgeType.DEPENDS_ON edges.
+        Builds a dependency graph of subgoals and backing homoiconic ``SkillNode``s in
+        the HCIR workspace linked via ``DERIVED_FROM`` and ``DEPENDS_ON`` edges.
         """
         subgoals: list[GoalNode] = []
         prev_subgoal: GoalNode | None = None
 
-        for skill in skills:
+        for raw_skill in skills:
+            if isinstance(raw_skill, SkillNode):
+                skill_node = raw_skill
+                skill = HCIRSkill.from_skill_node(raw_skill)
+            else:
+                skill = raw_skill
+                skill_node = skill.to_skill_node()
+
             # Check if skill effect is already satisfied in current_state
             is_satisfied = True
             for k, expected_v in skill.expected_effect.items():
@@ -811,6 +767,9 @@ class HierarchicalGoalDecomposer:
             if is_satisfied:
                 continue
 
+            if workspace.graph.get_node(skill_node.id) is None:
+                _commit_node(workspace, skill_node)
+
             subgoal_id = f"subgoal_skill_{skill.skill_id}"
             node = GoalNode(
                 id=subgoal_id,
@@ -819,6 +778,8 @@ class HierarchicalGoalDecomposer:
                 resolved=False,
                 properties={
                     "skill_id": skill.skill_id,
+                    "skill_node_id": skill_node.id,
+                    "bytecode_stream": dict(skill_node.bytecode_stream or {}),
                     "action_sequence": list(skill.action_sequence),
                     "action_data_sequence": list(skill.action_data_sequence),
                     "expected_effect": dict(skill.expected_effect),
@@ -827,6 +788,15 @@ class HierarchicalGoalDecomposer:
                 },
             )
             _commit_node(workspace, node)
+            _commit_edge(
+                workspace,
+                HCIREdge(
+                    edge_type=HCIREdgeType.DERIVED_FROM,
+                    sources=[node.id],
+                    targets=[skill_node.id],
+                    weight=1.0,
+                ),
+            )
             subgoals.append(node)
 
             if prev_subgoal is not None:
@@ -900,16 +870,82 @@ class HierarchicalGoalDecomposer:
 
 @dataclass
 class HCIRSkill:
-    """A learned procedural skill representing an executable action policy for achieving a sub-state."""
+    """A learned skill representing an executable ISA v2 InstructionStream and action policy."""
 
     skill_id: str
     preconditions: dict[str, Any] = field(default_factory=dict)
-    action_sequence: list[int] = field(default_factory=list)
+    action_sequence: list[Any] = field(default_factory=list)
     action_data_sequence: list[dict[str, Any] | None] = field(default_factory=list)
     expected_effect: dict[str, Any] = field(default_factory=dict)
     confidence: float = 1.0
     times_executed: int = 0
     times_succeeded: int = 0
+    bytecode_stream: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.bytecode_stream:
+            self.bytecode_stream = build_motor_skill_bytecode(
+                self.skill_id,
+                action_sequence=self.action_sequence,
+                action_data_sequence=self.action_data_sequence,
+                preconditions=self.preconditions,
+                expected_effect=self.expected_effect,
+                author="hcir_skill",
+            )
+
+    def to_skill_node(self, tenant_id: str = "default") -> SkillNode:
+        """Convert this skill into a canonical homoiconic HCIR ``SkillNode``."""
+        return SkillNode(
+            id=self.skill_id,
+            name=self.skill_id,
+            skill_name=self.skill_id,
+            description=f"Learned motor/symbolic skill {self.skill_id}",
+            preconditions=[f"{k}={v!r}" for k, v in self.preconditions.items()],
+            postconditions=[f"{k}={v!r}" for k, v in self.expected_effect.items()],
+            success_rate=max(0.0, min(1.0, float(self.confidence))),
+            invocation_count=max(0, int(self.times_executed)),
+            bytecode_stream=dict(self.bytecode_stream),
+            provenance=Provenance(created_by="hcir_skill"),
+            scope=Scope(tenant_id=tenant_id),
+            tags=["motor_skill", "homoiconic_skill"],
+            properties={
+                "preconditions_map": dict(self.preconditions),
+                "action_sequence": list(self.action_sequence),
+                "action_data_sequence": [dict(d) if d else None for d in self.action_data_sequence],
+                "expected_effect_map": dict(self.expected_effect),
+                "times_executed": int(self.times_executed),
+                "times_succeeded": int(self.times_succeeded),
+            },
+        )
+
+    @classmethod
+    def from_skill_node(cls, node: SkillNode) -> HCIRSkill:
+        """Reconstruct an ``HCIRSkill`` view from a homoiconic HCIR ``SkillNode``."""
+        props = node.properties or {}
+        raw_actions = list(props.get("action_sequence", []))
+        raw_data = list(props.get("action_data_sequence", []))
+        stream = dict(node.bytecode_stream or {})
+        if not raw_actions and stream:
+            for ins in stream.get("instructions", []):
+                if ins.get("opcode") == "EXECUTE":
+                    p = ins.get("params") or {}
+                    inner = p.get("params") or {}
+                    act_id = inner.get("action_id")
+                    if isinstance(act_id, (int, str)) and not isinstance(act_id, bool):
+                        raw_actions.append(act_id)
+                        act_d = inner.get("action_data")
+                        raw_data.append(dict(act_d) if isinstance(act_d, dict) else None)
+        return cls(
+            skill_id=node.id or node.skill_name,
+            preconditions=dict(props.get("preconditions_map", {})),
+            action_sequence=raw_actions,
+            action_data_sequence=raw_data,
+            expected_effect=dict(props.get("expected_effect_map", {})),
+            confidence=float(node.success_rate),
+            times_executed=int(props.get("times_executed", node.invocation_count)),
+            times_succeeded=int(props.get("times_succeeded", 0)),
+            bytecode_stream=stream,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -921,6 +957,7 @@ class HCIRSkill:
             "confidence": self.confidence,
             "times_executed": self.times_executed,
             "times_succeeded": self.times_succeeded,
+            "bytecode_stream": dict(self.bytecode_stream),
         }
 
     @classmethod
@@ -934,4 +971,5 @@ class HCIRSkill:
             confidence=float(data.get("confidence", 1.0)),
             times_executed=int(data.get("times_executed", 0)),
             times_succeeded=int(data.get("times_succeeded", 0)),
+            bytecode_stream=dict(data.get("bytecode_stream", {})),
         )

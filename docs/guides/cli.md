@@ -22,8 +22,8 @@ hbllm [command] [options]
 | [`hbllm mind`](#hbllm-mind) | `run` active inference loop or `step` a single JSON observation |
 | [`hbllm bench`](#hbllm-bench) | Run `dev`, `heldout`, `local-suite`, `sge`, `ablation`, and `profile` suites |
 | [`hbllm plugin`](#hbllm-plugin) | `list` discovered plugins or scaffold a `new` plugin |
-| [`hbllm diagnostics`](#hbllm-diagnostics) | System runtime health, `uvloop`, SQLite, and 13 Rust crates check |
-| [`hbllm info`](#hbllm-info) | Print the 8 architectural invariants and 5-stage cortical loop |
+| [`hbllm diagnostics`](#hbllm-diagnostics) | System runtime health, `uvloop`, SQLite, and 10 Rust crates check |
+| [`hbllm info`](#hbllm-info) | Print the 10 architectural invariants and 5-stage cortical loop |
 | [`hbllm serve`](#hbllm-serve) | Start the FastAPI REST and MCP server (`hbllm.serving.api:app`) |
 | [`hbllm agent` / `hbllm code`](#hbllm-agent-and-hbllm-code) | Developer terminal utilities |
 | [`hbllm daemon`](#hbllm-daemon) | Run or manage the background daemon service (`run`, `install`, `uninstall`, `status`) |
@@ -102,7 +102,7 @@ hbllm bench profile
 
 ### `hbllm diagnostics`
 
-Verify runtime dependencies, `uvloop`, SQLite support, and availability of the 13 Rust acceleration crates (`NativeAccelerationRegistry`):
+Verify runtime dependencies, `uvloop`, SQLite support, and availability of the 10 Rust acceleration crates (`NativeAccelerationRegistry`):
 
 ```bash
 hbllm diagnostics
@@ -112,7 +112,7 @@ python -m hbllm.cli.diagnostics
 
 ### `hbllm info`
 
-Print version, the 8 non-negotiable architectural invariants, and the 5-stage cortical loop:
+Print version, the 10 non-negotiable architectural invariants, and the 5-stage cortical loop:
 
 ```bash
 hbllm info

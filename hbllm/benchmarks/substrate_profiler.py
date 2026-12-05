@@ -300,7 +300,7 @@ def benchmark_astar_geodesic(
         py_path = compute_geodesic_path(
             start=start,
             goal=goal,
-            barrier_cells=set(barriers),
+            blocked_nodes=set(barriers),
             grid_shape=(height, width),
             step_size=1,
             footprint_offsets=[(0, 0), (0, 0)],  # bypass single-offset fast path

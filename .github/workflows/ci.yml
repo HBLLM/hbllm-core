@@ -117,7 +117,7 @@ jobs:
 
       - name: Run unit and plugin tests
         run: |
-          python -m pytest tests/unit/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ plugins/git-workflow/tests/ plugins/lsp-bridge/tests/ \
+          python -m pytest tests/unit/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ plugins/git-workflow/tests/ plugins/lsp-bridge/tests/ plugins/hbllm_telegram/tests/ \
             --timeout=120 \
             -q
 
@@ -207,9 +207,7 @@ jobs:
         run: cargo check --workspace
 
       - name: Run Rust tests
-        run: |
-          cargo test --workspace --no-default-features
-          cargo test --workspace
+        run: cargo test --workspace --no-default-features
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:

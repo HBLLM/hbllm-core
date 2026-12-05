@@ -15,7 +15,7 @@ Usage::
         # Load PyTorch model
         ...
     if profile.features.snn_streams:
-        # Boot SNN ComprehensionStream
+        # Boot SNN reasoning, neuromodulation, and sensory gating
         ...
 
 Profiles::
@@ -68,7 +68,7 @@ class ProfileFeatures(BaseModel):
     memory_consolidation: bool = True  # Background sleep cycles
 
     # ── Cognitive ────────────────────────────────────────────────────────
-    snn_streams: bool = True  # ComprehensionStream, ExpressionStream, TrainedPRM
+    snn_streams: bool = True  # SNN ReasoningNetwork, NeuromodulationEngine, SNN perception gating
     autonomy_core: bool = True  # Background autonomous reasoning
     goal_decomposition: bool = True  # DAG task pursuit
     meta_cognition: bool = True  # Self-reflection and supervision

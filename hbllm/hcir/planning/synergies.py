@@ -73,6 +73,17 @@ def extract_entity_cells(ent_obj: Mapping[str, Any]) -> set[tuple[int, int]]:
     return {(int(pt[0]), int(pt[1])) for pt in raw if len(pt) == 2}
 
 
+def extract_entity_footprint(ent_obj: Mapping[str, Any]) -> set[tuple[int, int]]:
+    """Return all covered cells for an entity descriptor, falling back to its centroid anchor."""
+    raw = ent_obj.get("cells") or ()
+    cells = {
+        (int(pt[0]), int(pt[1])) for pt in raw if isinstance(pt, (list, tuple)) and len(pt) == 2
+    }
+    if cells:
+        return cells
+    return extract_entity_cells(ent_obj)
+
+
 def is_entity_of_kind(
     ent_obj: Mapping[str, Any],
     features: set[int],
@@ -158,13 +169,16 @@ def find_unprobed_adjacent_action(
     entity_probe_done: set[tuple[tuple[int, int], int]],
     probed_entity_actions: Mapping[tuple[tuple[int, int], int], set[tuple[str | int, str]]],
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    moving_features: set[int] | None = None,
 ) -> PlanHop | None:
     """Return a single probe hop when `ego` is adjacent to an un-probed reachable entity."""
     mr, mc = ego
+    m_feats = moving_features or set()
     adj_entities = [
         e
         for e in entities
         if int(e.get("feat", -1)) not in fatal_features
+        and int(e.get("feat", -1)) not in m_feats
         and is_axial_adjacent((mr, mc), (int(e["pos"][0]), int(e["pos"][1])), step_stride)
     ]
     adj_entities.sort(
@@ -204,51 +218,105 @@ def rank_pursuit_targets(
     coupled_features: set[int],
     sep_count: int,
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    moving_features: set[int] | None = None,
+    feature_risk_fn: Callable[[int], float] | None = None,
+    feature_goal_fn: Callable[[int], float] | None = None,
+    hard_fatal_features: set[int] | None = None,
+    feature_priority_boosts: Mapping[int, int] | None = None,
+    obstacles: set[tuple[int, int]] | None = None,
+    newly_unlocked_features: set[int] | None = None,
+    cut_set_cells: set[tuple[int, int]] | None = None,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
-    """Rank reachable candidate target entities by Spelke priors and exploration novelty."""
+    """Rank reachable candidate target entities by Spelke priors, Dirichlet risk, and novelty."""
+    hard_fatal = hard_fatal_features if hard_fatal_features is not None else fatal_features
     fatal_cells: set[tuple[int, int]] = set(fatal_positions)
     for ent in entities:
         if not ent.get("reachable") and int(ent.get("feat", -1)) >= 0:
             separated_features.add(int(ent["feat"]))
-        if is_entity_of_kind(ent, fatal_features, fatal_shapes):
-            fatal_cells.update(extract_entity_cells(ent))
-
-    has_locked_or_sep = sep_count > 0 or bool(step_blocked_targets)
-    candidates: list[tuple[tuple[int, ...], Mapping[str, Any]]] = []
-    for ent in entities:
-        if not ent.get("reachable") or is_entity_of_kind(ent, fatal_features, fatal_shapes):
-            continue
-        epos = (int(ent["pos"][0]), int(ent["pos"][1]))
-        ef = int(ent.get("feat", -1))
-        ent_c = extract_entity_cells(ent)
-        if epos in fatal_positions or (ent_c and ent_c.issubset(fatal_positions)):
-            continue
-        step_blocked = (epos, ef) in step_blocked_targets
-        probed = probed_entity_actions.get((epos, ef), set())
-        unprobed_nm = (epos, ef) not in entity_probe_done and any(
-            (nm_aid, param_key_fn(nm_prm)) not in probed for nm_aid, nm_prm in non_motion
-        )
-        already_stepped = any((aid, param_key_fn(prm)) in probed for aid, prm, _ in move_acts)
-        is_goal = is_entity_of_kind(ent, terminal_success_features, terminal_success_shapes)
-        if step_blocked and not unprobed_nm:
-            continue
-        if already_stepped and not unprobed_nm and not is_goal:
-            continue
-        if ef in coupled_features and any(
-            int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
-            for o in entities
+        if is_entity_of_kind(ent, hard_fatal, fatal_shapes) or is_entity_of_kind(
+            ent, fatal_features, fatal_shapes
         ):
-            continue
-        raw_gd = ent.get("geo_dist")
-        pri = (
-            0 if is_goal else 1,
-            0 if ef in separated_features else 1,
-            0 if (has_locked_or_sep and ent.get("paired")) else 1,
-            0 if int(ent.get("count", 0)) == 1 else 1,
-            0 if not step_blocked else 1,
-            int(raw_gd if raw_gd is not None else 999),
-        )
-        candidates.append((pri, ent))
+            fatal_cells.update(extract_entity_footprint(ent))
+
+    def _collect(allow_soft_suspects: bool) -> list[tuple[tuple[int, ...], Mapping[str, Any]]]:
+        out: list[tuple[tuple[int, ...], Mapping[str, Any]]] = []
+        for ent in entities:
+            if not ent.get("reachable"):
+                continue
+            if is_entity_of_kind(ent, hard_fatal, fatal_shapes):
+                continue
+            is_soft_fatal = is_entity_of_kind(ent, fatal_features, fatal_shapes)
+            if is_soft_fatal and not allow_soft_suspects:
+                continue
+            epos = (int(ent["pos"][0]), int(ent["pos"][1]))
+            ef = int(ent.get("feat", -1))
+            ent_c = extract_entity_footprint(ent)
+            if epos in fatal_positions or (ent_c and ent_c.issubset(fatal_positions)):
+                continue
+            step_blocked = (epos, ef) in step_blocked_targets
+            probed = probed_entity_actions.get((epos, ef), set())
+            unprobed_nm = (epos, ef) not in entity_probe_done and any(
+                (nm_aid, param_key_fn(nm_prm)) not in probed for nm_aid, nm_prm in non_motion
+            )
+            already_stepped = any((aid, param_key_fn(prm)) in probed for aid, prm, _ in move_acts)
+            is_goal = is_entity_of_kind(ent, terminal_success_features, terminal_success_shapes)
+            if step_blocked and not unprobed_nm:
+                continue
+            if already_stepped and not unprobed_nm and not is_goal:
+                continue
+            if ef in coupled_features and any(
+                int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
+                for o in entities
+            ):
+                continue
+            raw_gd = ent.get("geo_dist")
+            is_moving = bool(moving_features and ef in moving_features)
+            if (
+                is_moving
+                and not is_goal
+                and any(
+                    e2.get("reachable")
+                    and int(e2.get("feat", -1)) not in (moving_features or set())
+                    for e2 in entities
+                )
+            ):
+                continue
+            risk_q = int(round(100.0 * feature_risk_fn(ef))) if feature_risk_fn is not None else 0
+            goal_q = int(round(100.0 * feature_goal_fn(ef))) if feature_goal_fn is not None else 0
+            causal_boost = (
+                int(feature_priority_boosts.get(ef, 10))
+                if feature_priority_boosts is not None
+                else 10
+            )
+            ent_size = int(ent.get("size", 1))
+            ent_count = int(ent.get("count", 0))
+            is_compact_singleton = ent_count == 1 and ent_size == 1
+            if cut_set_cells is not None:
+                is_wall_gate = epos in cut_set_cells
+            else:
+                is_wall_gate = False
+                if sep_count > 0 and obstacles is not None and ent_size == 1:
+                    r_e, c_e = epos
+                    is_wall_gate = (
+                        (r_e - 1, c_e) in obstacles and (r_e + 1, c_e) in obstacles
+                    ) or ((r_e, c_e - 1) in obstacles and (r_e, c_e + 1) in obstacles)
+            pri = (
+                2 if is_soft_fatal else (0 if (is_goal or goal_q >= 45) else 1),
+                1 if is_moving else 0,
+                causal_boost,
+                risk_q,
+                0 if is_compact_singleton else (1 if ent_count == 1 else 2),
+                0 if (is_wall_gate and not step_blocked) else 1,
+                0 if (newly_unlocked_features and ef in newly_unlocked_features) else 1,
+                0 if not step_blocked else 1,
+                int(raw_gd if raw_gd is not None else 999),
+            )
+            out.append((pri, ent))
+        return out
+
+    candidates = _collect(allow_soft_suspects=False)
+    if not candidates and fatal_features != hard_fatal:
+        candidates = _collect(allow_soft_suspects=True)
 
     candidates.sort(key=lambda item: item[0])
     return candidates, fatal_cells
@@ -271,10 +339,12 @@ def plan_geodesic_reach(
     step_stride: int,
     max_expansions: int = 2400,
     use_native: bool = True,
+    slip_risk_cells: set[tuple[int, int]] | None = None,
+    slip_risk_penalty: int = 80,
 ) -> list[PlanHop] | None:
     """Compute a clean geometric shortest-path reach without banning valid corridor turns."""
     H, W = shape
-    if use_native and _RUST_GEODESIC_FN is not None and H > 0 and W > 0:
+    if use_native and not slip_risk_cells and _RUST_GEODESIC_FN is not None and H > 0 and W > 0:
         sr, sc = start
         if 0 <= sr < H and 0 <= sc < W:
             obs_flat = [False] * (H * W)
@@ -349,6 +419,8 @@ def plan_geodesic_reach(
                 if (target_pos, target_feat, (dr, dc)) in dir_blocked_targets:
                     continue
                 step_penalty = compute_corner_step_penalty(target_pos, (dr, dc), obstacles)
+            elif slip_risk_cells and nxt in slip_risk_cells:
+                step_penalty += int(slip_risk_penalty)
             new_cost = cost + step_penalty
             if new_cost < best_cost.get(nxt, 10**9):
                 best_cost[nxt] = new_cost
@@ -371,7 +443,7 @@ def plan_frontier_bfs(
     param_registry: Mapping[str, dict[str, Any] | None],
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
     max_states: int = 2048,
-    max_depth: int = 24,
+    max_depth: int = 128,
     use_native: bool = True,
 ) -> list[PlanHop] | None:
     """BFS over `transition_graph` to the closest state offering unexplored non-stalled actions."""

@@ -13,6 +13,7 @@ Usage::
     scorecard = runner.run_all()
 """
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -126,3 +127,14 @@ class SGEBenchmarkRunner:
         scorecard.total_time_ms = sum(s.total_time_ms for s in scorecard.scenarios)
 
         return scorecard
+
+
+def main() -> int:
+    """CLI entrypoint for `python -m benchmarks.sge_integration_benchmark`."""
+    scorecard = SGEBenchmarkRunner().run_all()
+    print(json.dumps(scorecard.to_dict(), indent=2))
+    return 0 if scorecard.failed_scenarios == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

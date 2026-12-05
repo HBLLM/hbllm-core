@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from hbllm.perception.audio_memory import AudioMemory
 from hbllm.perception.providers.audio_base import (
@@ -41,6 +43,9 @@ from hbllm.perception.providers.audio_types import (
     TemporalSpan,
 )
 from hbllm.perception.providers.provider_provenance import ProviderProvenance
+
+if TYPE_CHECKING:
+    from hbllm.hcir.snn.perception.audio_ensemble import AudioPerceptionEnsemble
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +73,24 @@ class AudioPerceptionRuntime:
         scene: AcousticSceneProvider | None = None,
         speaker: SpeakerProvider | None = None,
         memory: AudioMemory | None = None,
+        snn_gate: AudioPerceptionEnsemble | None = None,
     ) -> None:
         self._speech = speech
         self._events = events
         self._scene = scene
         self._speaker = speaker
         self._memory = memory or AudioMemory()
+        self._snn_gate = snn_gate
+        self._prev_spectrum: np.ndarray | None = None
+
+    @staticmethod
+    def _coerce_audio_samples(audio: AudioInput) -> np.ndarray | None:
+        """Convert in-memory AudioInput waveforms to mono float32 samples for SNN gating."""
+        if isinstance(audio, np.ndarray):
+            return audio.astype(np.float32).ravel()
+        if isinstance(audio, (bytes, bytearray)) and len(audio) >= 2 and len(audio) % 2 == 0:
+            return np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+        return None
 
     def _get_provenance(self, provider: Any) -> ProviderProvenance:
         """Extract provenance metadata from a provider."""
@@ -104,6 +121,23 @@ class AudioPerceptionRuntime:
         observation = AcousticObservation(
             temporal=TemporalSpan(start_time=now),
         )
+
+        if self._snn_gate is not None:
+            samples = self._coerce_audio_samples(audio)
+            if samples is not None:
+                from hbllm.hcir.snn.perception.audio_signals import extract_audio_signals
+
+                signals = extract_audio_signals(samples, prev_spectrum=self._prev_spectrum)
+                n_fft = min(2048, samples.size)
+                if n_fft > 0:
+                    self._prev_spectrum = np.abs(np.fft.rfft(samples[:n_fft] * np.hanning(n_fft)))
+                decision = self._snn_gate.step(signals)
+                if not decision.should_process:
+                    return AudioAssessment(
+                        observation=observation,
+                        epistemic_profile=AudioEpistemicProfile(),
+                        proposed_label=label,
+                    )
 
         speech_evidence = None
         event_evidence: list[SoundEventEvidence] = []

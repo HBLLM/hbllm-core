@@ -18,11 +18,10 @@ except ImportError:
 def compute_geodesic_path(
     start: tuple[int, int],
     goal: tuple[int, int],
-    barrier_cells: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+    blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
     grid_shape: tuple[int, int] | None = None,
     step_size: int = 1,
     footprint_offsets: list[tuple[int, int]] | set[tuple[int, int]] | None = None,
-    blocked_nodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     transition_kb: Any | None = None,
     grid: Any | None = None,
 ) -> list[tuple[int, int]]:
@@ -36,16 +35,14 @@ def compute_geodesic_path(
             [
                 start[0],
                 goal[0],
-                *(c[0] for c in barrier_cells),
-                *(c[0] for c in (blocked_nodes or ())),
+                *(c[0] for c in blocked_nodes),
             ]
         )
         max_c = max(
             [
                 start[1],
                 goal[1],
-                *(c[1] for c in barrier_cells),
-                *(c[1] for c in (blocked_nodes or ())),
+                *(c[1] for c in blocked_nodes),
             ]
         )
         H, W = max(1, max_r + 1), max(1, max_c + 1)
@@ -62,7 +59,7 @@ def compute_geodesic_path(
             if pt != (0, 0) and pt not in offsets:
                 offsets.append(pt)
 
-    effective_barriers = set(blocked_nodes if blocked_nodes is not None else barrier_cells)
+    effective_barriers = set(blocked_nodes)
     effective_barriers.discard((goal_r, goal_c))
     for off_r, off_c in offsets:
         effective_barriers.discard((goal_r + off_r, goal_c + off_c))

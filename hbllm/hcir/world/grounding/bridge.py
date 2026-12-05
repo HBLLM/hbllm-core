@@ -6,7 +6,8 @@ import logging
 import math
 import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -36,7 +37,6 @@ from hbllm.hcir.grounding.contracts.enums import (
     TrafficClass,
 )
 from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
-from hbllm.hcir.grounding.contracts.quality import GroundingQuality
 from hbllm.hcir.grounding.contracts.references import (
     EntityCandidateRef,
     GroundedEntityRef,
@@ -60,8 +60,40 @@ from hbllm.hcir.grounding.tracking.tracker import ThreeTierEntityTracker
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.types import Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.hcir.world.causal.theory import HCIRSymbolicWorldTheory
+from hbllm.hcir.world.grounding.entity_extraction import (
+    apply_mission_role_priors,
+    extract_entity_fields,
+    promote_concept_role_binding,
+)
 from hbllm.hcir.world.grounding.state import CorticalGroundingState, _gen_id
 from hbllm.hcir.world.percept import RetentionPolicy, apply_boundary_retention
+
+
+@runtime_checkable
+class _TraceResettable(Protocol):
+    def reset_traces(self) -> None: ...
+
+
+@runtime_checkable
+class _RoleAdaptable(Protocol):
+    def adapt_role(self, feature_id: str, role_name: str) -> tuple[float, ...] | None: ...
+
+
+@runtime_checkable
+class _PendingGoalHolder(Protocol):
+    pending_epistemic_goals: list[Any]
+
+
+@runtime_checkable
+class _WorkingMemoryService(Protocol):
+    working_memory: Any
+
+
+@runtime_checkable
+class _ActuatorFeatureProvider(Protocol):
+    actuator_features: Any
+
 
 if TYPE_CHECKING:
     from hbllm.hcir.kernel.services import KernelServices
@@ -171,7 +203,7 @@ class CorticalGroundingBridge:
         self.tracker.reset()
         self._committed_beliefs.clear()
         for ext in self.feature_registry.extractors:
-            if hasattr(ext, "reset_traces"):
+            if isinstance(ext, _TraceResettable):
                 ext.reset_traces()
 
     def on_boundary(self, boundary: Any) -> None:
@@ -225,88 +257,14 @@ class CorticalGroundingBridge:
         matched_cand_ids: set[str] = set()
 
         for idx, ent in enumerate(entities):
-            # Extract coordinates, role, and identity from SpatialEntity or dict
-            pos: tuple[float, ...] = (0.0, 0.0)
-            color: int = 1
-            bbox: tuple[float, float, float, float] | None = None
-            role: str = "entity"
-            ent_id: str | None = None
-
-            if hasattr(ent, "id"):
-                ent_id = str(ent.id)
-            elif hasattr(ent, "entity_id"):
-                ent_id = str(ent.entity_id)
-
-            sample_pos: tuple[float, ...] | None = None
-            if hasattr(ent, "centroid") and ent.centroid is not None:
-                pos = tuple(float(x) for x in ent.centroid)
-                if hasattr(ent, "properties") and isinstance(ent.properties, dict):
-                    cells = ent.properties.get("cells")
-                    if isinstance(cells, (list, tuple)) and cells:
-                        r_rnd = int(round(pos[0]))
-                        c_rnd = int(round(pos[1]))
-                        if (r_rnd, c_rnd) not in cells:
-                            best_cell = min(
-                                cells,
-                                key=lambda pt: (pt[0] - pos[0]) ** 2 + (pt[1] - pos[1]) ** 2,
-                            )
-                            sample_pos = (float(best_cell[0]), float(best_cell[1]))
-                if hasattr(ent, "bounding_box") and ent.bounding_box is not None:
-                    bb = ent.bounding_box
-                    if len(bb) == 4:
-                        bbox = (
-                            float(bb[0]),
-                            float(bb[2]),
-                            float(bb[1] - bb[0] + 1),
-                            float(bb[3] - bb[2] + 1),
-                        )
-                color = (
-                    getattr(ent, "color", None)
-                    or getattr(ent, "feature_id", None)
-                    or (
-                        ent.properties.get("color")
-                        if hasattr(ent, "properties") and isinstance(ent.properties, dict)
-                        else None
-                    )
-                    or 1
-                )
-                role = str(getattr(ent, "role", "entity"))
-            elif hasattr(ent, "coords"):
-                coords = list(ent.coords)
-                if coords:
-                    r_coords = [c[0] for c in coords]
-                    c_coords = [c[1] for c in coords]
-                    min_r, max_r = min(r_coords), max(r_coords)
-                    min_c, max_c = min(c_coords), max(c_coords)
-                    pos = (float(sum(r_coords)) / len(coords), float(sum(c_coords)) / len(coords))
-                    bbox = (
-                        float(min_r),
-                        float(min_c),
-                        float(max_r - min_r + 1),
-                        float(max_c - min_c + 1),
-                    )
-                color = getattr(ent, "color", 1)
-                role = str(getattr(ent, "role", "entity"))
-            elif hasattr(ent, "grid_pos") and ent.grid_pos is not None:
-                pos = tuple(float(x) for x in ent.grid_pos)
-                color = getattr(ent, "color", 1)
-                role = str(getattr(ent, "role", "entity"))
-            elif isinstance(ent, dict):
-                ent_id = ent.get("id") or ent_id
-                pos = tuple(float(x) for x in ent.get("position", (0.0, 0.0)))
-                color = int(ent.get("color", 1))
-                role = str(ent.get("role", "entity"))
-                b = ent.get("bbox")
-                if b and len(b) == 4:
-                    bbox = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-
-            ent_size = 1
-            if hasattr(ent, "area") and ent.area:
-                ent_size = int(ent.area)
-            elif hasattr(ent, "coords"):
-                ent_size = max(1, len(list(ent.coords)))
-            elif isinstance(ent, dict) and "size" in ent:
-                ent_size = max(1, int(ent["size"]))
+            fields = extract_entity_fields(ent)
+            ent_id = fields.ent_id
+            pos = fields.pos
+            sample_pos = fields.sample_pos
+            color = fields.color
+            bbox = fields.bbox
+            role = fields.role
+            ent_size = fields.ent_size
 
             # Determine stable tracklet ID (WP3: permutation-invariant association)
             prev_coords = None
@@ -557,11 +515,8 @@ class CorticalGroundingBridge:
         active_cands = self.tracker.get_active_candidates()
 
         # 5. Feature Extraction via FeatureExtractorRegistry with Unmoved Entity Caching
-        if ctx is not None:
-            curr_grid = getattr(ctx, "curr_grid", None)
-            if curr_grid is not None:
-                envelope.metadata["grid"] = curr_grid
-                envelope.metadata["bg_feature"] = getattr(ctx, "bg_feature", 0)
+        if ctx is not None and ctx.curr_grid is not None:
+            envelope.metadata["grid"] = ctx.curr_grid
 
         needs_extract_entities: list[dict[str, Any]] = []
         for cand_id, state in entity_states.items():
@@ -698,15 +653,14 @@ class CorticalGroundingBridge:
                     proposal_id=prop_id,
                 )
                 pending_promotions.append((proposal, concept))
-        batch_fn = getattr(self.committer, "commit_perception_batch", None)
         non_empty_batches = (
             int(bool(to_commit))
             + int(bool(fuzzy_assertions_to_commit))
             + int(bool(pending_promotions))
         )
-        if non_empty_batches >= 2 and callable(batch_fn):
+        if non_empty_batches >= 2:
             try:
-                txs, committed_promos = batch_fn(
+                txs, committed_promos = self.committer.commit_perception_batch(
                     decisions=to_commit,
                     fuzzy_assertions=fuzzy_assertions_to_commit,
                     concept_promotions=pending_promotions,
@@ -778,9 +732,7 @@ class CorticalGroundingBridge:
         if self.state.last_execution_record is not None and entity_states:
             try:
                 verified = self.verify_post_action_outcome(entity_states)
-                outcome_verified = verified is not None and getattr(
-                    verified, "outcome_verified", False
-                )
+                outcome_verified = verified is not None and verified.outcome_verified
             except Exception as exc:
                 logger.debug("Post-action outcome verification failed: %s", exc)
 
@@ -817,9 +769,7 @@ class CorticalGroundingBridge:
             return 0
         haz_set = set(hazard_features or ())
         if theory is not None:
-            th_lethal = getattr(theory, "lethal_features", None)
-            if th_lethal:
-                haz_set |= set(th_lethal)
+            haz_set |= set(theory.lethal_features)
 
         candidate_fvs: list[PerceptualFeatureVector] = list(self.state.last_feature_vectors)
         seen_raw_feats = {
@@ -841,17 +791,14 @@ class CorticalGroundingBridge:
         role_to_concept_id: dict[str, str] = {}
         actuator_feats: set[int] = set()
         affinity_barriers: set[int] = set()
-        if theory is not None:
-            actuator_feats = {
-                int(f)
-                for f in (getattr(theory, "actuator_features", ()) or ())
-                if isinstance(f, int)
-            } | {
-                int(f)
-                for f in (getattr(theory, "tool_barrier_affinities", {}) or {}).keys()
-                if isinstance(f, int)
+        if isinstance(theory, HCIRSymbolicWorldTheory):
+            act_set = (
+                theory.actuator_features if isinstance(theory, _ActuatorFeatureProvider) else ()
+            )
+            actuator_feats = {int(f) for f in act_set if isinstance(f, int)} | {
+                int(f) for f in theory.tool_barrier_affinities if isinstance(f, int)
             }
-            for b_set in (getattr(theory, "tool_barrier_affinities", {}) or {}).values():
+            for b_set in theory.tool_barrier_affinities.values():
                 affinity_barriers |= {int(b) for b in b_set if isinstance(b, int)}
         for fv in candidate_fvs:
             entity_id = fv.feature_metadata.get("entity_id")
@@ -882,9 +829,8 @@ class CorticalGroundingBridge:
                 ):
                     self.state.adapted_role_pairs.add(pair_key)
                     for ext in self.feature_registry.extractors:
-                        adapt_fn = getattr(ext, "adapt_role", None)
-                        if callable(adapt_fn):
-                            adapted = adapt_fn(fv.feature_id, r_name)
+                        if isinstance(ext, _RoleAdaptable):
+                            adapted = ext.adapt_role(fv.feature_id, r_name)
                             if isinstance(adapted, tuple) and adapted:
                                 adapted_any = True
                                 refreshed_fv = PerceptualFeatureVector(
@@ -938,46 +884,15 @@ class CorticalGroundingBridge:
                     and target_promoted_c is not None
                     and target_promoted_c.feature_distributions
                 ):
-                    tcid = target_promoted_c.concept_ref.id
-                    promo_key = f"{tcid}:{role_tag}"
-                    if (
-                        promo_key not in self.state.promoted_concept_ids
-                        or not self.workspace.graph.has_node(tcid)
-                    ):
-                        q = target_promoted_c.grounding_quality
-                        if q.predictive_utility < 0.85 or q.interaction_support < 0.85:
-                            target_promoted_c.update_grounding_quality(
-                                GroundingQuality(
-                                    perceptual_stability=q.perceptual_stability,
-                                    temporal_persistence=q.temporal_persistence,
-                                    relational_consistency=q.relational_consistency,
-                                    cross_modal_support=q.cross_modal_support,
-                                    predictive_utility=max(q.predictive_utility, 0.85),
-                                    interaction_support=max(q.interaction_support, 0.85),
-                                    boundary_stability=q.boundary_stability,
-                                    measurements=dict(q.measurements),
-                                )
-                            )
-                        prop = self.concept_store.lifecycle_manager.create_promotion_proposal(
-                            concept=target_promoted_c,
-                            proposal_id=f"prop_{tcid}_{uuid.uuid4().hex[:6]}",
-                            rationale=f"Empirical causal role:{r_name} grounded",
-                        )
-                        try:
-                            eff_scope = Scope(tenant_id=self.workspace.tenant_id or "default")
-                            tx = self.committer.commit_concept_promotion(
-                                prop, target_promoted_c, scope=eff_scope
-                            )
-                            if tx.is_committed:
-                                self.state.promoted_concept_ids.add(tcid)
-                                self.state.promoted_concept_ids.add(promo_key)
-                        except Exception as exc:
-                            logger.debug(
-                                "Failed to promote causal role concept %s (%s): %s",
-                                tcid,
-                                r_name,
-                                exc,
-                            )
+                    promote_concept_role_binding(
+                        concept=target_promoted_c,
+                        role_name=r_name,
+                        role_tag=role_tag,
+                        concept_store=self.concept_store,
+                        workspace=self.workspace,
+                        committer=self.committer,
+                        promoted_concept_ids=self.state.promoted_concept_ids,
+                    )
         if "cargo" in role_to_concept_id and "receptacle" in role_to_concept_id:
             self.concept_learner.induce_composite_concept(
                 parts={
@@ -1050,9 +965,9 @@ class CorticalGroundingBridge:
                         )
 
         # Route epistemic curiosity goals into PrefrontalWorkingMemory if available
-        if epistemic_goals and self.services is not None:
-            wm = getattr(self.services, "working_memory", None)
-            if wm is not None and hasattr(wm, "pending_epistemic_goals"):
+        if epistemic_goals and isinstance(self.services, _WorkingMemoryService):
+            wm = self.services.working_memory
+            if isinstance(wm, _PendingGoalHolder):
                 wm.pending_epistemic_goals.extend(epistemic_goals)
 
         # Clear predictions once assimilated
@@ -1209,7 +1124,10 @@ class CorticalGroundingBridge:
 
         success = True
         if driver_feedback is not None:
-            success = bool(getattr(driver_feedback, "success", True))
+            try:
+                success = bool(driver_feedback.success)
+            except AttributeError:
+                success = True
         elif isinstance(post_observation, dict) and "success" in post_observation:
             success = bool(post_observation["success"])
 
@@ -1263,13 +1181,12 @@ class CorticalGroundingBridge:
     def ground_mission_instruction(
         self,
         instruction: str,
-        curr_grid: Any,
-        bg_feature: int,
-        avatar_features: set[int],
-        theory: Any,
+        *,
+        theory: Any | None = None,
+        entities: Sequence[Mapping[str, Any]] | None = None,
+        curr_grid: Any | None = None,
     ) -> dict[int, dict[str, float]]:
-        """Ground a natural-language mission or rule hint against active concepts and scene grid."""
-        import numpy as np
+        """Ground a natural-language mission or rule hint against segmented entities, theory, or grid."""
 
         from hbllm.hcir.compiler import HCIRCompiler, IntentType
 
@@ -1277,34 +1194,18 @@ class CorticalGroundingBridge:
         if not clean:
             return self.state.dialogue_role_priors
 
+        self.state.dialogue_role_priors.clear()
         self.process_dialogue(clean)
         compiler = HCIRCompiler(concept_store=self.concept_store, workspace=self.workspace)
         parsed_ast = compiler.parse_utterance(clean)
         is_goal_cmd = parsed_ast.intent == IntentType.ACT
         target_feat = compiler._resolve_feature_for_label(clean, theory) if is_goal_cmd else None
-
-        if isinstance(target_feat, int):
-            self.state.dialogue_role_priors[target_feat] = {"goal": 0.96}
-            if theory is not None:
-                for gf in list(theory.goal_features):
-                    if gf != target_feat:
-                        theory.retract_goal(gf, reason="mission_override")
-                theory.induce_candidate_goal(target_feat, evidence="grounded_dialogue")
-            if curr_grid is not None:
-                arr = np.asarray(curr_grid)
-                if arr.ndim == 2:
-                    vals, cnts = np.unique(arr, return_counts=True)
-                    for v_np, c_np in zip(vals.tolist(), cnts.tolist(), strict=False):
-                        v_int = int(v_np)
-                        if (
-                            v_int != target_feat
-                            and v_int != bg_feature
-                            and v_int not in avatar_features
-                            and int(c_np) <= 4
-                            and (theory is None or not theory.is_barrier(v_int))
-                        ):
-                            self.state.dialogue_role_priors[v_int] = {"hazard": 0.78}
-        elif theory is not None:
-            compiler.compile_utterance_to_causal_hypothesis(clean, theory=theory)
-
-        return self.state.dialogue_role_priors
+        return apply_mission_role_priors(
+            clean_instruction=clean,
+            target_feat=target_feat,
+            theory=theory,
+            compiler=compiler,
+            dialogue_role_priors=self.state.dialogue_role_priors,
+            entities=entities,
+            curr_grid=curr_grid,
+        )

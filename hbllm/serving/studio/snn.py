@@ -20,6 +20,31 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _get_live_hcir_snn_state(tenant_id: str = "default") -> tuple[Any | None, Any | None]:
+    """Safely look up live NeuromodulationEngine and SNNReasoningOperator for ``tenant_id``."""
+    try:
+        from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+        reg = get_cognitive_registry()
+        sys_obj = reg.get_or_create(tenant_id)
+        neuromod = getattr(sys_obj.services, "neuromodulation", None)
+        snn_op = None
+        reasoning_rt = getattr(sys_obj, "reasoning_runtime", None) or getattr(
+            sys_obj.services, "reasoning_runtime", None
+        )
+        registry = getattr(reasoning_rt, "registry", None) or getattr(
+            reasoning_rt, "_registry", None
+        )
+        if registry is not None and hasattr(registry, "get"):
+            snn_op = registry.get("snn_reasoning")
+        elif registry is not None and hasattr(registry, "operators"):
+            snn_op = registry.operators.get("snn_reasoning")
+        return neuromod, snn_op
+    except Exception as exc:
+        logger.debug("Live HCIR SNN lookup unavailable for tenant=%s: %s", tenant_id, exc)
+        return None, None
+
+
 @router.get("/api/snn/status")
 async def get_snn_status():
     from hbllm.network.metrics import MetricsCollector
@@ -98,11 +123,38 @@ async def get_snn_status():
                 "history": collector.get_snn_history(neuron_id),
             }
 
+    neuromod, snn_op = _get_live_hcir_snn_state()
+    snn_net = getattr(snn_op, "_snn_network", None) if snn_op is not None else None
     return {
         "status": "success",
         "priming_categories": priming_potentials,
         "attention_fatigue": attention_fatigue,
         "reflex_rules": reflexes,
+        "neuromodulation": neuromod.stats() if neuromod is not None else None,
+        "reasoning_network": (
+            {
+                "active": True,
+                "layers": list(snn_net.network.layer_names),
+                "step_count": snn_net.network.step_count,
+                "stdp_updates": snn_net.network.get_total_updates(),
+            }
+            if snn_net is not None
+            else {"active": False}
+        ),
+    }
+
+
+@router.get("/api/snn/neuromodulation")
+async def get_snn_neuromodulation(request: Request):
+    """Return live NeuromodulationEngine state and cognitive modulation factors."""
+    tenant_id = get_tenant_id(request)
+    neuromod, _ = _get_live_hcir_snn_state(tenant_id=tenant_id)
+    if neuromod is None:
+        return {"status": "not_loaded", "tenant_id": tenant_id, "neuromodulation": None}
+    return {
+        "status": "active",
+        "tenant_id": tenant_id,
+        "neuromodulation": neuromod.stats(),
     }
 
 
@@ -363,7 +415,7 @@ async def get_snn_comprehension_status():
 
 @router.get("/api/snn/plasticity")
 async def get_snn_plasticity_status():
-    """Return STDP plasticity stats: weight summaries, training history."""
+    """Return STDP / R-STDP plasticity stats from live HCIR SNNReasoningOperator and nodes."""
     node_map = get_node_map()
 
     decision_node = node_map.get("DecisionNode")
@@ -373,16 +425,34 @@ async def get_snn_plasticity_status():
         if expr_stream:
             trained_prm = getattr(expr_stream, "_trained_prm", None)
 
-    result = {
-        "status": "active" if trained_prm else "not_loaded",
+    neuromod, snn_op = _get_live_hcir_snn_state()
+    snn_net = getattr(snn_op, "_snn_network", None) if snn_op is not None else None
+
+    result: dict[str, Any] = {
+        "status": "active" if (trained_prm or snn_net) else "not_loaded",
         "stdp_rule": {
-            "learning_rate": 0.01,
-            "time_constant": 20.0,
-            "description": "Spike-Timing-Dependent Plasticity: strengthens causal (pre→post) connections",
+            "learning_rate": 0.005 if snn_net is not None else 0.01,
+            "time_constant": 0.5 if snn_net is not None else 20.0,
+            "description": "Reward-modulated STDP: strengthens causal (pre→post) connections",
         },
         "networks": [],
         "training_stats": None,
+        "learning_rate_factor": (
+            round(neuromod.get_learning_rate_factor(), 4) if neuromod is not None else 1.0
+        ),
     }
+
+    if snn_net is not None:
+        spiking_net = snn_net.network
+        result["networks"].append(
+            {
+                "name": "ReasoningNetwork",
+                "architecture": "4→6→2",
+                "layers": list(spiking_net.layer_names),
+                "step_count": spiking_net.step_count,
+                "stdp_updates": spiking_net.get_total_updates(),
+            }
+        )
 
     if trained_prm:
         # PRM network info

@@ -127,7 +127,7 @@ class HTTPAPIBenchmark:
 
             for i in range(20):
                 bucket = limiter._get_bucket(tenant)
-                if bucket.consume():
+                if bucket.try_consume():
                     allowed += 1
                 else:
                     rejected += 1

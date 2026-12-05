@@ -30,6 +30,7 @@ from hbllm.hcir.reasoning.evidence_bundle import NavigatorTaskMode
 from hbllm.hcir.reasoning.mathematical_corpus_bridge import MathematicalCorpusEngine
 from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
 from hbllm.hcir.stores.hybrid_span_index import DenseVectorIndex, HybridSpanIndex
+from hbllm.hcir.stores.postgres_span_store import PostgresSpanStore
 from hbllm.hcir.stores.span_store import (
     InMemorySpanStore,
     ISpanStore,
@@ -43,6 +44,12 @@ _TRAILING_QUERY_RE = re.compile(
     r"(?:\n|^)(?:question|query|task|prompt)\s*:\s*(.{3,500})\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+
+
+def _is_postgres_dsn(value: str | Path | None) -> bool:
+    if value is None:
+        return False
+    return os.fspath(value).strip().lower().startswith(("postgres://", "postgresql://"))
 
 
 class LargeIOService:
@@ -68,10 +75,13 @@ class LargeIOService:
         self._owns_span_store = span_store is None
         if span_store is not None:
             self.span_store = span_store
+        elif self._db_path is not None:
+            if _is_postgres_dsn(self._db_path):
+                self.span_store = PostgresSpanStore(dsn=self._db_path)
+            else:
+                self.span_store = SQLiteSpanStore(self._db_path)
         else:
-            self.span_store = (
-                SQLiteSpanStore(db_path) if db_path is not None else InMemorySpanStore()
-            )
+            self.span_store = InMemorySpanStore()
         self.hybrid_index = hybrid_index or HybridSpanIndex(
             use_native=True, dense_encoder=dense_encoder
         )
@@ -92,8 +102,9 @@ class LargeIOService:
         self._verifiers = tuple(verifiers)
         self.auto_threshold_chars = max(1024, int(auto_threshold_chars))
         self.rehydrated_documents: int = 0
-        has_persisted_store = isinstance(self.span_store, SQLiteSpanStore) and (
-            self._db_path is None or str(self._db_path) != ":memory:"
+        has_persisted_store = isinstance(self.span_store, PostgresSpanStore) or (
+            isinstance(self.span_store, SQLiteSpanStore)
+            and (self._db_path is None or str(self._db_path) != ":memory:")
         )
         if rehydrate_on_boot and (
             has_persisted_store or (db_path is not None and str(db_path) != ":memory:")
@@ -136,8 +147,12 @@ class LargeIOService:
         """Instantiate ``LargeIOService`` configured via environment / server ``data_dir``."""
         raw_db = os.getenv("HBLLM_LARGE_IO_DB", "").strip()
         resolved_db: str | Path | None = raw_db if raw_db else None
-        if resolved_db is None and data_dir is not None:
-            resolved_db = Path(data_dir) / "large_io_spans.db"
+        if resolved_db is None:
+            raw_pg = os.getenv("HBLLM_DATABASE_URL", "").strip()
+            if _is_postgres_dsn(raw_pg):
+                resolved_db = raw_pg
+            elif data_dir is not None:
+                resolved_db = Path(data_dir) / "large_io_spans.db"
         raw_thresh = os.getenv("HBLLM_LARGE_IO_THRESHOLD_CHARS", "").strip()
         threshold = int(raw_thresh) if raw_thresh.isdigit() else (auto_threshold_chars or 32_000)
         return cls(
@@ -148,7 +163,7 @@ class LargeIOService:
         )
 
     def rehydrate_from_store(self) -> int:
-        """Rebuild in-memory hybrid & hierarchy indexes from persisted ``SQLiteSpanStore``."""
+        """Rebuild in-memory hybrid & hierarchy indexes from persisted span stores."""
         reloaded = 0
         for tenant_id, doc_id in self.span_store.list_all_documents():
             spans = self.span_store.list_document_spans(tenant_id, doc_id)
@@ -209,7 +224,9 @@ class LargeIOService:
         return reindexed
 
     def close(self) -> None:
-        if self._owns_span_store and isinstance(self.span_store, SQLiteSpanStore):
+        if self._owns_span_store and isinstance(
+            self.span_store, (SQLiteSpanStore, PostgresSpanStore)
+        ):
             self.span_store.close()
 
     @property

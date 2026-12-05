@@ -27,6 +27,7 @@ class CorticalGroundingState:
         "active_predictions": RetentionPolicy.EPISODE_LOCAL,
         "last_surprise_alerts": RetentionPolicy.EPISODE_LOCAL,
         "pending_epistemic_goals": RetentionPolicy.EPISODE_LOCAL,
+        "grounded_mission_text": RetentionPolicy.EPISODE_LOCAL,
     }
 
     step_counter: int = 0
@@ -40,6 +41,7 @@ class CorticalGroundingState:
     last_feature_concept_ids: dict[int, str] = field(default_factory=dict)
     last_role_priors: dict[int, dict[str, float]] = field(default_factory=dict)
     dialogue_role_priors: dict[int, dict[str, float]] = field(default_factory=dict)
+    grounded_mission_text: str | None = None
     last_scene_sig: tuple[Any, ...] | None = None
     episode_feature_memory: dict[int, PerceptualFeatureVector] = field(default_factory=dict)
     cached_entity_features: dict[str, PerceptualFeatureVector] = field(default_factory=dict)

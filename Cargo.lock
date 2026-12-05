@@ -365,14 +365,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hbllm_confidence"
-version = "0.1.0"
-dependencies = [
- "pyo3",
- "regex",
-]
-
-[[package]]
 name = "hbllm_hcir_graph"
 version = "0.1.0"
 dependencies = [
@@ -392,13 +384,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hbllm_network_utils"
-version = "0.1.0"
-dependencies = [
- "pyo3",
-]
-
-[[package]]
 name = "hbllm_perception_rs"
 version = "0.1.0"
 dependencies = [
@@ -406,15 +391,6 @@ dependencies = [
  "ndarray 0.17.2",
  "ort",
  "pyo3",
- "rayon",
-]
-
-[[package]]
-name = "hbllm_policy_eval"
-version = "0.1.0"
-dependencies = [
- "pyo3",
- "regex",
 ]
 
 [[package]]
@@ -447,10 +423,8 @@ dependencies = [
 name = "hbllm_structure_matcher"
 version = "0.1.0"
 dependencies = [
- "parking_lot",
  "pyo3",
  "serde",
- "serde_json",
 ]
 
 [[package]]

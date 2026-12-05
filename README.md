@@ -7,8 +7,8 @@
   <p><em>Nodes emit intent. Operators calculate. HCIR owns state. Zero cloud dependencies required in the core reasoning loop.</em></p>
 
   [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
-  [![Rust](https://img.shields.io/badge/Rust-13%20Crates-orange.svg)](https://www.rust-lang.org/)
-  [![Tests](https://img.shields.io/badge/Tests-331%20Core%20%2B%2084%20Plugin%20Suites-brightgreen.svg)](#)
+  [![Rust](https://img.shields.io/badge/Rust-10%20Crates-orange.svg)](https://www.rust-lang.org/)
+  [![Tests](https://img.shields.io/badge/Tests-320%20Core%20%2B%2084%20Plugin%20Suites-brightgreen.svg)](#)
   [![Held-Out v2](https://img.shields.io/badge/Held--Out%20v2-94.2%25%20Zero--Shot%20(0%20LLM%20Tokens)-cyan.svg)](#verified-benchmarks)
   [![Large I/O](https://img.shields.io/badge/Large%20I%2FO-1M%2B%20In%20%2F%20500k%2B%20Out%20(0%20LLM)-purple.svg)](docs/architecture/large-scale-io.md)
   [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE.md)
@@ -37,7 +37,7 @@ Instead of relying on an autoregressive transformer as the primary brain, **HBLL
 - **100% LLM-Free Cognitive Core:** World modeling, active inference, Pearl's *do(a)* causal induction (`TransitionKnowledgeBase`), symbol grounding (`hbllm.hcir.grounding`), **16** composable reasoning operators (`hbllm.hcir.reasoning`, including `ContextNavigatorOperator` and `MathematicalDiscoveryOperator`), `1M+`/`500k+` out-of-core Large-I/O & verified compilation (`OutputCompiler`), neuromorphic SNN dynamics (`hbllm.hcir.snn`), and multilingual dialogue (`hbllm.hcir.language`) run deterministically with **0 LLM tokens**.
 - **Domain-Agnostic General Intelligence:** All core mechanisms operate on universal spatial, causal, topological, and relational primitives — never task-specific heuristics. Environment adapters live cleanly outside `hbllm/` in `plugins/`.
 - **Governed Real-World Capabilities:** File inspection, AST analysis, memory recall, graph explanation (`ConceptExplainer`), autonomous curiosity (`EpistemicCuriosityController`), and web fetch execute through `CommandDispatcher` and `CapabilitySandboxManager`.
-- **Native Rust Acceleration:** 13 optional Rust/PyO3 crates (with automatic pure-Python fallbacks) accelerate structural-sharing graph snapshots, BLAKE3 canonical hashing, parallel rollout simulation, subgraph isomorphism, SIMD math, and vector search.
+- **Native Rust Acceleration:** 10 optional Rust/PyO3 crates (with automatic pure-Python fallbacks) accelerate structural-sharing graph snapshots, BLAKE3 canonical hashing, parallel rollout/SSP/weighted cut-set/Betti planning ALUs, subgraph isomorphism, SNN SIMD ALUs, disk-backed `HybridSpanIndex`, and vector search.
 
 ```text
   Observation / Dialogue ──► build_cognitive_system() [Single Composition Root]
@@ -75,11 +75,11 @@ Instead of relying on an autoregressive transformer as the primary brain, **HBLL
 | **Language & Reading** | Non-LLM multilingual runtime (`en`, `si`, `ta`), `ConstructionNode` grammar + gradable hedges/referent ranking, `DiscourseComposer`, open-relation morphological filtering, epistemic modality/taint firewall (`FICTIONAL` → prose/style only, zero world beliefs or executable skills), resumable Track T4 `ReadingCurriculumIngestor` (`ingest_span_store`) | `hbllm.hcir.language` | [Language & Reading](docs/architecture/language-and-reading.md) |
 | **Composable Reasoning** | 16 immutable-snapshot operators (`Deduction`, `Abduction`, `Causal`, `Spatial` + declarative `RelationCompositionPolicy`, `MathematicalDiscovery`, `ContextNavigator`, `Analogy`, …), `MathematicalCorpusEngine`, `OutputCompiler`, `ContractRegistry` | `hbllm.hcir.reasoning` | [Execution Runtime](docs/architecture/cognitive-execution-runtime.md) |
 | **Large-Scale Out-of-Core I/O** | `SQLiteSpanStore` + Rust `span_ops.rs` (`NativeHybridSpanIndex`), `HierarchicalCorpusIndex`, bounded `LargeIOService`, `OutOfCoreTrainingCorpus`, verified compilation dataset export | `hbllm.hcir.stores` / `hbllm.serving` | [Large-Scale I/O](docs/architecture/large-scale-io.md) |
-| **Neuromorphic SNN** | LIF neurons, STDP, STP, WTA, cortical oscillations, `NeuromodulationEngine`, SNN perception | `hbllm.hcir.snn` | [SNN Engine](docs/architecture/snn-cognitive-engine.md) |
+| **Neuromorphic SNN** | LIF/Izhikevich neurons, R-STDP, `NeuromodulationEngine`, `SpikingEligibilityTracker`, `SpikingReflexArc`, `SpikingAssociativeIndex` (k-WTA), `ReasoningNetwork`, SNN perception gating & Rust SIMD ALUs | `hbllm.hcir.snn` | [SNN Engine](docs/architecture/snn-cognitive-engine.md) |
 | **Capabilities & Curiosity** | `CommandDispatcher`, `ConceptExplainer`, `EpistemicCuriosityController`, bipolar `BeliefConflictResolver`, stateless `math.*` / `math.fuzzy.*` ALUs, sandboxed tools | `hbllm.hcir.capabilities` | [Capabilities](docs/architecture/capabilities-and-curiosity.md) |
 | **Homoiconic Skills & Seed** | Parameterized `SkillNode` (`bytecode_stream`), serializable `SymbolicExpr` ASTs, uniform bottom-up hierarchical `LibraryLearner` (`Opcode.CALL` folding across planning, language, and role plugins), `RolePluginTrainer` (`plugins/hbllm_role_trainer/`), innate `.hcir` seed (`hbllm.hcir.seed`) | `hbllm.hcir.skills` | [World Model API](docs/api/world-model.md) |
 | **Security & Serving** | FastAPI REST + MCP server, per-tenant `CognitiveSystemRegistry` Pure-HCIR routing, `CognitiveBlackbox` driver, fail-closed `JWTAuthMiddleware`, two-tier subprocess sandboxing (`run_sandboxed_command`) | `hbllm.serving` / `hbllm.drivers` / `hbllm.security` | [Security](docs/security.md) |
-| **Native Rust Substrate** | 13 Rust crates (`hbllm_hcir_graph`, `hbllm_simulation_engine`, `hbllm_structure_matcher`, `hbllm_compute`, …) | `rust/` / `hbllm.native` | [Rust Kernels](docs/api/rust-kernels.md) |
+| **Native Rust Substrate** | 10 Rust crates (`hbllm_hcir_graph`, `hbllm_simulation_engine`, `hbllm_structure_matcher`, `hbllm_compute`, …) | `rust/` / `hbllm.native` | [Rust Kernels](docs/api/rust-kernels.md) |
 
 ---
 
@@ -112,6 +112,21 @@ Measured across crisp baseline **A**, fuzzy grounding **B** (`α = 0.65`), fuzzy
 | **B (Fuzzy / Crisp)** | `0.9500` | `1.0000` | **`20/20`** | `0/20` | `30.78 / 41.92 ms` |
 | **C (Crisp / Fuzzy)** | `0.9500` | `1.0000` | `0/20` | **`20/20`** | `25.55 / 32.53 ms` |
 | **D (Fuzzy / Fuzzy)** | `0.9500` | `1.0000` | **`20/20`** | **`20/20`** | `30.01 / 43.72 ms` |
+
+### Latest Closed-Loop, Language & Latency Verification (`e22ab96f`, 2026-12-05)
+
+All evaluations executed with `--fuzzy-grounding --fuzzy-reasoning`, **0 LLM tokens**, and **0 exploration deaths** across `320` handcrafted closed-loop trials (`287 / 320` = **`0.8969`** combined zero-shot, reports archived in [`reports/dev/`](reports/dev/LEDGER.md)):
+
+| Suite (`mode`) | Zero-Shot Solve (95% CI) | Generality | Cross-Seed Transfer (`skills`) | Mean p50 / p95 | Highlights |
+|---|---|---|---|---|---|
+| **`dev` (`handcrafted`)** | **0.9375** (`75/80`, `[0.8619, 0.9730]`) | `0.7209` | **1.0000** (`76/76`, `510`) | `4.76 / 24.02 ms` | `push=1.0`, `reach=1.0`, `symbolic=1.0`, `nav=0.75` |
+| **`dev` (`snn`)** | **0.9375** (`75/80`, `[0.8619, 0.9730]`) | `0.7209` | **1.0000** (`76/76`, `510`) | `6.27 / 53.02 ms` | **100% parity** with `handcrafted` (`SNNPerceptualFeatureExtractor`) |
+| **`independent` (`handcrafted`)** | **0.9250** (`37/40`, `[0.8014, 0.9742]`) | `0.8083` | **0.9722** (`35/36`, `90`) | `6.26 / 99.06 ms` | `external_minigrid=1.0000` (`30/30`), `frozenlake=0.70` |
+| **`widened_dev` (`handcrafted`)** | **0.8917** (`107/120`, `[0.8234, 0.9356]`) | `0.8253` | **0.9912** (`113/114`, `596`) | `6.88 / 49.37 ms` | Up from `0.7750`; `stochastic_wind=0.90`, `partial_obs=1.0` |
+| **`novelty` (`handcrafted`)** | **0.8500** (`68/80`, `[0.7559, 0.9121]`) | `0.8243` | **0.9167** (`66/72`, `209`) | `3.70 / 8.38 ms` | `palette_swap=1.0`, `maze_15x15=1.0`, `two_keys=1.0` |
+
+- **Pure-HCIR Language Held-Out:** `language_heldout.yaml` **`24/24` (`1.0000`)**; `language_multilingual_heldout.yaml` **`8/8` (`1.0000`)** (`en`, `si`, `ta`, fuzzy hedges, unknown instruction).
+- **SGE & Strict Latency Profile (`reports/profile/profile_e22ab96f.json`):** `hbllm bench sge` **`4/4`** (`383.82 ms`); `10/10` Rust crates active (`Decisional Cycle p50=0.266 ms / p95=0.333 ms` `<= 10 ms`; `32×32` E2E `CPU p50=2.49 ms / p95=3.95 ms`, `Wall p50=2.66 ms / p95=17.72 ms` `<= 45 ms`).
 
 > For native simulator benchmarks (`crafter`, `minigrid`, `gym_sokoban`, `overcooked_ai_py`, `minihack`, `ai2thor`, `safety_gymnasium`, `alfworld`, `arc_agi`), see **[Benchmarks & Profiling](docs/api/benchmarks.md)**.
 
@@ -198,13 +213,13 @@ hbllm plugin list                   # List installed plugins in plugins/
 
 | Metric | Value |
 |---|---|
-| Core source modules (`hbllm/`) | **597** Python files (`100%` LLM-free core & serving; legacy `memory`/`model`/`modules`/`data` removed) |
-| HCIR Cognitive OS (`hbllm/hcir/`) | **346** Python files (`hbllm.hcir.seed`, `hbllm.hcir.fuzzy`, `hbllm.hcir.kernel`, ...) |
-| Cortical World Model (`hbllm/hcir/world/`) | **40** Python files across active cortical stages & subpackages |
+| Core source modules (`hbllm/`) | **603** Python files (`100%` LLM-free core & serving; legacy `memory`/`model`/`modules`/`data` removed) |
+| HCIR Cognitive OS (`hbllm/hcir/`) | **345** Python files (`hbllm.hcir.seed`, `hbllm.hcir.fuzzy`, `hbllm.hcir.kernel`, ...) |
+| Cortical World Model (`hbllm/hcir/world/`) | **41** Python files across active cortical stages & subpackages |
 | Reasoning operators (`hbllm/hcir/reasoning/`) | **16** default composable operators (`0` LLM dependencies) |
-| Workspace tiers | **4** (`Working`, `Brain`, `Persistent`, `Meta`) + out-of-core `SQLiteSpanStore` |
-| Test suites | **331** core test files (`tests/`) + **84** plugin test files (`plugins/`) |
-| Rust crates (`rust/`) | **13** PyO3 native acceleration crates |
+| Workspace tiers | **4** (`Working`, `Brain`, `Persistent`, `Meta`) + out-of-core `SQLiteSpanStore` / `PostgresSpanStore` |
+| Test suites | **320** core test files (`tests/`) + **84** plugin test files (`plugins/`) |
+| Rust crates (`rust/`) | **10** PyO3 native acceleration crates |
 
 ---
 

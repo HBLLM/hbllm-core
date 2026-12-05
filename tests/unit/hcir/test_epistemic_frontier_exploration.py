@@ -14,12 +14,12 @@ def test_epistemic_frontier_detection() -> None:
     unobserved_mask[:, 5:] = True  # columns 5..9 are unobserved
 
     avatar_pos = (5, 2)
-    barrier_cells = {(3, 4), (4, 4)}
+    blocked_nodes = {(3, 4), (4, 4)}
 
     frontiers = EpistemicFrontierDetector.detect_frontiers(
         avatar_pos=avatar_pos,
         unobserved_mask=unobserved_mask,
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=grid_shape,
         step_size=1,
     )
@@ -27,7 +27,7 @@ def test_epistemic_frontier_detection() -> None:
     assert len(frontiers) > 0
     for (r, c), score in frontiers:
         assert c == 4
-        assert (r, c) not in barrier_cells
+        assert (r, c) not in blocked_nodes
         assert score > 0.0
 
     top_pos, _top_score = frontiers[0]
@@ -52,13 +52,13 @@ def test_decompose_goal_with_epistemic_frontier() -> None:
     unobserved_mask = np.zeros(grid_shape, dtype=bool)
     unobserved_mask[4:, :] = True  # rows 4..9 unobserved
 
-    barrier_cells: set[tuple[int, int]] = set()
+    blocked_nodes: set[tuple[int, int]] = set()
 
     active_goal = decomposer.decompose_goal(
         workspace=workspace,
         primary_goal=primary_goal,
         avatar_pos=avatar_pos,
-        barrier_cells=barrier_cells,
+        blocked_nodes=blocked_nodes,
         grid_shape=grid_shape,
         candidate_subgoals=[],
         unobserved_mask=unobserved_mask,

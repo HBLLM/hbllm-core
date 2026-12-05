@@ -40,12 +40,25 @@ def test_native_compute_kernel_abi_and_ffi_bounds() -> None:
         "fast_astar_search",
         "kuramoto_phase_step_simd",
         "snn_step_lif_simd",
+        "snn_patch_forward_simd",
+        "snn_continuous_encode_simd",
+        "snn_eligibility_step_simd",
+        "snn_sparse_wta_topk",
         "grid_cell_path_integrate_simd",
         "forecast_hazard_density_simd",
         "causal_attribution_simd",
         "bitboard_simulate_rollout",
     ):
         assert hasattr(hbllm_compute, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_patch_forward_simd([], [], [], [], [], [], [])
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_continuous_encode_simd([], [], [])
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_eligibility_step_simd([1.0], -1.0, 1.0, [])
+    with pytest.raises(ValueError):
+        hbllm_compute.snn_sparse_wta_topk([1], [], [], [])
 
     path = hbllm_compute.fast_astar_search(5, 5, (0, 0), (4, 4), [(2, 2)])
     assert path is not None and path[0] == (0, 0) and path[-1] == (4, 4)
@@ -112,8 +125,27 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "evaluate_support_stability",
         "search_frontier_bfs",
         "search_geodesic_reach",
+        "analyze_weighted_cut_set",
+        "compute_weighted_min_cut",
+        "compute_betti_invariants",
     ):
         assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_betti_invariants(0, 0, [])
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_betti_invariants(2, 2, [True, False])
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.analyze_weighted_cut_set(0, 0, 0, 0, 0, 0, [], [], [], 1.5)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.analyze_weighted_cut_set(2, 2, 0, 0, 1, 1, [False], [], [], 1.5)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_weighted_min_cut(0, 0, 0, 0, 0, 0, [], [], [])
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.compute_weighted_min_cut(
+            2, 2, 0, 0, 1, 1, [True, True], [False, False], []
+        )
 
     searcher = hbllm_simulation_engine.NativeAdversarialSearcher()
     with pytest.raises(ValueError):
@@ -137,25 +169,19 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
 
 
 def test_all_other_native_crates_abi() -> None:
-    """Verify remaining 9 Rust extension modules load and expose expected symbols."""
+    """Verify remaining 6 Rust extension modules load and expose expected symbols."""
     import hbllm_concept_extract
-    import hbllm_confidence
     import hbllm_data_tools_rs
     import hbllm_knowledge_graph
-    import hbllm_network_utils
     import hbllm_perception_rs
-    import hbllm_policy_eval
     import hbllm_structure_matcher
     import hbllm_tokenizer_rs
 
     expected = {
         hbllm_concept_extract: ("extract_text_keywords", "extract_query_rules"),
-        hbllm_confidence: ("estimate_confidence", "quick_score"),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
         hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
-        hbllm_network_utils: ("CircuitBreaker", "RateLimiter"),
         hbllm_perception_rs: ("VisionEngine", "ChangeDetector"),
-        hbllm_policy_eval: ("PolicySet",),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
     }
