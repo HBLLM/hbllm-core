@@ -391,7 +391,6 @@ dependencies = [
  "ndarray 0.17.2",
  "ort",
  "pyo3",
- "rayon",
 ]
 
 [[package]]
@@ -424,10 +423,8 @@ dependencies = [
 name = "hbllm_structure_matcher"
 version = "0.1.0"
 dependencies = [
- "parking_lot",
  "pyo3",
  "serde",
- "serde_json",
 ]
 
 [[package]]

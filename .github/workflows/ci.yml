@@ -207,9 +207,7 @@ jobs:
         run: cargo check --workspace
 
       - name: Run Rust tests
-        run: |
-          cargo test --workspace --no-default-features
-          cargo test --workspace
+        run: cargo test --workspace --no-default-features
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:

@@ -10,7 +10,7 @@ description: >-
 
 ## 1. Rust PyO3 ALU Discipline (`rust/` — 10 Crates)
 - **Identical Python Fallbacks:** Every Rust function under `rust/*/src/` (`hcir_graph`, `simulation_engine`, `compute_kernel`, `structure_matcher`, `semantic_search`, `knowledge_graph`, `perception`, `concept_extract`, `data_tools`, `tokenizer`) must match its pure-Python fallback cleanly (`SubstrateDivergenceError` / parity tests).
-- **Immediate Rebuild After Edits:** Immediately run `maturin develop --manifest-path rust/<crate>/Cargo.toml --release` inside `.venv` after modifying any `.rs` file so installed `.so` wheels never drift from source.
+- **Immediate Rebuild After Edits:** Immediately rebuild inside the crate directory — `(cd rust/<crate> && VIRTUAL_ENV="$PWD/../../.venv" PYO3_PYTHON="$PWD/../../.venv/bin/python" maturin develop --release)` — after modifying any `.rs` file so installed `.so` wheels never drift from source. Never pass `--manifest-path` from the repo root, because `maturin` picks up the root `pyproject.toml` (`hbllm`) and clobbers the editable install.
 - **ABI Registry Tests:** Update `tests/unit/architecture/test_rust_abi_version.py` whenever PyO3 exports are added, renamed, or removed.
 
 ## 2. Neuromorphic SNN Boundaries (`hbllm/hcir/snn/`)
@@ -25,6 +25,7 @@ description: >-
 
 ## Verification
 ```bash
+PYO3_PYTHON="$PWD/.venv/bin/python" cargo test --workspace --no-default-features
 HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_rust_abi_version.py tests/unit/snn/ tests/unit/hcir/test_modern_planning_alus.py -q
 .venv/bin/python -m hbllm bench dev --perception handcrafted --fuzzy-grounding --fuzzy-reasoning
 .venv/bin/python -m hbllm bench dev --perception snn --fuzzy-grounding --fuzzy-reasoning

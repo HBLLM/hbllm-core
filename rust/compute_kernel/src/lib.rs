@@ -1432,62 +1432,45 @@ fn lif_integrate_and_normalize(
     (normed, final_v)
 }
 
-/// Layer-0 ALU: 5x5x4 patch + delta + kinematic scalar spiking LIF forward pass.
-#[pyfunction]
-#[pyo3(signature = (patch_ch, delta_patch, scalars, syn_patch, syn_delta, syn_kin, syn_bias, init_v=None, decay=0.65, num_steps=4, threshold=0.85))]
 #[allow(clippy::too_many_arguments)]
-pub fn snn_patch_forward_simd(
-    patch_ch: Vec<u8>,
-    delta_patch: Vec<f32>,
-    scalars: Vec<f32>,
-    syn_patch: Vec<f32>,
-    syn_delta: Vec<f32>,
-    syn_kin: Vec<f32>,
-    syn_bias: Vec<f32>,
-    init_v: Option<Vec<f32>>,
+fn snn_patch_forward_core(
+    patch_ch: &[u8],
+    delta_patch: &[f32],
+    scalars: &[f32],
+    syn_patch: &[f32],
+    syn_delta: &[f32],
+    syn_kin: &[f32],
+    syn_bias: &[f32],
+    init_v: Option<&[f32]>,
     decay: f32,
     num_steps: usize,
     threshold: f32,
-) -> PyResult<(Vec<f32>, Vec<f32>)> {
+) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
     let m_dim = syn_bias.len();
     if m_dim == 0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "syn_bias must not be empty",
-        ));
+        return Err("syn_bias must not be empty");
     }
     if patch_ch.len() != 25 || delta_patch.len() != 25 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "patch_ch and delta_patch must have length 25 (5x5)",
-        ));
+        return Err("patch_ch and delta_patch must have length 25 (5x5)");
     }
     if syn_patch.len() != m_dim * 100 || syn_delta.len() != m_dim * 25 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "syn_patch/syn_delta size mismatch with syn_bias",
-        ));
+        return Err("syn_patch/syn_delta size mismatch with syn_bias");
     }
     let s_dim = scalars.len();
     if syn_kin.len() != m_dim * s_dim {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "syn_kin length must equal len(syn_bias) * len(scalars)",
-        ));
+        return Err("syn_kin length must equal len(syn_bias) * len(scalars)");
     }
     if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required",
-        ));
+        return Err("num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required");
     }
-    if let Some(ref iv) = init_v {
+    if let Some(iv) = init_v {
         if iv.len() != m_dim {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "init_v length must match len(syn_bias)",
-            ));
+            return Err("init_v length must match len(syn_bias)");
         }
     }
-    for &ch in &patch_ch {
+    for &ch in patch_ch {
         if ch >= 4 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "patch_ch channel index must be < 4",
-            ));
+            return Err("patch_ch channel index must be < 4");
         }
     }
 
@@ -1512,11 +1495,81 @@ pub fn snn_patch_forward_simd(
     }
 
     Ok(lif_integrate_and_normalize(
-        &currents,
+        &currents, init_v, decay, num_steps, threshold,
+    ))
+}
+
+/// Layer-0 ALU: 5x5x4 patch + delta + kinematic scalar spiking LIF forward pass.
+#[pyfunction]
+#[pyo3(signature = (patch_ch, delta_patch, scalars, syn_patch, syn_delta, syn_kin, syn_bias, init_v=None, decay=0.65, num_steps=4, threshold=0.85))]
+#[allow(clippy::too_many_arguments)]
+pub fn snn_patch_forward_simd(
+    patch_ch: Vec<u8>,
+    delta_patch: Vec<f32>,
+    scalars: Vec<f32>,
+    syn_patch: Vec<f32>,
+    syn_delta: Vec<f32>,
+    syn_kin: Vec<f32>,
+    syn_bias: Vec<f32>,
+    init_v: Option<Vec<f32>>,
+    decay: f32,
+    num_steps: usize,
+    threshold: f32,
+) -> PyResult<(Vec<f32>, Vec<f32>)> {
+    snn_patch_forward_core(
+        &patch_ch,
+        &delta_patch,
+        &scalars,
+        &syn_patch,
+        &syn_delta,
+        &syn_kin,
+        &syn_bias,
         init_v.as_deref(),
         decay,
         num_steps,
         threshold,
+    )
+    .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
+}
+
+fn snn_continuous_encode_core(
+    features: &[f32],
+    weights: &[f32],
+    bias: &[f32],
+    init_v: Option<&[f32]>,
+    decay: f32,
+    num_steps: usize,
+    threshold: f32,
+) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
+    let m_dim = bias.len();
+    let d_dim = features.len();
+    if m_dim == 0 || d_dim == 0 {
+        return Err("features and bias must not be empty");
+    }
+    if weights.len() != m_dim * d_dim {
+        return Err("weights length must equal len(bias) * len(features)");
+    }
+    if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
+        return Err("num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required");
+    }
+    if let Some(iv) = init_v {
+        if iv.len() != m_dim {
+            return Err("init_v length must match len(bias)");
+        }
+    }
+
+    let mut currents = vec![0.0f64; m_dim];
+    for m in 0..m_dim {
+        let mut acc = bias[m] as f64;
+        let w_base = m * d_dim;
+        for d in 0..d_dim {
+            acc += (weights[w_base + d] as f64) * (features[d] as f64);
+        }
+        currents[m] = acc;
+    }
+
+    Ok(lif_integrate_and_normalize(
+        &currents, init_v, decay, num_steps, threshold,
     ))
 }
 
@@ -1532,48 +1585,45 @@ pub fn snn_continuous_encode_simd(
     num_steps: usize,
     threshold: f32,
 ) -> PyResult<(Vec<f32>, Vec<f32>)> {
-    let m_dim = bias.len();
-    let d_dim = features.len();
-    if m_dim == 0 || d_dim == 0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "features and bias must not be empty",
-        ));
-    }
-    if weights.len() != m_dim * d_dim {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "weights length must equal len(bias) * len(features)",
-        ));
-    }
-    if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required",
-        ));
-    }
-    if let Some(ref iv) = init_v {
-        if iv.len() != m_dim {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "init_v length must match len(bias)",
-            ));
-        }
-    }
-
-    let mut currents = vec![0.0f64; m_dim];
-    for m in 0..m_dim {
-        let mut acc = bias[m] as f64;
-        let w_base = m * d_dim;
-        for d in 0..d_dim {
-            acc += (weights[w_base + d] as f64) * (features[d] as f64);
-        }
-        currents[m] = acc;
-    }
-
-    Ok(lif_integrate_and_normalize(
-        &currents,
+    snn_continuous_encode_core(
+        &features,
+        &weights,
+        &bias,
         init_v.as_deref(),
         decay,
         num_steps,
         threshold,
-    ))
+    )
+    .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
+}
+
+fn snn_eligibility_step_core(
+    traces: Vec<f32>,
+    dt_sec: f32,
+    tau_sec: f32,
+    fired_indices: &[usize],
+    spike_gain: f32,
+    prune_floor: f32,
+) -> Result<Vec<f32>, &'static str> {
+    if dt_sec < 0.0 || tau_sec <= 0.0 || prune_floor < 0.0 {
+        return Err("dt_sec >= 0, tau_sec > 0, and prune_floor >= 0 required");
+    }
+    let decay = (-(dt_sec as f64) / (tau_sec as f64)).exp();
+    let mut out: Vec<f32> = traces
+        .into_iter()
+        .map(|val| ((val as f64) * decay) as f32)
+        .collect();
+    for &idx in fired_indices {
+        if idx < out.len() {
+            out[idx] = (out[idx] + spike_gain).clamp(0.0, 4.0);
+        }
+    }
+    for val in &mut out {
+        if *val < prune_floor {
+            *val = 0.0;
+        }
+    }
+    Ok(out)
 }
 
 /// Layer-0 ALU: Exponential continuous-time spiking eligibility trace decay & update.
@@ -1587,62 +1637,39 @@ pub fn snn_eligibility_step_simd(
     spike_gain: f32,
     prune_floor: f32,
 ) -> PyResult<Vec<f32>> {
-    if dt_sec < 0.0 || tau_sec <= 0.0 || prune_floor < 0.0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "dt_sec >= 0, tau_sec > 0, and prune_floor >= 0 required",
-        ));
-    }
-    let decay = (-(dt_sec as f64) / (tau_sec as f64)).exp();
-    let mut out: Vec<f32> = traces
-        .into_iter()
-        .map(|val| ((val as f64) * decay) as f32)
-        .collect();
-    for idx in fired_indices {
-        if idx < out.len() {
-            out[idx] = (out[idx] + spike_gain).clamp(0.0, 4.0);
-        }
-    }
-    for val in &mut out {
-        if *val < prune_floor {
-            *val = 0.0;
-        }
-    }
-    Ok(out)
+    snn_eligibility_step_core(
+        traces,
+        dt_sec,
+        tau_sec,
+        &fired_indices,
+        spike_gain,
+        prune_floor,
+    )
+    .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
 }
 
-/// Layer-0 ALU: Sparse spiking / soft k-WTA associative retrieval over CSR token bags.
-#[pyfunction]
-#[pyo3(signature = (query_tokens, doc_offsets, doc_tokens, doc_weights, top_k=24, lateral_inhibition=0.2, threshold=0.05))]
-pub fn snn_sparse_wta_topk(
-    query_tokens: Vec<u64>,
-    doc_offsets: Vec<usize>,
-    doc_tokens: Vec<u64>,
-    doc_weights: Vec<f32>,
+fn snn_sparse_wta_topk_core(
+    query_tokens: &[u64],
+    doc_offsets: &[usize],
+    doc_tokens: &[u64],
+    doc_weights: &[f32],
     top_k: usize,
     lateral_inhibition: f32,
     threshold: f32,
-) -> PyResult<Vec<(usize, f32)>> {
+) -> Result<Vec<(usize, f32)>, &'static str> {
     if doc_offsets.is_empty() {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "doc_offsets must contain at least one boundary element",
-        ));
+        return Err("doc_offsets must contain at least one boundary element");
     }
     if doc_tokens.len() != doc_weights.len() {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "doc_tokens and doc_weights must have equal length",
-        ));
+        return Err("doc_tokens and doc_weights must have equal length");
     }
     if !(0.0..=1.0).contains(&lateral_inhibition) {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "lateral_inhibition must be in [0.0, 1.0]",
-        ));
+        return Err("lateral_inhibition must be in [0.0, 1.0]");
     }
     let mut prev_off = 0usize;
-    for &off in &doc_offsets {
+    for &off in doc_offsets {
         if off < prev_off || off > doc_tokens.len() {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "doc_offsets must be non-decreasing and <= len(doc_tokens)",
-            ));
+            return Err("doc_offsets must be non-decreasing and <= len(doc_tokens)");
         }
         prev_off = off;
     }
@@ -1652,7 +1679,7 @@ pub fn snn_sparse_wta_topk(
         return Ok(Vec::new());
     }
 
-    let q_set: HashSet<u64> = query_tokens.into_iter().collect();
+    let q_set: HashSet<u64> = query_tokens.iter().copied().collect();
     let mut raw_scores = vec![0.0f64; n_docs];
     let mut pos_sum = 0.0f64;
     let mut pos_count = 0usize;
@@ -1704,6 +1731,30 @@ pub fn snn_sparse_wta_topk(
     hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     hits.truncate(top_k);
     Ok(hits)
+}
+
+/// Layer-0 ALU: Sparse spiking / soft k-WTA associative retrieval over CSR token bags.
+#[pyfunction]
+#[pyo3(signature = (query_tokens, doc_offsets, doc_tokens, doc_weights, top_k=24, lateral_inhibition=0.2, threshold=0.05))]
+pub fn snn_sparse_wta_topk(
+    query_tokens: Vec<u64>,
+    doc_offsets: Vec<usize>,
+    doc_tokens: Vec<u64>,
+    doc_weights: Vec<f32>,
+    top_k: usize,
+    lateral_inhibition: f32,
+    threshold: f32,
+) -> PyResult<Vec<(usize, f32)>> {
+    snn_sparse_wta_topk_core(
+        &query_tokens,
+        &doc_offsets,
+        &doc_tokens,
+        &doc_weights,
+        top_k,
+        lateral_inhibition,
+        threshold,
+    )
+    .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
 }
 
 #[pymodule]
@@ -1946,14 +1997,14 @@ mod tests {
         let syn_delta = vec![0.01f32; m_dim * 25];
         let syn_kin = vec![0.1f32; m_dim * 5];
         let syn_bias: Vec<f32> = (0..m_dim).map(|m| 0.05 * (m as f32)).collect();
-        let (normed, v) = snn_patch_forward_simd(
-            patch_ch,
-            delta_patch,
-            scalars,
-            syn_patch,
-            syn_delta,
-            syn_kin,
-            syn_bias,
+        let (normed, v) = snn_patch_forward_core(
+            &patch_ch,
+            &delta_patch,
+            &scalars,
+            &syn_patch,
+            &syn_delta,
+            &syn_kin,
+            &syn_bias,
             None,
             0.65,
             4,
@@ -1969,25 +2020,25 @@ mod tests {
             .collect();
         let bias = vec![0.1f32, -0.1, 0.2, 0.0];
         let (cnorm, cv) =
-            snn_continuous_encode_simd(feats, weights, bias, None, 0.65, 4, 0.85).unwrap();
+            snn_continuous_encode_core(&feats, &weights, &bias, None, 0.65, 4, 0.85).unwrap();
         assert_eq!(cnorm.len(), 4);
         assert_eq!(cv.len(), 4);
     }
 
     #[test]
     fn test_snn_eligibility_and_sparse_wta_alus() {
-        let out = snn_eligibility_step_simd(vec![1.0, 0.04], 1.0, 2.0, vec![1], 0.8, 0.05).unwrap();
+        let out = snn_eligibility_step_core(vec![1.0, 0.04], 1.0, 2.0, &[1], 0.8, 0.05).unwrap();
         assert!((out[0] - (-0.5f64).exp() as f32).abs() < 1e-5);
         assert!(out[1] > 0.7);
 
-        let pruned = snn_eligibility_step_simd(vec![0.05], 5.0, 1.0, vec![], 1.0, 0.05).unwrap();
+        let pruned = snn_eligibility_step_core(vec![0.05], 5.0, 1.0, &[], 1.0, 0.05).unwrap();
         assert_eq!(pruned[0], 0.0);
 
-        let hits = snn_sparse_wta_topk(
-            vec![10, 20],
-            vec![0, 2, 4],
-            vec![10, 20, 30, 40],
-            vec![1.0, 1.0, 1.0, 1.0],
+        let hits = snn_sparse_wta_topk_core(
+            &[10, 20],
+            &[0, 2, 4],
+            &[10, 20, 30, 40],
+            &[1.0, 1.0, 1.0, 1.0],
             2,
             0.2,
             0.05,
