@@ -957,3 +957,144 @@ def test_engine_active_plan_queue_retained_when_expected_effects_match() -> None
         )
     )
     assert len(engine.planner.active_plan_queue) == 0
+
+
+def test_uncalibrated_wall_bump_does_not_probe_adjacent_entity() -> None:
+    """Uncalibrated actions not yet in `non_motion_actions` must not mark entities as probed."""
+    from collections.abc import Mapping
+    from typing import Any
+
+    from hbllm.hcir.planning.dynamics_synergies import update_entity_probe_state
+
+    probed_ent: dict[tuple[tuple[int, int], int], set[tuple[str | int, str]]] = {}
+    p_entities: list[Mapping[str, Any]] = [{"feat": 2, "pos": (1, 2), "reachable": True}]
+    non_motion: set[tuple[str | int, str]] = {(7, "")}
+
+    # Action 1 is uncalibrated (neither in motion_vectors nor in non_motion_actions) -> must NOT probe
+    update_entity_probe_state(
+        p_entities=p_entities,
+        p_er=1,
+        p_ec=3,
+        b_key=(1, ""),
+        moved_grid=False,
+        non_ego_mutated=False,
+        motion_vectors={},
+        dir_blocked_targets=set(),
+        step_blocked_targets=set(),
+        probed_entity_actions=probed_ent,
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        non_motion_actions=non_motion,
+    )
+    assert ((1, 2), 2) not in probed_ent
+
+    # True non-motion interact action (7, "") DOES record adjacent probe
+    update_entity_probe_state(
+        p_entities=p_entities,
+        p_er=1,
+        p_ec=3,
+        b_key=(7, ""),
+        moved_grid=False,
+        non_ego_mutated=False,
+        motion_vectors={},
+        dir_blocked_targets=set(),
+        step_blocked_targets=set(),
+        probed_entity_actions=probed_ent,
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        non_motion_actions=non_motion,
+    )
+    assert (7, "") in probed_ent[((1, 2), 2)]
+
+
+def test_safe_calibration_multistep_escape_around_hazard_strip() -> None:
+    """Escape BFS walks along a multi-cell caution strip to calibrate untried actions safely."""
+    from hbllm.hcir.planning.universal import SymbolicObservation, UniversalSymbolicPlanner
+
+    planner = UniversalSymbolicPlanner()
+    planner._motion_vectors[(1, "")] = (-1, 0)
+    planner._motion_vectors[(2, "")] = (1, 0)
+    obs = SymbolicObservation(
+        facts={"ego_r": 1, "ego_c": 1, "sep_count": 0},
+        available_actions=(1, 2, 4),
+        metadata={
+            "perceptual_graph": {
+                "ego": (1, 1),
+                "shape": (5, 5),
+                "barriers": [(0, 1)],
+                "entities": [
+                    {
+                        "feat": 9,
+                        "pos": (1, 2),
+                        "size": 3,
+                        "count": 1,
+                        "reachable": True,
+                        "cells": [(1, 2), (2, 2), (3, 2)],
+                    }
+                ],
+            }
+        },
+    )
+    plan_exec = planner.plan(obs, execute_in_vm=False)
+    assert plan_exec is not None
+    assert plan_exec.branch == "safe_calibration_move"
+    assert plan_exec.steps[0].action_id == 2
+
+
+def test_kinematic_detour_continuous_subcell_and_occluded_permanence() -> None:
+    """Continuous detour converges within < 0.6 goal radius and retains occluded targets."""
+    from typing import Any
+
+    from hbllm.hcir.planning.universal import SymbolicObservation, UniversalSymbolicPlanner
+
+    planner = UniversalSymbolicPlanner()
+    planner._metric_vectors = {
+        (1, ""): (0.0, 0.5),
+        (2, ""): (0.0, -0.5),
+        (3, ""): (-0.5, 0.0),
+        (4, ""): (0.5, 0.0),
+    }
+
+    # Initial frame sees singleton goal at grid (1, 8) -> continuous (8.5, 8.5)
+    pg_visible = {
+        "ego": (2, 8),
+        "shape": (10, 10),
+        "barriers": [],
+        "continuous": True,
+        "entities": [
+            {"feat": 8, "pos": (1, 8), "size": 1, "count": 1, "reachable": True, "geo_dist": 1}
+        ],
+    }
+    obs1 = SymbolicObservation(
+        facts={"agent_x": 8.2, "agent_y": 7.8, "ego_r": 2, "ego_c": 8},
+        available_actions=(1, 2, 3, 4),
+        metadata={"perceptual_graph": pg_visible},
+    )
+    plan1 = planner.plan(obs1, execute_in_vm=False)
+    assert plan1 is not None and plan1.branch == "kinematic_detour_plan"
+    cx, cy = 8.2, 7.8
+    for st in plan1.steps:
+        dx, dy = planner._metric_vectors[(st.action_id, "")]
+        cx, cy = round(cx + dx, 2), round(cy + dy, 2)
+    assert ((cx - 8.5) ** 2 + (cy - 8.5) ** 2) ** 0.5 < 0.6
+
+    # Next frame: ego enters (1, 8) -> rasterized avatar occludes goal in pg["entities"]
+    pg_occluded: dict[str, Any] = {
+        "ego": (1, 8),
+        "shape": (10, 10),
+        "barriers": [],
+        "continuous": True,
+        "entities": [],
+    }
+    planner._entity_tracker.observe(pg_occluded, ego_pos=(1.0, 8.0))
+    assert len(planner._entity_tracker.occluded_entities()) == 1
+    obs2 = SymbolicObservation(
+        facts={"agent_x": 8.0, "agent_y": 8.5, "ego_r": 1, "ego_c": 8},
+        available_actions=(1, 2, 3, 4),
+        metadata={"perceptual_graph": pg_occluded},
+    )
+    plan2 = planner.plan(obs2, execute_in_vm=False)
+    assert plan2 is not None and plan2.branch == "kinematic_detour_plan"
+    assert plan2.steps[0].action_id == 4

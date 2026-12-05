@@ -532,6 +532,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 dc_obs=dc_obs,
                 slip_rate=self._empirical_slip_rate(),
                 noop_attempts=noop_attempts,
+                non_motion_actions=self._non_motion_actions,
             )
             before_fatal = set(self._fatal_features)
             before_goal = set(self._terminal_success_features)
@@ -1704,9 +1705,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 if isinstance(observation.metadata, Mapping)
                 else None
             )
+            distinct_motion_vecs = {v for (_, pk), v in self._motion_vectors.items() if pk == ""}
             if (
                 is_best_uncalibrated
-                and len(self._motion_vectors) >= 1
+                and 1 <= len(distinct_motion_vecs) < 4
                 and isinstance(pg, Mapping)
                 and pg.get("ego")
                 and pg.get("shape")
@@ -1769,11 +1771,89 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                             safe_moves.append(
                                 (ortho_slip_risk, adj_caution_next, visits, str(m_aid), m_aid)
                             )
+                    chosen_safe_aid: str | int | None = None
                     if safe_moves:
                         safe_moves.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-                        chosen_aid = safe_moves[0][4]
+                        chosen_safe_aid = safe_moves[0][4]
+                    else:
+                        bfs_cands: list[tuple[int, int, int, int, str, str | int]] = []
+                        q_esc: deque[tuple[int, int, int, str | int | None, int, int]] = deque(
+                            [(mr, mc, 0, None, 0, 0)]
+                        )
+                        seen_esc: set[tuple[int, int]] = {(mr, mc)}
+                        popped_esc = 0
+                        min_goal_depth: int | None = None
+                        while q_esc and popped_esc < 48:
+                            cr, cc, depth, first_aid, first_ortho, first_vis = q_esc.popleft()
+                            popped_esc += 1
+                            if min_goal_depth is not None and depth > min_goal_depth:
+                                break
+                            if depth > 0 and first_aid is not None:
+                                adj_here = sum(
+                                    1
+                                    for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                                    if (cr + d2r, cc + d2c) in caution_cells
+                                )
+                                if adj_here < adj_caution_here:
+                                    min_goal_depth = depth
+                                    bfs_cands.append(
+                                        (
+                                            first_ortho,
+                                            adj_here,
+                                            first_vis,
+                                            depth,
+                                            str(first_aid),
+                                            first_aid,
+                                        )
+                                    )
+                                    continue
+                            if depth >= 6:
+                                continue
+                            for (m_aid, m_pk), (dr, dc) in self._motion_vectors.items():
+                                if m_pk != "" or m_aid not in unparam_avail:
+                                    continue
+                                nr, nc = cr + int(dr), cc + int(dc)
+                                if not (0 <= nr < H and 0 <= nc < W) or (nr, nc) in seen_esc:
+                                    continue
+                                if (
+                                    (nr, nc) in barriers
+                                    or (nr, nc) in all_entity_cells
+                                    or (nr, nc) in self._fatal_positions
+                                ):
+                                    continue
+                                f_aid, f_ortho, f_vis = first_aid, first_ortho, first_vis
+                                if depth == 0:
+                                    if (
+                                        self.is_prefix_failed(start_sig, m_aid, None)
+                                        or self._is_memory_blocked(observation.facts, m_aid)
+                                        or self._is_fatal_step(observation, m_aid, None)
+                                    ):
+                                        continue
+                                    edge_m = edges0.get((m_aid, ""))
+                                    vis0 = (
+                                        self._state_visit_counts.get(edge_m.next_sig, 0)
+                                        if edge_m is not None
+                                        else 0
+                                    )
+                                    if vis0 >= 2:
+                                        continue
+                                    f_aid = m_aid
+                                    f_ortho = sum(
+                                        1
+                                        for sdr, sdc in ((int(dc), int(dr)), (-int(dc), -int(dr)))
+                                        if (mr + sdr, mc + sdc) in caution_cells
+                                    )
+                                    f_vis = vis0
+                                seen_esc.add((nr, nc))
+                                q_esc.append((nr, nc, depth + 1, f_aid, f_ortho, f_vis))
+                        if bfs_cands:
+                            bfs_cands.sort(
+                                key=lambda item: (item[0], item[1], item[2], item[3], item[4])
+                            )
+                            chosen_safe_aid = bfs_cands[0][5]
+                    if chosen_safe_aid is not None:
                         safe_step = PlannedStep(
-                            action_id=chosen_aid,
+                            action_id=chosen_safe_aid,
                             params=None,
                             rule_id="safe_calibration_step",
                         )

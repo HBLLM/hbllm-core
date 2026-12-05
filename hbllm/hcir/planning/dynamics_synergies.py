@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 Vector2I = tuple[int, int]
@@ -248,6 +249,7 @@ def update_entity_probe_state(
     dc_obs: int = 0,
     slip_rate: float = 0.0,
     noop_attempts: int = 1,
+    non_motion_actions: AbstractSet[BindingKey] | None = None,
 ) -> None:
     """Update directional blocks, reachability separations, and adjacent entity probes."""
     if not moved_grid and b_key in motion_vectors and (slip_rate <= 0.03 or noop_attempts >= 3):
@@ -284,7 +286,9 @@ def update_entity_probe_state(
                 p_ec + motion_vec[1],
             ) in ent_cells:
                 probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
-        elif any(abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells):
+        elif (non_motion_actions is None or b_key in non_motion_actions) and any(
+            abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells
+        ):
             probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
             if ef >= 0:
                 probed_feature_actions.setdefault(ef, set()).add(b_key)

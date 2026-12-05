@@ -72,11 +72,11 @@ class UniversalSpatialPlanMixin:
         shape = pg.get("shape") or (10, 10)
         H, W = int(shape[0]), int(shape[1])
         obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
-        entities = [
-            e
-            for e in (pg.get("entities") or ())
-            if int(e.get("feat", -1)) not in self._fatal_features
-        ]
+        raw_entities = list(pg.get("entities") or ())
+        occ_entities = self._entity_tracker.occluded_entities()
+        if occ_entities:
+            raw_entities.extend(occ_entities)
+        entities = [e for e in raw_entities if int(e.get("feat", -1)) not in self._fatal_features]
         targets = [e for e in entities if int(e.get("count", 0)) == 1 and e.get("reachable")]
         if not targets:
             targets = entities
@@ -84,6 +84,8 @@ class UniversalSpatialPlanMixin:
             return None
         tr, tc = tuple(targets[0]["pos"])
         gx, gy = float(tc) + 0.5, (float(H) - 0.5) - float(tr)
+        min_step = min(max(0.1, (dx * dx + dy * dy) ** 0.5) for _, _, (dx, dy) in metric_acts)
+        stop_radius = max(0.36, 0.75 * min_step)
         start = (round(float(ax), 2), round(float(ay), 2))
         h0 = ((start[0] - gx) ** 2 + (start[1] - gy) ** 2) ** 0.5
         pq: list[tuple[float, float, int, tuple[float, float], list[PlannedStep]]] = [
@@ -98,7 +100,7 @@ class UniversalSpatialPlanMixin:
             _, g_cost, _, (cx, cy), path = heapq.heappop(pq)
             expansions += 1
             cur_h = ((cx - gx) ** 2 + (cy - gy) ** 2) ** 0.5
-            if cur_h <= 0.7 and path:
+            if cur_h <= stop_radius and path:
                 best_path = path
                 break
             if len(path) >= 64:

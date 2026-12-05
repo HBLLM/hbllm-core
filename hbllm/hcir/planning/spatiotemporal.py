@@ -151,9 +151,10 @@ class DynamicEntityTracker:
         h_lim = max(1, int(shape_hw[0]))
         w_lim = max(1, int(shape_hw[1]))
         self._last_shape_hw = (h_lim, w_lim)
+        is_continuous = bool(pg.get("continuous"))
         eff_assoc = (
             max(self.max_assoc_dist, min(12.0, 0.15 * float(max(h_lim, w_lim))))
-            if pg.get("continuous")
+            if is_continuous
             else self.max_assoc_dist
         )
 
@@ -313,8 +314,11 @@ class DynamicEntityTracker:
             moved = math.hypot(prev.vel[0], prev.vel[1]) > 0.15
             pred_r = max(0.0, min(float(h_lim - 1), prev.pos[0] + prev.vel[0]))
             pred_c = max(0.0, min(float(w_lim - 1), prev.pos[1] + prev.vel[1]))
+            ego_overlapping = (
+                ego_pos is not None and math.hypot(ego_pos[0] - pred_r, ego_pos[1] - pred_c) < 0.75
+            )
             # Prune if ego is already standing on the expected occluded position (disconfirmed/consumed)
-            if ego_pos is not None and math.hypot(ego_pos[0] - pred_r, ego_pos[1] - pred_c) < 0.75:
+            if ego_overlapping and not is_continuous:
                 continue
             pr_i, pc_i = int(round(pred_r)), int(round(pred_c))
             is_hidden_now = False
@@ -335,11 +339,26 @@ class DynamicEntityTracker:
                     continue
             else:
                 # If visible inside FOV and gone without ego stepping on it, disconfirm it.
-                if eff_vis_bounds is not None and not is_hidden_now:
+                if (
+                    eff_vis_bounds is not None
+                    and not is_hidden_now
+                    and not (is_continuous and ego_overlapping)
+                ):
                     continue
-                if not (is_hidden_now or prev.is_fatal or prev.is_goal):
+                if not (
+                    is_hidden_now
+                    or prev.is_fatal
+                    or prev.is_goal
+                    or (is_continuous and ego_overlapping)
+                ):
                     continue
-                ttl = self.max_static_occlusion_ttl if is_hidden_now else self.max_occlusion_ttl
+                ttl = (
+                    6
+                    if (is_continuous and ego_overlapping)
+                    else (
+                        self.max_static_occlusion_ttl if is_hidden_now else self.max_occlusion_ttl
+                    )
+                )
                 if age > ttl:
                     continue
 
