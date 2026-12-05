@@ -495,6 +495,11 @@ def extract_propositions_from_text(
     intra-paragraph pronoun coreference, and Sinhala/Tamil declarative assertions.
     """
     from hbllm.hcir.language.core.semantic_frame import FrameType, ThematicRole
+    from hbllm.hcir.language.discourse_structure import (
+        DocumentBlock,
+        expand_sentence_structures,
+        preprocess_structured_document,
+    )
 
     found: list[ExtractedProposition] = []
     seen: set[tuple[str, str, str, bool]] = set()
@@ -681,17 +686,42 @@ def extract_propositions_from_text(
 
         return added_any
 
-    paragraphs = [p for p in re.split(r"\n\s*\n+", text) if p.strip()]
-    if not paragraphs:
-        paragraphs = [text]
+    if include_extended:
+        blocks = preprocess_structured_document(text)
+    else:
+        raw_paras = [p for p in re.split(r"\n\s*\n+", text) if p.strip()] or [text]
+        blocks = [
+            DocumentBlock(text=p, section_topic="", block_kind="paragraph") for p in raw_paras
+        ]
 
-    for p_idx, para in enumerate(paragraphs):
-        last_subject_raw = ""
-        last_plural_subject_raw = ""
+    prev_section_topic = ""
+    prev_para_subject = ""
+    prev_para_plural = ""
+
+    for p_idx, block in enumerate(blocks):
+        if block.section_topic != prev_section_topic:
+            prev_section_topic = block.section_topic
+            prev_para_subject = ""
+            prev_para_plural = ""
+
+        fallback_topic = (
+            block.section_topic
+            if block.section_topic and len(block.section_topic.split()) <= 4
+            else ""
+        )
+        last_subject_raw = prev_para_subject or fallback_topic
+        last_plural_subject_raw = prev_para_plural
         last_person_subject_raw = ""
         last_object_raw = ""
 
-        for s_idx, raw_sent in enumerate(_split_sentences_safe(para)):
+        raw_sentences: list[str] = []
+        for s_raw in _split_sentences_safe(block.text):
+            if include_extended and _detect_script_language(s_raw.strip()) not in ("si", "ta"):
+                raw_sentences.extend(expand_sentence_structures(s_raw))
+            else:
+                raw_sentences.append(s_raw)
+
+        for s_idx, raw_sent in enumerate(raw_sentences):
             raw_trimmed = raw_sent.strip()
             if not raw_trimmed:
                 continue
@@ -719,25 +749,40 @@ def extract_propositions_from_text(
                 term = gm.group(1).strip()
                 body = gm.group(2).strip()
                 first = body.split()[0].lower() if body.split() else ""
-                if first not in _GARBAGE_OBJ and first not in {
-                    "if",
-                    "determines",
-                    "the",
-                    "must",
-                    "when",
-                }:
-                    m_def = re.match(r"^(?:is\s+(?:a|an)\s+|(?:a|an)\s+)(.+)$", body, re.IGNORECASE)
-                    if m_def:
-                        obj = _extract_head_from_np(m_def.group(1))
-                        if obj and obj not in _GARBAGE_OBJ:
-                            _add(
-                                _singularize_basic(_clean_term(term)),
-                                "is_a",
-                                obj,
-                                raw_trimmed[:120],
-                                paragraph_idx=p_idx,
-                                sentence_idx=s_idx,
-                            )
+                if term:
+                    last_subject_raw = term
+                    t_words = term.split()
+                    if (
+                        t_words[-1].lower().endswith("s")
+                        and t_words[-1].lower() not in INVARIANT_S_NOUNS
+                    ):
+                        last_plural_subject_raw = term
+                m_def = re.match(
+                    r"^(?:is\s+(?:a|an)\s+|are\s+|(?:a|an)\s+)(.+)$", body, re.IGNORECASE
+                )
+                if m_def:
+                    obj = _extract_head_from_np(m_def.group(1))
+                    if obj and obj not in _GARBAGE_OBJ:
+                        _add(
+                            _singularize_basic(_clean_term(term)),
+                            "is_a",
+                            obj,
+                            raw_trimmed[:120],
+                            paragraph_idx=p_idx,
+                            sentence_idx=s_idx,
+                        )
+                elif (
+                    include_extended
+                    and first
+                    and first not in _GARBAGE_OBJ
+                    and first not in {"if", "determines", "the", "must", "when"}
+                ):
+                    _extract_clause_via_parser(
+                        f"{term} {body}",
+                        raw_trimmed[:200],
+                        paragraph_idx=p_idx,
+                        sentence_idx=s_idx,
+                    )
                 continue
 
             sent = raw_trimmed.lstrip("#>-*` ")
@@ -748,7 +793,7 @@ def extract_propositions_from_text(
                 _strip_intro_clause(sent) if include_extended else _INTRO_STRIP_RE.sub("", sent)
             )
 
-            # Intra-paragraph pronoun coreference (subject & mid-sentence object)
+            # Intra-paragraph & cross-paragraph pronoun / demonstrative / possessive coreference
             if include_extended:
                 m_pron = re.match(r"^(it|he|she|they)\s+(.+)$", sent_clean, re.IGNORECASE)
                 if m_pron:
@@ -761,6 +806,42 @@ def extract_propositions_from_text(
                         antecedent = last_subject_raw or last_object_raw
                     if antecedent:
                         sent_clean = f"{antecedent} {m_pron.group(2)}"
+                else:
+                    m_dem = re.match(
+                        r"^(this|these|such)(?:\s+([a-zA-Z][a-zA-Z0-9_-]{1,24}))?\s+"
+                        r"((?:is|are|was|were|has|have|can|may|will|causes|requires|enables|"
+                        r"contains|produces|converts|stores|allows|prevents|triggers|turns|"
+                        r"breaks|moves|transfers|forms|uses|takes)\b.+)$",
+                        sent_clean,
+                        re.IGNORECASE,
+                    )
+                    if m_dem:
+                        det = m_dem.group(1).lower()
+                        antecedent = (
+                            (last_plural_subject_raw or last_subject_raw)
+                            if det == "these"
+                            else (last_subject_raw or fallback_topic)
+                        )
+                        if antecedent:
+                            sent_clean = f"{antecedent} {m_dem.group(3)}"
+                    else:
+                        m_poss = re.match(
+                            r"^(its|their)\s+([a-zA-Z][a-zA-Z0-9_-]{1,28})\s+"
+                            r"((?:is|are|contains|stores|produces|causes|requires|enables|"
+                            r"converts|protects|regulates|controls|generates)\b.+)$",
+                            sent_clean,
+                            re.IGNORECASE,
+                        )
+                        if m_poss:
+                            det_p = m_poss.group(1).lower()
+                            part_noun = m_poss.group(2).strip()
+                            antecedent = (
+                                (last_plural_subject_raw or last_subject_raw)
+                                if det_p == "their"
+                                else (last_subject_raw or fallback_topic)
+                            )
+                            if antecedent:
+                                sent_clean = f"{antecedent} {part_noun} {m_poss.group(3)}"
 
                 sp_idx = sent_clean.find(" ")
                 if sp_idx > 0:
@@ -1005,6 +1086,10 @@ def extract_propositions_from_text(
                         paragraph_idx=p_idx,
                         sentence_idx=s_idx,
                     )
+
+        if last_subject_raw:
+            prev_para_subject = last_subject_raw
+            prev_para_plural = last_plural_subject_raw
 
     return found
 
