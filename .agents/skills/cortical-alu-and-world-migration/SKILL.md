@@ -18,8 +18,8 @@ description: >-
 ## Design Rules & Execution Steps
 
 1. **Separate Stateless Layer-0 ALUs from Symbolic Control Programs:**
-   - Keep inner numerical/spatial loops inside pure, stateless Layer-0 ALUs (`math.geodesic_field`, `math.bellman_risk_backup`, `math.collision_cone`, `math.bayesian_posterior_update`, Rust `hbllm_simulation_engine`, `hbllm_structure_matcher`, and `snn`/`hbllm_perception_rs`).
-   - Express epistemic phase arbitration, BA10 subgoal decomposition, tool-barrier mediation, and safety gating as symbolic HCIR programs over `FrozenGraphView`, emitting `StageResult.operations` rather than procedural `if/else` walls.
+   - Keep inner numerical, spatial, planning, and spiking loops inside pure, stateless Layer-0 ALUs (`math.geodesic_field`, `math.bellman_risk_backup`, `math.collision_cone`, `math.bayesian_posterior_update`, Rust `hbllm_simulation_engine` — `solve_stochastic_shortest_path`, `analyze_weighted_cut_set`, `compute_weighted_min_cut`, `compute_betti_invariants` — `hbllm_structure_matcher`, and `hbllm.hcir.snn` / `hbllm_compute` / `hbllm_perception_rs`).
+   - Express epistemic phase arbitration, BA10 subgoal decomposition, `SpikingEligibilityTracker` delayed attribution, `SpikingReflexArc` Go/No-Go hazard vetoes, and safety gating over `FrozenGraphView`, emitting `StageResult.operations` rather than procedural `if/else` walls.
 
 2. **Replace Crisp Boolean Ontology Sets with Dirichlet/Beta Posteriors:**
    - Represent empirical feature and `(pos, action)` transition outcomes in `TransitionKnowledgeBase` and `HCIRSymbolicWorldTheory` using Dirichlet/Beta counts (`alpha_pass`, `beta_block`, `gamma_lethal`, `delta_goal`) instead of brittle boolean sets and ad-hoc procedural guards.
@@ -35,8 +35,10 @@ description: >-
 ## Verification
 Run from `HBLLM/core/`:
 ```bash
-pytest tests/unit/architecture/test_structural_debt_ratchet.py tests/unit/architecture/test_state_ownership_invariants.py -q
-pytest tests/unit/ -k "epistemic or cortex or transition_kb" -q
-python -m hbllm bench dev && python -m hbllm bench profile
+HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_structural_debt_ratchet.py tests/unit/architecture/test_state_ownership_invariants.py -q
+HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/ -k "epistemic or cortex or transition_kb" -q
+.venv/bin/python -m hbllm bench dev --fuzzy-grounding --fuzzy-reasoning
+.venv/bin/python -m hbllm bench dev --suite widened_dev --fuzzy-grounding --fuzzy-reasoning
+.venv/bin/python -m hbllm bench profile --strict
 ```
 
