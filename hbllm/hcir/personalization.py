@@ -231,7 +231,7 @@ class PersonalizationService:
         return f"val_pref_{_slug(tenant_id)}_user_{_slug(owner_id)}_{_slug(dimension)}"
 
     @staticmethod
-    def fuzzy_node_id(
+    def adaptive_membership_node_id(
         *,
         tenant_id: str,
         target_id: str,
@@ -585,7 +585,7 @@ class PersonalizationService:
             "tenant_default" if scope_level == SecurityLevel.TENANT else principal.principal_id
         )
         eff_device = str(device_id or "default")
-        node_id = self.fuzzy_node_id(
+        node_id = self.adaptive_membership_node_id(
             tenant_id=eff_tenant,
             target_id=clean_target,
             contextual_scope=clean_ctx,
