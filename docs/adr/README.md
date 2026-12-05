@@ -15,6 +15,7 @@ This directory contains records of key architectural decisions made for the **HB
 | [0007](0007-canonical-hcir-textual-representation.md) | Canonical `.hcir` Textual Representation & Lossless S-Expression Codec | **Implemented (Phases 1–7 Verified)** | 2026-11-27 |
 | [0008](0008-large-scale-out-of-core-io-and-verified-cognition.md) | Large-Scale Out-of-Core Cognitive I/O, Bounded Transduction & Verified Compilation | **Implemented (`P0`–`P4` + Rust + Math/Training)** | 2026-12-02 |
 | [0009](0009-epistemic-usage-normative-governance-and-principal-authority.md) | Epistemic Usage Boundaries, Normative Law Hierarchy & Principal Authority | **Implemented (`G0`–`G3`)** | 2026-12-03 |
+| [0010](0010-human-in-the-loop-interventions-and-closed-loop-feedback.md) | Human-in-the-Loop Interventions & Closed-Loop Feedback | **Implemented (`H0`–`H3`)** | 2026-12-05 |
 
 ## ADR Guidelines
 

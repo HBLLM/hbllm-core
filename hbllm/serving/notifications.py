@@ -49,6 +49,7 @@ class NotificationCategory(str, Enum):
     SECURITY = "security"  # Trust, auth, threat events
     HABIT = "habit"  # Learned routine suggestions
     DIGEST = "digest"  # Activity summaries
+    INTERVENTION = "intervention"  # Human-in-the-loop approval & deferral prompts
 
 
 @dataclass
@@ -317,6 +318,26 @@ class NotificationGateway:
         """Clear all notifications for a tenant."""
         if tenant_id in self._queues:
             self._queues[tenant_id].clear()
+
+    def attach_kernel_event_bus(self, event_bus: Any) -> Callable[[Any], None]:
+        """Subscribe to HITL intervention requests on ``KernelEventBus``."""
+
+        def _on_intervention_requested(event: Any) -> None:
+            data = getattr(event, "data", None) or {}
+            tenant_id = str(data.get("tenant_id") or "default")
+            capability = str(data.get("capability") or data.get("kind") or "action")
+            reason = str(data.get("reason") or "Approval required")
+            self.push(
+                tenant_id=tenant_id,
+                title=f"Approval required: {capability}",
+                body=reason,
+                priority=NotificationPriority.HIGH,
+                category=NotificationCategory.INTERVENTION,
+                metadata=dict(data),
+            )
+
+        event_bus.subscribe("hitl.intervention.requested", _on_intervention_requested)
+        return _on_intervention_requested
 
     def stats(self) -> dict[str, Any]:
         """Aggregate stats across all tenants."""

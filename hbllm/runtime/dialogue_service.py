@@ -383,6 +383,7 @@ class DialogueService:
                 dispatcher = CommandDispatcher(
                     self.services.capability_resolver,
                     workspace=self.workspace,
+                    intervention_service=getattr(self.services, "intervention_service", None),
                 )
                 self.services.command_dispatcher = dispatcher
 
@@ -418,6 +419,14 @@ class DialogueService:
                         uncertainty=0.90 if has_gap else 0.04,
                         support_count=1 if not has_gap else 0,
                     )
+                elif getattr(receipt, "pending_intervention", False):
+                    turn.response_text = (
+                        f"Action '{receipt.verb}' requires approval "
+                        f"(intervention_id={receipt.intervention_id}): {receipt.error}"
+                    )
+                    turn.intervention_id = receipt.intervention_id
+                    turn.pending_intervention = True
+                    turn.is_success = False
                 else:
                     turn.response_text = f"Command '{receipt.verb}' failed: {receipt.error}"
                     turn.is_success = False

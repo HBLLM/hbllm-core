@@ -270,6 +270,9 @@ class ExecutiveRuntime:
     def attach_library_learner(self, learner: Any) -> None:
         """Bind the DreamCoder LibraryLearner instance."""
         self._library_learner = learner
+        fb = getattr(self._services, "feedback_assimilator", None)
+        if fb is not None:
+            fb.attach_library_learner(learner)
 
     def _run_guarded(self, label: str, fn: Any) -> None:
         try:

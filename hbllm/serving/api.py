@@ -428,11 +428,17 @@ async def get_prometheus_metrics() -> Any:
 
 
 # ─── Router Registration ──────────────────────────────────────────────────────
-from hbllm.serving.routes import health_router, memory_router, notification_router
+from hbllm.serving.routes import (
+    health_router,
+    interventions_router,
+    memory_router,
+    notification_router,
+)
 from hbllm.serving.studio import router as studio_router
 
 app.include_router(studio_router)
 app.include_router(health_router)
+app.include_router(interventions_router)
 app.include_router(memory_router)
 app.include_router(notification_router)
 
@@ -700,13 +706,13 @@ async def receive_federated_envelope(request: FederatedEnvelopeRequest) -> dict[
     return result
 
 
-async def _try_pure_hcir_chat(
+async def _try_pure_hcir_chat_result(
     tenant_id: str,
     text: str,
     *,
     session_id: str = "default_session",
     principal: Any | None = None,
-) -> tuple[str, float] | None:
+) -> tuple[str, float, str | None, bool] | None:
     """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`."""
     from starlette.concurrency import run_in_threadpool
 
@@ -733,9 +739,11 @@ async def _try_pure_hcir_chat(
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
         if str(getattr(hcir_result, "error_type", "") or "") == "persistence_failed":
             raise HTTPException(status_code=503, detail="persistence_unavailable")
-        if hcir_ok and hcir_text:
+        pending_intv = bool(getattr(hcir_result, "pending_intervention", False))
+        intv_id = getattr(hcir_result, "intervention_id", None)
+        if (hcir_ok or pending_intv) and hcir_text:
             conf = float(getattr(hcir_result, "confidence", 1.0) or 1.0)
-            return hcir_text, conf
+            return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv
         logger.debug(
             "HCIR fallback to brain pipeline: %s",
             getattr(hcir_result, "error_type", type(hcir_result).__name__),
@@ -750,6 +758,25 @@ async def _try_pure_hcir_chat(
             exc_info=True,
         )
     return None
+
+
+async def _try_pure_hcir_chat(
+    tenant_id: str,
+    text: str,
+    *,
+    session_id: str = "default_session",
+    principal: Any | None = None,
+) -> tuple[str, float] | None:
+    """Backward-compatible wrapper returning ``(response_text, confidence)``."""
+    res = await _try_pure_hcir_chat_result(
+        tenant_id,
+        text,
+        session_id=session_id,
+        principal=principal,
+    )
+    if res is None:
+        return None
+    return res[0], res[1]
 
 
 @app.post("/v1/chat", response_model=ChatResponse)
@@ -795,14 +822,14 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
             },
         )
 
-    hcir_hit = await _try_pure_hcir_chat(
+    hcir_hit = await _try_pure_hcir_chat_result(
         request.tenant_id,
         request.text,
         session_id=request.session_id,
         principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
-        resp_text, conf = hcir_hit
+        resp_text, conf, intv_id, pending_intv = hcir_hit
         return ChatResponse(
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -813,6 +840,8 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
             source_node="pure-hcir",
             confidence=conf,
             provider_used="pure-hcir",
+            intervention_id=intv_id,
+            pending_intervention=pending_intv,
             usage={
                 "prompt_tokens": len(request.text.split()),
                 "completion_tokens": len(resp_text.split()),

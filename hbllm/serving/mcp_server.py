@@ -155,7 +155,7 @@ HBLLM_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "hbllm_feedback",
-        "description": "Submit RLHF feedback (thumbs up/down) for a previous response. Feeds into DPO training.",
+        "description": "Submit closed-loop human feedback (reward, correction, preference, or clarification) to update HCIR skills, rules, preferences, and concepts.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -166,6 +166,27 @@ HBLLM_TOOLS: list[dict[str, Any]] = [
                     "description": "-1=bad, 0=neutral, 1=good",
                 },
                 "tenant_id": {"type": "string", "description": "Required tenant identifier"},
+                "feedback_type": {
+                    "type": "string",
+                    "enum": ["reward", "correction", "preference", "clarification"],
+                    "default": "reward",
+                },
+                "skill_id": {"type": "string", "description": "Optional target SkillNode ID"},
+                "rule_id": {"type": "string", "description": "Optional target LearnedRuleNode ID"},
+                "execution_id": {"type": "string", "description": "Optional linked execution ID"},
+                "preference_dimension": {
+                    "type": "string",
+                    "description": "Soft preference dimension",
+                },
+                "preference_weight": {
+                    "type": "number",
+                    "description": "Soft preference weight [0..1]",
+                },
+                "corrected_action": {
+                    "type": "object",
+                    "description": "Corrected capability + params",
+                },
+                "clarification": {"type": "object", "description": "Concept clarification payload"},
                 "comment": {
                     "type": "string",
                     "description": "Optional feedback comment",
@@ -545,35 +566,59 @@ class HBLLMMcpServer:
             await bus.publish("system.feedback", msg)
             return {"recorded": True}
 
-        from hbllm.hcir.nodes import EvidenceNode
-        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-        from hbllm.hcir.types import Scope
+        from hbllm.hcir.feedback import FeedbackAssimilator, FeedbackSignal, FeedbackType
 
         def _commit_fb(system: Any) -> dict[str, Any]:
-            ev = EvidenceNode(
-                id=f"ev_mcp_fb_{uuid.uuid4().hex[:10]}",
-                claim_id=f"feedback:{args['message_id']}",
-                methodology="mcp_feedback",
-                confidence=0.95 if int(args["rating"]) > 0 else 0.1,
-                source_uri=f"mcp://feedback/{args['message_id']}",
-                properties={
-                    "message_id": args["message_id"],
-                    "rating": args["rating"],
-                    "comment": args.get("comment", ""),
-                },
-                scope=Scope(tenant_id=tenant_id),
+            assimilator = getattr(system.services, "feedback_assimilator", None)
+            if assimilator is None:
+                assimilator = FeedbackAssimilator(
+                    workspace=system.workspace,
+                    tiered_workspace=getattr(system, "tiered_workspace", None),
+                    event_bus=getattr(system.services, "event_bus", None),
+                    library_learner=getattr(
+                        getattr(system, "engine", None), "library_learner", None
+                    ),
+                )
+                system.services.feedback_assimilator = assimilator
+            fb_type = FeedbackType(str(args.get("feedback_type") or "reward").strip().lower())
+            res = assimilator.assimilate(
+                FeedbackSignal(
+                    tenant_id=tenant_id,
+                    message_id=str(args["message_id"]),
+                    rating=float(args["rating"]),
+                    feedback_type=fb_type,
+                    comment=str(args.get("comment", "")),
+                    skill_id=str(args["skill_id"]) if args.get("skill_id") else None,
+                    rule_id=str(args["rule_id"]) if args.get("rule_id") else None,
+                    execution_id=str(args["execution_id"]) if args.get("execution_id") else None,
+                    preference_dimension=(
+                        str(args["preference_dimension"])
+                        if args.get("preference_dimension")
+                        else None
+                    ),
+                    preference_weight=(
+                        float(args["preference_weight"])
+                        if args.get("preference_weight") is not None
+                        else None
+                    ),
+                    corrected_action=(
+                        dict(args["corrected_action"])
+                        if isinstance(args.get("corrected_action"), dict)
+                        else None
+                    ),
+                    clarification=(
+                        dict(args["clarification"])
+                        if isinstance(args.get("clarification"), dict)
+                        else None
+                    ),
+                )
             )
-            system.workspace.commit_operations(
-                [
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE, node_id=ev.id, node_data=ev.model_dump()
-                    )
-                ],
-                author="mcp_server",
-                metadata={"reason": "mcp_feedback"},
-                tenant_id=tenant_id,
-            )
-            return {"recorded": True, "evidence_id": ev.id}
+            return {
+                "recorded": res.accepted,
+                "evidence_id": res.evidence_node_id,
+                "feedback_id": res.feedback_id,
+                "updated_node_ids": res.updated_node_ids,
+            }
 
         return await self._get_registry().run_on_tenant(tenant_id, _commit_fb)
 

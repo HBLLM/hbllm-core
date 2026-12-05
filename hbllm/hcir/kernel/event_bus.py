@@ -87,6 +87,13 @@ class KernelEventType(StrEnum):
     COMPILATION_STARTED = "compiler.started"
     COMPILATION_COMPLETED = "compiler.completed"
 
+    # Human-in-the-loop interventions & closed-loop feedback (ADR 010)
+    INTERVENTION_REQUESTED = "hitl.intervention.requested"
+    INTERVENTION_RESOLVED = "hitl.intervention.resolved"
+    INTERVENTION_EXPIRED = "hitl.intervention.expired"
+    FEEDBACK_RECEIVED = "feedback.received"
+    FEEDBACK_ASSIMILATED = "feedback.assimilated"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Kernel Event

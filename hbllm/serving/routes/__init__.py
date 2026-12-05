@@ -3,6 +3,7 @@ HBLLM Serving Routes — modular API endpoint organization.
 
 Modules:
   - health:         /health, /health/live, /health/ready, /metrics, /routing/stats
+  - interventions:  /v1/interventions, /v1/interventions/delegations, /v1/interventions/stream, /v1/interventions/{id}/resolve
   - memory:         /v1/memory/*, /v1/sync/*, /v1/feedback, /v1/knowledge/*, /v1/rules
   - notifications:  /v1/notifications/*, /v1/autonomy/status
   - chat:           /v1/chat, /v1/chat/stream, /v1/chat/ws (remains in api.py)
@@ -10,7 +11,8 @@ Modules:
 """
 
 from hbllm.serving.routes.health import router as health_router
+from hbllm.serving.routes.interventions import router as interventions_router
 from hbllm.serving.routes.memory import router as memory_router
 from hbllm.serving.routes.notifications import router as notification_router
 
-__all__ = ["health_router", "memory_router", "notification_router"]
+__all__ = ["health_router", "interventions_router", "memory_router", "notification_router"]

@@ -73,6 +73,8 @@ class LanguageTurnResult:
     hcir_node_id: str | None = (
         None  # EvidenceNode ID (for assertions) or GoalNode ID (for commands)
     )
+    intervention_id: str | None = None
+    pending_intervention: bool = False
     sub_results: list[LanguageTurnResult] = field(default_factory=list)
 
 
