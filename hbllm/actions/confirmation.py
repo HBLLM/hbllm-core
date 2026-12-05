@@ -224,10 +224,12 @@ class ConfirmationGate:
         bus: Any | None = None,
         classifier: ActionRiskClassifier | None = None,
         default_timeout_s: float = 60.0,
+        intervention_service: Any | None = None,
     ) -> None:
         self.bus = bus
         self.classifier = classifier or ActionRiskClassifier()
         self.default_timeout_s = default_timeout_s
+        self.intervention_service = intervention_service
 
         self._pending: dict[str, ConfirmationRequest] = {}
         self._events: dict[str, asyncio.Event] = {}
@@ -272,6 +274,38 @@ class ConfirmationGate:
 
         # Create confirmation request
         timeout = timeout_s or self.default_timeout_s
+        if self.intervention_service is not None:
+            from hbllm.hcir.kernel.interventions import InterventionKind, InterventionStatus
+            from hbllm.hcir.types import TrustTier
+
+            req_tier = TrustTier.ADMIN if assessment.tier >= 3 else TrustTier.MEMBER
+            record = self.intervention_service.request_intervention(
+                kind=InterventionKind.CONFIRMATION,
+                tenant_id=tenant_id,
+                capability=action,
+                target=str((context or {}).get("device", "") or ""),
+                params=dict(context or {}),
+                reason=assessment.reason,
+                required_trust_tier=req_tier,
+                timeout_s=timeout,
+            )
+            resolved = await self.intervention_service.wait_for_resolution(
+                record.intervention_id,
+                timeout_ms=int(timeout * 1000),
+                tenant_id=tenant_id,
+            )
+            approved = bool(
+                resolved is not None
+                and resolved.status in (InterventionStatus.APPROVED, InterventionStatus.MODIFIED)
+            )
+            if approved:
+                self._user_approved += 1
+            elif resolved is not None and resolved.status == InterventionStatus.EXPIRED:
+                self._timed_out += 1
+            else:
+                self._user_denied += 1
+            return approved
+
         request = ConfirmationRequest(
             action=action,
             risk_assessment=assessment,

@@ -32,6 +32,14 @@ from hbllm.hcir.kernel.governance.constitutional_verifier import (
     ConstitutionalVerifier,
 )
 from hbllm.hcir.kernel.identity_bridge import IdentityBridge
+from hbllm.hcir.kernel.interventions import (
+    InterventionKind,
+    InterventionRecord,
+    InterventionResolutionResult,
+    InterventionService,
+    InterventionStatus,
+    ResolutionDecision,
+)
 from hbllm.hcir.kernel.runtime_state import RuntimeState
 from hbllm.hcir.kernel.safety_corrigibility import (
     ActionDeferralRequest,
@@ -89,6 +97,11 @@ __all__ = [
     "ICapabilityExecutor",
     "IVerificationStage",
     "IdentityBridge",
+    "InterventionKind",
+    "InterventionRecord",
+    "InterventionResolutionResult",
+    "InterventionService",
+    "InterventionStatus",
     "KernelEvent",
     "KernelEventBus",
     "KernelExecutionReceipt",
@@ -101,6 +114,7 @@ __all__ = [
     "KernelTransactionEnvelope",
     "PerformanceProfile",
     "PolicyVerifier",
+    "ResolutionDecision",
     "ResourceRequirements",
     "ResourceVerifier",
     "RuntimeState",

@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from hbllm.network.messages import Message, MessageType
 from hbllm.serving.deps import get_tenant_id
+from hbllm.serving.schemas import FeedbackRequest
 from hbllm.serving.state import _get_node_map, _state
 
 logger = logging.getLogger(__name__)
@@ -35,17 +36,6 @@ router = APIRouter(prefix="/v1", tags=["memory"])
 
 
 # ─── Schemas ─────────────────────────────────────────────────────────────────
-
-
-class FeedbackRequest(BaseModel):
-    """User feedback on a response (thumbs up/down for RLHF loop)."""
-
-    tenant_id: str = Field(..., description="Tenant who sent the feedback")
-    message_id: str = Field(..., description="Correlation ID of the response being rated")
-    rating: int = Field(..., ge=-1, le=1, description="-1 (bad), 0 (neutral), 1 (good)")
-    prompt: str | None = Field(default=None, description="Original prompt text")
-    response: str | None = Field(default=None, description="Response text that was rated")
-    comment: str | None = Field(default=None, description="Optional user comment")
 
 
 class SyncEpisodicRequest(BaseModel):
@@ -383,10 +373,22 @@ async def sync_semantic(api_req: Request, request: SyncSemanticRequest) -> Any:
 
 @router.post("/feedback")
 async def submit_feedback(api_req: Request, request: FeedbackRequest) -> Any:
-    """Submit user feedback on a response for continuous learning via CognitiveSystem."""
-    tenant_id = get_tenant_id(api_req)
-    bus = _optional_brain_bus()
+    """Submit closed-loop human feedback for continuous HCIR assimilation."""
+    from fastapi import HTTPException
 
+    from hbllm.hcir.feedback import FeedbackAssimilator, FeedbackSignal, FeedbackType
+    from hbllm.serving.auth import extract_principal_context
+
+    tenant_id = get_tenant_id(api_req)
+    principal = extract_principal_context(api_req)
+    try:
+        fb_type = FeedbackType(str(request.feedback_type or "reward").strip().lower())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid feedback_type '{request.feedback_type}'"
+        ) from exc
+
+    bus = _optional_brain_bus()
     if bus is not None:
         feedback_msg = Message(
             type=MessageType.FEEDBACK,
@@ -396,52 +398,72 @@ async def submit_feedback(api_req: Request, request: FeedbackRequest) -> Any:
             payload={
                 "message_id": request.message_id,
                 "rating": request.rating,
+                "feedback_type": fb_type.value,
+                "execution_id": request.execution_id,
+                "skill_id": request.skill_id,
+                "rule_id": request.rule_id,
+                "intervention_id": request.intervention_id,
                 "prompt": request.prompt,
                 "response": request.response,
                 "comment": request.comment,
             },
         )
         await bus.publish("system.feedback", feedback_msg)
-    else:
-        from hbllm.hcir.nodes import EvidenceNode
-        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-        from hbllm.hcir.types import Scope
 
-        def _commit_feedback(system: Any) -> None:
-            conf = 0.95 if request.rating > 0 else (0.1 if request.rating < 0 else 0.5)
-            ev = EvidenceNode(
-                id=f"ev_fb_{uuid.uuid4().hex[:12]}",
-                claim_id=f"feedback:{request.message_id}",
-                methodology="rlhf_feedback",
-                confidence=conf,
-                source_uri=f"feedback://{request.message_id}",
-                tags=["feedback", f"rating:{request.rating}"],
-                properties={
-                    "message_id": request.message_id,
-                    "rating": request.rating,
-                    "prompt": request.prompt,
-                    "response": request.response,
-                    "comment": request.comment,
-                },
-                scope=Scope(tenant_id=tenant_id),
-            )
-            system.workspace.commit_operations(
-                [
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE, node_id=ev.id, node_data=ev.model_dump()
-                    )
-                ],
-                author="rlhf_feedback",
-                metadata={"reason": "api_feedback"},
-                tenant_id=tenant_id,
-            )
+    signal = FeedbackSignal(
+        tenant_id=tenant_id,
+        message_id=request.message_id,
+        rating=float(request.rating),
+        feedback_type=fb_type,
+        execution_id=request.execution_id,
+        skill_id=request.skill_id,
+        rule_id=request.rule_id,
+        intervention_id=request.intervention_id,
+        prompt=request.prompt,
+        response=request.response,
+        comment=request.comment,
+        corrected_action=request.corrected_action,
+        corrected_response=request.corrected_response,
+        preference_dimension=request.preference_dimension,
+        preference_weight=request.preference_weight,
+        scope_level=request.scope_level,
+        device_id=request.device_id or str(getattr(api_req.state, "device_id", None) or "default"),
+        fuzzy_target=request.fuzzy_target,
+        hard_policy=request.hard_policy,
+        clarification=request.clarification,
+        principal=principal,
+    )
 
-        await _run_on_tenant_system(tenant_id, _commit_feedback)
+    def _assimilate_feedback(system: Any) -> Any:
+        assimilator = getattr(system.services, "feedback_assimilator", None)
+        if assimilator is None:
+            assimilator = FeedbackAssimilator(
+                workspace=system.workspace,
+                tiered_workspace=getattr(system, "tiered_workspace", None),
+                event_bus=getattr(system.services, "event_bus", None),
+                library_learner=getattr(getattr(system, "engine", None), "library_learner", None),
+                personalization_service=getattr(system.services, "personalization_service", None),
+            )
+            system.services.feedback_assimilator = assimilator
+        return assimilator.assimilate(signal)
+
+    res = await _run_on_tenant_system(tenant_id, _assimilate_feedback)
+    if not res.accepted and res.trust_gated:
+        raise HTTPException(status_code=403, detail=res.reason)
 
     return {
         "status": "accepted",
         "message_id": request.message_id,
         "rating": request.rating,
+        "feedback_id": res.feedback_id,
+        "evidence_node_id": res.evidence_node_id,
+        "trust_gated": res.trust_gated,
+        "updated_node_ids": res.updated_node_ids,
+        "created_skill_id": res.created_skill_id,
+        "created_value_id": res.created_value_id,
+        "created_fuzzy_id": res.created_fuzzy_id,
+        "created_constraint_id": res.created_constraint_id,
+        "created_concept_id": res.created_concept_id,
     }
 
 

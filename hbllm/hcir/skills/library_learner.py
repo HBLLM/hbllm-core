@@ -208,6 +208,7 @@ class WakeTraceRecord:
     domain: str = ""
     epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED
     non_executable: bool = False
+    human_reward: float | None = None
 
 
 @dataclass
@@ -580,6 +581,7 @@ class LibraryLearner:
         domain: str = "",
         epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED,
         non_executable: bool = False,
+        human_reward: float | None = None,
     ) -> None:
         """Buffer a wake-phase instruction stream for offline anti-unification."""
         if not success or len(stream.instructions) < 2:
@@ -611,8 +613,17 @@ class LibraryLearner:
                 domain=domain,
                 epistemic_modality=epistemic_modality,
                 non_executable=non_executable,
+                human_reward=human_reward,
             )
         )
+
+    def apply_feedback_weight(self, trace_id: str, reward: float) -> bool:
+        """Attach or update a human reward weight on a buffered wake trace."""
+        for rec in self.wake_traces:
+            if rec.trace_id == trace_id:
+                rec.human_reward = float(reward)
+                return True
+        return False
 
     def record_receipt(
         self,
@@ -621,6 +632,7 @@ class LibraryLearner:
         *,
         episode_epoch: int = 0,
         tenant_id: str | None = None,
+        human_reward: float | None = None,
     ) -> None:
         """Buffer a successful ExecutionReceipt + its InstructionStream from wake phase."""
         if receipt.success and source_stream is not None:
@@ -630,6 +642,7 @@ class LibraryLearner:
                 episode_epoch=episode_epoch,
                 tenant_id=tenant_id,
                 capabilities_used=receipt.capabilities_used,
+                human_reward=human_reward,
             )
 
     @staticmethod
@@ -730,6 +743,7 @@ class LibraryLearner:
             record
             for record in self.wake_traces
             if record.success
+            and (record.human_reward is None or record.human_reward >= 0.0)
             and (not eff_tenant or record.tenant_id is None or record.tenant_id == eff_tenant)
         ]
 
@@ -756,19 +770,28 @@ class LibraryLearner:
             candidates: dict[str, AntiUnifiedCandidate] = {}
 
             for idx, stream_a in enumerate(working_streams):
-                for stream_b in working_streams[idx + 1 :]:
+                rew_a = (
+                    1
+                    if (traces[idx].human_reward is not None and traces[idx].human_reward >= 0.5)
+                    else 0
+                )
+                for j_offset, stream_b in enumerate(working_streams[idx + 1 :]):
+                    rec_b = traces[idx + 1 + j_offset]
+                    rew_b = (
+                        1 if (rec_b.human_reward is not None and rec_b.human_reward >= 0.5) else 0
+                    )
                     cand = anti_unify_streams(
                         stream_a,
                         stream_b,
                         strip_surface_ids=True,
-                        support_count=max(2, len(working_streams)),
+                        support_count=max(2, len(working_streams)) + rew_a + rew_b,
                         skill_levels=skill_levels,
                     )
                     if cand is None:
                         continue
                     if cand.candidate_id in candidates:
                         prev = candidates[cand.candidate_id]
-                        prev.support_count += 1
+                        prev.support_count += 1 + rew_b
                         prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
                             prev.stream.instructions, len(prev.parameters), prev.support_count
                         )

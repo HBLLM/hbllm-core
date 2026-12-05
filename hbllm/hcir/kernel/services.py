@@ -118,6 +118,9 @@ class _ServiceExtensions(MutableMapping[str, Any]):
         "command_dispatcher",
         "language_runtime",
         "autonomy_metrics",
+        "intervention_service",
+        "feedback_assimilator",
+        "personalization_service",
     )
 
     def __init__(self, services: KernelServices, entries: MutableMapping[str, Any]) -> None:
@@ -219,6 +222,9 @@ class KernelServices:
     span_store: Any | None = None
     hybrid_span_index: Any | None = None
     hierarchical_corpus_index: Any | None = None
+    intervention_service: Any | None = None
+    feedback_assimilator: Any | None = None
+    personalization_service: Any | None = None
 
     # Extension point for future services
     extensions: MutableMapping[str, Any] = field(default_factory=dict)
@@ -538,6 +544,28 @@ class KernelServices:
                 tags=["safe", "internal", "layer0"],
             )
 
+        from hbllm.hcir.feedback import FeedbackAssimilator
+        from hbllm.hcir.kernel.interventions import InterventionService
+        from hbllm.hcir.personalization import PersonalizationService
+
+        intervention_svc = InterventionService(
+            workspace=workspace,
+            event_bus=event_bus,
+            tiered_workspace=tiered_workspace,
+        )
+        personalization_svc = PersonalizationService(
+            workspace=workspace,
+            tiered_workspace=tiered_workspace,
+            event_bus=event_bus,
+        )
+        feedback_svc = FeedbackAssimilator(
+            workspace=workspace,
+            tiered_workspace=tiered_workspace,
+            event_bus=event_bus,
+            personalization_service=personalization_svc,
+        )
+        feedback_svc.attach_event_bus(event_bus)
+
         return cls(
             workspace=workspace,
             transaction_manager=tx_mgr,
@@ -556,4 +584,7 @@ class KernelServices:
             span_store=span_store,
             hybrid_span_index=hybrid_span_index,
             hierarchical_corpus_index=hierarchical_corpus_index,
+            intervention_service=intervention_svc,
+            feedback_assimilator=feedback_svc,
+            personalization_service=personalization_svc,
         )
