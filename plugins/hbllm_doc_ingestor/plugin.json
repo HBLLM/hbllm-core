@@ -1,0 +1,14 @@
+{
+    "name": "hbllm-doc-ingestor",
+    "version": "0.1.0",
+    "description": "Pure-HCIR textbook, EPUB, PDF, Markdown, and web article knowledge ingestion plugin.",
+    "author": "HBLLM Core",
+    "entry_point": "ingestor.py",
+    "manifest_version": 2,
+    "capabilities": [
+        "doc_book_ingest",
+        "web_article_ingest",
+        "doc_curriculum_consolidate"
+    ]
+}
+

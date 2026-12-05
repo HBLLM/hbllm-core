@@ -198,73 +198,206 @@ def _build_safe_opener() -> urllib.request.OpenerDirector:
 _SAFE_OPENER = _build_safe_opener()
 
 
-class SimpleHTMLTextExtractor(HTMLParser):
-    """Clean text extractor from HTML with zero external dependencies.
+_BOILERPLATE_ATTR_RE = re.compile(
+    r"\b(?:cookie|banner|sidebar|navbar|breadcrumb|footer|comment|comments|"
+    r"advert|advertisement|promo|modal|popup|toc|share|social|subscribe|"
+    r"newsletter|navigation|search|menu|cookie-consent|related-posts)\b",
+    re.IGNORECASE,
+)
+_VOID_HTML_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 
-    Filters out script, style, navigation, header, and footer tags,
-    extracts the page title, and normalizes paragraph breaks.
+
+class SimpleHTMLTextExtractor(HTMLParser):
+    """Structured Markdown/text extractor from HTML with zero external dependencies.
+
+    Filters out script, style, navigation, header, footer, aside, form, and
+    boilerplate container tags, prefers ``<main>``/``<article>`` when substantive,
+    and preserves headings, lists, and tables as Markdown for curriculum ingestion.
     """
 
     def __init__(self) -> None:
         super().__init__()
-        self._ignored_tags: set[str] = {
-            "script",
-            "style",
-            "noscript",
-            "svg",
-            "nav",
-            "footer",
-            "header",
-            "aside",
-        }
-        self._ignored_depth: int = 0
+        self._ignored_tags: frozenset[str] = frozenset(
+            {
+                "script",
+                "style",
+                "noscript",
+                "svg",
+                "nav",
+                "footer",
+                "header",
+                "aside",
+                "form",
+                "button",
+                "input",
+                "select",
+                "textarea",
+                "iframe",
+                "dialog",
+                "menu",
+                "figcaption",
+            }
+        )
+        self._ignored_stack: list[str] = []
+        self._main_stack: list[str] = []
         self._title_tokens: list[str] = []
         self._in_title: bool = False
         self._text_chunks: list[str] = []
+        self._main_chunks: list[str] = []
+        self._in_table: bool = False
+        self._table_rows: list[list[str]] = []
+        self._table_header_row: bool = False
+        self._cur_row: list[str] = []
+        self._cur_cell: list[str] = []
+        self._in_cell: bool = False
+
+    def _append_chunk(self, chunk: str) -> None:
+        self._text_chunks.append(chunk)
+        if self._main_stack:
+            self._main_chunks.append(chunk)
+
+    def _is_boilerplate_attrs(self, attrs: list[tuple[str, str | None]]) -> bool:
+        for key, val in attrs:
+            k = key.lower()
+            if (
+                k in ("id", "class", "role", "aria-label")
+                and val
+                and _BOILERPLATE_ATTR_RE.search(val)
+            ):
+                return True
+        return False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in self._ignored_tags:
-            self._ignored_depth += 1
+        if t in _VOID_HTML_TAGS:
+            if t == "br" and not self._ignored_stack and not self._in_cell:
+                self._append_chunk("\n")
+            return
+        if self._ignored_stack:
+            self._ignored_stack.append(t)
+            return
+        if t in self._ignored_tags or self._is_boilerplate_attrs(attrs):
+            self._ignored_stack.append(t)
+            return
+        if t in ("main", "article"):
+            self._main_stack.append(t)
         elif t == "title":
             self._in_title = True
-        elif t in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
-            self._text_chunks.append("\n\n")
-        elif t in ("li", "br", "tr", "div"):
-            self._text_chunks.append("\n")
+        elif t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            level = int(t[1])
+            self._append_chunk(f"\n\n{'#' * level} ")
+        elif t == "p":
+            self._append_chunk("\n\n")
+        elif t == "li":
+            self._append_chunk("\n- ")
+        elif t == "div":
+            self._append_chunk("\n")
+        elif t == "table":
+            self._in_table = True
+            self._table_rows = []
+            self._table_header_row = False
+        elif t == "tr" and self._in_table:
+            self._cur_row = []
+        elif t in ("th", "td") and self._in_table:
+            if t == "th":
+                self._table_header_row = True
+            self._cur_cell = []
+            self._in_cell = True
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in self._ignored_tags:
-            if self._ignored_depth > 0:
-                self._ignored_depth -= 1
+        if t in _VOID_HTML_TAGS:
+            return
+        if self._ignored_stack:
+            if t in self._ignored_stack:
+                while self._ignored_stack:
+                    popped = self._ignored_stack.pop()
+                    if popped == t:
+                        break
+            return
+        if t in ("main", "article") and t in self._main_stack:
+            while self._main_stack:
+                popped = self._main_stack.pop()
+                if popped == t:
+                    break
         elif t == "title":
             self._in_title = False
-        elif t in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
-            self._text_chunks.append("\n\n")
+        elif t in ("h1", "h2", "h3", "h4", "h5", "h6", "p"):
+            self._append_chunk("\n\n")
         elif t in ("li", "div"):
-            self._text_chunks.append("\n")
+            self._append_chunk("\n")
+        elif t in ("th", "td") and self._in_cell:
+            cell_txt = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip().replace("|", "/")
+            self._cur_row.append(cell_txt)
+            self._cur_cell = []
+            self._in_cell = False
+        elif t == "tr" and self._in_table:
+            if any(c for c in self._cur_row):
+                self._table_rows.append(self._cur_row)
+            self._cur_row = []
+        elif t == "table" and self._in_table:
+            self._in_table = False
+            if len(self._table_rows) >= 2:
+                width = max(len(r) for r in self._table_rows)
+                if width >= 2:
+                    md_lines: list[str] = ["\n\n"]
+                    for row_idx, row in enumerate(self._table_rows):
+                        padded = row + [""] * (width - len(row))
+                        md_lines.append("| " + " | ".join(padded[:width]) + " |\n")
+                        if row_idx == 0:
+                            md_lines.append("| " + " | ".join("---" for _ in range(width)) + " |\n")
+                    md_lines.append("\n")
+                    self._append_chunk("".join(md_lines))
+            self._table_rows = []
+            self._table_header_row = False
 
     def handle_data(self, data: str) -> None:
-        if self._ignored_depth > 0:
+        if self._ignored_stack:
             return
         if self._in_title:
             self._title_tokens.append(data.strip())
+        elif self._in_cell:
+            self._cur_cell.append(data)
         else:
-            self._text_chunks.append(data)
+            self._append_chunk(data)
 
-    def get_result(self) -> tuple[str, str]:
-        title = " ".join(self._title_tokens).strip()
-        raw_text = "".join(self._text_chunks)
-        # Collapse excessive whitespace within lines while preserving paragraph breaks
+    @staticmethod
+    def _normalize_chunks(chunks: list[str]) -> str:
+        raw_text = "".join(chunks)
         paragraphs: list[str] = []
         for raw_p in raw_text.split("\n\n"):
             lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw_p.splitlines()]
-            joined = " ".join(line for line in lines if line)
-            if joined:
-                paragraphs.append(joined)
-        cleaned = "\n\n".join(paragraphs)
-        return title, cleaned
+            non_empty = [line for line in lines if line]
+            if not non_empty:
+                continue
+            if all(line.startswith(("-", "*", "#")) or line.startswith("|") for line in non_empty):
+                paragraphs.append("\n".join(non_empty))
+            else:
+                paragraphs.append(" ".join(non_empty))
+        return "\n\n".join(paragraphs)
+
+    def get_result(self) -> tuple[str, str]:
+        title = " ".join(self._title_tokens).strip()
+        main_text = self._normalize_chunks(self._main_chunks)
+        if len(main_text) >= 160:
+            return title, main_text
+        return title, self._normalize_chunks(self._text_chunks)
 
 
 def strip_html_tags(raw: str) -> str:

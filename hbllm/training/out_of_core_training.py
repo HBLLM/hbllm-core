@@ -51,6 +51,14 @@ logger = logging.getLogger(__name__)
 
 
 _WS_RE = re.compile(r"\s+")
+_HWS_RE = re.compile(r"[ \t]+")
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+
+
+def _normalize_preserve_structure(text: str) -> str:
+    unix = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [_HWS_RE.sub(" ", ln).strip() for ln in unix.split("\n")]
+    return _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
 @dataclass(frozen=True)
@@ -258,6 +266,7 @@ class OutOfCoreTrainingCorpus:
         overlap_bytes: int = 128,
         batch_size: int = 100,
         on_batch: Callable[[int, int], None] | None = None,
+        preserve_structure: bool = True,
     ) -> OutOfCoreIngestSummary:
         """Stream normalized ``(doc_id, text)`` pairs into ``ISpanStore`` with filtering & dedup."""
         docs_done = 0
@@ -268,7 +277,11 @@ class OutOfCoreTrainingCorpus:
         for raw_doc_id, raw_text in records:
             if docs_done >= max_docs:
                 break
-            normalized = _WS_RE.sub(" ", str(raw_text)).strip()
+            normalized = (
+                _normalize_preserve_structure(str(raw_text))
+                if preserve_structure
+                else _WS_RE.sub(" ", str(raw_text)).strip()
+            )
             if len(normalized) < min_chars or len(normalized) > max_chars:
                 continue
             if deduplicate:
