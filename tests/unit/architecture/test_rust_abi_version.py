@@ -203,6 +203,10 @@ def test_all_other_native_crates_abi() -> None:
             "ExtractedPrimitive",
             "extract_visual_primitives",
             "compute_image_residual",
+            "ExtractedAudioPrimitive",
+            "extract_audio_primitives",
+            "synthesize_audio_primitives",
+            "compute_audio_residual",
         ),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
@@ -220,3 +224,7 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.extract_visual_primitives(b"not_an_image")
     with pytest.raises(ValueError):
         hbllm_perception_rs.compute_image_residual(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_audio_primitives(b"not_a_wav")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_audio_residual(b"bad", b"bad")

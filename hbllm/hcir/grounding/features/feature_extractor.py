@@ -1302,6 +1302,115 @@ class StructuredOCRFeatureExtractor:
         return features
 
 
+class StructuredAudioFeatureExtractor:
+    """Extracts ``PerceptualFeatureVector``s from acoustic primitives and speech spans."""
+
+    @property
+    def extractor_name(self) -> str:
+        return "structured_audio"
+
+    def can_extract(self, envelope: ObservationEnvelope) -> bool:
+        return envelope.source_modality == ModalitySource.AUDIO and (
+            isinstance(envelope.metadata.get("audio_primitives"), (list, tuple))
+            or isinstance(envelope.metadata.get("speech_spans"), (list, tuple))
+        )
+
+    def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
+        features: list[PerceptualFeatureVector] = []
+        raw_prims = envelope.metadata.get("audio_primitives") or ()
+        for idx, raw in enumerate(raw_prims):
+            if hasattr(raw, "to_dict"):
+                prim = raw.to_dict()
+            elif isinstance(raw, dict):
+                prim = raw
+            else:
+                continue
+            kind = str(prim.get("kind", "tone"))
+            start_s = float(prim.get("start_s", 0.0))
+            dur_s = float(prim.get("duration_s", 0.0))
+            f0 = float(prim.get("f0_hz", 0.0))
+            f1 = float(prim.get("f1_hz", f0))
+            centroid = float(prim.get("spectral_centroid_hz", f0))
+            bw = float(prim.get("bandwidth_hz", 0.0))
+            flatness = float(prim.get("spectral_flatness", 0.0))
+            zcr = float(prim.get("zcr", 0.0))
+            gain = float(prim.get("gain", 0.5))
+            conf = float(prim.get("confidence", 0.9))
+
+            raw_vec = [
+                min(1.0, max(0.0, f0 / 4000.0)),
+                min(1.0, max(0.0, f1 / 4000.0)),
+                min(1.0, max(0.0, centroid / 8000.0)),
+                min(1.0, max(0.0, bw / 4000.0)),
+                min(1.0, max(0.0, flatness)),
+                min(1.0, max(0.0, zcr)),
+                min(1.0, max(0.0, gain)),
+                min(1.0, max(0.0, dur_s / 5.0)),
+            ]
+            norm = math.sqrt(sum(v * v for v in raw_vec)) or 1.0
+            emb = tuple(v / norm for v in raw_vec)
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_aud_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=emb,
+                    spatial_extent=(start_s, dur_s, f0, centroid),
+                    semantic_labels={kind: conf},
+                    feature_metadata={
+                        "type": "audio_primitive",
+                        "kind": kind,
+                        "start_s": start_s,
+                        "duration_s": dur_s,
+                        "f0_hz": f0,
+                        "f1_hz": f1,
+                        "spectral_centroid_hz": centroid,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        raw_spans = envelope.metadata.get("speech_spans") or ()
+        for idx, raw in enumerate(raw_spans):
+            if hasattr(raw, "to_dict"):
+                sp = raw.to_dict()
+            elif isinstance(raw, dict):
+                sp = raw
+            else:
+                continue
+            text = str(sp.get("text", "")).strip()
+            if not text:
+                continue
+            start_s = float(sp.get("start_s", 0.0))
+            end_s = float(sp.get("end_s", start_s))
+            conf = float(sp.get("confidence", 1.0))
+            lang = str(sp.get("lang", "en"))
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_sp_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=_encode_text_ngrams(text),
+                    spatial_extent=(start_s, max(0.0, end_s - start_s), 0.0, 0.0),
+                    semantic_labels={"speech": conf},
+                    feature_metadata={
+                        "type": "speech_span",
+                        "text": text,
+                        "start_s": start_s,
+                        "end_s": end_s,
+                        "lang": lang,
+                        "speaker_id": str(sp.get("speaker_id", "")),
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+        return features
+
+
 class FeatureExtractorRegistry:
     """Runtime registry of modality-specific feature extractors.
 
@@ -1349,5 +1458,6 @@ class FeatureExtractorRegistry:
                 KinematicFeatureExtractor(),
                 SemanticTextFeatureExtractor(),
                 StructuredOCRFeatureExtractor(),
+                StructuredAudioFeatureExtractor(),
             ]
         )

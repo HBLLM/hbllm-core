@@ -98,6 +98,10 @@ class KernelEventType(StrEnum):
     CANVAS_PATCH_EMITTED = "canvas.patch_emitted"
     CANVAS_INPUT_RECEIVED = "canvas.input_received"
 
+    # Real-time bidirectional audio & soundscape
+    AUDIO_PATCH_EMITTED = "audio.patch_emitted"
+    AUDIO_INPUT_RECEIVED = "audio.input_received"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Kernel Event

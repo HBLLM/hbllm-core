@@ -27,6 +27,7 @@ from hbllm.serving.studio.persona import router as persona_router
 from hbllm.serving.studio.plugins import router as plugins_router
 from hbllm.serving.studio.rbac import router as rbac_router
 from hbllm.serving.studio.snn import router as snn_router
+from hbllm.serving.studio.soundscape import router as soundscape_router
 from hbllm.serving.studio.voice import router as voice_router
 
 # Aggregate router
@@ -46,3 +47,4 @@ router.include_router(voice_router, tags=["studio:voice"])
 router.include_router(plugins_router, tags=["studio:plugins"])
 router.include_router(rbac_router, tags=["studio:rbac"])
 router.include_router(canvas_router, tags=["studio:canvas"])
+router.include_router(soundscape_router, tags=["studio:audio"])

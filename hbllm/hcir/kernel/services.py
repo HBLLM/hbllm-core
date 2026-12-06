@@ -507,6 +507,10 @@ class KernelServices:
             AGENT_CAPABILITIES,
             AgentCapabilityExecutor,
         )
+        from hbllm.hcir.capabilities.audio_capabilities import (
+            AUDIO_CAPABILITIES,
+            AudioCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.canvas_capabilities import (
             CANVAS_CAPABILITIES,
             CanvasCapabilityExecutor,
@@ -551,9 +555,11 @@ class KernelServices:
             )
 
         shared_canvas_projector: Any | None = None
+        from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
         from hbllm.hcir.grounding.scene.projector import SymbolicSceneProjector
 
         shared_canvas_projector = SymbolicSceneProjector()
+        shared_audio_projector = SymbolicAudioProjector()
         for sys_cap, sys_exec in [
             *[
                 (
@@ -578,6 +584,18 @@ class KernelServices:
                     ),
                 )
                 for c in CANVAS_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    AudioCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_audio_projector,
+                    ),
+                )
+                for c in AUDIO_CAPABILITIES
             ],
         ]:
             _reg(

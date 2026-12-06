@@ -1,0 +1,805 @@
+"""Real-Time Bidirectional Soundscape Hub, WebSocket Stream & WebAudio Studio UI.
+
+Provides:
+- ``SoundscapeSessionHub``: Tenant- and scene-isolated WebSocket hub with op
+  coalescing (30 Hz frame batching) and ``KernelEventBus`` bridge.
+- ``WS /studio/audio/ws``: Fail-closed JWT-authenticated bi-directional WebSocket
+  streaming ``audio.patch`` frames down and ``audio.input`` events up.
+- ``POST /studio/audio/patch``: Push declarative ``AudioPatch`` operations.
+- ``POST /studio/audio/de-render``: De-render WAV audio (+ optional speech spans)
+  into HCIR symbolic ``EventNode``s, commit transactionally, project to live
+  soundscape, and run optional analysis-by-synthesis spectral residual verification.
+- ``POST /studio/audio/synthesize``: Synthesize ``AudioPatch`` ops (or scene
+  snapshot) into base64 PCM16 WAV bytes.
+- ``GET /studio/audio``: Self-contained HTML5 WebAudio synthesizer + visualizer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import time
+from collections import defaultdict
+from typing import Any
+
+import jwt as pyjwt
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from hbllm.hcir.grounding.audio.de_renderer import AudioToSymbolicDeRenderer
+from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
+from hbllm.hcir.grounding.contracts.audio_scene import (
+    AudioInputEvent,
+    AudioPatch,
+    AudioPatchOp,
+    AudioPatchOpType,
+)
+from hbllm.hcir.kernel.event_bus import KernelEvent, KernelEventBus, KernelEventType
+from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.serving.studio.helpers import get_brain, get_bus, get_tenant_id
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+class AudioPatchRequest(BaseModel):
+    """Request body for pushing declarative ``audio.patch`` operations."""
+
+    scene_id: str = "default"
+    sample_rate: int = 16000
+    duration_s: float = 0.0
+    sim_branch: str = "main"
+    ops: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AudioDeRenderRequest(BaseModel):
+    """Request body for WAV + Speech Spans -> Symbolic Sound Graph -> Soundscape."""
+
+    wav_b64: str
+    scene_id: str = "default"
+    speech_spans: list[dict[str, Any]] = Field(default_factory=list)
+    energy_threshold: float = 0.03
+    min_duration_s: float = 0.025
+    max_events: int = 64
+    verify: bool = True
+    threshold: float = 0.35
+
+
+class AudioSynthesizeRequest(BaseModel):
+    """Request body for synthesizing declarative ``AudioPatch`` ops to WAV."""
+
+    scene_id: str = "default"
+    sample_rate: int = 16000
+    duration_s: float = 0.0
+    ops: list[dict[str, Any]] | None = None
+
+
+def _coalesce_audio_ops(
+    existing: list[AudioPatchOp], incoming: tuple[AudioPatchOp, ...]
+) -> list[AudioPatchOp]:
+    ops = list(existing)
+    for op in incoming:
+        if op.op == AudioPatchOpType.CLEAR:
+            ops = [op]
+            continue
+        if op.op == AudioPatchOpType.TRANSPORT:
+            ops = [o for o in ops if o.op != AudioPatchOpType.TRANSPORT]
+            ops.append(op)
+            continue
+        if not op.id:
+            ops.append(op)
+            continue
+
+        if op.op == AudioPatchOpType.UPSERT:
+            ops = [o for o in ops if o.id != op.id]
+            ops.append(op)
+        elif op.op == AudioPatchOpType.MODULATE:
+            merged = False
+            new_ops: list[AudioPatchOp] = []
+            for prev in ops:
+                if prev.id == op.id and prev.op == AudioPatchOpType.UPSERT:
+                    new_ops.append(
+                        AudioPatchOp(
+                            op=AudioPatchOpType.UPSERT,
+                            id=prev.id,
+                            track=prev.track,
+                            placement=op.placement,
+                            node=prev.node,
+                        )
+                    )
+                    merged = True
+                elif prev.id == op.id and prev.op == AudioPatchOpType.MODULATE:
+                    continue
+                else:
+                    new_ops.append(prev)
+            if not merged:
+                new_ops.append(op)
+            ops = new_ops
+        elif op.op == AudioPatchOpType.REMOVE:
+            ops = [o for o in ops if o.id != op.id]
+            ops.append(op)
+    return ops
+
+
+class SoundscapeSessionHub:
+    """Tenant-scoped WebSocket hub for real-time ``audio.patch`` streaming."""
+
+    def __init__(self, flush_interval_s: float = 1.0 / 30.0) -> None:
+        self._flush_interval_s = max(0.005, float(flush_interval_s))
+        self._subscribers: dict[tuple[str, str], set[WebSocket]] = defaultdict(set)
+        self._pending: dict[tuple[str, str], list[AudioPatchOp]] = defaultdict(list)
+        self._sample_rates: dict[tuple[str, str], int] = {}
+        self._durations: dict[tuple[str, str], float] = {}
+        self._branches: dict[tuple[str, str], str] = {}
+        self._seq: dict[tuple[str, str], int] = defaultdict(int)
+        self._materialized: dict[tuple[str, str], dict[str, AudioPatchOp]] = defaultdict(dict)
+        self._flush_task: asyncio.Task[None] | None = None
+        self._attached_buses: set[int] = set()
+        self._kernel_bus: KernelEventBus | None = None
+
+    @property
+    def kernel_event_bus(self) -> KernelEventBus | None:
+        return self._kernel_bus
+
+    def attach_kernel_event_bus(self, event_bus: KernelEventBus) -> None:
+        """Bridge ``KernelEventType.AUDIO_PATCH_EMITTED`` events into connected clients."""
+        self._kernel_bus = event_bus
+        if id(event_bus) in self._attached_buses:
+            return
+        self._attached_buses.add(id(event_bus))
+        event_bus.subscribe(KernelEventType.AUDIO_PATCH_EMITTED, self._on_kernel_patch)
+
+    def _on_kernel_patch(self, event: KernelEvent) -> None:
+        patch = AudioPatch.from_dict(event.data or {})
+        self.enqueue_patch(patch)
+
+    def _ensure_flush_loop(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = loop.create_task(self._flush_loop())
+
+    async def _flush_loop(self) -> None:
+        try:
+            while self._subscribers:
+                await asyncio.sleep(self._flush_interval_s)
+                await self.flush_now()
+        except asyncio.CancelledError:
+            return
+
+    def register(self, tenant_id: str, scene_id: str, ws: WebSocket) -> None:
+        self._subscribers[(tenant_id, scene_id)].add(ws)
+        self._ensure_flush_loop()
+
+    def unregister(self, tenant_id: str, scene_id: str, ws: WebSocket) -> None:
+        key = (tenant_id, scene_id)
+        subs = self._subscribers.get(key)
+        if subs is not None:
+            subs.discard(ws)
+            if not subs:
+                self._subscribers.pop(key, None)
+
+    def enqueue_patch(self, patch: AudioPatch) -> None:
+        key = (patch.tenant_id, patch.scene_id)
+        self._sample_rates[key] = patch.sample_rate
+        self._durations[key] = max(self._durations.get(key, 0.0), patch.duration_s)
+        self._branches[key] = patch.sim_branch
+        self._pending[key] = _coalesce_audio_ops(self._pending.get(key, []), patch.ops)
+
+        mat = self._materialized[key]
+        for op in patch.ops:
+            if op.op == AudioPatchOpType.CLEAR:
+                mat.clear()
+                self._durations[key] = 0.0
+            elif op.op == AudioPatchOpType.REMOVE and op.id:
+                mat.pop(op.id, None)
+            elif op.op == AudioPatchOpType.UPSERT and op.id:
+                mat[op.id] = op
+            elif op.op == AudioPatchOpType.MODULATE and op.id and op.id in mat:
+                prev = mat[op.id]
+                mat[op.id] = AudioPatchOp(
+                    op=AudioPatchOpType.UPSERT,
+                    id=prev.id,
+                    track=prev.track,
+                    placement=op.placement,
+                    node=prev.node,
+                )
+
+    def snapshot_patch(self, tenant_id: str, scene_id: str) -> AudioPatch | None:
+        key = (tenant_id, scene_id)
+        mat = self._materialized.get(key)
+        if not mat:
+            return None
+        return AudioPatch(
+            tenant_id=tenant_id,
+            scene_id=scene_id,
+            seq=self._seq.get(key, 0),
+            ops=tuple(sorted(mat.values(), key=lambda o: (o.track, o.id))),
+            sample_rate=self._sample_rates.get(key, 16000),
+            duration_s=self._durations.get(key, 0.0),
+            sim_branch=self._branches.get(key, "main"),
+        )
+
+    async def flush_now(
+        self, tenant_id: str | None = None, scene_id: str | None = None
+    ) -> list[AudioPatch]:
+        """Broadcast pending coalesced patches immediately and return emitted patches."""
+        if tenant_id is not None and scene_id is not None:
+            keys = [(tenant_id, scene_id)]
+        else:
+            keys = list(self._pending.keys())
+
+        emitted: list[AudioPatch] = []
+        for key in keys:
+            ops = self._pending.pop(key, [])
+            if not ops:
+                continue
+            self._seq[key] += 1
+            patch = AudioPatch(
+                tenant_id=key[0],
+                scene_id=key[1],
+                seq=self._seq[key],
+                ops=tuple(ops),
+                sample_rate=self._sample_rates.get(key, 16000),
+                duration_s=self._durations.get(key, 0.0),
+                sim_branch=self._branches.get(key, "main"),
+            )
+            emitted.append(patch)
+
+            subs = list(self._subscribers.get(key, ()))
+            if not subs:
+                continue
+            payload = json.dumps(patch.to_dict())
+            dead: list[WebSocket] = []
+            for ws in subs:
+                try:
+                    await ws.send_text(payload)
+                except Exception as exc:
+                    logger.debug("Audio WS send failed (%s:%s): %s", key[0], key[1], exc)
+                    dead.append(ws)
+            for ws in dead:
+                self.unregister(key[0], key[1], ws)
+        return emitted
+
+    def clear_all(self) -> None:
+        self._subscribers.clear()
+        self._pending.clear()
+        self._sample_rates.clear()
+        self._durations.clear()
+        self._branches.clear()
+        self._seq.clear()
+        self._materialized.clear()
+
+
+_audio_hub = SoundscapeSessionHub()
+_audio_projector = SymbolicAudioProjector()
+
+
+def get_soundscape_hub() -> SoundscapeSessionHub:
+    """Return the shared Studio ``SoundscapeSessionHub`` singleton."""
+    return _audio_hub
+
+
+def _resolve_ws_secret(ws: WebSocket) -> str:
+    secret_key = os.environ.get("HBLLM_JWT_SECRET", "")
+    if secret_key:
+        return secret_key
+    app = getattr(ws, "app", None)
+    for mw in getattr(app, "user_middleware", ()):
+        kwargs = getattr(mw, "kwargs", {})
+        if isinstance(kwargs, dict) and kwargs.get("secret_key"):
+            return str(kwargs["secret_key"])
+    return ""
+
+
+def _resolve_active_workspace() -> HCIRWorkspaceState:
+    brain = get_brain()
+    services = getattr(brain, "hcir_services", None) if brain is not None else None
+    if services is not None:
+        _audio_hub.attach_kernel_event_bus(services.event_bus)
+        ws = getattr(services, "workspace", None)
+        if isinstance(ws, HCIRWorkspaceState):
+            return ws
+    return HCIRWorkspaceState()
+
+
+@router.websocket("/studio/audio/ws")
+async def soundscape_websocket(ws: WebSocket) -> None:
+    """Bidirectional WebSocket streaming ``audio.patch`` frames and receiving ``audio.input``."""
+    token = ws.query_params.get("token", "")
+    scene_id = str(ws.query_params.get("scene_id") or "default").strip() or "default"
+    unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+    if not token and os.environ.get("HBLLM_ENV", "").lower() != "production" and unsafe_dev_auth:
+        from hbllm.security.identity_resolver import resolve_sovereign_identity
+
+        tenant_id, _ = resolve_sovereign_identity()
+    else:
+        if not token:
+            await ws.close(code=1008, reason="Missing authentication token")
+            return
+        secret_key = _resolve_ws_secret(ws)
+        if not secret_key:
+            await ws.close(code=1011, reason="Server auth not configured")
+            return
+        try:
+            payload = pyjwt.decode(token, secret_key, algorithms=["HS256"])
+            tenant_id_raw = payload.get("tenant_id")
+            if not tenant_id_raw or not isinstance(tenant_id_raw, str):
+                await ws.close(code=1008, reason="Token missing tenant_id")
+                return
+            tenant_id = tenant_id_raw
+        except pyjwt.ExpiredSignatureError:
+            await ws.close(code=1008, reason="Token expired")
+            return
+        except pyjwt.InvalidTokenError:
+            await ws.close(code=1008, reason="Invalid token")
+            return
+
+    await ws.accept()
+    _audio_hub.register(tenant_id, scene_id, ws)
+
+    try:
+        snapshot = _audio_hub.snapshot_patch(tenant_id, scene_id)
+        if snapshot is not None:
+            await ws.send_text(json.dumps(snapshot.to_dict()))
+
+        while True:
+            raw_msg = await ws.receive_text()
+            try:
+                data = json.loads(raw_msg)
+            except json.JSONDecodeError:
+                await ws.send_text(json.dumps({"type": "audio.error", "error": "Invalid JSON"}))
+                continue
+
+            if not isinstance(data, dict):
+                continue
+
+            if data.get("type") == "ping":
+                await ws.send_text(json.dumps({"type": "pong", "timestamp": time.time()}))
+                continue
+
+            event = AudioInputEvent.from_dict({"scene_id": scene_id, **data})
+            envelope = event.to_observation_envelope(tenant_id=tenant_id)
+
+            if _audio_hub.kernel_event_bus is not None:
+                _audio_hub.kernel_event_bus.publish(
+                    KernelEvent(
+                        event_type=KernelEventType.AUDIO_INPUT_RECEIVED,
+                        source="studio_audio_ws",
+                        data={
+                            "tenant_id": tenant_id,
+                            "observation_id": envelope.observation_id,
+                            **event.to_dict(),
+                        },
+                    )
+                )
+
+            bus = get_bus()
+            if bus is not None and hasattr(bus, "publish"):
+                with contextlib.suppress(Exception):
+                    from hbllm.network.messages import Message, MessageType
+
+                    await bus.publish(
+                        "embodied.observation",
+                        Message(
+                            type=MessageType.EVENT,
+                            source_node_id="studio_audio",
+                            tenant_id=tenant_id,
+                            topic="embodied.observation",
+                            payload={
+                                "domain": "audio",
+                                "observation": envelope.metadata,
+                                "observation_id": envelope.observation_id,
+                            },
+                        ),
+                    )
+
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "audio.ack",
+                        "scene_id": scene_id,
+                        "event": event.event,
+                        "observation_id": envelope.observation_id,
+                    }
+                )
+            )
+    except WebSocketDisconnect:
+        logger.debug("Audio WS disconnected (%s:%s)", tenant_id, scene_id)
+    finally:
+        _audio_hub.unregister(tenant_id, scene_id, ws)
+
+
+@router.post("/studio/audio/patch")
+async def push_audio_patch(request: Request, body: AudioPatchRequest) -> dict[str, Any]:
+    """Push declarative ``audio.patch`` ops to connected tenant clients."""
+    tenant_id = get_tenant_id(request)
+    ops = tuple(AudioPatchOp.from_dict(op) for op in body.ops)
+    patch = AudioPatch(
+        tenant_id=tenant_id,
+        scene_id=body.scene_id,
+        seq=0,
+        ops=ops,
+        sample_rate=body.sample_rate,
+        duration_s=body.duration_s,
+        sim_branch=body.sim_branch,
+    )
+    _audio_hub.enqueue_patch(patch)
+    flushed = await _audio_hub.flush_now(tenant_id, body.scene_id)
+    return {
+        "ok": True,
+        "tenant_id": tenant_id,
+        "scene_id": body.scene_id,
+        "flushed_batches": len(flushed),
+        "op_count": sum(len(p.ops) for p in flushed),
+        "patch": flushed[-1].to_dict() if flushed else patch.to_dict(),
+    }
+
+
+@router.post("/studio/audio/de-render")
+async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[str, Any]:
+    """De-render WAV (+ optional speech spans) into HCIR, project to soundscape, and verify."""
+    tenant_id = get_tenant_id(request)
+    raw_b64 = body.wav_b64.strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        wav_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 WAV: {exc}") from exc
+
+    ws = _resolve_active_workspace()
+    de_renderer = AudioToSymbolicDeRenderer()
+    try:
+        de_res = de_renderer.de_render(
+            wav_bytes,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            speech_spans=body.speech_spans,
+            energy_threshold=body.energy_threshold,
+            min_duration_s=body.min_duration_s,
+            max_events=body.max_events,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Audio de-render failed: {exc}") from exc
+
+    commit_res = ws.commit_operations(
+        de_res.operations,
+        author="studio_audio_de_render",
+        tenant_id=tenant_id,
+    )
+    if not commit_res.is_committed:
+        raise HTTPException(status_code=422, detail="Symbolic audio commit rejected by verifier")
+
+    patch = _audio_projector.project_diff(
+        ws.graph,
+        tenant_id=tenant_id,
+        scene_id=body.scene_id,
+        sample_rate=de_res.sample_rate,
+        full=True,
+    )
+    _audio_hub.enqueue_patch(patch)
+    await _audio_hub.flush_now(tenant_id, body.scene_id)
+
+    verification_info: dict[str, Any] | None = None
+    if body.verify:
+        ver = _audio_projector.verify_analysis_by_synthesis(
+            wav_bytes,
+            ws.graph,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            threshold=body.threshold,
+        )
+        verification_info = {
+            "residual": ver.residual,
+            "passed": ver.passed,
+            "threshold": ver.threshold,
+        }
+
+    return {
+        "ok": True,
+        "tenant_id": tenant_id,
+        "scene_id": body.scene_id,
+        "observation_node_id": de_res.observation_node_id,
+        "event_ids": de_res.event_ids,
+        "speech_event_ids": de_res.speech_event_ids,
+        "primitives_count": de_res.primitives_count,
+        "speech_count": de_res.speech_count,
+        "sample_rate": de_res.sample_rate,
+        "duration_s": de_res.duration_s,
+        "patch": patch.to_dict(),
+        "verification": verification_info,
+    }
+
+
+@router.post("/studio/audio/synthesize")
+async def synthesize_audio_endpoint(
+    request: Request, body: AudioSynthesizeRequest
+) -> dict[str, Any]:
+    """Synthesize declarative ``AudioPatch`` ops (or materialized snapshot) to base64 WAV."""
+    tenant_id = get_tenant_id(request)
+    if body.ops is not None:
+        patch = AudioPatch(
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            seq=0,
+            ops=tuple(AudioPatchOp.from_dict(op) for op in body.ops),
+            sample_rate=body.sample_rate,
+            duration_s=body.duration_s,
+        )
+    else:
+        snap = _audio_hub.snapshot_patch(tenant_id, body.scene_id)
+        if snap is None:
+            raise HTTPException(status_code=404, detail="No active soundscape for scene")
+        patch = snap
+
+    wav_bytes = _audio_projector.synthesize_patch(patch)
+    return {
+        "ok": True,
+        "tenant_id": tenant_id,
+        "scene_id": body.scene_id,
+        "sample_rate": patch.sample_rate,
+        "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+        "byte_length": len(wav_bytes),
+    }
+
+
+_AUDIO_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HBLLM Symbolic Soundscape</title>
+<style>
+  :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+  body { margin: 0; background: #020617; color: #e2e8f0; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; gap: 8px; align-items: center; padding: 10px 14px; background: #0f172a; border-bottom: 1px solid #1e293b; flex-wrap: wrap; }
+  input, button { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  button { cursor: pointer; background: #2563eb; border-color: #3b82f6; font-weight: 600; }
+  button.secondary { background: #1e293b; border-color: #475569; }
+  main { flex: 1; display: flex; overflow: hidden; }
+  canvas { flex: 1; display: block; width: 100%; height: 100%; cursor: pointer; }
+  aside { width: 320px; background: #0f172a; border-left: 1px solid #1e293b; padding: 12px; overflow-y: auto; font-size: 12px; }
+  pre { white-space: pre-wrap; word-break: break-word; background: #020617; padding: 8px; border-radius: 6px; border: 1px solid #1e293b; }
+  .pill { padding: 3px 8px; border-radius: 999px; background: #1e293b; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>HBLLM Real-Time Symbolic Soundscape</strong>
+  <input id="sceneInput" value="default" placeholder="scene_id" style="width:110px" />
+  <input id="tokenInput" type="password" placeholder="JWT token (optional in dev)" style="width:220px" />
+  <button id="connectBtn">Connect WS</button>
+  <button id="playBtn" class="secondary">Play / Synthesize</button>
+  <input id="wavInput" type="file" accept=".wav,audio/wav" style="display:none" />
+  <button id="uploadBtn" class="secondary">De-render WAV</button>
+  <span id="statusPill" class="pill">disconnected</span>
+</header>
+<main>
+  <canvas id="timelineCanvas"></canvas>
+  <aside>
+    <div><strong>Acoustic Events:</strong> <span id="eventCount">0</span></div>
+    <div><strong>Last seq:</strong> <span id="seqNum">0</span></div>
+    <div><strong>Details / Residual:</strong></div>
+    <pre id="logBox">Ready.</pre>
+  </aside>
+</main>
+<script>
+const canvas = document.getElementById('timelineCanvas');
+const ctx = canvas.getContext('2d');
+const statusPill = document.getElementById('statusPill');
+const eventCountEl = document.getElementById('eventCount');
+const seqNumEl = document.getElementById('seqNum');
+const logBox = document.getElementById('logBox');
+const sceneInput = document.getElementById('sceneInput');
+const tokenInput = document.getElementById('tokenInput');
+
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.get('token')) tokenInput.value = urlParams.get('token');
+if (urlParams.get('scene_id')) sceneInput.value = urlParams.get('scene_id');
+
+let ws = null;
+let audioCtx = null;
+let totalDuration = 1.0;
+const events = new Map();
+
+function ensureAudioCtx() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+function scheduleSoundNode(ac, node, startTime, baseStart, baseDur, baseGain) {
+  if (!node) return;
+  const pl = node.placement || {};
+  const st = baseStart + (pl.start_s || 0);
+  const dur = Math.max(0.015, pl.duration_s || baseDur || 0.25);
+  const gainVal = Math.max(0.01, Math.min(1.0, baseGain * (pl.gain ?? 1.0)));
+
+  if (node.op === 'mix' && node.children) {
+    for (const c of node.children) scheduleSoundNode(ac, c, startTime, st, dur, gainVal);
+    return;
+  }
+  if (node.op === 'sequence' && node.children) {
+    let cur = st;
+    for (const c of node.children) {
+      const cd = c.placement?.duration_s || (dur / Math.max(1, node.children.length));
+      scheduleSoundNode(ac, c, startTime, cur, cd, gainVal);
+      cur += cd + (node.step_s || 0);
+    }
+    return;
+  }
+  if (node.op === 'repeat' && node.children) {
+    const cnt = node.count || 0;
+    const step = node.step_s || dur;
+    for (let i = 0; i < cnt; i++) {
+      for (const c of node.children) scheduleSoundNode(ac, c, startTime, st + i * step, dur, gainVal);
+    }
+    return;
+  }
+  if (node.op === 'speech') return;
+
+  const t0 = startTime + st;
+  const master = ac.createGain();
+  const env = node.envelope || { attack_s: 0.01, decay_s: 0.05, sustain: 0.7, release_s: 0.05 };
+  master.gain.setValueAtTime(0.0001, t0);
+  master.gain.linearRampToValueAtTime(gainVal, t0 + Math.min(dur * 0.4, env.attack_s || 0.01));
+  master.gain.linearRampToValueAtTime(gainVal * (env.sustain || 0.7), t0 + Math.min(dur * 0.7, (env.attack_s || 0.01) + (env.decay_s || 0.05)));
+  master.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  master.connect(ac.destination);
+
+  if (node.op === 'noise') {
+    const len = Math.max(1, Math.floor(ac.sampleRate * dur));
+    const buf = ac.createBuffer(1, len, ac.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    const filt = ac.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.frequency.setValueAtTime(node.spectral_centroid_hz || 1200, t0);
+    filt.Q.setValueAtTime(Math.max(0.5, (node.spectral_centroid_hz || 1200) / Math.max(80, node.bandwidth_hz || 400)), t0);
+    src.connect(filt);
+    filt.connect(master);
+    src.start(t0);
+    src.stop(t0 + dur);
+    return;
+  }
+
+  const f0 = Math.max(40, node.f0_hz || 440);
+  const f1 = Math.max(40, node.f1_hz || f0);
+  const harms = node.op === 'harmonic' && node.harmonics?.length ? node.harmonics : [1.0];
+  for (let i = 0; i < harms.length; i++) {
+    const osc = ac.createOscillator();
+    const hg = ac.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f0 * (i + 1), t0);
+    if (node.op === 'chirp') osc.frequency.linearRampToValueAtTime(f1 * (i + 1), t0 + dur);
+    hg.gain.setValueAtTime((harms[i] || 1) / harms.length, t0);
+    osc.connect(hg);
+    hg.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur);
+  }
+}
+
+function playAll() {
+  const ac = ensureAudioCtx();
+  const base = ac.currentTime + 0.05;
+  for (const ev of events.values()) {
+    const [start_s = 0, dur_s = 0.25, gain = 0.6] = ev.placement || [];
+    scheduleSoundNode(ac, ev.node, base, start_s, dur_s, gain);
+  }
+}
+
+function colorForOp(op) {
+  const map = { tone: '#3b82f6', harmonic: '#22c55e', chirp: '#f59e0b', pulse: '#ef4444', noise: '#a855f7', speech: '#ec4899', mix: '#14b8a6' };
+  return map[op] || '#64748b';
+}
+
+function renderTimeline() {
+  canvas.width = canvas.clientWidth * (window.devicePixelRatio || 1);
+  canvas.height = canvas.clientHeight * (window.devicePixelRatio || 1);
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const durMax = Math.max(1.0, totalDuration);
+  const pad = 32;
+  const w = Math.max(100, canvas.width - pad * 2);
+  const h = Math.max(100, canvas.height - pad * 2);
+
+  for (const ev of events.values()) {
+    const [st = 0, dur = 0.25, gain = 0.6] = ev.placement || [];
+    const op = ev.node?.op || 'tone';
+    const freq = ev.node?.f0_hz || ev.node?.spectral_centroid_hz || 440;
+    const x = pad + (st / durMax) * w;
+    const bw = Math.max(6, (dur / durMax) * w);
+    const yNorm = Math.min(1, Math.max(0, Math.log2(Math.max(40, freq) / 40) / 7));
+    const y = pad + (1 - yNorm) * (h - 28);
+    ctx.fillStyle = colorForOp(op);
+    ctx.globalAlpha = Math.max(0.35, Math.min(1.0, gain));
+    ctx.fillRect(x, y, bw, 22);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '12px ui-sans-serif, system-ui, sans-serif';
+    const label = ev.node?.text ? `${op}: "${ev.node.text}"` : `${op} (${Math.round(freq)}Hz)`;
+    ctx.fillText(label, x + 4, y + 15);
+  }
+  eventCountEl.textContent = String(events.size);
+}
+
+function applyPatch(patch) {
+  if (patch.duration_s) totalDuration = Math.max(totalDuration, patch.duration_s);
+  if (patch.seq) seqNumEl.textContent = String(patch.seq);
+  for (const op of (patch.ops || [])) {
+    if (op.op === 'clear') { events.clear(); totalDuration = 1.0; }
+    else if (op.op === 'remove') events.delete(op.id);
+    else if (op.op === 'upsert') events.set(op.id, { id: op.id, track: op.track || 0, placement: op.placement || [0,0.25,0.6,0,0], node: op.node });
+    else if (op.op === 'modulate' && events.has(op.id)) events.get(op.id).placement = op.placement;
+  }
+  renderTimeline();
+}
+
+function connect() {
+  if (ws) ws.close();
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const sceneId = encodeURIComponent(sceneInput.value || 'default');
+  const tok = encodeURIComponent(tokenInput.value || '');
+  ws = new WebSocket(`${proto}://${location.host}/studio/audio/ws?scene_id=${sceneId}&token=${tok}`);
+  ws.onopen = () => { statusPill.textContent = 'connected'; };
+  ws.onclose = () => { statusPill.textContent = 'disconnected'; };
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'audio.patch') applyPatch(msg);
+    else logBox.textContent = JSON.stringify(msg, null, 2);
+  };
+}
+
+document.getElementById('connectBtn').onclick = connect;
+document.getElementById('playBtn').onclick = playAll;
+const wavInput = document.getElementById('wavInput');
+document.getElementById('uploadBtn').onclick = () => wavInput.click();
+wavInput.onchange = async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = btoa(bin);
+  const headers = { 'Content-Type': 'application/json' };
+  if (tokenInput.value) headers['Authorization'] = `Bearer ${tokenInput.value}`;
+  const resp = await fetch('/studio/audio/de-render', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ wav_b64: b64, scene_id: sceneInput.value || 'default', verify: true })
+  });
+  const data = await resp.json();
+  logBox.textContent = JSON.stringify(data.verification || data, null, 2);
+  if (data.patch) applyPatch(data.patch);
+};
+
+window.addEventListener('resize', renderTimeline);
+renderTimeline();
+</script>
+</body>
+</html>
+"""
+
+
+@router.get("/studio/audio", response_class=HTMLResponse)
+async def get_studio_audio_page() -> HTMLResponse:
+    """Serve the self-contained WebAudio real-time soundscape studio page."""
+    return HTMLResponse(content=_AUDIO_HTML)

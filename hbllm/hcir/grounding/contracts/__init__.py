@@ -6,6 +6,18 @@ from hbllm.hcir.grounding.contracts.actions import (
     RenderedActionPayload,
     SymbolicActionIntent,
 )
+from hbllm.hcir.grounding.contracts.audio_scene import (
+    AudioInputEvent,
+    AudioPatch,
+    AudioPatchOp,
+    AudioPatchOpType,
+    AudioPlacement,
+    EnvelopeADSR,
+    SoundNode,
+    SoundOp,
+    SpeechSpan,
+    SymbolicSoundForm,
+)
 from hbllm.hcir.grounding.contracts.beliefs import BeliefState
 from hbllm.hcir.grounding.contracts.claims import GroundingClaim
 from hbllm.hcir.grounding.contracts.decisions import GroundingDecision
@@ -111,4 +123,15 @@ __all__ = [
     "ScenePatchOp",
     "ScenePatch",
     "CanvasInputEvent",
+    # Symbolic Audio & Soundscape
+    "SoundOp",
+    "AudioPatchOpType",
+    "EnvelopeADSR",
+    "AudioPlacement",
+    "SoundNode",
+    "SpeechSpan",
+    "SymbolicSoundForm",
+    "AudioPatchOp",
+    "AudioPatch",
+    "AudioInputEvent",
 ]
