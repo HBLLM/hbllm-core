@@ -197,7 +197,13 @@ def test_all_other_native_crates_abi() -> None:
         ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
         hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
-        hbllm_perception_rs: ("VisionEngine", "ChangeDetector"),
+        hbllm_perception_rs: (
+            "VisionEngine",
+            "ChangeDetector",
+            "ExtractedPrimitive",
+            "extract_visual_primitives",
+            "compute_image_residual",
+        ),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
     }
@@ -209,3 +215,8 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_data_tools_rs.Deduplicator(num_perm=64, num_bands=0, threshold=0.5, shingle_size=3)
     with pytest.raises(ValueError):
         hbllm_data_tools_rs.Deduplicator(num_perm=65, num_bands=8, threshold=0.5, shingle_size=3)
+
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_visual_primitives(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_image_residual(b"bad", b"bad")

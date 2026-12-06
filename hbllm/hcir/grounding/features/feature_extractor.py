@@ -1243,6 +1243,65 @@ class LearnedPerceptualFeatureExtractor:
         return updated
 
 
+class StructuredOCRFeatureExtractor:
+    """Extracts spatially grounded ``PerceptualFeatureVector``s from OCR regions."""
+
+    @property
+    def extractor_name(self) -> str:
+        return "structured_ocr"
+
+    def can_extract(self, envelope: ObservationEnvelope) -> bool:
+        return envelope.source_modality == ModalitySource.VISION and isinstance(
+            envelope.metadata.get("ocr_regions"), (list, tuple)
+        )
+
+    def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
+        raw_regions = envelope.metadata.get("ocr_regions") or ()
+        features: list[PerceptualFeatureVector] = []
+        for idx, raw in enumerate(raw_regions):
+            if hasattr(raw, "to_dict"):
+                region = raw.to_dict()
+            elif isinstance(raw, dict):
+                region = raw
+            else:
+                continue
+            text = str(region.get("text", "")).strip()
+            if not text:
+                continue
+            raw_bbox = region.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+            bbox = (
+                float(raw_bbox[0]),
+                float(raw_bbox[1]),
+                float(raw_bbox[2]),
+                float(raw_bbox[3]),
+            )
+            conf = float(region.get("confidence", 1.0))
+            lang = str(region.get("lang", "en"))
+            polygon = region.get("polygon") or []
+            emb = _encode_text_ngrams(text)
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_ocr_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=emb,
+                    spatial_extent=bbox,
+                    semantic_labels={"text": conf},
+                    feature_metadata={
+                        "type": "ocr_region",
+                        "text": text,
+                        "lang": lang,
+                        "polygon": polygon,
+                        "confidence": conf,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+        return features
+
+
 class FeatureExtractorRegistry:
     """Runtime registry of modality-specific feature extractors.
 
@@ -1289,5 +1348,6 @@ class FeatureExtractorRegistry:
                 spatial_ext,
                 KinematicFeatureExtractor(),
                 SemanticTextFeatureExtractor(),
+                StructuredOCRFeatureExtractor(),
             ]
         )

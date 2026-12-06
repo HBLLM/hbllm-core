@@ -94,6 +94,10 @@ class KernelEventType(StrEnum):
     FEEDBACK_RECEIVED = "feedback.received"
     FEEDBACK_ASSIMILATED = "feedback.assimilated"
 
+    # Real-time bidirectional graphics canvas
+    CANVAS_PATCH_EMITTED = "canvas.patch_emitted"
+    CANVAS_INPUT_RECEIVED = "canvas.input_received"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Kernel Event

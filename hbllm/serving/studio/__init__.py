@@ -15,6 +15,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 # Import sub-routers
+from hbllm.serving.studio.canvas import router as canvas_router
 from hbllm.serving.studio.cognitive import router as cognitive_router
 from hbllm.serving.studio.emotion import router as emotion_router
 from hbllm.serving.studio.hcir_epistemics import router as hcir_epistemics_router
@@ -44,3 +45,4 @@ router.include_router(learning_router, tags=["studio:learning"])
 router.include_router(voice_router, tags=["studio:voice"])
 router.include_router(plugins_router, tags=["studio:plugins"])
 router.include_router(rbac_router, tags=["studio:rbac"])
+router.include_router(canvas_router, tags=["studio:canvas"])

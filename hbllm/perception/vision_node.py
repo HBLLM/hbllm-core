@@ -237,26 +237,47 @@ class VisionNode(Node):
             emb.append(val)
         return emb
 
-    def _extract_text_ocr(self, path_or_hex: str) -> str:
-        """Extract text from image using OCR (EasyOCR with fallback)."""
-        # Try EasyOCR first
+    def _extract_text_ocr_regions(self, path_or_hex: str) -> list[dict[str, Any]]:
+        """Extract spatially grounded OCR regions ``{text, bbox, confidence, polygon, lang}``."""
+        # Try EasyOCR first (detail=1 preserves bounding boxes & confidences)
         try:
             if self._ocr_reader is None:
                 import easyocr  # type: ignore
 
                 self._ocr_reader = easyocr.Reader(["en"], gpu=False)
 
-            # EasyOCR can take bytes, ndarray, or path
             data: Any = path_or_hex
             if len(path_or_hex) > 512:
                 data = bytes.fromhex(path_or_hex)
 
-            results = self._ocr_reader.readtext(data, detail=0)
-            return "\n".join(results) if results else ""
+            raw_results = self._ocr_reader.readtext(data, detail=1)
+            regions: list[dict[str, Any]] = []
+            for item in raw_results or ():
+                if not isinstance(item, (list, tuple)) or len(item) < 2:
+                    continue
+                quad = item[0]
+                text = str(item[1]).strip()
+                conf = float(item[2]) if len(item) >= 3 else 1.0
+                if not text or not quad:
+                    continue
+                xs = [float(pt[0]) for pt in quad]
+                ys = [float(pt[1]) for pt in quad]
+                min_x, max_x = min(xs), max(xs)
+                min_y, max_y = min(ys), max(ys)
+                regions.append(
+                    {
+                        "text": text,
+                        "bbox": [min_x, min_y, max(1.0, max_x - min_x), max(1.0, max_y - min_y)],
+                        "confidence": max(0.0, min(1.0, conf)),
+                        "polygon": [[float(pt[0]), float(pt[1])] for pt in quad],
+                        "lang": "en",
+                    }
+                )
+            return regions
         except ImportError:
             pass
 
-        # Fallback: try pytesseract
+        # Fallback: try pytesseract image_to_data for word-level bounding boxes
         try:
             import io
 
@@ -268,12 +289,48 @@ class VisionNode(Node):
             else:
                 image = Image.open(path_or_hex)
 
-            return str(pytesseract.image_to_string(image).strip())
+            data_dict = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
+            texts = data_dict.get("text", [])
+            lefts = data_dict.get("left", [])
+            tops = data_dict.get("top", [])
+            widths = data_dict.get("width", [])
+            heights = data_dict.get("height", [])
+            confs = data_dict.get("conf", [])
+            regions = []
+            for i, raw_txt in enumerate(texts):
+                txt = str(raw_txt).strip()
+                if not txt:
+                    continue
+                try:
+                    raw_conf = float(confs[i])
+                except (TypeError, ValueError, IndexError):
+                    raw_conf = 0.0
+                if raw_conf < 0:
+                    continue
+                lx = float(lefts[i])
+                ty = float(tops[i])
+                bw = max(1.0, float(widths[i]))
+                bh = max(1.0, float(heights[i]))
+                regions.append(
+                    {
+                        "text": txt,
+                        "bbox": [lx, ty, bw, bh],
+                        "confidence": max(0.0, min(1.0, raw_conf / 100.0)),
+                        "polygon": [[lx, ty], [lx + bw, ty], [lx + bw, ty + bh], [lx, ty + bh]],
+                        "lang": "en",
+                    }
+                )
+            return regions
         except ImportError:
             pass
 
         logger.debug("No OCR engine available (install easyocr or pytesseract)")
-        return ""
+        return []
+
+    def _extract_text_ocr(self, path_or_hex: str) -> str:
+        """Extract flat text from image using structured OCR regions."""
+        regions = self._extract_text_ocr_regions(path_or_hex)
+        return "\n".join(str(r["text"]) for r in regions) if regions else ""
 
     async def handle_ocr(self, message: Message) -> Message | None:
         """
@@ -301,24 +358,25 @@ class VisionNode(Node):
             caption_task = (
                 asyncio.to_thread(self._process_image, data_str) if self.pipeline else None
             )
-            ocr_task = asyncio.to_thread(self._extract_text_ocr, data_str)
+            ocr_task = asyncio.to_thread(self._extract_text_ocr_regions, data_str)
 
             tasks = [t for t in [caption_task, ocr_task] if t is not None]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
             caption = ""
-            ocr_text = ""
+            ocr_regions: list[dict[str, Any]] = []
 
             if caption_task is not None:
                 caption = str(results[0]) if not isinstance(results[0], Exception) else ""
-                ocr_text = (
-                    str(results[1])
-                    if len(results) > 1 and not isinstance(results[1], Exception)
-                    else ""
+                raw_ocr = (
+                    results[1] if len(results) > 1 and not isinstance(results[1], Exception) else []
                 )
+                ocr_regions = raw_ocr if isinstance(raw_ocr, list) else []
             else:
-                ocr_text = str(results[0]) if not isinstance(results[0], Exception) else ""
+                raw_ocr = results[0] if not isinstance(results[0], Exception) else []
+                ocr_regions = raw_ocr if isinstance(raw_ocr, list) else []
 
+            ocr_text = "\n".join(str(r.get("text", "")) for r in ocr_regions if r.get("text"))
             combined = caption
             if ocr_text:
                 combined = f"{caption}\n\n[Extracted Text]:\n{ocr_text}" if caption else ocr_text
@@ -327,6 +385,7 @@ class VisionNode(Node):
                 {
                     "caption": caption,
                     "ocr_text": ocr_text,
+                    "ocr_regions": ocr_regions,
                     "combined": combined,
                     "domain": "vision",
                 }

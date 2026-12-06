@@ -507,6 +507,10 @@ class KernelServices:
             AGENT_CAPABILITIES,
             AgentCapabilityExecutor,
         )
+        from hbllm.hcir.capabilities.canvas_capabilities import (
+            CANVAS_CAPABILITIES,
+            CanvasCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.math_capabilities import (
             MATH_CAPABILITIES,
             MathCapabilityExecutor,
@@ -546,6 +550,10 @@ class KernelServices:
                 tags=["safe", "internal", "multi_agent"],
             )
 
+        shared_canvas_projector: Any | None = None
+        from hbllm.hcir.grounding.scene.projector import SymbolicSceneProjector
+
+        shared_canvas_projector = SymbolicSceneProjector()
         for sys_cap, sys_exec in [
             *[
                 (
@@ -559,6 +567,18 @@ class KernelServices:
                 for c in MATH_CAPABILITIES
             ],
             *[(c, DefaultMotorExecutor(default_capability=c)) for c in MOTOR_CAPABILITIES],
+            *[
+                (
+                    c,
+                    CanvasCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_canvas_projector,
+                    ),
+                )
+                for c in CANVAS_CAPABILITIES
+            ],
         ]:
             _reg(
                 sys_cap,

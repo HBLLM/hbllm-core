@@ -44,6 +44,19 @@ from hbllm.hcir.grounding.contracts.references import (
     TrackletRef,
     UnresolvedRef,
 )
+from hbllm.hcir.grounding.contracts.scene import (
+    CanvasInputEvent,
+    OcrTextRegion,
+    ScenePatch,
+    ScenePatchOp,
+    ScenePatchOpType,
+    SceneViewport,
+    ShapeNode,
+    ShapeOp,
+    ShapeStyle,
+    SymbolicObjectForm,
+    Transform2D,
+)
 
 __all__ = [
     # Enums
@@ -86,4 +99,16 @@ __all__ = [
     "RenderedActionPayload",
     "ActionValidationResult",
     "ActionExecutionRecord",
+    # Symbolic Scene & Canvas
+    "ShapeOp",
+    "ScenePatchOpType",
+    "Transform2D",
+    "ShapeStyle",
+    "ShapeNode",
+    "OcrTextRegion",
+    "SymbolicObjectForm",
+    "SceneViewport",
+    "ScenePatchOp",
+    "ScenePatch",
+    "CanvasInputEvent",
 ]
