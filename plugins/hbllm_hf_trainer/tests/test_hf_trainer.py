@@ -539,3 +539,27 @@ def test_hardware_autotuning_gpu_batch_encoder_and_fts5_dense_roundtrip(tmp_path
         assert hits[0].signals["dense"] > 0.0
     finally:
         reopened.close()
+
+
+def test_rust_parallel_proposition_batch_extraction() -> None:
+    """Rust `extract_propositions_batch` extracts structured triples without Python workers."""
+    from plugins.hbllm_hf_trainer.parallel_trainer import _try_rust_batch_propositions
+
+    docs = [
+        (
+            "d_bio",
+            "A chloroplast is an organelle that conducts photosynthesis. Sunlight drives reactions.",
+        ),
+        ("d_cs", "Compilers require lexing. Enzymes such as amylase and catalase speed digestion."),
+    ]
+    props = _try_rust_batch_propositions(docs, include_extended=True)
+    assert props is not None
+    triples = {(p.source_file, p.subject, p.relation, p.obj) for p in props}
+    assert ("d_bio", "chloroplast", "is_a", "organelle") in triples
+    assert ("d_cs", "compilers", "requires", "lexing") in triples
+    assert ("d_cs", "amylase", "is_a", "enzymes") in triples or (
+        "d_cs",
+        "amylase",
+        "is_a",
+        "enzyme",
+    ) in triples

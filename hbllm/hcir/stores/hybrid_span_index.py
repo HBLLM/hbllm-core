@@ -466,6 +466,9 @@ class PythonHybridSpanIndex:
         self._conn: sqlite3.Connection | None = None
         self._batch_depth = 0
         self._has_legacy_postings = False
+        self._tenant_stats_cache: dict[str, tuple[int, int]] = {}
+        self._term_df_cache: dict[tuple[str, str], int] = {}
+        self._total_active_cache: int | None = None
         if self._disk_path is not None:
             self._conn = open_connection(
                 self._disk_path,
@@ -517,6 +520,7 @@ class PythonHybridSpanIndex:
                 text_raw,
                 tokenize='unicode61 tokenchars _'
             );
+            CREATE VIRTUAL TABLE IF NOT EXISTS hybrid_fts_vocab USING fts5vocab(hybrid_fts, row);
             """
         )
         try:
@@ -528,7 +532,20 @@ class PythonHybridSpanIndex:
         )
         self._conn.commit()
 
+    def _invalidate_disk_caches(self, tenant_id: str | None = None) -> None:
+        self._total_active_cache = None
+        if tenant_id is None:
+            self._tenant_stats_cache.clear()
+            self._term_df_cache.clear()
+        else:
+            self._tenant_stats_cache.pop(tenant_id, None)
+            if self._term_df_cache:
+                stale = [k for k in self._term_df_cache if k[0] == tenant_id]
+                for k in stale:
+                    del self._term_df_cache[k]
+
     def _maybe_commit(self) -> None:
+        self._invalidate_disk_caches()
         if self._conn is not None and self._batch_depth == 0:
             self._conn.commit()
 
@@ -545,6 +562,7 @@ class PythonHybridSpanIndex:
             with self._lock:
                 self._batch_depth = max(0, self._batch_depth - 1)
                 if completed and self._batch_depth == 0 and self._conn is not None:
+                    self._invalidate_disk_caches()
                     self._conn.commit()
 
     def close(self) -> None:
@@ -852,6 +870,27 @@ class PythonHybridSpanIndex:
                 return t_idx.compact() if t_idx is not None else 0
             return sum(t_idx.compact() for t_idx in self._tenants.values())
 
+    def migrate_legacy_to_fts5(self) -> int:
+        """Backfill active spans missing from FTS5 and clear legacy ``hybrid_postings``."""
+        with self._lock:
+            if self._conn is None or not self._has_legacy_postings:
+                return 0
+            cur = self._conn.execute(
+                """
+                INSERT INTO hybrid_fts (rowid, tenant_id, span_id, text_raw)
+                SELECT s.rowid, s.tenant_id, s.span_id, s.text_raw
+                FROM hybrid_spans s
+                WHERE s.active = 1
+                  AND NOT EXISTS (SELECT 1 FROM hybrid_fts f WHERE f.rowid = s.rowid)
+                """
+            )
+            migrated = max(0, int(cur.rowcount or 0))
+            self._conn.execute("DELETE FROM hybrid_postings")
+            self._has_legacy_postings = False
+            self._invalidate_disk_caches()
+            self._conn.commit()
+            return migrated
+
     def _query_disk(
         self,
         tenant_id: str,
@@ -863,12 +902,18 @@ class PythonHybridSpanIndex:
         assert self._conn is not None
         if top_k <= 0:
             return []
-        stats_row = self._conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(doc_len), 0) FROM hybrid_spans WHERE tenant_id = ? AND active = 1",
-            (tenant_id,),
-        ).fetchone()
-        active_count = int(stats_row[0]) if stats_row else 0
-        total_doc_len = int(stats_row[1]) if stats_row else 0
+        cached_stats = self._tenant_stats_cache.get(tenant_id)
+        if cached_stats is not None:
+            active_count, total_doc_len = cached_stats
+        else:
+            stats_row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(doc_len), 0) FROM hybrid_spans WHERE tenant_id = ? AND active = 1",
+                (tenant_id,),
+            ).fetchone()
+            active_count = int(stats_row[0]) if stats_row else 0
+            total_doc_len = int(stats_row[1]) if stats_row else 0
+            if self._batch_depth == 0:
+                self._tenant_stats_cache[tenant_id] = (active_count, total_doc_len)
         if active_count == 0:
             return []
         n_docs = float(active_count)
@@ -879,18 +924,76 @@ class PythonHybridSpanIndex:
         candidates: set[str] = set()
         cand_limit = max(top_k * 50, 500)
 
+        if self._total_active_cache is not None:
+            total_active = self._total_active_cache
+        else:
+            tot_row = self._conn.execute(
+                "SELECT COUNT(*) FROM hybrid_spans WHERE active = 1"
+            ).fetchone()
+            total_active = int(tot_row[0]) if tot_row else active_count
+            if self._batch_depth == 0:
+                self._total_active_cache = total_active
+
         uniq_toks = list(dict.fromkeys(q_tokens))
+        vocab_df: dict[str, int] = {}
         if uniq_toks:
-            fts_terms = " OR ".join(f'"{t}"' for t in uniq_toks[:64])
-            try:
-                for (sid,) in self._conn.execute(
-                    "SELECT span_id FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ? "
-                    "ORDER BY bm25(hybrid_fts) LIMIT ?",
-                    (fts_terms, tenant_id, cand_limit),
-                ).fetchall():
-                    candidates.add(str(sid))
-            except sqlite3.OperationalError:
-                pass
+            for idx in range(0, len(uniq_toks[:64]), 400):
+                chunk = uniq_toks[:64][idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                try:
+                    for term, df_val in self._conn.execute(
+                        f"SELECT term, doc FROM hybrid_fts_vocab WHERE term IN ({ph})",  # nosec B608
+                        tuple(chunk),
+                    ).fetchall():
+                        vocab_df[str(term)] = int(df_val)
+                except sqlite3.OperationalError:
+                    break
+
+            rare_cap = max(200, int(total_active * 0.05))
+            present = sorted(
+                (t for t in uniq_toks[:64] if vocab_df.get(t, 0) > 0),
+                key=lambda t: vocab_df.get(t, 0),
+            )
+            selective = [t for t in present if vocab_df.get(t, 0) <= rare_cap]
+            fts_query_toks = selective or present[:4] or uniq_toks[:64]
+            eff_limit = max(top_k * 16, 120) if total_active > 5_000 else cand_limit
+
+            if total_active > 5_000 and len(selective) >= 2:
+                and_terms = " AND ".join(f'"{t}"' for t in selective[:3])
+                try:
+                    for (sid,) in self._conn.execute(
+                        "SELECT span_id FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ? "
+                        "ORDER BY bm25(hybrid_fts) LIMIT ?",
+                        (and_terms, tenant_id, eff_limit),
+                    ).fetchall():
+                        candidates.add(str(sid))
+                except sqlite3.OperationalError:
+                    pass
+
+            need_cands = max(top_k * 2, 10) if total_active > 5_000 else max(top_k * 4, 24)
+            if len(candidates) < need_cands:
+                or_toks = fts_query_toks[:4] if total_active > 5_000 else fts_query_toks
+                fts_terms = " OR ".join(f'"{t}"' for t in or_toks)
+                try:
+                    for (sid,) in self._conn.execute(
+                        "SELECT span_id FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ? "
+                        "ORDER BY bm25(hybrid_fts) LIMIT ?",
+                        (fts_terms, tenant_id, eff_limit),
+                    ).fetchall():
+                        candidates.add(str(sid))
+                except sqlite3.OperationalError:
+                    pass
+            if not candidates and len(fts_query_toks) < len(uniq_toks[:64]):
+                fallback_terms = " OR ".join(f'"{t}"' for t in uniq_toks[:64])
+                try:
+                    for (sid,) in self._conn.execute(
+                        "SELECT span_id FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ? "
+                        "ORDER BY bm25(hybrid_fts) LIMIT ?",
+                        (fallback_terms, tenant_id, eff_limit),
+                    ).fetchall():
+                        candidates.add(str(sid))
+                except sqlite3.OperationalError:
+                    pass
             if self._has_legacy_postings:
                 for idx in range(0, len(uniq_toks), 400):
                     chunk = uniq_toks[idx : idx + 400]
@@ -901,18 +1004,28 @@ class PythonHybridSpanIndex:
                     ).fetchall():
                         candidates.add(str(sid))
 
-        sym_terms: list[str] = list(uniq_toks)
+        sym_base = (
+            [t for t in uniq_toks if vocab_df.get(t, 0) <= max(200, int(total_active * 0.05))]
+            if total_active > 5_000 and vocab_df
+            else uniq_toks
+        )
+        sym_terms: list[str] = list(sym_base)
         for m in _TOKEN_RE.finditer(q_trim):
             for p in _split_identifier_parts(m.group(0)):
-                if p not in sym_terms:
+                if p not in sym_terms and (
+                    total_active <= 5_000
+                    or not vocab_df
+                    or vocab_df.get(p, 0) <= max(200, int(total_active * 0.05))
+                ):
                     sym_terms.append(p)
+        sym_limit = max(top_k * 8, 40) if total_active > 5_000 else cand_limit
         if sym_terms:
             for idx in range(0, len(sym_terms), 400):
                 chunk = sym_terms[idx : idx + 400]
                 sym_ph = ",".join("?" for _ in chunk)
                 for (sid,) in self._conn.execute(
                     f"SELECT DISTINCT span_id FROM hybrid_symbol_postings WHERE tenant_id = ? AND symbol IN ({sym_ph}) LIMIT ?",  # nosec B608
-                    (tenant_id, *chunk, cand_limit),
+                    (tenant_id, *chunk, sym_limit),
                 ).fetchall():
                     candidates.add(str(sid))
 
@@ -992,7 +1105,25 @@ class PythonHybridSpanIndex:
             entries.append((str(sid), rec))
 
         term_dfs: dict[str, int] = dict(cand_df)
+        single_tenant_fts = (
+            (total_active == active_count) and not self._has_legacy_postings and bool(vocab_df)
+        )
         for tok in uniq_toks[:64]:
+            if single_tenant_fts:
+                cnt_v = vocab_df.get(tok, 0)
+                if cnt_v > 0:
+                    term_dfs[tok] = cnt_v
+                continue
+            cache_key = (tenant_id, tok)
+            cached_df = self._term_df_cache.get(cache_key)
+            if cached_df is not None:
+                if cached_df > 0:
+                    term_dfs[tok] = cached_df
+                continue
+            if vocab_df and tok not in vocab_df and not self._has_legacy_postings:
+                if self._batch_depth == 0 and len(self._term_df_cache) < 32_768:
+                    self._term_df_cache[cache_key] = 0
+                continue
             try:
                 cnt_row = self._conn.execute(
                     "SELECT COUNT(*) FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ?",
@@ -1007,6 +1138,8 @@ class PythonHybridSpanIndex:
                     (tenant_id, tok),
                 ).fetchone()
                 cnt = max(cnt, int(leg_row[0]) if leg_row else 0)
+            if self._batch_depth == 0 and len(self._term_df_cache) < 32_768:
+                self._term_df_cache[cache_key] = cnt
             if cnt > 0:
                 term_dfs[tok] = cnt
 
@@ -1047,9 +1180,11 @@ class HybridSpanIndex:
         use_native: bool = True,
         dense_encoder: DenseVectorIndex | None = None,
         disk_index_path: Path | str | None = None,
+        snapshot_path: Path | str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._disk_index_path = disk_index_path
+        self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
         self._use_native = bool(
             use_native and _RustHybridSpanIndex is not None and disk_index_path is None
         )
@@ -1061,6 +1196,85 @@ class HybridSpanIndex:
         self._dense_encoder = dense_encoder
         self._section_paths: dict[tuple[str, str], tuple[str, ...]] = {}
         self._doc_spans: dict[tuple[str, str], set[str]] = defaultdict(set)
+        if self._use_native and self._snapshot_path is not None and self._snapshot_path.is_file():
+            self.load_native_snapshot(self._snapshot_path)
+
+    @classmethod
+    def from_sqlite_to_native(
+        cls,
+        disk_index_path: Path | str,
+        *,
+        snapshot_path: Path | str | None = None,
+        dense_encoder: DenseVectorIndex | None = None,
+    ) -> HybridSpanIndex:
+        """Load SQLite disk index into Rust NativeHybridSpanIndex with ``.hbhs`` snapshot cache."""
+        db_p = Path(disk_index_path)
+        snap_p = Path(snapshot_path) if snapshot_path is not None else db_p.with_suffix(".hbhs")
+        idx = cls(use_native=True, dense_encoder=dense_encoder)
+        if not idx.is_native:
+            return cls(disk_index_path=db_p, dense_encoder=dense_encoder)
+        if snap_p.is_file() and (
+            not db_p.is_file() or snap_p.stat().st_mtime >= db_p.stat().st_mtime
+        ):
+            try:
+                idx.load_native_snapshot(snap_p)
+                return idx
+            except (OSError, ValueError, RuntimeError) as exc:
+                import logging
+
+                logging.getLogger(__name__).debug(
+                    "Ignoring stale hybrid snapshot %s: %s", snap_p, exc
+                )
+        if db_p.is_file():
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            conn = open_connection(db_p, profile="semantic_memory")
+            try:
+                from array import array as _array
+
+                cur = conn.execute(
+                    "SELECT tenant_id, span_id, doc_id, ordinal, text_raw, symbols_json, "
+                    "section_path_json, dense_blob, dense_json FROM hybrid_spans WHERE active = 1"
+                )
+                while chunk := cur.fetchmany(8000):
+                    batch: list[
+                        tuple[str, str, str, int, str, list[str], list[float], list[str] | None]
+                    ] = []
+                    for t_id, s_id, d_id, ord_i, txt, sym_j, sec_j, d_blob, d_json in chunk:
+                        syms = [str(x) for x in json.loads(sym_j)] if sym_j else []
+                        secs = [str(x) for x in json.loads(sec_j)] if sec_j else []
+                        if d_blob:
+                            arr = _array("f")
+                            arr.frombytes(bytes(d_blob))
+                            dv = list(arr)
+                        elif d_json:
+                            dv = [float(x) for x in json.loads(d_json)]
+                        else:
+                            dv = []
+                        batch.append(
+                            (
+                                str(t_id),
+                                str(s_id),
+                                str(d_id),
+                                int(ord_i),
+                                str(txt),
+                                syms,
+                                dv,
+                                secs or None,
+                            )
+                        )
+                    idx._backend.upsert_spans_batch(batch)
+            finally:
+                conn.close()
+            try:
+                idx.save_native_snapshot(snap_p)
+            except OSError as exc:
+                import logging
+
+                logging.getLogger(__name__).debug(
+                    "Unable to persist hybrid snapshot %s: %s", snap_p, exc
+                )
+        return idx
 
     @property
     def is_native(self) -> bool:
@@ -1077,6 +1291,14 @@ class HybridSpanIndex:
             compact_fn = getattr(self._backend, "compact", None)
             if callable(compact_fn):
                 return int(compact_fn(tenant_id))
+            return 0
+
+    def migrate_legacy_to_fts5(self) -> int:
+        """Upgrade legacy SQLite ``hybrid_postings`` rows into FTS5 for constant-RAM speed."""
+        with self._lock:
+            mig_fn = getattr(self._backend, "migrate_legacy_to_fts5", None)
+            if callable(mig_fn):
+                return int(mig_fn())
             return 0
 
     def close(self) -> None:
@@ -1123,6 +1345,34 @@ class HybridSpanIndex:
             else self._encode_batch([it[4] for it in items])
         )
         with self._lock:
+            native_batch_fn = (
+                getattr(self._backend, "upsert_spans_batch", None) if self._use_native else None
+            )
+            if callable(native_batch_fn):
+                payload: list[
+                    tuple[str, str, str, int, str, list[str], list[float], list[str] | None]
+                ] = []
+                for (tenant_id, span_id, doc_id, ordinal, text, symbols, section_path), dv in zip(
+                    items, vecs, strict=True
+                ):
+                    sec_list = [str(p) for p in section_path]
+                    self._doc_spans[(tenant_id, doc_id)].add(span_id)
+                    if sec_list:
+                        self._section_paths[(tenant_id, span_id)] = tuple(sec_list)
+                    payload.append(
+                        (
+                            str(tenant_id),
+                            str(span_id),
+                            str(doc_id),
+                            int(ordinal),
+                            str(text),
+                            [str(s) for s in symbols],
+                            dv,
+                            sec_list or None,
+                        )
+                    )
+                native_batch_fn(payload)
+                return
             with self.batch_writes():
                 for (tenant_id, span_id, doc_id, ordinal, text, symbols, section_path), dv in zip(
                     items, vecs, strict=True
@@ -1202,6 +1452,24 @@ class HybridSpanIndex:
         with self._lock:
             return int(self._backend.span_count(tenant_id))
 
+    def save_native_snapshot(self, path: Path | str) -> int:
+        """Persist native Rust index state to compressed binary ``.hbhs`` file."""
+        with self._lock:
+            save_fn = getattr(self._backend, "save_snapshot", None)
+            if not callable(save_fn):
+                raise RuntimeError("save_native_snapshot requires native Rust backend")
+            return int(save_fn(str(path)))
+
+    def load_native_snapshot(self, path: Path | str) -> int:
+        """Load compressed binary ``.hbhs`` snapshot into native Rust index."""
+        with self._lock:
+            load_fn = getattr(self._backend, "load_snapshot", None)
+            if not callable(load_fn):
+                raise RuntimeError("load_native_snapshot requires native Rust backend")
+            self._section_paths.clear()
+            self._doc_spans.clear()
+            return int(load_fn(str(path)))
+
     def query(
         self,
         *,
@@ -1245,7 +1513,7 @@ class HybridSpanIndex:
                     exact_offset=int(off) if off is not None else None,
                     section_path=self._section_paths.get((tenant_id, str(sid)))
                     or (
-                        self._backend.get_section_path(tenant_id, str(sid))
+                        tuple(self._backend.get_section_path(tenant_id, str(sid)))
                         if hasattr(self._backend, "get_section_path")
                         else ()
                     ),

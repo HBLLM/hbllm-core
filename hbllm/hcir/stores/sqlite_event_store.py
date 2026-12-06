@@ -421,31 +421,51 @@ class SQLiteEventStore(IEventStore):
             (cut,),
         ).fetchall()
 
-        def _stream_prefix() -> Iterator[GraphEvent]:
-            p_cur = self._conn.execute(
-                "SELECT sequence, event_type, timestamp, author, data_json "
-                "FROM hcir_events ORDER BY sequence ASC, id ASC LIMIT ?",
-                (cut,),
-            )
-            while chunk := p_cur.fetchmany(1000):
-                for r in chunk:
-                    yield GraphEvent(
-                        sequence=r["sequence"],
-                        event_type=r["event_type"],
-                        timestamp=r["timestamp"],
-                        author=r["author"],
-                        data=json.loads(r["data_json"]),
-                    )
+        ckpt_json: str | None = None
+        try:
+            import hbllm_hcir_graph
 
-        nodes_data, edges_data = fold_events_to_snapshot_payload(_stream_prefix())
-        ckpt_data = {
-            "compacted_events": cut,
-            "compacted_through": anchor_seq,
-            "pre_compaction_hash": pre_hash,
-            "nodes": nodes_data,
-            "edges": edges_data,
-        }
-        ckpt_json = json.dumps(ckpt_data, default=str)
+            fold_fn = getattr(hbllm_hcir_graph, "fold_events_json_to_checkpoint", None)
+            if callable(fold_fn):
+                raw_prefix = [
+                    (str(r[0]), str(r[1]))
+                    for r in self._conn.execute(
+                        "SELECT event_type, data_json FROM hcir_events "
+                        "ORDER BY sequence ASC, id ASC LIMIT ?",
+                        (cut,),
+                    ).fetchall()
+                ]
+                ckpt_json = fold_fn(raw_prefix, cut, anchor_seq, pre_hash)
+        except Exception:
+            ckpt_json = None
+
+        if ckpt_json is None:
+
+            def _stream_prefix() -> Iterator[GraphEvent]:
+                p_cur = self._conn.execute(
+                    "SELECT sequence, event_type, timestamp, author, data_json "
+                    "FROM hcir_events ORDER BY sequence ASC, id ASC LIMIT ?",
+                    (cut,),
+                )
+                while chunk := p_cur.fetchmany(1000):
+                    for r in chunk:
+                        yield GraphEvent(
+                            sequence=r["sequence"],
+                            event_type=r["event_type"],
+                            timestamp=r["timestamp"],
+                            author=r["author"],
+                            data=json.loads(r["data_json"]),
+                        )
+
+            nodes_data, edges_data = fold_events_to_snapshot_payload(_stream_prefix())
+            ckpt_data = {
+                "compacted_events": cut,
+                "compacted_through": anchor_seq,
+                "pre_compaction_hash": pre_hash,
+                "nodes": nodes_data,
+                "edges": edges_data,
+            }
+            ckpt_json = json.dumps(ckpt_data, default=str)
         now = time.time()
         ckpt_tenant = str(self._tenant_id or anchor_tenant or "default")
         ckpt_hash = self._hash_event(

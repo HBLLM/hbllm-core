@@ -63,6 +63,41 @@ def _normalize_doc_text(text: str) -> str:
     return _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
+def _try_rust_batch_propositions(
+    docs: Sequence[tuple[str, str]],
+    *,
+    include_extended: bool = True,
+) -> list[ExtractedProposition] | None:
+    """Extract propositions in parallel via GIL-free Rust ``rayon`` when available."""
+    try:
+        import hbllm_concept_extract
+
+        batch_fn = getattr(hbllm_concept_extract, "extract_propositions_batch", None)
+        if not callable(batch_fn):
+            return None
+        raw_per_doc = batch_fn([(did, txt) for did, txt in docs], include_extended)
+    except Exception:
+        return None
+
+    out: list[ExtractedProposition] = []
+    for (did, _txt), items in zip(docs, raw_per_doc):
+        for subj, rel, obj, sent, polarity, mods, p_idx, s_idx in items:
+            out.append(
+                ExtractedProposition(
+                    subject=str(subj),
+                    relation=str(rel),
+                    obj=str(obj),
+                    source_file=str(did),
+                    sentence=str(sent),
+                    polarity=bool(polarity),
+                    modifiers=tuple((str(k), str(v)) for k, v in mods),
+                    paragraph_idx=int(p_idx),
+                    sentence_idx=int(s_idx),
+                )
+            )
+    return out
+
+
 def _extract_worker_task(
     payload: tuple[str, str, bool],
 ) -> tuple[str, list[ExtractedProposition], list[ProceduralDefinition]]:
@@ -547,17 +582,31 @@ class ParallelHFTrainer:
                                 graph_nodes = target_ws.graph.node_count
                                 if graph_nodes < self.max_persistent_nodes:
                                     want_proc = cfg.epistemic_modality == "procedural"
-                                    worker_payloads = [
-                                        (did, norm_txt, want_proc) for did, norm_txt in fresh_docs
-                                    ]
                                     pending_props: list[ExtractedProposition] = []
                                     pending_proc: list[ProceduralDefinition] = []
-                                    for _did, extracted, proc_defs in pool.map(
-                                        _extract_worker_task, worker_payloads
-                                    ):
-                                        pending_props.extend(extracted)
-                                        if proc_defs:
-                                            pending_proc.extend(proc_defs)
+                                    rust_props = _try_rust_batch_propositions(
+                                        fresh_docs, include_extended=True
+                                    )
+                                    if rust_props is not None:
+                                        pending_props.extend(rust_props)
+                                        for did, norm_txt in fresh_docs:
+                                            if want_proc or "step" in norm_txt[:200].lower():
+                                                proc_defs = extract_procedural_definitions(
+                                                    norm_txt, source_file=did
+                                                )
+                                                if proc_defs:
+                                                    pending_proc.extend(proc_defs)
+                                    else:
+                                        worker_payloads = [
+                                            (did, norm_txt, want_proc)
+                                            for did, norm_txt in fresh_docs
+                                        ]
+                                        for _did, extracted, proc_defs in pool.map(
+                                            _extract_worker_task, worker_payloads
+                                        ):
+                                            pending_props.extend(extracted)
+                                            if proc_defs:
+                                                pending_proc.extend(proc_defs)
                                     if pending_proc and str(cfg.epistemic_modality) not in (
                                         "fictional",
                                         "external_data",

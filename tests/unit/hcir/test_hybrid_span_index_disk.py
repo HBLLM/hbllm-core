@@ -150,3 +150,46 @@ def test_disk_hybrid_span_index_handles_over_400_spans_batching(tmp_path: Path) 
         assert py_idx.span_count("t_bulk") == 0
     finally:
         py_idx.close()
+
+
+def test_native_rust_hybrid_span_index_batch_and_snapshot_roundtrip(tmp_path: Path) -> None:
+    """Native Rust HybridSpanIndex supports batch upsert and atomic `.hbhs` snapshot roundtrip."""
+    snap_path = tmp_path / "native_index.hbhs"
+    idx = HybridSpanIndex(use_native=True)
+    if not idx.is_native:
+        return
+    idx.upsert_spans_batch(
+        [
+            (
+                "tenant_r",
+                "sr_1",
+                "doc_r1",
+                0,
+                "Photosynthesis converts solar photons into glucose inside chloroplasts.",
+                ["photosynthesis"],
+                ("bio", "plants"),
+            ),
+            (
+                "tenant_r",
+                "sr_2",
+                "doc_r2",
+                0,
+                "Compilers transform source programs into machine instructions.",
+                ["compiler"],
+                ("cs", "compilers"),
+            ),
+        ],
+        dense_vecs=[[1.0, 0.0], [0.0, 1.0]],
+    )
+    saved = idx.save_native_snapshot(snap_path)
+    assert saved == 2
+    assert snap_path.is_file()
+
+    restored = HybridSpanIndex(use_native=True)
+    loaded = restored.load_native_snapshot(snap_path)
+    assert loaded == 2
+    assert restored.span_count("tenant_r") == 2
+
+    hits = restored.query(tenant_id="tenant_r", query_text="photosynthesis", top_k=3)
+    assert hits and hits[0].span_id == "sr_1"
+    assert hits[0].section_path == ("bio", "plants")
