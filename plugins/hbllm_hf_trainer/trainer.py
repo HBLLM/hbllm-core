@@ -308,6 +308,7 @@ class HFHCIRTrainer:
         elif config.memory_dir is not None:
             cfg_kwargs["memory_dir"] = config.memory_dir
             cfg_kwargs["max_events_per_store"] = None
+            cfg_kwargs["sqlite_synchronous_full"] = False
         return build_cognitive_system(CognitiveSystemConfig(**cfg_kwargs))
 
     def train(
@@ -478,14 +479,25 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chunk-docs",
         type=int,
-        default=100,
-        help="Checkpointed commit batch size in documents (full curriculum)",
+        default=None,
+        help="Checkpointed commit batch size in documents (auto-tuned from RAM by default)",
     )
     parser.add_argument(
         "--max-persistent-nodes",
         type=int,
-        default=750_000,
-        help="In-RAM CognitiveGraph guardrail before pure out-of-core span/index continuation",
+        default=None,
+        help="In-RAM CognitiveGraph guardrail before pure out-of-core span/index continuation (auto-tuned from RAM)",
+    )
+    parser.add_argument(
+        "--dense-mode",
+        default="auto",
+        choices=("auto", "on", "off"),
+        help="Batched dense vector indexing (auto enables GPU encoder when CUDA is available)",
+    )
+    parser.add_argument(
+        "--dense-model",
+        default=None,
+        help="Optional SentenceTransformer model ID for batched GPU semantic embeddings",
     )
     parser.add_argument(
         "--no-resume",
@@ -552,6 +564,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers=args.workers,
             chunk_docs=args.chunk_docs,
             max_persistent_nodes=args.max_persistent_nodes,
+            dense_mode=args.dense_mode,
+            dense_model=args.dense_model,
             install_signal_handlers=True,
         )
 

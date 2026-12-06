@@ -24,12 +24,11 @@ python -m plugins.hbllm_hf_trainer \
 ```
 
 ### 2. Full-Scale Multi-Worker Resumable Training (`--curriculum full`)
-Runs multi-process proposition extraction + async HTTP/Parquet prefetching across all textbooks, science/biomedical QA, math (GSM8K, all 7 Hendrycks MATH topics, OpenR1-Math), Cosmopedia, Wikipedia (Simple & English `6.4M`), and FineWeb-Edu (`9.67M`) with disk-backed `HybridSpanIndex` and per-chunk checkpoints:
+Auto-tunes CPU workers, chunk size, RAM node guardrail, SQLite `FTS5` + batched transactions, and CUDA/MPS batched dense vector indexing (`--dense-mode auto`) across all textbooks, science/biomedical QA, math (GSM8K, all 7 Hendrycks MATH topics, OpenR1-Math), Cosmopedia, Wikipedia (Simple & English `6.4M`), and FineWeb-Edu (`9.67M`):
 ```bash
 python -m plugins.hbllm_hf_trainer \
   --curriculum full \
-  --memory-dir data/hf_trained_brain \
-  --workers 3
+  --memory-dir data/hf_trained_brain
 ```
 Interrupt anytime (`SIGINT`/`SIGTERM`) and re-run the same command to resume from the exact checkpoint offset.
 

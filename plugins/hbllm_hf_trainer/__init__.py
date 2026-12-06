@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from plugins.hbllm_hf_trainer.gpu_encoder import GPUBatchDenseEncoder
+from plugins.hbllm_hf_trainer.hardware import HardwareProfile, detect_hardware_profile
 from plugins.hbllm_hf_trainer.parallel_trainer import (
     ParallelDatasetStats,
     ParallelHFTrainer,
@@ -27,7 +29,9 @@ from plugins.hbllm_hf_trainer.trainer import (
 __all__ = [
     "DEFAULT_CURRICULUM_PRESETS",
     "FULL_WEB_CURRICULUM_PRESETS",
+    "GPUBatchDenseEncoder",
     "HF_DATASET_PRESETS",
+    "HardwareProfile",
     "HFCurriculumReport",
     "HFDatasetConfig",
     "HFDatasetPreset",
@@ -37,6 +41,7 @@ __all__ = [
     "ParallelHFTrainer",
     "ParallelTrainingReport",
     "config_from_preset",
+    "detect_hardware_profile",
     "main",
     "run_best_curriculum",
     "run_hf_training",

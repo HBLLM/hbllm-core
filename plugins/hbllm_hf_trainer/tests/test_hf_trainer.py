@@ -475,3 +475,67 @@ def test_parallel_hf_trainer_resume_disk_index_and_new_adapters(tmp_path: Path) 
     )
     assert resumed.total_docs_ingested == 3
     assert all(s.completed and s.elapsed_ms == 0.0 for s in resumed.per_dataset)
+
+
+def test_hardware_autotuning_gpu_batch_encoder_and_fts5_dense_roundtrip(tmp_path: Path) -> None:
+    """Hardware profile auto-tunes resources and GPUBatchDenseEncoder persists binary dense_blob."""
+    from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+    from plugins.hbllm_hf_trainer import (
+        GPUBatchDenseEncoder,
+        ParallelHFTrainer,
+        detect_hardware_profile,
+    )
+
+    hw = detect_hardware_profile()
+    assert hw.logical_cpus >= 1
+    assert hw.total_ram_gb >= 1.0
+    assert hw.gpu_backend in ("cuda", "mps", "cpu")
+    assert hw.recommended_workers >= 1
+    assert hw.recommended_chunk_docs >= 100
+    assert hw.recommended_max_persistent_nodes >= 750_000
+
+    enc = GPUBatchDenseEncoder(dim=64)
+    vecs = enc.encode_spans_batch(
+        [
+            "Photosynthesis converts solar energy in chloroplasts.",
+            "Mitochondria synthesize ATP during cellular respiration.",
+        ]
+    )
+    assert len(vecs) == 2
+    assert len(vecs[0]) == 64
+    assert abs(sum(x * x for x in vecs[0]) - 1.0) < 1e-4
+
+    mem_dir = tmp_path / "dense_brain"
+    runner = ParallelHFTrainer(workers=2, chunk_docs=2, dense_mode="on")
+    report = runner.train_full(
+        presets=("sciq",),
+        world_id="dense_test",
+        tenant_id="t_dense",
+        memory_dir=mem_dir,
+        record_sources=[
+            [
+                {
+                    "question": "Where does photosynthesis occur?",
+                    "correct_answer": "chloroplast",
+                    "support": "Photosynthesis occurs in chloroplasts using chlorophyll.",
+                },
+                {
+                    "question": "What produces ATP?",
+                    "correct_answer": "mitochondria",
+                    "support": "Mitochondria generate ATP during aerobic respiration.",
+                },
+            ]
+        ],
+    )
+    assert report.total_docs_ingested == 2
+
+    reopened = HybridSpanIndex(
+        disk_index_path=mem_dir / "span_index.db",
+        dense_encoder=GPUBatchDenseEncoder(),
+    )
+    try:
+        hits = reopened.query(tenant_id="t_dense", query_text="chlorophyll", top_k=2)
+        assert hits
+        assert hits[0].signals["dense"] > 0.0
+    finally:
+        reopened.close()

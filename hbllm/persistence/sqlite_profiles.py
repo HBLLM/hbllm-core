@@ -30,6 +30,12 @@ class SQLiteProfile:
 
 PROFILES: dict[str, SQLiteProfile] = {
     "semantic_memory": SQLiteProfile(mmap_size_mb=512, cache_size_kb=64_000),
+    "bulk_training": SQLiteProfile(
+        journal_mode="WAL",
+        synchronous="NORMAL",
+        mmap_size_mb=512,
+        cache_size_kb=131_072,
+    ),
     "knowledge_graph": SQLiteProfile(mmap_size_mb=1024, cache_size_kb=64_000),
     "event_log": SQLiteProfile(mmap_size_mb=32, cache_size_kb=4_000),
     "scheduler": SQLiteProfile(synchronous="NORMAL", cache_size_kb=2_000),

@@ -13,8 +13,10 @@ import math
 import re
 import sqlite3
 import threading
+from array import array
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -462,10 +464,12 @@ class PythonHybridSpanIndex:
         self._tenants: dict[str, _PyTenantIndex] = {}
         self._disk_path = Path(disk_index_path) if disk_index_path is not None else None
         self._conn: sqlite3.Connection | None = None
+        self._batch_depth = 0
+        self._has_legacy_postings = False
         if self._disk_path is not None:
             self._conn = open_connection(
                 self._disk_path,
-                profile="semantic_memory",
+                profile="bulk_training",
                 check_same_thread=False,
             )
             self._init_disk_schema()
@@ -483,6 +487,7 @@ class PythonHybridSpanIndex:
                 symbols_json TEXT NOT NULL,
                 section_path_json TEXT NOT NULL,
                 dense_json TEXT NOT NULL,
+                dense_blob BLOB,
                 doc_len INTEGER NOT NULL,
                 active INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (tenant_id, span_id)
@@ -506,9 +511,41 @@ class PythonHybridSpanIndex:
             );
             CREATE INDEX IF NOT EXISTS idx_hybrid_sym_span
                 ON hybrid_symbol_postings (tenant_id, span_id);
+            CREATE VIRTUAL TABLE IF NOT EXISTS hybrid_fts USING fts5(
+                tenant_id UNINDEXED,
+                span_id UNINDEXED,
+                text_raw,
+                tokenize='unicode61 tokenchars _'
+            );
             """
         )
+        try:
+            self._conn.execute("ALTER TABLE hybrid_spans ADD COLUMN dense_blob BLOB")
+        except sqlite3.OperationalError:
+            pass
+        self._has_legacy_postings = (
+            self._conn.execute("SELECT 1 FROM hybrid_postings LIMIT 1").fetchone() is not None
+        )
         self._conn.commit()
+
+    def _maybe_commit(self) -> None:
+        if self._conn is not None and self._batch_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def batch_writes(self) -> Iterator[None]:
+        """Group multiple span upserts/updates into a single SQLite commit."""
+        with self._lock:
+            self._batch_depth += 1
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            with self._lock:
+                self._batch_depth = max(0, self._batch_depth - 1)
+                if completed and self._batch_depth == 0 and self._conn is not None:
+                    self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -524,7 +561,7 @@ class PythonHybridSpanIndex:
                 "UPDATE hybrid_spans SET section_path_json = ? WHERE tenant_id = ? AND span_id = ?",
                 (json.dumps([str(p) for p in section_path]), tenant_id, span_id),
             )
-            self._conn.commit()
+            self._maybe_commit()
 
     def get_section_path(self, tenant_id: str, span_id: str) -> tuple[str, ...]:
         if self._conn is None:
@@ -552,26 +589,31 @@ class PythonHybridSpanIndex:
         with self._lock:
             if self._conn is not None:
                 tokens = _tokenize_lower(text)
-                tf: dict[str, int] = {}
-                for tok in tokens:
-                    tf[tok] = tf.get(tok, 0) + 1
                 doc_len = len(tokens)
                 sym_keys = _extract_symbol_keys(symbols, text)
                 dv = [float(x) for x in dense_vec]
-                self._conn.execute(
-                    "DELETE FROM hybrid_postings WHERE tenant_id = ? AND span_id = ?",
+                dv_blob = array("f", dv).tobytes() if dv else None
+                old_row = self._conn.execute(
+                    "SELECT rowid FROM hybrid_spans WHERE tenant_id = ? AND span_id = ?",
                     (tenant_id, span_id),
-                )
-                self._conn.execute(
-                    "DELETE FROM hybrid_symbol_postings WHERE tenant_id = ? AND span_id = ?",
-                    (tenant_id, span_id),
-                )
+                ).fetchone()
+                if old_row is not None:
+                    self._conn.execute("DELETE FROM hybrid_fts WHERE rowid = ?", (old_row[0],))
+                    if self._has_legacy_postings:
+                        self._conn.execute(
+                            "DELETE FROM hybrid_postings WHERE tenant_id = ? AND span_id = ?",
+                            (tenant_id, span_id),
+                        )
+                    self._conn.execute(
+                        "DELETE FROM hybrid_symbol_postings WHERE tenant_id = ? AND span_id = ?",
+                        (tenant_id, span_id),
+                    )
                 self._conn.execute(
                     """
                     INSERT INTO hybrid_spans (
                         tenant_id, span_id, doc_id, ordinal, text_raw,
-                        symbols_json, section_path_json, dense_json, doc_len, active
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        symbols_json, section_path_json, dense_json, dense_blob, doc_len, active
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, 1)
                     ON CONFLICT(tenant_id, span_id) DO UPDATE SET
                         doc_id = excluded.doc_id,
                         ordinal = excluded.ordinal,
@@ -579,6 +621,7 @@ class PythonHybridSpanIndex:
                         symbols_json = excluded.symbols_json,
                         section_path_json = excluded.section_path_json,
                         dense_json = excluded.dense_json,
+                        dense_blob = excluded.dense_blob,
                         doc_len = excluded.doc_len,
                         active = 1
                     """,
@@ -590,21 +633,25 @@ class PythonHybridSpanIndex:
                         text,
                         json.dumps([str(s) for s in symbols]),
                         json.dumps([str(p) for p in section_path]),
-                        json.dumps(dv),
+                        dv_blob,
                         doc_len,
                     ),
                 )
-                if tf:
-                    self._conn.executemany(
-                        "INSERT INTO hybrid_postings (tenant_id, term, span_id, tf) VALUES (?, ?, ?, ?)",
-                        [(tenant_id, term, span_id, cnt) for term, cnt in tf.items()],
+                rowid_row = self._conn.execute(
+                    "SELECT rowid FROM hybrid_spans WHERE tenant_id = ? AND span_id = ?",
+                    (tenant_id, span_id),
+                ).fetchone()
+                if rowid_row is not None:
+                    self._conn.execute(
+                        "INSERT INTO hybrid_fts (rowid, tenant_id, span_id, text_raw) VALUES (?, ?, ?, ?)",
+                        (rowid_row[0], tenant_id, span_id, text),
                     )
                 if sym_keys:
                     self._conn.executemany(
                         "INSERT INTO hybrid_symbol_postings (tenant_id, symbol, span_id) VALUES (?, ?, ?)",
                         [(tenant_id, sk, span_id) for sk in sym_keys],
                     )
-                self._conn.commit()
+                self._maybe_commit()
                 return
 
             t_idx = self._tenants.get(tenant_id)
@@ -616,27 +663,33 @@ class PythonHybridSpanIndex:
     def remove_span(self, tenant_id: str, span_id: str) -> bool:
         with self._lock:
             if self._conn is not None:
-                cur = self._conn.execute(
+                row = self._conn.execute(
+                    "SELECT rowid FROM hybrid_spans WHERE tenant_id = ? AND span_id = ? AND active = 1",
+                    (tenant_id, span_id),
+                ).fetchone()
+                if row is None:
+                    return False
+                self._conn.execute("DELETE FROM hybrid_fts WHERE rowid = ?", (row[0],))
+                self._conn.execute(
                     """
                     UPDATE hybrid_spans
                     SET active = 0, text_raw = '', symbols_json = '[]',
-                        section_path_json = '[]', dense_json = '[]', doc_len = 0
-                    WHERE tenant_id = ? AND span_id = ? AND active = 1
+                        section_path_json = '[]', dense_json = '[]', dense_blob = NULL, doc_len = 0
+                    WHERE rowid = ?
                     """,
-                    (tenant_id, span_id),
+                    (row[0],),
                 )
-                removed = cur.rowcount > 0
-                if removed:
+                if self._has_legacy_postings:
                     self._conn.execute(
                         "DELETE FROM hybrid_postings WHERE tenant_id = ? AND span_id = ?",
                         (tenant_id, span_id),
                     )
-                    self._conn.execute(
-                        "DELETE FROM hybrid_symbol_postings WHERE tenant_id = ? AND span_id = ?",
-                        (tenant_id, span_id),
-                    )
-                self._conn.commit()
-                return removed
+                self._conn.execute(
+                    "DELETE FROM hybrid_symbol_postings WHERE tenant_id = ? AND span_id = ?",
+                    (tenant_id, span_id),
+                )
+                self._maybe_commit()
+                return True
 
             t_idx = self._tenants.get(tenant_id)
             if t_idx is None:
@@ -651,17 +704,25 @@ class PythonHybridSpanIndex:
         with self._lock:
             if self._conn is not None:
                 rows = self._conn.execute(
-                    "SELECT span_id FROM hybrid_spans WHERE tenant_id = ? AND doc_id = ? AND active = 1",
+                    "SELECT rowid, span_id FROM hybrid_spans WHERE tenant_id = ? AND doc_id = ? AND active = 1",
                     (tenant_id, doc_id),
                 ).fetchall()
-                sids = [str(r[0]) for r in rows]
-                if not sids:
+                if not rows:
                     return 0
+                rowids = [int(r[0]) for r in rows]
+                sids = [str(r[1]) for r in rows]
+                for idx in range(0, len(rowids), 400):
+                    r_chunk = rowids[idx : idx + 400]
+                    r_ph = ",".join("?" for _ in r_chunk)
+                    self._conn.execute(
+                        f"DELETE FROM hybrid_fts WHERE rowid IN ({r_ph})",  # nosec B608
+                        tuple(r_chunk),
+                    )
                 self._conn.execute(
                     """
                     UPDATE hybrid_spans
                     SET active = 0, text_raw = '', symbols_json = '[]',
-                        section_path_json = '[]', dense_json = '[]', doc_len = 0
+                        section_path_json = '[]', dense_json = '[]', dense_blob = NULL, doc_len = 0
                     WHERE tenant_id = ? AND doc_id = ? AND active = 1
                     """,
                     (tenant_id, doc_id),
@@ -669,15 +730,16 @@ class PythonHybridSpanIndex:
                 for idx in range(0, len(sids), 400):
                     chunk = sids[idx : idx + 400]
                     placeholders = ",".join("?" for _ in chunk)
-                    self._conn.execute(
-                        f"DELETE FROM hybrid_postings WHERE tenant_id = ? AND span_id IN ({placeholders})",  # nosec B608
-                        (tenant_id, *chunk),
-                    )
+                    if self._has_legacy_postings:
+                        self._conn.execute(
+                            f"DELETE FROM hybrid_postings WHERE tenant_id = ? AND span_id IN ({placeholders})",  # nosec B608
+                            (tenant_id, *chunk),
+                        )
                     self._conn.execute(
                         f"DELETE FROM hybrid_symbol_postings WHERE tenant_id = ? AND span_id IN ({placeholders})",  # nosec B608
                         (tenant_id, *chunk),
                     )
-                self._conn.commit()
+                self._maybe_commit()
                 return len(sids)
 
             t_idx = self._tenants.get(tenant_id)
@@ -699,23 +761,38 @@ class PythonHybridSpanIndex:
         with self._lock:
             if self._conn is not None:
                 if tenant_id is not None:
+                    dead_rowids = [
+                        int(r[0])
+                        for r in self._conn.execute(
+                            "SELECT rowid FROM hybrid_spans WHERE tenant_id = ? AND active = 0",
+                            (tenant_id,),
+                        ).fetchall()
+                    ]
+                    for idx in range(0, len(dead_rowids), 400):
+                        chunk = dead_rowids[idx : idx + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        self._conn.execute(
+                            f"DELETE FROM hybrid_fts WHERE rowid IN ({ph})",  # nosec B608
+                            tuple(chunk),
+                        )
                     cur = self._conn.execute(
                         "DELETE FROM hybrid_spans WHERE tenant_id = ? AND active = 0",
                         (tenant_id,),
                     )
-                    self._conn.execute(
-                        """
-                        DELETE FROM hybrid_postings
-                        WHERE tenant_id = ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM hybrid_spans s
-                              WHERE s.tenant_id = hybrid_postings.tenant_id
-                                AND s.span_id = hybrid_postings.span_id
-                                AND s.active = 1
-                          )
-                        """,
-                        (tenant_id,),
-                    )
+                    if self._has_legacy_postings:
+                        self._conn.execute(
+                            """
+                            DELETE FROM hybrid_postings
+                            WHERE tenant_id = ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM hybrid_spans s
+                                  WHERE s.tenant_id = hybrid_postings.tenant_id
+                                    AND s.span_id = hybrid_postings.span_id
+                                    AND s.active = 1
+                              )
+                            """,
+                            (tenant_id,),
+                        )
                     self._conn.execute(
                         """
                         DELETE FROM hybrid_symbol_postings
@@ -730,18 +807,32 @@ class PythonHybridSpanIndex:
                         (tenant_id,),
                     )
                 else:
-                    cur = self._conn.execute("DELETE FROM hybrid_spans WHERE active = 0")
-                    self._conn.execute(
-                        """
-                        DELETE FROM hybrid_postings
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM hybrid_spans s
-                            WHERE s.tenant_id = hybrid_postings.tenant_id
-                              AND s.span_id = hybrid_postings.span_id
-                              AND s.active = 1
+                    dead_rowids = [
+                        int(r[0])
+                        for r in self._conn.execute(
+                            "SELECT rowid FROM hybrid_spans WHERE active = 0"
+                        ).fetchall()
+                    ]
+                    for idx in range(0, len(dead_rowids), 400):
+                        chunk = dead_rowids[idx : idx + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        self._conn.execute(
+                            f"DELETE FROM hybrid_fts WHERE rowid IN ({ph})",  # nosec B608
+                            tuple(chunk),
                         )
-                        """
-                    )
+                    cur = self._conn.execute("DELETE FROM hybrid_spans WHERE active = 0")
+                    if self._has_legacy_postings:
+                        self._conn.execute(
+                            """
+                            DELETE FROM hybrid_postings
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM hybrid_spans s
+                                WHERE s.tenant_id = hybrid_postings.tenant_id
+                                  AND s.span_id = hybrid_postings.span_id
+                                  AND s.active = 1
+                            )
+                            """
+                        )
                     self._conn.execute(
                         """
                         DELETE FROM hybrid_symbol_postings
@@ -786,19 +877,31 @@ class PythonHybridSpanIndex:
         q_trim = query_text.strip()
         q_tokens = _tokenize_lower(q_trim)
         candidates: set[str] = set()
+        cand_limit = max(top_k * 50, 500)
 
-        if q_tokens:
-            uniq_toks = list(dict.fromkeys(q_tokens))
-            for idx in range(0, len(uniq_toks), 400):
-                chunk = uniq_toks[idx : idx + 400]
-                tok_ph = ",".join("?" for _ in chunk)
+        uniq_toks = list(dict.fromkeys(q_tokens))
+        if uniq_toks:
+            fts_terms = " OR ".join(f'"{t}"' for t in uniq_toks[:64])
+            try:
                 for (sid,) in self._conn.execute(
-                    f"SELECT DISTINCT span_id FROM hybrid_postings WHERE tenant_id = ? AND term IN ({tok_ph})",  # nosec B608
-                    (tenant_id, *chunk),
+                    "SELECT span_id FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ? "
+                    "ORDER BY bm25(hybrid_fts) LIMIT ?",
+                    (fts_terms, tenant_id, cand_limit),
                 ).fetchall():
                     candidates.add(str(sid))
+            except sqlite3.OperationalError:
+                pass
+            if self._has_legacy_postings:
+                for idx in range(0, len(uniq_toks), 400):
+                    chunk = uniq_toks[idx : idx + 400]
+                    tok_ph = ",".join("?" for _ in chunk)
+                    for (sid,) in self._conn.execute(
+                        f"SELECT DISTINCT span_id FROM hybrid_postings WHERE tenant_id = ? AND term IN ({tok_ph}) LIMIT ?",  # nosec B608
+                        (tenant_id, *chunk, cand_limit),
+                    ).fetchall():
+                        candidates.add(str(sid))
 
-        sym_terms: list[str] = list(dict.fromkeys(q_tokens))
+        sym_terms: list[str] = list(uniq_toks)
         for m in _TOKEN_RE.finditer(q_trim):
             for p in _split_identifier_parts(m.group(0)):
                 if p not in sym_terms:
@@ -808,16 +911,17 @@ class PythonHybridSpanIndex:
                 chunk = sym_terms[idx : idx + 400]
                 sym_ph = ",".join("?" for _ in chunk)
                 for (sid,) in self._conn.execute(
-                    f"SELECT DISTINCT span_id FROM hybrid_symbol_postings WHERE tenant_id = ? AND symbol IN ({sym_ph})",  # nosec B608
-                    (tenant_id, *chunk),
+                    f"SELECT DISTINCT span_id FROM hybrid_symbol_postings WHERE tenant_id = ? AND symbol IN ({sym_ph}) LIMIT ?",  # nosec B608
+                    (tenant_id, *chunk, cand_limit),
                 ).fetchall():
                     candidates.add(str(sid))
 
         qv_norm = _l2_norm(query_vec) if query_vec else 0.0
         if (q_trim and not q_tokens) or qv_norm > 0.0:
             for (sid,) in self._conn.execute(
-                "SELECT span_id FROM hybrid_spans WHERE tenant_id = ? AND active = 1",
-                (tenant_id,),
+                "SELECT span_id FROM hybrid_spans WHERE tenant_id = ? AND active = 1 "
+                "AND (dense_blob IS NOT NULL OR dense_json != '[]' OR ?)",
+                (tenant_id, 1 if (q_trim and not q_tokens) else 0),
             ).fetchall():
                 candidates.add(str(sid))
 
@@ -833,7 +937,7 @@ class PythonHybridSpanIndex:
                 span_rows.extend(
                     self._conn.execute(
                         f"""
-                        SELECT span_id, doc_id, ordinal, text_raw, symbols_json, dense_json, doc_len
+                        SELECT span_id, doc_id, ordinal, text_raw, symbols_json, dense_json, dense_blob, doc_len
                         FROM hybrid_spans
                         WHERE tenant_id = ? AND active = 1 AND doc_id = ? AND span_id IN ({cand_ph})
                         """,  # nosec B608
@@ -844,7 +948,7 @@ class PythonHybridSpanIndex:
                 span_rows.extend(
                     self._conn.execute(
                         f"""
-                        SELECT span_id, doc_id, ordinal, text_raw, symbols_json, dense_json, doc_len
+                        SELECT span_id, doc_id, ordinal, text_raw, symbols_json, dense_json, dense_blob, doc_len
                         FROM hybrid_spans
                         WHERE tenant_id = ? AND active = 1 AND span_id IN ({cand_ph})
                         """,  # nosec B608
@@ -855,15 +959,21 @@ class PythonHybridSpanIndex:
             return []
 
         entries: list[tuple[str, _PySpanEntry]] = []
-        all_terms: set[str] = set(q_tokens)
-        for sid, did, ordinal, text_raw, syms_json, dense_json, doc_len in span_rows:
+        cand_df: dict[str, int] = {}
+        for sid, did, ordinal, text_raw, syms_json, dense_json, dense_blob, doc_len in span_rows:
             tokens = _tokenize_lower(str(text_raw))
             tf: dict[str, int] = {}
             for tok in tokens:
                 tf[tok] = tf.get(tok, 0) + 1
-                all_terms.add(tok)
+            for tok in tf:
+                cand_df[tok] = cand_df.get(tok, 0) + 1
             syms = [str(s) for s in json.loads(syms_json)]
-            dv = tuple(float(x) for x in json.loads(dense_json))
+            if dense_blob is not None:
+                arr = array("f")
+                arr.frombytes(bytes(dense_blob))
+                dv = tuple(float(x) for x in arr)
+            else:
+                dv = tuple(float(x) for x in json.loads(dense_json))
             rec = _PySpanEntry(
                 span_id=str(sid),
                 doc_id=str(did),
@@ -881,18 +991,24 @@ class PythonHybridSpanIndex:
             )
             entries.append((str(sid), rec))
 
-        term_dfs: dict[str, int] = {}
-        if all_terms:
-            terms_list = sorted(all_terms)
-            # Batch IN clause to stay well below SQLite's parameter limit on wide spans.
-            for idx in range(0, len(terms_list), 400):
-                chunk = terms_list[idx : idx + 400]
-                ph = ",".join("?" for _ in chunk)
-                for term, cnt in self._conn.execute(
-                    f"SELECT term, COUNT(*) FROM hybrid_postings WHERE tenant_id = ? AND term IN ({ph}) GROUP BY term",  # nosec B608
-                    (tenant_id, *chunk),
-                ).fetchall():
-                    term_dfs[str(term)] = int(cnt)
+        term_dfs: dict[str, int] = dict(cand_df)
+        for tok in uniq_toks[:64]:
+            try:
+                cnt_row = self._conn.execute(
+                    "SELECT COUNT(*) FROM hybrid_fts WHERE hybrid_fts MATCH ? AND tenant_id = ?",
+                    (f'"{tok}"', tenant_id),
+                ).fetchone()
+                cnt = int(cnt_row[0]) if cnt_row else 0
+            except sqlite3.OperationalError:
+                cnt = 0
+            if self._has_legacy_postings:
+                leg_row = self._conn.execute(
+                    "SELECT COUNT(*) FROM hybrid_postings WHERE tenant_id = ? AND term = ?",
+                    (tenant_id, tok),
+                ).fetchone()
+                cnt = max(cnt, int(leg_row[0]) if leg_row else 0)
+            if cnt > 0:
+                term_dfs[tok] = cnt
 
         return _score_candidate_entries(
             entries,
@@ -970,6 +1086,58 @@ class HybridSpanIndex:
             if callable(close_fn):
                 close_fn()
 
+    @contextmanager
+    def batch_writes(self) -> Iterator[None]:
+        """Batch underlying index commits across multi-span / multi-doc ingestion."""
+        batch_fn = getattr(self._backend, "batch_writes", None)
+        if callable(batch_fn):
+            with batch_fn():
+                yield
+            return
+        yield
+
+    def _encode_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        if self._dense_encoder is None or not texts:
+            return [[] for _ in texts]
+        batch_fn = getattr(self._dense_encoder, "encode_spans_batch", None)
+        if callable(batch_fn):
+            vecs = batch_fn(texts)
+            return [[float(x) for x in v] for v in vecs]
+        return [[float(x) for x in self._dense_encoder.encode_span(t)] for t in texts]
+
+    def upsert_spans_batch(
+        self,
+        items: Sequence[tuple[str, str, str, int, str, Sequence[str], Sequence[str]]],
+        *,
+        dense_vecs: Sequence[Sequence[float]] | None = None,
+    ) -> None:
+        """Upsert multiple spans in one batch (using batched dense encoding & single commit).
+
+        Each item is ``(tenant_id, span_id, doc_id, ordinal, text, symbols, section_path)``.
+        """
+        if not items:
+            return
+        vecs: list[list[float]] = (
+            [[float(x) for x in dv] for dv in dense_vecs]
+            if dense_vecs is not None
+            else self._encode_batch([it[4] for it in items])
+        )
+        with self._lock:
+            with self.batch_writes():
+                for (tenant_id, span_id, doc_id, ordinal, text, symbols, section_path), dv in zip(
+                    items, vecs, strict=True
+                ):
+                    self.upsert_span(
+                        tenant_id=tenant_id,
+                        span_id=span_id,
+                        doc_id=doc_id,
+                        ordinal=ordinal,
+                        text=text,
+                        symbols=symbols,
+                        section_path=section_path,
+                        dense_vec=dv,
+                    )
+
     def upsert_span(
         self,
         *,
@@ -991,19 +1159,29 @@ class HybridSpanIndex:
                 else []
             )
         )
+        sec_tup = tuple(str(p) for p in section_path)
         with self._lock:
-            self._backend.upsert_span(
-                str(tenant_id),
-                str(span_id),
-                str(doc_id),
-                int(ordinal),
-                str(text),
-                [str(s) for s in symbols],
-                dv,
-            )
-            sec_tup = tuple(str(p) for p in section_path)
-            if hasattr(self._backend, "set_section_path"):
-                self._backend.set_section_path(str(tenant_id), str(span_id), sec_tup)
+            if not self._use_native:
+                self._backend.upsert_span(
+                    str(tenant_id),
+                    str(span_id),
+                    str(doc_id),
+                    int(ordinal),
+                    str(text),
+                    [str(s) for s in symbols],
+                    dv,
+                    sec_tup,
+                )
+            else:
+                self._backend.upsert_span(
+                    str(tenant_id),
+                    str(span_id),
+                    str(doc_id),
+                    int(ordinal),
+                    str(text),
+                    [str(s) for s in symbols],
+                    dv,
+                )
             if self._disk_index_path is None:
                 self._section_paths[(tenant_id, span_id)] = sec_tup
                 self._doc_spans[(tenant_id, doc_id)].add(span_id)

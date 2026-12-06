@@ -28,13 +28,17 @@ from typing import Any
 
 from hbllm.hcir.language.reading_curriculum import (
     ExtractedProposition,
-    commit_procedural_definitions,
+    ProceduralDefinition,
     commit_propositions,
+    compile_procedural_definitions_to_ops,
+    extract_procedural_definitions,
     extract_propositions_from_text,
 )
 from hbllm.persistence.sqlite_profiles import open_connection
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 from hbllm.training.out_of_core_training import OutOfCoreTrainingCorpus
+from plugins.hbllm_hf_trainer.gpu_encoder import GPUBatchDenseEncoder
+from plugins.hbllm_hf_trainer.hardware import HardwareProfile, detect_hardware_profile
 from plugins.hbllm_hf_trainer.presets import (
     FULL_WEB_CURRICULUM_PRESETS,
     HF_DATASET_PRESETS,
@@ -60,11 +64,11 @@ def _normalize_doc_text(text: str) -> str:
 
 
 def _extract_worker_task(
-    payload: tuple[str, str],
-) -> tuple[str, str, list[ExtractedProposition]]:
+    payload: tuple[str, str, bool],
+) -> tuple[str, list[ExtractedProposition], list[ProceduralDefinition]]:
     """Stateless worker entry point executed inside ``ProcessPoolExecutor``."""
     global _WORKER_INITIALIZED
-    doc_id, text = payload
+    doc_id, text, want_proc = payload
     if not _WORKER_INITIALIZED:
         _WORKER_INITIALIZED = True
     props = extract_propositions_from_text(
@@ -72,7 +76,12 @@ def _extract_worker_task(
         source_file=doc_id,
         include_extended=True,
     )
-    return doc_id, text, props
+    proc_defs = (
+        extract_procedural_definitions(text, source_file=doc_id)
+        if want_proc or "step" in text[:200].lower()
+        else []
+    )
+    return doc_id, props, proc_defs
 
 
 @dataclass(frozen=True)
@@ -274,18 +283,51 @@ class ParallelHFTrainer:
         self,
         *,
         workers: int | None = None,
-        chunk_docs: int = 100,
-        max_persistent_nodes: int = 750_000,
+        chunk_docs: int | None = None,
+        max_persistent_nodes: int | None = None,
         max_chars: int = 25_000,
+        dense_mode: str = "auto",
+        dense_model: str | None = None,
         install_signal_handlers: bool = False,
+        hardware_profile: HardwareProfile | None = None,
     ) -> None:
-        cpu_n = os.cpu_count() or 2
-        self.workers = max(1, workers if workers is not None else min(3, max(1, cpu_n - 1)))
-        self.chunk_docs = max(1, int(chunk_docs))
-        self.max_persistent_nodes = max(0, int(max_persistent_nodes))
+        self.hardware = hardware_profile or detect_hardware_profile()
+        self.workers = max(
+            1, int(workers) if workers is not None else self.hardware.recommended_workers
+        )
+        self.chunk_docs = max(
+            1, int(chunk_docs) if chunk_docs is not None else self.hardware.recommended_chunk_docs
+        )
+        self.max_persistent_nodes = max(
+            0,
+            int(max_persistent_nodes)
+            if max_persistent_nodes is not None
+            else self.hardware.recommended_max_persistent_nodes,
+        )
+        self.prefetch_depth = max(4, min(32, self.workers * 2))
         self.max_chars = max(200, int(max_chars))
+        self.dense_mode = dense_mode
+        self.dense_model = dense_model
         self.install_signal_handlers = install_signal_handlers
         self._stop_requested = False
+
+    def _maybe_attach_dense_encoder(self, corpus: OutOfCoreTrainingCorpus) -> str:
+        use_dense = (
+            self.dense_mode == "on"
+            or bool(self.dense_model)
+            or (self.dense_mode == "auto" and self.hardware.gpu_backend == "cuda")
+        )
+        if not use_dense:
+            return "off"
+        if getattr(corpus.hybrid_index, "_dense_encoder", None) is not None:
+            return "external"
+        encoder = GPUBatchDenseEncoder(
+            device=self.hardware.gpu_backend,
+            model_name=self.dense_model,
+            batch_size=max(32, min(512, self.chunk_docs * 2)),
+        )
+        corpus.hybrid_index.attach_dense_encoder(encoder)
+        return f"{encoder.device}{':' + self.dense_model if self.dense_model else ':sketch256'}"
 
     def _request_stop(self, *_args: Any) -> None:
         self._stop_requested = True
@@ -328,6 +370,7 @@ class ParallelHFTrainer:
                     enable_brain_llm=False,
                     enable_logging=False,
                     max_events_per_store=None,
+                    sqlite_synchronous_full=False,
                     postgres_dsn=postgres_dsn,
                 )
             )
@@ -339,6 +382,16 @@ class ParallelHFTrainer:
         cap_logged = False
         try:
             corpus = OutOfCoreTrainingCorpus.from_cognitive_system(sys_obj, tenant_id=tenant_id)
+            dense_desc = self._maybe_attach_dense_encoder(corpus)
+            print(
+                f"[hf-parallel] hardware: cpus={self.hardware.logical_cpus} "
+                f"ram={self.hardware.total_ram_gb}GiB "
+                f"gpu={self.hardware.gpu_backend}({self.hardware.gpu_name}) "
+                f"workers={self.workers} chunk_docs={self.chunk_docs} "
+                f"prefetch={self.prefetch_depth} "
+                f"max_persistent_nodes={self.max_persistent_nodes} dense={dense_desc}",
+                flush=True,
+            )
             target_ws = sys_obj.tiered_workspace.persistent
             ontology_store = getattr(sys_obj.services, "ontology_store", None)
             grant = sys_obj.tiered_workspace.system_grant
@@ -411,7 +464,7 @@ class ParallelHFTrainer:
                     # Async producer prefetches + adapts row chunks in parallel with CPU pool.
                     chunk_q: queue.Queue[
                         tuple[int, list[tuple[str, str]]] | BaseException | None
-                    ] = queue.Queue(maxsize=4)
+                    ] = queue.Queue(maxsize=self.prefetch_depth)
                     producer_stop = threading.Event()
 
                     def _producer(
@@ -429,19 +482,18 @@ class ParallelHFTrainer:
                             for row_idx, row in _iter:
                                 if _stop.is_set() or self._stop_requested:
                                     break
+                                last_off = row_idx + 1
                                 if not _passes_score_filter(
                                     row,
                                     score_field=_cfg.min_score_field,
                                     min_score=_cfg.min_score,
                                 ):
-                                    last_off = row_idx + 1
                                     continue
                                 if not _passes_language_filter(
                                     row,
                                     language_field=_cfg.language_field,
                                     language_filter=_cfg.language_filter,
                                 ):
-                                    last_off = row_idx + 1
                                     continue
                                 for did, raw_txt in adapt_hf_row(
                                     row,
@@ -464,7 +516,6 @@ class ParallelHFTrainer:
                                         break
                                 if _cap is not None and produced >= _cap:
                                     break
-                                last_off = row_idx + 1
                             if buf:
                                 _q.put((last_off, buf))
                         except BaseException as exc:
@@ -491,32 +542,42 @@ class ParallelHFTrainer:
                             nodes_added = 0
 
                             if fresh_docs:
-                                for did, norm in fresh_docs:
-                                    spans_added += corpus.ingest_document(
-                                        doc_id=did,
-                                        content=norm,
-                                        build_hierarchy=False,
-                                    )
+                                spans_added += corpus.ingest_documents_batch(fresh_docs)
 
                                 graph_nodes = target_ws.graph.node_count
                                 if graph_nodes < self.max_persistent_nodes:
+                                    want_proc = cfg.epistemic_modality == "procedural"
+                                    worker_payloads = [
+                                        (did, norm_txt, want_proc) for did, norm_txt in fresh_docs
+                                    ]
                                     pending_props: list[ExtractedProposition] = []
-                                    for _did, norm_txt, extracted in pool.map(
-                                        _extract_worker_task, fresh_docs
+                                    pending_proc: list[ProceduralDefinition] = []
+                                    for _did, extracted, proc_defs in pool.map(
+                                        _extract_worker_task, worker_payloads
                                     ):
                                         pending_props.extend(extracted)
-                                        if (
-                                            cfg.epistemic_modality == "procedural"
-                                            or "step" in norm_txt[:200].lower()
-                                        ):
-                                            nodes_added += commit_procedural_definitions(
-                                                norm_txt,
-                                                target_ws,
-                                                grant=grant,
+                                        if proc_defs:
+                                            pending_proc.extend(proc_defs)
+                                    if pending_proc and str(cfg.epistemic_modality) not in (
+                                        "fictional",
+                                        "external_data",
+                                        "hypothetical",
+                                    ):
+                                        proc_ops = compile_procedural_definitions_to_ops(
+                                            pending_proc,
+                                            existing_graph=target_ws.graph,
+                                            tenant_id=tenant_id,
+                                            author="hf_parallel_trainer",
+                                        )
+                                        if proc_ops:
+                                            proc_res = target_ws.commit_operations(
+                                                proc_ops,
                                                 author="hf_parallel_trainer",
-                                                source_label=_did,
-                                                epistemic_modality=cfg.epistemic_modality,
+                                                grant=grant,
+                                                tenant_id=tenant_id,
                                             )
+                                            if proc_res.is_committed:
+                                                nodes_added += len(proc_ops)
                                     if pending_props:
                                         nc, _ec, _hc = commit_propositions(
                                             pending_props,

@@ -84,6 +84,7 @@ class CognitiveSystemConfig:
     load_core_priors: bool = True
     custom_verification_stages: list[Any] | None = None
     max_events_per_store: int | None = 2000
+    sqlite_synchronous_full: bool = True
     postgres_dsn: str | None = None
     postgres_connection: Any | None = None
 
@@ -202,6 +203,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         max_events_per_store=cfg.max_events_per_store,
         postgres_dsn=cfg.postgres_dsn,
         postgres_connection=cfg.postgres_connection,
+        synchronous_full=cfg.sqlite_synchronous_full,
     )
 
     tiered_workspace = TieredWorkspace(
