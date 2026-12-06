@@ -12,11 +12,15 @@ from hbllm.hcir.grounding.contracts.audio_scene import (
     AudioPatchOp,
     AudioPatchOpType,
     AudioPlacement,
+    AudioVerificationMetrics,
     EnvelopeADSR,
+    GroundTruthAudioEvent,
+    SegmentReconstructionMeasurement,
     SoundNode,
     SoundOp,
     SpeechSpan,
     SymbolicSoundForm,
+    UnknownAcousticStructure,
 )
 from hbllm.hcir.grounding.contracts.beliefs import BeliefState
 from hbllm.hcir.grounding.contracts.claims import GroundingClaim
@@ -145,6 +149,10 @@ __all__ = [
     "AudioPatchOp",
     "AudioPatch",
     "AudioInputEvent",
+    "GroundTruthAudioEvent",
+    "SegmentReconstructionMeasurement",
+    "AudioVerificationMetrics",
+    "UnknownAcousticStructure",
     # Symbolic Universal Sensory
     "SensoryOp",
     "SensoryPatchOpType",

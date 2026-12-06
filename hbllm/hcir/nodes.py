@@ -875,6 +875,10 @@ class AcousticConceptNode(ConceptNode):
     last_heard: Timestamp = 0.0
     sound_type: str = ""  # e.g. "event", "ambient", "speech_pattern"
     contexts: list[str] = Field(default_factory=list)
+    structure: dict[str, Any] = Field(default_factory=dict)
+    membership_model: dict[str, Any] = Field(default_factory=dict)
+    grounding_evidence: list[str] = Field(default_factory=list)
+    semantic_label: str | None = None
 
 
 class _HomoiconicProgramFields(BaseModel):

@@ -42,6 +42,7 @@ from hbllm.hcir.grounding.contracts import (
     AudioPatchOp,
     AudioPatchOpType,
     AudioPlacement,
+    AudioVerificationMetrics,
     BeliefState,
     CanvasInputEvent,
     CausalStatus,
@@ -63,6 +64,7 @@ from hbllm.hcir.grounding.contracts import (
     GroundingClaim,
     GroundingDecision,
     GroundingQuality,
+    GroundTruthAudioEvent,
     LiteralValueRef,
     ModalitySource,
     ObservationEnvelope,
@@ -76,6 +78,7 @@ from hbllm.hcir.grounding.contracts import (
     ScenePatchOp,
     ScenePatchOpType,
     SceneViewport,
+    SegmentReconstructionMeasurement,
     SensoryChannelSpec,
     SensoryInputEvent,
     SensoryNode,
@@ -96,6 +99,7 @@ from hbllm.hcir.grounding.contracts import (
     TrackletRef,
     TrafficClass,
     Transform2D,
+    UnknownAcousticStructure,
     UnresolvedRef,
 )
 from hbllm.hcir.grounding.epistemics import (
@@ -198,6 +202,10 @@ __all__ = [
     "AudioPatchOp",
     "AudioPatch",
     "AudioInputEvent",
+    "GroundTruthAudioEvent",
+    "SegmentReconstructionMeasurement",
+    "AudioVerificationMetrics",
+    "UnknownAcousticStructure",
     # Symbolic Universal Sensory
     "SensoryOp",
     "SensoryPatchOpType",

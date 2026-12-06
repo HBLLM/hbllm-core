@@ -451,6 +451,7 @@ class AudioToSymbolicDeRenderer:
         energy_threshold: float = 0.03,
         min_duration_s: float = 0.025,
         max_events: int = 64,
+        evidence_store: Any | None = None,
         use_native: bool = True,
     ) -> AudioDeRenderResult:
         if not tenant_id:
@@ -483,6 +484,10 @@ class AudioToSymbolicDeRenderer:
             else (primitives[0].kind if primitives else "silence")
         )
 
+        obs_props: dict[str, Any] = {"scene_id": scene_id}
+        if evidence_store is not None:
+            obs_props["evidence_ref"] = evidence_store.put_wav(tenant_id, wav_bytes)
+
         obs_node = AudioObservationNode(
             id=obs_id,
             scope=scope,
@@ -502,6 +507,7 @@ class AudioToSymbolicDeRenderer:
                 "primitives_count": len(primitives),
             },
             sensor_source="symbolic_audio_de_renderer",
+            properties=obs_props,
         )
 
         ops: list[TransactionOperation] = [
@@ -718,6 +724,7 @@ class AudioToSymbolicDeRenderer:
         energy_threshold: float = 0.03,
         min_duration_s: float = 0.025,
         max_events: int = 64,
+        evidence_store: Any | None = None,
         use_native: bool = True,
     ) -> AudioDeRenderResult:
         """De-render audio and commit resulting nodes/edges transactionally."""
@@ -729,6 +736,7 @@ class AudioToSymbolicDeRenderer:
             energy_threshold=energy_threshold,
             min_duration_s=min_duration_s,
             max_events=max_events,
+            evidence_store=evidence_store,
             use_native=use_native,
         )
         workspace.commit_operations(

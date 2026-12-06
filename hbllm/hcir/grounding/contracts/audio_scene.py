@@ -527,3 +527,227 @@ class AudioInputEvent:
             wall_timestamp=self.timestamp if self.timestamp > 0 else time.time(),
             reference_frame=frame,
         )
+
+
+@dataclass(frozen=True)
+class GroundTruthAudioEvent:
+    """Independent ground-truth reference event for evaluating symbolic audio recovery."""
+
+    event_id: str
+    kind: str
+    start_s: float
+    duration_s: float
+    semantic_label: str | None = None
+    f0_hz: float | None = None
+    f1_hz: float | None = None
+
+    @property
+    def end_s(self) -> float:
+        return float(self.start_s) + max(0.0, float(self.duration_s))
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "event_id": self.event_id,
+            "kind": self.kind,
+            "start_s": float(self.start_s),
+            "duration_s": float(self.duration_s),
+            "semantic_label": self.semantic_label,
+        }
+        if self.f0_hz is not None:
+            out["f0_hz"] = float(self.f0_hz)
+        if self.f1_hz is not None:
+            out["f1_hz"] = float(self.f1_hz)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GroundTruthAudioEvent:
+        return cls(
+            event_id=str(data.get("event_id", "")),
+            kind=str(data.get("kind", "")),
+            start_s=float(data.get("start_s", 0.0)),
+            duration_s=float(data.get("duration_s", 0.0)),
+            semantic_label=(
+                str(data["semantic_label"]) if data.get("semantic_label") is not None else None
+            ),
+            f0_hz=float(data["f0_hz"]) if data.get("f0_hz") is not None else None,
+            f1_hz=float(data["f1_hz"]) if data.get("f1_hz") is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class SegmentReconstructionMeasurement:
+    """Per-segment acoustic, envelope, and temporal alignment measurements."""
+
+    segment_id: str
+    start_s: float
+    end_s: float
+    acoustic_error: float
+    envelope_error: float
+    temporal_iou: float
+    onset_error_s: float
+    offset_error_s: float
+    matched_reference_id: str | None = None
+    predicted_kind: str = ""
+    reference_kind: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "segment_id": self.segment_id,
+            "start_s": float(self.start_s),
+            "end_s": float(self.end_s),
+            "acoustic_error": float(self.acoustic_error),
+            "envelope_error": float(self.envelope_error),
+            "temporal_iou": float(self.temporal_iou),
+            "onset_error_s": float(self.onset_error_s),
+            "offset_error_s": float(self.offset_error_s),
+            "matched_reference_id": self.matched_reference_id,
+            "predicted_kind": self.predicted_kind,
+            "reference_kind": self.reference_kind,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SegmentReconstructionMeasurement:
+        return cls(
+            segment_id=str(data.get("segment_id", "")),
+            start_s=float(data.get("start_s", 0.0)),
+            end_s=float(data.get("end_s", 0.0)),
+            acoustic_error=float(data.get("acoustic_error", 0.0)),
+            envelope_error=float(data.get("envelope_error", 0.0)),
+            temporal_iou=float(data.get("temporal_iou", 0.0)),
+            onset_error_s=float(data.get("onset_error_s", 0.0)),
+            offset_error_s=float(data.get("offset_error_s", 0.0)),
+            matched_reference_id=(
+                str(data["matched_reference_id"])
+                if data.get("matched_reference_id") is not None
+                else None
+            ),
+            predicted_kind=str(data.get("predicted_kind", "")),
+            reference_kind=(
+                str(data["reference_kind"]) if data.get("reference_kind") is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class AudioVerificationMetrics:
+    """Four-axis verification contract separating acoustic, temporal, primitive, and semantic error."""
+
+    acoustic_reconstruction_error: float
+    temporal_reconstruction_error: float
+    primitive_classification_error: float | None
+    semantic_grounding_error: float | None
+    compared_duration_s: float
+    sample_rate: int
+    mean_temporal_iou: float = 0.0
+    mean_onset_error_s: float = 0.0
+    mean_offset_error_s: float = 0.0
+    segment_measurements: tuple[SegmentReconstructionMeasurement, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "acoustic_reconstruction_error": float(self.acoustic_reconstruction_error),
+            "temporal_reconstruction_error": float(self.temporal_reconstruction_error),
+            "primitive_classification_error": (
+                float(self.primitive_classification_error)
+                if self.primitive_classification_error is not None
+                else None
+            ),
+            "semantic_grounding_error": (
+                float(self.semantic_grounding_error)
+                if self.semantic_grounding_error is not None
+                else None
+            ),
+            "compared_duration_s": float(self.compared_duration_s),
+            "sample_rate": int(self.sample_rate),
+            "mean_temporal_iou": float(self.mean_temporal_iou),
+            "mean_onset_error_s": float(self.mean_onset_error_s),
+            "mean_offset_error_s": float(self.mean_offset_error_s),
+            "segment_measurements": [m.to_dict() for m in self.segment_measurements],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AudioVerificationMetrics:
+        raw_segs = data.get("segment_measurements") or ()
+        segs = tuple(
+            s
+            if isinstance(s, SegmentReconstructionMeasurement)
+            else SegmentReconstructionMeasurement.from_dict(s)
+            for s in raw_segs
+        )
+        pce = data.get("primitive_classification_error")
+        sge = data.get("semantic_grounding_error")
+        return cls(
+            acoustic_reconstruction_error=float(data.get("acoustic_reconstruction_error", 0.0)),
+            temporal_reconstruction_error=float(data.get("temporal_reconstruction_error", 0.0)),
+            primitive_classification_error=float(pce) if pce is not None else None,
+            semantic_grounding_error=float(sge) if sge is not None else None,
+            compared_duration_s=float(data.get("compared_duration_s", 0.0)),
+            sample_rate=int(data.get("sample_rate", 16000)),
+            mean_temporal_iou=float(data.get("mean_temporal_iou", 0.0)),
+            mean_onset_error_s=float(data.get("mean_onset_error_s", 0.0)),
+            mean_offset_error_s=float(data.get("mean_offset_error_s", 0.0)),
+            segment_measurements=segs,
+        )
+
+
+@dataclass(frozen=True)
+class UnknownAcousticStructure:
+    """Explicit representation of an observed acoustic structure not yet grounded to a known concept.
+
+    Keeps reconstruction error, structural novelty, membership uncertainty, and grounding
+    uncertainty strictly orthogonal rather than conflating novelty with poor reconstruction.
+    """
+
+    observation_id: str
+    structure_id: str
+    acoustic_signature: dict[str, float]
+    temporal_signature: dict[str, float]
+    reconstruction_error: float
+    membership_uncertainty: float
+    novelty_score: float
+    grounding_uncertainty: float = 1.0
+    candidate_matches: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    discovery_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observation_id": self.observation_id,
+            "structure_id": self.structure_id,
+            "acoustic_signature": {k: float(v) for k, v in self.acoustic_signature.items()},
+            "temporal_signature": {k: float(v) for k, v in self.temporal_signature.items()},
+            "reconstruction_error": float(self.reconstruction_error),
+            "membership_uncertainty": float(self.membership_uncertainty),
+            "novelty_score": float(self.novelty_score),
+            "grounding_uncertainty": float(self.grounding_uncertainty),
+            "candidate_matches": list(self.candidate_matches),
+            "evidence_refs": list(self.evidence_refs),
+            "discovery_reason": self.discovery_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UnknownAcousticStructure:
+        return cls(
+            observation_id=str(data.get("observation_id", "")),
+            structure_id=str(data.get("structure_id", "")),
+            acoustic_signature={
+                str(k): float(v) for k, v in dict(data.get("acoustic_signature") or {}).items()
+            },
+            temporal_signature={
+                str(k): float(v) for k, v in dict(data.get("temporal_signature") or {}).items()
+            },
+            reconstruction_error=float(data.get("reconstruction_error", 0.0)),
+            membership_uncertainty=float(data.get("membership_uncertainty", 1.0)),
+            novelty_score=float(data.get("novelty_score", 1.0)),
+            grounding_uncertainty=float(data.get("grounding_uncertainty", 1.0)),
+            candidate_matches=tuple(str(m) for m in (data.get("candidate_matches") or ())),
+            evidence_refs=tuple(str(r) for r in (data.get("evidence_refs") or ())),
+            discovery_reason=str(data.get("discovery_reason", "")),
+        )
+
+    def content_hash(self) -> str:
+        """Compute deterministic content hash for deduplication across observations."""
+        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return _blake3_or_sha256(canonical)

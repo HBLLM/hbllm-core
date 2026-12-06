@@ -12,6 +12,7 @@ import io
 import math
 import uuid
 import wave
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,11 +20,14 @@ import numpy as np
 
 from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.grounding.audio.de_renderer import _decode_wav_python
+from hbllm.hcir.grounding.audio.metrics import evaluate_audio_verification
 from hbllm.hcir.grounding.contracts.audio_scene import (
     AudioPatch,
     AudioPatchOp,
     AudioPatchOpType,
     AudioPlacement,
+    AudioVerificationMetrics,
+    GroundTruthAudioEvent,
     SoundNode,
     SoundOp,
 )
@@ -48,6 +52,7 @@ class AudioSynthesisVerificationResult:
     threshold: float
     synthesized_wav: bytes
     prediction_error_op: TransactionOperation | None = None
+    metrics: AudioVerificationMetrics | None = None
 
 
 def _extract_placement(node: EventNode) -> tuple[float, float, float, float, float]:
@@ -354,29 +359,25 @@ class SymbolicAudioProjector:
             )
         return SoundNode(op=SoundOp.MIX, id=ev.id, children=tuple(children))
 
-    def project_diff(
+    def _collect_active_scene_events(
         self,
         graph: CognitiveGraph,
         *,
         tenant_id: str,
-        scene_id: str = "default",
-        sample_rate: int = 16000,
-        sim_branch: str = "main",
-        full: bool = False,
-    ) -> AudioPatch:
-        """Compute an incremental (or full) ``AudioPatch`` from ``graph`` for ``tenant_id``."""
-        key = (tenant_id, scene_id)
-        seq = self._seq_by_scene.get(key, 0) + 1
-        self._seq_by_scene[key] = seq
-        prev_state = {} if full else dict(self._state_by_scene.get(key, {}))
-
+        scene_id: str,
+        include_unknown: bool = False,
+    ) -> dict[str, EventNode]:
         active_events: dict[str, EventNode] = {}
         for node in graph.all_nodes():
             if not isinstance(node, EventNode):
                 continue
-            if node.lifecycle == NodeLifecycle.FORGOTTEN:
+            if node.lifecycle in (NodeLifecycle.FORGOTTEN, NodeLifecycle.ARCHIVED):
                 continue
             if not node.event_kind.startswith("acoustic_"):
+                continue
+            if node.event_kind == "acoustic_unknown" and not (
+                include_unknown and isinstance(node.event_data.get("sound_form"), Mapping)
+            ):
                 continue
             if node.scope.tenant_id != tenant_id:
                 continue
@@ -386,6 +387,43 @@ class SymbolicAudioProjector:
             if node_scene is None and scene_id != "default":
                 continue
             active_events[node.id] = node
+
+        # Exclude events superseded by an active REFINES successor while keeping originals in HCIR.
+        superseded: set[str] = set()
+        for eid in active_events:
+            for edge in graph.edges_from(eid):
+                if edge.edge_type != HCIREdgeType.REFINES:
+                    continue
+                for tgt_id in edge.targets:
+                    if tgt_id in active_events and tgt_id != eid:
+                        superseded.add(tgt_id)
+        for sup_id in superseded:
+            active_events.pop(sup_id, None)
+        return active_events
+
+    def project_diff(
+        self,
+        graph: CognitiveGraph,
+        *,
+        tenant_id: str,
+        scene_id: str = "default",
+        sample_rate: int = 16000,
+        sim_branch: str = "main",
+        full: bool = False,
+        include_unknown: bool = False,
+    ) -> AudioPatch:
+        """Compute an incremental (or full) ``AudioPatch`` from ``graph`` for ``tenant_id``."""
+        key = (tenant_id, scene_id)
+        seq = self._seq_by_scene.get(key, 0) + 1
+        self._seq_by_scene[key] = seq
+        prev_state = {} if full else dict(self._state_by_scene.get(key, {}))
+
+        active_events = self._collect_active_scene_events(
+            graph,
+            tenant_id=tenant_id,
+            scene_id=scene_id,
+            include_unknown=include_unknown,
+        )
 
         parent_of: dict[str, str] = {}
         children_by_parent: dict[str, list[EventNode]] = {}
@@ -508,6 +546,9 @@ class SymbolicAudioProjector:
         tenant_id: str,
         scene_id: str = "default",
         threshold: float = 0.35,
+        ground_truth_events: Sequence[GroundTruthAudioEvent | Mapping[str, Any]] | None = None,
+        predicted_semantic_labels: Mapping[str, str] | None = None,
+        energy_threshold: float = 0.03,
         use_native: bool = True,
     ) -> AudioSynthesisVerificationResult:
         """Re-synthesize the symbolic sound graph and emit ``PredictionErrorNode`` if residual > threshold."""
@@ -515,6 +556,14 @@ class SymbolicAudioProjector:
         orig_dur = float(samples.size) / float(sr)
 
         helper = SymbolicAudioProjector()
+        active_events = helper._collect_active_scene_events(
+            graph, tenant_id=tenant_id, scene_id=scene_id
+        )
+        predicted_list = [
+            ev
+            for ev in sorted(active_events.values(), key=lambda n: (_extract_placement(n)[0], n.id))
+            if ev.event_kind != "acoustic_speech"
+        ]
         patch = helper.project_diff(
             graph,
             tenant_id=tenant_id,
@@ -534,9 +583,16 @@ class SymbolicAudioProjector:
             )
 
         synthesized_wav = helper.synthesize_patch(patch, use_native=use_native)
-        residual = _compute_audio_residual(
-            original_wav_bytes, synthesized_wav, use_native=use_native
+        metrics = evaluate_audio_verification(
+            original_wav_bytes,
+            synthesized_wav,
+            predicted_events=predicted_list,
+            ground_truth_events=ground_truth_events,
+            predicted_semantic_labels=predicted_semantic_labels,
+            energy_threshold=energy_threshold,
+            use_native=use_native,
         )
+        residual = metrics.acoustic_reconstruction_error
         passed = residual <= float(threshold)
 
         pred_op: TransactionOperation | None = None
@@ -554,7 +610,11 @@ class SymbolicAudioProjector:
                 delta=residual,
                 error_magnitude=min(1.0, residual),
                 suspected_cause="symbolic_audio_reconstruction_residual_exceeded",
-                properties={"scene_id": scene_id, "threshold": float(threshold)},
+                properties={
+                    "scene_id": scene_id,
+                    "threshold": float(threshold),
+                    "temporal_reconstruction_error": metrics.temporal_reconstruction_error,
+                },
             )
             pred_op = TransactionOperation(op=TransactionOp.UPSERT_NODE, node=err_node)
 
@@ -564,4 +624,5 @@ class SymbolicAudioProjector:
             threshold=float(threshold),
             synthesized_wav=synthesized_wav,
             prediction_error_op=pred_op,
+            metrics=metrics,
         )

@@ -13,8 +13,10 @@ pub mod primitives;
 pub mod sensory_primitives;
 
 use audio_primitives::{
-    compute_pcm_spectral_residual, decode_wav_pcm16, encode_wav_pcm16,
-    extract_audio_primitives_from_pcm, synthesize_primitives_to_pcm, ExtractedAudioPrimitive,
+    compute_pcm_spectral_residual, compute_pcm_temporal_alignment, compute_segmented_pcm_residuals,
+    decode_wav_pcm16, encode_wav_pcm16, extract_audio_primitives_from_pcm,
+    extract_residual_audio_primitives_from_pcm, extract_window_acoustic_signature,
+    synthesize_primitives_to_pcm, ExtractedAudioPrimitive,
 };
 use change_detector::ChangeDetector;
 use preprocessing::{perceptual_hash, preprocess_image};
@@ -574,6 +576,112 @@ pub fn compute_audio_residual(wav_a_bytes: &[u8], wav_b_bytes: &[u8]) -> PyResul
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+#[pyfunction]
+pub fn compute_segmented_audio_residuals(
+    py: Python<'_>,
+    wav_a_bytes: &[u8],
+    wav_b_bytes: &[u8],
+    windows: Vec<(f32, f32)>,
+) -> PyResult<Vec<Py<PyDict>>> {
+    let (sr_a, samples_a) =
+        decode_wav_pcm16(wav_a_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let (_sr_b, samples_b) =
+        decode_wav_pcm16(wav_b_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let segments = compute_segmented_pcm_residuals(&samples_a, &samples_b, sr_a, &windows)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let d = PyDict::new(py);
+        d.set_item("start_s", seg.start_s)?;
+        d.set_item("end_s", seg.end_s)?;
+        d.set_item("acoustic_error", seg.acoustic_error)?;
+        d.set_item("envelope_error", seg.envelope_error)?;
+        out.push(d.unbind());
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (wav_a_bytes, wav_b_bytes, energy_threshold=0.03))]
+pub fn compute_audio_temporal_alignment(
+    py: Python<'_>,
+    wav_a_bytes: &[u8],
+    wav_b_bytes: &[u8],
+    energy_threshold: f32,
+) -> PyResult<Py<PyDict>> {
+    let (sr_a, samples_a) =
+        decode_wav_pcm16(wav_a_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let (_sr_b, samples_b) =
+        decode_wav_pcm16(wav_b_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let metrics = compute_pcm_temporal_alignment(&samples_a, &samples_b, sr_a, energy_threshold)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let d = PyDict::new(py);
+    d.set_item("temporal_error", metrics.temporal_error)?;
+    d.set_item("mean_iou", metrics.mean_iou)?;
+    d.set_item("mean_onset_error_s", metrics.mean_onset_error_s)?;
+    d.set_item("mean_offset_error_s", metrics.mean_offset_error_s)?;
+    d.set_item("envelope_error", metrics.envelope_error)?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+pub fn extract_audio_window_signature(
+    py: Python<'_>,
+    wav_bytes: &[u8],
+    start_s: f32,
+    end_s: f32,
+) -> PyResult<Py<PyDict>> {
+    let (sr, samples) =
+        decode_wav_pcm16(wav_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let sig = extract_window_acoustic_signature(&samples, sr, start_s, end_s)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let d = PyDict::new(py);
+    d.set_item("rms_mean", sig.rms_mean)?;
+    d.set_item("rms_peak", sig.rms_peak)?;
+    d.set_item("crest_factor", sig.crest_factor)?;
+    d.set_item("f0_hz", sig.f0_hz)?;
+    d.set_item("f1_hz", sig.f1_hz)?;
+    d.set_item("delta_log_f0", sig.delta_log_f0)?;
+    d.set_item("spectral_centroid_hz", sig.spectral_centroid_hz)?;
+    d.set_item("bandwidth_hz", sig.bandwidth_hz)?;
+    d.set_item("spectral_flatness", sig.spectral_flatness)?;
+    d.set_item("zcr", sig.zcr)?;
+    d.set_item("peak_to_mean_ratio", sig.peak_to_mean_ratio)?;
+    d.set_item("spectral_flux", sig.spectral_flux)?;
+    d.set_item("band_ratios", sig.band_ratios.to_vec())?;
+    d.set_item("attack_ratio", sig.attack_ratio)?;
+    d.set_item("release_ratio", sig.release_ratio)?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (orig_wav_bytes, synth_wav_bytes, residual_threshold=0.035, min_duration_s=0.025, max_events=16))]
+pub fn extract_residual_audio_primitives(
+    orig_wav_bytes: &[u8],
+    synth_wav_bytes: &[u8],
+    residual_threshold: f32,
+    min_duration_s: f32,
+    max_events: usize,
+) -> PyResult<Vec<PyExtractedAudioPrimitive>> {
+    let (sr_o, orig_samples) =
+        decode_wav_pcm16(orig_wav_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let (_sr_s, synth_samples) =
+        decode_wav_pcm16(synth_wav_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let prims = extract_residual_audio_primitives_from_pcm(
+        &orig_samples,
+        &synth_samples,
+        sr_o,
+        residual_threshold,
+        min_duration_s,
+        max_events,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(prims
+        .into_iter()
+        .map(PyExtractedAudioPrimitive::from)
+        .collect())
+}
+
 #[pyclass(name = "ExtractedSignalPrimitive", module = "hbllm_perception_rs")]
 #[derive(Clone)]
 pub struct PyExtractedSignalPrimitive {
@@ -1079,6 +1187,10 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(synthesize_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(compute_audio_residual, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_segmented_audio_residuals, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_audio_temporal_alignment, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_audio_window_signature, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_residual_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(extract_sensory_signals, m)?)?;
     m.add_function(wrap_pyfunction!(synthesize_sensory_signals, m)?)?;
     m.add_function(wrap_pyfunction!(compute_signal_residual, m)?)?;

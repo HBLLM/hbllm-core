@@ -207,6 +207,10 @@ def test_all_other_native_crates_abi() -> None:
             "extract_audio_primitives",
             "synthesize_audio_primitives",
             "compute_audio_residual",
+            "compute_segmented_audio_residuals",
+            "compute_audio_temporal_alignment",
+            "extract_audio_window_signature",
+            "extract_residual_audio_primitives",
             "ExtractedSignalPrimitive",
             "ExtractedFieldPrimitive",
             "ExtractedPointCluster",
@@ -238,6 +242,14 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.extract_audio_primitives(b"not_a_wav")
     with pytest.raises(ValueError):
         hbllm_perception_rs.compute_audio_residual(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_segmented_audio_residuals(b"bad", b"bad", [(0.0, 0.1)])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_audio_temporal_alignment(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_audio_window_signature(b"bad", 0.0, 0.1)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_residual_audio_primitives(b"bad", b"bad")
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_sensory_signals([], 100.0)
     with pytest.raises(ValueError):
