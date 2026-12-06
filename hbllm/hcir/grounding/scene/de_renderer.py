@@ -11,10 +11,11 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import time
 import uuid
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -22,15 +23,24 @@ from PIL import Image
 
 from hbllm.hcir.graph import HCIREdge
 from hbllm.hcir.grounding.contracts.scene import (
+    CoordinateFrameSpec,
+    FrameTransform2D,
     OcrTextRegion,
+    ShapeAlternative,
     ShapeNode,
     ShapeOp,
     ShapeStyle,
+    TopologyRelationSpec,
+    Transform2D,
+    VisualPrimitiveHypothesis,
+    VisualProvenance,
 )
 from hbllm.hcir.grounding.relations.topology import TopologicalInvariant, TopologyClassifier
+from hbllm.hcir.grounding.scene.evidence_store import VisualEvidenceBlobStore
 from hbllm.hcir.nodes import (
     EntityLifecycle,
     HCIREdgeType,
+    HypothesisNode,
     NodeLifecycle,
     PhysicalEntityNode,
     VisualObservationNode,
@@ -69,6 +79,10 @@ class DeRenderResult:
     primitives_count: int
     ocr_count: int
     background_hex: str
+    hypothesis_ids: list[str] = field(default_factory=list)
+    hypotheses: tuple[VisualPrimitiveHypothesis, ...] = ()
+    coordinate_frame: CoordinateFrameSpec | None = None
+    evidence_ref: str = ""
 
 
 def _rgba_to_hex(rgba: tuple[int, int, int, int]) -> str:
@@ -324,10 +338,10 @@ def _extract_primitives_python(
 def _extract_primitives(
     image_bytes: bytes,
     *,
-    color_tolerance: int,
-    min_area: int,
-    max_regions: int,
-    use_native: bool,
+    color_tolerance: int = 24,
+    min_area: int = 16,
+    max_regions: int = 128,
+    use_native: bool = True,
 ) -> list[RawPrimitive]:
     if use_native:
         try:
@@ -415,6 +429,306 @@ def _primitive_to_local_shape(prim: RawPrimitive, shape_id: str) -> ShapeNode:
     )
 
 
+def _build_shape_alternatives(prim: RawPrimitive, shape_id: str) -> tuple[ShapeAlternative, ...]:
+    """Generate ranked candidate geometric fits so primitive uncertainty stays explicit."""
+    color_hex = _rgba_to_hex(prim.rgba)
+    rect_shape = ShapeNode(
+        op=ShapeOp.RECT,
+        id=f"{shape_id}_alt_rect",
+        x=-prim.w * 0.5,
+        y=-prim.h * 0.5,
+        w=prim.w,
+        h=prim.h,
+        style=ShapeStyle(fill=color_hex, rgba=prim.rgba),
+    )
+    ell_shape = ShapeNode(
+        op=ShapeOp.ELLIPSE,
+        id=f"{shape_id}_alt_ellipse",
+        cx=0.0,
+        cy=0.0,
+        rx=prim.w * 0.5,
+        ry=prim.h * 0.5,
+        style=ShapeStyle(fill=color_hex, rgba=prim.rgba),
+    )
+    local_pts = tuple((px - prim.cx, py - prim.cy) for px, py in prim.points)
+    poly_shape = ShapeNode(
+        op=ShapeOp.POLYGON,
+        id=f"{shape_id}_alt_poly",
+        points=local_pts
+        or (
+            (-prim.w * 0.5, -prim.h * 0.5),
+            (prim.w * 0.5, -prim.h * 0.5),
+            (prim.w * 0.5, prim.h * 0.5),
+            (-prim.w * 0.5, prim.h * 0.5),
+        ),
+        style=ShapeStyle(fill=color_hex, rgba=prim.rgba),
+    )
+    err_rect = abs(1.0 - prim.fill_ratio)
+    err_ell = abs(0.7854 - prim.fill_ratio)
+    err_poly = 0.08 if len(prim.points) >= 3 else 0.25
+
+    candidates: dict[str, tuple[ShapeNode, float]] = {
+        "rect": (rect_shape, err_rect),
+        "ellipse": (ell_shape, err_ell),
+        "polygon": (poly_shape, err_poly),
+    }
+    ordered: list[ShapeAlternative] = []
+    primary_shape = _primitive_to_local_shape(prim, shape_id=shape_id)
+    primary_err = candidates.get(prim.kind, (primary_shape, 0.12))[1]
+    ordered.append(
+        ShapeAlternative(
+            kind=prim.kind,
+            shape=primary_shape,
+            confidence=prim.confidence,
+            fit_error=float(primary_err),
+        )
+    )
+    for kind, (alt_shape, err) in sorted(candidates.items(), key=lambda kv: kv[1][1]):
+        if kind == prim.kind:
+            continue
+        alt_conf = max(0.05, min(0.95, 1.0 - err * 1.4))
+        ordered.append(
+            ShapeAlternative(
+                kind=kind,
+                shape=alt_shape,
+                confidence=float(alt_conf),
+                fit_error=float(err),
+            )
+        )
+    return tuple(ordered)
+
+
+def build_formal_topology_edges(
+    shape_entries: Sequence[dict[str, Any]],
+    text_entries: Sequence[dict[str, Any]],
+    *,
+    img_w: int,
+    img_h: int,
+    evidence_ref: str,
+    provenance: Provenance,
+) -> list[TransactionOperation]:
+    """Build formal ``LOCATED_IN`` (distinct from ``PART_OF``), ``TOUCHING``, ``OVERLAPPING``, and ``CONNECTS`` edges."""
+    edge_ops: list[TransactionOperation] = []
+    non_line_shapes = [s for s in shape_entries if s["kind"] != "line"]
+    line_shapes = [s for s in shape_entries if s["kind"] == "line"]
+
+    # Shape-to-shape geometric containment -> LOCATED_IN (never conflated with semantic PART_OF).
+    for child in sorted(non_line_shapes, key=lambda s: s["area"]):
+        candidates = [
+            p
+            for p in sorted(non_line_shapes, key=lambda s: s["area"])
+            if p["id"] != child["id"] and p["area"] > child["area"]
+        ]
+        for parent in candidates:
+            inv, ratio = TopologyClassifier.classify_2d_boxes(child["bbox"], parent["bbox"])
+            if inv == TopologicalInvariant.CONTAINED:
+                local_off = [child["cx"] - parent["cx"], child["cy"] - parent["cy"]]
+                child_props = child.setdefault("props", {})
+                child_props["parent_entity_id"] = parent["id"]
+                child_props["local_offset"] = local_off
+                child["parent_id"] = parent["id"]
+                spec = TopologyRelationSpec(
+                    relation=HCIREdgeType.LOCATED_IN.value,
+                    source_id=child["id"],
+                    target_id=parent["id"],
+                    directionality="directed",
+                    symmetric=False,
+                    transitive=True,
+                    geometry_method="bbox_containment",
+                    intersection_ratio=float(ratio),
+                    tolerance_px=2.0,
+                    confidence=0.95,
+                    evidence_ref=evidence_ref,
+                )
+                edge_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_loc_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.LOCATED_IN,
+                            sources=[child["id"]],
+                            targets=[parent["id"]],
+                            properties={
+                                "local_offset": local_off,
+                                "containment_ratio": ratio,
+                                **spec.to_dict(),
+                            },
+                            provenance=provenance,
+                        ),
+                    )
+                )
+                break
+
+    # Pairwise spatial topology (TOUCHING / OVERLAPPING) with explicit symmetry & ratio metadata.
+    for i in range(len(non_line_shapes)):
+        for j in range(i + 1, len(non_line_shapes)):
+            a = non_line_shapes[i]
+            b = non_line_shapes[j]
+            inv, ratio = TopologyClassifier.classify_2d_boxes(a["bbox"], b["bbox"])
+            if inv == TopologicalInvariant.TOUCHING:
+                spec = TopologyRelationSpec(
+                    relation=HCIREdgeType.TOUCHING.value,
+                    source_id=a["id"],
+                    target_id=b["id"],
+                    directionality="undirected",
+                    symmetric=True,
+                    transitive=False,
+                    geometry_method="bbox_adjacency_tolerance",
+                    intersection_ratio=float(ratio),
+                    tolerance_px=2.0,
+                    confidence=0.92,
+                    evidence_ref=evidence_ref,
+                )
+                edge_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_touch_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.TOUCHING,
+                            sources=[a["id"]],
+                            targets=[b["id"]],
+                            properties=spec.to_dict(),
+                            provenance=provenance,
+                        ),
+                    )
+                )
+            elif inv == TopologicalInvariant.OVERLAPPING:
+                spec = TopologyRelationSpec(
+                    relation=HCIREdgeType.OVERLAPPING.value,
+                    source_id=a["id"],
+                    target_id=b["id"],
+                    directionality="undirected",
+                    symmetric=True,
+                    transitive=False,
+                    geometry_method="bbox_intersection",
+                    intersection_ratio=float(ratio),
+                    tolerance_px=2.0,
+                    confidence=0.95,
+                    evidence_ref=evidence_ref,
+                )
+                edge_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_ov_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.OVERLAPPING,
+                            sources=[a["id"]],
+                            targets=[b["id"]],
+                            properties=spec.to_dict(),
+                            provenance=provenance,
+                        ),
+                    )
+                )
+
+    # Bind OCR text spans to tightest containing shape
+    shapes_asc = sorted(non_line_shapes, key=lambda s: s["area"])
+    for t_entry in text_entries:
+        for s_entry in shapes_asc:
+            inv, ratio = TopologyClassifier.classify_2d_boxes(t_entry["bbox"], s_entry["bbox"])
+            if inv == TopologicalInvariant.CONTAINED:
+                local_off = [t_entry["cx"] - s_entry["cx"], t_entry["cy"] - s_entry["cy"]]
+                t_entry["props"]["parent_entity_id"] = s_entry["id"]
+                t_entry["props"]["local_offset"] = local_off
+                part_spec = TopologyRelationSpec(
+                    relation=HCIREdgeType.PART_OF.value,
+                    source_id=t_entry["id"],
+                    target_id=s_entry["id"],
+                    directionality="directed",
+                    symmetric=False,
+                    transitive=False,
+                    geometry_method="ocr_box_containment",
+                    intersection_ratio=float(ratio),
+                    tolerance_px=2.0,
+                    confidence=min(0.98, float(t_entry["confidence"])),
+                    evidence_ref=evidence_ref,
+                )
+                edge_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_txt_part_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.PART_OF,
+                            sources=[t_entry["id"]],
+                            targets=[s_entry["id"]],
+                            properties={
+                                "relation": "label_of",
+                                "local_offset": local_off,
+                                "containment_ratio": ratio,
+                                **part_spec.to_dict(),
+                            },
+                            provenance=provenance,
+                        ),
+                    )
+                )
+                loc_spec = TopologyRelationSpec(
+                    relation=HCIREdgeType.LOCATED_IN.value,
+                    source_id=t_entry["id"],
+                    target_id=s_entry["id"],
+                    directionality="directed",
+                    symmetric=False,
+                    transitive=True,
+                    geometry_method="bbox_containment",
+                    intersection_ratio=float(ratio),
+                    tolerance_px=2.0,
+                    confidence=0.95,
+                    evidence_ref=evidence_ref,
+                )
+                edge_ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_txt_loc_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.LOCATED_IN,
+                            sources=[t_entry["id"]],
+                            targets=[s_entry["id"]],
+                            properties={"containment_ratio": ratio, **loc_spec.to_dict()},
+                            provenance=provenance,
+                        ),
+                    )
+                )
+                break
+
+    # Detect connectors (lines bridging two distinct non-line shapes)
+    snap_tol = max(18.0, min(img_w, img_h) * 0.06)
+    for line_entry in line_shapes:
+        pts = line_entry["points"]
+        if len(pts) < 2 or len(non_line_shapes) < 2:
+            continue
+        p0, p1 = pts[0], pts[-1]
+        best_a = min(non_line_shapes, key=lambda s: _point_to_bbox_dist(p0, s["bbox"]))
+        best_b = min(non_line_shapes, key=lambda s: _point_to_bbox_dist(p1, s["bbox"]))
+        dist_a = _point_to_bbox_dist(p0, best_a["bbox"])
+        dist_b = _point_to_bbox_dist(p1, best_b["bbox"])
+        if best_a["id"] != best_b["id"] and dist_a <= snap_tol and dist_b <= snap_tol:
+            conn_spec = TopologyRelationSpec(
+                relation=HCIREdgeType.CONNECTS.value,
+                source_id=best_a["id"],
+                target_id=best_b["id"],
+                directionality="undirected",
+                symmetric=True,
+                transitive=False,
+                geometry_method="endpoint_proximity_bridge",
+                intersection_ratio=0.0,
+                tolerance_px=float(snap_tol),
+                confidence=0.90,
+                evidence_ref=evidence_ref,
+            )
+            edge_ops.append(
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge=HCIREdge(
+                        id=f"e_conn_{uuid.uuid4().hex[:10]}",
+                        edge_type=HCIREdgeType.CONNECTS,
+                        sources=[best_a["id"]],
+                        targets=[best_b["id"]],
+                        properties={"connector_id": line_entry["id"], **conn_spec.to_dict()},
+                        provenance=provenance,
+                    ),
+                )
+            )
+    return edge_ops
+
+
 def _point_to_bbox_dist(pt: tuple[float, float], bbox: tuple[float, float, float, float]) -> float:
     bx, by, bw, bh = bbox
     dx = max(bx - pt[0], 0.0, pt[0] - (bx + bw))
@@ -435,10 +749,14 @@ class ImageToSymbolicDeRenderer:
         color_tolerance: int = 24,
         min_area: int = 16,
         max_regions: int = 128,
+        commit_mode: str = "governed",
+        evidence_store: VisualEvidenceBlobStore | None = None,
         use_native: bool = True,
     ) -> DeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
+        if commit_mode not in ("governed", "hypothesis_only"):
+            raise ValueError(f"Unsupported commit_mode {commit_mode!r}")
 
         img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
         img_w, img_h = img.size
@@ -446,6 +764,29 @@ class ImageToSymbolicDeRenderer:
         bg_r, bg_g, bg_b = _estimate_background_rgb(arr)
         bg_hex = f"#{bg_r:02x}{bg_g:02x}{bg_b:02x}"
         image_hash = hashlib.sha256(image_bytes).hexdigest()
+        observed_at = time.time()
+
+        base_ref = (
+            evidence_store.put_image(tenant_id, image_bytes)
+            if evidence_store is not None
+            else f"visual_hash://{image_hash[:24]}"
+        )
+        frame_spec = CoordinateFrameSpec(
+            frame_id=f"image_px_{scene_id}_{image_hash[:8]}",
+            frame_type="image_px",
+            origin=(0.0, 0.0),
+            units="px",
+            dimensions=2,
+            parent_frame_id="world_2d",
+        )
+        frame_tf = FrameTransform2D(
+            from_frame_id=frame_spec.frame_id,
+            to_frame_id="world_2d",
+            transform=Transform2D(),
+            confidence=1.0,
+        )
+        extractor_id = "hbllm_perception_rs" if use_native else "python_visual_de_renderer"
+        extractor_ver = "0.2.0"
 
         primitives = _extract_primitives(
             image_bytes,
@@ -493,19 +834,64 @@ class ImageToSymbolicDeRenderer:
             image_hash=image_hash,
             caption=f"De-rendered scene {scene_id} ({len(primitives)} shapes, {len(normalized_ocr)} OCR spans)",
             regions=region_summaries,
-            raw_payload={"scene_id": scene_id, "image_size": [img_w, img_h], "bg_color": bg_hex},
+            raw_payload={
+                "scene_id": scene_id,
+                "image_size": [img_w, img_h],
+                "bg_color": bg_hex,
+                "coordinate_frame": frame_spec.to_dict(),
+                "extractor_id": extractor_id,
+                "extractor_version": extractor_ver,
+                "schema_version": 2,
+            },
+            properties={
+                "scene_id": scene_id,
+                "evidence_ref": base_ref,
+                "coordinate_frame_id": frame_spec.frame_id,
+                "schema_version": 2,
+            },
             sensor_source="visual_de_renderer",
         )
         ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=obs_node))
 
         shape_entries: list[dict[str, Any]] = []
+        hypothesis_ids: list[str] = []
+        hypotheses: list[VisualPrimitiveHypothesis] = []
         entity_ids: list[str] = []
 
         for idx, prim in enumerate(primitives):
             ent_id = f"ent_{scene_id}_shape_{idx}"
+            hyp_id = f"hyp_vis_{scene_id}_shape_{idx}"
             local_shape = _primitive_to_local_shape(prim, shape_id=f"shape_{idx}")
+            alts = _build_shape_alternatives(prim, shape_id=f"shape_{idx}")
             z_order = 2 if prim.kind == "line" else 1
             bbox = (prim.x, prim.y, prim.w, prim.h)
+            reg_ref = VisualEvidenceBlobStore.make_region_ref(base_ref, bbox)
+            vprov = VisualProvenance(
+                source_id=obs_id,
+                source_hash=image_hash,
+                extractor_id=extractor_id,
+                extractor_version=extractor_ver,
+                source_region=bbox,
+                coordinate_frame_id=frame_spec.frame_id,
+                confidence=prim.confidence,
+                derived_from=(obs_id,),
+                observed_at=observed_at,
+                schema_version=2,
+            )
+            prim_hyp = VisualPrimitiveHypothesis(
+                primitive_id=hyp_id,
+                primary_kind=prim.kind,
+                geometry=local_shape,
+                bounding_region=bbox,
+                confidence=prim.confidence,
+                source_evidence_ref=reg_ref,
+                coordinate_frame_id=frame_spec.frame_id,
+                alternatives=alts,
+                provenance=vprov,
+            )
+            hypotheses.append(prim_hyp)
+            hypothesis_ids.append(hyp_id)
+
             props: dict[str, Any] = {
                 "scene_id": scene_id,
                 "bbox": [prim.x, prim.y, prim.w, prim.h],
@@ -519,26 +905,71 @@ class ImageToSymbolicDeRenderer:
                 "bg_color": bg_hex,
                 "kind": prim.kind,
                 "points": [[px, py] for px, py in prim.points],
+                "coordinate_frame_id": frame_spec.frame_id,
+                "coordinate_frame": frame_spec.to_dict(),
+                "frame_transform": frame_tf.to_dict(),
+                "evidence_ref": reg_ref,
+                "visual_provenance": vprov.to_dict(),
+                "hypothesis_id": hyp_id,
             }
+
+            hyp_node = HypothesisNode(
+                id=hyp_id,
+                scope=scope,
+                provenance=prov,
+                lifecycle=NodeLifecycle.OBSERVED,
+                claim=f"Region {bbox} is {prim.kind} (conf={prim.confidence:.2f})",
+                confidence=prim.confidence,
+                properties={
+                    "scene_id": scene_id,
+                    "role": "visual_primitive_hypothesis",
+                    "target_entity_id": ent_id,
+                    "entity_type": f"visual_{prim.kind}",
+                    "name": f"{prim.kind}_{ent_id}",
+                    "primitive_hypothesis": prim_hyp.to_dict(),
+                    "visual_provenance": vprov.to_dict(),
+                    "entity_properties": props,
+                },
+            )
+            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=hyp_node))
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge=HCIREdge(
+                        id=f"e_hobs_{uuid.uuid4().hex[:10]}",
+                        edge_type=HCIREdgeType.DERIVED_FROM,
+                        sources=[hyp_id],
+                        targets=[obs_id],
+                        provenance=prov,
+                    ),
+                )
+            )
+
             shape_entries.append(
                 {
                     "id": ent_id,
+                    "hyp_id": hyp_id,
                     "prim": prim,
+                    "kind": prim.kind,
+                    "points": prim.points,
                     "bbox": bbox,
                     "cx": prim.cx,
                     "cy": prim.cy,
                     "area": prim.area,
+                    "confidence": prim.confidence,
                     "props": props,
                     "parent_id": None,
                 }
             )
-            entity_ids.append(ent_id)
+            if commit_mode == "governed":
+                entity_ids.append(ent_id)
 
-        # Text entries from OCR regions
+        # Text entries from OCR regions (keeping quad + engine provenance)
         text_entries: list[dict[str, Any]] = []
         text_entity_ids: list[str] = []
         for idx, ocr in enumerate(normalized_ocr):
             ent_id = f"ent_{scene_id}_text_{idx}"
+            hyp_id = f"hyp_vis_{scene_id}_text_{idx}"
             bx, by, bw, bh = ocr.bbox
             tcx = bx + bw * 0.5
             tcy = by + bh * 0.5
@@ -554,6 +985,35 @@ class ImageToSymbolicDeRenderer:
                 lang=ocr.lang,
                 style=ShapeStyle(fill=ocr.color or "#ffffff"),
             )
+            reg_ref = VisualEvidenceBlobStore.make_region_ref(base_ref, ocr.bbox)
+            vprov = VisualProvenance(
+                source_id=obs_id,
+                source_hash=ocr.source_hash or image_hash,
+                extractor_id=ocr.engine_id,
+                extractor_version=ocr.engine_version,
+                source_region=ocr.bbox,
+                coordinate_frame_id=frame_spec.frame_id,
+                confidence=ocr.confidence,
+                derived_from=(obs_id,),
+                observed_at=observed_at,
+                schema_version=2,
+            )
+            ocr_hyp = VisualPrimitiveHypothesis(
+                primitive_id=hyp_id,
+                primary_kind="text",
+                geometry=text_shape,
+                bounding_region=ocr.bbox,
+                confidence=ocr.confidence,
+                source_evidence_ref=reg_ref,
+                coordinate_frame_id=frame_spec.frame_id,
+                alternatives=(
+                    ShapeAlternative(kind="text", shape=text_shape, confidence=ocr.confidence),
+                ),
+                provenance=vprov,
+            )
+            hypotheses.append(ocr_hyp)
+            hypothesis_ids.append(hyp_id)
+
             props = {
                 "scene_id": scene_id,
                 "bbox": [bx, by, bw, bh],
@@ -565,221 +1025,153 @@ class ImageToSymbolicDeRenderer:
                 "bg_color": bg_hex,
                 "ocr": ocr.to_dict(),
                 "kind": "text",
+                "coordinate_frame_id": frame_spec.frame_id,
+                "coordinate_frame": frame_spec.to_dict(),
+                "frame_transform": frame_tf.to_dict(),
+                "evidence_ref": reg_ref,
+                "visual_provenance": vprov.to_dict(),
+                "hypothesis_id": hyp_id,
             }
+            if ocr.quad is not None:
+                props["quad"] = [[float(qx), float(qy)] for qx, qy in ocr.quad]
+
+            hyp_node = HypothesisNode(
+                id=hyp_id,
+                scope=scope,
+                provenance=prov,
+                lifecycle=NodeLifecycle.OBSERVED,
+                claim=f"OCR span {ocr.bbox} reads {ocr.text!r} via {ocr.engine_id}",
+                confidence=ocr.confidence,
+                properties={
+                    "scene_id": scene_id,
+                    "role": "visual_text_hypothesis",
+                    "target_entity_id": ent_id,
+                    "entity_type": "visual_text",
+                    "name": ocr.text,
+                    "primitive_hypothesis": ocr_hyp.to_dict(),
+                    "visual_provenance": vprov.to_dict(),
+                    "entity_properties": props,
+                },
+            )
+            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=hyp_node))
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge=HCIREdge(
+                        id=f"e_htobs_{uuid.uuid4().hex[:10]}",
+                        edge_type=HCIREdgeType.DERIVED_FROM,
+                        sources=[hyp_id],
+                        targets=[obs_id],
+                        provenance=prov,
+                    ),
+                )
+            )
+
             text_entries.append(
                 {
                     "id": ent_id,
+                    "hyp_id": hyp_id,
                     "ocr": ocr,
                     "bbox": (bx, by, bw, bh),
                     "cx": tcx,
                     "cy": tcy,
+                    "confidence": ocr.confidence,
                     "props": props,
                 }
             )
-            text_entity_ids.append(ent_id)
+            if commit_mode == "governed":
+                text_entity_ids.append(ent_id)
 
-        edge_ops: list[TransactionOperation] = []
+        if commit_mode == "governed":
+            edge_ops = build_formal_topology_edges(
+                shape_entries,
+                text_entries,
+                img_w=img_w,
+                img_h=img_h,
+                evidence_ref=base_ref,
+                provenance=prov,
+            )
 
-        # Shape-to-shape containment & adjacency & connector edges
-        non_line_shapes = [s for s in shape_entries if s["prim"].kind != "line"]
-        line_shapes = [s for s in shape_entries if s["prim"].kind == "line"]
-
-        for child in sorted(non_line_shapes, key=lambda s: s["area"]):
-            candidates = [
-                p
-                for p in sorted(non_line_shapes, key=lambda s: s["area"])
-                if p["id"] != child["id"] and p["area"] > child["area"]
-            ]
-            for parent in candidates:
-                inv, ratio = TopologyClassifier.classify_2d_boxes(child["bbox"], parent["bbox"])
-                if inv == TopologicalInvariant.CONTAINED:
-                    local_off = [child["cx"] - parent["cx"], child["cy"] - parent["cy"]]
-                    child["props"]["parent_entity_id"] = parent["id"]
-                    child["props"]["local_offset"] = local_off
-                    child["parent_id"] = parent["id"]
-                    edge_ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_part_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.PART_OF,
-                                sources=[child["id"]],
-                                targets=[parent["id"]],
-                                properties={"local_offset": local_off, "containment_ratio": ratio},
-                                provenance=prov,
-                            ),
-                        )
-                    )
-                    edge_ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_loc_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.LOCATED_IN,
-                                sources=[child["id"]],
-                                targets=[parent["id"]],
-                                properties={"containment_ratio": ratio},
-                                provenance=prov,
-                            ),
-                        )
-                    )
-                    break
-
-        # Pairwise spatial topology between root shapes (touching / overlapping)
-        for i in range(len(non_line_shapes)):
-            for j in range(i + 1, len(non_line_shapes)):
-                a = non_line_shapes[i]
-                b = non_line_shapes[j]
-                inv, _ = TopologyClassifier.classify_2d_boxes(a["bbox"], b["bbox"])
-                if inv == TopologicalInvariant.TOUCHING:
-                    edge_ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_touch_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.TOUCHING,
-                                sources=[a["id"]],
-                                targets=[b["id"]],
-                                provenance=prov,
-                            ),
-                        )
-                    )
-                elif inv == TopologicalInvariant.OVERLAPPING:
-                    edge_ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_ov_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.OVERLAPPING,
-                                sources=[a["id"]],
-                                targets=[b["id"]],
-                                provenance=prov,
-                            ),
-                        )
-                    )
-
-        # Bind OCR text spans to tightest containing shape
-        shapes_asc = sorted(non_line_shapes, key=lambda s: s["area"])
-        for t_entry in text_entries:
-            for s_entry in shapes_asc:
-                inv, ratio = TopologyClassifier.classify_2d_boxes(t_entry["bbox"], s_entry["bbox"])
-                if inv == TopologicalInvariant.CONTAINED:
-                    local_off = [t_entry["cx"] - s_entry["cx"], t_entry["cy"] - s_entry["cy"]]
-                    t_entry["props"]["parent_entity_id"] = s_entry["id"]
-                    t_entry["props"]["local_offset"] = local_off
-                    edge_ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_txt_part_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.PART_OF,
-                                sources=[t_entry["id"]],
-                                targets=[s_entry["id"]],
-                                properties={
-                                    "relation": "label_of",
-                                    "local_offset": local_off,
-                                    "containment_ratio": ratio,
-                                },
-                                provenance=prov,
-                            ),
-                        )
-                    )
-                    edge_ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_txt_loc_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.LOCATED_IN,
-                                sources=[t_entry["id"]],
-                                targets=[s_entry["id"]],
-                                properties={"containment_ratio": ratio},
-                                provenance=prov,
-                            ),
-                        )
-                    )
-                    break
-
-        # Detect connectors (lines bridging two distinct non-line shapes)
-        snap_tol = max(18.0, min(img_w, img_h) * 0.06)
-        for line_entry in line_shapes:
-            pts = line_entry["prim"].points
-            if len(pts) < 2 or len(non_line_shapes) < 2:
-                continue
-            p0, p1 = pts[0], pts[-1]
-            best_a = min(non_line_shapes, key=lambda s: _point_to_bbox_dist(p0, s["bbox"]))
-            best_b = min(non_line_shapes, key=lambda s: _point_to_bbox_dist(p1, s["bbox"]))
-            dist_a = _point_to_bbox_dist(p0, best_a["bbox"])
-            dist_b = _point_to_bbox_dist(p1, best_b["bbox"])
-            if best_a["id"] != best_b["id"] and dist_a <= snap_tol and dist_b <= snap_tol:
-                edge_ops.append(
+            for s_entry in shape_entries:
+                ent = PhysicalEntityNode(
+                    id=s_entry["id"],
+                    scope=scope,
+                    provenance=prov,
+                    lifecycle=NodeLifecycle.VALIDATED,
+                    entity_lifecycle=EntityLifecycle.TRACKED,
+                    entity_type=f"visual_{s_entry['prim'].kind}",
+                    name=f"{s_entry['prim'].kind}_{s_entry['id']}",
+                    properties=s_entry["props"],
+                    confidence=s_entry["prim"].confidence,
+                )
+                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ent))
+                ops.append(
                     TransactionOperation(
                         op=TransactionOp.ADD_EDGE,
                         edge=HCIREdge(
-                            id=f"e_conn_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.CONNECTS,
-                            sources=[best_a["id"]],
-                            targets=[best_b["id"]],
-                            properties={"connector_id": line_entry["id"]},
+                            id=f"e_id_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.IDENTIFIES,
+                            sources=[obs_id],
+                            targets=[s_entry["id"]],
+                            properties={"evidence_ref": s_entry["props"]["evidence_ref"]},
+                            provenance=prov,
+                        ),
+                    )
+                )
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_edev_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.DERIVED_FROM,
+                            sources=[s_entry["id"]],
+                            targets=[s_entry["hyp_id"]],
                             provenance=prov,
                         ),
                     )
                 )
 
-        # Emit PhysicalEntityNode upserts & IDENTIFIES edges
-        for s_entry in shape_entries:
-            ent = PhysicalEntityNode(
-                id=s_entry["id"],
-                scope=scope,
-                provenance=prov,
-                lifecycle=NodeLifecycle.OBSERVED,
-                entity_lifecycle=EntityLifecycle.TRACKED,
-                entity_type=f"visual_{s_entry['prim'].kind}",
-                name=f"{s_entry['prim'].kind}_{s_entry['id']}",
-                properties=s_entry["props"],
-                confidence=s_entry["prim"].confidence,
-            )
-            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ent))
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.ADD_EDGE,
-                    edge=HCIREdge(
-                        id=f"e_id_{uuid.uuid4().hex[:10]}",
-                        edge_type=HCIREdgeType.IDENTIFIES,
-                        sources=[obs_id],
-                        targets=[s_entry["id"]],
-                        provenance=prov,
-                    ),
+            for t_entry in text_entries:
+                ocr_item: OcrTextRegion = t_entry["ocr"]
+                ent = PhysicalEntityNode(
+                    id=t_entry["id"],
+                    scope=scope,
+                    provenance=prov,
+                    lifecycle=NodeLifecycle.VALIDATED,
+                    entity_lifecycle=EntityLifecycle.TRACKED,
+                    entity_type="visual_text",
+                    name=ocr_item.text,
+                    properties=t_entry["props"],
+                    confidence=ocr_item.confidence,
                 )
-            )
-
-        for t_entry in text_entries:
-            ocr_item: OcrTextRegion = t_entry["ocr"]
-            ent = PhysicalEntityNode(
-                id=t_entry["id"],
-                scope=scope,
-                provenance=prov,
-                lifecycle=NodeLifecycle.OBSERVED,
-                entity_lifecycle=EntityLifecycle.TRACKED,
-                entity_type="visual_text",
-                name=ocr_item.text,
-                properties=t_entry["props"],
-                confidence=ocr_item.confidence,
-            )
-            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ent))
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.ADD_EDGE,
-                    edge=HCIREdge(
-                        id=f"e_id_{uuid.uuid4().hex[:10]}",
-                        edge_type=HCIREdgeType.IDENTIFIES,
-                        sources=[obs_id],
-                        targets=[t_entry["id"]],
-                        provenance=prov,
-                    ),
+                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ent))
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_id_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.IDENTIFIES,
+                            sources=[obs_id],
+                            targets=[t_entry["id"]],
+                            properties={"evidence_ref": t_entry["props"]["evidence_ref"]},
+                            provenance=prov,
+                        ),
+                    )
                 )
-            )
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_tedev_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.DERIVED_FROM,
+                            sources=[t_entry["id"]],
+                            targets=[t_entry["hyp_id"]],
+                            provenance=prov,
+                        ),
+                    )
+                )
 
-        ops.extend(edge_ops)
+            ops.extend(edge_ops)
 
         return DeRenderResult(
             observation_node_id=obs_id,
@@ -790,6 +1182,10 @@ class ImageToSymbolicDeRenderer:
             primitives_count=len(primitives),
             ocr_count=len(normalized_ocr),
             background_hex=bg_hex,
+            hypothesis_ids=hypothesis_ids,
+            hypotheses=tuple(hypotheses),
+            coordinate_frame=frame_spec,
+            evidence_ref=base_ref,
         )
 
     def commit_to_workspace(
@@ -803,6 +1199,8 @@ class ImageToSymbolicDeRenderer:
         color_tolerance: int = 24,
         min_area: int = 16,
         max_regions: int = 128,
+        commit_mode: str = "governed",
+        evidence_store: VisualEvidenceBlobStore | None = None,
         use_native: bool = True,
     ) -> DeRenderResult:
         """De-render an image and commit resulting nodes/edges transactionally."""
@@ -814,6 +1212,8 @@ class ImageToSymbolicDeRenderer:
             color_tolerance=color_tolerance,
             min_area=min_area,
             max_regions=max_regions,
+            commit_mode=commit_mode,
+            evidence_store=evidence_store,
             use_native=use_native,
         )
         workspace.commit_operations(

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -60,6 +62,37 @@ class ScenePatchOpType(StrEnum):
     TRANSFORM = "transform"
     REMOVE = "remove"
     CAMERA = "camera"
+
+
+class CanvasEventOrigin(StrEnum):
+    """Authoritative origin tag distinguishing user edits from system projections."""
+
+    USER_INPUT = "user_input"
+    HCIR_PROJECTION = "hcir_projection"
+    SYSTEM_REPLAY = "system_replay"
+
+
+def _canonicalize_json_value(value: Any) -> Any:
+    """Canonicalize strings (Unicode NFC), floats (4dp, no -0.0), and dict key order."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or abs(value) < 1e-9:
+            return 0.0
+        q = round(float(value), 4)
+        return 0.0 if abs(q) < 1e-9 else q
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, Mapping):
+        return {
+            unicodedata.normalize("NFC", str(k)): _canonicalize_json_value(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_json_value(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -363,10 +396,9 @@ class ShapeNode:
         )
 
     def content_hash(self) -> str:
-        """Compute deterministic content hash for scene diffing."""
-        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        """Compute deterministic canonicalized content hash for scene diffing."""
+        payload = {"schema_version": 2, **_canonicalize_json_value(self.to_dict())}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return _blake3_or_sha256(canonical)
 
 
@@ -379,7 +411,11 @@ class OcrTextRegion:
     confidence: float = 1.0
     lang: str = "en"
     polygon: tuple[tuple[float, float], ...] = ()
+    quad: tuple[tuple[float, float], ...] | None = None
     color: str | None = None
+    engine_id: str = "external_ocr"
+    engine_version: str = "1.0"
+    source_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -387,11 +423,17 @@ class OcrTextRegion:
             "bbox": [float(v) for v in self.bbox],
             "confidence": float(self.confidence),
             "lang": self.lang,
+            "engine_id": self.engine_id,
+            "engine_version": self.engine_version,
         }
         if self.polygon:
             out["polygon"] = [[float(px), float(py)] for px, py in self.polygon]
+        if self.quad is not None:
+            out["quad"] = [[float(qx), float(qy)] for qx, qy in self.quad]
         if self.color is not None:
             out["color"] = self.color
+        if self.source_hash:
+            out["source_hash"] = self.source_hash
         return out
 
     @classmethod
@@ -405,13 +447,23 @@ class OcrTextRegion:
         )
         raw_poly = data.get("polygon") or ()
         polygon = tuple((float(p[0]), float(p[1])) for p in raw_poly if len(p) >= 2)
+        raw_quad = data.get("quad")
+        quad = (
+            tuple((float(q[0]), float(q[1])) for q in raw_quad if len(q) >= 2)
+            if isinstance(raw_quad, (list, tuple))
+            else None
+        )
         return cls(
             text=str(data.get("text", "")),
             bbox=bbox,
             confidence=float(data.get("confidence", 1.0)),
             lang=str(data.get("lang", "en")),
             polygon=polygon,
+            quad=quad,
             color=str(data["color"]) if data.get("color") is not None else None,
+            engine_id=str(data.get("engine_id", "external_ocr")),
+            engine_version=str(data.get("engine_version", "1.0")),
+            source_hash=str(data.get("source_hash", "")),
         )
 
 
@@ -548,7 +600,7 @@ class ScenePatchOp:
 
 @dataclass(frozen=True)
 class ScenePatch:
-    """Tenant-scoped canvas delta frame transmitted over WebSocket or kernel bus."""
+    """Tenant-scoped canvas delta frame with revision consistency & origin metadata."""
 
     tenant_id: str
     scene_id: str
@@ -558,6 +610,24 @@ class ScenePatch:
     sim_branch: str = "main"
     timestamp: float = field(default_factory=time.time)
     type: str = "canvas.patch"
+    base_revision: int = 0
+    target_revision: int = 0
+    patch_id: str = ""
+    schema_version: int = 2
+    event_origin: CanvasEventOrigin = CanvasEventOrigin.HCIR_PROJECTION
+    correlation_id: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.event_origin, str) and not isinstance(
+            self.event_origin, CanvasEventOrigin
+        ):
+            object.__setattr__(self, "event_origin", CanvasEventOrigin(self.event_origin))
+        if not self.patch_id:
+            object.__setattr__(
+                self,
+                "patch_id",
+                f"patch_{self.scene_id}_{self.target_revision or self.seq}",
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -565,6 +635,12 @@ class ScenePatch:
             "tenant_id": self.tenant_id,
             "scene_id": self.scene_id,
             "seq": int(self.seq),
+            "base_revision": int(self.base_revision),
+            "target_revision": int(self.target_revision),
+            "patch_id": self.patch_id,
+            "schema_version": int(self.schema_version),
+            "event_origin": self.event_origin.value,
+            "correlation_id": self.correlation_id,
             "sim_branch": self.sim_branch,
             "timestamp": float(self.timestamp),
             "viewport": self.viewport.to_dict(),
@@ -585,15 +661,24 @@ class ScenePatch:
         ops = tuple(
             op if isinstance(op, ScenePatchOp) else ScenePatchOp.from_dict(op) for op in raw_ops
         )
+        seq = int(data.get("seq", 0))
         return cls(
             tenant_id=str(data.get("tenant_id", "default")),
             scene_id=str(data.get("scene_id", "default")),
-            seq=int(data.get("seq", 0)),
+            seq=seq,
             ops=ops,
             viewport=viewport,
             sim_branch=str(data.get("sim_branch", "main")),
             timestamp=float(data.get("timestamp", time.time())),
             type=str(data.get("type", "canvas.patch")),
+            base_revision=int(data.get("base_revision", 0)),
+            target_revision=int(data.get("target_revision", seq)),
+            patch_id=str(data.get("patch_id", "")),
+            schema_version=int(data.get("schema_version", 2)),
+            event_origin=CanvasEventOrigin(
+                str(data.get("event_origin", CanvasEventOrigin.HCIR_PROJECTION.value))
+            ),
+            correlation_id=str(data.get("correlation_id", "")),
         )
 
 
@@ -607,9 +692,18 @@ class CanvasInputEvent:
     hit_entity_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    event_origin: CanvasEventOrigin = CanvasEventOrigin.USER_INPUT
+    correlation_id: str = ""
+    base_revision: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.event_origin, str) and not isinstance(
+            self.event_origin, CanvasEventOrigin
+        ):
+            object.__setattr__(self, "event_origin", CanvasEventOrigin(self.event_origin))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "type": "canvas.input",
             "scene_id": self.scene_id,
             "event": self.event,
@@ -617,13 +711,19 @@ class CanvasInputEvent:
             "hit_entity_id": self.hit_entity_id,
             "payload": dict(self.payload),
             "timestamp": float(self.timestamp),
+            "event_origin": self.event_origin.value,
+            "correlation_id": self.correlation_id,
         }
+        if self.base_revision is not None:
+            out["base_revision"] = int(self.base_revision)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CanvasInputEvent:
         raw_pos = data.get("world_pos") or (0.0, 0.0)
         pos = (float(raw_pos[0]), float(raw_pos[1]))
         hit = data.get("hit_entity_id")
+        base_rev = data.get("base_revision")
         return cls(
             scene_id=str(data.get("scene_id", "default")),
             event=str(data.get("event", "pointer_down")),
@@ -631,6 +731,11 @@ class CanvasInputEvent:
             hit_entity_id=str(hit) if hit is not None else None,
             payload=dict(data.get("payload") or {}),
             timestamp=float(data.get("timestamp", time.time())),
+            event_origin=CanvasEventOrigin(
+                str(data.get("event_origin", CanvasEventOrigin.USER_INPUT.value))
+            ),
+            correlation_id=str(data.get("correlation_id", "")),
+            base_revision=int(base_rev) if base_rev is not None else None,
         )
 
     def to_observation_envelope(
@@ -660,7 +765,420 @@ class CanvasInputEvent:
                 "world_pos": [float(self.world_pos[0]), float(self.world_pos[1])],
                 "hit_entity_id": self.hit_entity_id,
                 "payload": dict(self.payload),
+                "event_origin": self.event_origin.value,
+                "correlation_id": self.correlation_id,
+                "base_revision": self.base_revision,
             },
             wall_timestamp=self.timestamp if self.timestamp > 0 else time.time(),
             reference_frame=frame,
+        )
+
+
+@dataclass(frozen=True)
+class CoordinateFrameSpec:
+    """First-class HCIR coordinate frame separating coordinates from entity identity."""
+
+    frame_id: str
+    frame_type: str = "image_px"
+    origin: tuple[float, float] = (0.0, 0.0)
+    units: str = "px"
+    dimensions: int = 2
+    parent_frame_id: str | None = None
+    schema_version: int = 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frame_id": self.frame_id,
+            "frame_type": self.frame_type,
+            "origin": [float(self.origin[0]), float(self.origin[1])],
+            "units": self.units,
+            "dimensions": int(self.dimensions),
+            "parent_frame_id": self.parent_frame_id,
+            "schema_version": int(self.schema_version),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CoordinateFrameSpec:
+        raw_orig = data.get("origin") or (0.0, 0.0)
+        return cls(
+            frame_id=str(data.get("frame_id", "image_px_default")),
+            frame_type=str(data.get("frame_type", "image_px")),
+            origin=(float(raw_orig[0]), float(raw_orig[1])),
+            units=str(data.get("units", "px")),
+            dimensions=int(data.get("dimensions", 2)),
+            parent_frame_id=(
+                str(data["parent_frame_id"]) if data.get("parent_frame_id") is not None else None
+            ),
+            schema_version=int(data.get("schema_version", 2)),
+        )
+
+
+@dataclass(frozen=True)
+class FrameTransform2D:
+    """Explicit affine mapping between two coordinate frames without altering entity identity."""
+
+    from_frame_id: str
+    to_frame_id: str
+    transform: Transform2D
+    confidence: float = 1.0
+
+    def apply_point(self, pt: tuple[float, float]) -> tuple[float, float]:
+        x = float(pt[0]) * float(self.transform.sx)
+        y = float(pt[1]) * float(self.transform.sy)
+        rot = float(self.transform.rot)
+        if abs(rot) > 1e-9:
+            cr, sr = math.cos(rot), math.sin(rot)
+            rx = x * cr - y * sr
+            ry = x * sr + y * cr
+            return (rx + float(self.transform.tx), ry + float(self.transform.ty))
+        return (x + float(self.transform.tx), y + float(self.transform.ty))
+
+    def apply_pose(
+        self, pose: tuple[float, float, float, float, float]
+    ) -> tuple[float, float, float, float, float]:
+        nx, ny = self.apply_point((pose[0], pose[1]))
+        return (
+            nx,
+            ny,
+            float(pose[2]) + float(self.transform.rot),
+            float(pose[3]) * float(self.transform.sx),
+            float(pose[4]) * float(self.transform.sy),
+        )
+
+    def inverse(self) -> FrameTransform2D:
+        sx = float(self.transform.sx) if abs(self.transform.sx) > 1e-9 else 1.0
+        sy = float(self.transform.sy) if abs(self.transform.sy) > 1e-9 else 1.0
+        rot = -float(self.transform.rot)
+        inv_sx, inv_sy = 1.0 / sx, 1.0 / sy
+        tx, ty = float(self.transform.tx), float(self.transform.ty)
+        cr, sr = math.cos(rot), math.sin(rot)
+        ntx = -((tx * cr - ty * sr) * inv_sx)
+        nty = -((tx * sr + ty * cr) * inv_sy)
+        return FrameTransform2D(
+            from_frame_id=self.to_frame_id,
+            to_frame_id=self.from_frame_id,
+            transform=Transform2D(tx=ntx, ty=nty, rot=rot, sx=inv_sx, sy=inv_sy),
+            confidence=self.confidence,
+        )
+
+    def compose(self, next_tf: FrameTransform2D) -> FrameTransform2D:
+        new_origin = next_tf.apply_point((float(self.transform.tx), float(self.transform.ty)))
+        return FrameTransform2D(
+            from_frame_id=self.from_frame_id,
+            to_frame_id=next_tf.to_frame_id,
+            transform=Transform2D(
+                tx=new_origin[0],
+                ty=new_origin[1],
+                rot=float(self.transform.rot) + float(next_tf.transform.rot),
+                sx=float(self.transform.sx) * float(next_tf.transform.sx),
+                sy=float(self.transform.sy) * float(next_tf.transform.sy),
+            ),
+            confidence=min(float(self.confidence), float(next_tf.confidence)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "from_frame_id": self.from_frame_id,
+            "to_frame_id": self.to_frame_id,
+            "transform": self.transform.to_dict(),
+            "confidence": float(self.confidence),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrameTransform2D:
+        tf_raw = data.get("transform")
+        tf = tf_raw if isinstance(tf_raw, Transform2D) else Transform2D.from_dict(tf_raw or {})
+        return cls(
+            from_frame_id=str(data.get("from_frame_id", "")),
+            to_frame_id=str(data.get("to_frame_id", "")),
+            transform=tf,
+            confidence=float(data.get("confidence", 1.0)),
+        )
+
+
+@dataclass(frozen=True)
+class VisualProvenance:
+    """Standardized 10-field provenance record surviving transforms and projections."""
+
+    source_id: str
+    source_hash: str
+    extractor_id: str
+    extractor_version: str
+    source_region: tuple[float, float, float, float]
+    coordinate_frame_id: str
+    confidence: float
+    derived_from: tuple[str, ...] = ()
+    observed_at: float = field(default_factory=time.time)
+    schema_version: int = 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_id": self.source_id,
+            "source_hash": self.source_hash,
+            "extractor_id": self.extractor_id,
+            "extractor_version": self.extractor_version,
+            "source_region": [float(v) for v in self.source_region],
+            "coordinate_frame_id": self.coordinate_frame_id,
+            "confidence": float(self.confidence),
+            "derived_from": list(self.derived_from),
+            "observed_at": float(self.observed_at),
+            "schema_version": int(self.schema_version),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VisualProvenance:
+        reg = data.get("source_region") or (0.0, 0.0, 0.0, 0.0)
+        return cls(
+            source_id=str(data.get("source_id", "")),
+            source_hash=str(data.get("source_hash", "")),
+            extractor_id=str(data.get("extractor_id", "")),
+            extractor_version=str(data.get("extractor_version", "1.0")),
+            source_region=(float(reg[0]), float(reg[1]), float(reg[2]), float(reg[3])),
+            coordinate_frame_id=str(data.get("coordinate_frame_id", "")),
+            confidence=float(data.get("confidence", 1.0)),
+            derived_from=tuple(str(x) for x in (data.get("derived_from") or ())),
+            observed_at=float(data.get("observed_at", 0.0)),
+            schema_version=int(data.get("schema_version", 2)),
+        )
+
+
+@dataclass(frozen=True)
+class ShapeAlternative:
+    """Candidate geometric interpretation with calibrated confidence and fit error."""
+
+    kind: str
+    shape: ShapeNode
+    confidence: float
+    fit_error: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "shape": self.shape.to_dict(),
+            "confidence": float(self.confidence),
+            "fit_error": float(self.fit_error),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ShapeAlternative:
+        s_raw = data["shape"]
+        shape = s_raw if isinstance(s_raw, ShapeNode) else ShapeNode.from_dict(s_raw)
+        return cls(
+            kind=str(data.get("kind", "")),
+            shape=shape,
+            confidence=float(data.get("confidence", 0.5)),
+            fit_error=float(data.get("fit_error", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class VisualPrimitiveHypothesis:
+    """Uncertain Stage-2 visual hypothesis preserving alternative geometric fits."""
+
+    primitive_id: str
+    primary_kind: str
+    geometry: ShapeNode
+    bounding_region: tuple[float, float, float, float]
+    confidence: float
+    source_evidence_ref: str
+    coordinate_frame_id: str
+    alternatives: tuple[ShapeAlternative, ...] = ()
+    provenance: VisualProvenance | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "primitive_id": self.primitive_id,
+            "primary_kind": self.primary_kind,
+            "geometry": self.geometry.to_dict(),
+            "bounding_region": [float(v) for v in self.bounding_region],
+            "confidence": float(self.confidence),
+            "source_evidence_ref": self.source_evidence_ref,
+            "coordinate_frame_id": self.coordinate_frame_id,
+            "alternatives": [a.to_dict() for a in self.alternatives],
+        }
+        if self.provenance is not None:
+            out["provenance"] = self.provenance.to_dict()
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VisualPrimitiveHypothesis:
+        g_raw = data["geometry"]
+        geom = g_raw if isinstance(g_raw, ShapeNode) else ShapeNode.from_dict(g_raw)
+        reg = data.get("bounding_region") or (0.0, 0.0, 0.0, 0.0)
+        alts = tuple(
+            a if isinstance(a, ShapeAlternative) else ShapeAlternative.from_dict(a)
+            for a in (data.get("alternatives") or ())
+        )
+        p_raw = data.get("provenance")
+        prov = (
+            p_raw
+            if isinstance(p_raw, VisualProvenance)
+            else (VisualProvenance.from_dict(p_raw) if isinstance(p_raw, Mapping) else None)
+        )
+        return cls(
+            primitive_id=str(data.get("primitive_id", "")),
+            primary_kind=str(data.get("primary_kind", "")),
+            geometry=geom,
+            bounding_region=(float(reg[0]), float(reg[1]), float(reg[2]), float(reg[3])),
+            confidence=float(data.get("confidence", 0.5)),
+            source_evidence_ref=str(data.get("source_evidence_ref", "")),
+            coordinate_frame_id=str(data.get("coordinate_frame_id", "")),
+            alternatives=alts,
+            provenance=prov,
+        )
+
+
+@dataclass(frozen=True)
+class TopologyRelationSpec:
+    """Formal relationship metadata specifying directionality, symmetry, and geometry."""
+
+    relation: str
+    source_id: str
+    target_id: str
+    directionality: str = "directed"
+    symmetric: bool = False
+    transitive: bool = False
+    geometry_method: str = "bbox_containment"
+    intersection_ratio: float = 0.0
+    tolerance_px: float = 2.0
+    confidence: float = 1.0
+    evidence_ref: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "relation": self.relation,
+            "source_id": self.source_id,
+            "target_id": self.target_id,
+            "directionality": self.directionality,
+            "symmetric": bool(self.symmetric),
+            "transitive": bool(self.transitive),
+            "geometry_method": self.geometry_method,
+            "intersection_ratio": float(self.intersection_ratio),
+            "tolerance_px": float(self.tolerance_px),
+            "confidence": float(self.confidence),
+            "evidence_ref": self.evidence_ref,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TopologyRelationSpec:
+        return cls(
+            relation=str(data.get("relation", "")),
+            source_id=str(data.get("source_id", "")),
+            target_id=str(data.get("target_id", "")),
+            directionality=str(data.get("directionality", "directed")),
+            symmetric=bool(data.get("symmetric", False)),
+            transitive=bool(data.get("transitive", False)),
+            geometry_method=str(data.get("geometry_method", "bbox_containment")),
+            intersection_ratio=float(data.get("intersection_ratio", 0.0)),
+            tolerance_px=float(data.get("tolerance_px", 2.0)),
+            confidence=float(data.get("confidence", 1.0)),
+            evidence_ref=str(data.get("evidence_ref", "")),
+        )
+
+
+@dataclass(frozen=True)
+class GroundTruthVisualEntity:
+    """Independent ground-truth entity for evaluating visual grounding accuracy."""
+
+    entity_id: str
+    kind: str
+    bbox: tuple[float, float, float, float]
+    semantic_label: str | None = None
+    text: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "kind": self.kind,
+            "bbox": [float(v) for v in self.bbox],
+            "semantic_label": self.semantic_label,
+            "text": self.text,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GroundTruthVisualEntity:
+        raw_b = data.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+        return cls(
+            entity_id=str(data.get("entity_id", "")),
+            kind=str(data.get("kind", "")),
+            bbox=(float(raw_b[0]), float(raw_b[1]), float(raw_b[2]), float(raw_b[3])),
+            semantic_label=(
+                str(data["semantic_label"]) if data.get("semantic_label") is not None else None
+            ),
+            text=str(data["text"]) if data.get("text") is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class GroundTruthVisualRelation:
+    """Independent ground-truth typed relation between two GT entities."""
+
+    relation: str
+    source_id: str
+    target_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "relation": self.relation,
+            "source_id": self.source_id,
+            "target_id": self.target_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GroundTruthVisualRelation:
+        return cls(
+            relation=str(data.get("relation", "")),
+            source_id=str(data.get("source_id", "")),
+            target_id=str(data.get("target_id", "")),
+        )
+
+
+@dataclass(frozen=True)
+class VisualVerificationMetrics:
+    """Four-channel visual verification separating pixel, geometry, topology, and semantic error."""
+
+    pixel_error: float
+    geometry_error: float
+    topology_error: float
+    semantic_error: float | None
+    primitive_f1: float | None = None
+    mean_bbox_iou: float = 0.0
+    topology_f1: float | None = None
+    graph_edit_distance: int | None = None
+    image_size: tuple[int, int] = (0, 0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pixel_error": float(self.pixel_error),
+            "geometry_error": float(self.geometry_error),
+            "topology_error": float(self.topology_error),
+            "semantic_error": float(self.semantic_error)
+            if self.semantic_error is not None
+            else None,
+            "primitive_f1": float(self.primitive_f1) if self.primitive_f1 is not None else None,
+            "mean_bbox_iou": float(self.mean_bbox_iou),
+            "topology_f1": float(self.topology_f1) if self.topology_f1 is not None else None,
+            "graph_edit_distance": (
+                int(self.graph_edit_distance) if self.graph_edit_distance is not None else None
+            ),
+            "image_size": [int(self.image_size[0]), int(self.image_size[1])],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VisualVerificationMetrics:
+        sem = data.get("semantic_error")
+        pf1 = data.get("primitive_f1")
+        tf1 = data.get("topology_f1")
+        ged = data.get("graph_edit_distance")
+        sz = data.get("image_size") or (0, 0)
+        return cls(
+            pixel_error=float(data.get("pixel_error", 0.0)),
+            geometry_error=float(data.get("geometry_error", 0.0)),
+            topology_error=float(data.get("topology_error", 0.0)),
+            semantic_error=float(sem) if sem is not None else None,
+            primitive_f1=float(pf1) if pf1 is not None else None,
+            mean_bbox_iou=float(data.get("mean_bbox_iou", 0.0)),
+            topology_f1=float(tf1) if tf1 is not None else None,
+            graph_edit_distance=int(ged) if ged is not None else None,
+            image_size=(int(sz[0]), int(sz[1])),
         )

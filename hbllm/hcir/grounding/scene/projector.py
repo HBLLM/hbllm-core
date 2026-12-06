@@ -11,13 +11,18 @@ from __future__ import annotations
 import io
 import math
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.grounding.contracts.scene import (
+    CanvasEventOrigin,
+    GroundTruthVisualEntity,
+    GroundTruthVisualRelation,
     ScenePatch,
     ScenePatchOp,
     ScenePatchOpType,
@@ -26,8 +31,10 @@ from hbllm.hcir.grounding.contracts.scene import (
     ShapeOp,
     ShapeStyle,
     Transform2D,
+    VisualVerificationMetrics,
 )
 from hbllm.hcir.grounding.scene.de_renderer import _estimate_background_rgb
+from hbllm.hcir.grounding.scene.metrics import evaluate_visual_verification
 from hbllm.hcir.nodes import (
     EntityLifecycle,
     GroundedConceptNode,
@@ -49,6 +56,7 @@ class SynthesisVerificationResult:
     threshold: float
     rendered_png: bytes
     prediction_error_op: TransactionOperation | None = None
+    metrics: VisualVerificationMetrics | None = None
 
 
 def _parse_color(
@@ -198,6 +206,7 @@ class SymbolicSceneProjector:
 
     def __init__(self) -> None:
         self._seq_by_scene: dict[tuple[str, str], int] = {}
+        self._rev_by_scene: dict[tuple[str, str], int] = {}
         self._state_by_scene: dict[
             tuple[str, str], dict[str, tuple[str, tuple[float, float, float, float, float]]]
         ] = {}
@@ -205,6 +214,7 @@ class SymbolicSceneProjector:
     def reset_scene(self, tenant_id: str, scene_id: str = "default") -> None:
         key = (tenant_id, scene_id)
         self._state_by_scene.pop(key, None)
+        self._rev_by_scene.pop(key, None)
 
     def _assemble_composite_shape(
         self,
@@ -282,11 +292,13 @@ class SymbolicSceneProjector:
         viewport: SceneViewport | None = None,
         sim_branch: str = "main",
         full: bool = False,
+        correlation_id: str = "",
     ) -> ScenePatch:
         """Compute an incremental (or full) ``ScenePatch`` from ``graph`` for ``tenant_id``."""
         key = (tenant_id, scene_id)
         seq = self._seq_by_scene.get(key, 0) + 1
         self._seq_by_scene[key] = seq
+        base_rev = 0 if full else self._rev_by_scene.get(key, 0)
         prev_state = {} if full else dict(self._state_by_scene.get(key, {}))
 
         active_entities: dict[str, PhysicalEntityNode] = {}
@@ -372,7 +384,13 @@ class SymbolicSceneProjector:
                     ops.append(ScenePatchOp(op=ScenePatchOpType.REMOVE, id=old_id))
 
         self._state_by_scene[key] = new_state
+        if ops or full:
+            target_rev = base_rev + 1
+            self._rev_by_scene[key] = target_rev
+        else:
+            target_rev = base_rev
 
+        corr_id = correlation_id or f"proj_{scene_id}_{target_rev}"
         return ScenePatch(
             tenant_id=tenant_id,
             scene_id=scene_id,
@@ -380,6 +398,12 @@ class SymbolicSceneProjector:
             ops=tuple(ops),
             viewport=resolved_vp,
             sim_branch=sim_branch,
+            base_revision=base_rev,
+            target_revision=target_rev,
+            patch_id=f"sp_{scene_id}_{target_rev}_{seq}",
+            schema_version=2,
+            event_origin=CanvasEventOrigin.HCIR_PROJECTION,
+            correlation_id=corr_id,
         )
 
     def _draw_shape_node(
@@ -535,9 +559,13 @@ class SymbolicSceneProjector:
         tenant_id: str,
         scene_id: str = "default",
         threshold: float = 0.18,
+        ground_truth_entities: Sequence[GroundTruthVisualEntity | Mapping[str, Any]] | None = None,
+        ground_truth_relations: Sequence[GroundTruthVisualRelation | Mapping[str, Any]]
+        | None = None,
+        predicted_semantic_labels: Mapping[str, str] | None = None,
         use_native: bool = True,
     ) -> SynthesisVerificationResult:
-        """Re-render the symbolic graph and emit a ``PredictionErrorNode`` op if residual > threshold."""
+        """Re-render the symbolic graph and emit 4-channel verification + ``PredictionErrorNode`` if exceeded."""
         orig_img = Image.open(io.BytesIO(original_image_bytes)).convert("RGBA")
         w, h = orig_img.size
         arr = np.asarray(orig_img, dtype=np.uint8)
@@ -554,7 +582,18 @@ class SymbolicSceneProjector:
             full=True,
         )
         rendered_png = helper.rasterize_patch(patch)
-        residual = _compute_residual(original_image_bytes, rendered_png, use_native=use_native)
+        metrics = evaluate_visual_verification(
+            original_image_bytes,
+            rendered_png,
+            graph,
+            tenant_id=tenant_id,
+            scene_id=scene_id,
+            ground_truth_entities=ground_truth_entities,
+            ground_truth_relations=ground_truth_relations,
+            predicted_semantic_labels=predicted_semantic_labels,
+            use_native=use_native,
+        )
+        residual = metrics.pixel_error
         passed = residual <= float(threshold)
 
         pred_op: TransactionOperation | None = None
@@ -571,7 +610,14 @@ class SymbolicSceneProjector:
                 delta=residual,
                 error_magnitude=min(1.0, residual),
                 suspected_cause="symbolic_reconstruction_residual_exceeded",
-                properties={"scene_id": scene_id, "threshold": float(threshold)},
+                properties={
+                    "scene_id": scene_id,
+                    "threshold": float(threshold),
+                    "pixel_error": metrics.pixel_error,
+                    "geometry_error": metrics.geometry_error,
+                    "topology_error": metrics.topology_error,
+                    "semantic_error": metrics.semantic_error,
+                },
             )
             pred_op = TransactionOperation(op=TransactionOp.UPSERT_NODE, node=err_node)
 
@@ -581,4 +627,5 @@ class SymbolicSceneProjector:
             threshold=float(threshold),
             rendered_png=rendered_png,
             prediction_error_op=pred_op,
+            metrics=metrics,
         )
