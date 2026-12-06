@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -85,7 +86,7 @@ def apply_event_to_graph(graph: CognitiveGraph, ev: GraphEvent) -> None:
 
 
 def fold_events_to_snapshot_payload(
-    events: list[GraphEvent],
+    events: Iterable[GraphEvent],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Fold a prefix event stream into materialized serialized nodes and edges."""
     graph = CognitiveGraph(enable_native_substrate=False)
@@ -336,7 +337,9 @@ class SnapshotManager:
     def replay(self, event_store: IEventStore, to_sequence: int | None = None) -> CognitiveGraph:
         """Replay events from the store up to a given sequence number to reconstruct a CognitiveGraph."""
         graph = CognitiveGraph(enable_native_substrate=False)
-        for ev in event_store.get_events():
+        iter_fn = getattr(event_store, "iter_events", None)
+        events = iter_fn(to_sequence=to_sequence) if callable(iter_fn) else event_store.get_events()
+        for ev in events:
             if to_sequence is not None and ev.sequence > to_sequence:
                 break
             apply_event_to_graph(graph, ev)

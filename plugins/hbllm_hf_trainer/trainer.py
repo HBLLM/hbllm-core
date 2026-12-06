@@ -307,7 +307,7 @@ class HFHCIRTrainer:
             cfg_kwargs["memory_dir"] = None
         elif config.memory_dir is not None:
             cfg_kwargs["memory_dir"] = config.memory_dir
-            cfg_kwargs["max_events_per_store"] = None
+            cfg_kwargs["max_events_per_store"] = 25_000
             cfg_kwargs["sqlite_synchronous_full"] = False
         return build_cognitive_system(CognitiveSystemConfig(**cfg_kwargs))
 

@@ -369,7 +369,7 @@ class ParallelHFTrainer:
                     enable_grounding=False,
                     enable_brain_llm=False,
                     enable_logging=False,
-                    max_events_per_store=None,
+                    max_events_per_store=25_000,
                     sqlite_synchronous_full=False,
                     postgres_dsn=postgres_dsn,
                 )
