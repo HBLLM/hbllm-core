@@ -12,6 +12,11 @@ from hbllm.hcir.capabilities.planning_capabilities import (
     PlanningCapabilityExecutor,
     execute_planning_capability,
 )
+from hbllm.hcir.capabilities.process_execution import (
+    SANDBOXED_WORKSPACE_CAPABILITIES,
+    SandboxedProcessToolExecutor,
+    register_sandboxed_process_tools,
+)
 from hbllm.hcir.capabilities.routing_capabilities import (
     ROUTING_MANIFESTS,
     RoutingCapabilityExecutor,
@@ -41,6 +46,10 @@ __all__ = [
     "PLANNING_MANIFESTS",
     "PlanningCapabilityExecutor",
     "execute_planning_capability",
+    # Sandboxed Workspace Execution
+    "SANDBOXED_WORKSPACE_CAPABILITIES",
+    "SandboxedProcessToolExecutor",
+    "register_sandboxed_process_tools",
     # Routing & Execution
     "ROUTING_MANIFESTS",
     "RoutingCapabilityExecutor",
