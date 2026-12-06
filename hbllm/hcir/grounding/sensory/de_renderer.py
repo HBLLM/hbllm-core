@@ -14,7 +14,7 @@ import json
 import math
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -23,14 +23,19 @@ from hbllm.hcir.graph import HCIREdge
 from hbllm.hcir.grounding.contracts.enums import ModalitySource
 from hbllm.hcir.grounding.contracts.sensory_scene import (
     DiscreteSensorReading,
+    SensoryAlternative,
     SensoryChannelSpec,
     SensoryNode,
     SensoryOp,
     SensoryPacket,
+    SensoryPrimitiveHypothesis,
+    SensoryProvenance,
 )
+from hbllm.hcir.grounding.sensory.evidence_store import SensoryEvidenceBlobStore
 from hbllm.hcir.nodes import (
     EventNode,
     HCIREdgeType,
+    HypothesisNode,
     NodeLifecycle,
     ObservationNode,
     WorldVariableNode,
@@ -95,6 +100,76 @@ class SensoryDeRenderResult:
     field_primitives_count: int
     cluster_count: int
     discrete_count: int
+    hypothesis_ids: list[str] = field(default_factory=list)
+    hypotheses: tuple[SensoryPrimitiveHypothesis, ...] = ()
+    evidence_ref: str = ""
+
+
+def _build_sensory_alternatives(
+    snode: SensoryNode, primary_kind: str, primary_conf: float
+) -> tuple[SensoryAlternative, ...]:
+    alt_conf = round(max(0.15, min(0.75, 1.0 - primary_conf * 0.5)), 4)
+    if primary_kind == SensoryOp.RAMP.value:
+        alt_node = SensoryNode(
+            op=SensoryOp.CONSTANT,
+            id=f"{snode.id}_alt",
+            channel_id=snode.channel_id,
+            modality=snode.modality,
+            start_s=snode.start_s,
+            duration_s=snode.duration_s,
+            mean=snode.mean,
+            unit=snode.unit,
+        )
+        return (
+            SensoryAlternative(kind=SensoryOp.CONSTANT.value, confidence=alt_conf, node=alt_node),
+        )
+    if primary_kind == SensoryOp.OSCILLATION.value:
+        alt_node = SensoryNode(
+            op=SensoryOp.NOISY_BAND,
+            id=f"{snode.id}_alt",
+            channel_id=snode.channel_id,
+            modality=snode.modality,
+            start_s=snode.start_s,
+            duration_s=snode.duration_s,
+            mean=snode.mean,
+            std_dev=snode.std_dev,
+            unit=snode.unit,
+        )
+        return (
+            SensoryAlternative(kind=SensoryOp.NOISY_BAND.value, confidence=alt_conf, node=alt_node),
+        )
+    if primary_kind in (SensoryOp.CONSTANT.value, SensoryOp.STEP.value, SensoryOp.SPIKE.value):
+        alt_op = SensoryOp.RAMP if primary_kind == SensoryOp.STEP.value else SensoryOp.CONSTANT
+        alt_node = SensoryNode(
+            op=alt_op,
+            id=f"{snode.id}_alt",
+            channel_id=snode.channel_id,
+            modality=snode.modality,
+            start_s=snode.start_s,
+            duration_s=snode.duration_s,
+            v0=snode.v0,
+            v1=snode.v1,
+            mean=snode.mean,
+            unit=snode.unit,
+        )
+        return (SensoryAlternative(kind=alt_op.value, confidence=alt_conf, node=alt_node),)
+    if primary_kind == SensoryOp.CONTACT_PATCH.value:
+        alt_node = SensoryNode(
+            op=SensoryOp.GRADIENT,
+            id=f"{snode.id}_alt",
+            channel_id=snode.channel_id,
+            modality=snode.modality,
+            cx=snode.cx,
+            cy=snode.cy,
+            w=snode.w,
+            h=snode.h,
+            mean=snode.mean,
+            unit=snode.unit,
+        )
+        return (
+            SensoryAlternative(kind=SensoryOp.GRADIENT.value, confidence=alt_conf, node=alt_node),
+        )
+    return ()
 
 
 def _ols_line_py(vals: np.ndarray, dt: float) -> tuple[float, float, float, float]:
@@ -683,10 +758,14 @@ class SensoryToSymbolicDeRenderer:
         *,
         tenant_id: str,
         scene_id: str = "default",
+        commit_mode: str = "governed",
+        evidence_store: SensoryEvidenceBlobStore | None = None,
         use_native: bool = True,
     ) -> SensoryDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
+        if commit_mode not in ("governed", "hypothesis_only"):
+            raise ValueError(f"Unsupported commit_mode {commit_mode!r}")
 
         pkt = packet if isinstance(packet, SensoryPacket) else SensoryPacket.from_dict(packet)
         scope = Scope(tenant_id=tenant_id)
@@ -698,6 +777,13 @@ class SensoryToSymbolicDeRenderer:
             json.dumps(pkt.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         obs_id = f"sen_obs_{scene_id}_{pkt_hash[:12]}"
+        base_ref = (
+            evidence_store.put_packet(tenant_id, pkt)
+            if evidence_store is not None
+            else f"sensory_hash://{pkt_hash[:24]}"
+        )
+        extractor_id = "hbllm_perception_rs.sensory" if use_native else "hbllm.sensory.de_renderer"
+        extractor_ver = "2.0.0"
 
         obs_node = ObservationNode(
             id=obs_id,
@@ -706,7 +792,20 @@ class SensoryToSymbolicDeRenderer:
             lifecycle=NodeLifecycle.OBSERVED,
             modality="sensory",
             description=f"Universal sensory packet for {scene_id}",
-            raw_payload={"scene_id": scene_id, "packet": pkt.to_dict()},
+            raw_payload={
+                "scene_id": scene_id,
+                "evidence_ref": base_ref,
+                "channels_1d": sorted(pkt.signals_1d.keys()),
+                "channels_2d": sorted(pkt.fields_2d.keys()),
+                "channels_3d": sorted(pkt.point_clouds.keys()),
+                "discrete_count": len(pkt.discrete_events),
+                "schema_version": 2,
+            },
+            properties={
+                "scene_id": scene_id,
+                "evidence_ref": base_ref,
+                "schema_version": 2,
+            },
             temporal_span={"start_time": pkt.timestamp_s, "end_time": pkt.timestamp_s},
             sensor_source="symbolic_sensory_de_renderer",
         )
@@ -716,6 +815,9 @@ class SensoryToSymbolicDeRenderer:
         ]
         variable_ids: list[str] = []
         event_ids: list[str] = []
+        hypothesis_ids: list[str] = []
+        hypotheses: list[SensoryPrimitiveHypothesis] = []
+        created_var_ids: set[str] = set()
         sig_count = 0
         fld_count = 0
         clu_count = 0
@@ -728,70 +830,128 @@ class SensoryToSymbolicDeRenderer:
 
         def _upsert_var(ch_id: str, spec: SensoryChannelSpec, latest_val: Any) -> str:
             var_id = f"var_{scene_id}_{ch_id}"
-            var_node = WorldVariableNode(
-                id=var_id,
-                scope=scope,
-                provenance=prov,
-                lifecycle=NodeLifecycle.OBSERVED,
-                variable_name=ch_id,
-                value=latest_val,
-                unit=spec.unit,
-                min_value=spec.min_value,
-                max_value=spec.max_value,
-                properties={"scene_id": scene_id, "modality": spec.modality.value},
-            )
-            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=var_node))
-            variable_ids.append(var_id)
+            if commit_mode == "governed" and var_id not in created_var_ids:
+                var_node = WorldVariableNode(
+                    id=var_id,
+                    scope=scope,
+                    provenance=prov,
+                    lifecycle=NodeLifecycle.OBSERVED,
+                    variable_name=ch_id,
+                    value=latest_val,
+                    unit=spec.unit,
+                    min_value=spec.min_value,
+                    max_value=spec.max_value,
+                    properties={
+                        "scene_id": scene_id,
+                        "modality": spec.modality.value,
+                        "evidence_ref": SensoryEvidenceBlobStore.make_channel_ref(base_ref, ch_id),
+                    },
+                )
+                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=var_node))
+                created_var_ids.add(var_id)
+                variable_ids.append(var_id)
             return var_id
 
-        # 1. 1D signals
-        for ch_id, samples in pkt.signals_1d.items():
-            if not samples:
-                continue
-            spec = _spec_for(ch_id, ModalitySource.ENVIRONMENTAL_SENSOR)
-            sr = max(1.0, float(spec.sample_rate_hz))
-            var_id = _upsert_var(ch_id, spec, float(samples[-1]))
-            prims = _extract_signals(samples, sr, ch_id, use_native=use_native)
-            sig_count += len(prims)
-            total_dur = float(len(samples)) / sr
+        def _emit_stage2_and_optional_stage3(
+            *,
+            hyp_id: str,
+            ev_id: str,
+            var_id: str,
+            ch_id: str,
+            spec: SensoryChannelSpec,
+            latest_val: Any,
+            primary_kind: str,
+            snode: SensoryNode,
+            event_kind: str,
+            event_timestamp: float,
+            confidence: float,
+            event_data: dict[str, Any],
+            ch_events: list[dict[str, Any]] | None = None,
+            start_s: float = 0.0,
+            end_s: float = 0.0,
+        ) -> None:
+            ch_ref = SensoryEvidenceBlobStore.make_channel_ref(base_ref, ch_id)
+            sprov = SensoryProvenance(
+                source_id=obs_id,
+                source_hash=pkt_hash,
+                extractor_id=extractor_id,
+                extractor_version=extractor_ver,
+                channel_id=ch_id,
+                modality=spec.modality.value,
+                confidence=confidence,
+                derived_from=(obs_id,),
+                observed_at=pkt.timestamp_s,
+                schema_version=2,
+            )
+            alts = _build_sensory_alternatives(snode, primary_kind, confidence)
+            prim_hyp = SensoryPrimitiveHypothesis(
+                primitive_id=hyp_id,
+                channel_id=ch_id,
+                modality=spec.modality.value,
+                primary_kind=primary_kind,
+                geometry=snode,
+                confidence=confidence,
+                source_evidence_ref=ch_ref,
+                alternatives=alts,
+                provenance=sprov,
+            )
+            hypotheses.append(prim_hyp)
+            hypothesis_ids.append(hyp_id)
 
-            ch_events: list[dict[str, Any]] = []
-            for idx, p in enumerate(prims):
-                ev_id = f"sen_{scene_id}_{ch_id}_sig_{idx}"
-                snode = SensoryNode(
-                    op=SensoryOp(p.kind),
-                    id=f"sig_{ch_id}_{idx}",
-                    channel_id=ch_id,
-                    modality=spec.modality.value,
-                    start_s=p.start_s,
-                    duration_s=p.duration_s,
-                    v0=p.v0,
-                    v1=p.v1,
-                    mean=p.mean,
-                    std_dev=p.std_dev,
-                    amplitude=p.amplitude,
-                    freq_hz=p.freq_hz,
-                    slope=p.slope,
-                    unit=spec.unit,
-                )
+            full_ev_data = {
+                **event_data,
+                "evidence_ref": ch_ref,
+                "sensory_provenance": sprov.to_dict(),
+                "hypothesis_id": hyp_id,
+            }
+            var_meta = {
+                "var_id": var_id,
+                "channel_id": ch_id,
+                "modality": spec.modality.value,
+                "unit": spec.unit,
+                "min_value": spec.min_value,
+                "max_value": spec.max_value,
+                "latest_value": latest_val,
+            }
+            hyp_node = HypothesisNode(
+                id=hyp_id,
+                scope=scope,
+                provenance=prov,
+                lifecycle=(
+                    NodeLifecycle.VALIDATED if commit_mode == "governed" else NodeLifecycle.OBSERVED
+                ),
+                claim=f"Channel {ch_id} exhibits {primary_kind} (conf={confidence:.2f})",
+                confidence=confidence,
+                properties={
+                    "scene_id": scene_id,
+                    "role": "sensory_primitive_hypothesis",
+                    "target_event_id": ev_id,
+                    "event_kind": event_kind,
+                    "event_timestamp": event_timestamp,
+                    "event_data": full_ev_data,
+                    "variable_spec": var_meta,
+                    "primitive_hypothesis": prim_hyp.to_dict(),
+                    "sensory_provenance": sprov.to_dict(),
+                },
+            )
+            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=hyp_node))
+
+            if commit_mode == "governed":
                 ev_node = EventNode(
                     id=ev_id,
                     scope=scope,
                     provenance=prov,
                     lifecycle=NodeLifecycle.OBSERVED,
-                    event_kind=f"sensory_{p.kind}",
-                    event_timestamp=p.start_s,
-                    confidence=p.confidence,
-                    event_data={
+                    event_kind=event_kind,
+                    event_timestamp=event_timestamp,
+                    confidence=confidence,
+                    event_data=full_ev_data,
+                    properties={
                         "scene_id": scene_id,
-                        "channel_id": ch_id,
-                        "modality": spec.modality.value,
-                        "sample_rate_hz": sr,
-                        "total_duration_s": total_dur,
-                        "sensory_form": snode.to_dict(),
-                        "value": p.mean,
+                        "evidence_ref": ch_ref,
+                        "sensory_provenance": sprov.to_dict(),
+                        "hypothesis_id": hyp_id,
                     },
-                    properties={"scene_id": scene_id},
                 )
                 ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ev_node))
                 ops.append(
@@ -819,43 +979,97 @@ class SensoryToSymbolicDeRenderer:
                     )
                 )
                 event_ids.append(ev_id)
-                ch_events.append(
-                    {
-                        "id": ev_id,
-                        "start_s": p.start_s,
-                        "end_s": p.start_s + p.duration_s,
-                    }
+                if ch_events is not None:
+                    ch_events.append({"id": ev_id, "start_s": start_s, "end_s": end_s})
+
+        # 1. 1D signals
+        for ch_id, samples in pkt.signals_1d.items():
+            if not samples:
+                continue
+            spec = _spec_for(ch_id, ModalitySource.ENVIRONMENTAL_SENSOR)
+            sr = max(1.0, float(spec.sample_rate_hz))
+            latest_v = float(samples[-1])
+            var_id = _upsert_var(ch_id, spec, latest_v)
+            prims = _extract_signals(samples, sr, ch_id, use_native=use_native)
+            sig_count += len(prims)
+            total_dur = float(len(samples)) / sr
+
+            ch_events: list[dict[str, Any]] = []
+            for idx, p in enumerate(prims):
+                ev_id = f"sen_{scene_id}_{ch_id}_sig_{idx}"
+                hyp_id = f"hyp_sen_{scene_id}_{ch_id}_sig_{idx}"
+                snode = SensoryNode(
+                    op=SensoryOp(p.kind),
+                    id=f"sig_{ch_id}_{idx}",
+                    channel_id=ch_id,
+                    modality=spec.modality.value,
+                    start_s=p.start_s,
+                    duration_s=p.duration_s,
+                    v0=p.v0,
+                    v1=p.v1,
+                    mean=p.mean,
+                    std_dev=p.std_dev,
+                    amplitude=p.amplitude,
+                    freq_hz=p.freq_hz,
+                    slope=p.slope,
+                    unit=spec.unit,
+                )
+                _emit_stage2_and_optional_stage3(
+                    hyp_id=hyp_id,
+                    ev_id=ev_id,
+                    var_id=var_id,
+                    ch_id=ch_id,
+                    spec=spec,
+                    latest_val=latest_v,
+                    primary_kind=p.kind,
+                    snode=snode,
+                    event_kind=f"sensory_{p.kind}",
+                    event_timestamp=p.start_s,
+                    confidence=p.confidence,
+                    event_data={
+                        "scene_id": scene_id,
+                        "channel_id": ch_id,
+                        "modality": spec.modality.value,
+                        "sample_rate_hz": sr,
+                        "total_duration_s": total_dur,
+                        "sensory_form": snode.to_dict(),
+                        "value": p.mean,
+                    },
+                    ch_events=ch_events,
+                    start_s=p.start_s,
+                    end_s=p.start_s + p.duration_s,
                 )
 
-            for i in range(len(ch_events) - 1):
-                a, b = ch_events[i], ch_events[i + 1]
-                overlap = min(a["end_s"], b["end_s"]) - max(a["start_s"], b["start_s"])
-                if overlap > 0.0:
-                    ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_sov_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.OVERLAPPING,
-                                sources=[a["id"]],
-                                targets=[b["id"]],
-                                provenance=prov,
-                            ),
+            if commit_mode == "governed":
+                for i in range(len(ch_events) - 1):
+                    a, b = ch_events[i], ch_events[i + 1]
+                    overlap = min(a["end_s"], b["end_s"]) - max(a["start_s"], b["start_s"])
+                    if overlap > 0.0:
+                        ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge=HCIREdge(
+                                    id=f"e_sov_{uuid.uuid4().hex[:10]}",
+                                    edge_type=HCIREdgeType.OVERLAPPING,
+                                    sources=[a["id"]],
+                                    targets=[b["id"]],
+                                    provenance=prov,
+                                ),
+                            )
                         )
-                    )
-                else:
-                    ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_sbef_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.BEFORE,
-                                sources=[a["id"]],
-                                targets=[b["id"]],
-                                provenance=prov,
-                            ),
+                    else:
+                        ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge=HCIREdge(
+                                    id=f"e_sbef_{uuid.uuid4().hex[:10]}",
+                                    edge_type=HCIREdgeType.BEFORE,
+                                    sources=[a["id"]],
+                                    targets=[b["id"]],
+                                    provenance=prov,
+                                ),
+                            )
                         )
-                    )
 
         # 2. 2D fields (tactile, thermal, depth, chemical)
         for ch_id, mat in pkt.fields_2d.items():
@@ -865,12 +1079,14 @@ class SensoryToSymbolicDeRenderer:
             width = len(mat[0])
             flat = [float(c) for row in mat for c in row]
             spec = _spec_for(ch_id, ModalitySource.TACTILE)
-            var_id = _upsert_var(ch_id, spec, float(max(flat)))
+            latest_v = float(max(flat))
+            var_id = _upsert_var(ch_id, spec, latest_v)
             f_prims = _extract_field(flat, width, height, use_native=use_native)
             fld_count += len(f_prims)
 
             for idx, fp in enumerate(f_prims):
                 ev_id = f"sen_{scene_id}_{ch_id}_fld_{idx}"
+                hyp_id = f"hyp_sen_{scene_id}_{ch_id}_fld_{idx}"
                 snode = SensoryNode(
                     op=SensoryOp(fp.kind),
                     id=f"fld_{ch_id}_{idx}",
@@ -888,11 +1104,15 @@ class SensoryToSymbolicDeRenderer:
                     baseline=fp.baseline,
                     unit=spec.unit,
                 )
-                ev_node = EventNode(
-                    id=ev_id,
-                    scope=scope,
-                    provenance=prov,
-                    lifecycle=NodeLifecycle.OBSERVED,
+                _emit_stage2_and_optional_stage3(
+                    hyp_id=hyp_id,
+                    ev_id=ev_id,
+                    var_id=var_id,
+                    ch_id=ch_id,
+                    spec=spec,
+                    latest_val=latest_v,
+                    primary_kind=fp.kind,
+                    snode=snode,
                     event_kind=f"sensory_{fp.kind}",
                     event_timestamp=pkt.timestamp_s,
                     confidence=fp.confidence,
@@ -905,46 +1125,21 @@ class SensoryToSymbolicDeRenderer:
                         "sensory_form": snode.to_dict(),
                         "value": fp.peak_value,
                     },
-                    properties={"scene_id": scene_id},
                 )
-                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ev_node))
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge=HCIREdge(
-                            id=f"e_fid_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.IDENTIFIES,
-                            sources=[obs_id],
-                            targets=[ev_id],
-                            provenance=prov,
-                        ),
-                    )
-                )
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge=HCIREdge(
-                            id=f"e_fvar_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.CHANGES_STATE_OF,
-                            sources=[ev_id],
-                            targets=[var_id],
-                            provenance=prov,
-                        ),
-                    )
-                )
-                event_ids.append(ev_id)
 
         # 3. 3D point clouds / LiDAR
         for ch_id, pts in pkt.point_clouds.items():
             if not pts:
                 continue
             spec = _spec_for(ch_id, ModalitySource.LIDAR)
-            var_id = _upsert_var(ch_id, spec, len(pts))
+            latest_v = len(pts)
+            var_id = _upsert_var(ch_id, spec, latest_v)
             clusters = _extract_clusters(pts, use_native=use_native)
             clu_count += len(clusters)
 
             for idx, cl in enumerate(clusters):
                 ev_id = f"sen_{scene_id}_{ch_id}_clu_{idx}"
+                hyp_id = f"hyp_sen_{scene_id}_{ch_id}_clu_{idx}"
                 snode = SensoryNode(
                     op=SensoryOp.POINT_CLUSTER,
                     id=f"clu_{ch_id}_{idx}",
@@ -959,11 +1154,15 @@ class SensoryToSymbolicDeRenderer:
                     count=cl.count,
                     unit=spec.unit,
                 )
-                ev_node = EventNode(
-                    id=ev_id,
-                    scope=scope,
-                    provenance=prov,
-                    lifecycle=NodeLifecycle.OBSERVED,
+                _emit_stage2_and_optional_stage3(
+                    hyp_id=hyp_id,
+                    ev_id=ev_id,
+                    var_id=var_id,
+                    ch_id=ch_id,
+                    spec=spec,
+                    latest_val=latest_v,
+                    primary_kind=SensoryOp.POINT_CLUSTER.value,
+                    snode=snode,
                     event_kind="sensory_point_cluster",
                     event_timestamp=pkt.timestamp_s,
                     confidence=cl.confidence,
@@ -974,34 +1173,7 @@ class SensoryToSymbolicDeRenderer:
                         "sensory_form": snode.to_dict(),
                         "value": cl.count,
                     },
-                    properties={"scene_id": scene_id},
                 )
-                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ev_node))
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge=HCIREdge(
-                            id=f"e_cid_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.IDENTIFIES,
-                            sources=[obs_id],
-                            targets=[ev_id],
-                            provenance=prov,
-                        ),
-                    )
-                )
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge=HCIREdge(
-                            id=f"e_cvar_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.CHANGES_STATE_OF,
-                            sources=[ev_id],
-                            targets=[var_id],
-                            provenance=prov,
-                        ),
-                    )
-                )
-                event_ids.append(ev_id)
 
         # 4. Discrete switch / threshold events
         for idx, disc in enumerate(pkt.discrete_events):
@@ -1014,6 +1186,7 @@ class SensoryToSymbolicDeRenderer:
             var_id = _upsert_var(d_item.channel_id, spec, d_item.state_value)
             disc_count += 1
             ev_id = f"sen_{scene_id}_{d_item.channel_id}_disc_{idx}"
+            hyp_id = f"hyp_sen_{scene_id}_{d_item.channel_id}_disc_{idx}"
             snode = SensoryNode(
                 op=SensoryOp.DISCRETE_STATE,
                 id=f"disc_{d_item.channel_id}_{idx}",
@@ -1024,11 +1197,15 @@ class SensoryToSymbolicDeRenderer:
                 prev_value=d_item.prev_value,
                 unit=spec.unit,
             )
-            ev_node = EventNode(
-                id=ev_id,
-                scope=scope,
-                provenance=prov,
-                lifecycle=NodeLifecycle.OBSERVED,
+            _emit_stage2_and_optional_stage3(
+                hyp_id=hyp_id,
+                ev_id=ev_id,
+                var_id=var_id,
+                ch_id=d_item.channel_id,
+                spec=spec,
+                latest_val=d_item.state_value,
+                primary_kind=SensoryOp.DISCRETE_STATE.value,
+                snode=snode,
                 event_kind="sensory_discrete_state",
                 event_timestamp=d_item.timestamp_s,
                 confidence=d_item.confidence,
@@ -1039,34 +1216,7 @@ class SensoryToSymbolicDeRenderer:
                     "sensory_form": snode.to_dict(),
                     "value": d_item.state_value,
                 },
-                properties={"scene_id": scene_id},
             )
-            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ev_node))
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.ADD_EDGE,
-                    edge=HCIREdge(
-                        id=f"e_did_{uuid.uuid4().hex[:10]}",
-                        edge_type=HCIREdgeType.IDENTIFIES,
-                        sources=[obs_id],
-                        targets=[ev_id],
-                        provenance=prov,
-                    ),
-                )
-            )
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.ADD_EDGE,
-                    edge=HCIREdge(
-                        id=f"e_dvar_{uuid.uuid4().hex[:10]}",
-                        edge_type=HCIREdgeType.CHANGES_STATE_OF,
-                        sources=[ev_id],
-                        targets=[var_id],
-                        provenance=prov,
-                    ),
-                )
-            )
-            event_ids.append(ev_id)
 
         return SensoryDeRenderResult(
             observation_node_id=obs_id,
@@ -1077,6 +1227,9 @@ class SensoryToSymbolicDeRenderer:
             field_primitives_count=fld_count,
             cluster_count=clu_count,
             discrete_count=disc_count,
+            hypothesis_ids=hypothesis_ids,
+            hypotheses=tuple(hypotheses),
+            evidence_ref=base_ref,
         )
 
     def commit_to_workspace(
@@ -1086,11 +1239,18 @@ class SensoryToSymbolicDeRenderer:
         *,
         tenant_id: str,
         scene_id: str = "default",
+        commit_mode: str = "governed",
+        evidence_store: SensoryEvidenceBlobStore | None = None,
         use_native: bool = True,
     ) -> SensoryDeRenderResult:
         """De-render a sensory packet and commit resulting nodes/edges transactionally."""
         result = self.de_render(
-            packet, tenant_id=tenant_id, scene_id=scene_id, use_native=use_native
+            packet,
+            tenant_id=tenant_id,
+            scene_id=scene_id,
+            commit_mode=commit_mode,
+            evidence_store=evidence_store,
+            use_native=use_native,
         )
         workspace.commit_operations(
             result.operations,

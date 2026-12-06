@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,12 +18,16 @@ import numpy as np
 
 from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.grounding.contracts.sensory_scene import (
+    GroundTruthSensoryEvent,
+    SensoryEventOrigin,
     SensoryNode,
     SensoryOp,
     SensoryPatch,
     SensoryPatchOp,
     SensoryPatchOpType,
+    SensoryVerificationMetrics,
 )
+from hbllm.hcir.grounding.sensory.metrics import evaluate_sensory_verification
 from hbllm.hcir.nodes import (
     EventNode,
     GroundedConceptNode,
@@ -43,6 +48,7 @@ class SensorySynthesisVerificationResult:
     threshold: float
     reconstructed: list[float]
     prediction_error_op: TransactionOperation | None = None
+    metrics: SensoryVerificationMetrics | None = None
 
 
 def _resolve_sensory_node(graph: CognitiveGraph, node: EventNode) -> SensoryNode:
@@ -261,10 +267,13 @@ class SymbolicSensoryProjector:
 
     def __init__(self) -> None:
         self._seq_by_scene: dict[tuple[str, str], int] = {}
+        self._rev_by_scene: dict[tuple[str, str], int] = {}
         self._state_by_scene: dict[tuple[str, str], dict[str, tuple[str, Any]]] = {}
 
     def reset_scene(self, tenant_id: str, scene_id: str = "default") -> None:
-        self._state_by_scene.pop((tenant_id, scene_id), None)
+        key = (tenant_id, scene_id)
+        self._state_by_scene.pop(key, None)
+        self._rev_by_scene.pop(key, None)
 
     def project_diff(
         self,
@@ -274,10 +283,12 @@ class SymbolicSensoryProjector:
         scene_id: str = "default",
         sim_branch: str = "main",
         full: bool = False,
+        correlation_id: str = "",
     ) -> SensoryPatch:
         key = (tenant_id, scene_id)
         seq = self._seq_by_scene.get(key, 0) + 1
         self._seq_by_scene[key] = seq
+        base_rev = 0 if full else self._rev_by_scene.get(key, 0)
         prev_state = {} if full else dict(self._state_by_scene.get(key, {}))
 
         active_events: list[EventNode] = []
@@ -347,12 +358,25 @@ class SymbolicSensoryProjector:
                     ops.append(SensoryPatchOp(op=SensoryPatchOpType.REMOVE, id=old_id))
 
         self._state_by_scene[key] = new_state
+        if ops or full:
+            target_rev = base_rev + 1
+            self._rev_by_scene[key] = target_rev
+        else:
+            target_rev = base_rev
+
+        corr_id = correlation_id or f"sen_proj_{scene_id}_{target_rev}"
         return SensoryPatch(
             tenant_id=tenant_id,
             scene_id=scene_id,
             seq=seq,
             ops=tuple(ops),
             sim_branch=sim_branch,
+            base_revision=base_rev,
+            target_revision=target_rev,
+            patch_id=f"sp_sen_{scene_id}_{target_rev}_{seq}",
+            schema_version=2,
+            event_origin=SensoryEventOrigin.HCIR_PROJECTION,
+            correlation_id=corr_id,
         )
 
     def _materialize_patch_nodes(self, patch: SensoryPatch) -> list[SensoryNode]:
@@ -440,6 +464,8 @@ class SymbolicSensoryProjector:
         scene_id: str = "default",
         sample_rate_hz: float = 100.0,
         threshold: float = 0.25,
+        ground_truth_events: Sequence[GroundTruthSensoryEvent | Mapping[str, Any]] | None = None,
+        predicted_semantic_labels: Mapping[str, str] | None = None,
         use_native: bool = True,
     ) -> SensorySynthesisVerificationResult:
         """Re-synthesize 1D channel from graph and emit ``PredictionErrorNode`` on mismatch."""
@@ -455,7 +481,19 @@ class SymbolicSensoryProjector:
         )
         if len(reconstructed) != len(original_samples):
             reconstructed = (reconstructed + [0.0] * len(original_samples))[: len(original_samples)]
-        residual = _compute_vec_residual(original_samples, reconstructed, use_native=use_native)
+        metrics = evaluate_sensory_verification(
+            original_samples,
+            reconstructed,
+            graph,
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            scene_id=scene_id,
+            sample_rate_hz=sample_rate_hz,
+            ground_truth_events=ground_truth_events,
+            predicted_semantic_labels=predicted_semantic_labels,
+            use_native=use_native,
+        )
+        residual = metrics.signal_error
         passed = residual <= float(threshold)
         pred_op = self._build_pred_error(
             tenant_id=tenant_id,
@@ -464,6 +502,7 @@ class SymbolicSensoryProjector:
             residual=residual,
             threshold=threshold,
             passed=passed,
+            metrics=metrics,
         )
         return SensorySynthesisVerificationResult(
             residual=residual,
@@ -471,6 +510,7 @@ class SymbolicSensoryProjector:
             threshold=float(threshold),
             reconstructed=reconstructed,
             prediction_error_op=pred_op,
+            metrics=metrics,
         )
 
     def verify_field_analysis_by_synthesis(
@@ -483,6 +523,8 @@ class SymbolicSensoryProjector:
         scene_id: str = "default",
         baseline: float = 0.0,
         threshold: float = 0.25,
+        ground_truth_events: Sequence[GroundTruthSensoryEvent | Mapping[str, Any]] | None = None,
+        predicted_semantic_labels: Mapping[str, str] | None = None,
         use_native: bool = True,
     ) -> SensorySynthesisVerificationResult:
         """Re-synthesize 2D field from graph and emit ``PredictionErrorNode`` on mismatch."""
@@ -500,7 +542,18 @@ class SymbolicSensoryProjector:
             baseline=baseline,
             use_native=use_native,
         )
-        residual = _compute_vec_residual(flat_orig, reconstructed, use_native=use_native)
+        metrics = evaluate_sensory_verification(
+            flat_orig,
+            reconstructed,
+            graph,
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            scene_id=scene_id,
+            ground_truth_events=ground_truth_events,
+            predicted_semantic_labels=predicted_semantic_labels,
+            use_native=use_native,
+        )
+        residual = metrics.signal_error
         passed = residual <= float(threshold)
         pred_op = self._build_pred_error(
             tenant_id=tenant_id,
@@ -509,6 +562,7 @@ class SymbolicSensoryProjector:
             residual=residual,
             threshold=threshold,
             passed=passed,
+            metrics=metrics,
         )
         return SensorySynthesisVerificationResult(
             residual=residual,
@@ -516,6 +570,7 @@ class SymbolicSensoryProjector:
             threshold=float(threshold),
             reconstructed=reconstructed,
             prediction_error_op=pred_op,
+            metrics=metrics,
         )
 
     @staticmethod
@@ -527,6 +582,7 @@ class SymbolicSensoryProjector:
         residual: float,
         threshold: float,
         passed: bool,
+        metrics: SensoryVerificationMetrics | None = None,
     ) -> TransactionOperation | None:
         if passed:
             return None
@@ -543,6 +599,14 @@ class SymbolicSensoryProjector:
             delta=residual,
             error_magnitude=min(1.0, residual),
             suspected_cause="symbolic_sensory_reconstruction_residual_exceeded",
-            properties={"scene_id": scene_id, "channel_id": channel_id, "threshold": threshold},
+            properties={
+                "scene_id": scene_id,
+                "channel_id": channel_id,
+                "threshold": threshold,
+                "signal_error": metrics.signal_error if metrics else residual,
+                "temporal_error": metrics.temporal_error if metrics else None,
+                "structural_error": metrics.structural_error if metrics else None,
+                "semantic_error": metrics.semantic_error if metrics else None,
+            },
         )
         return TransactionOperation(op=TransactionOp.UPSERT_NODE, node=err_node)

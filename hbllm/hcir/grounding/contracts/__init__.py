@@ -45,6 +45,22 @@ from hbllm.hcir.grounding.contracts.enums import (
     TrafficClass,
 )
 from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+from hbllm.hcir.grounding.contracts.motion_scene import (
+    GroundTruthMotionEvent,
+    MotionAlternative,
+    MotionClipPacket,
+    MotionEventOrigin,
+    MotionNode,
+    MotionOp,
+    MotionPatch,
+    MotionPatchOp,
+    MotionPatchOpType,
+    MotionPrimitiveHypothesis,
+    MotionProvenance,
+    MotionTrackInput,
+    MotionVerificationMetrics,
+    TrajectoryKeyframe,
+)
 from hbllm.hcir.grounding.contracts.observation import (
     CoordinateType,
     ObservationEnvelope,
@@ -85,7 +101,10 @@ from hbllm.hcir.grounding.contracts.scene import (
 )
 from hbllm.hcir.grounding.contracts.sensory_scene import (
     DiscreteSensorReading,
+    GroundTruthSensoryEvent,
+    SensoryAlternative,
     SensoryChannelSpec,
+    SensoryEventOrigin,
     SensoryInputEvent,
     SensoryNode,
     SensoryOp,
@@ -93,6 +112,9 @@ from hbllm.hcir.grounding.contracts.sensory_scene import (
     SensoryPatch,
     SensoryPatchOp,
     SensoryPatchOpType,
+    SensoryPrimitiveHypothesis,
+    SensoryProvenance,
+    SensoryVerificationMetrics,
 )
 
 __all__ = [
@@ -176,6 +198,7 @@ __all__ = [
     # Symbolic Universal Sensory
     "SensoryOp",
     "SensoryPatchOpType",
+    "SensoryEventOrigin",
     "SensoryChannelSpec",
     "SensoryNode",
     "DiscreteSensorReading",
@@ -183,4 +206,24 @@ __all__ = [
     "SensoryPatchOp",
     "SensoryPatch",
     "SensoryInputEvent",
+    "SensoryProvenance",
+    "SensoryAlternative",
+    "SensoryPrimitiveHypothesis",
+    "GroundTruthSensoryEvent",
+    "SensoryVerificationMetrics",
+    # Symbolic Motion & Video
+    "MotionOp",
+    "MotionPatchOpType",
+    "MotionEventOrigin",
+    "TrajectoryKeyframe",
+    "MotionNode",
+    "MotionProvenance",
+    "MotionAlternative",
+    "MotionPrimitiveHypothesis",
+    "MotionTrackInput",
+    "MotionClipPacket",
+    "MotionPatchOp",
+    "MotionPatch",
+    "GroundTruthMotionEvent",
+    "MotionVerificationMetrics",
 ]

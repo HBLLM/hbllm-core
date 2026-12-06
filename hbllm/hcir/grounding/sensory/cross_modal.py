@@ -55,17 +55,19 @@ def _node_modality_and_time(node: HCIRNode) -> tuple[str, float, str] | None:
         return ("audio", float(node.start_time), scene)
     if isinstance(node, EventNode):
         scene = str(node.event_data.get("scene_id") or node.properties.get("scene_id") or "default")
+        if node.event_kind.startswith("motion_"):
+            return ("motion", float(node.event_timestamp), scene)
         if node.event_kind.startswith("acoustic_"):
             return ("audio", float(node.event_timestamp), scene)
         if node.event_kind.startswith("sensory_"):
             mod = str(node.event_data.get("modality") or "sensory")
             return (f"sensory:{mod}", float(node.event_timestamp), scene)
-    if isinstance(node, ObservationNode) and node.modality == "sensory":
+    if isinstance(node, ObservationNode) and node.modality in ("sensory", "motion"):
         scene = str(
             node.raw_payload.get("scene_id") or node.properties.get("scene_id") or "default"
         )
         t = float(node.temporal_span.get("start_time", node.provenance.timestamp))
-        return ("sensory", t, scene)
+        return (node.modality, t, scene)
     return None
 
 
@@ -76,7 +78,7 @@ def _modality_group(tag: str) -> str:
 
 
 class CrossModalBindingEngine:
-    """Computes cross-modal ``CORRELATES_WITH`` edges across Vision, Audio, and Sensory."""
+    """Computes cross-modal ``CORRELATES_WITH`` edges across Vision, Motion, Audio, and Sensory."""
 
     def __init__(self, max_temporal_gap_s: float = 2.0, min_score: float = 0.25) -> None:
         self._max_temporal_gap_s = max(0.01, float(max_temporal_gap_s))

@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
 
 import jwt as pyjwt
@@ -32,6 +32,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from hbllm.hcir.grounding.contracts.sensory_scene import (
+    SensoryEventOrigin,
     SensoryInputEvent,
     SensoryPacket,
     SensoryPatch,
@@ -49,12 +50,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class SensoryRevisionConflictError(ValueError):
+    """Raised when an incoming sensory patch or input has a stale ``base_revision``."""
+
+
 class SensoryPatchRequest(BaseModel):
     """Request body for pushing declarative ``sensory.patch`` operations."""
 
     scene_id: str = "default"
     sim_branch: str = "main"
     ops: list[dict[str, Any]] = Field(default_factory=list)
+    base_revision: int | None = None
+    event_origin: str = SensoryEventOrigin.HCIR_PROJECTION.value
+    correlation_id: str = ""
 
 
 class SensoryDeRenderRequest(BaseModel):
@@ -124,18 +132,96 @@ def _coalesce_sensory_ops(
 
 
 class SensorySessionHub:
-    """Tenant-scoped WebSocket hub for real-time ``sensory.patch`` streaming."""
+    """Tenant-scoped WebSocket hub for real-time ``sensory.patch`` streaming with revision consistency."""
 
-    def __init__(self, flush_interval_s: float = 1.0 / 30.0) -> None:
+    def __init__(
+        self,
+        flush_interval_s: float = 1.0 / 30.0,
+        *,
+        max_pending_ops: int = 2048,
+        max_payload_bytes: int = 262_144,
+        max_ops_per_patch: int = 512,
+        max_messages_per_second: int = 120,
+    ) -> None:
         self._flush_interval_s = max(0.005, float(flush_interval_s))
+        self._max_pending_ops = max(16, int(max_pending_ops))
+        self._max_payload_bytes = max(1024, int(max_payload_bytes))
+        self._max_ops_per_patch = max(1, int(max_ops_per_patch))
+        self._max_messages_per_second = max(1, int(max_messages_per_second))
         self._subscribers: dict[tuple[str, str], set[WebSocket]] = defaultdict(set)
         self._pending: dict[tuple[str, str], list[SensoryPatchOp]] = defaultdict(list)
+        self._pending_meta: dict[tuple[str, str], tuple[SensoryEventOrigin, str]] = {}
         self._branches: dict[tuple[str, str], str] = {}
         self._seq: dict[tuple[str, str], int] = defaultdict(int)
+        self._revisions: dict[tuple[str, str], int] = defaultdict(int)
+        self._flushed_revisions: dict[tuple[str, str], int] = defaultdict(int)
+        self._committed_event_counts: dict[tuple[str, str], int] = defaultdict(int)
+        self._seen_correlations: dict[tuple[str, str], deque[str]] = defaultdict(
+            lambda: deque(maxlen=512)
+        )
+        self._ws_rate_windows: dict[int, deque[float]] = defaultdict(deque)
         self._materialized: dict[tuple[str, str], dict[str, SensoryPatchOp]] = defaultdict(dict)
         self._flush_task: asyncio.Task[None] | None = None
         self._attached_buses: set[int] = set()
         self._kernel_bus: KernelEventBus | None = None
+
+    @property
+    def max_payload_bytes(self) -> int:
+        return self._max_payload_bytes
+
+    @property
+    def max_ops_per_patch(self) -> int:
+        return self._max_ops_per_patch
+
+    def current_revision(self, tenant_id: str, scene_id: str) -> int:
+        return self._revisions.get((tenant_id, scene_id), 0)
+
+    def is_origin_allowed(self, origin: str | None) -> bool:
+        raw_allow = os.environ.get("HBLLM_WS_ALLOWED_ORIGINS", "").strip()
+        if not raw_allow:
+            return True
+        allowed = {item.strip().rstrip("/") for item in raw_allow.split(",") if item.strip()}
+        if not origin:
+            return False
+        return origin.strip().rstrip("/") in allowed
+
+    def check_rate_limit(self, ws: WebSocket, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else float(now)
+        win = self._ws_rate_windows[id(ws)]
+        cutoff = t - 1.0
+        while win and win[0] <= cutoff:
+            win.popleft()
+        if len(win) >= self._max_messages_per_second:
+            return False
+        win.append(t)
+        return True
+
+    def accept_input_event(
+        self, tenant_id: str, scene_id: str, event: SensoryInputEvent
+    ) -> tuple[bool, str, bool]:
+        if event.event_origin != SensoryEventOrigin.USER_INPUT:
+            return (
+                False,
+                f"Rejected non-user event_origin={event.event_origin.value} on sensory.input",
+                False,
+            )
+        key = (tenant_id, scene_id)
+        if event.correlation_id:
+            seen = self._seen_correlations[key]
+            if event.correlation_id in seen:
+                return (False, f"Duplicate correlation_id={event.correlation_id}", False)
+            seen.append(event.correlation_id)
+
+        current_rev = self._revisions.get(key, 0)
+        if event.base_revision is not None and event.base_revision != current_rev:
+            return (
+                False,
+                f"Revision mismatch: base_revision={event.base_revision}, current_revision={current_rev}",
+                True,
+            )
+
+        self._committed_event_counts[key] += 1
+        return (True, "ok", False)
 
     @property
     def kernel_event_bus(self) -> KernelEventBus | None:
@@ -180,11 +266,45 @@ class SensorySessionHub:
             subs.discard(ws)
             if not subs:
                 self._subscribers.pop(key, None)
+        self._ws_rate_windows.pop(id(ws), None)
 
-    def enqueue_patch(self, patch: SensoryPatch) -> None:
+    def enqueue_patch(self, patch: SensoryPatch, *, strict_revision: bool = False) -> None:
+        if len(patch.ops) > self._max_ops_per_patch:
+            raise ValueError(
+                f"Patch op count {len(patch.ops)} exceeds max_ops_per_patch={self._max_ops_per_patch}"
+            )
         key = (patch.tenant_id, patch.scene_id)
+        current_rev = self._revisions.get(key, 0)
+        is_full_reset = bool(
+            patch.ops and patch.ops[0].op == SensoryPatchOpType.CLEAR and patch.base_revision == 0
+        )
+        if (
+            strict_revision or patch.base_revision > 0 or patch.target_revision > 0
+        ) and not is_full_reset:
+            if patch.base_revision != current_rev:
+                raise SensoryRevisionConflictError(
+                    f"Revision conflict for {patch.tenant_id}:{patch.scene_id}: "
+                    f"expected base_revision={current_rev}, got {patch.base_revision}"
+                )
+
         self._branches[key] = patch.sim_branch
-        self._pending[key] = _coalesce_sensory_ops(self._pending.get(key, []), patch.ops)
+        coalesced = _coalesce_sensory_ops(self._pending.get(key, []), patch.ops)
+        if len(coalesced) > self._max_pending_ops:
+            if coalesced and coalesced[0].op == SensoryPatchOpType.CLEAR:
+                coalesced = [coalesced[0], *coalesced[-(self._max_pending_ops - 1) :]]
+            else:
+                coalesced = coalesced[-self._max_pending_ops :]
+        self._pending[key] = coalesced
+        self._pending_meta[key] = (patch.event_origin, patch.correlation_id)
+
+        if patch.ops:
+            if is_full_reset:
+                next_rev = max(1, patch.target_revision)
+            elif patch.target_revision > current_rev:
+                next_rev = patch.target_revision
+            else:
+                next_rev = current_rev + 1
+            self._revisions[key] = next_rev
 
         mat = self._materialized[key]
         for op in patch.ops:
@@ -210,12 +330,16 @@ class SensorySessionHub:
         mat = self._materialized.get(key)
         if not mat:
             return None
+        rev = self._revisions.get(key, 0)
         return SensoryPatch(
             tenant_id=tenant_id,
             scene_id=scene_id,
             seq=self._seq.get(key, 0),
             ops=tuple(sorted(mat.values(), key=lambda o: (o.channel_id, o.id))),
             sim_branch=self._branches.get(key, "main"),
+            base_revision=rev,
+            target_revision=rev,
+            event_origin=SensoryEventOrigin.HCIR_PROJECTION,
         )
 
     async def flush_now(
@@ -231,13 +355,24 @@ class SensorySessionHub:
             ops = self._pending.pop(key, [])
             if not ops:
                 continue
+            origin, corr_id = self._pending_meta.pop(key, (SensoryEventOrigin.HCIR_PROJECTION, ""))
             self._seq[key] += 1
+            base_rev = self._flushed_revisions.get(key, 0)
+            target_rev = max(base_rev + 1, self._revisions.get(key, 0))
+            self._flushed_revisions[key] = target_rev
+            if self._revisions.get(key, 0) < target_rev:
+                self._revisions[key] = target_rev
+
             patch = SensoryPatch(
                 tenant_id=key[0],
                 scene_id=key[1],
                 seq=self._seq[key],
                 ops=tuple(ops),
                 sim_branch=self._branches.get(key, "main"),
+                base_revision=base_rev,
+                target_revision=target_rev,
+                event_origin=origin,
+                correlation_id=corr_id,
             )
             emitted.append(patch)
 
@@ -259,8 +394,14 @@ class SensorySessionHub:
     def clear_all(self) -> None:
         self._subscribers.clear()
         self._pending.clear()
+        self._pending_meta.clear()
         self._branches.clear()
         self._seq.clear()
+        self._revisions.clear()
+        self._flushed_revisions.clear()
+        self._committed_event_counts.clear()
+        self._seen_correlations.clear()
+        self._ws_rate_windows.clear()
         self._materialized.clear()
 
 
@@ -299,6 +440,11 @@ def _resolve_active_workspace() -> HCIRWorkspaceState:
 @router.websocket("/studio/sensory/ws")
 async def sensory_websocket(ws: WebSocket) -> None:
     """Bidirectional WebSocket streaming ``sensory.patch`` frames and receiving ``sensory.input``."""
+    origin = ws.headers.get("origin")
+    if not _sensory_hub.is_origin_allowed(origin):
+        await ws.close(code=1008, reason="Disallowed origin")
+        return
+
     token = ws.query_params.get("token", "")
     scene_id = str(ws.query_params.get("scene_id") or "default").strip() or "default"
     unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
@@ -306,6 +452,7 @@ async def sensory_websocket(ws: WebSocket) -> None:
         "true",
         "yes",
     )
+    token_exp: float | None = None
 
     if not token and os.environ.get("HBLLM_ENV", "").lower() != "production" and unsafe_dev_auth:
         from hbllm.security.identity_resolver import resolve_sovereign_identity
@@ -319,13 +466,35 @@ async def sensory_websocket(ws: WebSocket) -> None:
         if not secret_key:
             await ws.close(code=1011, reason="Server auth not configured")
             return
+        decode_kwargs: dict[str, Any] = {
+            "algorithms": ["HS256"],
+            "options": {"require": ["exp", "tenant_id"]},
+        }
+        expected_iss = os.environ.get("HBLLM_JWT_ISSUER", "").strip()
+        expected_aud = os.environ.get("HBLLM_JWT_AUDIENCE", "").strip()
+        if expected_iss:
+            decode_kwargs["issuer"] = expected_iss
+        if expected_aud:
+            decode_kwargs["audience"] = expected_aud
         try:
-            payload = pyjwt.decode(token, secret_key, algorithms=["HS256"])
+            payload = pyjwt.decode(token, secret_key, **decode_kwargs)
             tenant_id_raw = payload.get("tenant_id")
             if not tenant_id_raw or not isinstance(tenant_id_raw, str):
                 await ws.close(code=1008, reason="Token missing tenant_id")
                 return
             tenant_id = tenant_id_raw
+            raw_exp = payload.get("exp")
+            if raw_exp is not None:
+                token_exp = float(raw_exp)
+            authorized_scenes = payload.get("authorized_scene_ids")
+            if authorized_scenes is None:
+                authorized_scenes = payload.get("scene_ids")
+            if authorized_scenes is not None:
+                if not isinstance(authorized_scenes, (list, tuple)) or scene_id not in [
+                    str(s) for s in authorized_scenes
+                ]:
+                    await ws.close(code=1008, reason="Unauthorized scene_id")
+                    return
         except pyjwt.ExpiredSignatureError:
             await ws.close(code=1008, reason="Token expired")
             return
@@ -343,6 +512,36 @@ async def sensory_websocket(ws: WebSocket) -> None:
 
         while True:
             raw_msg = await ws.receive_text()
+            if token_exp is not None and time.time() >= token_exp:
+                await ws.close(code=1008, reason="Token expired mid-session")
+                break
+
+            if len(raw_msg.encode("utf-8")) > _sensory_hub.max_payload_bytes:
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "sensory.error",
+                            "code": "payload_too_large",
+                            "error": (
+                                f"Payload exceeds max_payload_bytes={_sensory_hub.max_payload_bytes}"
+                            ),
+                        }
+                    )
+                )
+                continue
+
+            if not _sensory_hub.check_rate_limit(ws):
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "sensory.error",
+                            "code": "rate_limited",
+                            "error": "WebSocket message rate limit exceeded",
+                        }
+                    )
+                )
+                continue
+
             try:
                 data = json.loads(raw_msg)
             except json.JSONDecodeError:
@@ -352,12 +551,62 @@ async def sensory_websocket(ws: WebSocket) -> None:
             if not isinstance(data, dict):
                 continue
 
-            if data.get("type") == "ping":
+            msg_type = data.get("type")
+            if msg_type == "ping":
                 await ws.send_text(json.dumps({"type": "pong", "timestamp": time.time()}))
                 continue
 
-            event = SensoryInputEvent.from_dict({"scene_id": scene_id, **data})
-            envelope = event.to_observation_envelope(tenant_id=tenant_id)
+            if msg_type == "sensory.resync":
+                snap = _sensory_hub.snapshot_patch(tenant_id, scene_id)
+                if snap is not None:
+                    await ws.send_text(json.dumps(snap.to_dict()))
+                else:
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "sensory.resync_ack",
+                                "tenant_id": tenant_id,
+                                "scene_id": scene_id,
+                                "revision": _sensory_hub.current_revision(tenant_id, scene_id),
+                                "ops": [],
+                            }
+                        )
+                    )
+                continue
+
+            try:
+                event = SensoryInputEvent.from_dict({**data, "scene_id": scene_id})
+            except (KeyError, TypeError, ValueError) as exc:
+                await ws.send_text(
+                    json.dumps(
+                        {"type": "sensory.error", "code": "invalid_event", "error": str(exc)}
+                    )
+                )
+                continue
+
+            accepted, reason, needs_resync = _sensory_hub.accept_input_event(
+                tenant_id, scene_id, event
+            )
+            if not accepted:
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "sensory.error",
+                            "code": "revision_conflict" if needs_resync else "event_rejected",
+                            "error": reason,
+                            "needs_resync": needs_resync,
+                            "server_revision": _sensory_hub.current_revision(tenant_id, scene_id),
+                        }
+                    )
+                )
+                if needs_resync:
+                    snap = _sensory_hub.snapshot_patch(tenant_id, scene_id)
+                    if snap is not None:
+                        await ws.send_text(json.dumps(snap.to_dict()))
+                continue
+
+            seq_num = _sensory_hub._committed_event_counts.get((tenant_id, scene_id), 0)
+            envelope = event.to_observation_envelope(tenant_id=tenant_id, sequence_number=seq_num)
 
             if _sensory_hub.kernel_event_bus is not None:
                 _sensory_hub.kernel_event_bus.publish(
@@ -400,6 +649,7 @@ async def sensory_websocket(ws: WebSocket) -> None:
                         "channel_id": event.channel_id,
                         "event": event.event,
                         "observation_id": envelope.observation_id,
+                        "revision": _sensory_hub.current_revision(tenant_id, scene_id),
                     }
                 )
             )
@@ -413,20 +663,47 @@ async def sensory_websocket(ws: WebSocket) -> None:
 async def push_sensory_patch(request: Request, body: SensoryPatchRequest) -> dict[str, Any]:
     """Push declarative ``sensory.patch`` ops to connected tenant clients."""
     tenant_id = get_tenant_id(request)
+    if len(body.ops) > _sensory_hub.max_ops_per_patch:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Too many ops ({len(body.ops)} > {_sensory_hub.max_ops_per_patch})",
+        )
     ops = tuple(SensoryPatchOp.from_dict(op) for op in body.ops)
+    try:
+        origin = SensoryEventOrigin(body.event_origin)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid event_origin: {exc}") from exc
+
+    base_rev = int(body.base_revision) if body.base_revision is not None else 0
+    target_rev = (base_rev + 1) if body.base_revision is not None else 0
     patch = SensoryPatch(
         tenant_id=tenant_id,
         scene_id=body.scene_id,
         seq=0,
         ops=ops,
         sim_branch=body.sim_branch,
+        base_revision=base_rev,
+        target_revision=target_rev,
+        event_origin=origin,
+        correlation_id=body.correlation_id,
     )
-    _sensory_hub.enqueue_patch(patch)
+    try:
+        _sensory_hub.enqueue_patch(patch, strict_revision=body.base_revision is not None)
+    except SensoryRevisionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "revision_conflict",
+                "message": str(exc),
+                "current_revision": _sensory_hub.current_revision(tenant_id, body.scene_id),
+            },
+        ) from exc
     flushed = await _sensory_hub.flush_now(tenant_id, body.scene_id)
     return {
         "ok": True,
         "tenant_id": tenant_id,
         "scene_id": body.scene_id,
+        "revision": _sensory_hub.current_revision(tenant_id, body.scene_id),
         "flushed_batches": len(flushed),
         "op_count": sum(len(p.ops) for p in flushed),
         "patch": flushed[-1].to_dict() if flushed else patch.to_dict(),
@@ -481,7 +758,11 @@ async def de_render_sensory_packet(
                 sample_rate_hz=sr,
                 threshold=body.threshold,
             )
-            ver_results[ch_id] = {"residual": v.residual, "passed": v.passed}
+            ver_results[ch_id] = {
+                "residual": v.residual,
+                "passed": v.passed,
+                "metrics": v.metrics.to_dict() if v.metrics is not None else None,
+            }
         for ch_id, mat in pkt.fields_2d.items():
             if not mat:
                 continue
@@ -493,7 +774,11 @@ async def de_render_sensory_packet(
                 scene_id=body.scene_id,
                 threshold=body.threshold,
             )
-            ver_results[ch_id] = {"residual": v.residual, "passed": v.passed}
+            ver_results[ch_id] = {
+                "residual": v.residual,
+                "passed": v.passed,
+                "metrics": v.metrics.to_dict() if v.metrics is not None else None,
+            }
 
     return {
         "ok": True,
