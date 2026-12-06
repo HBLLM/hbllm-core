@@ -19,6 +19,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -203,6 +204,36 @@ class OutOfCoreTrainingCorpus:
             )
         return len(spans)
 
+    def ingest_documents_batch(
+        self,
+        docs: Sequence[tuple[str, str]],
+        *,
+        target_span_bytes: int = 4096,
+        min_span_bytes: int = 1024,
+        overlap_bytes: int = 128,
+    ) -> int:
+        """Ingest many ``(doc_id, text)`` documents in a single batched span/index transaction."""
+        if not docs:
+            return 0
+        spans_added = 0
+        with ExitStack() as stack:
+            span_batch = getattr(self.span_store, "batch_write", None)
+            if callable(span_batch):
+                stack.enter_context(span_batch())
+            idx_batch = getattr(self.hybrid_index, "batch_writes", None)
+            if callable(idx_batch):
+                stack.enter_context(idx_batch())
+            for doc_id, content in docs:
+                spans_added += self.ingest_document(
+                    doc_id=doc_id,
+                    content=content,
+                    target_span_bytes=target_span_bytes,
+                    min_span_bytes=min_span_bytes,
+                    overlap_bytes=overlap_bytes,
+                    build_hierarchy=False,
+                )
+        return spans_added
+
     def ingest_jsonl_files(
         self,
         jsonl_paths: Sequence[str | Path],
@@ -285,7 +316,8 @@ class OutOfCoreTrainingCorpus:
             if len(normalized) < min_chars or len(normalized) > max_chars:
                 continue
             if deduplicate:
-                digest = hashlib.sha256(normalized.encode("utf-8", errors="ignore")).hexdigest()
+                canon = _WS_RE.sub(" ", normalized).strip() if preserve_structure else normalized
+                digest = hashlib.sha256(canon.encode("utf-8", errors="ignore")).hexdigest()
                 if digest in seen_digests:
                     continue
                 seen_digests.add(digest)

@@ -8,8 +8,9 @@ this container through the ABI ``execute()`` contract.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hbllm.hcir.kernel.capability_resolver import (
@@ -285,6 +286,9 @@ class KernelServices:
         span_store_db_path: Any | None = None,
         hybrid_span_index: Any | None = None,
         hierarchical_corpus_index: Any | None = None,
+        enable_sandboxed_workspace_tools: bool = False,
+        workspace_sandbox_root: Path | str | None = None,
+        allowed_executables: Sequence[str] | None = None,
     ) -> KernelServices:
         """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry."""
         from hbllm.hcir.capabilities.memory_capabilities import (
@@ -446,6 +450,20 @@ class KernelServices:
                 iso=IsolationMode.SUBPROCESS if needs_sub else IsolationMode.IN_PROCESS,
                 trust=TrustLevel.VERIFIED if needs_sub else TrustLevel.SYSTEM,
             )
+        if enable_sandboxed_workspace_tools:
+            from hbllm.hcir.capabilities.process_execution import (
+                register_sandboxed_process_tools,
+            )
+
+            register_sandboxed_process_tools(
+                resolver,
+                sandbox_mgr,
+                root_dir=workspace_sandbox_root or Path.cwd(),
+                workspace=workspace,
+                allow_write=True,
+                allow_exec=True,
+                allowed_executables=allowed_executables,
+            )
 
         from hbllm.hcir.language.ontology_store import DEFAULT_ONTOLOGY_DB, LexicalOntologyStore
         from hbllm.hcir.memory.hierarchical_index import HierarchicalCorpusIndex
@@ -459,7 +477,12 @@ class KernelServices:
                 else InMemorySpanStore()
             )
         if hybrid_span_index is None:
-            hybrid_span_index = HybridSpanIndex(use_native=True)
+            disk_idx_path = (
+                Path(span_store_db_path).with_name("span_index.db")
+                if span_store_db_path is not None
+                else None
+            )
+            hybrid_span_index = HybridSpanIndex(use_native=True, disk_index_path=disk_idx_path)
         if hierarchical_corpus_index is None:
             hierarchical_corpus_index = HierarchicalCorpusIndex(use_native_graph=True)
 

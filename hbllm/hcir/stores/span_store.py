@@ -582,16 +582,19 @@ class SQLiteSpanStore(ISpanStore):
         *,
         compress_blobs: bool = True,
         compression_threshold: int = 256,
+        profile: str = "semantic_memory",
     ) -> None:
         self._db_path = ":memory:" if str(db_path) == ":memory:" else os.fspath(db_path)
         self._lock = threading.RLock()
         self._compress_blobs = bool(compress_blobs)
         self._compression_threshold = max(64, int(compression_threshold))
+        self._profile = profile
+        self._batch_depth = 0
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = open_connection(
             self._db_path,
-            profile="semantic_memory",
+            profile=self._profile,
             check_same_thread=False,
             timeout=30.0,
         )
@@ -607,11 +610,30 @@ class SQLiteSpanStore(ISpanStore):
             if self._persistent_conn is not None:
                 yield self._persistent_conn
                 return
-            conn = open_connection(self._db_path, profile="semantic_memory", timeout=30.0)
+            conn = open_connection(self._db_path, profile=self._profile, timeout=30.0)
             try:
                 yield conn
             finally:
                 conn.close()
+
+    def _maybe_commit(self, conn: sqlite3.Connection) -> None:
+        if self._batch_depth == 0:
+            conn.commit()
+
+    @contextmanager
+    def batch_write(self) -> Iterator[None]:
+        """Defer SQLite commits across a multi-document ingestion batch."""
+        with self._lock:
+            self._batch_depth += 1
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            with self._lock:
+                self._batch_depth = max(0, self._batch_depth - 1)
+                if completed and self._batch_depth == 0 and self._persistent_conn is not None:
+                    self._persistent_conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -648,7 +670,7 @@ class SQLiteSpanStore(ISpanStore):
                     manifest.created_at,
                 ),
             )
-            conn.commit()
+            self._maybe_commit(conn)
 
     def put_spans_batch(self, items: Sequence[tuple[VerbatimSpan, bytes, bytes]]) -> None:
         if not items:
@@ -707,7 +729,7 @@ class SQLiteSpanStore(ISpanStore):
                 """,
                 rows,
             )
-            conn.commit()
+            self._maybe_commit(conn)
 
     def _row_to_span(self, row: tuple[Any, ...]) -> VerbatimSpan:
         return VerbatimSpan(
@@ -827,7 +849,7 @@ class SQLiteSpanStore(ISpanStore):
                 "DELETE FROM hcir_spans WHERE tenant_id = ? AND doc_id = ? AND ordinal >= ?",
                 (tenant_id, doc_id, int(from_ordinal)),
             )
-            conn.commit()
+            self._maybe_commit(conn)
             return int(cur.rowcount)
 
     def delete_document(self, tenant_id: str, doc_id: str) -> int:
@@ -840,7 +862,7 @@ class SQLiteSpanStore(ISpanStore):
                 "DELETE FROM hcir_documents WHERE tenant_id = ? AND doc_id = ?",
                 (tenant_id, doc_id),
             )
-            conn.commit()
+            self._maybe_commit(conn)
             return int(cur.rowcount)
 
     def list_all_documents(self) -> list[tuple[str, str]]:
@@ -1037,6 +1059,7 @@ def ingest_text(
 
         span_hashes: list[str] = []
         pending_store: list[tuple[VerbatimSpan, bytes, bytes]] = []
+        pending_index: list[tuple[str, str, str, int, str, Sequence[str], Sequence[str]]] = []
         pending_tx_ops: list[TransactionOperation] = []
         total_chars = 0
         total_tokens_est = 0
@@ -1046,6 +1069,22 @@ def ingest_text(
             if pending_store:
                 store.put_spans_batch(pending_store)
                 pending_store.clear()
+            if hybrid_index is not None and pending_index:
+                batch_upsert = getattr(hybrid_index, "upsert_spans_batch", None)
+                if callable(batch_upsert):
+                    batch_upsert(pending_index)
+                else:
+                    for tid_i, sid_i, did_i, ord_i, txt_i, sym_i, sec_i in pending_index:
+                        hybrid_index.upsert_span(
+                            tenant_id=tid_i,
+                            span_id=sid_i,
+                            doc_id=did_i,
+                            ordinal=ord_i,
+                            text=txt_i,
+                            symbols=sym_i,
+                            section_path=sec_i,
+                        )
+                pending_index.clear()
             if workspace is not None and pending_tx_ops:
                 workspace.commit_operations(
                     list(pending_tx_ops),
@@ -1093,14 +1132,8 @@ def ingest_text(
                 )
             if hybrid_index is not None:
                 ctx_text = context_b.decode("utf-8", errors="replace")
-                hybrid_index.upsert_span(
-                    tenant_id=tenant_id,
-                    span_id=span_id,
-                    doc_id=doc_id,
-                    ordinal=ordinal,
-                    text=ctx_text,
-                    symbols=sp.symbols,
-                    section_path=sp.section_path,
+                pending_index.append(
+                    (tenant_id, span_id, doc_id, ordinal, ctx_text, sp.symbols, sp.section_path)
                 )
             if len(pending_store) >= commit_batch_size:
                 _flush_native()

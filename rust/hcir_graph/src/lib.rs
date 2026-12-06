@@ -1,6 +1,7 @@
 //! Native HCIR Graph Substrate — PyO3 Bindings.
 
 pub mod chunk;
+pub mod fold_events;
 pub mod graph;
 pub mod hash;
 
@@ -521,6 +522,42 @@ pub fn fast_geodesic_astar(
     path
 }
 
+/// Fold `(event_type, data_json)` pairs into serialized `(nodes_json, edges_json)` arrays.
+#[pyfunction]
+fn fold_events_json_to_snapshot(
+    py: Python<'_>,
+    events: Vec<(String, String)>,
+) -> PyResult<(String, String)> {
+    let folded = py
+        .allow_threads(move || fold_events::fold_events_json(&events))
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let nodes_json = serde_json::to_string(&folded.nodes)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let edges_json = serde_json::to_string(&folded.edges)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok((nodes_json, edges_json))
+}
+
+/// Fold `(event_type, data_json)` pairs directly into a checkpoint `data_json` payload.
+#[pyfunction]
+fn fold_events_json_to_checkpoint(
+    py: Python<'_>,
+    events: Vec<(String, String)>,
+    compacted_events: usize,
+    compacted_through: i64,
+    pre_compaction_hash: String,
+) -> PyResult<String> {
+    py.allow_threads(move || {
+        fold_events::fold_events_to_checkpoint_json(
+            &events,
+            compacted_events,
+            compacted_through,
+            &pre_compaction_hash,
+        )
+    })
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn hbllm_hcir_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNativeGraph>()?;
@@ -528,5 +565,7 @@ fn hbllm_hcir_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(topological_connected_components, m)?)?;
     m.add_function(wrap_pyfunction!(fast_collision_cone_sweep, m)?)?;
     m.add_function(wrap_pyfunction!(fast_geodesic_astar, m)?)?;
+    m.add_function(wrap_pyfunction!(fold_events_json_to_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(fold_events_json_to_checkpoint, m)?)?;
     Ok(())
 }

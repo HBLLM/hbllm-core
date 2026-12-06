@@ -84,6 +84,7 @@ class CognitiveSystemConfig:
     load_core_priors: bool = True
     custom_verification_stages: list[Any] | None = None
     max_events_per_store: int | None = 2000
+    sqlite_synchronous_full: bool = True
     postgres_dsn: str | None = None
     postgres_connection: Any | None = None
 
@@ -161,17 +162,14 @@ class CognitiveSystem:
         if self._closed:
             return
         self._closed = True
+        svc = self.services
+        p_ws = getattr(self.tiered_workspace, "persistent", None)
+        ont = getattr(svc, "ontology_store", None) or svc.extensions.get("ontology_store")
         stores = (
-            (
-                "persistent store",
-                getattr(getattr(self.tiered_workspace, "persistent", None), "event_store", None),
-            ),
-            (
-                "ontology store",
-                getattr(self.services, "ontology_store", None)
-                or self.services.extensions.get("ontology_store"),
-            ),
-            ("span store", getattr(self.services, "span_store", None)),
+            ("persistent store", getattr(p_ws, "event_store", None)),
+            ("ontology store", ont),
+            ("span store", getattr(svc, "span_store", None)),
+            ("hybrid span index", getattr(svc, "hybrid_span_index", None)),
         )
         for label, store_obj in stores:
             close_fn = getattr(store_obj, "close", None)
@@ -205,6 +203,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         max_events_per_store=cfg.max_events_per_store,
         postgres_dsn=cfg.postgres_dsn,
         postgres_connection=cfg.postgres_connection,
+        synchronous_full=cfg.sqlite_synchronous_full,
     )
 
     tiered_workspace = TieredWorkspace(

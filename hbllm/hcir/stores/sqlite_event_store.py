@@ -37,7 +37,6 @@ from hbllm.hcir.stores import (
     EventType,
     GraphEvent,
     IEventStore,
-    _resolve_compaction_split,
 )
 
 logger = logging.getLogger(__name__)
@@ -380,44 +379,95 @@ class SQLiteEventStore(IEventStore):
         retain_tail: int | None = None,
     ) -> int:
         """Compact prefix events into one SNAPSHOT_CREATED checkpoint row with intact hash chain."""
-        rows = self._conn.execute(
-            "SELECT * FROM hcir_events ORDER BY sequence ASC, id ASC"
-        ).fetchall()
-        events = [
-            GraphEvent(
-                sequence=r["sequence"],
-                event_type=r["event_type"],
-                timestamp=r["timestamp"],
-                author=r["author"],
-                data=json.loads(r["data_json"]),
-            )
-            for r in rows
-        ]
-        prefix, _suffix = _resolve_compaction_split(
-            events,
-            keep_after_sequence=keep_after_sequence,
-            max_events=max_events,
-            retain_tail=retain_tail,
-        )
-        if not prefix:
+        total = int(self._conn.execute("SELECT COUNT(*) FROM hcir_events").fetchone()[0])
+        if total < 2:
             return 0
+        if keep_after_sequence is not None:
+            cut = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM hcir_events WHERE sequence <= ?",
+                    (keep_after_sequence,),
+                ).fetchone()[0]
+            )
+        elif max_events is not None and total > max(1, max_events):
+            budget = max(1, max_events)
+            default_tail = max(0, (budget - 1) // 2)
+            tail_len = min(
+                max(0, retain_tail if retain_tail is not None else default_tail),
+                budget - 1,
+            )
+            cut = total - tail_len
+        else:
+            return 0
+        if cut < 2:
+            return 0
+
         from hbllm.hcir.snapshot import fold_events_to_snapshot_payload
 
-        cut = len(prefix)
-        suffix_rows = rows[cut:]
-        anchor_seq = prefix[-1].sequence
-        pre_hash = rows[cut - 1]["content_hash"]
-        nodes_data, edges_data = fold_events_to_snapshot_payload(prefix)
-        ckpt_data = {
-            "compacted_events": len(prefix),
-            "compacted_through": anchor_seq,
-            "pre_compaction_hash": pre_hash,
-            "nodes": nodes_data,
-            "edges": edges_data,
-        }
-        ckpt_json = json.dumps(ckpt_data, default=str)
+        anchor_row = self._conn.execute(
+            "SELECT sequence, content_hash, tenant_id FROM hcir_events "
+            "ORDER BY sequence ASC, id ASC LIMIT 1 OFFSET ?",
+            (cut - 1,),
+        ).fetchone()
+        if anchor_row is None:
+            return 0
+        anchor_seq = int(anchor_row["sequence"])
+        pre_hash = str(anchor_row["content_hash"])
+        anchor_tenant = str(anchor_row["tenant_id"] or "default")
+
+        suffix_rows = self._conn.execute(
+            "SELECT sequence, event_type, author, tenant_id, timestamp, data_json "
+            "FROM hcir_events ORDER BY sequence ASC, id ASC LIMIT -1 OFFSET ?",
+            (cut,),
+        ).fetchall()
+
+        ckpt_json: str | None = None
+        try:
+            import hbllm_hcir_graph
+
+            fold_fn = getattr(hbllm_hcir_graph, "fold_events_json_to_checkpoint", None)
+            if callable(fold_fn):
+                raw_prefix = [
+                    (str(r[0]), str(r[1]))
+                    for r in self._conn.execute(
+                        "SELECT event_type, data_json FROM hcir_events "
+                        "ORDER BY sequence ASC, id ASC LIMIT ?",
+                        (cut,),
+                    ).fetchall()
+                ]
+                ckpt_json = fold_fn(raw_prefix, cut, anchor_seq, pre_hash)
+        except Exception:
+            ckpt_json = None
+
+        if ckpt_json is None:
+
+            def _stream_prefix() -> Iterator[GraphEvent]:
+                p_cur = self._conn.execute(
+                    "SELECT sequence, event_type, timestamp, author, data_json "
+                    "FROM hcir_events ORDER BY sequence ASC, id ASC LIMIT ?",
+                    (cut,),
+                )
+                while chunk := p_cur.fetchmany(1000):
+                    for r in chunk:
+                        yield GraphEvent(
+                            sequence=r["sequence"],
+                            event_type=r["event_type"],
+                            timestamp=r["timestamp"],
+                            author=r["author"],
+                            data=json.loads(r["data_json"]),
+                        )
+
+            nodes_data, edges_data = fold_events_to_snapshot_payload(_stream_prefix())
+            ckpt_data = {
+                "compacted_events": cut,
+                "compacted_through": anchor_seq,
+                "pre_compaction_hash": pre_hash,
+                "nodes": nodes_data,
+                "edges": edges_data,
+            }
+            ckpt_json = json.dumps(ckpt_data, default=str)
         now = time.time()
-        ckpt_tenant = str(self._tenant_id or rows[cut - 1]["tenant_id"] or "default")
+        ckpt_tenant = str(self._tenant_id or anchor_tenant or "default")
         ckpt_hash = self._hash_event(
             anchor_seq,
             str(EventType.SNAPSHOT_CREATED),
@@ -482,16 +532,18 @@ class SQLiteEventStore(IEventStore):
             raise
         self._last_hash = prev_hash
         self._event_count = len(rebuilt_rows)
-        return len(rows) - len(rebuilt_rows)
+        return total - len(rebuilt_rows)
 
-    def get_events(
+    def iter_events(
         self,
         from_sequence: int = 0,
         to_sequence: int | None = None,
         event_types: list[EventType] | None = None,
-    ) -> list[GraphEvent]:
-        """Retrieve events in sequence order."""
-        query = "SELECT * FROM hcir_events WHERE sequence >= ?"
+        *,
+        batch_size: int = 2000,
+    ) -> Iterator[GraphEvent]:
+        """Stream events in sequence order in bounded SQLite fetch batches."""
+        query = "SELECT sequence, event_type, timestamp, author, data_json FROM hcir_events WHERE sequence >= ?"
         params: list[Any] = [from_sequence]
 
         if to_sequence is not None:
@@ -503,21 +555,33 @@ class SQLiteEventStore(IEventStore):
             query += f" AND event_type IN ({placeholders})"
             params.extend(event_types)
 
-        query += " ORDER BY sequence ASC"
+        query += " ORDER BY sequence ASC, id ASC"
         cursor = self._conn.execute(query, params)
-
-        events = []
-        for row in cursor:
-            events.append(
-                GraphEvent(
+        step = max(1, int(batch_size))
+        while chunk := cursor.fetchmany(step):
+            for row in chunk:
+                yield GraphEvent(
                     sequence=row["sequence"],
                     event_type=row["event_type"],
                     timestamp=row["timestamp"],
                     author=row["author"],
                     data=json.loads(row["data_json"]),
                 )
+
+    def get_events(
+        self,
+        from_sequence: int = 0,
+        to_sequence: int | None = None,
+        event_types: list[EventType] | None = None,
+    ) -> list[GraphEvent]:
+        """Retrieve events in sequence order."""
+        return list(
+            self.iter_events(
+                from_sequence=from_sequence,
+                to_sequence=to_sequence,
+                event_types=event_types,
             )
-        return events
+        )
 
     def latest_sequence(self) -> int:
         return self._sequence

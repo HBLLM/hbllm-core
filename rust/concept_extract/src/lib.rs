@@ -150,10 +150,88 @@ fn extract_query_rules(queries: Vec<String>) -> Vec<String> {
     extract_rules(&queries)
 }
 
+pub mod propositions;
+
+type PropTuple = (
+    String,
+    String,
+    String,
+    String,
+    bool,
+    Vec<(String, String)>,
+    usize,
+    usize,
+);
+
 /// Extract keywords from a single text (with stopword removal).
 #[pyfunction]
 fn extract_text_keywords(text: &str) -> Vec<String> {
     extract_keywords(text).into_iter().collect()
+}
+
+/// Extract structured propositions from one document in Rust.
+#[pyfunction]
+#[pyo3(signature = (text, include_extended=true, max_len=600))]
+fn extract_propositions_text(
+    py: Python<'_>,
+    text: &str,
+    include_extended: bool,
+    max_len: usize,
+) -> Vec<PropTuple> {
+    py.allow_threads(|| {
+        propositions::extract_propositions_doc(text, include_extended, max_len)
+            .into_iter()
+            .map(|p| {
+                (
+                    p.subject,
+                    p.relation,
+                    p.obj,
+                    p.sentence,
+                    p.polarity,
+                    p.modifiers,
+                    p.paragraph_idx,
+                    p.sentence_idx,
+                )
+            })
+            .collect()
+    })
+}
+
+/// Extract structured propositions from a batch of `(doc_id, text)` items in parallel via Rayon.
+#[pyfunction]
+#[pyo3(signature = (docs, include_extended=true, max_len=600))]
+fn extract_propositions_batch(
+    py: Python<'_>,
+    docs: Vec<(String, String)>,
+    include_extended: bool,
+    max_len: usize,
+) -> Vec<Vec<PropTuple>> {
+    py.allow_threads(move || {
+        let borrowed: Vec<(&str, &str)> = docs
+            .iter()
+            .map(|(did, txt)| (did.as_str(), txt.as_str()))
+            .collect();
+        propositions::extract_propositions_parallel(&borrowed, include_extended, max_len)
+            .into_iter()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.subject,
+                            p.relation,
+                            p.obj,
+                            p.sentence,
+                            p.polarity,
+                            p.modifiers,
+                            p.paragraph_idx,
+                            p.sentence_idx,
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    })
 }
 
 #[pymodule]
@@ -162,6 +240,8 @@ fn hbllm_concept_extract(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cluster_by_keywords, m)?)?;
     m.add_function(wrap_pyfunction!(extract_query_rules, m)?)?;
     m.add_function(wrap_pyfunction!(extract_text_keywords, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_propositions_text, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_propositions_batch, m)?)?;
     Ok(())
 }
 

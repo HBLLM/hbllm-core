@@ -57,6 +57,11 @@ HBLLM is a **human-brain-inspired, event-sourced Cognitive OS and homoiconic neu
     - **Uniform Bottom-Up Learning:** Every domain (planning, wording/language, reasoning, physical devices) feeds ISA v2 `InstructionStream` traces into the single `LibraryLearner`, folding against pre-learned `SkillNode`s (`Opcode.CALL`) so higher-level skills compose bottom-up from prior knowledge.
     - **Minimal Seed + Plugin Role Training:** Seed only the minimum knowledge needed to bootstrap learning, and deliver role-specific curricula via `plugins/` rather than core code (e.g., for a washing machine, an everyday user starts with basic button/action affordances and learns *when* to use them from experience; a technician uses a separate plugin training flow to learn fault diagnosis and repair on the exact same core).
 
+11. **Rust-First Core Migration Directive (Toward Pure Rust `hbllm-core`):**
+    > *"Implement core systems Rust-first; treat Python core modules as transitional parity shells."*
+    - Build all new Layer-0 ALUs, storage/indexing engines, binary snapshots, parsers, VM/unification hot paths, and cortical compute in `core/rust/` (using pure-Rust `rlib` crates + thin `cdylib` PyO3 wrappers, GIL-free `rayon`/`tokio`, and zero unjustified `unsafe`) per [`.agents/rules/rust_first_migration.md`](.agents/rules/rust_first_migration.md).
+    - Keep Python strictly at the outer ecosystem/ML boundary (HF `datasets`, PyTorch CUDA/MPS GPU encoders, FastAPI/plugins) while steadily migrating core capabilities (`R0` storage/search → `R1` parsers → `R2` VM/kernel → `R3` cortical/reasoning → `R4` standalone Rust binary & C/UniFFI for Flutter/mobile).
+
 ---
 
 ## 2. The Cortical Epistemic Loop (`hbllm.hcir.world`)
@@ -217,16 +222,17 @@ for act_word in ("push", "move", "grab", "pull"):
 
 ---
 
-## 6. Rust Substrate & Build Workflow (`rust/hcir_graph`)
+## 6. Rust Substrate, Build Workflow & Pure-Rust Roadmap (`core/rust/`)
 
-Native PyO3 acceleration lives across 10 crates under `core/rust/` (including `hcir_graph`, `simulation_engine`, `structure_matcher`, `perception`, `compute_kernel`), each with an identical Python fallback:
+Pure-Rust acceleration spans 10 crates under `core/rust/` (including `hcir_graph`, `simulation_engine`, `structure_matcher`, `perception`, `compute_kernel`, `concept_extract`, `semantic_search`) exposed via PyO3, targeting full migration of core cognition into standalone Rust (`R0`–`R4`, `.agents/rules/rust_first_migration.md`):
 
 ```bash
 cd core/rust/hcir_graph && maturin develop --release
+cargo test --workspace && cargo clippy --all-targets -- -D warnings
 ```
 
-- **Parity:** `NativeGraphAdapter` must match pure-Python semantics; divergences raise `SubstrateDivergenceError`.
-- **Health & Fork/Diff:** `CognitiveGraph.native_health()` reports substrate status; `graph.fork()` is copy-on-write with `O(dirty)` `workspace.diff_branch()`. See `docs/architecture/graph_substrate.md`.
+- **Pure-Rust First & Crate Split:** Keep pure-Rust core logic in GIL-free `rlib` modules and PyO3 glue in thin `cdylib` shims so crates also compile cleanly into standalone binaries and C/UniFFI mobile targets (Flutter/Android/iOS).
+- **Parity & Fork/Diff:** `NativeGraphAdapter` must match pure-Python semantics during transition (`SubstrateDivergenceError` on divergence); `CognitiveGraph.native_health()` reports substrate status and `graph.fork()` is copy-on-write with `O(dirty)` `workspace.diff_branch()`. See `docs/architecture/graph_substrate.md`.
 
 ---
 
@@ -236,7 +242,7 @@ cd core/rust/hcir_graph && maturin develop --release
 HBLLM/core/
 ├── AGENTS.md                        # Authoritative project instructions (< 24 KB rule limit)
 ├── .agents/
-│   ├── rules/                       # Always-on rules (general_intelligence, homoiconic_symbolic_vm, governance_and_io)
+│   ├── rules/                       # Always-on rules (general_intelligence, homoiconic_symbolic_vm, governance_and_io, rust_first_migration)
 │   └── skills/                      # On-demand skills (hcir-symbolic-vm, rust-alu-and-snn-substrate, ...)
 ├── hbllm/
 │   ├── hcir/                        # Pure-HCIR Cognitive OS (0 LLM imports)
@@ -281,7 +287,7 @@ HBLLM/core/
 
 ## 9. Engineering Standards, Skills & Workflows
 
-- **Python 3.11+**, `from __future__ import annotations` at top of `.py` files, strict static typing (`<= 2,600` LOC cap), Ruff/MyPy clean, preserve docstrings.
+- **Rust & Python Standards:** Pure-Rust first for core (`cargo test`, `cargo clippy`, zero unjustified `unsafe`); Python 3.11+ (`from __future__ import annotations`, strict static typing, `<= 2,600` LOC cap, Ruff/MyPy clean, preserve docstrings) for outer orchestration & plugins.
 - **Workspace Skills:** Activate `.agents/skills/` before editing the ISA/VM (`hcir-symbolic-vm`), Rust/SNN/planning ALUs (`rust-alu-and-snn-substrate`), compiler/language (`embodied-construction-grammar`), world/ALUs (`cortical-alu-and-world-migration`), skill induction (`wake-sleep-skill-consolidation`), or final verification (`hcir-architecture-verification`).
 - **Validation Commands (from `HBLLM/core/`):**
   ```bash
@@ -296,7 +302,7 @@ HBLLM/core/
 ## 10. Quick Decision Checklist for Agents
 
 Before completing any task, verify:
-1. [ ] **Code = CPU, Graph = Mind:** Cognition lives as HCIR programs/constructions/posteriors rather than Python `if/else` or lexical tables?
+1. [ ] **Code = CPU, Graph = Mind & Rust-First Core:** Cognition lives as HCIR programs/constructions/posteriors; new core hot paths/ALUs/stores implemented Rust-first in `core/rust/`?
 2. [ ] **State Ownership & Tenancy:** All mutations go via `TransactionManager` / `commit_operations` with strict `tenant_id` scoping?
 3. [ ] **Homoiconic Skills & Governance:** Learned `SkillNode`s carry executable `bytecode_stream`s; ADR 009 taint firewall & normative tiers enforced?
 4. [ ] **LLM-Free & Semantic Orthogonality:** Zero LLM/`skfuzzy`/`FuzzyNode`, `FuzzyAssertion` separate from `EpistemicBelief`, only `priors.md` innate priors?

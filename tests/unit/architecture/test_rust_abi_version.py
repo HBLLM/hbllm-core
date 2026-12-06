@@ -19,6 +19,8 @@ def test_native_graph_module_abi() -> None:
         "topological_connected_components",
         "fast_geodesic_astar",
         "fast_collision_cone_sweep",
+        "fold_events_json_to_snapshot",
+        "fold_events_json_to_checkpoint",
     ):
         assert hasattr(hbllm_hcir_graph, sym), f"Missing required Rust symbol: {sym}"
 
@@ -97,6 +99,15 @@ def test_native_semantic_search_abi_and_ffi_bounds() -> None:
         assert hasattr(hbllm_semantic_search, sym), f"Missing required Rust symbol: {sym}"
 
     idx = hbllm_semantic_search.NativeHybridSpanIndex()
+    for method_name in (
+        "upsert_span",
+        "upsert_spans_batch",
+        "save_snapshot",
+        "load_snapshot",
+        "load_from_snapshot",
+        "get_section_path",
+    ):
+        assert hasattr(idx, method_name), f"Missing NativeHybridSpanIndex method: {method_name}"
     idx.upsert_span("t1", "s1", "d1", 0, "hello rust world", ["hello_rust"], [1.0, 0.0])
     assert idx.span_count("t1") == 1
     assert idx.remove_span("t1", "s1") is True
@@ -178,7 +189,12 @@ def test_all_other_native_crates_abi() -> None:
     import hbllm_tokenizer_rs
 
     expected = {
-        hbllm_concept_extract: ("extract_text_keywords", "extract_query_rules"),
+        hbllm_concept_extract: (
+            "extract_text_keywords",
+            "extract_query_rules",
+            "extract_propositions_text",
+            "extract_propositions_batch",
+        ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
         hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
         hbllm_perception_rs: ("VisionEngine", "ChangeDetector"),

@@ -38,6 +38,17 @@ struct SpanRecord {
     active: bool,
 }
 
+type BatchSpanItem = (
+    String,
+    String,
+    String,
+    usize,
+    String,
+    Vec<String>,
+    Vec<f64>,
+    Option<Vec<String>>,
+);
+
 #[derive(Default)]
 struct TenantIndex {
     spans: Vec<SpanRecord>,
@@ -46,6 +57,7 @@ struct TenantIndex {
     postings: HashMap<String, HashMap<usize, usize>>,
     symbol_postings: HashMap<String, HashSet<usize>>,
     doc_freqs: HashMap<String, usize>,
+    section_paths: HashMap<String, Vec<String>>,
     active_count: usize,
     total_doc_len: usize,
 }
@@ -513,7 +525,7 @@ impl NativeHybridSpanIndex {
         }
     }
 
-    #[pyo3(signature = (tenant_id, span_id, doc_id, ordinal, text, symbols=vec![], dense_vec=vec![]))]
+    #[pyo3(signature = (tenant_id, span_id, doc_id, ordinal, text, symbols=vec![], dense_vec=vec![], section_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn upsert_span(
         &mut self,
@@ -524,11 +536,43 @@ impl NativeHybridSpanIndex {
         text: String,
         symbols: Vec<String>,
         dense_vec: Vec<f64>,
+        section_path: Option<Vec<String>>,
     ) {
+        let idx = self.tenants.entry(tenant_id).or_default();
+        if let Some(sec) = section_path {
+            if sec.is_empty() {
+                idx.section_paths.remove(&span_id);
+            } else {
+                idx.section_paths.insert(span_id.clone(), sec);
+            }
+        }
+        idx.upsert(span_id, doc_id, ordinal, text, symbols, dense_vec);
+    }
+
+    /// Upsert an entire batch of spans across tenants in a single PyO3 call.
+    fn upsert_spans_batch(&mut self, items: Vec<BatchSpanItem>) -> usize {
+        let count = items.len();
+        for (tenant_id, span_id, doc_id, ordinal, text, symbols, dense_vec, section_path) in items {
+            let idx = self.tenants.entry(tenant_id).or_default();
+            if let Some(sec) = section_path {
+                if sec.is_empty() {
+                    idx.section_paths.remove(&span_id);
+                } else {
+                    idx.section_paths.insert(span_id.clone(), sec);
+                }
+            }
+            idx.upsert(span_id, doc_id, ordinal, text, symbols, dense_vec);
+        }
+        count
+    }
+
+    /// Return the stored section_path tuple for an indexed span, if recorded.
+    fn get_section_path(&self, tenant_id: &str, span_id: &str) -> Vec<String> {
         self.tenants
-            .entry(tenant_id)
-            .or_default()
-            .upsert(span_id, doc_id, ordinal, text, symbols, dense_vec);
+            .get(tenant_id)
+            .and_then(|t| t.section_paths.get(span_id))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn remove_span(&mut self, tenant_id: &str, span_id: &str) -> bool {
@@ -566,6 +610,78 @@ impl NativeHybridSpanIndex {
         };
         t.query(query_text, top_k, query_vec.as_deref(), doc_filter)
     }
+
+    /// Persist all active tenant spans into an atomic compressed `.hbhs` snapshot file.
+    fn save_snapshot(&self, path: &str) -> PyResult<usize> {
+        let mut sorted_tenants: Vec<(&str, &TenantIndex)> =
+            self.tenants.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        sorted_tenants.sort_by_key(|(k, _)| *k);
+
+        let payload: Vec<(&str, Vec<crate::snapshot_io::SnapshotSpan>)> = sorted_tenants
+            .into_iter()
+            .filter(|(_, t)| t.active_count > 0)
+            .map(|(tenant_id, t)| {
+                let spans = t
+                    .spans
+                    .iter()
+                    .filter(|s| s.active)
+                    .map(|s| {
+                        let mut symbols: Vec<String> = s.symbols_exact.iter().cloned().collect();
+                        symbols.sort();
+                        let section_path =
+                            t.section_paths.get(&s.span_id).cloned().unwrap_or_default();
+                        crate::snapshot_io::SnapshotSpan {
+                            span_id: s.span_id.clone(),
+                            doc_id: s.doc_id.clone(),
+                            ordinal: s.ordinal,
+                            text: s.text_raw.clone(),
+                            symbols,
+                            section_path,
+                            dense_vec: s.dense_vec.clone(),
+                        }
+                    })
+                    .collect();
+                (tenant_id, spans)
+            })
+            .collect();
+
+        crate::snapshot_io::write_index_snapshot(std::path::Path::new(path), &payload)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+    }
+
+    /// Replace index state from an existing compressed `.hbhs` snapshot file.
+    fn load_snapshot(&mut self, path: &str) -> PyResult<usize> {
+        let loaded = crate::snapshot_io::read_index_snapshot(std::path::Path::new(path))
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        self.tenants.clear();
+        let mut total: usize = 0;
+        for (tenant_id, spans) in loaded {
+            let idx = self.tenants.entry(tenant_id).or_default();
+            for s in spans {
+                total += 1;
+                if !s.section_path.is_empty() {
+                    idx.section_paths.insert(s.span_id.clone(), s.section_path);
+                }
+                idx.upsert(
+                    s.span_id,
+                    s.doc_id,
+                    s.ordinal,
+                    s.text,
+                    s.symbols,
+                    s.dense_vec,
+                );
+            }
+        }
+        Ok(total)
+    }
+
+    /// Construct a new `NativeHybridSpanIndex` directly from a `.hbhs` snapshot file.
+    #[staticmethod]
+    fn load_from_snapshot(path: &str) -> PyResult<Self> {
+        let mut idx = Self::new();
+        idx.load_snapshot(path)?;
+        Ok(idx)
+    }
 }
 
 #[cfg(test)]
@@ -583,6 +699,7 @@ mod tests {
             "fn calculate_tax_rate(amount: f64) -> f64 { amount * 0.15 }".into(),
             vec!["calculate_tax_rate".into()],
             vec![],
+            Some(vec!["tax".into()]),
         );
         idx.upsert_span(
             "t2".into(),
@@ -592,6 +709,7 @@ mod tests {
             "fn calculate_tax_rate(amount: f64) -> f64 { amount * 0.99 }".into(),
             vec!["calculate_tax_rate".into()],
             vec![],
+            None,
         );
 
         let hits_t1 = idx.query("t1", "calculate_tax_rate", 5, None, None);
@@ -599,6 +717,22 @@ mod tests {
         assert_eq!(hits_t1[0].0, "s0");
         assert!(hits_t1[0].4 >= 2.0);
         assert!(hits_t1[0].9 == Some(3));
+        assert_eq!(idx.get_section_path("t1", "s0"), vec!["tax".to_string()]);
+
+        // Snapshot binary roundtrip via R0 pure-Rust persistence
+        let snap_path =
+            std::env::temp_dir().join(format!("native_idx_{}.hbhs", std::process::id()));
+        let saved = idx.save_snapshot(snap_path.to_str().unwrap()).unwrap();
+        assert_eq!(saved, 2);
+        let reloaded =
+            NativeHybridSpanIndex::load_from_snapshot(snap_path.to_str().unwrap()).unwrap();
+        assert_eq!(reloaded.span_count("t1"), 1);
+        assert_eq!(reloaded.span_count("t2"), 1);
+        assert_eq!(
+            reloaded.get_section_path("t1", "s0"),
+            vec!["tax".to_string()]
+        );
+        let _ = std::fs::remove_file(&snap_path);
 
         // Update s0 incrementally and verify removal decrements cleanly
         idx.upsert_span(
@@ -609,6 +743,7 @@ mod tests {
             "def compute_discount(x): return x * 0.1".into(),
             vec!["compute_discount".into()],
             vec![],
+            None,
         );
         assert_eq!(idx.span_count("t1"), 1);
         assert!(idx

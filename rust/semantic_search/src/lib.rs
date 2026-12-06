@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 
 mod hybrid_index;
 pub use hybrid_index::NativeHybridSpanIndex;
+mod snapshot_io;
 mod span_ops;
 pub use span_ops::{
     compress_span_blob, decompress_span_blob, native_chunk_and_extract,
