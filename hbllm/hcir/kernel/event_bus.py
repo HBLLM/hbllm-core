@@ -102,6 +102,10 @@ class KernelEventType(StrEnum):
     AUDIO_PATCH_EMITTED = "audio.patch_emitted"
     AUDIO_INPUT_RECEIVED = "audio.input_received"
 
+    # Real-time bidirectional universal sensory telemetry
+    SENSORY_PATCH_EMITTED = "sensory.patch_emitted"
+    SENSORY_INPUT_RECEIVED = "sensory.input_received"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Kernel Event

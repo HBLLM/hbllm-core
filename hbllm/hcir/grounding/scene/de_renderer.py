@@ -816,5 +816,9 @@ class ImageToSymbolicDeRenderer:
             max_regions=max_regions,
             use_native=use_native,
         )
-        workspace.commit_operations(result.operations, author="symbolic_de_renderer")
+        workspace.commit_operations(
+            result.operations,
+            author="symbolic_de_renderer",
+            tenant_id=tenant_id,
+        )
         return result

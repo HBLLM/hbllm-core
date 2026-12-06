@@ -69,6 +69,17 @@ from hbllm.hcir.grounding.contracts.scene import (
     SymbolicObjectForm,
     Transform2D,
 )
+from hbllm.hcir.grounding.contracts.sensory_scene import (
+    DiscreteSensorReading,
+    SensoryChannelSpec,
+    SensoryInputEvent,
+    SensoryNode,
+    SensoryOp,
+    SensoryPacket,
+    SensoryPatch,
+    SensoryPatchOp,
+    SensoryPatchOpType,
+)
 
 __all__ = [
     # Enums
@@ -134,4 +145,14 @@ __all__ = [
     "AudioPatchOp",
     "AudioPatch",
     "AudioInputEvent",
+    # Symbolic Universal Sensory
+    "SensoryOp",
+    "SensoryPatchOpType",
+    "SensoryChannelSpec",
+    "SensoryNode",
+    "DiscreteSensorReading",
+    "SensoryPacket",
+    "SensoryPatchOp",
+    "SensoryPatch",
+    "SensoryInputEvent",
 ]

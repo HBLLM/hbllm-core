@@ -207,6 +207,16 @@ def test_all_other_native_crates_abi() -> None:
             "extract_audio_primitives",
             "synthesize_audio_primitives",
             "compute_audio_residual",
+            "ExtractedSignalPrimitive",
+            "ExtractedFieldPrimitive",
+            "ExtractedPointCluster",
+            "extract_sensory_signals",
+            "synthesize_sensory_signals",
+            "compute_signal_residual",
+            "extract_sensory_field",
+            "synthesize_sensory_field",
+            "compute_field_residual",
+            "extract_point_clusters",
         ),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
@@ -228,3 +238,9 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.extract_audio_primitives(b"not_a_wav")
     with pytest.raises(ValueError):
         hbllm_perception_rs.compute_audio_residual(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_sensory_signals([], 100.0)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_sensory_field([1.0], 2, 2)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_point_clusters([], 0.0)

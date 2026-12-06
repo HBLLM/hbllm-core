@@ -10,6 +10,7 @@ pub mod audio_primitives;
 pub mod change_detector;
 pub mod preprocessing;
 pub mod primitives;
+pub mod sensory_primitives;
 
 use audio_primitives::{
     compute_pcm_spectral_residual, decode_wav_pcm16, encode_wav_pcm16,
@@ -18,6 +19,16 @@ use audio_primitives::{
 use change_detector::ChangeDetector;
 use preprocessing::{perceptual_hash, preprocess_image};
 use primitives::{compute_rgba_residual, extract_primitives_from_rgba, ExtractedPrimitive};
+use sensory_primitives::{
+    compute_field_residual as compute_field_residual_rs,
+    compute_signal_residual as compute_signal_residual_rs,
+    extract_field_primitives as extract_field_primitives_rs,
+    extract_point_clusters as extract_point_clusters_rs,
+    extract_signal_primitives as extract_signal_primitives_rs,
+    synthesize_field_primitives as synthesize_field_primitives_rs,
+    synthesize_signal_primitives as synthesize_signal_primitives_rs, ExtractedFieldPrimitive,
+    ExtractedPointCluster, ExtractedSignalPrimitive,
+};
 
 #[pyclass(name = "ChangeDetector", module = "hbllm_perception_rs")]
 pub struct PyChangeDetector {
@@ -563,16 +574,517 @@ pub fn compute_audio_residual(wav_a_bytes: &[u8], wav_b_bytes: &[u8]) -> PyResul
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+#[pyclass(name = "ExtractedSignalPrimitive", module = "hbllm_perception_rs")]
+#[derive(Clone)]
+pub struct PyExtractedSignalPrimitive {
+    #[pyo3(get, set)]
+    pub kind: String,
+    #[pyo3(get, set)]
+    pub channel: String,
+    #[pyo3(get, set)]
+    pub start_s: f32,
+    #[pyo3(get, set)]
+    pub duration_s: f32,
+    #[pyo3(get, set)]
+    pub v0: f32,
+    #[pyo3(get, set)]
+    pub v1: f32,
+    #[pyo3(get, set)]
+    pub mean: f32,
+    #[pyo3(get, set)]
+    pub std_dev: f32,
+    #[pyo3(get, set)]
+    pub amplitude: f32,
+    #[pyo3(get, set)]
+    pub freq_hz: f32,
+    #[pyo3(get, set)]
+    pub slope: f32,
+    #[pyo3(get, set)]
+    pub confidence: f32,
+}
+
+impl From<ExtractedSignalPrimitive> for PyExtractedSignalPrimitive {
+    fn from(p: ExtractedSignalPrimitive) -> Self {
+        Self {
+            kind: p.kind,
+            channel: p.channel,
+            start_s: p.start_s,
+            duration_s: p.duration_s,
+            v0: p.v0,
+            v1: p.v1,
+            mean: p.mean,
+            std_dev: p.std_dev,
+            amplitude: p.amplitude,
+            freq_hz: p.freq_hz,
+            slope: p.slope,
+            confidence: p.confidence,
+        }
+    }
+}
+
+impl From<&PyExtractedSignalPrimitive> for ExtractedSignalPrimitive {
+    fn from(p: &PyExtractedSignalPrimitive) -> Self {
+        Self {
+            kind: p.kind.clone(),
+            channel: p.channel.clone(),
+            start_s: p.start_s,
+            duration_s: p.duration_s,
+            v0: p.v0,
+            v1: p.v1,
+            mean: p.mean,
+            std_dev: p.std_dev,
+            amplitude: p.amplitude,
+            freq_hz: p.freq_hz,
+            slope: p.slope,
+            confidence: p.confidence,
+        }
+    }
+}
+
+#[pymethods]
+impl PyExtractedSignalPrimitive {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        kind="constant",
+        channel="default",
+        start_s=0.0,
+        duration_s=1.0,
+        v0=0.0,
+        v1=0.0,
+        mean=0.0,
+        std_dev=0.0,
+        amplitude=0.0,
+        freq_hz=0.0,
+        slope=0.0,
+        confidence=0.9
+    ))]
+    pub fn new(
+        kind: &str,
+        channel: &str,
+        start_s: f32,
+        duration_s: f32,
+        v0: f32,
+        v1: f32,
+        mean: f32,
+        std_dev: f32,
+        amplitude: f32,
+        freq_hz: f32,
+        slope: f32,
+        confidence: f32,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            channel: channel.to_string(),
+            start_s,
+            duration_s,
+            v0,
+            v1,
+            mean,
+            std_dev,
+            amplitude,
+            freq_hz,
+            slope,
+            confidence,
+        }
+    }
+
+    pub fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("kind", &self.kind)?;
+        d.set_item("channel", &self.channel)?;
+        d.set_item("start_s", self.start_s)?;
+        d.set_item("duration_s", self.duration_s)?;
+        d.set_item("v0", self.v0)?;
+        d.set_item("v1", self.v1)?;
+        d.set_item("mean", self.mean)?;
+        d.set_item("std_dev", self.std_dev)?;
+        d.set_item("amplitude", self.amplitude)?;
+        d.set_item("freq_hz", self.freq_hz)?;
+        d.set_item("slope", self.slope)?;
+        d.set_item("confidence", self.confidence)?;
+        Ok(d.unbind())
+    }
+}
+
+#[pyclass(name = "ExtractedFieldPrimitive", module = "hbllm_perception_rs")]
+#[derive(Clone)]
+pub struct PyExtractedFieldPrimitive {
+    #[pyo3(get, set)]
+    pub kind: String,
+    #[pyo3(get, set)]
+    pub cx: f32,
+    #[pyo3(get, set)]
+    pub cy: f32,
+    #[pyo3(get, set)]
+    pub w: f32,
+    #[pyo3(get, set)]
+    pub h: f32,
+    #[pyo3(get, set)]
+    pub area: u32,
+    #[pyo3(get, set)]
+    pub peak_value: f32,
+    #[pyo3(get, set)]
+    pub mean_value: f32,
+    #[pyo3(get, set)]
+    pub gx: f32,
+    #[pyo3(get, set)]
+    pub gy: f32,
+    #[pyo3(get, set)]
+    pub baseline: f32,
+    #[pyo3(get, set)]
+    pub confidence: f32,
+}
+
+impl From<ExtractedFieldPrimitive> for PyExtractedFieldPrimitive {
+    fn from(p: ExtractedFieldPrimitive) -> Self {
+        Self {
+            kind: p.kind,
+            cx: p.cx,
+            cy: p.cy,
+            w: p.w,
+            h: p.h,
+            area: p.area,
+            peak_value: p.peak_value,
+            mean_value: p.mean_value,
+            gx: p.gx,
+            gy: p.gy,
+            baseline: p.baseline,
+            confidence: p.confidence,
+        }
+    }
+}
+
+impl From<&PyExtractedFieldPrimitive> for ExtractedFieldPrimitive {
+    fn from(p: &PyExtractedFieldPrimitive) -> Self {
+        Self {
+            kind: p.kind.clone(),
+            cx: p.cx,
+            cy: p.cy,
+            w: p.w,
+            h: p.h,
+            area: p.area,
+            peak_value: p.peak_value,
+            mean_value: p.mean_value,
+            gx: p.gx,
+            gy: p.gy,
+            baseline: p.baseline,
+            confidence: p.confidence,
+        }
+    }
+}
+
+#[pymethods]
+impl PyExtractedFieldPrimitive {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        kind="contact_patch",
+        cx=0.0,
+        cy=0.0,
+        w=2.0,
+        h=2.0,
+        area=4,
+        peak_value=1.0,
+        mean_value=0.8,
+        gx=0.0,
+        gy=0.0,
+        baseline=0.0,
+        confidence=0.9
+    ))]
+    pub fn new(
+        kind: &str,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        area: u32,
+        peak_value: f32,
+        mean_value: f32,
+        gx: f32,
+        gy: f32,
+        baseline: f32,
+        confidence: f32,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            cx,
+            cy,
+            w,
+            h,
+            area,
+            peak_value,
+            mean_value,
+            gx,
+            gy,
+            baseline,
+            confidence,
+        }
+    }
+
+    pub fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("kind", &self.kind)?;
+        d.set_item("cx", self.cx)?;
+        d.set_item("cy", self.cy)?;
+        d.set_item("w", self.w)?;
+        d.set_item("h", self.h)?;
+        d.set_item("area", self.area)?;
+        d.set_item("peak_value", self.peak_value)?;
+        d.set_item("mean_value", self.mean_value)?;
+        d.set_item("gx", self.gx)?;
+        d.set_item("gy", self.gy)?;
+        d.set_item("baseline", self.baseline)?;
+        d.set_item("confidence", self.confidence)?;
+        Ok(d.unbind())
+    }
+}
+
+#[pyclass(name = "ExtractedPointCluster", module = "hbllm_perception_rs")]
+#[derive(Clone)]
+pub struct PyExtractedPointCluster {
+    #[pyo3(get)]
+    pub cx: f32,
+    #[pyo3(get)]
+    pub cy: f32,
+    #[pyo3(get)]
+    pub cz: f32,
+    #[pyo3(get)]
+    pub sx: f32,
+    #[pyo3(get)]
+    pub sy: f32,
+    #[pyo3(get)]
+    pub sz: f32,
+    #[pyo3(get)]
+    pub count: u32,
+    #[pyo3(get)]
+    pub confidence: f32,
+}
+
+impl From<ExtractedPointCluster> for PyExtractedPointCluster {
+    fn from(p: ExtractedPointCluster) -> Self {
+        Self {
+            cx: p.cx,
+            cy: p.cy,
+            cz: p.cz,
+            sx: p.sx,
+            sy: p.sy,
+            sz: p.sz,
+            count: p.count,
+            confidence: p.confidence,
+        }
+    }
+}
+
+#[pymethods]
+impl PyExtractedPointCluster {
+    pub fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("cx", self.cx)?;
+        d.set_item("cy", self.cy)?;
+        d.set_item("cz", self.cz)?;
+        d.set_item("sx", self.sx)?;
+        d.set_item("sy", self.sy)?;
+        d.set_item("sz", self.sz)?;
+        d.set_item("count", self.count)?;
+        d.set_item("confidence", self.confidence)?;
+        Ok(d.unbind())
+    }
+}
+
+fn _extract_signal_prim_arg(item: &Bound<'_, PyAny>) -> PyResult<ExtractedSignalPrimitive> {
+    if let Ok(py_prim) = item.extract::<PyExtractedSignalPrimitive>() {
+        return Ok(ExtractedSignalPrimitive::from(&py_prim));
+    }
+    let d = item.downcast::<PyDict>().map_err(|_| {
+        pyo3::exceptions::PyTypeError::new_err(
+            "signal primitives entries must be ExtractedSignalPrimitive or dict",
+        )
+    })?;
+    let kind = d
+        .get_item("kind")?
+        .and_then(|v| v.extract::<String>().ok())
+        .unwrap_or_else(|| "constant".to_string());
+    let channel = d
+        .get_item("channel")?
+        .and_then(|v| v.extract::<String>().ok())
+        .unwrap_or_else(|| "default".to_string());
+    Ok(ExtractedSignalPrimitive {
+        kind,
+        channel,
+        start_s: _dict_f32(d, "start_s", 0.0),
+        duration_s: _dict_f32(d, "duration_s", 1.0),
+        v0: _dict_f32(d, "v0", 0.0),
+        v1: _dict_f32(d, "v1", 0.0),
+        mean: _dict_f32(d, "mean", 0.0),
+        std_dev: _dict_f32(d, "std_dev", 0.0),
+        amplitude: _dict_f32(d, "amplitude", 0.0),
+        freq_hz: _dict_f32(d, "freq_hz", 0.0),
+        slope: _dict_f32(d, "slope", 0.0),
+        confidence: _dict_f32(d, "confidence", 0.9),
+    })
+}
+
+fn _extract_field_prim_arg(item: &Bound<'_, PyAny>) -> PyResult<ExtractedFieldPrimitive> {
+    if let Ok(py_prim) = item.extract::<PyExtractedFieldPrimitive>() {
+        return Ok(ExtractedFieldPrimitive::from(&py_prim));
+    }
+    let d = item.downcast::<PyDict>().map_err(|_| {
+        pyo3::exceptions::PyTypeError::new_err(
+            "field primitives entries must be ExtractedFieldPrimitive or dict",
+        )
+    })?;
+    let kind = d
+        .get_item("kind")?
+        .and_then(|v| v.extract::<String>().ok())
+        .unwrap_or_else(|| "contact_patch".to_string());
+    let area = d
+        .get_item("area")?
+        .and_then(|v| v.extract::<u32>().ok())
+        .unwrap_or(4);
+    Ok(ExtractedFieldPrimitive {
+        kind,
+        cx: _dict_f32(d, "cx", 0.0),
+        cy: _dict_f32(d, "cy", 0.0),
+        w: _dict_f32(d, "w", 2.0),
+        h: _dict_f32(d, "h", 2.0),
+        area,
+        peak_value: _dict_f32(d, "peak_value", 1.0),
+        mean_value: _dict_f32(d, "mean_value", 0.8),
+        gx: _dict_f32(d, "gx", 0.0),
+        gy: _dict_f32(d, "gy", 0.0),
+        baseline: _dict_f32(d, "baseline", 0.0),
+        confidence: _dict_f32(d, "confidence", 0.9),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (samples, sample_rate_hz=100.0, channel="default", spike_sigma=4.0, min_segment_samples=8, max_events=64))]
+pub fn extract_sensory_signals(
+    samples: Vec<f32>,
+    sample_rate_hz: f32,
+    channel: &str,
+    spike_sigma: f32,
+    min_segment_samples: usize,
+    max_events: usize,
+) -> PyResult<Vec<PyExtractedSignalPrimitive>> {
+    let prims = extract_signal_primitives_rs(
+        &samples,
+        sample_rate_hz,
+        channel,
+        spike_sigma,
+        min_segment_samples,
+        max_events,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(prims
+        .into_iter()
+        .map(PyExtractedSignalPrimitive::from)
+        .collect())
+}
+
+#[pyfunction]
+#[pyo3(signature = (primitives, sample_rate_hz=100.0, total_duration_s=0.0))]
+pub fn synthesize_sensory_signals(
+    primitives: Vec<Bound<'_, PyAny>>,
+    sample_rate_hz: f32,
+    total_duration_s: f32,
+) -> PyResult<Vec<f32>> {
+    let mut parsed = Vec::with_capacity(primitives.len());
+    for item in &primitives {
+        parsed.push(_extract_signal_prim_arg(item)?);
+    }
+    synthesize_signal_primitives_rs(&parsed, sample_rate_hz, total_duration_s)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+pub fn compute_signal_residual(a: Vec<f32>, b: Vec<f32>) -> PyResult<f32> {
+    compute_signal_residual_rs(&a, &b).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (values, width, height, threshold_sigma=2.0, min_cells=4, max_patches=32))]
+pub fn extract_sensory_field(
+    values: Vec<f32>,
+    width: usize,
+    height: usize,
+    threshold_sigma: f32,
+    min_cells: usize,
+    max_patches: usize,
+) -> PyResult<Vec<PyExtractedFieldPrimitive>> {
+    let prims = extract_field_primitives_rs(
+        &values,
+        width,
+        height,
+        threshold_sigma,
+        min_cells,
+        max_patches,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(prims
+        .into_iter()
+        .map(PyExtractedFieldPrimitive::from)
+        .collect())
+}
+
+#[pyfunction]
+#[pyo3(signature = (primitives, width, height, baseline=0.0))]
+pub fn synthesize_sensory_field(
+    primitives: Vec<Bound<'_, PyAny>>,
+    width: usize,
+    height: usize,
+    baseline: f32,
+) -> PyResult<Vec<f32>> {
+    let mut parsed = Vec::with_capacity(primitives.len());
+    for item in &primitives {
+        parsed.push(_extract_field_prim_arg(item)?);
+    }
+    synthesize_field_primitives_rs(&parsed, width, height, baseline)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+pub fn compute_field_residual(a: Vec<f32>, b: Vec<f32>) -> PyResult<f32> {
+    compute_field_residual_rs(&a, &b).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (points, eps=0.5, min_points=3, max_clusters=32))]
+pub fn extract_point_clusters(
+    points: Vec<(f32, f32, f32)>,
+    eps: f32,
+    min_points: usize,
+    max_clusters: usize,
+) -> PyResult<Vec<PyExtractedPointCluster>> {
+    let clusters = extract_point_clusters_rs(&points, eps, min_points, max_clusters)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(clusters
+        .into_iter()
+        .map(PyExtractedPointCluster::from)
+        .collect())
+}
+
 #[pymodule]
 fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVisionEngine>()?;
     m.add_class::<PyChangeDetector>()?;
     m.add_class::<PyExtractedPrimitive>()?;
     m.add_class::<PyExtractedAudioPrimitive>()?;
+    m.add_class::<PyExtractedSignalPrimitive>()?;
+    m.add_class::<PyExtractedFieldPrimitive>()?;
+    m.add_class::<PyExtractedPointCluster>()?;
     m.add_function(wrap_pyfunction!(extract_visual_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(compute_image_residual, m)?)?;
     m.add_function(wrap_pyfunction!(extract_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(synthesize_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(compute_audio_residual, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_sensory_signals, m)?)?;
+    m.add_function(wrap_pyfunction!(synthesize_sensory_signals, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_signal_residual, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_sensory_field, m)?)?;
+    m.add_function(wrap_pyfunction!(synthesize_sensory_field, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_field_residual, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_point_clusters, m)?)?;
     Ok(())
 }

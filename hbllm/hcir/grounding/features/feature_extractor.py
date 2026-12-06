@@ -1411,6 +1411,181 @@ class StructuredAudioFeatureExtractor:
         return features
 
 
+class StructuredSensoryFeatureExtractor:
+    """Extracts ``PerceptualFeatureVector``s from universal 1D, 2D, 3D, and discrete sensory data."""
+
+    _SUPPORTED_MODALITIES: frozenset[ModalitySource] = frozenset(
+        {
+            ModalitySource.ENVIRONMENTAL_SENSOR,
+            ModalitySource.TACTILE,
+            ModalitySource.THERMAL,
+            ModalitySource.OLFACTORY,
+            ModalitySource.GUSTATORY,
+            ModalitySource.BIOMETRIC,
+            ModalitySource.CHEMICAL,
+            ModalitySource.ELECTRICAL,
+            ModalitySource.DEPTH,
+            ModalitySource.IMU,
+            ModalitySource.LIDAR,
+            ModalitySource.DISCRETE,
+            ModalitySource.PROPRIOCEPTIVE,
+            ModalitySource.KINESTHETIC,
+        }
+    )
+
+    @property
+    def extractor_name(self) -> str:
+        return "structured_sensory"
+
+    def can_extract(self, envelope: ObservationEnvelope) -> bool:
+        return envelope.source_modality in self._SUPPORTED_MODALITIES and (
+            isinstance(envelope.metadata.get("sensory_primitives"), (list, tuple))
+            or isinstance(envelope.metadata.get("field_primitives"), (list, tuple))
+            or isinstance(envelope.metadata.get("point_clusters"), (list, tuple))
+            or isinstance(envelope.metadata.get("discrete_events"), (list, tuple))
+        )
+
+    def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
+        features: list[PerceptualFeatureVector] = []
+
+        for idx, raw in enumerate(envelope.metadata.get("sensory_primitives") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            kind = str(p.get("kind", "constant"))
+            start_s = float(p.get("start_s", 0.0))
+            dur_s = float(p.get("duration_s", 0.0))
+            mean_v = float(p.get("mean", 0.0))
+            std_v = float(p.get("std_dev", 0.0))
+            freq = float(p.get("freq_hz", 0.0))
+            slope = float(p.get("slope", 0.0))
+            conf = float(p.get("confidence", 0.9))
+            vec = [
+                math.tanh(mean_v / 100.0),
+                min(1.0, std_v / 50.0),
+                min(1.0, freq / 200.0),
+                math.tanh(slope / 50.0),
+                min(1.0, dur_s / 10.0),
+            ]
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_sig_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=tuple(v / norm for v in vec),
+                    spatial_extent=(start_s, dur_s, mean_v, std_v),
+                    semantic_labels={kind: conf},
+                    feature_metadata={
+                        "type": "sensory_signal",
+                        "kind": kind,
+                        "channel": str(p.get("channel", "default")),
+                        "mean": mean_v,
+                        "freq_hz": freq,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        for idx, raw in enumerate(envelope.metadata.get("field_primitives") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            kind = str(p.get("kind", "contact_patch"))
+            cx = float(p.get("cx", 0.0))
+            cy = float(p.get("cy", 0.0))
+            w = float(p.get("w", 1.0))
+            h = float(p.get("h", 1.0))
+            peak = float(p.get("peak_value", 0.0))
+            conf = float(p.get("confidence", 0.9))
+            vec = [
+                math.tanh(cx / 32.0),
+                math.tanh(cy / 32.0),
+                min(1.0, (w * h) / 256.0),
+                math.tanh(peak / 100.0),
+            ]
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_fld_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=tuple(v / norm for v in vec),
+                    spatial_extent=(cx, cy, w, h),
+                    semantic_labels={kind: conf},
+                    feature_metadata={
+                        "type": "sensory_field",
+                        "kind": kind,
+                        "peak_value": peak,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        for idx, raw in enumerate(envelope.metadata.get("point_clusters") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            cx = float(p.get("cx", 0.0))
+            cy = float(p.get("cy", 0.0))
+            cz = float(p.get("cz", 0.0))
+            cnt = int(p.get("count", 1))
+            conf = float(p.get("confidence", 0.9))
+            vec = [
+                math.tanh(cx / 20.0),
+                math.tanh(cy / 20.0),
+                math.tanh(cz / 20.0),
+                min(1.0, cnt / 100.0),
+            ]
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_pts_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=tuple(v / norm for v in vec),
+                    spatial_extent=(cx, cy, cz, float(cnt)),
+                    semantic_labels={"point_cluster": conf},
+                    feature_metadata={"type": "point_cluster", "count": cnt},
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        for idx, raw in enumerate(envelope.metadata.get("discrete_events") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            state_val = str(p.get("state_value", ""))
+            ch = str(p.get("channel_id", "switch"))
+            conf = float(p.get("confidence", 1.0))
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_disc_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=_encode_text_ngrams(f"{ch}:{state_val}"),
+                    spatial_extent=(float(p.get("timestamp_s", 0.0)), 0.0, 0.0, 0.0),
+                    semantic_labels={"discrete_state": conf},
+                    feature_metadata={
+                        "type": "discrete_state",
+                        "channel_id": ch,
+                        "state_value": state_val,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        return features
+
+
 class FeatureExtractorRegistry:
     """Runtime registry of modality-specific feature extractors.
 
@@ -1459,5 +1634,6 @@ class FeatureExtractorRegistry:
                 SemanticTextFeatureExtractor(),
                 StructuredOCRFeatureExtractor(),
                 StructuredAudioFeatureExtractor(),
+                StructuredSensoryFeatureExtractor(),
             ]
         )

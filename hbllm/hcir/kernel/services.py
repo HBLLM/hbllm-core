@@ -519,6 +519,10 @@ class KernelServices:
             MATH_CAPABILITIES,
             MathCapabilityExecutor,
         )
+        from hbllm.hcir.capabilities.sensory_capabilities import (
+            SENSORY_CAPABILITIES,
+            SensoryCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.web_capabilities import WEB_CAPABILITIES, WebCapabilityExecutor
         from hbllm.network.multi_agent.coordinator import MultiAgentCoordinator
 
@@ -557,9 +561,11 @@ class KernelServices:
         shared_canvas_projector: Any | None = None
         from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
         from hbllm.hcir.grounding.scene.projector import SymbolicSceneProjector
+        from hbllm.hcir.grounding.sensory.projector import SymbolicSensoryProjector
 
         shared_canvas_projector = SymbolicSceneProjector()
         shared_audio_projector = SymbolicAudioProjector()
+        shared_sensory_projector = SymbolicSensoryProjector()
         for sys_cap, sys_exec in [
             *[
                 (
@@ -596,6 +602,18 @@ class KernelServices:
                     ),
                 )
                 for c in AUDIO_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    SensoryCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_sensory_projector,
+                    ),
+                )
+                for c in SENSORY_CAPABILITIES
             ],
         ]:
             _reg(
