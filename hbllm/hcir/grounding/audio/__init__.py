@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from hbllm.hcir.grounding.audio.causal_grounding import (
+    CausalCrossModalGrounder,
+    CausalGroundingAssessment,
+    CausalGroundingResult,
+    summarize_grounding_evidence,
+)
 from hbllm.hcir.grounding.audio.de_renderer import (
     AudioDeRenderResult,
     AudioToSymbolicDeRenderer,
@@ -20,6 +26,19 @@ from hbllm.hcir.grounding.audio.metrics import (
     extract_audio_window_signature,
     extract_residual_audio_primitives,
 )
+from hbllm.hcir.grounding.audio.motif_learner import (
+    AcousticMotifDescriptor,
+    EmergentAcousticSymbolLearner,
+    MotifConsolidationResult,
+    MotifMatchResult,
+    MotifRepresentationMode,
+    motif_distance,
+)
+from hbllm.hcir.grounding.audio.predictor import (
+    AcousticPrediction,
+    AcousticTransitionPredictor,
+    PredictiveVerificationResult,
+)
 from hbllm.hcir.grounding.audio.projector import (
     AudioSynthesisVerificationResult,
     SymbolicAudioProjector,
@@ -32,12 +51,23 @@ from hbllm.hcir.grounding.audio.refiner import (
 
 __all__ = [
     "AcousticDiscoveryResult",
+    "AcousticMotifDescriptor",
+    "AcousticPrediction",
     "AcousticStructureAssessor",
+    "AcousticTransitionPredictor",
     "AudioDeRenderResult",
     "AudioEvidenceBlobStore",
     "AudioRefinementResult",
     "AudioSynthesisVerificationResult",
     "AudioToSymbolicDeRenderer",
+    "CausalCrossModalGrounder",
+    "CausalGroundingAssessment",
+    "CausalGroundingResult",
+    "EmergentAcousticSymbolLearner",
+    "MotifConsolidationResult",
+    "MotifMatchResult",
+    "MotifRepresentationMode",
+    "PredictiveVerificationResult",
     "RawAudioPrimitive",
     "RefinementCandidateOutcome",
     "SymbolicAudioProjector",
@@ -48,4 +78,6 @@ __all__ = [
     "evaluate_audio_verification",
     "extract_audio_window_signature",
     "extract_residual_audio_primitives",
+    "motif_distance",
+    "summarize_grounding_evidence",
 ]
