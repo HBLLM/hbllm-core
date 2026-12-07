@@ -5,15 +5,24 @@ from __future__ import annotations
 import io
 import math
 import time
+from typing import Any
 
-import hbllm_perception_rs
 import jwt
+import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from hbllm.hcir.grounding.audio import AudioToSymbolicDeRenderer, SymbolicAudioProjector
+from hbllm.hcir.grounding.audio.de_renderer import _encode_wav_python
+
+try:
+    import hbllm_perception_rs as _hbllm_perception_rs
+except ImportError:
+    _hbllm_perception_rs = None
+
+hbllm_perception_rs: Any = _hbllm_perception_rs
 from hbllm.hcir.grounding.contracts.audio_scene import SpeechSpan
 from hbllm.hcir.grounding.contracts.enums import ModalitySource
 from hbllm.hcir.grounding.contracts.scene import OcrTextRegion
@@ -51,28 +60,38 @@ def _make_panel_png() -> bytes:
 
 
 def _make_panel_wav() -> bytes:
-    prims = [
-        hbllm_perception_rs.ExtractedAudioPrimitive(
-            kind="tone", start_s=0.05, duration_s=0.25, f0_hz=440.0, f1_hz=440.0, gain=0.7
-        ),
-        hbllm_perception_rs.ExtractedAudioPrimitive(
-            kind="pulse",
-            start_s=0.45,
-            duration_s=0.06,
-            f0_hz=200.0,
-            f1_hz=200.0,
-            gain=0.85,
-            attack_s=0.002,
-            decay_s=0.02,
-            sustain=0.2,
-            release_s=0.02,
-        ),
-    ]
-    return bytes(
-        hbllm_perception_rs.synthesize_audio_primitives(
-            prims, sample_rate=16000, total_duration_s=0.65
+    if hbllm_perception_rs is not None:
+        prims = [
+            hbllm_perception_rs.ExtractedAudioPrimitive(
+                kind="tone", start_s=0.05, duration_s=0.25, f0_hz=440.0, f1_hz=440.0, gain=0.7
+            ),
+            hbllm_perception_rs.ExtractedAudioPrimitive(
+                kind="pulse",
+                start_s=0.45,
+                duration_s=0.06,
+                f0_hz=200.0,
+                f1_hz=200.0,
+                gain=0.85,
+                attack_s=0.002,
+                decay_s=0.02,
+                sustain=0.2,
+                release_s=0.02,
+            ),
+        ]
+        return bytes(
+            hbllm_perception_rs.synthesize_audio_primitives(
+                prims, sample_rate=16000, total_duration_s=0.65
+            )
         )
-    )
+
+    sr = 16000
+    t = np.arange(int(sr * 0.65), dtype=np.float32) / float(sr)
+    pcm = np.zeros_like(t)
+    tone_mask = (t >= 0.05) & (t < 0.30)
+    pcm[tone_mask] += 0.7 * np.sin(2.0 * math.pi * 440.0 * (t[tone_mask] - 0.05))
+    pulse_mask = (t >= 0.45) & (t < 0.51)
+    pcm[pulse_mask] += 0.85 * np.sin(2.0 * math.pi * 200.0 * (t[pulse_mask] - 0.45))
+    return _encode_wav_python(pcm, sr)
 
 
 def _make_panel_sensory_packet() -> SensoryPacket:
