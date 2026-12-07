@@ -14,6 +14,7 @@ Also exposes ``evaluate_external_directory(path)`` for user-supplied real `.txt/
 from __future__ import annotations
 
 import argparse
+import csv
 import io
 import json
 import math
@@ -31,6 +32,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from hbllm.hcir.grounding.audio import (
     AudioHypothesisCommitter,
     AudioToSymbolicDeRenderer,
+    NativeSpeechGroundingEngine,
     SymbolicAudioProjector,
 )
 from hbllm.hcir.grounding.audio.de_renderer import _encode_wav_python
@@ -48,6 +50,7 @@ from hbllm.hcir.grounding.motion import (
 from hbllm.hcir.grounding.scene import (
     ImageToSymbolicDeRenderer,
     SymbolicSceneProjector,
+    VisualConceptGroundingEngine,
 )
 from hbllm.hcir.grounding.sensory import (
     CrossModalBindingEngine,
@@ -58,6 +61,7 @@ from hbllm.hcir.grounding.sensory import (
 from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
 from hbllm.hcir.nodes import (
     EventNode,
+    HypothesisNode,
     PhysicalEntityNode,
     PredictionErrorNode,
     WorldVariableNode,
@@ -111,6 +115,11 @@ class ExternalCorpusReport:
     correlations_committed: int
     linked_concepts: tuple[str, ...]
     verified_beliefs: tuple[dict[str, Any], ...]
+    speech_utterances: int = 0
+    natural_visual_matches: int = 0
+    unknown_visual_structures: int = 0
+    unknown_speech_structures: int = 0
+    sensory_files_grounded: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,6 +131,11 @@ class ExternalCorpusReport:
             "correlations_committed": self.correlations_committed,
             "linked_concepts": list(self.linked_concepts),
             "verified_beliefs": list(self.verified_beliefs),
+            "speech_utterances": self.speech_utterances,
+            "natural_visual_matches": self.natural_visual_matches,
+            "unknown_visual_structures": self.unknown_visual_structures,
+            "unknown_speech_structures": self.unknown_speech_structures,
+            "sensory_files_grounded": self.sensory_files_grounded,
         }
 
 
@@ -762,10 +776,106 @@ def _run_track_r5_multichapter_book(rng: np.random.Generator) -> RealWorldTrackS
     )
 
 
+def _transcode_audio_to_wav16k(path: Path) -> bytes:
+    """Convert `.wav/.mp3/.m4a/.flac/.ogg` audio file into 16 kHz mono PCM16 WAV bytes."""
+    if path.suffix.lower() == ".wav":
+        return path.read_bytes()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError(f"ffmpeg required to transcode external audio file {path.name}")
+    with tempfile.TemporaryDirectory(prefix="hbllm_ext_aud_") as td:
+        out_wav = Path(td) / "conv.wav"
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-acodec",
+                "pcm_s16le",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                str(out_wav),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not out_wav.is_file():
+            raise RuntimeError(f"ffmpeg audio decode failed for {path.name}: {proc.stderr.strip()}")
+        return out_wav.read_bytes()
+
+
+def _parse_external_sensory_file(path: Path) -> SensoryPacket | None:
+    """Parse external `.csv` or `.json` sensor telemetry logs into a ``SensoryPacket``."""
+    suf = path.suffix.lower()
+    channels: dict[str, SensoryChannelSpec] = {}
+    signals: dict[str, list[float]] = {}
+    sample_rate = 10.0
+
+    if suf == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(payload, dict) and isinstance(payload.get("signals_1d"), dict):
+            raw_sigs = payload["signals_1d"]
+            sample_rate = float(payload.get("sample_rate_hz", 10.0))
+            for ch_name, vals in raw_sigs.items():
+                if not isinstance(vals, list) or not vals:
+                    continue
+                clean_vals = [float(v) for v in vals]
+                ch_meta = (payload.get("channels") or {}).get(ch_name, {})
+                channels[str(ch_name)] = SensoryChannelSpec(
+                    channel_id=str(ch_name),
+                    modality=ModalitySource(
+                        str(ch_meta.get("modality", ModalitySource.THERMAL.value))
+                    ),
+                    unit=str(ch_meta.get("unit", "")),
+                    sample_rate_hz=float(ch_meta.get("sample_rate_hz", sample_rate)),
+                )
+                signals[str(ch_name)] = clean_vals
+    elif suf == ".csv":
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh)
+            rows = list(reader)
+        if rows and reader.fieldnames:
+            time_cols = [
+                c
+                for c in reader.fieldnames
+                if c.strip().lower() in ("t", "time", "timestamp", "t_s")
+            ]
+            ts: list[float] = []
+            if time_cols:
+                tcol = time_cols[0]
+                for r in rows:
+                    ts.append(float(r[tcol]))
+                if len(ts) >= 2 and (ts[-1] - ts[0]) > 1e-6:
+                    sample_rate = max(0.5, (len(ts) - 1) / (ts[-1] - ts[0]))
+            for col in reader.fieldnames:
+                c_clean = col.strip()
+                if not c_clean or c_clean.lower() in ("t", "time", "timestamp", "t_s"):
+                    continue
+                vals = [float(r[col]) for r in rows if r.get(col) not in (None, "")]
+                if vals:
+                    signals[c_clean] = vals
+                    channels[c_clean] = SensoryChannelSpec(
+                        channel_id=c_clean,
+                        modality=ModalitySource.THERMAL,
+                        unit="",
+                        sample_rate_hz=sample_rate,
+                    )
+
+    if not signals:
+        return None
+    return SensoryPacket(signals_1d=signals, channels=channels, timestamp_s=0.0)
+
+
 def evaluate_external_directory(
     external_dir: str | Path, *, tenant_id: str = "external_eval", scene_id: str = "external"
 ) -> ExternalCorpusReport:
-    """Ingest and ground a directory of real `.txt/.md`, `.png/.jpg`, `.wav`, and `.mp4` assets."""
+    """Ingest and ground a directory of real multimodal files and concept exemplars."""
     root = Path(external_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"External corpus directory not found: {root}")
@@ -774,11 +884,58 @@ def evaluate_external_directory(
     ingestor = ReadingCurriculumIngestor()
     vis_de = ImageToSymbolicDeRenderer()
     aud_de = AudioToSymbolicDeRenderer()
+    sen_de = SensoryToSymbolicDeRenderer()
     av_de = SynchronizedAVDeRenderer()
+    vis_concepts = VisualConceptGroundingEngine()
+    spk_engine = NativeSpeechGroundingEngine()
+    spk_engine.seed_phonetic_priors(ws, tenant_id=tenant_id)
 
-    books = images = audios = videos = 0
+    has_vis_concepts = False
+    vis_concept_root = root / "visual_concepts"
+    if vis_concept_root.is_dir():
+        for lbl_dir in sorted(vis_concept_root.iterdir()):
+            if not lbl_dir.is_dir():
+                continue
+            for img_p in sorted(lbl_dir.iterdir()):
+                if img_p.is_file() and img_p.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    vis_concepts.learn_concept_from_image(
+                        ws,
+                        img_p.read_bytes(),
+                        concept_label=lbl_dir.name,
+                        tenant_id=tenant_id,
+                    )
+                    has_vis_concepts = True
+
+    spk_concept_root = root / "speech_concepts"
+    if spk_concept_root.is_dir():
+        for word_dir in sorted(spk_concept_root.iterdir()):
+            if not word_dir.is_dir():
+                continue
+            for aud_p in sorted(word_dir.iterdir()):
+                if aud_p.is_file() and aud_p.suffix.lower() in (
+                    ".wav",
+                    ".mp3",
+                    ".m4a",
+                    ".flac",
+                    ".ogg",
+                ):
+                    wav_b = _transcode_audio_to_wav16k(aud_p)
+                    spk_engine.learn_spoken_word(
+                        ws,
+                        wav_b,
+                        word=word_dir.name,
+                        tenant_id=tenant_id,
+                        speaker_id=aud_p.stem,
+                    )
+
+    books = images = audios = videos = sensory_files = 0
+    speech_utts = nat_matches = unk_vis = 0
+
     for p in sorted(root.rglob("*")):
         if not p.is_file():
+            continue
+        rel_parts = p.relative_to(root).parts
+        if rel_parts and rel_parts[0] in ("visual_concepts", "speech_concepts"):
             continue
         suf = p.suffix.lower()
         if suf in (".txt", ".md"):
@@ -787,28 +944,39 @@ def evaluate_external_directory(
                 ingestor.ingest_book(text, ws, source_name=p.name)
                 books += 1
         elif suf in (".png", ".jpg", ".jpeg"):
+            img_bytes = p.read_bytes()
             res = vis_de.de_render(
-                p.read_bytes(),
+                img_bytes,
                 tenant_id=tenant_id,
                 scene_id=scene_id,
                 color_tolerance=36,
                 normalize_illumination=True,
                 auto_ocr=True,
+                extract_natural_regions=True,
             )
             ws.commit_operations(res.operations, author="ext_vis", tenant_id=tenant_id)
+            if has_vis_concepts:
+                rec = vis_concepts.recognize_and_ground(
+                    ws, img_bytes, tenant_id=tenant_id, scene_id=scene_id
+                )
+                nat_matches += len(rec.entity_ids)
+                unk_vis += len(rec.unknown_structures)
             images += 1
-        elif suf == ".wav":
-            res_a = aud_de.de_render(
-                p.read_bytes(),
+        elif suf in (".wav", ".mp3", ".m4a", ".flac", ".ogg"):
+            wav_b = _transcode_audio_to_wav16k(p)
+            res_a = aud_de.commit_to_workspace(
+                ws,
+                wav_b,
                 tenant_id=tenant_id,
                 scene_id=scene_id,
                 adaptive_noise_floor=True,
+                auto_native_speech=True,
             )
-            ws.commit_operations(res_a.operations, author="ext_aud", tenant_id=tenant_id)
             audios += 1
+            speech_utts += len(res_a.speech_event_ids)
         elif suf in (".mp4", ".webm", ".mkv"):
             pkt = demux_video_container(p, scene_id=scene_id)
-            av_de.de_render_and_commit(
+            av_res = av_de.de_render_and_commit(
                 ws,
                 pkt,
                 tenant_id=tenant_id,
@@ -816,8 +984,29 @@ def evaluate_external_directory(
                 normalize_illumination=True,
                 compensate_camera_motion=True,
                 adaptive_noise_floor=True,
+                auto_native_speech=True,
             )
             videos += 1
+            if av_res.audio_result is not None:
+                speech_utts += len(av_res.audio_result.speech_event_ids)
+        elif suf in (".csv", ".json"):
+            s_pkt = _parse_external_sensory_file(p)
+            if s_pkt is not None:
+                sen_de.commit_to_workspace(
+                    ws,
+                    s_pkt,
+                    tenant_id=tenant_id,
+                    scene_id=scene_id,
+                )
+                sensory_files += 1
+
+    unk_spk = sum(
+        1
+        for n in ws.graph.all_nodes()
+        if isinstance(n, HypothesisNode)
+        and n.scope.tenant_id == tenant_id
+        and n.properties.get("kind") == "unknown_spoken_word"
+    )
 
     corrs = CrossModalBindingEngine(max_temporal_gap_s=2.0).commit_correlations(
         ws, tenant_id=tenant_id, scene_id=scene_id
@@ -842,6 +1031,11 @@ def evaluate_external_directory(
             }
             for c in checks
         ),
+        speech_utterances=speech_utts,
+        natural_visual_matches=nat_matches,
+        unknown_visual_structures=unk_vis,
+        unknown_speech_structures=unk_spk,
+        sensory_files_grounded=sensory_files,
     )
 
 

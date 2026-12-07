@@ -834,6 +834,7 @@ class ImageToSymbolicDeRenderer:
         use_native: bool = True,
         normalize_illumination: bool = False,
         auto_ocr: bool = False,
+        extract_natural_regions: bool = False,
     ) -> DeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
@@ -918,6 +919,39 @@ class ImageToSymbolicDeRenderer:
                 }
             )
 
+        natural_regions_meta: list[dict[str, Any]] = []
+        if extract_natural_regions:
+            from hbllm.hcir.grounding.scene.visual_concepts import (
+                extract_natural_visual_regions,
+            )
+
+            nat_regs = extract_natural_visual_regions(
+                image_bytes, min_area=max(64, min_area), max_regions=8, use_native=use_native
+            )
+            for nr in nat_regs:
+                nr_dict = nr.to_dict()
+                natural_regions_meta.append(nr_dict)
+                region_summaries.append(
+                    {
+                        "kind": "natural_region",
+                        "bbox": [nr.x, nr.y, nr.w, nr.h],
+                        "saliency": nr.saliency,
+                        "area": nr.area,
+                    }
+                )
+
+        raw_payload_dict: dict[str, Any] = {
+            "scene_id": scene_id,
+            "image_size": [img_w, img_h],
+            "bg_color": bg_hex,
+            "coordinate_frame": frame_spec.to_dict(),
+            "extractor_id": extractor_id,
+            "extractor_version": extractor_ver,
+            "schema_version": 2,
+        }
+        if natural_regions_meta:
+            raw_payload_dict["natural_regions"] = natural_regions_meta
+
         obs_node = VisualObservationNode(
             id=obs_id,
             scope=scope,
@@ -926,15 +960,7 @@ class ImageToSymbolicDeRenderer:
             image_hash=image_hash,
             caption=f"De-rendered scene {scene_id} ({len(primitives)} shapes, {len(normalized_ocr)} OCR spans)",
             regions=region_summaries,
-            raw_payload={
-                "scene_id": scene_id,
-                "image_size": [img_w, img_h],
-                "bg_color": bg_hex,
-                "coordinate_frame": frame_spec.to_dict(),
-                "extractor_id": extractor_id,
-                "extractor_version": extractor_ver,
-                "schema_version": 2,
-            },
+            raw_payload=raw_payload_dict,
             properties={
                 "scene_id": scene_id,
                 "evidence_ref": base_ref,
@@ -1297,6 +1323,7 @@ class ImageToSymbolicDeRenderer:
         use_native: bool = True,
         normalize_illumination: bool = False,
         auto_ocr: bool = False,
+        extract_natural_regions: bool = False,
     ) -> DeRenderResult:
         """De-render an image and commit resulting nodes/edges transactionally."""
         result = self.de_render(
@@ -1312,6 +1339,7 @@ class ImageToSymbolicDeRenderer:
             use_native=use_native,
             normalize_illumination=normalize_illumination,
             auto_ocr=auto_ocr,
+            extract_natural_regions=extract_natural_regions,
         )
         workspace.commit_operations(
             result.operations,

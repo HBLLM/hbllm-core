@@ -164,6 +164,7 @@ class SynchronizedAVDeRenderer:
         normalize_illumination: bool = False,
         compensate_camera_motion: bool = False,
         adaptive_noise_floor: bool = False,
+        auto_native_speech: bool = False,
     ) -> SynchronizedAVDeRenderResult:
         """De-render both video/motion and audio streams transactionally and link correlations."""
         if not tenant_id:
@@ -203,6 +204,8 @@ class SynchronizedAVDeRenderer:
                 evidence_store=audio_evidence_store,
                 use_native=use_native,
                 adaptive_noise_floor=adaptive_noise_floor,
+                auto_native_speech=auto_native_speech,
+                speech_workspace=workspace,
             )
             ops.extend(aud_res.operations)
 

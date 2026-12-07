@@ -20,18 +20,34 @@ from hbllm.hcir.grounding.scene.projector import (
     SymbolicSceneProjector,
     SynthesisVerificationResult,
 )
+from hbllm.hcir.grounding.scene.visual_concepts import (
+    NaturalVisualRegion,
+    UnknownVisualStructure,
+    VisualConceptGroundingEngine,
+    VisualConceptMatch,
+    VisualRecognitionResult,
+    extract_natural_visual_regions,
+    extract_visual_descriptor,
+)
 
 __all__ = [
     "DeRenderResult",
     "ImageToSymbolicDeRenderer",
+    "NaturalVisualRegion",
     "RawPrimitive",
     "SymbolicSceneProjector",
     "SynthesisVerificationResult",
+    "UnknownVisualStructure",
+    "VisualConceptGroundingEngine",
+    "VisualConceptMatch",
     "VisualEvidenceBlobStore",
     "VisualHypothesisCommitter",
     "VisualPromotionResult",
+    "VisualRecognitionResult",
     "build_formal_topology_edges",
     "build_transform_invariant_check",
     "evaluate_visual_verification",
+    "extract_natural_visual_regions",
     "extract_ocr_regions_tesseract",
+    "extract_visual_descriptor",
 ]

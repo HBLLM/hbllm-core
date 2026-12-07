@@ -386,7 +386,7 @@ def bench_multimodal(
     suite: str = typer.Option(
         "all",
         "--suite",
-        help="Suite to run: all | visual | audio | sensory | motion | realworld",
+        help="Suite to run: all | visual | audio | sensory | motion | realworld | openworld",
     ),
     seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
     python_only: bool = typer.Option(
@@ -396,9 +396,9 @@ def bench_multimodal(
     ),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
 ) -> None:
-    """Run bidirectional multimodal grounding benchmarks (Visual V2, Audio Exp A-C, Sensory S2, Motion M2, RealWorld R1)."""
+    """Run bidirectional multimodal grounding benchmarks (Visual V2, Audio Exp A-C, Sensory S2, Motion M2, RealWorld R1, OpenWorld R2)."""
     selected = suite.strip().lower()
-    valid = {"all", "visual", "audio", "sensory", "motion", "realworld"}
+    valid = {"all", "visual", "audio", "sensory", "motion", "realworld", "openworld"}
     if selected not in valid:
         typer.echo(f"Unsupported suite {suite!r}; expected one of: {', '.join(sorted(valid))}")
         raise typer.Exit(code=2)
@@ -476,6 +476,16 @@ def bench_multimodal(
             for tid, ts in rw_rep.tracks.items():
                 typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}")
 
+    if selected == "openworld":
+        from benchmarks.suites.realworld import run_r2_openworld_benchmark
+
+        ow_rep = run_r2_openworld_benchmark(seed=seed)
+        payload["suites"]["openworld"] = ow_rep.to_dict()
+        if not json_out:
+            typer.echo(f"Open-World R2 (seed={ow_rep.seed}, all_passed={ow_rep.all_passed}):")
+            for tid, ts in ow_rep.tracks.items():
+                typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}")
+
     if json_out:
         typer.echo(json.dumps(payload, indent=2))
 
@@ -515,6 +525,48 @@ def bench_realworld(
         typer.echo(f"Real-World R1 (seed={rep.seed}, all_passed={rep.all_passed}):")
         for tid, ts in rep.tracks.items():
             typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
+    if not rep.all_passed:
+        raise typer.Exit(code=1)
+
+
+@bench_app.command("openworld")
+def bench_openworld(
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    external_dir: Path | None = typer.Option(
+        None,
+        "--external-dir",
+        help="Optional directory of external .txt/.md, .png/.jpg, .wav/.mp3, .mp4, .csv files",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run the Pure-Native 4-track Open-World Multimodal Suite (zero LLMs, zero Moonshine)."""
+    if external_dir is not None:
+        from benchmarks.suites.realworld import evaluate_external_directory
+
+        ext_rep = evaluate_external_directory(external_dir)
+        if json_out:
+            typer.echo(json.dumps(ext_rep.to_dict(), indent=2))
+        else:
+            typer.echo(
+                f"External Corpus ({ext_rep.directory}): books={ext_rep.books_ingested}, "
+                f"images={ext_rep.images_grounded}, audios={ext_rep.audios_grounded}, "
+                f"videos={ext_rep.videos_grounded}, sensory={ext_rep.sensory_files_grounded}, "
+                f"speech={ext_rep.speech_utterances}, nat_vis={ext_rep.natural_visual_matches}, "
+                f"concepts={len(ext_rep.linked_concepts)}"
+            )
+        return
+
+    from benchmarks.suites.realworld import run_r2_openworld_benchmark
+
+    rep = run_r2_openworld_benchmark(seed=seed)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+    else:
+        typer.echo(f"Open-World R2 (seed={rep.seed}, all_passed={rep.all_passed}):")
+        for tid, ts in rep.tracks.items():
+            typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
+    if not rep.all_passed:
+        raise typer.Exit(code=1)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

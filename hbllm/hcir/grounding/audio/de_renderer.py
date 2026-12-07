@@ -536,6 +536,8 @@ class AudioToSymbolicDeRenderer:
         evidence_store: Any | None = None,
         use_native: bool = True,
         adaptive_noise_floor: bool = False,
+        auto_native_speech: bool = False,
+        speech_workspace: Any | None = None,
     ) -> AudioDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
@@ -556,9 +558,22 @@ class AudioToSymbolicDeRenderer:
             max_events=max_events,
             use_native=use_native,
         )
+        raw_speech: Sequence[SpeechSpan | dict[str, Any]] = speech_spans
+        if auto_native_speech and not speech_spans and speech_workspace is not None:
+            from hbllm.hcir.grounding.audio.native_speech import NativeSpeechGroundingEngine
+
+            native_res = NativeSpeechGroundingEngine().recognize_speech_wav(
+                speech_workspace,
+                wav_bytes,
+                tenant_id=tenant_id,
+                scene_id=scene_id,
+                commit_unknowns=(commit_mode == "governed"),
+                use_native=use_native,
+            )
+            raw_speech = native_res.spans
         normalized_speech = [
             s if isinstance(s, SpeechSpan) else SpeechSpan.from_dict(s)
-            for s in speech_spans
+            for s in raw_speech
             if (s.text if isinstance(s, SpeechSpan) else str(s.get("text", "")).strip())
         ]
 
@@ -919,6 +934,7 @@ class AudioToSymbolicDeRenderer:
         evidence_store: Any | None = None,
         use_native: bool = True,
         adaptive_noise_floor: bool = False,
+        auto_native_speech: bool = False,
     ) -> AudioDeRenderResult:
         """De-render audio and commit resulting nodes/edges transactionally."""
         result = self.de_render(
@@ -933,6 +949,8 @@ class AudioToSymbolicDeRenderer:
             evidence_store=evidence_store,
             use_native=use_native,
             adaptive_noise_floor=adaptive_noise_floor,
+            auto_native_speech=auto_native_speech,
+            speech_workspace=workspace,
         )
         workspace.commit_operations(
             result.operations,

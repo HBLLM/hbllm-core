@@ -12,6 +12,8 @@ pub mod motion_primitives;
 pub mod preprocessing;
 pub mod primitives;
 pub mod sensory_primitives;
+pub mod speech_features;
+pub mod visual_features;
 
 use audio_primitives::{
     compute_pcm_spectral_residual, compute_pcm_temporal_alignment, compute_segmented_pcm_residuals,
@@ -36,6 +38,13 @@ use sensory_primitives::{
     synthesize_field_primitives as synthesize_field_primitives_rs,
     synthesize_signal_primitives as synthesize_signal_primitives_rs, ExtractedFieldPrimitive,
     ExtractedPointCluster, ExtractedSignalPrimitive,
+};
+use speech_features::{
+    dtw_speech_distance_rs, extract_speech_frames_from_wav, subsequence_dtw_best_match_rs,
+    ExtractedSpeechFrame,
+};
+use visual_features::{
+    extract_natural_regions_from_rgba, extract_visual_descriptor_rgba, ExtractedVisualRegion,
 };
 
 #[pyclass(name = "ChangeDetector", module = "hbllm_perception_rs")]
@@ -297,6 +306,93 @@ pub fn extract_visual_primitives(
     )
     .map_err(pyo3::exceptions::PyValueError::new_err)?;
     Ok(prims.into_iter().map(PyExtractedPrimitive::from).collect())
+}
+
+#[pyclass(name = "ExtractedVisualRegion", module = "hbllm_perception_rs")]
+#[derive(Clone)]
+pub struct PyExtractedVisualRegion {
+    #[pyo3(get)]
+    pub x: f32,
+    #[pyo3(get)]
+    pub y: f32,
+    #[pyo3(get)]
+    pub w: f32,
+    #[pyo3(get)]
+    pub h: f32,
+    #[pyo3(get)]
+    pub cx: f32,
+    #[pyo3(get)]
+    pub cy: f32,
+    #[pyo3(get)]
+    pub area: u32,
+    #[pyo3(get)]
+    pub saliency: f32,
+    #[pyo3(get)]
+    pub descriptor: Vec<f32>,
+}
+
+impl From<ExtractedVisualRegion> for PyExtractedVisualRegion {
+    fn from(r: ExtractedVisualRegion) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            cx: r.cx,
+            cy: r.cy,
+            area: r.area,
+            saliency: r.saliency,
+            descriptor: r.descriptor,
+        }
+    }
+}
+
+#[pymethods]
+impl PyExtractedVisualRegion {
+    pub fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("x", self.x)?;
+        d.set_item("y", self.y)?;
+        d.set_item("w", self.w)?;
+        d.set_item("h", self.h)?;
+        d.set_item("cx", self.cx)?;
+        d.set_item("cy", self.cy)?;
+        d.set_item("area", self.area)?;
+        d.set_item("saliency", self.saliency)?;
+        d.set_item("descriptor", &self.descriptor)?;
+        Ok(d.unbind())
+    }
+}
+
+#[pyfunction]
+pub fn extract_visual_descriptor(image_bytes: &[u8]) -> PyResult<Vec<f32>> {
+    let img = image::load_from_memory(image_bytes).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("Invalid image data: {}", e))
+    })?;
+    let rgba_img = img.to_rgba8();
+    let (w, h) = rgba_img.dimensions();
+    extract_visual_descriptor_rgba(rgba_img.as_raw(), w, h)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (image_bytes, min_area=64, max_regions=16))]
+pub fn extract_natural_visual_regions(
+    image_bytes: &[u8],
+    min_area: u32,
+    max_regions: usize,
+) -> PyResult<Vec<PyExtractedVisualRegion>> {
+    let img = image::load_from_memory(image_bytes).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("Invalid image data: {}", e))
+    })?;
+    let rgba_img = img.to_rgba8();
+    let (w, h) = rgba_img.dimensions();
+    let regs = extract_natural_regions_from_rgba(rgba_img.as_raw(), w, h, min_area, max_regions)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(regs
+        .into_iter()
+        .map(PyExtractedVisualRegion::from)
+        .collect())
 }
 
 #[pyfunction]
@@ -1358,6 +1454,89 @@ pub fn compute_trajectory_residual(
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+#[pyclass(name = "SpeechFrame", module = "hbllm_perception_rs")]
+#[derive(Clone)]
+pub struct PySpeechFrame {
+    #[pyo3(get)]
+    pub t_s: f32,
+    #[pyo3(get)]
+    pub rms: f32,
+    #[pyo3(get)]
+    pub zcr: f32,
+    #[pyo3(get)]
+    pub low_ratio: f32,
+    #[pyo3(get)]
+    pub mid_ratio: f32,
+    #[pyo3(get)]
+    pub high_ratio: f32,
+    #[pyo3(get)]
+    pub flatness: f32,
+    #[pyo3(get)]
+    pub flux: f32,
+    #[pyo3(get)]
+    pub mfcc_cmvn: Vec<f32>,
+}
+
+impl From<ExtractedSpeechFrame> for PySpeechFrame {
+    fn from(f: ExtractedSpeechFrame) -> Self {
+        Self {
+            t_s: f.t_s,
+            rms: f.rms,
+            zcr: f.zcr,
+            low_ratio: f.low_ratio,
+            mid_ratio: f.mid_ratio,
+            high_ratio: f.high_ratio,
+            flatness: f.flatness,
+            flux: f.flux,
+            mfcc_cmvn: f.mfcc_cmvn,
+        }
+    }
+}
+
+#[pymethods]
+impl PySpeechFrame {
+    pub fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("t_s", self.t_s)?;
+        d.set_item("rms", self.rms)?;
+        d.set_item("zcr", self.zcr)?;
+        d.set_item("low_ratio", self.low_ratio)?;
+        d.set_item("mid_ratio", self.mid_ratio)?;
+        d.set_item("high_ratio", self.high_ratio)?;
+        d.set_item("flatness", self.flatness)?;
+        d.set_item("flux", self.flux)?;
+        d.set_item("mfcc_cmvn", &self.mfcc_cmvn)?;
+        Ok(d.unbind())
+    }
+}
+
+#[pyfunction]
+pub fn extract_speech_frames(wav_bytes: &[u8]) -> PyResult<Vec<PySpeechFrame>> {
+    let frames = extract_speech_frames_from_wav(wav_bytes)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(frames.into_iter().map(PySpeechFrame::from).collect())
+}
+
+#[pyfunction]
+#[pyo3(signature = (seq_a, seq_b, band_ratio=0.30))]
+pub fn dtw_speech_distance(
+    seq_a: Vec<Vec<f32>>,
+    seq_b: Vec<Vec<f32>>,
+    band_ratio: f32,
+) -> PyResult<f32> {
+    dtw_speech_distance_rs(&seq_a, &seq_b, band_ratio)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+pub fn subsequence_dtw_best_match(
+    utterance: Vec<Vec<f32>>,
+    template: Vec<Vec<f32>>,
+) -> PyResult<(f32, usize, usize)> {
+    subsequence_dtw_best_match_rs(&utterance, &template)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVisionEngine>()?;
@@ -1368,7 +1547,14 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExtractedFieldPrimitive>()?;
     m.add_class::<PyExtractedPointCluster>()?;
     m.add_class::<PyExtractedMotionSegment>()?;
+    m.add_class::<PyExtractedVisualRegion>()?;
+    m.add_class::<PySpeechFrame>()?;
     m.add_function(wrap_pyfunction!(extract_visual_primitives, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_visual_descriptor, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_natural_visual_regions, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_speech_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(dtw_speech_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(subsequence_dtw_best_match, m)?)?;
     m.add_function(wrap_pyfunction!(compute_image_residual, m)?)?;
     m.add_function(wrap_pyfunction!(extract_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(synthesize_audio_primitives, m)?)?;

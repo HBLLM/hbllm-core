@@ -201,7 +201,10 @@ def test_all_other_native_crates_abi() -> None:
             "VisionEngine",
             "ChangeDetector",
             "ExtractedPrimitive",
+            "ExtractedVisualRegion",
             "extract_visual_primitives",
+            "extract_visual_descriptor",
+            "extract_natural_visual_regions",
             "compute_image_residual",
             "ExtractedAudioPrimitive",
             "extract_audio_primitives",
@@ -211,6 +214,10 @@ def test_all_other_native_crates_abi() -> None:
             "compute_audio_temporal_alignment",
             "extract_audio_window_signature",
             "extract_residual_audio_primitives",
+            "SpeechFrame",
+            "extract_speech_frames",
+            "dtw_speech_distance",
+            "subsequence_dtw_best_match",
             "ExtractedSignalPrimitive",
             "ExtractedFieldPrimitive",
             "ExtractedPointCluster",
@@ -241,6 +248,10 @@ def test_all_other_native_crates_abi() -> None:
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_visual_primitives(b"not_an_image")
     with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_visual_descriptor(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_natural_visual_regions(b"not_an_image")
+    with pytest.raises(ValueError):
         hbllm_perception_rs.compute_image_residual(b"bad", b"bad")
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_audio_primitives(b"not_a_wav")
@@ -254,6 +265,12 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.extract_audio_window_signature(b"bad", 0.0, 0.1)
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_residual_audio_primitives(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_speech_frames(b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.dtw_speech_distance([], [[1.0]])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.subsequence_dtw_best_match([], [[1.0]])
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_sensory_signals([], 100.0)
     with pytest.raises(ValueError):

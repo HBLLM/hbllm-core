@@ -153,6 +153,10 @@ from hbllm.hcir.grounding.knowledge_bridge import (
     MultimodalKnowledgeBridge,
     PerceptKnowledgeSummary,
 )
+from hbllm.hcir.grounding.multimodal_dialogue import (
+    MultimodalDialogueRuntime,
+    MultimodalDialogueTurn,
+)
 from hbllm.hcir.grounding.predictive import (
     ActiveInferenceFeedback,
     ForwardWorldPredictor,
@@ -288,9 +292,11 @@ __all__ = [
     "MotionPatch",
     "GroundTruthMotionEvent",
     "MotionVerificationMetrics",
-    # Multimodal + Book Knowledge Bridge
+    # Multimodal + Book Knowledge Bridge & Dialogue
     "MultimodalKnowledgeBridge",
     "MultimodalConceptProfile",
+    "MultimodalDialogueRuntime",
+    "MultimodalDialogueTurn",
     "BookEvidenceCheck",
     "KnowledgeBridgeResult",
     "PerceptKnowledgeSummary",

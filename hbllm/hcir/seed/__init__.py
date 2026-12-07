@@ -9,6 +9,7 @@ from hbllm.hcir.seed.loader import (
     DEFAULT_CORE_PRIORS_HCIR_PATH,
     DEFAULT_CORE_PRIORS_PATH,
     DEFAULT_CORE_PRIORS_YAML_PATH,
+    DEFAULT_PHONETIC_PRIORS_YAML_PATH,
     build_construction_operations,
     build_core_prior_operations,
     build_seeded_constructions,
@@ -19,6 +20,7 @@ from hbllm.hcir.seed.loader import (
     load_constructions_spec,
     load_core_priors_spec,
     load_hcir_seed_spec,
+    load_phonetic_priors_seed,
     load_seeded_composition_policy,
     load_skills_seed,
 )
@@ -30,6 +32,7 @@ __all__ = [
     "DEFAULT_CORE_PRIORS_HCIR_PATH",
     "DEFAULT_CORE_PRIORS_PATH",
     "DEFAULT_CORE_PRIORS_YAML_PATH",
+    "DEFAULT_PHONETIC_PRIORS_YAML_PATH",
     "build_construction_operations",
     "build_core_prior_operations",
     "build_seeded_constructions",
@@ -40,6 +43,7 @@ __all__ = [
     "load_constructions_spec",
     "load_core_priors_spec",
     "load_hcir_seed_spec",
+    "load_phonetic_priors_seed",
     "load_seeded_composition_policy",
     "load_skills_seed",
 ]

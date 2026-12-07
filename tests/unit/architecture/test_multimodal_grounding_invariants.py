@@ -58,8 +58,11 @@ TARGET_DIRS = (
 KNOWLEDGE_BRIDGE = ROOT_DIR / "hbllm" / "hcir" / "grounding" / "knowledge_bridge.py"
 EXTRA_FILES = (
     KNOWLEDGE_BRIDGE,
+    ROOT_DIR / "hbllm" / "hcir" / "grounding" / "multimodal_dialogue.py",
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "audio" / "committer.py",
+    ROOT_DIR / "hbllm" / "hcir" / "grounding" / "audio" / "native_speech.py",
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "scene" / "ocr.py",
+    ROOT_DIR / "hbllm" / "hcir" / "grounding" / "scene" / "visual_concepts.py",
     ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "motion_capabilities.py",
     ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "multimodal_capabilities.py",
     ROOT_DIR / "hbllm" / "serving" / "studio" / "motion.py",
@@ -72,7 +75,16 @@ _RAW_MUTATION_METHODS = frozenset(
     {"add_node", "upsert_node", "add_edge", "remove_node", "remove_edge"}
 )
 _FORBIDDEN_LLM_IMPORTS = frozenset(
-    {"openai", "anthropic", "litellm", "transformers", "plugins.llm_scaffold"}
+    {
+        "openai",
+        "anthropic",
+        "litellm",
+        "transformers",
+        "plugins.llm_scaffold",
+        "moonshine_onnx",
+        "whisper",
+        "faster_whisper",
+    }
 )
 
 
