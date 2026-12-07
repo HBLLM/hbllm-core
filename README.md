@@ -25,6 +25,7 @@
 > - 🗣️ **[Language & Reading](docs/architecture/language-and-reading.md)** — 100% LLM-free multilingual parser/realizer (`en`, `si`, `ta`), `ConstructionNode` grammar, `DiscourseComposer`, open-relation acquisition, and Track T4 reading
 > - 🛡️ **[Security & Sandboxing](docs/security.md)** — `ConstitutionalVerifier`, `NormativeEvaluator`, two-tier capability/process sandboxing (`run_sandboxed_command`), JWT auth, and multi-tenant isolation
 > - 🎥 **[Open-World Multimodal & FFI](docs/architecture/multimodal-openworld-api.md)** — Pure-Native Vision V2, Audio A2, Native Speech Recognition/Synthesis, Streaming VAD, Sensory S2, Motion M2, Live WebSocket Loop & Flutter/Rust FFI
+> - 📱 **[Flutter Mobile App Guide](docs/guides/flutter-app.md)** — Complete standalone Flutter client architecture, JWT/Laravel token broker, full REST/SSE/WebSocket API reference, Dart patterns & Rust FFI
 > - 🧩 **[Plugins](docs/guides/plugins.md)** — Domain adapters and governance/training extensions (`plugins/hbllm_hf_trainer/`, `plugins/hbllm_role_trainer/`, `plugins/hbllm_governance_packs/`)
 > - ⚡ **[Benchmarks & Held-Out v2](docs/api/benchmarks.md)** — Frozen suites (`dev`, `novelty`, `widened_dev`, `heldout`), `eval-*` gate, and native simulators
 

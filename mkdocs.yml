@@ -169,6 +169,7 @@ nav:
       - Packages & Skills (.hbpkg): guides/hbpkg-and-skills.md
       - Persistence & Backups: guides/persistence-backup.md
       - Robotics & IoT: guides/robotics-iot.md
+      - Flutter Mobile App: guides/flutter-app.md
       - Security Architecture: security.md
   - API Reference:
       - HCIR Cognitive Kernel: api/hcir.md

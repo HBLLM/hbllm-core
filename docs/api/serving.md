@@ -7,6 +7,8 @@ description: "API documentation for the HBLLM FastAPI serving layer, MCP Server,
 
 HBLLM exposes a **FastAPI-based REST API** with OpenAI-compatible chat completions, plus a **Model Context Protocol (MCP) Server** for tool integration.
 
+> **Building a Flutter / Mobile App?** See the complete [Flutter Mobile App Guide & API Reference](../guides/flutter-app.md) for authentication, WebSocket/SSE protocols, audio/camera streaming, and Dart client patterns.
+
 ## Starting the Server
 
 ```bash
