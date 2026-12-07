@@ -241,7 +241,9 @@ def _cmvn_2d_py(arr: np.ndarray, active_mask: np.ndarray) -> np.ndarray:
     return ((arr.astype(np.float64) - mu) / sd).astype(np.float32)
 
 
-def _extract_speech_frames_python(wav_bytes: bytes) -> list[SpeechFrameDescriptor]:
+def _extract_speech_frames_python(
+    wav_bytes: bytes, *, noise_suppress: bool = False
+) -> list[SpeechFrameDescriptor]:
     """Pure-Python NumPy parity implementation matching ``rust/perception/src/speech_features.rs``."""
     sr, samples = _decode_wav_pcm16_py(wav_bytes)
     target_sr = 16000
@@ -303,9 +305,8 @@ def _extract_speech_frames_python(wav_bytes: bytes) -> list[SpeechFrameDescripto
     mid_sel = (freqs >= 700.0) & (freqs < 2400.0)
     high_sel = freqs >= 2600.0
 
-    raw_mfccs: list[np.ndarray] = []
-    meta: list[tuple[float, float, float, float, float, float, float, float]] = []
-    prev_pnorm: np.ndarray | None = None
+    raw_pows: list[np.ndarray] = []
+    meta_basic: list[tuple[float, float, float]] = []
 
     for st in range(0, pcm.size - win + 1, hop):
         seg_raw = pcm[st : st + win]
@@ -316,6 +317,33 @@ def _extract_speech_frames_python(wav_bytes: bytes) -> list[SpeechFrameDescripto
         win_pre = pre[st : st + win] * hann
         spec = np.fft.rfft(win_pre, n=n_fft)
         pow_spec = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float64)
+
+        raw_pows.append(pow_spec)
+        meta_basic.append((float(st) / 16000.0, rms, zcr))
+
+    rms_arr = np.asarray([m[1] for m in meta_basic], dtype=np.float32)
+    peak_rms = float(np.max(rms_arr)) if rms_arr.size else 0.0
+
+    noise_pow: np.ndarray | None = None
+    noise_rms_est = 0.0
+    if noise_suppress and len(raw_pows) >= 6:
+        n_quiet = min(len(raw_pows), max(3, int(round(len(raw_pows) * 0.15))))
+        quiet_idxs = np.argsort(rms_arr)[:n_quiet]
+        noise_rms_est = float(np.mean(rms_arr[quiet_idxs]))
+        if noise_rms_est > 0.015 * peak_rms:
+            noise_pow = np.mean(np.stack([raw_pows[int(i)] for i in quiet_idxs]), axis=0)
+        else:
+            noise_rms_est = 0.0
+
+    raw_mfccs: list[np.ndarray] = []
+    meta: list[tuple[float, float, float, float, float, float, float, float]] = []
+    prev_pnorm: np.ndarray | None = None
+
+    for raw_pow, (t_s, rms, zcr) in zip(raw_pows, meta_basic, strict=True):
+        if noise_pow is not None:
+            pow_spec = np.maximum(0.10 * raw_pow, raw_pow - 0.75 * noise_pow)
+        else:
+            pow_spec = raw_pow
 
         p_pos = pow_spec[1:]
         total_e = float(np.sum(p_pos))
@@ -340,12 +368,15 @@ def _extract_speech_frames_python(wav_bytes: bytes) -> list[SpeechFrameDescripto
         mfcc = (dct_mat @ log_mel).astype(np.float32)
 
         raw_mfccs.append(mfcc)
-        meta.append((float(st) / 16000.0, rms, zcr, low_r, mid_r, high_r, flat, flux))
+        meta.append((t_s, rms, zcr, low_r, mid_r, high_r, flat, flux))
 
     mfcc_arr = np.vstack(raw_mfccs)
-    rms_arr = np.asarray([m[1] for m in meta], dtype=np.float32)
-    peak_rms = float(np.max(rms_arr)) if rms_arr.size else 0.0
-    active = rms_arr > (peak_rms * 0.05)
+    cmvn_thresh = (
+        max(peak_rms * 0.05, noise_rms_est * 1.45)
+        if (noise_suppress and noise_rms_est > 0.0)
+        else (peak_rms * 0.05)
+    )
+    active = rms_arr > cmvn_thresh
 
     c_norm = _cmvn_2d_py(mfcc_arr, active)
     t_len = c_norm.shape[0]
@@ -494,14 +525,16 @@ def _subsequence_dtw_best_match_python(
 
 
 def extract_speech_frames(
-    wav_bytes: bytes, *, use_native: bool = True
+    wav_bytes: bytes, *, use_native: bool = True, noise_suppress: bool = False
 ) -> list[SpeechFrameDescriptor]:
     """Extract speaker-normalized 10 ms cochlear/articulatory frames from WAV bytes."""
     if use_native:
         try:
             import hbllm_perception_rs  # type: ignore[import-not-found]
 
-            raw = hbllm_perception_rs.extract_speech_frames(wav_bytes)
+            raw = hbllm_perception_rs.extract_speech_frames(
+                wav_bytes, noise_suppress=bool(noise_suppress)
+            )
             return [
                 SpeechFrameDescriptor(
                     t_s=float(f.t_s),
@@ -518,7 +551,7 @@ def extract_speech_frames(
             ]
         except ImportError:
             pass
-    return _extract_speech_frames_python(wav_bytes)
+    return _extract_speech_frames_python(wav_bytes, noise_suppress=noise_suppress)
 
 
 def dtw_speech_distance(
@@ -638,45 +671,113 @@ def classify_articulatory_sequence(
     return tuple(seq)
 
 
+def _unicode_char_articulatory_class(ch: str) -> str | None:
+    lo = ch.lower()
+    if "a" <= lo <= "z":
+        if lo in ("s", "z", "x"):
+            return "fricative_sibilant"
+        if lo in ("f", "v", "h"):
+            return "fricative_soft"
+        if lo in ("m", "n"):
+            return "nasal"
+        if lo in ("p", "b", "t", "d", "k", "g", "c", "q"):
+            return "plosive_burst"
+        if lo in ("l", "r", "w", "y", "j"):
+            return "liquid_glide"
+        if lo in ("i", "e"):
+            return "vowel_front"
+        if lo in ("o", "u"):
+            return "vowel_back"
+        return "vowel_open"
+
+    cp = ord(ch)
+    if 0x0D80 <= cp <= 0x0DFF:
+        if cp in (0x0DCA, 0x200D):
+            return None
+        if cp in (0x0D82, 0x0D83, 0x0D9E, 0x0DA4, 0x0DAB, 0x0DB1, 0x0DB8, 0x0D9F, 0x0DA5, 0x0DB9):
+            return "nasal"
+        if (0x0D89 <= cp <= 0x0D90) or (0x0DD2 <= cp <= 0x0DD4) or (0x0DD9 <= cp <= 0x0DDB):
+            return "vowel_front"
+        if (
+            (0x0D91 <= cp <= 0x0D96)
+            or cp == 0x0DD6
+            or (0x0DDC <= cp <= 0x0DDF)
+            or cp in (0x0DF2, 0x0DF3)
+        ):
+            return "vowel_back"
+        if (0x0D85 <= cp <= 0x0D88) or (0x0DCF <= cp <= 0x0DD1) or cp == 0x0DD8:
+            return "vowel_open"
+        if 0x0DC1 <= cp <= 0x0DC3:
+            return "fricative_sibilant"
+        if cp in (0x0DC4, 0x0DC6):
+            return "fricative_soft"
+        if cp in (0x0DBA, 0x0DBB, 0x0DBD, 0x0DC0, 0x0DC5):
+            return "liquid_glide"
+        if 0x0D9A <= cp <= 0x0DC6:
+            return "plosive_burst"
+        return None
+
+    if 0x0B80 <= cp <= 0x0BFF:
+        if cp == 0x0BCD:
+            return None
+        if cp in (0x0B82, 0x0B99, 0x0B9E, 0x0BA3) or (0x0BA8 <= cp <= 0x0BAA):
+            return "nasal"
+        if (0x0B87 <= cp <= 0x0B8A) or cp in (0x0BC0, 0x0BBF) or (0x0BC6 <= cp <= 0x0BC8):
+            return "vowel_front"
+        if (0x0B8E <= cp <= 0x0B94) or cp in (0x0BC1, 0x0BC2) or (0x0BCA <= cp <= 0x0BCC):
+            return "vowel_back"
+        if cp in (0x0B85, 0x0B86, 0x0BBE):
+            return "vowel_open"
+        if cp == 0x0B9A or (0x0BB6 <= cp <= 0x0BB8):
+            return "fricative_sibilant"
+        if cp in (0x0B83, 0x0BB9):
+            return "fricative_soft"
+        if 0x0BAF <= cp <= 0x0BB5:
+            return "liquid_glide"
+        if 0x0B95 <= cp <= 0x0BA4:
+            return "plosive_burst"
+        return None
+
+    return None
+
+
 def text_to_articulatory_sequence(word: str) -> tuple[str, ...]:
-    """Coarse universal grapheme/IPA-to-articulatory manner projection for cross-checking words."""
-    clean = "".join(ch for ch in word.strip().lower() if ch.isalpha())
+    """Universal Unicode grapheme-to-articulatory projection across Latin (en), Sinhala (si) & Tamil (ta)."""
+    clean = word.strip()
     if not clean:
         return ()
     seq: list[str] = []
     i = 0
     while i < len(clean):
-        dig = clean[i : i + 2]
-        if dig in ("sh", "ch", "zh"):
-            cls = "fricative_sibilant"
-            i += 2
-        elif dig in ("th", "ph", "gh"):
-            cls = "fricative_soft"
-            i += 2
-        elif dig == "ng":
-            cls = "nasal"
-            i += 2
-        else:
-            ch = clean[i]
-            i += 1
-            if ch in ("s", "z", "x"):
-                cls = "fricative_sibilant"
-            elif ch in ("f", "v", "h"):
-                cls = "fricative_soft"
-            elif ch in ("m", "n"):
-                cls = "nasal"
-            elif ch in ("p", "b", "t", "d", "k", "g", "c", "q"):
-                cls = "plosive_burst"
-            elif ch in ("l", "r", "w", "y", "j"):
-                cls = "liquid_glide"
-            elif ch in ("i", "e"):
-                cls = "vowel_front"
-            elif ch in ("o", "u"):
-                cls = "vowel_back"
-            else:
-                cls = "vowel_open"
-        if not seq or seq[-1] != cls:
-            seq.append(cls)
+        ch = clean[i]
+        lo = ch.lower()
+        if "a" <= lo <= "z" and i + 1 < len(clean) and "a" <= clean[i + 1].lower() <= "z":
+            dig = clean[i : i + 2].lower()
+            dig_cls: str | None = None
+            if dig in ("sh", "ch", "zh"):
+                dig_cls = "fricative_sibilant"
+            elif dig in ("th", "ph", "gh"):
+                dig_cls = "fricative_soft"
+            elif dig == "ng":
+                dig_cls = "nasal"
+            if dig_cls is not None:
+                if not seq or seq[-1] != dig_cls:
+                    seq.append(dig_cls)
+                i += 2
+                continue
+        cls = _unicode_char_articulatory_class(ch)
+        if cls is not None:
+            if not seq or seq[-1] != cls:
+                seq.append(cls)
+            cp = ord(ch)
+            is_indic_cons = (0x0D9A <= cp <= 0x0DC6) or (0x0B95 <= cp <= 0x0BB9)
+            if is_indic_cons:
+                next_cp = ord(clean[i + 1]) if (i + 1) < len(clean) else 0
+                has_si_sign = (0x0DCA <= next_cp <= 0x0DDF) or (0x0DF2 <= next_cp <= 0x0DF3)
+                has_ta_sign = 0x0BBE <= next_cp <= 0x0BCD
+                if (not (has_si_sign or has_ta_sign)) and (not seq or seq[-1] != "vowel_open"):
+                    seq.append("vowel_open")
+        i += 1
     return tuple(seq)
 
 
@@ -711,7 +812,15 @@ def _active_frame_bounds(
     peak = max(rms_vals)
     if peak < min_rms:
         return []
+    noise_floor = 0.0
+    if len(rms_vals) >= 8:
+        sorted_rms = sorted(rms_vals)
+        noise_floor = float(
+            sorted_rms[max(0, min(len(sorted_rms) - 1, int(0.15 * len(sorted_rms))))]
+        )
     thresh = max(min_rms, peak * 0.07)
+    if 0.025 * peak < noise_floor < 0.45 * peak:
+        thresh = max(thresh, noise_floor * 1.45)
     active = [r >= thresh for r in rms_vals]
     raw: list[tuple[int, int]] = []
     in_seg = False
@@ -746,6 +855,64 @@ def _downsample_template(
         return [[float(v) for v in row] for row in vectors]
     idxs = np.linspace(0, len(vectors) - 1, num=max_frames, dtype=int)
     return [[float(v) for v in vectors[int(i)]] for i in idxs]
+
+
+def _resample_template(tmpl: Sequence[Sequence[float]], target_len: int) -> np.ndarray:
+    arr = np.asarray(tmpl, dtype=np.float32)
+    if arr.shape[0] == target_len:
+        return arr
+    xp = np.linspace(0.0, 1.0, num=arr.shape[0], dtype=np.float64)
+    xq = np.linspace(0.0, 1.0, num=target_len, dtype=np.float64)
+    cols = [np.interp(xq, xp, arr[:, d]) for d in range(arr.shape[1])]
+    return np.stack(cols, axis=1).astype(np.float32)
+
+
+def _compute_centroid_template(
+    templates: Sequence[Sequence[Sequence[float]]],
+) -> list[list[float]]:
+    valid = [t for t in templates if t]
+    if not valid:
+        return []
+    if len(valid) == 1:
+        return [[float(v) for v in row] for row in valid[0]]
+    lengths = sorted(len(t) for t in valid)
+    target_len = max(4, min(64, int(lengths[len(lengths) // 2])))
+    stack = np.stack([_resample_template(t, target_len) for t in valid], axis=0)
+    mean_arr = np.mean(stack, axis=0)
+    norms = np.maximum(np.linalg.norm(mean_arr, axis=1, keepdims=True), 1e-9)
+    mean_arr = mean_arr / norms
+    return [[float(v) for v in row] for row in mean_arr.tolist()]
+
+
+def _prune_diverse_templates(
+    templates: list[list[list[float]]],
+    *,
+    max_keep: int = 12,
+    use_native: bool = True,
+) -> list[list[list[float]]]:
+    if len(templates) <= max_keep:
+        return templates
+    # Always retain newest and greedy farthest-point DTW diversity across speakers/accents/rates
+    chosen_idxs: list[int] = [len(templates) - 1]
+    remaining = set(range(len(templates) - 1))
+    min_dists: dict[int, float] = {
+        idx: dtw_speech_distance(
+            templates[idx], templates[chosen_idxs[0]], band_ratio=0.40, use_native=use_native
+        )
+        for idx in remaining
+    }
+    while len(chosen_idxs) < max_keep and remaining:
+        farthest = max(remaining, key=lambda idx: min_dists[idx])
+        chosen_idxs.append(farthest)
+        remaining.remove(farthest)
+        for idx in remaining:
+            d_new = dtw_speech_distance(
+                templates[idx], templates[farthest], band_ratio=0.40, use_native=use_native
+            )
+            if d_new < min_dists[idx]:
+                min_dists[idx] = d_new
+    chosen_idxs.sort()
+    return [templates[i] for i in chosen_idxs]
 
 
 class NativeSpeechGroundingEngine:
@@ -797,11 +964,12 @@ class NativeSpeechGroundingEngine:
             struct = dict(existing.structure or {})
             templates = list(struct.get("speech_templates") or [])
             templates.append(tmpl)
-            templates = templates[-8:]
+            templates = _prune_diverse_templates(templates, max_keep=12, use_native=use_native)
+            centroid = _compute_centroid_template(templates)
             art_seqs = list(struct.get("articulatory_sequences") or [])
             if art_seq:
                 art_seqs.append(art_seq)
-            art_seqs = art_seqs[-8:]
+            art_seqs = art_seqs[-12:]
             speakers = list(struct.get("speaker_ids") or [])
             if speaker_id and speaker_id not in speakers:
                 speakers.append(speaker_id)
@@ -809,6 +977,7 @@ class NativeSpeechGroundingEngine:
             struct.update(
                 {
                     "speech_templates": templates,
+                    "centroid_template": centroid,
                     "articulatory_sequences": art_seqs,
                     "speaker_ids": speakers,
                     "lang": lang,
@@ -851,6 +1020,7 @@ class NativeSpeechGroundingEngine:
                 observation_count=1,
                 structure={
                     "speech_templates": [tmpl],
+                    "centroid_template": tmpl,
                     "articulatory_sequences": [art_seq] if art_seq else [],
                     "speaker_ids": [speaker_id] if speaker_id else [],
                     "lang": lang,
@@ -897,6 +1067,9 @@ class NativeSpeechGroundingEngine:
             for t in raw_tmpls:
                 if isinstance(t, list) and t:
                     tmpls.append([[float(v) for v in frame] for frame in t])
+            raw_centroid = struct.get("centroid_template")
+            if isinstance(raw_centroid, list) and raw_centroid and len(tmpls) >= 2:
+                tmpls.append([[float(v) for v in frame] for frame in raw_centroid])
             if not tmpls:
                 continue
             art_seqs = [
@@ -921,6 +1094,7 @@ class NativeSpeechGroundingEngine:
         use_native: bool = True,
         lang: str = "en",
         speaker_id: str = "",
+        noise_suppress: bool | str = "auto",
     ) -> NativeSpeechRecognitionResult:
         """Decode isolated or continuous speech via Rust DTW + articulatory priors without LLMs."""
         if not tenant_id:
@@ -928,7 +1102,18 @@ class NativeSpeechGroundingEngine:
         if not wav_bytes:
             return NativeSpeechRecognitionResult((), (), (), (), ())
 
-        frames = extract_speech_frames(wav_bytes, use_native=use_native)
+        suppress_flag = noise_suppress is True
+        frames = extract_speech_frames(
+            wav_bytes, use_native=use_native, noise_suppress=suppress_flag
+        )
+        if noise_suppress == "auto" and len(frames) >= 8:
+            rms_vals = sorted(f.rms for f in frames)
+            peak_r = rms_vals[-1]
+            q15_r = rms_vals[max(0, min(len(rms_vals) - 1, int(0.15 * len(rms_vals))))]
+            if peak_r > 1e-5 and q15_r > 0.04 * peak_r:
+                frames = extract_speech_frames(
+                    wav_bytes, use_native=use_native, noise_suppress=True
+                )
         protos = _prototypes_from_workspace(workspace, tenant_id=tenant_id)
         global_art = classify_articulatory_sequence(frames, protos)
         segments = _active_frame_bounds(frames)
@@ -961,6 +1146,7 @@ class NativeSpeechGroundingEngine:
             seg_frames = frames[seg_st : seg_en + 1]
             seg_vecs = [list(f.mfcc_cmvn) for f in seg_frames]
             seg_art = classify_articulatory_sequence(seg_frames, protos)
+            seg_art_steady = classify_articulatory_sequence(seg_frames, protos, min_run_frames=2)
             seg_start_s = frames[seg_st].t_s
             seg_end_s = frames[seg_en].t_s + 0.025
 
@@ -968,28 +1154,49 @@ class NativeSpeechGroundingEngine:
 
             if concepts:
                 is_single_word_len = len(seg_vecs) <= int(
-                    max(1.38 * max_tmpl_len, max_tmpl_len + 20)
+                    max(1.48 * max_tmpl_len, max_tmpl_len + 24)
                 )
                 is_multiword_len = len(seg_vecs) >= max(24, int(1.55 * min_tmpl_len))
 
-                # 1. Whole-segment match when segment is consistent with a single spoken word
+                # 1. Whole-segment match with multi-prototype consensus & rate-adaptive Sakoe-Chiba band
                 if is_single_word_len:
                     scored_whole: list[tuple[float, float, float, AcousticConceptNode, str]] = []
                     for cnode, word, tmpls, art_seqs in concepts:
-                        best_dtw = min(
+                        dists = sorted(
                             dtw_speech_distance(
-                                seg_vecs, tmpl, band_ratio=0.35, use_native=use_native
+                                seg_vecs,
+                                tmpl,
+                                band_ratio=min(
+                                    0.55,
+                                    max(
+                                        0.35,
+                                        abs(1.0 - float(len(seg_vecs)) / float(max(1, len(tmpl))))
+                                        + 0.22,
+                                    ),
+                                ),
+                                use_native=use_native,
                             )
                             for tmpl in tmpls
                         )
+                        best_dtw = dists[0]
+                        cons_dtw = 0.5 * (dists[0] + dists[1]) if len(dists) >= 2 else best_dtw
                         art_candidates = [
-                            articulatory_edit_similarity(seg_art, a) for a in art_seqs
+                            max(
+                                articulatory_edit_similarity(seg_art, a),
+                                articulatory_edit_similarity(seg_art_steady, a),
+                            )
+                            for a in art_seqs
                         ]
                         text_art = text_to_articulatory_sequence(word)
                         if text_art:
-                            art_candidates.append(articulatory_edit_similarity(seg_art, text_art))
+                            art_candidates.append(
+                                max(
+                                    articulatory_edit_similarity(seg_art, text_art),
+                                    articulatory_edit_similarity(seg_art_steady, text_art),
+                                )
+                            )
                         best_art = max(art_candidates) if art_candidates else 0.5
-                        score = 0.85 * best_dtw + 0.15 * (1.0 - best_art)
+                        score = 0.62 * best_dtw + 0.18 * cons_dtw + 0.20 * (1.0 - best_art)
                         scored_whole.append((score, best_dtw, best_art, cnode, word))
                     scored_whole.sort(key=lambda item: item[0])
 
@@ -1000,7 +1207,11 @@ class NativeSpeechGroundingEngine:
                         or ((second_score - top_score) >= min_margin)
                         or (top_dtw <= max_dtw_distance * 0.72)
                     )
-                    if top_dtw <= max_dtw_distance and margin_ok:
+                    if (
+                        top_score <= max_dtw_distance
+                        and top_dtw <= max_dtw_distance + 0.05
+                        and margin_ok
+                    ):
                         conf = max(0.55, min(0.98, 1.0 - 0.85 * top_dtw + 0.12 * top_art))
                         seg_hits.append(
                             RecognizedWordHit(

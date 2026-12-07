@@ -219,53 +219,100 @@ impl BiquadBandpass {
     }
 }
 
-/// Language-agnostic grapheme/manner mapper matching Python `text_to_articulatory_sequence`.
+#[inline]
+fn unicode_char_articulatory_class(ch: char) -> Option<&'static str> {
+    if ch.is_ascii_alphabetic() {
+        return Some(single_char_class(ch.to_ascii_lowercase() as u8));
+    }
+    let cp = ch as u32;
+    // Sinhala block (U+0D80..U+0DFF)
+    if (0x0D80..=0x0DFF).contains(&cp) {
+        return match cp {
+            0x0DCA | 0x200D => None, // virama hal kirima / ZWJ suppresses inherent vowel
+            0x0D82 | 0x0D83 | 0x0D9E | 0x0DA4 | 0x0DAB | 0x0DB1 | 0x0DB8 | 0x0D9F | 0x0DA5
+            | 0x0DB9 => Some("nasal"),
+            0x0D89..=0x0D90 | 0x0DD2..=0x0DD4 | 0x0DD9..=0x0DDB => Some("vowel_front"),
+            0x0D91..=0x0D96 | 0x0DD6 | 0x0DDC..=0x0DDF | 0x0DF2 | 0x0DF3 => Some("vowel_back"),
+            0x0D85..=0x0D88 | 0x0DCF..=0x0DD1 | 0x0DD8 => Some("vowel_open"),
+            0x0DC1..=0x0DC3 => Some("fricative_sibilant"),
+            0x0DC4 | 0x0DC6 => Some("fricative_soft"),
+            0x0DBA | 0x0DBB | 0x0DBD | 0x0DC0 | 0x0DC5 => Some("liquid_glide"),
+            0x0D9A..=0x0DC6 => Some("plosive_burst"),
+            _ => None,
+        };
+    }
+    // Tamil block (U+0B80..U+0BFF)
+    if (0x0B80..=0x0BFF).contains(&cp) {
+        return match cp {
+            0x0BCD => None, // pulli (virama)
+            0x0B82 | 0x0B99 | 0x0B9E | 0x0BA3 | 0x0BA8..=0x0BAA => Some("nasal"),
+            0x0B87..=0x0B8A | 0x0BC0 | 0x0BC6..=0x0BC8 | 0x0BBF => Some("vowel_front"),
+            0x0B8E..=0x0B94 | 0x0BC1 | 0x0BC2 | 0x0BCA..=0x0BCC => Some("vowel_back"),
+            0x0B85 | 0x0B86 | 0x0BBE => Some("vowel_open"),
+            0x0B9A | 0x0BB6..=0x0BB8 => Some("fricative_sibilant"),
+            0x0B83 | 0x0BB9 => Some("fricative_soft"),
+            0x0BAF..=0x0BB5 => Some("liquid_glide"),
+            0x0B95..=0x0BA4 => Some("plosive_burst"),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Language-agnostic grapheme/manner mapper (`en` / `si` / `ta`) matching Python.
 pub fn text_to_articulatory_tokens_rs(text: &str) -> Vec<String> {
     let mut seq: Vec<String> = Vec::new();
     for raw_word in text.split_whitespace() {
-        let clean: String = raw_word
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if clean.is_empty() {
+        let chars: Vec<char> = raw_word.chars().collect();
+        let mut word_seq: Vec<&'static str> = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_ascii_alphabetic() && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic()
+            {
+                let a = ch.to_ascii_lowercase();
+                let b = chars[i + 1].to_ascii_lowercase();
+                let dig = match (a, b) {
+                    ('s', 'h') | ('c', 'h') | ('z', 'h') => Some("fricative_sibilant"),
+                    ('t', 'h') | ('p', 'h') | ('g', 'h') => Some("fricative_soft"),
+                    ('n', 'g') => Some("nasal"),
+                    _ => None,
+                };
+                if let Some(cls) = dig {
+                    if word_seq.last().copied() != Some(cls) {
+                        word_seq.push(cls);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(cls) = unicode_char_articulatory_class(ch) {
+                if word_seq.last().copied() != Some(cls) {
+                    word_seq.push(cls);
+                }
+                // Inherent schwa/open vowel after Indic consonant unless followed by vowel sign or virama
+                let cp = ch as u32;
+                let is_si_cons = (0x0D9A..=0x0DC6).contains(&cp);
+                let is_ta_cons = (0x0B95..=0x0BB9).contains(&cp);
+                if is_si_cons || is_ta_cons {
+                    let next_mod = chars.get(i + 1).copied().map(|n| n as u32).unwrap_or(0);
+                    let has_si_sign = (0x0DCA..=0x0DDF).contains(&next_mod)
+                        || (0x0DF2..=0x0DF3).contains(&next_mod);
+                    let has_ta_sign = (0x0BBE..=0x0BCD).contains(&next_mod);
+                    if !(has_si_sign || has_ta_sign)
+                        && word_seq.last().copied() != Some("vowel_open")
+                    {
+                        word_seq.push("vowel_open");
+                    }
+                }
+            }
+            i += 1;
+        }
+        if word_seq.is_empty() {
             continue;
         }
         if !seq.is_empty() && seq.last().map(String::as_str) != Some("silence") {
             seq.push("silence".to_string());
-        }
-        let bytes = clean.as_bytes();
-        let mut word_seq: Vec<&'static str> = Vec::new();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let cls = if i + 1 < bytes.len() {
-                match &bytes[i..i + 2] {
-                    b"sh" | b"ch" | b"zh" => {
-                        i += 2;
-                        "fricative_sibilant"
-                    }
-                    b"th" | b"ph" | b"gh" => {
-                        i += 2;
-                        "fricative_soft"
-                    }
-                    b"ng" => {
-                        i += 2;
-                        "nasal"
-                    }
-                    _ => {
-                        let ch = bytes[i];
-                        i += 1;
-                        single_char_class(ch)
-                    }
-                }
-            } else {
-                let ch = bytes[i];
-                i += 1;
-                single_char_class(ch)
-            };
-            if word_seq.last().copied() != Some(cls) {
-                word_seq.push(cls);
-            }
         }
         for tok in word_seq {
             seq.push(tok.to_string());
@@ -455,5 +502,9 @@ mod tests {
         let turb_wav = synthesize_text_wav("turbine valve", 16000, 130.0, 0.075).unwrap();
         let f_turb = extract_speech_frames_from_wav(&turb_wav).unwrap();
         assert!(f_turb.len() >= 30);
+
+        let si_wav = synthesize_text_wav("වතුර උෂ්ණත්වය", 16000, 130.0, 0.075).unwrap();
+        let ta_wav = synthesize_text_wav("தண்ணீர் வெப்பநிலை", 16000, 130.0, 0.075).unwrap();
+        assert!(si_wav.len() > 2000 && ta_wav.len() > 2000);
     }
 }

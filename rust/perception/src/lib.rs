@@ -43,13 +43,15 @@ use sensory_primitives::{
     ExtractedPointCluster, ExtractedSignalPrimitive,
 };
 use speech_features::{
-    dtw_speech_distance_rs, extract_speech_frames_from_wav, subsequence_dtw_best_match_rs,
+    dtw_speech_distance_rs, extract_speech_frames_from_wav_opts, subsequence_dtw_best_match_rs,
     ExtractedSpeechFrame,
 };
 use speech_synth::{synthesize_articulatory_wav, synthesize_text_wav};
 use streaming_vad::{StreamingSpeechVad, VadSegment};
 use visual_features::{
-    extract_natural_regions_from_rgba, extract_visual_descriptor_rgba, ExtractedVisualRegion,
+    extract_multiscale_patch_descriptors_rgba, extract_natural_regions_from_rgba,
+    extract_visual_descriptor_rgba, match_multiscale_patch_bags_rs, ExtractedVisualRegion,
+    VisualPatchDescriptor,
 };
 
 #[pyclass(name = "ChangeDetector", module = "hbllm_perception_rs")]
@@ -398,6 +400,72 @@ pub fn extract_natural_visual_regions(
         .into_iter()
         .map(PyExtractedVisualRegion::from)
         .collect())
+}
+
+#[pyclass(name = "VisualPatchDescriptor", module = "hbllm_perception_rs")]
+#[derive(Clone)]
+pub struct PyVisualPatchDescriptor {
+    #[pyo3(get)]
+    pub x: f32,
+    #[pyo3(get)]
+    pub y: f32,
+    #[pyo3(get)]
+    pub w: f32,
+    #[pyo3(get)]
+    pub h: f32,
+    #[pyo3(get)]
+    pub scale_idx: u8,
+    #[pyo3(get)]
+    pub saliency: f32,
+    #[pyo3(get)]
+    pub descriptor: Vec<f32>,
+    #[pyo3(get)]
+    pub spike_rates: Vec<f32>,
+}
+
+impl From<VisualPatchDescriptor> for PyVisualPatchDescriptor {
+    fn from(p: VisualPatchDescriptor) -> Self {
+        Self {
+            x: p.x,
+            y: p.y,
+            w: p.w,
+            h: p.h,
+            scale_idx: p.scale_idx,
+            saliency: p.saliency,
+            descriptor: p.descriptor,
+            spike_rates: p.spike_rates,
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (image_bytes, max_patches=16))]
+pub fn extract_multiscale_patch_descriptors(
+    image_bytes: &[u8],
+    max_patches: usize,
+) -> PyResult<Vec<PyVisualPatchDescriptor>> {
+    let img = image::load_from_memory(image_bytes).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("Invalid image data: {}", e))
+    })?;
+    let rgba_img = img.to_rgba8();
+    let (w, h) = rgba_img.dimensions();
+    let patches = extract_multiscale_patch_descriptors_rgba(rgba_img.as_raw(), w, h, max_patches)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(patches
+        .into_iter()
+        .map(PyVisualPatchDescriptor::from)
+        .collect())
+}
+
+#[pyfunction]
+#[pyo3(signature = (query, proto, top_k_ratio=0.55))]
+pub fn match_multiscale_patch_bags(
+    query: Vec<Vec<f32>>,
+    proto: Vec<Vec<f32>>,
+    top_k_ratio: f32,
+) -> PyResult<f32> {
+    match_multiscale_patch_bags_rs(&query, &proto, top_k_ratio)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 #[pyfunction]
@@ -1516,8 +1584,12 @@ impl PySpeechFrame {
 }
 
 #[pyfunction]
-pub fn extract_speech_frames(wav_bytes: &[u8]) -> PyResult<Vec<PySpeechFrame>> {
-    let frames = extract_speech_frames_from_wav(wav_bytes)
+#[pyo3(signature = (wav_bytes, noise_suppress=false))]
+pub fn extract_speech_frames(
+    wav_bytes: &[u8],
+    noise_suppress: bool,
+) -> PyResult<Vec<PySpeechFrame>> {
+    let frames = extract_speech_frames_from_wav_opts(wav_bytes, noise_suppress)
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     Ok(frames.into_iter().map(PySpeechFrame::from).collect())
 }
@@ -1676,11 +1748,14 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExtractedPointCluster>()?;
     m.add_class::<PyExtractedMotionSegment>()?;
     m.add_class::<PyExtractedVisualRegion>()?;
+    m.add_class::<PyVisualPatchDescriptor>()?;
     m.add_class::<PySpeechFrame>()?;
     m.add_class::<PyStreamingSpeechVad>()?;
     m.add_function(wrap_pyfunction!(extract_visual_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(extract_visual_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(extract_natural_visual_regions, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_multiscale_patch_descriptors, m)?)?;
+    m.add_function(wrap_pyfunction!(match_multiscale_patch_bags, m)?)?;
     m.add_function(wrap_pyfunction!(extract_speech_frames, m)?)?;
     m.add_function(wrap_pyfunction!(dtw_speech_distance, m)?)?;
     m.add_function(wrap_pyfunction!(subsequence_dtw_best_match, m)?)?;

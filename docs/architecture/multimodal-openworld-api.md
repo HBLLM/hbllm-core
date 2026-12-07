@@ -45,8 +45,8 @@ Every `/studio/multimodal/*` route requires tenant authentication (resolved via 
 
 `core/rust/perception/src/ffi.rs` exports `NativePerceptionCore` as a pure-Rust, zero-`unsafe`, zero-Python/GIL `rlib` facade alongside `lib.rs` PyO3 bindings so Flutter/Android/iOS (via UniFFI/C-ABI) and standalone Rust services invoke the exact same Layer-0 ALUs:
 
-- **Vision:** `visual_descriptor_from_rgba`, `natural_visual_regions_from_rgba` (64-D L2-normalized descriptor + textured-background region proposals).
-- **Speech Recognition & Alignment:** `speech_frames_from_wav` (10 ms CMVN MFCC+Δ + articulatory ratios), `speech_dtw_distance`, `speech_subsequence_match`.
+- **Vision:** `visual_descriptor_from_rgba`, `natural_visual_regions_from_rgba` (64-D L2-normalized descriptor + textured-background region proposals), plus `VisualPatchDescriptor`, `extract_multiscale_patch_descriptors`, and `match_multiscale_patch_bags` (32-D orientation-aligned multi-scale HOG + radial rings + opponent color + LIF-SNN firing features for viewpoint/crop/occlusion invariance).
+- **Speech Recognition & Alignment:** `speech_frames_from_wav` (`noise_suppress` optional spectral subtraction, 10 ms CMVN MFCC+Δ + articulatory ratios), `speech_dtw_distance`, `speech_subsequence_match`, plus `en` / `si` / `ta` Unicode phonetic G2P.
 - **Bidirectional Speech Synthesis:** `synthesize_articulatory_wav`, `synthesize_text_wav` (Klatt-inspired 3-formant resonator excited by harmonic glottal + fricative noise sources driven by `hbllm/hcir/seed/phonetic_priors.yaml`).
 - **Live Streaming VAD:** `new_streaming_vad(...) -> StreamingSpeechVad` (`push_pcm_i16`, `push_samples`, `flush`, adaptive noise floor, bounded pre-roll buffer, max utterance duration cap).
 
@@ -59,4 +59,17 @@ Evaluate local real-world multi-format folders (`.txt/.md`, `.png/.jpg`, `.wav/.
 ```bash
 .venv/bin/python -m hbllm bench openworld --external-dir /path/to/assets --json
 ```
+
+---
+
+## 4. Track R3 Generalization Stress Verification (`hbllm bench stress-r3`)
+
+Verified with `0` LLM calls and `0` third-party ASR dependencies (`all_passed=True`, **`4/4` tracks passed**):
+
+| Track | Primary Score | Observed Key Metrics |
+|---|---|---|
+| `multi_accent_noisy_speech` (`R3-1`) | **0.8125** (`13/16`) | Unseen noisy accents (`Samantha`, `Moira`, `Rishi`, `Tessa`), `phrase_recall=1.0` (`turbine`, `valve`), `ood_rejected=True`, `rust_python_noise_suppressed_cos=1.0` |
+| `multilingual_phonetic_speech` (`R3-2`) | **0.8750** (`7/8`) | `scripts_verified=3` (`en` / `si` / `ta`, real Tamil `Vani` + shifted Sinhala + unseen English), `ood_rejected=True` |
+| `viewpoint_occlusion_visual` (`R3-3`) | **0.8750** (`14/16`) | In-plane rotation (`20°..90°`), scale shifts, center occlusions & partial crops; `ood_rejected=True`, `rust_python_patch_cos=0.999998`, `rust_python_bag_diff=0.0` |
+| `messy_multimodal_video_stress` (`R3-4`) | **1.0000** | Rotated/noisy video (`cobalt_grid`, `motion_*` kinds), contradicted telemetry, noisy `turbine` audio + synthesized voice reply |
 

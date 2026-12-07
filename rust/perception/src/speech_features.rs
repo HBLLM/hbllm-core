@@ -179,6 +179,15 @@ pub fn extract_speech_frames_from_pcm(
     samples: &[f32],
     sample_rate: u32,
 ) -> Result<Vec<ExtractedSpeechFrame>, String> {
+    extract_speech_frames_from_pcm_opts(samples, sample_rate, false)
+}
+
+/// Extract 10 ms cochlear & articulatory frames with optional spectral noise suppression.
+pub fn extract_speech_frames_from_pcm_opts(
+    samples: &[f32],
+    sample_rate: u32,
+    noise_suppress: bool,
+) -> Result<Vec<ExtractedSpeechFrame>, String> {
     if samples.is_empty() {
         return Err("PCM samples must be non-empty".to_string());
     }
@@ -216,18 +225,10 @@ pub fn extract_speech_frames_from_pcm(
     let mel_bank = build_mel_filterbank(n_filters, n_fft, 16000.0);
     let dct_scale = (2.0_f32 / (n_filters as f32)).sqrt();
 
-    let mut raw_mfccs: Vec<Vec<f32>> = Vec::new();
+    let mut raw_pows: Vec<Vec<f32>> = Vec::new();
     let mut rms_list: Vec<f32> = Vec::new();
     let mut zcr_list: Vec<f32> = Vec::new();
-    let mut low_list: Vec<f32> = Vec::new();
-    let mut mid_list: Vec<f32> = Vec::new();
-    let mut high_list: Vec<f32> = Vec::new();
-    let mut flat_list: Vec<f32> = Vec::new();
-    let mut flux_list: Vec<f32> = Vec::new();
     let mut times_list: Vec<f32> = Vec::new();
-
-    let mut prev_pnorm = vec![0.0_f32; n_bins];
-    let mut has_prev = false;
 
     let mut st = 0usize;
     while st + win <= pcm.len() {
@@ -256,6 +257,65 @@ pub fn extract_speech_frames_from_pcm(
         for k in 0..n_bins {
             pow[k] = re[k] * re[k] + im[k] * im[k];
         }
+
+        raw_pows.push(pow);
+        rms_list.push(rms);
+        zcr_list.push(zcr);
+        times_list.push((st as f32) / 16000.0);
+        st += hop;
+    }
+
+    let n_frames = raw_pows.len();
+    let peak_rms = rms_list
+        .iter()
+        .copied()
+        .fold(0.0_f32, |a, b| if b > a { b } else { a });
+
+    let mut noise_pow = vec![0.0_f32; n_bins];
+    let mut noise_rms_est = 0.0_f32;
+    if noise_suppress && n_frames >= 6 {
+        let mut order: Vec<usize> = (0..n_frames).collect();
+        order.sort_by(|&a, &b| rms_list[a].total_cmp(&rms_list[b]));
+        let n_quiet = ((n_frames as f32) * 0.15).round().max(3.0) as usize;
+        let n_quiet = n_quiet.min(n_frames);
+        let mut sum_noise_rms = 0.0_f64;
+        for &idx in order.iter().take(n_quiet) {
+            sum_noise_rms += rms_list[idx] as f64;
+            for (k, &pv) in raw_pows[idx].iter().enumerate() {
+                noise_pow[k] += pv;
+            }
+        }
+        noise_rms_est = (sum_noise_rms / (n_quiet as f64)) as f32;
+        if noise_rms_est > 0.015 * peak_rms {
+            let inv_q = 1.0_f32 / (n_quiet as f32);
+            for np in &mut noise_pow {
+                *np *= inv_q;
+            }
+        } else {
+            noise_pow.fill(0.0);
+            noise_rms_est = 0.0;
+        }
+    }
+
+    let mut raw_mfccs: Vec<Vec<f32>> = Vec::with_capacity(n_frames);
+    let mut low_list: Vec<f32> = Vec::with_capacity(n_frames);
+    let mut mid_list: Vec<f32> = Vec::with_capacity(n_frames);
+    let mut high_list: Vec<f32> = Vec::with_capacity(n_frames);
+    let mut flat_list: Vec<f32> = Vec::with_capacity(n_frames);
+    let mut flux_list: Vec<f32> = Vec::with_capacity(n_frames);
+    let mut prev_pnorm = vec![0.0_f32; n_bins];
+    let mut has_prev = false;
+
+    for raw_pow in &raw_pows {
+        let pow: Vec<f32> = if noise_suppress && noise_rms_est > 0.0 {
+            raw_pow
+                .iter()
+                .zip(noise_pow.iter())
+                .map(|(&p, &np)| (p - 0.75 * np).max(0.10 * p))
+                .collect()
+        } else {
+            raw_pow.clone()
+        };
 
         let mut low_e = 0.0_f64;
         let mut mid_e = 0.0_f64;
@@ -317,24 +377,19 @@ pub fn extract_speech_frames_from_pcm(
         }
 
         raw_mfccs.push(mfcc);
-        rms_list.push(rms);
-        zcr_list.push(zcr);
         low_list.push(low_r);
         mid_list.push(mid_r);
         high_list.push(high_r);
         flat_list.push(flat);
         flux_list.push(flux);
-        times_list.push((st as f32) / 16000.0);
-
-        st += hop;
     }
 
-    let n_frames = raw_mfccs.len();
-    let peak_rms = rms_list
-        .iter()
-        .copied()
-        .fold(0.0_f32, |a, b| if b > a { b } else { a });
-    let active_mask: Vec<bool> = rms_list.iter().map(|&r| r > peak_rms * 0.05).collect();
+    let cmvn_thresh = if noise_suppress && noise_rms_est > 0.0 {
+        (peak_rms * 0.05).max(noise_rms_est * 1.45)
+    } else {
+        peak_rms * 0.05
+    };
+    let active_mask: Vec<bool> = rms_list.iter().map(|&r| r > cmvn_thresh).collect();
 
     cmvn_normalize_2d(&mut raw_mfccs, &active_mask);
 
@@ -390,8 +445,16 @@ pub fn extract_speech_frames_from_pcm(
 pub fn extract_speech_frames_from_wav(
     wav_bytes: &[u8],
 ) -> Result<Vec<ExtractedSpeechFrame>, String> {
+    extract_speech_frames_from_wav_opts(wav_bytes, false)
+}
+
+/// Extract 10 ms cochlear & articulatory frames from WAV bytes with optional spectral noise suppression.
+pub fn extract_speech_frames_from_wav_opts(
+    wav_bytes: &[u8],
+    noise_suppress: bool,
+) -> Result<Vec<ExtractedSpeechFrame>, String> {
     let (sr, pcm) = decode_wav_pcm16(wav_bytes)?;
-    extract_speech_frames_from_pcm(&pcm, sr)
+    extract_speech_frames_from_pcm_opts(&pcm, sr, noise_suppress)
 }
 
 #[inline]
@@ -643,6 +706,48 @@ mod tests {
             st >= 10 && en < fp.len() / 2 + 8,
             "st={st}, en={en}, len={}",
             fp.len()
+        );
+    }
+
+    #[test]
+    fn test_noise_suppressed_speech_extraction_stabilizes_dtw() {
+        let clean = synth_formant_chirp(16000, 0.35, 135.0, 500.0, 1750.0);
+        let mut padded_clean = vec![0.0_f32; 2400];
+        padded_clean.extend_from_slice(&clean);
+        padded_clean.extend(vec![0.0_f32; 2400]);
+
+        let mut noisy = padded_clean.clone();
+        let mut prng: u64 = 0x123456789ABCDEF1;
+        for s in &mut noisy {
+            prng = prng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let white = ((prng >> 33) as f32) / 1073741823.5 - 1.0;
+            *s += 0.045 * white;
+        }
+
+        let f_clean: Vec<Vec<f32>> =
+            extract_speech_frames_from_pcm_opts(&padded_clean, 16000, false)
+                .unwrap()
+                .into_iter()
+                .map(|f| f.mfcc_cmvn)
+                .collect();
+        let f_raw_noisy: Vec<Vec<f32>> = extract_speech_frames_from_pcm_opts(&noisy, 16000, false)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.mfcc_cmvn)
+            .collect();
+        let f_sup_noisy: Vec<Vec<f32>> = extract_speech_frames_from_pcm_opts(&noisy, 16000, true)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.mfcc_cmvn)
+            .collect();
+
+        let d_raw = dtw_speech_distance_rs(&f_clean, &f_raw_noisy, 0.35).unwrap();
+        let d_sup = dtw_speech_distance_rs(&f_clean, &f_sup_noisy, 0.35).unwrap();
+        assert!(
+            d_sup <= d_raw + 0.05 && d_sup < 0.70,
+            "raw={d_raw}, sup={d_sup}"
         );
     }
 }

@@ -75,7 +75,7 @@ Extractors conform to the `FeatureExtractor` runtime protocol (`feature_extracto
 - **`SpatialGridFeatureExtractor`:** Extracts topological connected components, contours, and normalized spatial properties using zero-parameter algorithms (`perception_mode="handcrafted"`).
 - **`SNNPerceptualFeatureExtractor`:** Simulates leaky integrate-and-fire (LIF) spiking populations (`perception_mode="snn"`) for morphology-invariant spatial contrast and temporal dynamics.
 - **`LearnedPerceptualFeatureExtractor`:** Deterministic offline representation encoder (`perception_mode="learned"`).
-- **`KinematicFeatureExtractor` & `SemanticTextFeatureExtractor`:** Continuous control and lexical feature extractors coordinated via `FeatureExtractorRegistry`.
+- **`KinematicFeatureExtractor`, `SemanticTextFeatureExtractor`, `StructuredOCRFeatureExtractor`, `StructuredAudioFeatureExtractor`, & `StructuredSensoryFeatureExtractor`:** All 6 built-in extractors registered in `FeatureExtractorRegistry.default()` across spatial grids, kinematics, dialogue, OCR regions, acoustic waveforms, and universal sensory streams.
 
 ### 3.2 Spatiotemporal Tracking (`hbllm.hcir.grounding.tracking`)
 
@@ -116,3 +116,15 @@ system = build_cognitive_system(
 ```
 
 During each step, `CorticalGroundingBridge` processes perception (`process_perception` with unmoved-entity caching and salience-gated batched commits), synchronizes learned roles (`sync_theory_roles`), integrates assimilation and motor outcomes (`process_assimilation`, `process_motor`, `verify_post_action_outcome`), and handles boundary retention (`on_boundary`).
+
+---
+
+## 5. Bidirectional 4-Modality & Open-World Native Grounding (`Zero LLMs / Zero Third-Party ASR`)
+
+Building atop the same transactional HCIR primitives, `hbllm.hcir.grounding` grounds continuous real-world streams across **Vision, Audio/Speech, Sensory, and Video Motion**:
+
+- **Vision V2 & Natural Visual Concepts (`scene/`):** `ImageToSymbolicDeRenderer`, `SymbolicCanvasProjector`, and `VisualConceptGroundingEngine` extract geometric primitives, Tesseract OCR regions, illumination-invariant 64-D appearance descriptors, and multi-scale orientation/occlusion-invariant patch+SNN descriptors via Rust `hbllm_perception_rs`, rejecting OOD objects via explicit `UnknownVisualStructure` hypotheses.
+- **Audio A2 & Pure-Native Speech (`audio/`):** `AudioToSymbolicDeRenderer`, `SymbolicAudioProjector`, and `NativeSpeechGroundingEngine` perform 10 ms CMVN MFCC+Δ cochlear framing, DTW / open-end subsequence DTW alignment, `hbllm/hcir/seed/phonetic_priors.yaml` articulatory manner projection (`en`/`si`/`ta`), pure-Rust formant/glottal speech synthesis (`synthesize_text_speech`, `verify_speech_analysis_by_synthesis`), and incremental `StreamingSpeechVad`.
+- **Sensory S2 (`sensory/`) & Motion/Video M2 (`motion/`):** De-render and re-synthesize 1D/2D/3D/discrete sensor streams (`SensoryPacket`) and piecewise kinematic + dyadic video trajectories (`MotionClipPacket`, `.mp4` with phase-correlation pan compensation) with spectral/kinematic residual verification.
+- **Cross-Modal Book Verification & Active Curiosity (`knowledge_bridge.py`, `active_multimodal_learner.py`):** `MultimodalKnowledgeBridge` links 4-modality percepts to `ReadingCurriculumIngestor` concepts and verifies `BeliefNode`s (`supports` / `contradicts` + `PredictionErrorNode`s). `ActiveMultimodalLearner` resolves novelty autonomously from co-occurring OCR/book labels or interactively via user labels, consolidating verified loops into executable ISA v2 `SkillNode`s.
+- **Live Real-Time Streaming Loop (`live_multimodal_stream.py`):** `LiveMultimodalStreamSession` maintains bounded sliding windows (`deque`) over continuous PCM16 microphone chunks (Rust VAD), camera frames (Vision + OCR + sliding Motion V2 + curiosity), and telemetry samples (Sensory V2 + live belief alerts), exposed via Studio WebSockets ([Open-World API Spec](multimodal-openworld-api.md)).

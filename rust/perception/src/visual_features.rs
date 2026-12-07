@@ -19,6 +19,19 @@ pub struct ExtractedVisualRegion {
     pub descriptor: Vec<f32>,
 }
 
+/// Viewpoint-, scale-, and occlusion-invariant local patch + LIF-SNN descriptor (32-D).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualPatchDescriptor {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scale_idx: u8,
+    pub saliency: f32,
+    pub descriptor: Vec<f32>,
+    pub spike_rates: Vec<f32>,
+}
+
 fn l2_normalize_slice(vals: &mut [f32]) -> bool {
     let sq: f64 = vals.iter().map(|&v| (v as f64) * (v as f64)).sum();
     let norm = sq.sqrt();
@@ -643,6 +656,324 @@ pub fn extract_natural_regions_from_rgba(
     Ok(regions)
 }
 
+fn single_patch_32d_snn(rgba: &[u8], w: usize, h: usize) -> (f32, Vec<f32>, Vec<f32>) {
+    let n = w * h;
+    let mut luma = Vec::with_capacity(n);
+    let mut rg_v = Vec::with_capacity(n);
+    let mut yb_v = Vec::with_capacity(n);
+
+    let mut sum_rg = 0.0_f64;
+    let mut sum_rg2 = 0.0_f64;
+    let mut sum_yb = 0.0_f64;
+    let mut sum_yb2 = 0.0_f64;
+    let mut sum_sat = 0.0_f64;
+    let mut sum_sat2 = 0.0_f64;
+    let mut hue_bins = [0.0_f64; 6];
+    let mut luma_sum = 0.0_f64;
+    let mut luma_sq = 0.0_f64;
+
+    for px in rgba.as_chunks::<4>().0 {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        let (l, rg, yb) = rgb_to_luma_rg_yb(r, g, b);
+        luma.push(l);
+        rg_v.push(rg);
+        yb_v.push(yb);
+        luma_sum += l as f64;
+        luma_sq += (l as f64) * (l as f64);
+        sum_rg += rg as f64;
+        sum_rg2 += (rg as f64) * (rg as f64);
+        sum_yb += yb as f64;
+        sum_yb2 += (yb as f64) * (yb as f64);
+        let (sat, chroma, sec) = rgb_saturation_and_hue_sector(r, g, b);
+        sum_sat += sat as f64;
+        sum_sat2 += (sat as f64) * (sat as f64);
+        if chroma > 1e-4 {
+            hue_bins[sec] += chroma as f64;
+        }
+    }
+
+    let nf = n.max(1) as f64;
+    let l_mean = luma_sum / nf;
+    let l_std = ((luma_sq / nf) - l_mean * l_mean).max(0.0).sqrt() as f32;
+    let rg_mean = (sum_rg / nf) as f32;
+    let yb_mean = (sum_yb / nf) as f32;
+    let rg_std = ((sum_rg2 / nf) - (sum_rg / nf).powi(2)).max(0.0).sqrt() as f32;
+    let yb_std = ((sum_yb2 / nf) - (sum_yb / nf).powi(2)).max(0.0).sqrt() as f32;
+    let sat_mean = (sum_sat / nf) as f32;
+    let sat_std = ((sum_sat2 / nf) - (sum_sat / nf).powi(2)).max(0.0).sqrt() as f32;
+
+    // Rotation-invariant concentric radial rings + dominant-orientation-aligned Sobel HOG
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let max_r = cx.hypot(cy).max(1.0);
+    let mut inner_sum = 0.0_f64;
+    let mut inner_cnt = 0.0_f64;
+    let mut outer_sum = 0.0_f64;
+    let mut outer_cnt = 0.0_f64;
+    let mut inner_ch = 0.0_f64;
+    let mut outer_ch = 0.0_f64;
+    let mut orient_bins = [0.0_f64; 8];
+    let mut edge_sum = 0.0_f64;
+    let mut lap_sum = 0.0_f64;
+
+    if w >= 3 && h >= 3 {
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let idx = y * w + x;
+                let gx = -luma[(y - 1) * w + (x - 1)] + luma[(y - 1) * w + (x + 1)]
+                    - 2.0 * luma[y * w + (x - 1)]
+                    + 2.0 * luma[y * w + (x + 1)]
+                    - luma[(y + 1) * w + (x - 1)]
+                    + luma[(y + 1) * w + (x + 1)];
+                let gy = -luma[(y - 1) * w + (x - 1)]
+                    - 2.0 * luma[(y - 1) * w + x]
+                    - luma[(y - 1) * w + (x + 1)]
+                    + luma[(y + 1) * w + (x - 1)]
+                    + 2.0 * luma[(y + 1) * w + x]
+                    + luma[(y + 1) * w + (x + 1)];
+                let mag = gx.hypot(gy);
+                let theta = gy.atan2(gx).rem_euclid(std::f32::consts::PI);
+                let b_idx = ((theta * 8.0 / std::f32::consts::PI).floor() as usize).min(7);
+                orient_bins[b_idx] += mag as f64;
+                edge_sum += mag as f64;
+
+                let lap = (4.0 * luma[idx]
+                    - luma[idx - 1]
+                    - luma[idx + 1]
+                    - luma[idx - w]
+                    - luma[idx + w])
+                    .abs();
+                lap_sum += lap as f64;
+            }
+        }
+    }
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let rad = ((x as f32) - cx).hypot((y as f32) - cy) / max_r;
+            let ch_mag = rg_v[idx].hypot(yb_v[idx]) as f64;
+            if rad <= 0.45 {
+                inner_sum += (luma[idx] - l_mean as f32).abs() as f64;
+                inner_ch += ch_mag;
+                inner_cnt += 1.0;
+            } else {
+                outer_sum += (luma[idx] - l_mean as f32).abs() as f64;
+                outer_ch += ch_mag;
+                outer_cnt += 1.0;
+            }
+        }
+    }
+
+    // Align 8-bin HOG to its peak orientation bin for 2D viewpoint/rotation invariance
+    let peak_bin = orient_bins
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let orient_total = orient_bins.iter().sum::<f64>().max(1e-6);
+
+    let mut desc = vec![0.0_f32; 32];
+    for i in 0..8 {
+        desc[i] = (orient_bins[(peak_bin + i) % 8] / orient_total) as f32;
+    }
+
+    let in_c = (inner_sum / inner_cnt.max(1.0)) as f32;
+    let out_c = (outer_sum / outer_cnt.max(1.0)) as f32;
+    let in_ch_m = (inner_ch / inner_cnt.max(1.0)) as f32;
+    let out_ch_m = (outer_ch / outer_cnt.max(1.0)) as f32;
+    desc[8] = in_c * 3.0;
+    desc[9] = out_c * 3.0;
+    desc[10] = (in_c - out_c) * 3.0;
+    desc[11] = (in_ch_m - out_ch_m) * 2.5;
+
+    let hue_sum = hue_bins.iter().sum::<f64>().max(1e-6);
+    desc[12] = rg_mean * 1.4;
+    desc[13] = yb_mean * 1.4;
+    desc[14] = rg_std * 2.5;
+    desc[15] = yb_std * 2.5;
+    desc[16] = sat_mean;
+    desc[17] = sat_std * 2.0;
+    for s_idx in 0..6 {
+        desc[18 + s_idx] = (hue_bins[s_idx] / hue_sum) as f32;
+    }
+
+    let interior = ((w.saturating_sub(2)) * (h.saturating_sub(2))).max(1) as f64;
+    let edge_mean = (edge_sum / interior) as f32;
+    let lap_mean = (lap_sum / interior) as f32;
+    let aniso = (orient_bins[peak_bin] / orient_total) as f32;
+    let dog_mag = (in_ch_m - out_ch_m).abs() + (in_c - out_c).abs();
+
+    // 8-channel deterministic 4-step Leaky Integrate-and-Fire SNN neuromorphic code
+    let lif_currents = [
+        (dog_mag * 3.2).clamp(0.0, 1.0),
+        (edge_mean * 1.8).clamp(0.0, 1.0),
+        aniso.clamp(0.0, 1.0),
+        (lap_mean * 2.4).clamp(0.0, 1.0),
+        (l_std * 2.8).clamp(0.0, 1.0),
+        ((rg_std + yb_std) * 2.2).clamp(0.0, 1.0),
+        (sat_mean * 1.3).clamp(0.0, 1.0),
+        (out_c * 3.0).clamp(0.0, 1.0),
+    ];
+    let mut spike_rates = Vec::with_capacity(8);
+    for (c_idx, &curr) in lif_currents.iter().enumerate() {
+        let mut v = 0.0_f32;
+        let mut spikes = 0usize;
+        for _step in 0..4 {
+            v = 0.72 * v + curr;
+            if v >= 0.45 {
+                spikes += 1;
+                v -= 0.45;
+            }
+        }
+        let rate = (spikes as f32) / 4.0;
+        spike_rates.push(rate);
+        desc[24 + c_idx] = rate;
+    }
+
+    l2_normalize_slice(&mut desc);
+    let saliency = (0.45 * l_std + 0.35 * (rg_std + yb_std) + 0.20 * edge_mean).max(0.01);
+    (saliency, desc, spike_rates)
+}
+
+/// Extract multi-scale rotation/occlusion-invariant patch + LIF-SNN visual descriptors.
+pub fn extract_multiscale_patch_descriptors_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_patches: usize,
+) -> Result<Vec<VisualPatchDescriptor>, String> {
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".to_string());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if rgba.len() != expected {
+        return Err(format!(
+            "rgba buffer length mismatch: expected {}, got {}",
+            expected,
+            rgba.len()
+        ));
+    }
+
+    let mut windows: Vec<(usize, usize, usize, usize, u8)> = vec![(0, 0, w, h, 0)];
+
+    if w >= 16 && h >= 16 {
+        let hw = (w / 2).max(8);
+        let hh = (h / 2).max(8);
+        windows.push((0, 0, hw, hh, 1));
+        windows.push((w - hw, 0, hw, hh, 1));
+        windows.push((0, h - hh, hw, hh, 1));
+        windows.push((w - hw, h - hh, hw, hh, 1));
+        windows.push(((w - hw) / 2, (h - hh) / 2, hw, hh, 1));
+    }
+
+    if w >= 24 && h >= 24 {
+        let gw = (w / 3).max(8);
+        let gh = (h / 3).max(8);
+        for gy in 0..3 {
+            let y0 = if gy == 2 { h - gh } else { gy * (h / 3) };
+            for gx in 0..3 {
+                let x0 = if gx == 2 { w - gw } else { gx * (w / 3) };
+                windows.push((x0, y0, gw, gh, 2));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(windows.len());
+    for (x0, y0, cw, ch, sc) in windows {
+        let cropped = crop_rgba(rgba, w, x0, y0, cw, ch);
+        let (saliency, descriptor, spike_rates) = single_patch_32d_snn(&cropped, cw, ch);
+        out.push(VisualPatchDescriptor {
+            x: x0 as f32,
+            y: y0 as f32,
+            w: cw as f32,
+            h: ch as f32,
+            scale_idx: sc,
+            saliency,
+            descriptor,
+            spike_rates,
+        });
+    }
+
+    out.sort_by(|a, b| b.saliency.total_cmp(&a.saliency));
+    let cap = max_patches.clamp(1, 16);
+    if out.len() > cap {
+        out.truncate(cap);
+    }
+    Ok(out)
+}
+
+/// Trimmed bidirectional Chamfer-like bag-of-patches cosine matcher (handles partial crops & occlusion).
+pub fn match_multiscale_patch_bags_rs(
+    query: &[Vec<f32>],
+    proto: &[Vec<f32>],
+    top_k_ratio: f32,
+) -> Result<f32, String> {
+    if query.is_empty() || proto.is_empty() {
+        return Err("patch descriptor bags must be non-empty".to_string());
+    }
+    if !top_k_ratio.is_finite() || top_k_ratio <= 0.0 || top_k_ratio > 1.0 {
+        return Err(format!("top_k_ratio must be in (0, 1], got {top_k_ratio}"));
+    }
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+        let k = a.len().min(b.len());
+        if k == 0 {
+            return 0.0;
+        }
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for i in 0..k {
+            let va = a[i] as f64;
+            let vb = b[i] as f64;
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        if na <= 1e-9 || nb <= 1e-9 {
+            return 0.0;
+        }
+        (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0) as f32
+    };
+
+    let mut q2p: Vec<f32> = query
+        .iter()
+        .map(|qv| {
+            proto
+                .iter()
+                .map(|pv| cos_sim(qv, pv))
+                .fold(-1.0_f32, f32::max)
+        })
+        .collect();
+    let mut p2q: Vec<f32> = proto
+        .iter()
+        .map(|pv| {
+            query
+                .iter()
+                .map(|qv| cos_sim(qv, pv))
+                .fold(-1.0_f32, f32::max)
+        })
+        .collect();
+
+    q2p.sort_by(|a, b| b.total_cmp(a));
+    p2q.sort_by(|a, b| b.total_cmp(a));
+
+    let kq = (((q2p.len() as f32) * top_k_ratio).ceil() as usize)
+        .max(1)
+        .min(q2p.len());
+    let kp = (((p2q.len() as f32) * top_k_ratio).ceil() as usize)
+        .max(1)
+        .min(p2q.len());
+
+    let mean_q = q2p.iter().take(kq).sum::<f32>() / (kq as f32);
+    let mean_p = p2q.iter().take(kp).sum::<f32>() / (kp as f32);
+    Ok((0.60 * mean_q + 0.40 * mean_p).clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +1063,61 @@ mod tests {
         assert!(top.x >= 35.0 && top.x <= 45.0, "top.x={}", top.x);
         assert!(top.y >= 19.0 && top.y <= 29.0, "top.y={}", top.y);
         assert!(top.area >= 900, "top.area={}", top.area);
+    }
+
+    #[test]
+    fn test_multiscale_patch_snn_rotation_and_occlusion_invariance() {
+        let w = 64usize;
+        let h = 64usize;
+        let stripes_h = make_rgba(w, h, |x, _y| {
+            if (x / 4) % 2 == 0 {
+                [215, 95, 35, 255]
+            } else {
+                [145, 55, 20, 255]
+            }
+        });
+        let rotated_occluded = make_rgba(w, h, |x, y| {
+            if x < 24 && y < 38 {
+                [25, 25, 25, 255]
+            } else if (y / 4) % 2 == 0 {
+                [215, 95, 35, 255]
+            } else {
+                [145, 55, 20, 255]
+            }
+        });
+        let blue_checker = make_rgba(w, h, |x, y| {
+            if ((x / 4) + (y / 4)) % 2 == 0 {
+                [35, 95, 220, 255]
+            } else {
+                [20, 50, 150, 255]
+            }
+        });
+
+        let p_base: Vec<Vec<f32>> =
+            extract_multiscale_patch_descriptors_rgba(&stripes_h, w as u32, h as u32, 12)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.descriptor)
+                .collect();
+        let p_rot_occ: Vec<Vec<f32>> =
+            extract_multiscale_patch_descriptors_rgba(&rotated_occluded, w as u32, h as u32, 12)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.descriptor)
+                .collect();
+        let p_diff: Vec<Vec<f32>> =
+            extract_multiscale_patch_descriptors_rgba(&blue_checker, w as u32, h as u32, 12)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.descriptor)
+                .collect();
+
+        let sim_same = match_multiscale_patch_bags_rs(&p_rot_occ, &p_base, 0.55).unwrap();
+        let sim_diff = match_multiscale_patch_bags_rs(&p_diff, &p_base, 0.55).unwrap();
+        assert!(sim_same >= 0.78, "sim_same={sim_same}");
+        assert!(
+            sim_same > sim_diff + 0.12,
+            "same={sim_same}, diff={sim_diff}"
+        );
     }
 }

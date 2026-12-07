@@ -1018,6 +1018,14 @@ class VideoMotionToSymbolicDeRenderer:
                     compensate_camera_motion=compensate_camera_motion,
                 )
             )
+        if len(extracted_tracks) > 24:
+            extracted_tracks = tuple(
+                sorted(
+                    extracted_tracks,
+                    key=lambda t: (len(t.keyframes), t.bbox_wh[0] * t.bbox_wh[1]),
+                    reverse=True,
+                )[:24]
+            )
 
         clip_hash = hashlib.sha256(
             json.dumps(
@@ -1278,12 +1286,30 @@ class VideoMotionToSymbolicDeRenderer:
                     event_ids.append(ev_id)
 
         # Dyadic pairwise motion interactions (APPROACH / RECEDE / FOLLOW / COLLIDE)
+        dyadic_indices = (
+            set(
+                sorted(
+                    range(len(enriched_tracks)),
+                    key=lambda idx: (
+                        len(enriched_tracks[idx][1]),
+                        enriched_tracks[idx][0].bbox_wh[0] * enriched_tracks[idx][0].bbox_wh[1],
+                    ),
+                    reverse=True,
+                )[:12]
+            )
+            if len(enriched_tracks) > 12
+            else set(range(len(enriched_tracks)))
+        )
         for i in range(len(enriched_tracks)):
+            if i not in dyadic_indices:
+                continue
             ta, kfs_a = enriched_tracks[i]
             if not kfs_a:
                 continue
             ent_a = ta.entity_id or f"ent_{resolved_scene}_mot_{i}"
             for j in range(i + 1, len(enriched_tracks)):
+                if j not in dyadic_indices:
+                    continue
                 tb, kfs_b = enriched_tracks[j]
                 if not kfs_b:
                     continue

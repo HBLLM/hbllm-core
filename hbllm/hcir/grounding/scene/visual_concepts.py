@@ -16,6 +16,7 @@ import io
 import math
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,6 +62,20 @@ class NaturalVisualRegion:
             "saliency": float(self.saliency),
             "descriptor": [float(v) for v in self.descriptor],
         }
+
+
+@dataclass(frozen=True)
+class VisualPatchDescriptor:
+    """Viewpoint-, scale-, and occlusion-invariant local patch + LIF-SNN descriptor (32-D)."""
+
+    x: float
+    y: float
+    w: float
+    h: float
+    scale_idx: int
+    saliency: float
+    descriptor: tuple[float, ...]
+    spike_rates: tuple[float, ...]
 
 
 @dataclass(frozen=True)
@@ -470,6 +485,248 @@ def extract_natural_visual_regions(
     return _extract_natural_regions_python(rgba, min_area=min_area, max_regions=max_regions)
 
 
+def _single_patch_32d_snn_python(
+    rgba: np.ndarray,
+) -> tuple[float, tuple[float, ...], tuple[float, ...]]:
+    h, w, _ = rgba.shape
+    rgb = rgba[:, :, :3].astype(np.float32) / 255.0
+    r = rgb[:, :, 0]
+    g = rgb[:, :, 1]
+    b = rgb[:, :, 2]
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    rg = r - g
+    yb = 0.5 * (r + g) - b
+
+    max_c = np.max(rgb, axis=2)
+    min_c = np.min(rgb, axis=2)
+    chroma = max_c - min_c
+    sat = np.where(max_c > 1e-6, chroma / np.maximum(max_c, 1e-6), 0.0)
+    h6 = np.zeros_like(chroma)
+    c_nz = chroma > 1e-4
+    m_r = c_nz & (r >= g) & (r >= b)
+    m_g = c_nz & (~m_r) & (g >= r) & (g >= b)
+    m_b = c_nz & (~m_r) & (~m_g)
+    h6[m_r] = np.mod((g[m_r] - b[m_r]) / chroma[m_r], 6.0)
+    h6[m_g] = ((b[m_g] - r[m_g]) / chroma[m_g]) + 2.0
+    h6[m_b] = ((r[m_b] - g[m_b]) / chroma[m_b]) + 4.0
+    sectors = np.clip(np.floor(h6).astype(np.int32), 0, 5)
+    hue_bins = np.zeros(6, dtype=np.float64)
+    for s_idx in range(6):
+        hue_bins[s_idx] = float(np.sum(chroma[c_nz & (sectors == s_idx)]))
+
+    l_mean = float(np.mean(luma))
+    l_std = float(np.std(luma))
+    rg_mean, yb_mean = float(np.mean(rg)), float(np.mean(yb))
+    rg_std, yb_std = float(np.std(rg)), float(np.std(yb))
+    sat_mean, sat_std = float(np.mean(sat)), float(np.std(sat))
+
+    orient_bins = np.zeros(8, dtype=np.float64)
+    edge_mean = 0.0
+    lap_mean = 0.0
+    if w >= 3 and h >= 3:
+        p = luma
+        gx = (
+            -p[:-2, :-2]
+            + p[:-2, 2:]
+            - 2.0 * p[1:-1, :-2]
+            + 2.0 * p[1:-1, 2:]
+            - p[2:, :-2]
+            + p[2:, 2:]
+        )
+        gy = (
+            -p[:-2, :-2]
+            - 2.0 * p[:-2, 1:-1]
+            - p[:-2, 2:]
+            + p[2:, :-2]
+            + 2.0 * p[2:, 1:-1]
+            + p[2:, 2:]
+        )
+        mag = np.hypot(gx, gy)
+        theta = np.mod(np.arctan2(gy, gx), math.pi)
+        b_idx = np.clip(np.floor(theta * 8.0 / math.pi).astype(np.int32), 0, 7)
+        for bi in range(8):
+            orient_bins[bi] = float(np.sum(mag[b_idx == bi]))
+        edge_mean = float(np.mean(mag))
+        lap = np.abs(4.0 * p[1:-1, 1:-1] - p[1:-1, :-2] - p[1:-1, 2:] - p[:-2, 1:-1] - p[2:, 1:-1])
+        lap_mean = float(np.mean(lap))
+
+    cx = (float(w) - 1.0) * 0.5
+    cy = (float(h) - 1.0) * 0.5
+    max_r = max(1.0, math.hypot(cx, cy))
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    rad = np.hypot(xx - cx, yy - cy) / max_r
+    inner_m = rad <= 0.45
+    outer_m = ~inner_m
+    ch_mag = np.hypot(rg, yb)
+    in_c = float(np.mean(np.abs(luma[inner_m] - l_mean))) if np.any(inner_m) else 0.0
+    out_c = float(np.mean(np.abs(luma[outer_m] - l_mean))) if np.any(outer_m) else 0.0
+    in_ch_m = float(np.mean(ch_mag[inner_m])) if np.any(inner_m) else 0.0
+    out_ch_m = float(np.mean(ch_mag[outer_m])) if np.any(outer_m) else 0.0
+
+    peak_bin = int(np.argmax(orient_bins))
+    orient_total = max(1e-6, float(np.sum(orient_bins)))
+    desc = np.zeros(32, dtype=np.float32)
+    for i in range(8):
+        desc[i] = float(orient_bins[(peak_bin + i) % 8] / orient_total)
+
+    desc[8] = in_c * 3.0
+    desc[9] = out_c * 3.0
+    desc[10] = (in_c - out_c) * 3.0
+    desc[11] = (in_ch_m - out_ch_m) * 2.5
+
+    hue_sum = max(1e-6, float(np.sum(hue_bins)))
+    desc[12] = rg_mean * 1.4
+    desc[13] = yb_mean * 1.4
+    desc[14] = rg_std * 2.5
+    desc[15] = yb_std * 2.5
+    desc[16] = sat_mean
+    desc[17] = sat_std * 2.0
+    desc[18:24] = (hue_bins / hue_sum).astype(np.float32)
+
+    aniso = float(orient_bins[peak_bin] / orient_total)
+    dog_mag = abs(in_ch_m - out_ch_m) + abs(in_c - out_c)
+    lif_currents = (
+        max(0.0, min(1.0, dog_mag * 3.2)),
+        max(0.0, min(1.0, edge_mean * 1.8)),
+        max(0.0, min(1.0, aniso)),
+        max(0.0, min(1.0, lap_mean * 2.4)),
+        max(0.0, min(1.0, l_std * 2.8)),
+        max(0.0, min(1.0, (rg_std + yb_std) * 2.2)),
+        max(0.0, min(1.0, sat_mean * 1.3)),
+        max(0.0, min(1.0, out_c * 3.0)),
+    )
+    rates: list[float] = []
+    for c_idx, curr in enumerate(lif_currents):
+        v = 0.0
+        spikes = 0
+        for _ in range(4):
+            v = 0.72 * v + curr
+            if v >= 0.45:
+                spikes += 1
+                v -= 0.45
+        rate = float(spikes) / 4.0
+        rates.append(rate)
+        desc[24 + c_idx] = rate
+
+    desc = _l2_normalize_np(desc)
+    saliency = max(0.01, 0.45 * l_std + 0.35 * (rg_std + yb_std) + 0.20 * edge_mean)
+    return saliency, tuple(float(v) for v in desc.tolist()), tuple(rates)
+
+
+def _extract_multiscale_patch_descriptors_python(
+    rgba: np.ndarray, *, max_patches: int = 16
+) -> list[VisualPatchDescriptor]:
+    h, w, _ = rgba.shape
+    windows: list[tuple[int, int, int, int, int]] = [(0, 0, w, h, 0)]
+    if w >= 16 and h >= 16:
+        hw, hh = max(8, w // 2), max(8, h // 2)
+        windows.extend(
+            [
+                (0, 0, hw, hh, 1),
+                (w - hw, 0, hw, hh, 1),
+                (0, h - hh, hw, hh, 1),
+                (w - hw, h - hh, hw, hh, 1),
+                ((w - hw) // 2, (h - hh) // 2, hw, hh, 1),
+            ]
+        )
+    if w >= 24 and h >= 24:
+        gw, gh = max(8, w // 3), max(8, h // 3)
+        for gy in range(3):
+            y0 = (h - gh) if gy == 2 else gy * (h // 3)
+            for gx in range(3):
+                x0 = (w - gw) if gx == 2 else gx * (w // 3)
+                windows.append((x0, y0, gw, gh, 2))
+
+    patches: list[VisualPatchDescriptor] = []
+    for x0, y0, cw, ch, sc in windows:
+        sub = rgba[y0 : y0 + ch, x0 : x0 + cw]
+        sal, desc, rates = _single_patch_32d_snn_python(sub)
+        patches.append(
+            VisualPatchDescriptor(
+                x=float(x0),
+                y=float(y0),
+                w=float(cw),
+                h=float(ch),
+                scale_idx=sc,
+                saliency=sal,
+                descriptor=desc,
+                spike_rates=rates,
+            )
+        )
+    patches.sort(key=lambda p: -p.saliency)
+    return patches[: max(1, min(16, int(max_patches)))]
+
+
+def extract_multiscale_patch_descriptors(
+    image_bytes: bytes, *, max_patches: int = 16, use_native: bool = True
+) -> list[VisualPatchDescriptor]:
+    """Extract multi-scale viewpoint- & occlusion-invariant patch+SNN descriptors."""
+    if use_native:
+        try:
+            import hbllm_perception_rs  # type: ignore[import-not-found]
+
+            raw = hbllm_perception_rs.extract_multiscale_patch_descriptors(
+                image_bytes, max_patches=int(max_patches)
+            )
+            return [
+                VisualPatchDescriptor(
+                    x=float(p.x),
+                    y=float(p.y),
+                    w=float(p.w),
+                    h=float(p.h),
+                    scale_idx=int(p.scale_idx),
+                    saliency=float(p.saliency),
+                    descriptor=tuple(float(v) for v in p.descriptor),
+                    spike_rates=tuple(float(v) for v in p.spike_rates),
+                )
+                for p in raw
+            ]
+        except ImportError:
+            pass
+    rgba = _decode_rgba_array(image_bytes)
+    return _extract_multiscale_patch_descriptors_python(rgba, max_patches=max_patches)
+
+
+def match_multiscale_patch_bags(
+    query: Sequence[Sequence[float]],
+    proto: Sequence[Sequence[float]],
+    *,
+    top_k_ratio: float = 0.55,
+    use_native: bool = True,
+) -> float:
+    """Trimmed bidirectional bag-of-patches cosine matcher tolerating rotation and occlusion."""
+    if not query or not proto:
+        raise ValueError("patch descriptor bags must be non-empty")
+    if not math.isfinite(top_k_ratio) or not (0.0 < top_k_ratio <= 1.0):
+        raise ValueError(f"top_k_ratio must be in (0, 1], got {top_k_ratio}")
+    if use_native:
+        try:
+            import hbllm_perception_rs  # type: ignore[import-not-found]
+
+            q_list = [[float(v) for v in row] for row in query]
+            p_list = [[float(v) for v in row] for row in proto]
+            return float(
+                hbllm_perception_rs.match_multiscale_patch_bags(
+                    q_list, p_list, top_k_ratio=float(top_k_ratio)
+                )
+            )
+        except ImportError:
+            pass
+
+    q2p = sorted(
+        (max(_cosine_similarity(tuple(q), tuple(p)) for p in proto) for q in query),
+        reverse=True,
+    )
+    p2q = sorted(
+        (max(_cosine_similarity(tuple(p), tuple(q)) for q in query) for p in proto),
+        reverse=True,
+    )
+    kq = max(1, min(len(q2p), int(math.ceil(len(q2p) * top_k_ratio))))
+    kp = max(1, min(len(p2q), int(math.ceil(len(p2q) * top_k_ratio))))
+    score = 0.60 * (sum(q2p[:kq]) / float(kq)) + 0.40 * (sum(p2q[:kp]) / float(kp))
+    return max(0.0, min(1.0, float(score)))
+
+
 def _crop_png_bytes(image_bytes: bytes, bbox: tuple[float, float, float, float]) -> bytes:
     x, y, w, h = bbox
     with Image.open(io.BytesIO(image_bytes)) as img:
@@ -511,17 +768,41 @@ class VisualConceptGroundingEngine:
         if bbox is not None:
             patch_bytes = _crop_png_bytes(image_bytes, bbox)
             descriptor = extract_visual_descriptor(patch_bytes, use_native=use_native)
+            bag = [
+                [float(v) for v in p.descriptor]
+                for p in extract_multiscale_patch_descriptors(
+                    patch_bytes, max_patches=12, use_native=use_native
+                )
+            ]
         elif extract_top_region:
             regs = extract_natural_visual_regions(
                 image_bytes, min_area=min_area, max_regions=4, use_native=use_native
             )
-            descriptor = (
-                regs[0].descriptor
-                if regs
-                else extract_visual_descriptor(image_bytes, use_native=use_native)
-            )
+            if regs:
+                descriptor = regs[0].descriptor
+                crop_b = _crop_png_bytes(image_bytes, (regs[0].x, regs[0].y, regs[0].w, regs[0].h))
+                bag = [
+                    [float(v) for v in p.descriptor]
+                    for p in extract_multiscale_patch_descriptors(
+                        crop_b, max_patches=12, use_native=use_native
+                    )
+                ]
+            else:
+                descriptor = extract_visual_descriptor(image_bytes, use_native=use_native)
+                bag = [
+                    [float(v) for v in p.descriptor]
+                    for p in extract_multiscale_patch_descriptors(
+                        image_bytes, max_patches=12, use_native=use_native
+                    )
+                ]
         else:
             descriptor = extract_visual_descriptor(image_bytes, use_native=use_native)
+            bag = [
+                [float(v) for v in p.descriptor]
+                for p in extract_multiscale_patch_descriptors(
+                    image_bytes, max_patches=12, use_native=use_native
+                )
+            ]
 
         resolved_id = concept_id or f"gvis_{tenant_id}_{clean_label}"
         existing = workspace.graph.get_node(resolved_id)
@@ -538,6 +819,10 @@ class VisualConceptGroundingEngine:
             protos = [list(p) for p in (proto.get("prototype_descriptors") or []) if p]
             protos.append(list(descriptor))
             protos = protos[-8:]
+            patch_bags = list(proto.get("patch_bags") or [])
+            if bag:
+                patch_bags.append(bag)
+            patch_bags = patch_bags[-8:]
             new_n = prev_n + 1
             mean_arr = np.asarray(
                 [
@@ -556,6 +841,7 @@ class VisualConceptGroundingEngine:
                     "semantic_label": clean_label,
                     "visual_descriptor": mean_list,
                     "prototype_descriptors": protos,
+                    "patch_bags": patch_bags,
                     "sample_count": new_n,
                     "dispersion": float(dispersion),
                 }
@@ -587,6 +873,7 @@ class VisualConceptGroundingEngine:
                     "semantic_label": clean_label,
                     "visual_descriptor": desc_list,
                     "prototype_descriptors": [desc_list],
+                    "patch_bags": [bag] if bag else [],
                     "sample_count": 1,
                     "dispersion": 0.0,
                 },
@@ -646,7 +933,9 @@ class VisualConceptGroundingEngine:
                 )
             ]
 
-        candidates: list[tuple[GroundedConceptNode, str, list[list[float]]]] = []
+        candidates: list[
+            tuple[GroundedConceptNode, str, list[list[float]], list[list[list[float]]]]
+        ] = []
         for node in workspace.graph.all_nodes():
             if not isinstance(node, GroundedConceptNode):
                 continue
@@ -666,7 +955,11 @@ class VisualConceptGroundingEngine:
             for ex in proto.get("prototype_descriptors") or []:
                 if isinstance(ex, (list, tuple)) and len(ex) == len(centroid):
                     exemplars.append([float(v) for v in ex])
-            candidates.append((node, label, exemplars))
+            patch_bags: list[list[list[float]]] = []
+            for raw_bag in proto.get("patch_bags") or []:
+                if isinstance(raw_bag, list) and raw_bag:
+                    patch_bags.append([[float(v) for v in vec] for vec in raw_bag])
+            candidates.append((node, label, exemplars, patch_bags))
 
         obs_id = f"vis_nat_obs_{scene_id}_{img_hash[:12]}"
         scope = Scope(tenant_id=tenant_id)
@@ -699,18 +992,43 @@ class VisualConceptGroundingEngine:
         entity_ids: list[str] = []
         unknowns: list[UnknownVisualStructure] = []
 
+        has_patch_bags = any(bool(bags) for _, _, _, bags in candidates)
+
         for idx, reg in enumerate(regions):
-            scored: list[tuple[float, GroundedConceptNode, str]] = []
-            for cnode, clabel, exemplars in candidates:
-                best_ex = max(_cosine_similarity(reg.descriptor, ex) for ex in exemplars)
-                scored.append((best_ex, cnode, clabel))
+            q_bag: list[list[float]] = []
+            if has_patch_bags:
+                reg_crop = _crop_png_bytes(image_bytes, (reg.x, reg.y, reg.w, reg.h))
+                q_bag = [
+                    [float(v) for v in p.descriptor]
+                    for p in extract_multiscale_patch_descriptors(
+                        reg_crop, max_patches=12, use_native=use_native
+                    )
+                ]
+
+            scored: list[tuple[float, bool, GroundedConceptNode, str]] = []
+            for cnode, clabel, exemplars, patch_bags in candidates:
+                best_global = max(_cosine_similarity(reg.descriptor, ex) for ex in exemplars)
+                best_ex = best_global
+                patch_ok = True
+                if q_bag and patch_bags:
+                    best_patch = max(
+                        match_multiscale_patch_bags(
+                            q_bag, p_bag, top_k_ratio=0.55, use_native=use_native
+                        )
+                        for p_bag in patch_bags
+                    )
+                    patch_ok = (best_patch >= 0.82) or (best_global >= 0.85)
+                    best_ex = 0.25 * best_global + 0.75 * best_patch
+                scored.append((best_ex, patch_ok, cnode, clabel))
             scored.sort(key=lambda item: -item[0])
 
             best_sim = scored[0][0] if scored else 0.0
+            best_patch_ok = scored[0][1] if scored else False
             second_sim = scored[1][0] if len(scored) > 1 else 0.0
             margin = best_sim - second_sim if len(scored) > 1 else best_sim
             matched = bool(
                 scored
+                and (not (has_patch_bags and q_bag) or best_patch_ok)
                 and best_sim >= similarity_threshold
                 and (
                     len(scored) == 1
@@ -721,7 +1039,7 @@ class VisualConceptGroundingEngine:
             bbox = (reg.x, reg.y, reg.w, reg.h)
 
             if matched:
-                _, top_node, top_label = scored[0]
+                _, _, top_node, top_label = scored[0]
                 unc = max(0.0, min(1.0, 1.0 - best_sim))
                 ent_id = f"ent_{scene_id}_nat_{idx}"
                 ent_node = PhysicalEntityNode(
@@ -786,13 +1104,16 @@ class VisualConceptGroundingEngine:
                     if not scored
                     else (
                         "low_similarity_ood"
-                        if best_sim < similarity_threshold
+                        if (
+                            best_sim < similarity_threshold
+                            or (has_patch_bags and bool(q_bag) and not best_patch_ok)
+                        )
                         else "ambiguous_concept_margin"
                     )
                 )
                 novelty = max(0.0, min(1.0, 1.0 - best_sim))
                 unc = max(0.0, min(1.0, 1.0 - max(0.0, margin)))
-                cand_ids = tuple(item[1].id for item in scored[:3])
+                cand_ids = tuple(item[2].id for item in scored[:3])
                 struct_id = f"unk_vis_{scene_id}_{img_hash[:8]}_{idx}"
                 unk = UnknownVisualStructure(
                     observation_id=obs_id,
@@ -869,7 +1190,10 @@ __all__ = [
     "UnknownVisualStructure",
     "VisualConceptGroundingEngine",
     "VisualConceptMatch",
+    "VisualPatchDescriptor",
     "VisualRecognitionResult",
+    "extract_multiscale_patch_descriptors",
     "extract_natural_visual_regions",
     "extract_visual_descriptor",
+    "match_multiscale_patch_bags",
 ]

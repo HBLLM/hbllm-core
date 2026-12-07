@@ -74,7 +74,12 @@ All closed-loop evaluations ran with `--fuzzy-grounding --fuzzy-reasoning` after
   - `benchmarks/suites/language_heldout.yaml`: **`24/24` (`1.0000`)** across all 6 categories.
   - `benchmarks/suites/language_multilingual_heldout.yaml`: **`8/8` (`1.0000`)** across all 4 categories (`fuzzy_hedges`, `multilingual_si`, `multilingual_ta`, `unknown_instruction`).
   - `hbllm bench sge`: **`4/4`** scenarios passed in `383.82 ms` (`grid_spatial`, `robotics_manipulation`, `language_grounding`, `adversarial_surprise`; `0` errors).
-- **Strict Latency Profile (`hbllm bench profile --strict --out reports/profile/profile_e22ab96f.json`):** `10/10` Rust crates active; Decisional Cycle **`p50 = 0.266 ms / p95 = 0.333 ms`** (`<= 10.0 ms`, PASSED); `32×32` E2E **`CPU p50 = 2.49 ms / p95 = 3.95 ms`** and **`Wall p50 = 2.66 ms / p95 = 17.72 ms`** (`<= 45.0 ms`, PASSED).
+- **Strict Latency Profile (`8af3ad4e` / `profile_e22ab96f.json`):** `10/10` Rust crates active; Decisional Cycle **`p50 = 0.253 ms / p95 = 0.316 ms`** (`<= 10.0 ms`, PASSED); `32×32` E2E **`CPU p50 = 1.70 ms / p95 = 2.51 ms`** (`max = 3.40 ms`) and **`Wall p50 = 1.70 ms / p95 = 2.85 ms`** (`max = 3.58 ms`, `<= 45.0 ms`, PASSED).
+- **Pure-Native Multimodal Suites (`bench multimodal`, `realworld`, `openworld`, `stress-r3`):**
+  - `bench multimodal --suite all`: Visual V2 (`pixel = 0.0023`, `IoU = 0.9552`, `topo_F1 = 1.0000`, `prim_F1 = 0.9167`), Audio Exp A–C (`ref_err = 0.2196`, `gain = +0.1186`, `OOD_rej = 100.0%`, `causal_acc = 100.0%`, `pred_acc = 100.0%`), Sensory S2 (`sig_err = 0.0384`, `tmp_err = 0.0034`, `str_err = 0.0000`), Motion M2 (`traj_err = 0.0010`, `kin_err = 0.0140`, `topo_err = 0.0000`, `ev_F1 = 1.0000`).
+  - `bench realworld` (**`R1`, `5/5` passed**): `visual_realworld=0.9667`, `audio_realworld=1.0000`, `video_mp4_realworld=1.0000`, `sensory_realworld=1.0000`, `multichapter_book_grounding=1.0000`.
+  - `bench openworld` (**`R2`, `7/7` passed**): `natural_visual_concepts=1.0000`, `native_speech_grounding=0.9375`, `multimodal_dialogue_qa=1.0000`, `external_corpus_manifest_e2e=1.0000`, `bidirectional_speech_synthesis=0.8000`, `active_curiosity_self_teaching_and_skill=1.0000`, `live_streaming_multimodal_loop=1.0000`.
+  - `bench stress-r3` (**`R3`, `4/4` passed**): `multi_accent_noisy_speech=0.8125` (`13/16` unseen noisy accents, `phrase_recall=1.0`, `ood_rejected=True`, `rust_python_noise_suppressed_cos=1.0`), `multilingual_phonetic_speech=0.8750` (`7/8`, `scripts_verified=3` across `en`/`si`/`ta`, `ood_rejected=True`), `viewpoint_occlusion_visual=0.8750` (`14/16` viewpoint/crop/occlusion, `ood_rejected=True`, `rust_python_patch_cos=0.999998`, `rust_python_bag_diff=0.0`), `messy_multimodal_video_stress=1.0000`.
 
 ### CLI Usage
 
@@ -95,6 +100,12 @@ hbllm bench profile
 hbllm bench local-suite
 hbllm bench sge
 hbllm bench ablation
+
+# Pure-Native Multimodal Suites (Zero LLM / Zero Third-Party ASR)
+hbllm bench multimodal --suite all
+hbllm bench realworld
+hbllm bench openworld
+hbllm bench stress-r3
 
 # Run 1M+ input / 500k+ output Large-Scale Out-of-Core I/O benchmark (no_llm | bounded_llm | compare)
 python -m benchmarks.large_io_1m_benchmark --tokens 1050000 --mode compare --simulated-transducer

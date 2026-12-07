@@ -40,8 +40,8 @@ Most AI frameworks bolt prompts and vector databases onto an external LLM and tr
 <p>Perception &rarr; Assimilation &rarr; Simulation &rarr; Deliberation &rarr; Motor Dispatch over Dirichlet/Beta posteriors (<code>TransitionKnowledgeBase</code>), stateless <code>math.*</code> ALUs, and homoiconic <code>cortical_programs.py</code>. <a href="architecture/cortical-world-model.md">Architecture &rarr;</a></p>
 </div>
 <div class="feature-card">
-<h3>👁️ Symbol Grounding Engine (SGE)</h3>
-<p><code>handcrafted</code>, <code>snn</code>, and <code>learned</code> feature extractors, multi-prototype <code>ConceptLearner</code> (<code>mahalanobis_rbf</code>), scale-normalized adaptive relations, dual-channel <code>HCIRCommitter</code>, and <code>CorticalGroundingBridge</code>. <a href="architecture/grounding.md">Architecture &rarr;</a></p>
+<h3>👁️ Symbol Grounding &amp; Multimodal</h3>
+<p>6 default extractors, multi-prototype <code>ConceptLearner</code>, bidirectional 4-modality grounding (Vision V2, Audio A2 + pure-native speech/synthesis/<code>StreamingSpeechVad</code>, Sensory S2, Motion V2), <code>ActiveMultimodalLearner</code>, and <code>LiveMultimodalStreamSession</code>. <a href="architecture/grounding.md">Grounding &rarr;</a> · <a href="architecture/multimodal-openworld-api.md">API &rarr;</a></p>
 </div>
 <div class="feature-card">
 <h3>🗣️ Non-LLM Language &amp; Reading</h3>
@@ -65,7 +65,7 @@ Most AI frameworks bolt prompts and vector databases onto an external LLM and tr
 </div>
 <div class="feature-card">
 <h3>🦀 10 Native Rust Crates</h3>
-<p>Chunked structural-sharing graph, parallel Rayon simulation &amp; SSP/Betti planning ALUs, subgraph structure matcher, AVX-512/NEON SIMD compute &amp; SNN kernels, and fast BPE tokenizer. <a href="api/rust-kernels.md">API &rarr;</a></p>
+<p>Chunked structural-sharing graph, parallel Rayon simulation &amp; SSP/Betti planning ALUs, subgraph matcher, AVX-512/NEON SIMD kernels, fast BPE tokenizer, and zero-Python <code>NativePerceptionCore</code> multimodal ALUs + streaming VAD. <a href="api/rust-kernels.md">API &rarr;</a></p>
 </div>
 <div class="feature-card">
 <h3>🛡️ Multi-Tenant Security &amp; Sandboxing</h3>
@@ -122,7 +122,8 @@ Measured with `--fuzzy-grounding --fuzzy-reasoning`, **0 LLM tokens**, and **0 e
 | **`widened_dev` (`handcrafted`)** | **0.8917** (`107/120`) | **0.9912** (`113/114`, `596` skills) | Up from `0.7750`; `stochastic_wind = 0.90` |
 | **`novelty` (`handcrafted`)** | **0.8500** (`68/80`) | **0.9167** (`66/72`, `209` skills) | `grid_invariance` XS `1.0000`, `maze_15x15 = 1.0` |
 | **Language Held-Out & SGE** | **`24/24`** + **`8/8`** | — | Pure-HCIR (`en`/`si`/`ta`, fuzzy hedges); `hbllm bench sge` **`4/4`** (`383.82 ms`) |
-| **Strict Latency (`hbllm bench profile`)** | `Decisional p95 = 0.333 ms` | `32×32 CPU p95 = 3.95 ms` | `Wall p50 = 2.66 ms / p95 = 17.72 ms` (`<= 45 ms`), `10/10` Rust crates active |
+| **Strict Latency (`hbllm bench profile`)** | `Decisional p95 = 0.316 ms` | `32×32 CPU p95 = 2.51 ms` | `Wall p50 = 1.70 ms / p95 = 2.85 ms` (`<= 45 ms`), `10/10` Rust crates active |
+| **Multimodal Native Suites (`R1` / `R2` / `R3`)** | `R1: 5/5` · `R2: 7/7` · `R3: 4/4` | `R3-1=0.8125`, `R3-2=0.8750`, `R3-3=0.8750`, `R3-4=1.0` | Vision V2 + patch SNN, Audio A2 + `en`/`si`/`ta` noisy DTW/synth, Sensory S2, Motion M2 (`0` LLM) |
 
 ---
 

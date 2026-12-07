@@ -569,6 +569,25 @@ def bench_openworld(
         raise typer.Exit(code=1)
 
 
+@bench_app.command("stress-r3")
+def bench_stress_r3(
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run Track R3 Open-World Generalization Stress (multi-accent noisy en/si/ta speech & viewpoint/occlusion vision)."""
+    from benchmarks.suites.realworld import run_r3_generalization_stress_benchmark
+
+    rep = run_r3_generalization_stress_benchmark(seed=seed)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+    else:
+        typer.echo(f"Generalization Stress R3 (seed={rep.seed}, all_passed={rep.all_passed}):")
+        for tid, ts in rep.tracks.items():
+            typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
+    if not rep.all_passed:
+        raise typer.Exit(code=1)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Top-level Diagnostics & Info
 # ═══════════════════════════════════════════════════════════════════════════

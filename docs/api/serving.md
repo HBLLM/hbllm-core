@@ -425,6 +425,20 @@ curl -X DELETE http://localhost:8000/studio/voice/speakers/dumith?tenant_id=defa
 
 ---
 
+## Studio Multimodal REST & Live WebSocket Hubs
+
+For full request/response schemas and Flutter `NativePerceptionCore` FFI details, see [Open-World Native Multimodal API](../architecture/multimodal-openworld-api.md). All hubs isolate state by authenticated `(tenant_id, scene_id)` via `JWTAuthMiddleware` (fail-closed) and commit strictly via `TransactionOperation`s:
+
+| Surface | Endpoints | Purpose |
+| :--- | :--- | :--- |
+| **Visual Canvas** | `/studio/canvas`, `POST /patch`, `POST /de-render`, `POST /synthesize`, `WS /studio/canvas/ws` | Live 2D SVG scene patch streaming, de-rendering & UI |
+| **Soundscape** | `/studio/audio`, `POST /patch`, `POST /de-render`, `POST /synthesize`, `WS /studio/audio/ws` | WebAudio synthesizer, acoustic event de-rendering & streaming |
+| **Sensory** | `/studio/sensory`, `POST /patch`, `POST /de-render`, `POST /synthesize`, `WS /studio/sensory/ws` | Multi-channel telemetry, 2D field & 3D cluster streaming |
+| **Motion & Video** | `/studio/motion`, `POST /patch`, `POST /de-render`, `POST /av/de-render`, `WS /studio/motion/ws` | Trajectory playback & synchronized A/V ingestion |
+| **Open-World Multimodal & Live Stream** | `POST /studio/multimodal/{correlate,bind-knowledge,verify-beliefs,learn-visual,learn-speech,dialogue,curiosity/self-teach,curiosity/resolve,synthesize-speech}`, `GET /recall/...`, `GET /curiosity`, `GET /streams`, `WS /studio/multimodal/ws` | Zero-LLM concept learning, curiosity, speech synthesis, real-time PCM VAD + camera + telemetry streaming (`multimodal.stream.update` bus topic) |
+
+---
+
 ## Security Package (`hbllm.security`)
 
 Core security modules that are platform-independent (no serving dependency):

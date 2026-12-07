@@ -25,9 +25,12 @@ from hbllm.hcir.grounding.scene.visual_concepts import (
     UnknownVisualStructure,
     VisualConceptGroundingEngine,
     VisualConceptMatch,
+    VisualPatchDescriptor,
     VisualRecognitionResult,
+    extract_multiscale_patch_descriptors,
     extract_natural_visual_regions,
     extract_visual_descriptor,
+    match_multiscale_patch_bags,
 )
 
 __all__ = [
@@ -42,12 +45,15 @@ __all__ = [
     "VisualConceptMatch",
     "VisualEvidenceBlobStore",
     "VisualHypothesisCommitter",
+    "VisualPatchDescriptor",
     "VisualPromotionResult",
     "VisualRecognitionResult",
     "build_formal_topology_edges",
     "build_transform_invariant_check",
     "evaluate_visual_verification",
+    "extract_multiscale_patch_descriptors",
     "extract_natural_visual_regions",
     "extract_ocr_regions_tesseract",
     "extract_visual_descriptor",
+    "match_multiscale_patch_bags",
 ]

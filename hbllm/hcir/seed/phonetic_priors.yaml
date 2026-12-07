@@ -29,6 +29,10 @@ concepts:
     confidence: 0.98
     properties:
       articulatory_class: vowel_open
+      script_examples:
+        en: "a"
+        si: "අ / ආ"
+        ta: "அ / ஆ"
       articulatory_prototype:
         low_ratio: 0.62
         mid_ratio: 0.32
@@ -45,6 +49,10 @@ concepts:
     confidence: 0.97
     properties:
       articulatory_class: vowel_front
+      script_examples:
+        en: "i / e"
+        si: "ඉ / එ"
+        ta: "இ / எ"
       articulatory_prototype:
         low_ratio: 0.38
         mid_ratio: 0.50
@@ -61,6 +69,10 @@ concepts:
     confidence: 0.97
     properties:
       articulatory_class: vowel_back
+      script_examples:
+        en: "o / u"
+        si: "ඔ / උ"
+        ta: "ஒ / உ"
       articulatory_prototype:
         low_ratio: 0.80
         mid_ratio: 0.16
@@ -77,6 +89,10 @@ concepts:
     confidence: 0.96
     properties:
       articulatory_class: nasal
+      script_examples:
+        en: "m / n / ng"
+        si: "ම / න / ං"
+        ta: "ம / ந / ன / ண"
       articulatory_prototype:
         low_ratio: 0.86
         mid_ratio: 0.11
@@ -93,6 +109,10 @@ concepts:
     confidence: 0.98
     properties:
       articulatory_class: fricative_sibilant
+      script_examples:
+        en: "s / sh / ch / z"
+        si: "ස / ශ / ෂ"
+        ta: "ச / ஸ / ஷ"
       articulatory_prototype:
         low_ratio: 0.06
         mid_ratio: 0.22
@@ -109,6 +129,10 @@ concepts:
     confidence: 0.95
     properties:
       articulatory_class: fricative_soft
+      script_examples:
+        en: "f / v / th / h"
+        si: "හ / ෆ"
+        ta: "ஹ / ஃ"
       articulatory_prototype:
         low_ratio: 0.16
         mid_ratio: 0.44
@@ -125,6 +149,10 @@ concepts:
     confidence: 0.96
     properties:
       articulatory_class: plosive_burst
+      script_examples:
+        en: "p / b / t / d / k / g"
+        si: "ක / ට / ත / ප"
+        ta: "க / ட / த / ப"
       articulatory_prototype:
         low_ratio: 0.22
         mid_ratio: 0.42
@@ -141,6 +169,10 @@ concepts:
     confidence: 0.95
     properties:
       articulatory_class: liquid_glide
+      script_examples:
+        en: "l / r / w / y"
+        si: "ල / ර / ව / ය"
+        ta: "ல / ர / வ / ய"
       articulatory_prototype:
         low_ratio: 0.56
         mid_ratio: 0.34

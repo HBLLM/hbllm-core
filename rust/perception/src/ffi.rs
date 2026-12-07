@@ -4,13 +4,15 @@
 //! struct so Flutter / native Rust daemons can consume the same kernels directly.
 
 use crate::speech_features::{
-    dtw_speech_distance_rs, extract_speech_frames_from_wav, subsequence_dtw_best_match_rs,
-    ExtractedSpeechFrame,
+    dtw_speech_distance_rs, extract_speech_frames_from_wav, extract_speech_frames_from_wav_opts,
+    subsequence_dtw_best_match_rs, ExtractedSpeechFrame,
 };
 use crate::speech_synth::{synthesize_articulatory_wav, synthesize_text_wav};
 pub use crate::streaming_vad::{StreamingSpeechVad, VadSegment};
 use crate::visual_features::{
-    extract_natural_regions_from_rgba, extract_visual_descriptor_rgba, ExtractedVisualRegion,
+    extract_multiscale_patch_descriptors_rgba, extract_natural_regions_from_rgba,
+    extract_visual_descriptor_rgba, match_multiscale_patch_bags_rs, ExtractedVisualRegion,
+    VisualPatchDescriptor,
 };
 
 /// Standalone pure-Rust perception & speech ALU facade (zero PyO3 / GIL dependencies).
@@ -40,12 +42,42 @@ impl NativePerceptionCore {
         extract_natural_regions_from_rgba(rgba, width, height, min_area, max_regions)
     }
 
+    /// Extract multi-scale rotation-, scale-, and occlusion-invariant patch + LIF-SNN descriptors.
+    pub fn multiscale_patch_descriptors_from_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        max_patches: usize,
+    ) -> Result<Vec<VisualPatchDescriptor>, String> {
+        extract_multiscale_patch_descriptors_rgba(rgba, width, height, max_patches)
+    }
+
+    /// Trimmed bidirectional Chamfer cosine matcher across patch descriptor bags.
+    pub fn match_patch_bags(
+        &self,
+        query: &[Vec<f32>],
+        proto: &[Vec<f32>],
+        top_k_ratio: f32,
+    ) -> Result<f32, String> {
+        match_multiscale_patch_bags_rs(query, proto, top_k_ratio)
+    }
+
     /// Extract speaker-normalized 10 ms cochlear/articulatory frames from WAV bytes.
     pub fn speech_frames_from_wav(
         &self,
         wav_bytes: &[u8],
     ) -> Result<Vec<ExtractedSpeechFrame>, String> {
         extract_speech_frames_from_wav(wav_bytes)
+    }
+
+    /// Extract 10 ms cochlear frames with optional spectral noise suppression for noisy audio.
+    pub fn speech_frames_from_wav_robust(
+        &self,
+        wav_bytes: &[u8],
+        noise_suppress: bool,
+    ) -> Result<Vec<ExtractedSpeechFrame>, String> {
+        extract_speech_frames_from_wav_opts(wav_bytes, noise_suppress)
     }
 
     /// Sakoe-Chiba banded DTW cosine distance across 24-D MFCC+Δ speech sequences.

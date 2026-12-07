@@ -205,6 +205,9 @@ def test_all_other_native_crates_abi() -> None:
             "extract_visual_primitives",
             "extract_visual_descriptor",
             "extract_natural_visual_regions",
+            "VisualPatchDescriptor",
+            "extract_multiscale_patch_descriptors",
+            "match_multiscale_patch_bags",
             "compute_image_residual",
             "ExtractedAudioPrimitive",
             "extract_audio_primitives",
@@ -254,6 +257,10 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.extract_visual_descriptor(b"not_an_image")
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_natural_visual_regions(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_multiscale_patch_descriptors(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.match_multiscale_patch_bags([], [[1.0]])
     with pytest.raises(ValueError):
         hbllm_perception_rs.compute_image_residual(b"bad", b"bad")
     with pytest.raises(ValueError):
