@@ -22,6 +22,7 @@ from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.grounding.audio.de_renderer import _decode_wav_python
 from hbllm.hcir.grounding.audio.metrics import evaluate_audio_verification
 from hbllm.hcir.grounding.contracts.audio_scene import (
+    AudioEventOrigin,
     AudioPatch,
     AudioPatchOp,
     AudioPatchOpType,
@@ -309,12 +310,14 @@ class SymbolicAudioProjector:
 
     def __init__(self) -> None:
         self._seq_by_scene: dict[tuple[str, str], int] = {}
+        self._rev_by_scene: dict[tuple[str, str], int] = {}
         self._state_by_scene: dict[
             tuple[str, str], dict[str, tuple[str, tuple[float, float, float, float, float]]]
         ] = {}
 
     def reset_scene(self, tenant_id: str, scene_id: str = "default") -> None:
         self._state_by_scene.pop((tenant_id, scene_id), None)
+        self._rev_by_scene.pop((tenant_id, scene_id), None)
 
     def _assemble_composite_sound(
         self,
@@ -490,6 +493,9 @@ class SymbolicAudioProjector:
                     ops.append(AudioPatchOp(op=AudioPatchOpType.REMOVE, id=old_id))
 
         self._state_by_scene[key] = new_state
+        base_rev = 0 if full else self._rev_by_scene.get(key, 0)
+        target_rev = (base_rev + 1) if ops else base_rev
+        self._rev_by_scene[key] = target_rev
 
         return AudioPatch(
             tenant_id=tenant_id,
@@ -499,6 +505,9 @@ class SymbolicAudioProjector:
             sample_rate=inferred_sr,
             duration_s=inferred_dur,
             sim_branch=sim_branch,
+            base_revision=base_rev,
+            target_revision=target_rev,
+            event_origin=AudioEventOrigin.HCIR_PROJECTION,
         )
 
     def synthesize_patch(self, patch: AudioPatch, *, use_native: bool = True) -> bytes:

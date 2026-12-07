@@ -8,6 +8,10 @@ from hbllm.hcir.grounding.audio.causal_grounding import (
     CausalGroundingResult,
     summarize_grounding_evidence,
 )
+from hbllm.hcir.grounding.audio.committer import (
+    AudioHypothesisCommitter,
+    AudioPromotionResult,
+)
 from hbllm.hcir.grounding.audio.de_renderer import (
     AudioDeRenderResult,
     AudioToSymbolicDeRenderer,
@@ -57,6 +61,8 @@ __all__ = [
     "AcousticTransitionPredictor",
     "AudioDeRenderResult",
     "AudioEvidenceBlobStore",
+    "AudioHypothesisCommitter",
+    "AudioPromotionResult",
     "AudioRefinementResult",
     "AudioSynthesisVerificationResult",
     "AudioToSymbolicDeRenderer",

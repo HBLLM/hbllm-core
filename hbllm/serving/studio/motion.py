@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -38,11 +39,23 @@ from hbllm.hcir.grounding.contracts.motion_scene import (
     MotionPatchOpType,
     MotionTrackInput,
 )
-from hbllm.hcir.grounding.motion.de_renderer import VideoMotionToSymbolicDeRenderer
+from hbllm.hcir.grounding.motion.av_ingestor import (
+    SynchronizedAVDeRenderer,
+    SynchronizedAVPacket,
+)
+from hbllm.hcir.grounding.motion.de_renderer import (
+    VideoMotionToSymbolicDeRenderer,
+    _extract_tracks_from_frames,
+)
 from hbllm.hcir.grounding.motion.projector import SymbolicMotionProjector
 from hbllm.hcir.kernel.event_bus import KernelEvent, KernelEventBus, KernelEventType
 from hbllm.hcir.workspace import HCIRWorkspaceState
-from hbllm.serving.studio.helpers import get_brain, get_bus, get_tenant_id
+from hbllm.serving.studio.helpers import (
+    ensure_studio_hubs_attached,
+    get_bus,
+    get_tenant_id,
+    resolve_studio_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +78,29 @@ class MotionPatchRequest(BaseModel):
 
 
 class MotionDeRenderRequest(BaseModel):
-    """Request body for Trajectory Tracks -> Symbolic Motion Graph -> Live Hub."""
+    """Request body for Trajectory Tracks or PNG frames -> Symbolic Motion Graph -> Live Hub."""
 
     tracks: list[dict[str, Any]] = Field(default_factory=list)
+    frames_png_b64: list[dict[str, Any] | str] = Field(default_factory=list)
     fps: float = 10.0
     scene_id: str = "default"
     frame_id: str = "world_2d"
     timestamp_s: float = 0.0
     verify: bool = True
     threshold: float = 0.20
+
+
+class MotionAVDeRenderRequest(BaseModel):
+    """Request body for synchronized PNG frames + PCM16 WAV (+ speech) -> A/V HCIR + live hubs."""
+
+    frames_png_b64: list[dict[str, Any] | str] = Field(default_factory=list)
+    wav_b64: str = ""
+    speech_spans: list[dict[str, Any]] = Field(default_factory=list)
+    fps: float = 10.0
+    scene_id: str = "default"
+    frame_id: str = "world_2d"
+    timestamp_s: float = 0.0
+    max_temporal_gap_s: float = 2.0
 
 
 class MotionSynthesizeRequest(BaseModel):
@@ -402,14 +429,7 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
 
 
 def _resolve_active_workspace() -> HCIRWorkspaceState:
-    brain = get_brain()
-    services = getattr(brain, "hcir_services", None) if brain is not None else None
-    if services is not None:
-        _motion_hub.attach_kernel_event_bus(services.event_bus)
-        ws = getattr(services, "workspace", None)
-        if isinstance(ws, HCIRWorkspaceState):
-            return ws
-    return HCIRWorkspaceState()
+    return resolve_studio_workspace()
 
 
 @router.websocket("/studio/motion/ws")
@@ -478,6 +498,7 @@ async def motion_websocket(ws: WebSocket) -> None:
             return
 
     await ws.accept()
+    ensure_studio_hubs_attached()
     _motion_hub.register(tenant_id, scene_id, ws)
 
     try:
@@ -683,13 +704,43 @@ async def push_motion_patch(request: Request, body: MotionPatchRequest) -> dict[
     }
 
 
+def _decode_b64_payload(raw: str, *, label: str) -> bytes:
+    cleaned = raw.strip()
+    if "," in cleaned and cleaned.startswith("data:"):
+        cleaned = cleaned.split(",", 1)[1]
+    try:
+        return base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 {label}: {exc}") from exc
+
+
+def _decode_frames_png_b64(
+    items: list[dict[str, Any] | str], *, fps: float
+) -> tuple[tuple[float, bytes], ...]:
+    dt = 1.0 / max(1.0, float(fps))
+    decoded: list[tuple[float, bytes]] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            t_s = float(item.get("t_s", idx * dt))
+            b64_val = str(item.get("png_b64") or item.get("data") or "")
+        else:
+            t_s = idx * dt
+            b64_val = str(item)
+        decoded.append((t_s, _decode_b64_payload(b64_val, label=f"frame[{idx}]")))
+    return tuple(decoded)
+
+
 @router.post("/studio/motion/de-render")
 async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -> dict[str, Any]:
-    """De-render kinematic tracks into HCIR motion graph, project to live hub, and verify."""
+    """De-render kinematic tracks or PNG frames into HCIR motion graph, project to live hub, and verify."""
     tenant_id = get_tenant_id(request)
     tracks = tuple(MotionTrackInput.from_dict(t) for t in body.tracks)
+    frames_png = (
+        _decode_frames_png_b64(body.frames_png_b64, fps=body.fps) if body.frames_png_b64 else ()
+    )
     clip = MotionClipPacket(
         tracks=tracks,
+        frames_png=frames_png,
         fps=body.fps,
         scene_id=body.scene_id,
         timestamp_s=body.timestamp_s,
@@ -720,10 +771,16 @@ async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -
     _motion_hub.enqueue_patch(patch)
     await _motion_hub.flush_now(tenant_id, body.scene_id)
 
+    eval_tracks: tuple[MotionTrackInput, ...] = tracks
+    if body.verify and not eval_tracks and frames_png:
+        eval_tracks = tuple(
+            _extract_tracks_from_frames(frames_png, scene_id=body.scene_id, use_native=True)
+        )
+
     ver_info: dict[str, Any] | None = None
-    if body.verify and tracks:
+    if body.verify and eval_tracks:
         ver = _motion_projector.verify_analysis_by_synthesis(
-            tracks,
+            eval_tracks,
             ws.graph,
             tenant_id=tenant_id,
             scene_id=body.scene_id,
@@ -748,6 +805,84 @@ async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -
         "dyadic_events_count": de_res.dyadic_events_count,
         "patch": patch.to_dict(),
         "verification": ver_info,
+    }
+
+
+@router.post("/studio/motion/de-render-av")
+async def de_render_synchronized_av(
+    request: Request, body: MotionAVDeRenderRequest
+) -> dict[str, Any]:
+    """De-render synchronized video PNG frames + WAV (+ speech spans), bind A/V edges, and stream hubs."""
+    tenant_id = get_tenant_id(request)
+    frames_png = (
+        _decode_frames_png_b64(body.frames_png_b64, fps=body.fps) if body.frames_png_b64 else ()
+    )
+    wav_bytes = _decode_b64_payload(body.wav_b64, label="wav_b64") if body.wav_b64.strip() else b""
+    pkt = SynchronizedAVPacket(
+        frames_png=frames_png,
+        wav_bytes=wav_bytes,
+        fps=body.fps,
+        scene_id=body.scene_id,
+        timestamp_s=body.timestamp_s,
+        frame_id=body.frame_id,
+    )
+    ws = _resolve_active_workspace()
+    try:
+        res = SynchronizedAVDeRenderer().de_render_and_commit(
+            ws,
+            pkt,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            speech_spans=body.speech_spans,
+            max_temporal_gap_s=body.max_temporal_gap_s,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Synchronized A/V de-render failed: {exc}"
+        ) from exc
+
+    mot_patch = _motion_projector.project_diff(
+        ws.graph,
+        tenant_id=tenant_id,
+        scene_id=body.scene_id,
+        full=True,
+    )
+    _motion_hub.enqueue_patch(mot_patch)
+    await _motion_hub.flush_now(tenant_id, body.scene_id)
+
+    aud_patch_dict: dict[str, Any] | None = None
+    if res.audio_result is not None:
+        from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
+        from hbllm.serving.studio.soundscape import get_soundscape_hub
+
+        aud_patch = SymbolicAudioProjector().project_diff(
+            ws.graph,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            full=True,
+        )
+        aud_hub = get_soundscape_hub()
+        aud_hub.enqueue_patch(aud_patch)
+        await aud_hub.flush_now(tenant_id, body.scene_id)
+        aud_patch_dict = aud_patch.to_dict()
+
+    return {
+        "ok": True,
+        "tenant_id": tenant_id,
+        "scene_id": body.scene_id,
+        "motion_observation_id": res.motion_result.observation_node_id,
+        "entity_ids": res.motion_result.entity_ids,
+        "motion_event_ids": res.motion_result.event_ids,
+        "audio_observation_id": (
+            res.audio_result.observation_node_id if res.audio_result is not None else None
+        ),
+        "audio_event_ids": res.audio_result.event_ids if res.audio_result is not None else [],
+        "speech_event_ids": (
+            res.audio_result.speech_event_ids if res.audio_result is not None else []
+        ),
+        "correlations_count": res.correlations_count,
+        "motion_patch": mot_patch.to_dict(),
+        "audio_patch": aud_patch_dict,
     }
 
 
@@ -804,10 +939,140 @@ _MOTION_HTML = """<!DOCTYPE html>
   const sceneId = qs.get("scene_id") || "default";
   const token = qs.get("token") || "";
   const statusEl = document.getElementById("status");
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d");
+  const entities = new Map();
+  let serverRevision = 0;
+  let clockStartMs = performance.now();
+  let reqSeq = 0;
+
+  function evalMotionNode(mnode, relT) {
+    if (!mnode) return { x: 0, y: 0, rot: 0 };
+    const start = Number(mnode.start_s || 0);
+    const dt = Math.max(0, relT - start);
+    const op = String(mnode.op || "rest");
+    const x0 = Number(mnode.x0 || 0);
+    const y0 = Number(mnode.y0 || 0);
+    const rot0 = Number(mnode.rot0 || 0);
+    if (op === "orbit") {
+      const ang = Number(mnode.phase_rad || 0) + Number(mnode.omega || 1) * dt;
+      const r = Number(mnode.radius || 30);
+      return { x: x0 + r * Math.cos(ang), y: y0 + r * Math.sin(ang), rot: ang + Math.PI * 0.5 };
+    }
+    if (op === "oscillate") {
+      const s = Math.sin(2 * Math.PI * Number(mnode.freq_hz || 1) * dt + Number(mnode.phase_rad || 0));
+      const amp = Number(mnode.amplitude || 20);
+      return {
+        x: x0 + amp * s * Number(mnode.axis_x || 1),
+        y: y0 + amp * s * Number(mnode.axis_y || 0),
+        rot: rot0,
+      };
+    }
+    if (op === "rotate") {
+      return { x: x0, y: y0, rot: rot0 + Number(mnode.omega || 0) * dt };
+    }
+    if (op === "translate" || op === "impulse") {
+      return {
+        x: x0 + Number(mnode.vx || 0) * dt + 0.5 * Number(mnode.ax || 0) * dt * dt,
+        y: y0 + Number(mnode.vy || 0) * dt + 0.5 * Number(mnode.ay || 0) * dt * dt,
+        rot: rot0 + Number(mnode.omega || 0) * dt,
+      };
+    }
+    return { x: x0, y: y0, rot: rot0 };
+  }
+
+  function applyPatch(patch) {
+    if (typeof patch.target_revision === "number") {
+      serverRevision = patch.target_revision;
+    }
+    const ops = Array.isArray(patch.ops) ? patch.ops : [];
+    for (const op of ops) {
+      if (op.op === "clear") {
+        entities.clear();
+        clockStartMs = performance.now();
+      } else if (op.op === "remove" && op.id) {
+        entities.delete(op.id);
+      } else if ((op.op === "upsert" || op.op === "transform") && op.id) {
+        const prev = entities.get(op.id);
+        entities.set(op.id, {
+          id: op.id,
+          entity_id: op.entity_id || (prev ? prev.entity_id : op.id),
+          node: op.node || (prev ? prev.node : null),
+          trail: prev ? prev.trail : [],
+        });
+      }
+    }
+  }
+
+  function drawFrame() {
+    ctx.fillStyle = "#020617";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const relT = (performance.now() - clockStartMs) / 1000.0;
+    for (const item of entities.values()) {
+      const pose = evalMotionNode(item.node, relT % 4.0);
+      item.trail.push({ x: pose.x, y: pose.y });
+      if (item.trail.length > 48) item.trail.shift();
+
+      if (item.trail.length >= 2) {
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(item.trail[0].x, item.trail[0].y);
+        for (let i = 1; i < item.trail.length; i++) {
+          ctx.lineTo(item.trail[i].x, item.trail[i].y);
+        }
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath();
+      ctx.arc(pose.x, pose.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(pose.x, pose.y);
+      ctx.lineTo(pose.x + 14 * Math.cos(pose.rot), pose.y + 14 * Math.sin(pose.rot));
+      ctx.stroke();
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "12px ui-monospace, monospace";
+      ctx.fillText(String(item.entity_id || item.id), pose.x + 10, pose.y - 8);
+    }
+    requestAnimationFrame(drawFrame);
+  }
+  requestAnimationFrame(drawFrame);
+
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/studio/motion/ws?scene_id=${encodeURIComponent(sceneId)}&token=${encodeURIComponent(token)}`);
   ws.onopen = () => { statusEl.textContent = "connected (" + sceneId + ")"; };
   ws.onclose = () => { statusEl.textContent = "disconnected"; };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "motion.patch") applyPatch(msg);
+    } catch (_) {}
+  };
+
+  canvas.addEventListener("pointerdown", (ev) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
+    const y = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+    reqSeq += 1;
+    ws.send(JSON.stringify({
+      type: "motion.input",
+      scene_id: sceneId,
+      entity_id: Array.from(entities.keys())[0] || "pointer",
+      event: "nudge",
+      x,
+      y,
+      event_origin: "user_input",
+      base_revision: serverRevision,
+      correlation_id: "ui_" + reqSeq,
+    }));
+  });
 })();
 </script>
 </body>

@@ -14,7 +14,7 @@ import math
 import uuid
 import wave
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -31,6 +31,7 @@ from hbllm.hcir.nodes import (
     AudioObservationNode,
     EventNode,
     HCIREdgeType,
+    HypothesisNode,
     NodeLifecycle,
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
@@ -71,6 +72,8 @@ class AudioDeRenderResult:
     duration_s: float
     primitives_count: int
     speech_count: int
+    hypothesis_ids: list[str] = field(default_factory=list)
+    evidence_ref: str = ""
 
 
 def _decode_wav_python(wav_bytes: bytes) -> tuple[int, np.ndarray]:
@@ -451,11 +454,14 @@ class AudioToSymbolicDeRenderer:
         energy_threshold: float = 0.03,
         min_duration_s: float = 0.025,
         max_events: int = 64,
+        commit_mode: str = "governed",
         evidence_store: Any | None = None,
         use_native: bool = True,
     ) -> AudioDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
+        if commit_mode not in ("governed", "hypothesis_only"):
+            raise ValueError(f"Unsupported commit_mode {commit_mode!r}")
 
         sr, total_dur, primitives = _extract_audio_primitives(
             wav_bytes,
@@ -484,9 +490,11 @@ class AudioToSymbolicDeRenderer:
             else (primitives[0].kind if primitives else "silence")
         )
 
+        evidence_ref = ""
         obs_props: dict[str, Any] = {"scene_id": scene_id}
         if evidence_store is not None:
-            obs_props["evidence_ref"] = evidence_store.put_wav(tenant_id, wav_bytes)
+            evidence_ref = str(evidence_store.put_wav(tenant_id, wav_bytes))
+            obs_props["evidence_ref"] = evidence_ref
 
         obs_node = AudioObservationNode(
             id=obs_id,
@@ -516,8 +524,10 @@ class AudioToSymbolicDeRenderer:
 
         acoustic_entries: list[dict[str, Any]] = []
         event_ids: list[str] = []
+        hypothesis_ids: list[str] = []
         for idx, prim in enumerate(primitives):
             ev_id = f"snd_{scene_id}_ev_{idx}"
+            hyp_id = f"hyp_aud_{scene_id}_ev_{idx}"
             sound_form = _primitive_to_sound_node(prim, sound_id=f"snd_{idx}")
             placement = AudioPlacement(
                 start_s=prim.start_s,
@@ -541,78 +551,128 @@ class AudioToSymbolicDeRenderer:
                     "zcr": prim.zcr,
                 },
             }
-            ev_node = EventNode(
-                id=ev_id,
+            hyp_node = HypothesisNode(
+                id=hyp_id,
                 scope=scope,
                 provenance=prov,
-                lifecycle=NodeLifecycle.OBSERVED,
-                event_kind=f"acoustic_{prim.kind}",
-                event_data=ev_data,
-                event_timestamp=prim.start_s,
+                lifecycle=(
+                    NodeLifecycle.VALIDATED if commit_mode == "governed" else NodeLifecycle.OBSERVED
+                ),
+                statement=f"Acoustic hypothesis {prim.kind} at t={prim.start_s:.3f}s",
                 confidence=prim.confidence,
-                properties={"scene_id": scene_id},
+                properties={
+                    "scene_id": scene_id,
+                    "observation_id": obs_id,
+                    "audio_hypothesis": {
+                        "target_event_id": ev_id,
+                        "event_kind": f"acoustic_{prim.kind}",
+                        "event_data": ev_data,
+                        "event_timestamp": prim.start_s,
+                        "confidence": prim.confidence,
+                        "is_speech": False,
+                        "start_s": prim.start_s,
+                        "end_s": prim.start_s + prim.duration_s,
+                    },
+                },
             )
-            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ev_node))
+            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=hyp_node))
             ops.append(
                 TransactionOperation(
                     op=TransactionOp.ADD_EDGE,
                     edge=HCIREdge(
-                        id=f"e_aid_{uuid.uuid4().hex[:10]}",
+                        id=f"e_ahyp_{uuid.uuid4().hex[:10]}",
                         edge_type=HCIREdgeType.IDENTIFIES,
                         sources=[obs_id],
-                        targets=[ev_id],
+                        targets=[hyp_id],
                         provenance=prov,
                     ),
                 )
             )
-            acoustic_entries.append(
-                {
-                    "id": ev_id,
-                    "start_s": prim.start_s,
-                    "end_s": prim.start_s + prim.duration_s,
-                }
-            )
-            event_ids.append(ev_id)
+            hypothesis_ids.append(hyp_id)
 
-        # Temporal ordering & overlap edges across extracted acoustic events
-        for i in range(len(acoustic_entries)):
-            a = acoustic_entries[i]
-            for j in range(i + 1, len(acoustic_entries)):
-                b = acoustic_entries[j]
-                overlap = min(a["end_s"], b["end_s"]) - max(a["start_s"], b["start_s"])
-                if overlap > 0.01:
-                    ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_aov_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.OVERLAPPING,
-                                sources=[a["id"]],
-                                targets=[b["id"]],
-                                properties={"overlap_s": overlap},
-                                provenance=prov,
-                            ),
-                        )
+            if commit_mode == "governed":
+                ev_node = EventNode(
+                    id=ev_id,
+                    scope=scope,
+                    provenance=prov,
+                    lifecycle=NodeLifecycle.OBSERVED,
+                    event_kind=f"acoustic_{prim.kind}",
+                    event_data=ev_data,
+                    event_timestamp=prim.start_s,
+                    confidence=prim.confidence,
+                    properties={"scene_id": scene_id},
+                )
+                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=ev_node))
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_aid_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.IDENTIFIES,
+                            sources=[obs_id],
+                            targets=[ev_id],
+                            provenance=prov,
+                        ),
                     )
-                elif a["end_s"] <= b["start_s"] + 0.025 and j == i + 1:
-                    ops.append(
-                        TransactionOperation(
-                            op=TransactionOp.ADD_EDGE,
-                            edge=HCIREdge(
-                                id=f"e_bef_{uuid.uuid4().hex[:10]}",
-                                edge_type=HCIREdgeType.BEFORE,
-                                sources=[a["id"]],
-                                targets=[b["id"]],
-                                properties={"gap_s": max(0.0, b["start_s"] - a["end_s"])},
-                                provenance=prov,
-                            ),
+                )
+                acoustic_entries.append(
+                    {
+                        "id": ev_id,
+                        "start_s": prim.start_s,
+                        "end_s": prim.start_s + prim.duration_s,
+                    }
+                )
+                event_ids.append(ev_id)
+            else:
+                acoustic_entries.append(
+                    {
+                        "id": ev_id,
+                        "start_s": prim.start_s,
+                        "end_s": prim.start_s + prim.duration_s,
+                    }
+                )
+
+        # Temporal ordering & overlap edges across extracted acoustic events (governed mode)
+        if commit_mode == "governed":
+            for i in range(len(acoustic_entries)):
+                a = acoustic_entries[i]
+                for j in range(i + 1, len(acoustic_entries)):
+                    b = acoustic_entries[j]
+                    overlap = min(a["end_s"], b["end_s"]) - max(a["start_s"], b["start_s"])
+                    if overlap > 0.01:
+                        ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge=HCIREdge(
+                                    id=f"e_aov_{uuid.uuid4().hex[:10]}",
+                                    edge_type=HCIREdgeType.OVERLAPPING,
+                                    sources=[a["id"]],
+                                    targets=[b["id"]],
+                                    properties={"overlap_s": overlap},
+                                    provenance=prov,
+                                ),
+                            )
                         )
-                    )
+                    elif a["end_s"] <= b["start_s"] + 0.025 and j == i + 1:
+                        ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge=HCIREdge(
+                                    id=f"e_bef_{uuid.uuid4().hex[:10]}",
+                                    edge_type=HCIREdgeType.BEFORE,
+                                    sources=[a["id"]],
+                                    targets=[b["id"]],
+                                    properties={"gap_s": max(0.0, b["start_s"] - a["end_s"])},
+                                    provenance=prov,
+                                ),
+                            )
+                        )
 
         # Speech spans + DURING / PART_OF binding to overlapping acoustic events
         speech_event_ids: list[str] = []
         for idx, sp in enumerate(normalized_speech):
             sp_id = f"snd_{scene_id}_speech_{idx}"
+            sp_hyp_id = f"hyp_aud_{scene_id}_speech_{idx}"
             sp_dur = max(0.01, sp.end_s - sp.start_s)
             speech_form = SoundNode(
                 op=SoundOp.SPEECH,
@@ -646,61 +706,104 @@ class AudioToSymbolicDeRenderer:
                 sp_data["parent_event_id"] = best_parent["id"]
                 sp_data["local_offset_s"] = sp.start_s - best_parent["start_s"]
 
-            sp_node = EventNode(
-                id=sp_id,
+            sp_hyp_node = HypothesisNode(
+                id=sp_hyp_id,
                 scope=scope,
                 provenance=prov,
-                lifecycle=NodeLifecycle.OBSERVED,
-                event_kind="acoustic_speech",
-                event_data=sp_data,
-                event_timestamp=sp.start_s,
+                lifecycle=(
+                    NodeLifecycle.VALIDATED if commit_mode == "governed" else NodeLifecycle.OBSERVED
+                ),
+                statement=f"Speech hypothesis at t={sp.start_s:.3f}s",
                 confidence=sp.confidence,
-                properties={"scene_id": scene_id},
+                properties={
+                    "scene_id": scene_id,
+                    "observation_id": obs_id,
+                    "audio_hypothesis": {
+                        "target_event_id": sp_id,
+                        "event_kind": "acoustic_speech",
+                        "event_data": sp_data,
+                        "event_timestamp": sp.start_s,
+                        "confidence": sp.confidence,
+                        "is_speech": True,
+                        "speech_parent_id": best_parent["id"] if best_parent is not None else None,
+                        "overlap_ratio": best_ratio,
+                        "local_offset_s": (
+                            sp.start_s - best_parent["start_s"] if best_parent is not None else 0.0
+                        ),
+                    },
+                },
             )
-            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=sp_node))
+            ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=sp_hyp_node))
             ops.append(
                 TransactionOperation(
                     op=TransactionOp.ADD_EDGE,
                     edge=HCIREdge(
-                        id=f"e_sid_{uuid.uuid4().hex[:10]}",
+                        id=f"e_shyp_{uuid.uuid4().hex[:10]}",
                         edge_type=HCIREdgeType.IDENTIFIES,
                         sources=[obs_id],
-                        targets=[sp_id],
+                        targets=[sp_hyp_id],
                         provenance=prov,
                     ),
                 )
             )
-            if best_parent is not None:
+            hypothesis_ids.append(sp_hyp_id)
+
+            if commit_mode == "governed":
+                sp_node = EventNode(
+                    id=sp_id,
+                    scope=scope,
+                    provenance=prov,
+                    lifecycle=NodeLifecycle.OBSERVED,
+                    event_kind="acoustic_speech",
+                    event_data=sp_data,
+                    event_timestamp=sp.start_s,
+                    confidence=sp.confidence,
+                    properties={"scene_id": scene_id},
+                )
+                ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=sp_node))
                 ops.append(
                     TransactionOperation(
                         op=TransactionOp.ADD_EDGE,
                         edge=HCIREdge(
-                            id=f"e_sdur_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.DURING,
-                            sources=[sp_id],
-                            targets=[best_parent["id"]],
-                            properties={"overlap_ratio": best_ratio},
+                            id=f"e_sid_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.IDENTIFIES,
+                            sources=[obs_id],
+                            targets=[sp_id],
                             provenance=prov,
                         ),
                     )
                 )
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge=HCIREdge(
-                            id=f"e_spart_{uuid.uuid4().hex[:10]}",
-                            edge_type=HCIREdgeType.PART_OF,
-                            sources=[sp_id],
-                            targets=[best_parent["id"]],
-                            properties={
-                                "relation": "speech_on",
-                                "local_offset_s": sp.start_s - best_parent["start_s"],
-                            },
-                            provenance=prov,
-                        ),
+                if best_parent is not None:
+                    ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.ADD_EDGE,
+                            edge=HCIREdge(
+                                id=f"e_sdur_{uuid.uuid4().hex[:10]}",
+                                edge_type=HCIREdgeType.DURING,
+                                sources=[sp_id],
+                                targets=[best_parent["id"]],
+                                properties={"overlap_ratio": best_ratio},
+                                provenance=prov,
+                            ),
+                        )
                     )
-                )
-            speech_event_ids.append(sp_id)
+                    ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.ADD_EDGE,
+                            edge=HCIREdge(
+                                id=f"e_spart_{uuid.uuid4().hex[:10]}",
+                                edge_type=HCIREdgeType.PART_OF,
+                                sources=[sp_id],
+                                targets=[best_parent["id"]],
+                                properties={
+                                    "relation": "speech_on",
+                                    "local_offset_s": sp.start_s - best_parent["start_s"],
+                                },
+                                provenance=prov,
+                            ),
+                        )
+                    )
+                speech_event_ids.append(sp_id)
 
         return AudioDeRenderResult(
             observation_node_id=obs_id,
@@ -711,6 +814,8 @@ class AudioToSymbolicDeRenderer:
             duration_s=total_dur,
             primitives_count=len(primitives),
             speech_count=len(normalized_speech),
+            hypothesis_ids=hypothesis_ids,
+            evidence_ref=evidence_ref,
         )
 
     def commit_to_workspace(
@@ -724,6 +829,7 @@ class AudioToSymbolicDeRenderer:
         energy_threshold: float = 0.03,
         min_duration_s: float = 0.025,
         max_events: int = 64,
+        commit_mode: str = "governed",
         evidence_store: Any | None = None,
         use_native: bool = True,
     ) -> AudioDeRenderResult:
@@ -736,6 +842,7 @@ class AudioToSymbolicDeRenderer:
             energy_threshold=energy_threshold,
             min_duration_s=min_duration_s,
             max_events=max_events,
+            commit_mode=commit_mode,
             evidence_store=evidence_store,
             use_native=use_native,
         )

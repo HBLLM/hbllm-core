@@ -381,6 +381,95 @@ def bench_profile(
         raise typer.Exit(code=1)
 
 
+@bench_app.command("multimodal")
+def bench_multimodal(
+    suite: str = typer.Option(
+        "all",
+        "--suite",
+        help="Suite to run: all | visual | audio | sensory | motion",
+    ),
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    python_only: bool = typer.Option(
+        False,
+        "--python-only/--native",
+        help="Force pure-Python fallback ALUs instead of Rust extensions",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run bidirectional multimodal grounding benchmarks (Visual V2, Audio Exp A-C, Sensory S2, Motion M2)."""
+    selected = suite.strip().lower()
+    valid = {"all", "visual", "audio", "sensory", "motion"}
+    if selected not in valid:
+        typer.echo(f"Unsupported suite {suite!r}; expected one of: {', '.join(sorted(valid))}")
+        raise typer.Exit(code=2)
+
+    use_native = not python_only
+    payload: dict[str, Any] = {"seed": seed, "use_native": use_native, "suites": {}}
+
+    if selected in ("all", "visual"):
+        from benchmarks.suites.visual import run_v2_visual_roundtrip_benchmark
+
+        v_rep = run_v2_visual_roundtrip_benchmark(seed=seed, use_native=use_native)
+        payload["suites"]["visual"] = v_rep.to_dict()
+        if not json_out:
+            typer.echo(
+                f"Visual V2 (cases={v_rep.total_cases}): "
+                f"pixel={v_rep.mean_pixel_error:.4f}, IoU={v_rep.mean_bbox_iou:.4f}, "
+                f"topo_F1={v_rep.mean_topology_f1:.4f}, prim_F1={v_rep.mean_primitive_f1:.4f}"
+            )
+
+    if selected in ("all", "audio"):
+        from benchmarks.suites.acoustic import (
+            run_experiment_a,
+            run_experiment_b,
+            run_experiment_c,
+        )
+
+        a_rep = run_experiment_a(seed=seed, use_native=use_native)
+        b_rep = run_experiment_b(seed=seed, use_native=use_native)
+        c_rep = run_experiment_c(seed=seed, use_native=use_native)
+        payload["suites"]["audio"] = {
+            "exp_a": a_rep.to_dict(),
+            "exp_b": b_rep.to_dict(),
+            "exp_c": c_rep.to_dict(),
+        }
+        if not json_out:
+            typer.echo(
+                f"Audio Exp A-C: "
+                f"ref_err={a_rep.mean_refined_acoustic_error:.4f} (gain={a_rep.mean_acoustic_gain:+.4f}), "
+                f"OOD_rej={b_rep.ood_rejection_rate * 100:.1f}%, "
+                f"causal_acc={c_rep.semantic_grounding_accuracy * 100:.1f}%, "
+                f"pred_acc={c_rep.next_symbol_prediction_accuracy * 100:.1f}%"
+            )
+
+    if selected in ("all", "sensory"):
+        from benchmarks.suites.sensory import run_s2_sensory_roundtrip_benchmark
+
+        s_rep = run_s2_sensory_roundtrip_benchmark(seed=seed, use_native=use_native)
+        payload["suites"]["sensory"] = s_rep.to_dict()
+        if not json_out:
+            typer.echo(
+                f"Sensory S2 (cases={s_rep.total_cases}): "
+                f"sig_err={s_rep.mean_signal_error:.4f}, tmp_err={s_rep.mean_temporal_error:.4f}, "
+                f"str_err={s_rep.mean_structural_error:.4f}"
+            )
+
+    if selected in ("all", "motion"):
+        from benchmarks.suites.motion import run_m2_motion_roundtrip_benchmark
+
+        m_rep = run_m2_motion_roundtrip_benchmark(seed=seed, use_native=use_native)
+        payload["suites"]["motion"] = m_rep.to_dict()
+        if not json_out:
+            typer.echo(
+                f"Motion M2 (cases={m_rep.total_cases}): "
+                f"traj_err={m_rep.mean_trajectory_error:.4f}, kin_err={m_rep.mean_kinematic_error:.4f}, "
+                f"topo_err={m_rep.mean_event_topology_error:.4f}, ev_F1={m_rep.mean_event_f1:.4f}"
+            )
+
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2))
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Top-level Diagnostics & Info
 # ═══════════════════════════════════════════════════════════════════════════

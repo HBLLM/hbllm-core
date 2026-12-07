@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import math
+import struct
 import time
+import wave
 
 import hbllm_perception_rs as _prs
 import jwt
@@ -45,8 +48,10 @@ from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.nodes import EventNode, HCIREdgeType, ObservationNode, PhysicalEntityNode
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.serving.auth import JWTAuthMiddleware
+from hbllm.serving.state import _state
 from hbllm.serving.studio.motion import get_motion_hub
 from hbllm.serving.studio.motion import router as motion_router
+from hbllm.serving.studio.soundscape import get_soundscape_hub
 
 
 def _render_frame(x: float, y: float) -> bytes:
@@ -490,3 +495,129 @@ def test_m2_motion_hub_and_websocket_security_hardening(monkeypatch: pytest.Monk
         hub._max_payload_bytes = orig_max_bytes
         hub._max_messages_per_second = orig_rate
         hub.clear_all()
+
+
+def _make_tone_wav(freq_hz: float = 520.0, dur_s: float = 0.4, sr: int = 16000) -> bytes:
+    n = int(sr * dur_s)
+    pcm = bytearray()
+    for i in range(n):
+        pcm.extend(struct.pack("<h", int(14000 * math.sin(2.0 * math.pi * freq_hz * (i / sr)))))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+    return buf.getvalue()
+
+
+def test_motion_python_fallback_parity_frames_b64_synchronized_av_live_html_and_bus_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify exact Python fallback F1, PNG frames_png_b64, synchronized A/V, live HTML, & auto-bus."""
+    py_report = run_m2_motion_roundtrip_benchmark(seed=42, use_native=False)
+    assert py_report.total_cases == 12
+    assert py_report.mean_event_f1 == 1.0
+    assert py_report.mean_event_topology_error == 0.0
+
+    secret = "m2_av_live_secret_32_bytes_minimum!"
+    monkeypatch.setenv("HBLLM_JWT_SECRET", secret)
+    monkeypatch.setenv("HBLLM_ENV", "production")
+    monkeypatch.delenv("HBLLM_UNSAFE_DEV_AUTH", raising=False)
+    monkeypatch.delenv("HBLLM_WS_ALLOWED_ORIGINS", raising=False)
+
+    # Wire mock brain with real KernelServices so WS connect auto-attaches KernelEventBus
+    ws = HCIRWorkspaceState()
+    services = KernelServices.create_default(workspace=ws)
+
+    class _DummyBrain:
+        def __init__(self, svc: KernelServices) -> None:
+            self.hcir_services = svc
+
+    prev_brain = _state.get("brain")
+    prev_studio_ws = _state.get("studio_workspace")
+    hub = get_motion_hub()
+    aud_hub = get_soundscape_hub()
+    hub.clear_all()
+    aud_hub.clear_all()
+    _state["brain"] = _DummyBrain(services)
+
+    app = FastAPI()
+    app.add_middleware(JWTAuthMiddleware, secret_key=secret)
+    app.include_router(motion_router)
+    client = TestClient(app)
+
+    tok = jwt.encode(
+        {
+            "tenant_id": "t_av_live",
+            "authorized_scene_ids": ["sc_av", "sc_png"],
+            "exp": int(time.time()) + 3600,
+        },
+        secret,
+        algorithm="HS256",
+    )
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    try:
+        # 1. Live HTML renderer check
+        html_resp = client.get("/studio/motion", headers=headers)
+        assert html_resp.status_code == 200
+        assert "ws.onmessage" in html_resp.text
+        assert "requestAnimationFrame" in html_resp.text
+        assert "motion.input" in html_resp.text
+
+        # 2. Opening WS immediately attaches all 4 hubs to services.event_bus
+        with client.websocket_connect(f"/studio/motion/ws?scene_id=sc_png&token={tok}"):
+            assert id(services.event_bus) in hub._attached_buses
+
+        # 3. POST /studio/motion/de-render with base64 PNG frames
+        frames_b64 = [
+            {
+                "t_s": i * 0.1,
+                "png_b64": base64.b64encode(_render_frame(30.0 + 12.0 * i, 70.0)).decode("ascii"),
+            }
+            for i in range(6)
+        ]
+        r_png = client.post(
+            "/studio/motion/de-render",
+            headers=headers,
+            json={"scene_id": "sc_png", "frames_png_b64": frames_b64, "fps": 10.0, "verify": True},
+        )
+        assert r_png.status_code == 200
+        body_png = r_png.json()
+        assert body_png["ok"] is True and body_png["tracks_count"] == 1
+        assert body_png["verification"]["passed"] is True
+
+        # 4. POST /studio/motion/de-render-av with synchronized PNG frames + WAV + speech
+        wav_b64 = base64.b64encode(_make_tone_wav()).decode("ascii")
+        r_av = client.post(
+            "/studio/motion/de-render-av",
+            headers=headers,
+            json={
+                "scene_id": "sc_av",
+                "frames_png_b64": frames_b64,
+                "wav_b64": wav_b64,
+                "speech_spans": [
+                    {"text": "moving block", "start_s": 0.05, "end_s": 0.35, "confidence": 0.96}
+                ],
+                "fps": 10.0,
+            },
+        )
+        assert r_av.status_code == 200
+        body_av = r_av.json()
+        assert body_av["ok"] is True
+        assert body_av["entity_ids"] and body_av["audio_event_ids"] and body_av["speech_event_ids"]
+        assert body_av["correlations_count"] >= 1
+        assert body_av["motion_patch"]["ops"]
+        assert body_av["audio_patch"]["ops"]
+    finally:
+        hub.clear_all()
+        aud_hub.clear_all()
+        if prev_brain is None:
+            _state.pop("brain", None)
+        else:
+            _state["brain"] = prev_brain
+        if prev_studio_ws is None:
+            _state.pop("studio_workspace", None)
+        else:
+            _state["studio_workspace"] = prev_studio_ws

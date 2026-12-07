@@ -523,6 +523,10 @@ class KernelServices:
             MOTION_CAPABILITIES,
             MotionCapabilityExecutor,
         )
+        from hbllm.hcir.capabilities.multimodal_capabilities import (
+            MULTIMODAL_CAPABILITIES,
+            MultimodalCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.sensory_capabilities import (
             SENSORY_CAPABILITIES,
             SensoryCapabilityExecutor,
@@ -632,6 +636,16 @@ class KernelServices:
                     ),
                 )
                 for c in MOTION_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    MultimodalCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                    ),
+                )
+                for c in MULTIMODAL_CAPABILITIES
             ],
         ]:
             _reg(

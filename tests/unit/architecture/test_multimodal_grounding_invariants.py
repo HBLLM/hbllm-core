@@ -57,8 +57,11 @@ TARGET_DIRS = (
 KNOWLEDGE_BRIDGE = ROOT_DIR / "hbllm" / "hcir" / "grounding" / "knowledge_bridge.py"
 EXTRA_FILES = (
     KNOWLEDGE_BRIDGE,
+    ROOT_DIR / "hbllm" / "hcir" / "grounding" / "audio" / "committer.py",
     ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "motion_capabilities.py",
+    ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "multimodal_capabilities.py",
     ROOT_DIR / "hbllm" / "serving" / "studio" / "motion.py",
+    ROOT_DIR / "hbllm" / "serving" / "studio" / "multimodal.py",
     ROOT_DIR / "hbllm" / "serving" / "studio" / "soundscape.py",
     ROOT_DIR / "hbllm" / "serving" / "studio" / "sensory.py",
 )

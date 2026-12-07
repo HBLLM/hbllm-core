@@ -42,7 +42,12 @@ from hbllm.hcir.grounding.contracts.audio_scene import (
 )
 from hbllm.hcir.kernel.event_bus import KernelEvent, KernelEventBus, KernelEventType
 from hbllm.hcir.workspace import HCIRWorkspaceState
-from hbllm.serving.studio.helpers import get_brain, get_bus, get_tenant_id
+from hbllm.serving.studio.helpers import (
+    ensure_studio_hubs_attached,
+    get_bus,
+    get_tenant_id,
+    resolve_studio_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -442,14 +447,7 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
 
 
 def _resolve_active_workspace() -> HCIRWorkspaceState:
-    brain = get_brain()
-    services = getattr(brain, "hcir_services", None) if brain is not None else None
-    if services is not None:
-        _audio_hub.attach_kernel_event_bus(services.event_bus)
-        ws = getattr(services, "workspace", None)
-        if isinstance(ws, HCIRWorkspaceState):
-            return ws
-    return HCIRWorkspaceState()
+    return resolve_studio_workspace()
 
 
 @router.websocket("/studio/audio/ws")
@@ -518,6 +516,7 @@ async def soundscape_websocket(ws: WebSocket) -> None:
             return
 
     await ws.accept()
+    ensure_studio_hubs_attached()
     _audio_hub.register(tenant_id, scene_id, ws)
 
     try:

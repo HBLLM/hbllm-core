@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from hbllm.hcir.grounding.motion.av_ingestor import (
+    SynchronizedAVDeRenderer,
+    SynchronizedAVDeRenderResult,
+    SynchronizedAVPacket,
+    demux_video_container,
+)
 from hbllm.hcir.grounding.motion.committer import (
     MotionHypothesisCommitter,
     MotionPromotionResult,
@@ -24,6 +30,10 @@ __all__ = [
     "MotionPromotionResult",
     "MotionSynthesisVerificationResult",
     "SymbolicMotionProjector",
+    "SynchronizedAVDeRenderResult",
+    "SynchronizedAVDeRenderer",
+    "SynchronizedAVPacket",
     "VideoMotionToSymbolicDeRenderer",
+    "demux_video_container",
     "evaluate_motion_verification",
 ]

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import math
+import struct
 import time
+import wave
 
 import jwt
 import pytest
@@ -10,6 +14,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from hbllm.hcir.grounding.audio import (
+    AudioEvidenceBlobStore,
+    AudioHypothesisCommitter,
+    AudioToSymbolicDeRenderer,
+    SymbolicAudioProjector,
+)
 from hbllm.hcir.grounding.contracts.audio_scene import (
     AudioEventOrigin,
     AudioInputEvent,
@@ -19,7 +29,15 @@ from hbllm.hcir.grounding.contracts.audio_scene import (
     AudioPlacement,
     SoundNode,
     SoundOp,
+    SpeechSpan,
 )
+from hbllm.hcir.nodes import (
+    AudioObservationNode,
+    EventNode,
+    HypothesisNode,
+    NodeLifecycle,
+)
+from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.serving.auth import JWTAuthMiddleware
 from hbllm.serving.studio.soundscape import get_soundscape_hub
 from hbllm.serving.studio.soundscape import router as soundscape_router
@@ -237,3 +255,91 @@ def test_audio_v2_hub_and_websocket_security_hardening(monkeypatch: pytest.Monke
         hub._max_payload_bytes = orig_max_bytes
         hub._max_messages_per_second = orig_rate
         hub.clear_all()
+
+
+def _make_wav_bytes(freq_hz: float = 520.0, dur_s: float = 0.35, sr: int = 16000) -> bytes:
+    n = int(sr * dur_s)
+    pcm = bytearray()
+    for i in range(n):
+        pcm.extend(struct.pack("<h", int(14000 * math.sin(2.0 * math.pi * freq_hz * (i / sr)))))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+    return buf.getvalue()
+
+
+def test_audio_three_stage_committer_and_idempotent_projector() -> None:
+    """Audio supports hypothesis_only staging, AudioHypothesisCommitter gating, and idempotent revs."""
+    ws = HCIRWorkspaceState()
+    store = AudioEvidenceBlobStore()
+    wav_bytes = _make_wav_bytes()
+
+    de_res = AudioToSymbolicDeRenderer().de_render(
+        wav_bytes,
+        tenant_id="t_aud_3s",
+        scene_id="sc_3s",
+        speech_spans=[SpeechSpan(text="alert tone", start_s=0.05, end_s=0.30, confidence=0.95)],
+        commit_mode="hypothesis_only",
+        evidence_store=store,
+    )
+    assert de_res.event_ids == [] and de_res.speech_event_ids == []
+    assert len(de_res.hypothesis_ids) >= 2
+    assert de_res.evidence_ref.startswith("audio_blob://t_aud_3s/")
+    assert store.get_wav(de_res.evidence_ref, tenant_id="other") is None
+    assert store.get_wav(de_res.evidence_ref, tenant_id="t_aud_3s") == wav_bytes
+
+    ws.commit_operations(de_res.operations, author="test_a3s", tenant_id="t_aud_3s")
+    assert [n for n in ws.graph.all_nodes() if isinstance(n, EventNode)] == []
+    obs_before = ws.graph.get_node(de_res.observation_node_id)
+    assert isinstance(obs_before, AudioObservationNode)
+
+    # Inject one low-confidence hypothesis that must be archived (rejected)
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Provenance, Scope
+
+    low_hyp = HypothesisNode(
+        id="hyp_aud_sc_3s_low_0",
+        scope=Scope(tenant_id="t_aud_3s"),
+        provenance=Provenance(created_by="test", source_node="test"),
+        lifecycle=NodeLifecycle.OBSERVED,
+        statement="Low confidence murmur",
+        confidence=0.25,
+        properties={
+            "scene_id": "sc_3s",
+            "observation_id": de_res.observation_node_id,
+            "audio_hypothesis": {
+                "target_event_id": "snd_sc_3s_low_0",
+                "event_kind": "acoustic_noise",
+                "event_data": {"scene_id": "sc_3s"},
+                "event_timestamp": 0.1,
+                "confidence": 0.25,
+                "is_speech": False,
+                "start_s": 0.1,
+                "end_s": 0.2,
+            },
+        },
+    )
+    ws.commit_operations(
+        [TransactionOperation(op=TransactionOp.UPSERT_NODE, node=low_hyp)],
+        author="test_low",
+        tenant_id="t_aud_3s",
+    )
+
+    promo = AudioHypothesisCommitter().commit_promotions(
+        ws, tenant_id="t_aud_3s", scene_id="sc_3s", min_confidence=0.55
+    )
+    assert promo.promoted_event_ids
+    assert promo.promoted_speech_event_ids
+    assert "hyp_aud_sc_3s_low_0" in promo.rejected_hypothesis_ids
+    rej = ws.graph.get_node("hyp_aud_sc_3s_low_0")
+    assert isinstance(rej, HypothesisNode) and rej.lifecycle == NodeLifecycle.ARCHIVED
+    assert ws.graph.get_node(de_res.observation_node_id) == obs_before
+
+    proj = SymbolicAudioProjector()
+    p1 = proj.project_diff(ws.graph, tenant_id="t_aud_3s", scene_id="sc_3s", full=True)
+    p2 = proj.project_diff(ws.graph, tenant_id="t_aud_3s", scene_id="sc_3s", full=False)
+    assert p1.base_revision == 0 and p1.target_revision == 1 and p1.ops
+    assert p2.ops == () and p2.base_revision == 1 and p2.target_revision == 1

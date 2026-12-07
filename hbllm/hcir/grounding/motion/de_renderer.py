@@ -497,7 +497,10 @@ def _classify_single_segment_py(
     dom_vals = xs if span_x >= span_y else ys
     dom_mean = sum(dom_vals) / float(len(dom_vals))
     centered = [v - dom_mean for v in dom_vals]
-    zero_crossings = sum(1 for i in range(1, len(centered)) if centered[i - 1] * centered[i] < 0.0)
+    nz_centered = [v for v in centered if abs(v) > 1e-6]
+    zero_crossings = sum(
+        1 for a, b in zip(nz_centered, nz_centered[1:], strict=False) if a * b < 0.0
+    )
     span_dom = max(span_x, span_y)
 
     if len(kfs) >= 6 and zero_crossings >= 3 and span_dom >= 3.0 and disp < span_dom * 0.85:
@@ -658,11 +661,25 @@ def _extract_motion_segments_python(
         speed_threshold=speed_threshold,
         accel_threshold=accel_threshold,
     )
-    if seg_global[0].op == MotionOp.OSCILLATE or (
-        math.sqrt(seg_global[0].ax ** 2 + seg_global[0].ay ** 2 + seg_global[0].az ** 2)
-        >= accel_threshold
-    ):
+    if seg_global[0].op == MotionOp.OSCILLATE:
         return [seg_global]
+    if n >= 5:
+        dt_arr = [k.t_s - kfs[0].t_s for k in kfs]
+        xs = [k.x for k in kfs]
+        ys = [k.y for k in kfs]
+        zs = [k.z for k in kfs]
+        _, _, ex_l = _fit_linear_1d_py(dt_arr, xs)
+        _, _, ey_l = _fit_linear_1d_py(dt_arr, ys)
+        _, _, ez_l = _fit_linear_1d_py(dt_arr, zs)
+        lin_rmse = math.sqrt(ex_l * ex_l + ey_l * ey_l + ez_l * ez_l)
+        qx = _fit_quad_1d_py(dt_arr, xs)
+        qy = _fit_quad_1d_py(dt_arr, ys)
+        qz = _fit_quad_1d_py(dt_arr, zs)
+        if qx is not None and qy is not None and qz is not None:
+            quad_rmse = math.sqrt(qx[3] ** 2 + qy[3] ** 2 + qz[3] ** 2)
+            a_mag = math.sqrt(qx[2] ** 2 + qy[2] ** 2 + qz[2] ** 2)
+            if a_mag >= accel_threshold and quad_rmse < lin_rmse * 0.55 and quad_rmse < 2.0:
+                return [seg_global]
 
     speeds = [math.sqrt(k.vx**2 + k.vy**2 + k.vz**2) for k in kfs]
     split_pts = [0]
