@@ -83,4 +83,4 @@ To ensure boundaries are never violated by accidental imports in PRs, automated 
    - Bars hardcoded lexical/color keyword tables in `compiler.py` and `world/`.
    - Verifies strict `SyscallAllowlist(strict=True)` enforcement in `sys_execute`, executable `bytecode_stream` emission on all `SkillNode` producers, serving/driver Pure-HCIR routing, and system-prior preservation during `consolidate_node_budget()`.
 4. **Single Composition Root & Persistence Hygiene (`test_single_composition_root.py`, `test_no_direct_sqlite.py`):**
-   - Confirms runtime entry points compose through `build_cognitive_system()` and raw SQLite connections remain confined to `hbllm.persistence`, `hbllm.hcir.stores`, `hbllm.security`, and `hbllm.network.durable_bus`.
+   - Confirms runtime entry points compose through `build_cognitive_system()` and raw SQLite connections remain confined to `hbllm.persistence`, `hbllm.hcir.stores`, and `hbllm.security`.

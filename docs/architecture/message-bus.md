@@ -5,9 +5,16 @@ description: "Architecture deep-dive into HBLLM's async message bus — topic-ba
 
 # Message Bus Architecture
 
-The network layer provides asynchronous Pub/Sub communication between distributed services and legacy cognitive nodes.
+HBLLM separates internal cognitive kernel coordination from outer serving, edge, perception, and plugin transport across two distinct buses:
 
-## MessageBus
+| Bus | Layer | Substrate | Primary Consumers |
+|---|---|---|---|
+| **`KernelEventBus`** | **Pure-HCIR Core** (`hbllm.hcir.kernel.event_bus`) | In-process synchronous + `asyncio` publish/await notifications (zero polling) | `TransactionManager`, HITL `interventions.py` / `notifications.py`, `feedback.py`, `personalization.py`, bidirectional modality capabilities (`canvas`, `audio`, `sensory`, `motion`), Studio WebSocket hubs |
+| **`MessageBus`** | **Outer Shell** (`hbllm.network.bus` / `redis_bus`) | Async Pub/Sub (`InProcessBus`, `RedisBus`) with topic routing, TTL, DLQ & `CircuitBreaker` | FastAPI `serving/`, `SynapseGateway`, `mcp_server.py`, `hbllm/perception/` nodes, `HCIRBusBridge`, and `plugins/` |
+
+---
+
+## MessageBus (`InProcessBus` / `RedisBus`)
 
 ### InProcessBus
 
@@ -49,37 +56,16 @@ bus = RedisBus(
 await bus.start()
 ```
 
-### UplinkNode (Hierarchical Swarm)
-
-To bridge a local `MessageBus` to a remote Core server (creating an Edge Brain), you can use the `UplinkNode`. This node transparently tunnels `tool_call` and `tool_result` messages over WebSockets.
-
-```python
-from hbllm.network.uplink_node import UplinkNode
-
-# Connect an Edge device (e.g. laptop) to the Home AI
-uplink = UplinkNode(
-    node_id="laptop_edge",
-    upstream_url="wss://home.ai/v1/synapse/ws",
-    tenant_id="tenant-001",
-    user_id="user-001",
-    device_id="laptop",
-    local_tools=["local_file_system", "mcp.vscode"],
-)
-
-# Start the node (it will auto-reconnect if dropped)
-await uplink.start(local_bus)
-```
-
 ## Message
 
 ```python
 from hbllm.network.messages import Message, MessageType, Priority
 
 msg = Message(
-    type=MessageType.QUERY,
-    source_node_id="router-01",
-    topic="query.route",
-    payload={"text": "Hello"},
+    type=MessageType.EVENT,
+    source_node_id="perception-01",
+    topic="perception.temperature",
+    payload={"value": 92.5},
     priority=Priority.HIGH,
     ttl_seconds=30.0,
     correlation_id="req-001",
@@ -115,8 +101,8 @@ msg = Message(
 | `EVENT` | Fire-and-forget notification |
 | `ROUTE_REQUEST` | Intent routing request |
 | `ROUTE_DECISION` | Routing decision result |
-| `TASK_DECOMPOSE` | GoT task breakdown |
-| `TASK_ASSIGNMENT` | Delegating high-level instructions |
+| `TASK_DECOMPOSE` | Sub-task decomposition |
+| `TASK_ASSIGNMENT` | Delegating edge / node instructions |
 | `TASK_RESULT` | Task execution result |
 | `TASK_AGGREGATE` | Aggregated task results |
 | `COMMAND` | Direct control command |
@@ -129,9 +115,9 @@ msg = Message(
 | `NODE_REGISTERED` | Node registration notification |
 | `NODE_DEREGISTERED` | Node deregistration notification |
 | `FEEDBACK` | User feedback on responses |
-| `LEARNING_UPDATE` | Weight update notification |
-| `SPAWN_REQUEST` | Create new domain module |
-| `SPAWN_COMPLETE` | Module creation complete |
+| `LEARNING_UPDATE` | Experience / skill update notification |
+| `SPAWN_REQUEST` | Plugin / adapter worker spawn request |
+| `SPAWN_COMPLETE` | Worker spawn complete |
 | `SYSTEM_IMPROVE` | Self-improvement trigger |
 | `SALIENCE_SCORE` | Experience salience score |
 
@@ -163,11 +149,10 @@ error = original_msg.create_error(error="Division by zero", code="MATH_ERROR")
 Topics follow a hierarchical dot-notation:
 
 ```
-query.route          — Intent routing
-planning.create      — GoT DAG generation
-memory.episodic.*    — All episodic memory ops
-perception.*         — All perception events
-*                    — Global wildcard (monitoring)
+perception.*           — Perception adapter streams (audio, vision, sensory)
+edge.task_assignment   — Outbound Synaptic edge instructions
+studio.*               — Studio UI and multimodal stream events
+*                      — Global wildcard (monitoring)
 ```
 
 ## CircuitBreaker

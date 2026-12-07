@@ -31,6 +31,7 @@ from hbllm.hcir.types import Provenance, Scope, SecurityLevel
 _SEED_DIR: Path = Path(__file__).resolve().parent
 DEFAULT_CORE_PRIORS_HCIR_PATH: Path = _SEED_DIR / "core_priors.hcir"
 DEFAULT_CORE_PRIORS_YAML_PATH: Path = _SEED_DIR / "core_priors.hcir.yaml"
+DEFAULT_PHONETIC_PRIORS_YAML_PATH: Path = _SEED_DIR / "phonetic_priors.yaml"
 DEFAULT_CORE_PRIORS_PATH: Path = (
     DEFAULT_CORE_PRIORS_HCIR_PATH
     if DEFAULT_CORE_PRIORS_HCIR_PATH.exists()
@@ -452,4 +453,27 @@ def hydrate_skills_seed(
     ops = [_upsert(sk) for sk in load_skills_seed(path)]
     return _commit_seed_ops(
         target, ops, author="skills_seed_loader", grant=grant, tenant_id=tenant_id
+    )
+
+
+def load_phonetic_priors_seed(
+    target: Any,
+    *,
+    tenant_id: str = "default",
+    grant: Any = None,
+    path: Path | None = None,
+) -> int:
+    """Hydrate Layer-1 universal articulatory-phonetic priors into HCIR transactionally."""
+    seed_path = Path(path) if path is not None else DEFAULT_PHONETIC_PRIORS_YAML_PATH
+    raw = yaml.safe_load(seed_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Invalid phonetic priors YAML in {seed_path}")
+    ops = build_core_prior_operations(
+        raw,
+        tenant_id=tenant_id,
+        created_by="phonetic_priors_seed",
+        seed_tag="phonetic_prior",
+    )
+    return _commit_seed_ops(
+        target, ops, author="phonetic_priors_seed", grant=grant, tenant_id=tenant_id
     )

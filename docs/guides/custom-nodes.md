@@ -5,10 +5,10 @@ description: "Step-by-step guide to creating custom cognitive nodes for HBLLM's 
 
 # Writing Custom Nodes
 
-!!! info "Use the Plugin SDK for Extensions"
-    While this guide focuses on the low-level `Node` architecture, most developers should use the [Plugin SDK](plugins.md) to build extensions. It provides declarative decorators, CLI scaffolding, and auto-discovery.
+!!! info "Core Cognition Uses `KernelEventBus` — Not `MessageBus` Nodes"
+    Pure-HCIR core modules communicate via `TransactionOperation` commits and `KernelEventBus` (`hbllm.hcir.kernel.event_bus`). Subclass `hbllm.network.node.Node` (or use the [Plugin SDK](plugins.md)) for outer **perception adapters**, **edge bridges**, and **external plugins** connected to `MessageBus`.
 
-HBLLM's architecture is designed for extensibility. Any new capability — sensors, APIs, reasoning engines — is added as a **Node**.
+Any outer capability — sensors, device adapters, external APIs — can be added as a **Node**.
 
 ## Node Anatomy
 
@@ -58,16 +58,16 @@ class WeatherNode(Node):
 
 | Constant | Value | Examples |
 |---|---|---|
-| `NodeType.ROUTER` | `router` | RouterNode |
-| `NodeType.CORE` | `core` | Critic, Decision, Workspace |
-| `NodeType.DOMAIN_MODULE` | `domain_module` | Specialized domain modules |
-| `NodeType.MEMORY` | `memory` | MemoryNode |
-| `NodeType.PLANNER` | `planner` | PlannerNode |
-| `NodeType.LEARNER` | `learner` | LearnerNode |
-| `NodeType.DETECTOR` | `detector` | CuriosityNode, Sensors |
-| `NodeType.SPAWNER` | `spawner` | SpawnerNode |
-| `NodeType.META` | `meta` | MetaReasoningNode, ExperienceNode |
-| `NodeType.PERCEPTION` | `perception` | VisionNode, AudioInputNode |
+| `NodeType.ROUTER` | `router` | Routing adapters |
+| `NodeType.CORE` | `core` | Outer serving / bridge coordinator nodes |
+| `NodeType.DOMAIN_MODULE` | `domain_module` | Specialized plugin domain adapters |
+| `NodeType.MEMORY` | `memory` | External memory / plugin bridges |
+| `NodeType.PLANNER` | `planner` | External planning adapters |
+| `NodeType.LEARNER` | `learner` | Role / curriculum training adapters |
+| `NodeType.DETECTOR` | `detector` | Telemetry / threshold sensors |
+| `NodeType.SPAWNER` | `spawner` | Dynamic worker launchers |
+| `NodeType.META` | `meta` | Telemetry & diagnostic collectors |
+| `NodeType.PERCEPTION` | `perception` | `VisionNode`, `AudioInputNode`, `AudioOutputNode`, `SpeakerIDNode`, `LocationAdapterNode` |
 
 ## Registering Your Node
 

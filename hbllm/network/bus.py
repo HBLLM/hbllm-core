@@ -2,7 +2,7 @@
 MessageBus — the communication backbone of HBLLM.
 
 Defines the MessageBus protocol and provides InProcessBus as the default
-implementation. In Phase 3+, swap to GrpcBus or NatsBus with zero changes
+implementation. In distributed deployments, swap to RedisBus with zero changes
 to node code.
 """
 
@@ -51,8 +51,8 @@ class MessageBus(Protocol):
     """
     Protocol defining the MessageBus interface.
 
-    All node communication goes through this interface.
-    Implementations can be in-process (async queues), gRPC, NATS, etc.
+    All outer serving, edge, perception, and plugin communication uses this
+    interface (``InProcessBus``, ``RedisBus``).
     """
 
     async def publish(self, topic: str, message: Message) -> None:
@@ -97,7 +97,7 @@ class InProcessBus:
     In-process MessageBus using asyncio.
 
     All messages are delivered via async queues within a single process.
-    This is the default for Phase 1-2. In Phase 3+, swap to GrpcBus/NatsBus.
+    For multi-server deployments, swap to ``RedisBus``.
     """
 
     def __init__(self, queue_size: int = 1000, max_concurrent_handlers: int = 1000) -> None:

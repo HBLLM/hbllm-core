@@ -1243,6 +1243,349 @@ class LearnedPerceptualFeatureExtractor:
         return updated
 
 
+class StructuredOCRFeatureExtractor:
+    """Extracts spatially grounded ``PerceptualFeatureVector``s from OCR regions."""
+
+    @property
+    def extractor_name(self) -> str:
+        return "structured_ocr"
+
+    def can_extract(self, envelope: ObservationEnvelope) -> bool:
+        return envelope.source_modality == ModalitySource.VISION and isinstance(
+            envelope.metadata.get("ocr_regions"), (list, tuple)
+        )
+
+    def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
+        raw_regions = envelope.metadata.get("ocr_regions") or ()
+        features: list[PerceptualFeatureVector] = []
+        for idx, raw in enumerate(raw_regions):
+            if hasattr(raw, "to_dict"):
+                region = raw.to_dict()
+            elif isinstance(raw, dict):
+                region = raw
+            else:
+                continue
+            text = str(region.get("text", "")).strip()
+            if not text:
+                continue
+            raw_bbox = region.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+            bbox = (
+                float(raw_bbox[0]),
+                float(raw_bbox[1]),
+                float(raw_bbox[2]),
+                float(raw_bbox[3]),
+            )
+            conf = float(region.get("confidence", 1.0))
+            lang = str(region.get("lang", "en"))
+            polygon = region.get("polygon") or []
+            emb = _encode_text_ngrams(text)
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_ocr_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=emb,
+                    spatial_extent=bbox,
+                    semantic_labels={"text": conf},
+                    feature_metadata={
+                        "type": "ocr_region",
+                        "text": text,
+                        "lang": lang,
+                        "polygon": polygon,
+                        "confidence": conf,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+        return features
+
+
+class StructuredAudioFeatureExtractor:
+    """Extracts ``PerceptualFeatureVector``s from acoustic primitives and speech spans."""
+
+    @property
+    def extractor_name(self) -> str:
+        return "structured_audio"
+
+    def can_extract(self, envelope: ObservationEnvelope) -> bool:
+        return envelope.source_modality == ModalitySource.AUDIO and (
+            isinstance(envelope.metadata.get("audio_primitives"), (list, tuple))
+            or isinstance(envelope.metadata.get("speech_spans"), (list, tuple))
+        )
+
+    def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
+        features: list[PerceptualFeatureVector] = []
+        raw_prims = envelope.metadata.get("audio_primitives") or ()
+        for idx, raw in enumerate(raw_prims):
+            if hasattr(raw, "to_dict"):
+                prim = raw.to_dict()
+            elif isinstance(raw, dict):
+                prim = raw
+            else:
+                continue
+            kind = str(prim.get("kind", "tone"))
+            start_s = float(prim.get("start_s", 0.0))
+            dur_s = float(prim.get("duration_s", 0.0))
+            f0 = float(prim.get("f0_hz", 0.0))
+            f1 = float(prim.get("f1_hz", f0))
+            centroid = float(prim.get("spectral_centroid_hz", f0))
+            bw = float(prim.get("bandwidth_hz", 0.0))
+            flatness = float(prim.get("spectral_flatness", 0.0))
+            zcr = float(prim.get("zcr", 0.0))
+            gain = float(prim.get("gain", 0.5))
+            conf = float(prim.get("confidence", 0.9))
+
+            raw_vec = [
+                min(1.0, max(0.0, f0 / 4000.0)),
+                min(1.0, max(0.0, f1 / 4000.0)),
+                min(1.0, max(0.0, centroid / 8000.0)),
+                min(1.0, max(0.0, bw / 4000.0)),
+                min(1.0, max(0.0, flatness)),
+                min(1.0, max(0.0, zcr)),
+                min(1.0, max(0.0, gain)),
+                min(1.0, max(0.0, dur_s / 5.0)),
+            ]
+            norm = math.sqrt(sum(v * v for v in raw_vec)) or 1.0
+            emb = tuple(v / norm for v in raw_vec)
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_aud_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=emb,
+                    spatial_extent=(start_s, dur_s, f0, centroid),
+                    semantic_labels={kind: conf},
+                    feature_metadata={
+                        "type": "audio_primitive",
+                        "kind": kind,
+                        "start_s": start_s,
+                        "duration_s": dur_s,
+                        "f0_hz": f0,
+                        "f1_hz": f1,
+                        "spectral_centroid_hz": centroid,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        raw_spans = envelope.metadata.get("speech_spans") or ()
+        for idx, raw in enumerate(raw_spans):
+            if hasattr(raw, "to_dict"):
+                sp = raw.to_dict()
+            elif isinstance(raw, dict):
+                sp = raw
+            else:
+                continue
+            text = str(sp.get("text", "")).strip()
+            if not text:
+                continue
+            start_s = float(sp.get("start_s", 0.0))
+            end_s = float(sp.get("end_s", start_s))
+            conf = float(sp.get("confidence", 1.0))
+            lang = str(sp.get("lang", "en"))
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_sp_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=_encode_text_ngrams(text),
+                    spatial_extent=(start_s, max(0.0, end_s - start_s), 0.0, 0.0),
+                    semantic_labels={"speech": conf},
+                    feature_metadata={
+                        "type": "speech_span",
+                        "text": text,
+                        "start_s": start_s,
+                        "end_s": end_s,
+                        "lang": lang,
+                        "speaker_id": str(sp.get("speaker_id", "")),
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+        return features
+
+
+class StructuredSensoryFeatureExtractor:
+    """Extracts ``PerceptualFeatureVector``s from universal 1D, 2D, 3D, and discrete sensory data."""
+
+    _SUPPORTED_MODALITIES: frozenset[ModalitySource] = frozenset(
+        {
+            ModalitySource.ENVIRONMENTAL_SENSOR,
+            ModalitySource.TACTILE,
+            ModalitySource.THERMAL,
+            ModalitySource.OLFACTORY,
+            ModalitySource.GUSTATORY,
+            ModalitySource.BIOMETRIC,
+            ModalitySource.CHEMICAL,
+            ModalitySource.ELECTRICAL,
+            ModalitySource.DEPTH,
+            ModalitySource.IMU,
+            ModalitySource.LIDAR,
+            ModalitySource.DISCRETE,
+            ModalitySource.PROPRIOCEPTIVE,
+            ModalitySource.KINESTHETIC,
+        }
+    )
+
+    @property
+    def extractor_name(self) -> str:
+        return "structured_sensory"
+
+    def can_extract(self, envelope: ObservationEnvelope) -> bool:
+        return envelope.source_modality in self._SUPPORTED_MODALITIES and (
+            isinstance(envelope.metadata.get("sensory_primitives"), (list, tuple))
+            or isinstance(envelope.metadata.get("field_primitives"), (list, tuple))
+            or isinstance(envelope.metadata.get("point_clusters"), (list, tuple))
+            or isinstance(envelope.metadata.get("discrete_events"), (list, tuple))
+        )
+
+    def extract(self, envelope: ObservationEnvelope) -> list[PerceptualFeatureVector]:
+        features: list[PerceptualFeatureVector] = []
+
+        for idx, raw in enumerate(envelope.metadata.get("sensory_primitives") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            kind = str(p.get("kind", "constant"))
+            start_s = float(p.get("start_s", 0.0))
+            dur_s = float(p.get("duration_s", 0.0))
+            mean_v = float(p.get("mean", 0.0))
+            std_v = float(p.get("std_dev", 0.0))
+            freq = float(p.get("freq_hz", 0.0))
+            slope = float(p.get("slope", 0.0))
+            conf = float(p.get("confidence", 0.9))
+            vec = [
+                math.tanh(mean_v / 100.0),
+                min(1.0, std_v / 50.0),
+                min(1.0, freq / 200.0),
+                math.tanh(slope / 50.0),
+                min(1.0, dur_s / 10.0),
+            ]
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_sig_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=tuple(v / norm for v in vec),
+                    spatial_extent=(start_s, dur_s, mean_v, std_v),
+                    semantic_labels={kind: conf},
+                    feature_metadata={
+                        "type": "sensory_signal",
+                        "kind": kind,
+                        "channel": str(p.get("channel", "default")),
+                        "mean": mean_v,
+                        "freq_hz": freq,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        for idx, raw in enumerate(envelope.metadata.get("field_primitives") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            kind = str(p.get("kind", "contact_patch"))
+            cx = float(p.get("cx", 0.0))
+            cy = float(p.get("cy", 0.0))
+            w = float(p.get("w", 1.0))
+            h = float(p.get("h", 1.0))
+            peak = float(p.get("peak_value", 0.0))
+            conf = float(p.get("confidence", 0.9))
+            vec = [
+                math.tanh(cx / 32.0),
+                math.tanh(cy / 32.0),
+                min(1.0, (w * h) / 256.0),
+                math.tanh(peak / 100.0),
+            ]
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_fld_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=tuple(v / norm for v in vec),
+                    spatial_extent=(cx, cy, w, h),
+                    semantic_labels={kind: conf},
+                    feature_metadata={
+                        "type": "sensory_field",
+                        "kind": kind,
+                        "peak_value": peak,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        for idx, raw in enumerate(envelope.metadata.get("point_clusters") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            cx = float(p.get("cx", 0.0))
+            cy = float(p.get("cy", 0.0))
+            cz = float(p.get("cz", 0.0))
+            cnt = int(p.get("count", 1))
+            conf = float(p.get("confidence", 0.9))
+            vec = [
+                math.tanh(cx / 20.0),
+                math.tanh(cy / 20.0),
+                math.tanh(cz / 20.0),
+                min(1.0, cnt / 100.0),
+            ]
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_pts_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=tuple(v / norm for v in vec),
+                    spatial_extent=(cx, cy, cz, float(cnt)),
+                    semantic_labels={"point_cluster": conf},
+                    feature_metadata={"type": "point_cluster", "count": cnt},
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        for idx, raw in enumerate(envelope.metadata.get("discrete_events") or ()):
+            p = raw.to_dict() if hasattr(raw, "to_dict") else raw
+            if not isinstance(p, dict):
+                continue
+            state_val = str(p.get("state_value", ""))
+            ch = str(p.get("channel_id", "switch"))
+            conf = float(p.get("confidence", 1.0))
+            features.append(
+                PerceptualFeatureVector(
+                    feature_id=_gen_id(f"feat_disc_{idx}"),
+                    observation_id=envelope.observation_id,
+                    modality=envelope.source_modality,
+                    channel_id=envelope.source_channel_id,
+                    embedding=_encode_text_ngrams(f"{ch}:{state_val}"),
+                    spatial_extent=(float(p.get("timestamp_s", 0.0)), 0.0, 0.0, 0.0),
+                    semantic_labels={"discrete_state": conf},
+                    feature_metadata={
+                        "type": "discrete_state",
+                        "channel_id": ch,
+                        "state_value": state_val,
+                    },
+                    provenance_hash=envelope.payload_hash,
+                    timestamp=envelope.wall_timestamp,
+                )
+            )
+
+        return features
+
+
 class FeatureExtractorRegistry:
     """Runtime registry of modality-specific feature extractors.
 
@@ -1289,5 +1632,8 @@ class FeatureExtractorRegistry:
                 spatial_ext,
                 KinematicFeatureExtractor(),
                 SemanticTextFeatureExtractor(),
+                StructuredOCRFeatureExtractor(),
+                StructuredAudioFeatureExtractor(),
+                StructuredSensoryFeatureExtractor(),
             ]
         )

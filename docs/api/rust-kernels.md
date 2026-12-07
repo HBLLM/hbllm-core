@@ -146,7 +146,11 @@ Fast recurring n-gram and association graph clustering from raw episodic convers
 
 ## 7. Perception RS (`hbllm_perception_rs`)
 
-Fast Fourier Transform (FFT), Mel-filterbank extraction, and voice audio framing.
+Pure-Rust, zero-`unsafe`, GIL-free Layer-0 multimodal perception, speech, and synthesis kernels (`rust/perception/src/`), exposed both via PyO3 (`hbllm_perception_rs`) and a Python-free C/UniFFI-ready facade (`hbllm_perception_rs::ffi::NativePerceptionCore`):
+
+- **Vision & Natural Patch-SNN ALUs (`primitives.rs`, `visual_features.rs`):** Shape primitive extraction & RGBA residuals (`extract_visual_primitives`, `compute_image_residual`), natural textured region proposals (`extract_natural_visual_regions`), 64-D L2-normalized appearance descriptors (`extract_visual_descriptor`), and multi-scale rotation-, scale-, and occlusion-invariant patch + LIF-SNN descriptors (`extract_multiscale_patch_descriptors`, `match_multiscale_patch_bags`).
+- **Audio, Cochlear Speech & Formant Synthesis (`audio_primitives.rs`, `speech_features.rs`, `speech_synth.rs`, `streaming_vad.rs`):** STFT spectral primitive pursuit & residual alignment (`extract_audio_primitives`, `synthesize_audio_primitives`, `compute_audio_residual`, `compute_segmented_audio_residuals`, `compute_audio_temporal_alignment`), noise-suppressing 10 ms CMVN MFCC+Δ + articulatory framing (`extract_speech_frames`), Sakoe-Chiba DTW & subsequence DTW (`dtw_speech_distance`, `subsequence_dtw_best_match`), 3-formant/glottal articulatory speech synthesis supporting `en`/`si`/`ta` (`synthesize_articulatory_speech`, `synthesize_text_speech`), and incremental `StreamingSpeechVad`.
+- **Sensory & Motion/Video ALUs (`sensory_primitives.rs`, `motion_primitives.rs`):** 1D waveform regime extraction/synthesis (`RAMP`, `STEP`, `OSCILLATION`, `IMPULSE`, `NOISY_BAND`, `CONSTANT`), 2D spatial field & 3D point-cluster extraction/residuals (`extract_sensory_signals`, `extract_sensory_field`, `extract_point_clusters`), and piecewise kinematic trajectory segmentation/synthesis (`extract_motion_segments`, `synthesize_motion_track`, `compute_trajectory_residual`).
 
 ---
 

@@ -1,8 +1,9 @@
 site_name: HBLLM Core — Pure-HCIR Cognitive OS
 site_description: >-
   An event-sourced, 100% LLM-free neuro-symbolic Cognitive OS with a 5-stage cortical
-  world model, TransitionKnowledgeBase, symbol grounding, multilingual language runtime,
-  16 composable reasoning operators, out-of-core 1M+ I/O & compilation, and 13 native Rust crates.
+  world model, TransitionKnowledgeBase, 4-modality symbol grounding & native speech,
+  multilingual language runtime, 16 composable reasoning operators, out-of-core 1M+ I/O,
+  and 10 native Rust crates.
 site_author: HBLLM Team
 site_url: https://hbllm.github.io/hbllm-core/
 repo_url: https://github.com/hbllm/hbllm-core
@@ -139,6 +140,7 @@ nav:
       - Remaining Work & Roadmap: architecture/remaining-work.md
       - Cortical World Model: architecture/cortical-world-model.md
       - Symbol Grounding (SGE): architecture/grounding.md
+      - Open-World Multimodal & FFI: architecture/multimodal-openworld-api.md
       - Language & Reading: architecture/language-and-reading.md
       - Capabilities & Curiosity: architecture/capabilities-and-curiosity.md
       - Cognitive Execution Runtime: architecture/cognitive-execution-runtime.md

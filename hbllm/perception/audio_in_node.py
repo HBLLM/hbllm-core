@@ -421,6 +421,71 @@ class AudioInputNode(Node):
             except (ImportError, RuntimeError):
                 return await self._transcribe_file_whisper(file_path)
 
+    async def _transcribe_file_spans(self, file_path: str) -> list[dict[str, Any]]:
+        """Transcribe an audio file into timestamped speech spans ``{text, start_s, end_s, confidence, lang}``."""
+        if self._whisper_model is not None or self.config.asr_backend == ASRBackend.WHISPER:
+
+            def _whisper_segments() -> list[dict[str, Any]]:
+                self._load_whisper()
+                if self._whisper_model is None:
+                    raise RuntimeError("Whisper model not loaded")
+                result = self._whisper_model.transcribe(file_path, fp16=False)
+                lang = str(result.get("language") or "en")
+                spans: list[dict[str, Any]] = []
+                for seg in result.get("segments") or ():
+                    txt = str(seg.get("text", "")).strip()
+                    if not txt:
+                        continue
+                    avg_lp = float(seg.get("avg_logprob", -0.25))
+                    conf = max(0.05, min(1.0, float(pow(2.718281828, avg_lp))))
+                    spans.append(
+                        {
+                            "text": txt,
+                            "start_s": float(seg.get("start", 0.0)),
+                            "end_s": float(seg.get("end", 0.0)),
+                            "confidence": conf,
+                            "lang": lang,
+                            "speaker_id": "",
+                        }
+                    )
+                if not spans and str(result.get("text", "")).strip():
+                    spans.append(
+                        {
+                            "text": str(result["text"]).strip(),
+                            "start_s": 0.0,
+                            "end_s": 0.0,
+                            "confidence": 0.9,
+                            "lang": lang,
+                            "speaker_id": "",
+                        }
+                    )
+                return spans
+
+            return await asyncio.to_thread(_whisper_segments)
+
+        transcript = await self._transcribe_file(file_path)
+        if not transcript.strip():
+            return []
+        dur_s = 0.0
+        try:
+            import wave
+
+            with wave.open(file_path, "rb") as wf:
+                sr = max(1, int(wf.getframerate()))
+                dur_s = float(wf.getnframes()) / float(sr)
+        except Exception:
+            dur_s = 0.0
+        return [
+            {
+                "text": transcript.strip(),
+                "start_s": 0.0,
+                "end_s": dur_s,
+                "confidence": 0.9,
+                "lang": "en",
+                "speaker_id": "",
+            }
+        ]
+
     async def _transcribe_pcm(self, pcm_bytes: bytes, sample_rate: int = 16000) -> str:
         """Transcribe raw PCM audio bytes (16-bit, mono). Moonshine primary."""
         if self._speech_provider is not None:

@@ -94,6 +94,22 @@ class KernelEventType(StrEnum):
     FEEDBACK_RECEIVED = "feedback.received"
     FEEDBACK_ASSIMILATED = "feedback.assimilated"
 
+    # Real-time bidirectional graphics canvas
+    CANVAS_PATCH_EMITTED = "canvas.patch_emitted"
+    CANVAS_INPUT_RECEIVED = "canvas.input_received"
+
+    # Real-time bidirectional audio & soundscape
+    AUDIO_PATCH_EMITTED = "audio.patch_emitted"
+    AUDIO_INPUT_RECEIVED = "audio.input_received"
+
+    # Real-time bidirectional universal sensory telemetry
+    SENSORY_PATCH_EMITTED = "sensory.patch_emitted"
+    SENSORY_INPUT_RECEIVED = "sensory.input_received"
+
+    # Real-time bidirectional motion & trajectory streams
+    MOTION_PATCH_EMITTED = "motion.patch_emitted"
+    MOTION_INPUT_RECEIVED = "motion.input_received"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Kernel Event

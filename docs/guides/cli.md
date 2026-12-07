@@ -20,7 +20,7 @@ hbllm [command] [options]
 | [`hbllm kernel`](#hbllm-kernel) | `boot`, `status`, and `replay` for the HCIR Cognitive OS kernel |
 | [`hbllm hcir`](#hbllm-hcir) | `inspect`, `print`, `validate`, and `roundtrip` canonical `.hcir` artifacts |
 | [`hbllm mind`](#hbllm-mind) | `run` active inference loop or `step` a single JSON observation |
-| [`hbllm bench`](#hbllm-bench) | Run `dev`, `heldout`, `local-suite`, `sge`, `ablation`, and `profile` suites |
+| [`hbllm bench`](#hbllm-bench) | Run `dev`, `heldout`, `local-suite`, `sge`, `ablation`, `profile`, `multimodal`, `realworld`, `openworld`, and `stress-r3` suites |
 | [`hbllm plugin`](#hbllm-plugin) | `list` discovered plugins or scaffold a `new` plugin |
 | [`hbllm diagnostics`](#hbllm-diagnostics) | System runtime health, `uvloop`, SQLite, and 10 Rust crates check |
 | [`hbllm info`](#hbllm-info) | Print the 10 architectural invariants and 5-stage cortical loop |
@@ -96,8 +96,15 @@ hbllm bench local-suite --game ls20 --seed 0
 hbllm bench sge
 hbllm bench ablation
 
+# Run multimodal V2/A2/S2/M2, Real-World R1, Open-World R2, and Generalization Stress R3 suites
+hbllm bench multimodal --suite all
+hbllm bench realworld
+hbllm bench openworld
+hbllm bench openworld --external-dir /path/to/assets --json
+hbllm bench stress-r3 --json
+
 # Profile hot paths and 32x32 5-stage CorticalPipeline step latency (p95 <= 45ms gate)
-hbllm bench profile
+hbllm bench profile --strict
 ```
 
 ### `hbllm diagnostics`

@@ -276,9 +276,18 @@ class TestSemanticTextFeatureExtractor:
 
 
 class TestFeatureExtractorRegistry:
-    def test_default_registry_has_three_extractors(self) -> None:
+    def test_default_registry_has_six_extractors(self) -> None:
         reg = FeatureExtractorRegistry.default()
-        assert len(reg._extractors) == 3
+        assert len(reg._extractors) == 6
+        names = {type(ext).__name__ for ext in reg._extractors}
+        assert names == {
+            "SpatialGridFeatureExtractor",
+            "KinematicFeatureExtractor",
+            "SemanticTextFeatureExtractor",
+            "StructuredOCRFeatureExtractor",
+            "StructuredAudioFeatureExtractor",
+            "StructuredSensoryFeatureExtractor",
+        }
 
     def test_extract_all_dispatches_correctly(self) -> None:
         reg = FeatureExtractorRegistry.default()

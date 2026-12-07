@@ -507,9 +507,29 @@ class KernelServices:
             AGENT_CAPABILITIES,
             AgentCapabilityExecutor,
         )
+        from hbllm.hcir.capabilities.audio_capabilities import (
+            AUDIO_CAPABILITIES,
+            AudioCapabilityExecutor,
+        )
+        from hbllm.hcir.capabilities.canvas_capabilities import (
+            CANVAS_CAPABILITIES,
+            CanvasCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.math_capabilities import (
             MATH_CAPABILITIES,
             MathCapabilityExecutor,
+        )
+        from hbllm.hcir.capabilities.motion_capabilities import (
+            MOTION_CAPABILITIES,
+            MotionCapabilityExecutor,
+        )
+        from hbllm.hcir.capabilities.multimodal_capabilities import (
+            MULTIMODAL_CAPABILITIES,
+            MultimodalCapabilityExecutor,
+        )
+        from hbllm.hcir.capabilities.sensory_capabilities import (
+            SENSORY_CAPABILITIES,
+            SensoryCapabilityExecutor,
         )
         from hbllm.hcir.capabilities.web_capabilities import WEB_CAPABILITIES, WebCapabilityExecutor
         from hbllm.network.multi_agent.coordinator import MultiAgentCoordinator
@@ -546,6 +566,16 @@ class KernelServices:
                 tags=["safe", "internal", "multi_agent"],
             )
 
+        shared_canvas_projector: Any | None = None
+        from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
+        from hbllm.hcir.grounding.motion.projector import SymbolicMotionProjector
+        from hbllm.hcir.grounding.scene.projector import SymbolicSceneProjector
+        from hbllm.hcir.grounding.sensory.projector import SymbolicSensoryProjector
+
+        shared_canvas_projector = SymbolicSceneProjector()
+        shared_audio_projector = SymbolicAudioProjector()
+        shared_sensory_projector = SymbolicSensoryProjector()
+        shared_motion_projector = SymbolicMotionProjector()
         for sys_cap, sys_exec in [
             *[
                 (
@@ -559,6 +589,64 @@ class KernelServices:
                 for c in MATH_CAPABILITIES
             ],
             *[(c, DefaultMotorExecutor(default_capability=c)) for c in MOTOR_CAPABILITIES],
+            *[
+                (
+                    c,
+                    CanvasCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_canvas_projector,
+                    ),
+                )
+                for c in CANVAS_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    AudioCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_audio_projector,
+                    ),
+                )
+                for c in AUDIO_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    SensoryCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_sensory_projector,
+                    ),
+                )
+                for c in SENSORY_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    MotionCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_motion_projector,
+                    ),
+                )
+                for c in MOTION_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    MultimodalCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                    ),
+                )
+                for c in MULTIMODAL_CAPABILITIES
+            ],
         ]:
             _reg(
                 sys_cap,

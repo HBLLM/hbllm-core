@@ -197,7 +197,48 @@ def test_all_other_native_crates_abi() -> None:
         ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
         hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
-        hbllm_perception_rs: ("VisionEngine", "ChangeDetector"),
+        hbllm_perception_rs: (
+            "VisionEngine",
+            "ChangeDetector",
+            "ExtractedPrimitive",
+            "ExtractedVisualRegion",
+            "extract_visual_primitives",
+            "extract_visual_descriptor",
+            "extract_natural_visual_regions",
+            "VisualPatchDescriptor",
+            "extract_multiscale_patch_descriptors",
+            "match_multiscale_patch_bags",
+            "compute_image_residual",
+            "ExtractedAudioPrimitive",
+            "extract_audio_primitives",
+            "synthesize_audio_primitives",
+            "compute_audio_residual",
+            "compute_segmented_audio_residuals",
+            "compute_audio_temporal_alignment",
+            "extract_audio_window_signature",
+            "extract_residual_audio_primitives",
+            "SpeechFrame",
+            "StreamingSpeechVad",
+            "extract_speech_frames",
+            "dtw_speech_distance",
+            "subsequence_dtw_best_match",
+            "synthesize_articulatory_speech",
+            "synthesize_text_speech",
+            "ExtractedSignalPrimitive",
+            "ExtractedFieldPrimitive",
+            "ExtractedPointCluster",
+            "extract_sensory_signals",
+            "synthesize_sensory_signals",
+            "compute_signal_residual",
+            "extract_sensory_field",
+            "synthesize_sensory_field",
+            "compute_field_residual",
+            "extract_point_clusters",
+            "ExtractedMotionSegment",
+            "extract_motion_segments",
+            "synthesize_motion_track",
+            "compute_trajectory_residual",
+        ),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
     }
@@ -209,3 +250,57 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_data_tools_rs.Deduplicator(num_perm=64, num_bands=0, threshold=0.5, shingle_size=3)
     with pytest.raises(ValueError):
         hbllm_data_tools_rs.Deduplicator(num_perm=65, num_bands=8, threshold=0.5, shingle_size=3)
+
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_visual_primitives(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_visual_descriptor(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_natural_visual_regions(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_multiscale_patch_descriptors(b"not_an_image")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.match_multiscale_patch_bags([], [[1.0]])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_image_residual(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_audio_primitives(b"not_a_wav")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_audio_residual(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_segmented_audio_residuals(b"bad", b"bad", [(0.0, 0.1)])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_audio_temporal_alignment(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_audio_window_signature(b"bad", 0.0, 0.1)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_residual_audio_primitives(b"bad", b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_speech_frames(b"bad")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.dtw_speech_distance([], [[1.0]])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.subsequence_dtw_best_match([], [[1.0]])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.synthesize_articulatory_speech([])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.synthesize_text_speech("")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.StreamingSpeechVad(sample_rate=100)
+    vad = hbllm_perception_rs.StreamingSpeechVad()
+    with pytest.raises(ValueError):
+        vad.push_pcm_bytes(b"123")
+    assert vad.push_pcm_bytes(b"") == []
+    assert vad.flush() is None
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_sensory_signals([], 100.0)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_sensory_field([1.0], 2, 2)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_point_clusters([], 0.0)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_motion_segments([], [], [])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.synthesize_motion_track([], [0.0])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_trajectory_residual([], [])

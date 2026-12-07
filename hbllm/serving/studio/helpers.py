@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.serving.state import _get_node_map, _state
 
 
@@ -77,3 +78,44 @@ def get_user_id(request: Any) -> str:
     if user_id and isinstance(user_id, str):
         return user_id
     return get_tenant_id(request)
+
+
+def ensure_studio_hubs_attached(event_bus: Any | None = None) -> bool:
+    """Attach all 4 Studio WS hubs (canvas, audio, sensory, motion) to the active KernelEventBus."""
+    bus = event_bus
+    if bus is None:
+        brain = get_brain()
+        services = getattr(brain, "hcir_services", None) if brain is not None else None
+        bus = getattr(services, "event_bus", None) if services is not None else None
+    if bus is None:
+        return False
+
+    from hbllm.serving.studio.canvas import get_canvas_hub
+    from hbllm.serving.studio.motion import get_motion_hub
+    from hbllm.serving.studio.sensory import get_sensory_hub
+    from hbllm.serving.studio.soundscape import get_soundscape_hub
+
+    for hub in (get_canvas_hub(), get_soundscape_hub(), get_sensory_hub(), get_motion_hub()):
+        hub.attach_kernel_event_bus(bus)
+    return True
+
+
+def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState:
+    """Return the active brain HCIR workspace (attaching hubs) or shared Studio fallback workspace."""
+    _ = tenant_id
+    brain = get_brain()
+    services = getattr(brain, "hcir_services", None) if brain is not None else None
+    if services is not None:
+        bus = getattr(services, "event_bus", None)
+        if bus is not None:
+            ensure_studio_hubs_attached(bus)
+        ws = getattr(services, "workspace", None)
+        if isinstance(ws, HCIRWorkspaceState):
+            return ws
+
+    existing = _state.get("studio_workspace")
+    if isinstance(existing, HCIRWorkspaceState):
+        return existing
+    created = HCIRWorkspaceState()
+    _state["studio_workspace"] = created
+    return created

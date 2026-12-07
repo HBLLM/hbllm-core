@@ -381,6 +381,213 @@ def bench_profile(
         raise typer.Exit(code=1)
 
 
+@bench_app.command("multimodal")
+def bench_multimodal(
+    suite: str = typer.Option(
+        "all",
+        "--suite",
+        help="Suite to run: all | visual | audio | sensory | motion | realworld | openworld",
+    ),
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    python_only: bool = typer.Option(
+        False,
+        "--python-only/--native",
+        help="Force pure-Python fallback ALUs instead of Rust extensions",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run bidirectional multimodal grounding benchmarks (Visual V2, Audio Exp A-C, Sensory S2, Motion M2, RealWorld R1, OpenWorld R2)."""
+    selected = suite.strip().lower()
+    valid = {"all", "visual", "audio", "sensory", "motion", "realworld", "openworld"}
+    if selected not in valid:
+        typer.echo(f"Unsupported suite {suite!r}; expected one of: {', '.join(sorted(valid))}")
+        raise typer.Exit(code=2)
+
+    use_native = not python_only
+    payload: dict[str, Any] = {"seed": seed, "use_native": use_native, "suites": {}}
+
+    if selected in ("all", "visual"):
+        from benchmarks.suites.visual import run_v2_visual_roundtrip_benchmark
+
+        v_rep = run_v2_visual_roundtrip_benchmark(seed=seed, use_native=use_native)
+        payload["suites"]["visual"] = v_rep.to_dict()
+        if not json_out:
+            typer.echo(
+                f"Visual V2 (cases={v_rep.total_cases}): "
+                f"pixel={v_rep.mean_pixel_error:.4f}, IoU={v_rep.mean_bbox_iou:.4f}, "
+                f"topo_F1={v_rep.mean_topology_f1:.4f}, prim_F1={v_rep.mean_primitive_f1:.4f}"
+            )
+
+    if selected in ("all", "audio"):
+        from benchmarks.suites.acoustic import (
+            run_experiment_a,
+            run_experiment_b,
+            run_experiment_c,
+        )
+
+        a_rep = run_experiment_a(seed=seed, use_native=use_native)
+        b_rep = run_experiment_b(seed=seed, use_native=use_native)
+        c_rep = run_experiment_c(seed=seed, use_native=use_native)
+        payload["suites"]["audio"] = {
+            "exp_a": a_rep.to_dict(),
+            "exp_b": b_rep.to_dict(),
+            "exp_c": c_rep.to_dict(),
+        }
+        if not json_out:
+            typer.echo(
+                f"Audio Exp A-C: "
+                f"ref_err={a_rep.mean_refined_acoustic_error:.4f} (gain={a_rep.mean_acoustic_gain:+.4f}), "
+                f"OOD_rej={b_rep.ood_rejection_rate * 100:.1f}%, "
+                f"causal_acc={c_rep.semantic_grounding_accuracy * 100:.1f}%, "
+                f"pred_acc={c_rep.next_symbol_prediction_accuracy * 100:.1f}%"
+            )
+
+    if selected in ("all", "sensory"):
+        from benchmarks.suites.sensory import run_s2_sensory_roundtrip_benchmark
+
+        s_rep = run_s2_sensory_roundtrip_benchmark(seed=seed, use_native=use_native)
+        payload["suites"]["sensory"] = s_rep.to_dict()
+        if not json_out:
+            typer.echo(
+                f"Sensory S2 (cases={s_rep.total_cases}): "
+                f"sig_err={s_rep.mean_signal_error:.4f}, tmp_err={s_rep.mean_temporal_error:.4f}, "
+                f"str_err={s_rep.mean_structural_error:.4f}"
+            )
+
+    if selected in ("all", "motion"):
+        from benchmarks.suites.motion import run_m2_motion_roundtrip_benchmark
+
+        m_rep = run_m2_motion_roundtrip_benchmark(seed=seed, use_native=use_native)
+        payload["suites"]["motion"] = m_rep.to_dict()
+        if not json_out:
+            typer.echo(
+                f"Motion M2 (cases={m_rep.total_cases}): "
+                f"traj_err={m_rep.mean_trajectory_error:.4f}, kin_err={m_rep.mean_kinematic_error:.4f}, "
+                f"topo_err={m_rep.mean_event_topology_error:.4f}, ev_F1={m_rep.mean_event_f1:.4f}"
+            )
+
+    if selected == "realworld":
+        from benchmarks.suites.realworld import run_r1_realworld_stress_benchmark
+
+        rw_rep = run_r1_realworld_stress_benchmark(seed=seed)
+        payload["suites"]["realworld"] = rw_rep.to_dict()
+        if not json_out:
+            typer.echo(f"Real-World R1 (seed={rw_rep.seed}, all_passed={rw_rep.all_passed}):")
+            for tid, ts in rw_rep.tracks.items():
+                typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}")
+
+    if selected == "openworld":
+        from benchmarks.suites.realworld import run_r2_openworld_benchmark
+
+        ow_rep = run_r2_openworld_benchmark(seed=seed)
+        payload["suites"]["openworld"] = ow_rep.to_dict()
+        if not json_out:
+            typer.echo(f"Open-World R2 (seed={ow_rep.seed}, all_passed={ow_rep.all_passed}):")
+            for tid, ts in ow_rep.tracks.items():
+                typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}")
+
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2))
+
+
+@bench_app.command("realworld")
+def bench_realworld(
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    external_dir: Path | None = typer.Option(
+        None,
+        "--external-dir",
+        help="Optional directory of external .txt/.md, .png/.jpg, .wav, .mp4/.webm files",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run the 5-track Real-World Stress benchmark or evaluate an external multimodal directory."""
+    if external_dir is not None:
+        from benchmarks.suites.realworld import evaluate_external_directory
+
+        ext_rep = evaluate_external_directory(external_dir)
+        if json_out:
+            typer.echo(json.dumps(ext_rep.to_dict(), indent=2))
+        else:
+            typer.echo(
+                f"External Corpus ({ext_rep.directory}): books={ext_rep.books_ingested}, "
+                f"images={ext_rep.images_grounded}, audios={ext_rep.audios_grounded}, "
+                f"videos={ext_rep.videos_grounded}, correlations={ext_rep.correlations_committed}, "
+                f"concepts={len(ext_rep.linked_concepts)}, verified_beliefs={len(ext_rep.verified_beliefs)}"
+            )
+        return
+
+    from benchmarks.suites.realworld import run_r1_realworld_stress_benchmark
+
+    rep = run_r1_realworld_stress_benchmark(seed=seed)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+    else:
+        typer.echo(f"Real-World R1 (seed={rep.seed}, all_passed={rep.all_passed}):")
+        for tid, ts in rep.tracks.items():
+            typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
+    if not rep.all_passed:
+        raise typer.Exit(code=1)
+
+
+@bench_app.command("openworld")
+def bench_openworld(
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    external_dir: Path | None = typer.Option(
+        None,
+        "--external-dir",
+        help="Optional directory of external .txt/.md, .png/.jpg, .wav/.mp3, .mp4, .csv files",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run the Pure-Native 4-track Open-World Multimodal Suite (zero LLMs, zero Moonshine)."""
+    if external_dir is not None:
+        from benchmarks.suites.realworld import evaluate_external_directory
+
+        ext_rep = evaluate_external_directory(external_dir)
+        if json_out:
+            typer.echo(json.dumps(ext_rep.to_dict(), indent=2))
+        else:
+            typer.echo(
+                f"External Corpus ({ext_rep.directory}): books={ext_rep.books_ingested}, "
+                f"images={ext_rep.images_grounded}, audios={ext_rep.audios_grounded}, "
+                f"videos={ext_rep.videos_grounded}, sensory={ext_rep.sensory_files_grounded}, "
+                f"speech={ext_rep.speech_utterances}, nat_vis={ext_rep.natural_visual_matches}, "
+                f"concepts={len(ext_rep.linked_concepts)}"
+            )
+        return
+
+    from benchmarks.suites.realworld import run_r2_openworld_benchmark
+
+    rep = run_r2_openworld_benchmark(seed=seed)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+    else:
+        typer.echo(f"Open-World R2 (seed={rep.seed}, all_passed={rep.all_passed}):")
+        for tid, ts in rep.tracks.items():
+            typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
+    if not rep.all_passed:
+        raise typer.Exit(code=1)
+
+
+@bench_app.command("stress-r3")
+def bench_stress_r3(
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run Track R3 Open-World Generalization Stress (multi-accent noisy en/si/ta speech & viewpoint/occlusion vision)."""
+    from benchmarks.suites.realworld import run_r3_generalization_stress_benchmark
+
+    rep = run_r3_generalization_stress_benchmark(seed=seed)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+    else:
+        typer.echo(f"Generalization Stress R3 (seed={rep.seed}, all_passed={rep.all_passed}):")
+        for tid, ts in rep.tracks.items():
+            typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
+    if not rep.all_passed:
+        raise typer.Exit(code=1)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Top-level Diagnostics & Info
 # ═══════════════════════════════════════════════════════════════════════════
