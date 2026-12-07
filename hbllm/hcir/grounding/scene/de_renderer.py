@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from hbllm.hcir.graph import HCIREdge
 from hbllm.hcir.grounding.contracts.scene import (
@@ -37,6 +37,7 @@ from hbllm.hcir.grounding.contracts.scene import (
 )
 from hbllm.hcir.grounding.relations.topology import TopologicalInvariant, TopologyClassifier
 from hbllm.hcir.grounding.scene.evidence_store import VisualEvidenceBlobStore
+from hbllm.hcir.grounding.scene.ocr import extract_ocr_regions_tesseract
 from hbllm.hcir.nodes import (
     EntityLifecycle,
     HCIREdgeType,
@@ -736,6 +737,85 @@ def _point_to_bbox_dist(pt: tuple[float, float], bbox: tuple[float, float, float
     return math.hypot(dx, dy)
 
 
+def _drop_antialias_border_shells(prims: list[RawPrimitive]) -> list[RawPrimitive]:
+    """Suppress thin hollow boundary-ring artifacts wrapping solid filled primitives."""
+    solids = [p for p in prims if p.kind != "line" and p.fill_ratio >= 0.45]
+    if not solids:
+        return prims
+    kept: list[RawPrimitive] = []
+    for p in prims:
+        if p.kind == "line" and p.fill_ratio < 0.25:
+            is_shell = False
+            for s in solids:
+                pad = 6.0
+                if (
+                    p.x >= s.x - pad
+                    and p.y >= s.y - pad
+                    and (p.x + p.w) <= (s.x + s.w + pad)
+                    and (p.y + p.h) <= (s.y + s.h + pad)
+                    and p.w >= s.w * 0.6
+                    and p.h >= s.h * 0.6
+                ):
+                    is_shell = True
+                    break
+            if is_shell:
+                continue
+        kept.append(p)
+    return kept
+
+
+def _normalize_illumination_rgba(image_bytes: bytes) -> bytes:
+    """Remove slow 2D lighting gradients/vignettes via border quadratic surface fit + 3x3 median."""
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    filtered = img.filter(ImageFilter.MedianFilter(size=3))
+    arr = np.asarray(filtered, dtype=np.float32)
+    h, w, _ = arr.shape
+    if h < 8 or w < 8:
+        out_buf = io.BytesIO()
+        filtered.save(out_buf, format="PNG")
+        return out_buf.getvalue()
+
+    ys_full = np.linspace(-1.0, 1.0, h, dtype=np.float32)
+    xs_full = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+    xg, yg = np.meshgrid(xs_full, ys_full)
+
+    band = min(3, max(1, min(h, w) // 8))
+    mask = np.zeros((h, w), dtype=bool)
+    mask[:band, :] = True
+    mask[h - band :, :] = True
+    mask[:, :band] = True
+    mask[:, w - band :] = True
+
+    xb = xg[mask]
+    yb = yg[mask]
+    design_b = np.column_stack([np.ones_like(xb), xb, yb, xb * xb, xb * yb, yb * yb])
+    design_full = np.column_stack(
+        [
+            np.ones(h * w, dtype=np.float32),
+            xg.ravel(),
+            yg.ravel(),
+            (xg * xg).ravel(),
+            (xg * yg).ravel(),
+            (yg * yg).ravel(),
+        ]
+    )
+
+    rgb = arr[:, :, :3].copy()
+    for ch in range(3):
+        vals_b = arr[:, :, ch][mask]
+        med = float(np.median(vals_b))
+        coef, *_ = np.linalg.lstsq(design_b, vals_b, rcond=None)
+        surface = (design_full @ coef).reshape((h, w))
+        rgb[:, :, ch] = np.clip(rgb[:, :, ch] - (surface - med), 0.0, 255.0)
+
+    out_arr = arr.copy()
+    out_arr[:, :, :3] = np.round(rgb)
+    out_img = Image.fromarray(out_arr.astype(np.uint8), mode="RGBA")
+    buf = io.BytesIO()
+    out_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 class ImageToSymbolicDeRenderer:
     """De-renders raw images and OCR detections into HCIR TransactionOperations."""
 
@@ -752,13 +832,18 @@ class ImageToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: VisualEvidenceBlobStore | None = None,
         use_native: bool = True,
+        normalize_illumination: bool = False,
+        auto_ocr: bool = False,
     ) -> DeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
         if commit_mode not in ("governed", "hypothesis_only"):
             raise ValueError(f"Unsupported commit_mode {commit_mode!r}")
 
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        proc_bytes = (
+            _normalize_illumination_rgba(image_bytes) if normalize_illumination else image_bytes
+        )
+        img = Image.open(io.BytesIO(proc_bytes)).convert("RGBA")
         img_w, img_h = img.size
         arr = np.asarray(img, dtype=np.uint8)
         bg_r, bg_g, bg_b = _estimate_background_rgb(arr)
@@ -789,15 +874,22 @@ class ImageToSymbolicDeRenderer:
         extractor_ver = "0.2.0"
 
         primitives = _extract_primitives(
-            image_bytes,
+            proc_bytes,
             color_tolerance=color_tolerance,
             min_area=min_area,
             max_regions=max_regions,
             use_native=use_native,
         )
+        if normalize_illumination:
+            primitives = _drop_antialias_border_shells(primitives)
+        raw_ocr = (
+            extract_ocr_regions_tesseract(image_bytes)
+            if auto_ocr and not ocr_regions
+            else ocr_regions
+        )
         normalized_ocr = [
             r if isinstance(r, OcrTextRegion) else OcrTextRegion.from_dict(r)
-            for r in ocr_regions
+            for r in raw_ocr
             if (r.text if isinstance(r, OcrTextRegion) else str(r.get("text", "")).strip())
         ]
 
@@ -1016,6 +1108,7 @@ class ImageToSymbolicDeRenderer:
 
             props = {
                 "scene_id": scene_id,
+                "text": ocr.text,
                 "bbox": [bx, by, bw, bh],
                 "world_pose": [tcx, tcy, 0.0, 1.0, 1.0],
                 "z_order": 3,
@@ -1202,6 +1295,8 @@ class ImageToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: VisualEvidenceBlobStore | None = None,
         use_native: bool = True,
+        normalize_illumination: bool = False,
+        auto_ocr: bool = False,
     ) -> DeRenderResult:
         """De-render an image and commit resulting nodes/edges transactionally."""
         result = self.de_render(
@@ -1215,6 +1310,8 @@ class ImageToSymbolicDeRenderer:
             commit_mode=commit_mode,
             evidence_store=evidence_store,
             use_native=use_native,
+            normalize_illumination=normalize_illumination,
+            auto_ocr=auto_ocr,
         )
         workspace.commit_operations(
             result.operations,

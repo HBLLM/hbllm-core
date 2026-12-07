@@ -386,7 +386,7 @@ def bench_multimodal(
     suite: str = typer.Option(
         "all",
         "--suite",
-        help="Suite to run: all | visual | audio | sensory | motion",
+        help="Suite to run: all | visual | audio | sensory | motion | realworld",
     ),
     seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
     python_only: bool = typer.Option(
@@ -396,9 +396,9 @@ def bench_multimodal(
     ),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
 ) -> None:
-    """Run bidirectional multimodal grounding benchmarks (Visual V2, Audio Exp A-C, Sensory S2, Motion M2)."""
+    """Run bidirectional multimodal grounding benchmarks (Visual V2, Audio Exp A-C, Sensory S2, Motion M2, RealWorld R1)."""
     selected = suite.strip().lower()
-    valid = {"all", "visual", "audio", "sensory", "motion"}
+    valid = {"all", "visual", "audio", "sensory", "motion", "realworld"}
     if selected not in valid:
         typer.echo(f"Unsupported suite {suite!r}; expected one of: {', '.join(sorted(valid))}")
         raise typer.Exit(code=2)
@@ -466,8 +466,55 @@ def bench_multimodal(
                 f"topo_err={m_rep.mean_event_topology_error:.4f}, ev_F1={m_rep.mean_event_f1:.4f}"
             )
 
+    if selected == "realworld":
+        from benchmarks.suites.realworld import run_r1_realworld_stress_benchmark
+
+        rw_rep = run_r1_realworld_stress_benchmark(seed=seed)
+        payload["suites"]["realworld"] = rw_rep.to_dict()
+        if not json_out:
+            typer.echo(f"Real-World R1 (seed={rw_rep.seed}, all_passed={rw_rep.all_passed}):")
+            for tid, ts in rw_rep.tracks.items():
+                typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}")
+
     if json_out:
         typer.echo(json.dumps(payload, indent=2))
+
+
+@bench_app.command("realworld")
+def bench_realworld(
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),
+    external_dir: Path | None = typer.Option(
+        None,
+        "--external-dir",
+        help="Optional directory of external .txt/.md, .png/.jpg, .wav, .mp4/.webm files",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON report"),
+) -> None:
+    """Run the 5-track Real-World Stress benchmark or evaluate an external multimodal directory."""
+    if external_dir is not None:
+        from benchmarks.suites.realworld import evaluate_external_directory
+
+        ext_rep = evaluate_external_directory(external_dir)
+        if json_out:
+            typer.echo(json.dumps(ext_rep.to_dict(), indent=2))
+        else:
+            typer.echo(
+                f"External Corpus ({ext_rep.directory}): books={ext_rep.books_ingested}, "
+                f"images={ext_rep.images_grounded}, audios={ext_rep.audios_grounded}, "
+                f"videos={ext_rep.videos_grounded}, correlations={ext_rep.correlations_committed}, "
+                f"concepts={len(ext_rep.linked_concepts)}, verified_beliefs={len(ext_rep.verified_beliefs)}"
+            )
+        return
+
+    from benchmarks.suites.realworld import run_r1_realworld_stress_benchmark
+
+    rep = run_r1_realworld_stress_benchmark(seed=seed)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+    else:
+        typer.echo(f"Real-World R1 (seed={rep.seed}, all_passed={rep.all_passed}):")
+        for tid, ts in rep.tracks.items():
+            typer.echo(f"  - {tid}: passed={ts.passed}, score={ts.primary_score:.4f}, {ts.metrics}")
 
 
 # ═══════════════════════════════════════════════════════════════════════════

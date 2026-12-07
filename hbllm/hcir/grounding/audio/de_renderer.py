@@ -96,6 +96,84 @@ def _decode_wav_python(wav_bytes: bytes) -> tuple[int, np.ndarray]:
     return sr, arr
 
 
+def _encode_wav_python(samples: np.ndarray, sample_rate: int) -> bytes:
+    clamped = np.clip(samples.astype(np.float32), -1.0, 1.0)
+    pcm16 = np.round(clamped * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+def _preprocess_noisy_wav(wav_bytes: bytes, *, energy_threshold: float) -> tuple[bytes, float]:
+    """Remove DC offset, apply quiet-quantile STFT spectral subtraction, and adapt energy floor."""
+    sr, raw = _decode_wav_python(wav_bytes)
+    samples = raw.astype(np.float32) - float(np.mean(raw))
+    n = int(samples.size)
+    if n < 512:
+        return _encode_wav_python(samples, sr), float(energy_threshold)
+
+    def _frame_rms_list(sig: np.ndarray, flen: int = 512, hop: int = 160) -> list[float]:
+        out_rms: list[float] = []
+        for s in range(0, max(1, int(sig.size) - flen + 1), hop):
+            seg = sig[s : s + flen]
+            out_rms.append(float(np.sqrt(np.mean(seg * seg))))
+        return out_rms or [float(np.sqrt(np.mean(sig * sig)))]
+
+    init_rms = _frame_rms_list(samples)
+    noise_rms = float(np.percentile(init_rms, 20))
+
+    cleaned = samples
+    if noise_rms > 0.008 and n >= 512:
+        flen = 512
+        hop = 128
+        hann = np.hanning(flen).astype(np.float32)
+        starts = list(range(0, n - flen + 1, hop))
+        if not starts or starts[-1] + flen < n:
+            starts.append(max(0, n - flen))
+        specs: list[np.ndarray] = []
+        stft_rms: list[float] = []
+        for st in starts:
+            seg = samples[st : st + flen]
+            if seg.size < flen:
+                padded = np.zeros(flen, dtype=np.float32)
+                padded[: seg.size] = seg
+                seg = padded
+            stft_rms.append(float(np.sqrt(np.mean(seg * seg))))
+            specs.append(np.fft.rfft(seg * hann))
+
+        q_cut = float(np.percentile(stft_rms, 25))
+        quiet_mags = [
+            np.abs(sp) for sp, rm in zip(specs, stft_rms, strict=False) if rm <= q_cut + 1e-6
+        ]
+        if not quiet_mags:
+            quiet_mags = [np.abs(specs[int(np.argmin(stft_rms))])]
+        noise_mag = np.mean(np.stack(quiet_mags, axis=0), axis=0)
+
+        acc = np.zeros(n, dtype=np.float32)
+        wsum = np.zeros(n, dtype=np.float32)
+        hann_sq = hann * hann
+        for st, sp in zip(starts, specs, strict=False):
+            mag = np.abs(sp)
+            clean_mag = np.maximum(0.0, mag - 1.15 * noise_mag)
+            clean_sp = clean_mag * np.exp(1j * np.angle(sp))
+            rec = np.fft.irfft(clean_sp, n=flen).astype(np.float32) * hann
+            end = min(n, st + flen)
+            take = end - st
+            acc[st:end] += rec[:take]
+            wsum[st:end] += hann_sq[:take]
+        safe_w = np.maximum(wsum, 0.35)
+        cleaned = (acc / safe_w).astype(np.float32)
+
+    clean_rms = _frame_rms_list(cleaned)
+    clean_noise = float(np.percentile(clean_rms, 20))
+    eff_thresh = max(float(energy_threshold), min(0.40, clean_noise * 2.5))
+    return _encode_wav_python(cleaned, sr), eff_thresh
+
+
 def _estimate_f0_acf_py(windowed: np.ndarray, sample_rate: int) -> float:
     n = int(windowed.size)
     sr = float(sample_rate)
@@ -457,15 +535,23 @@ class AudioToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: Any | None = None,
         use_native: bool = True,
+        adaptive_noise_floor: bool = False,
     ) -> AudioDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
         if commit_mode not in ("governed", "hypothesis_only"):
             raise ValueError(f"Unsupported commit_mode {commit_mode!r}")
 
+        proc_wav = wav_bytes
+        eff_energy_thresh = energy_threshold
+        if adaptive_noise_floor:
+            proc_wav, eff_energy_thresh = _preprocess_noisy_wav(
+                wav_bytes, energy_threshold=energy_threshold
+            )
+
         sr, total_dur, primitives = _extract_audio_primitives(
-            wav_bytes,
-            energy_threshold=energy_threshold,
+            proc_wav,
+            energy_threshold=eff_energy_thresh,
             min_duration_s=min_duration_s,
             max_events=max_events,
             use_native=use_native,
@@ -832,6 +918,7 @@ class AudioToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: Any | None = None,
         use_native: bool = True,
+        adaptive_noise_floor: bool = False,
     ) -> AudioDeRenderResult:
         """De-render audio and commit resulting nodes/edges transactionally."""
         result = self.de_render(
@@ -845,6 +932,7 @@ class AudioToSymbolicDeRenderer:
             commit_mode=commit_mode,
             evidence_store=evidence_store,
             use_native=use_native,
+            adaptive_noise_floor=adaptive_noise_floor,
         )
         workspace.commit_operations(
             result.operations,

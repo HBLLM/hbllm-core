@@ -161,6 +161,9 @@ class SynchronizedAVDeRenderer:
         speech_spans: Sequence[SpeechSpan | dict[str, Any]] | None = None,
         max_temporal_gap_s: float = 2.0,
         use_native: bool = True,
+        normalize_illumination: bool = False,
+        compensate_camera_motion: bool = False,
+        adaptive_noise_floor: bool = False,
     ) -> SynchronizedAVDeRenderResult:
         """De-render both video/motion and audio streams transactionally and link correlations."""
         if not tenant_id:
@@ -181,6 +184,8 @@ class SynchronizedAVDeRenderer:
             commit_mode=commit_mode,
             evidence_store=motion_evidence_store,
             use_native=use_native,
+            normalize_illumination=normalize_illumination,
+            compensate_camera_motion=compensate_camera_motion,
         )
         ops: list[TransactionOperation] = list(mot_res.operations)
 
@@ -197,6 +202,7 @@ class SynchronizedAVDeRenderer:
                 commit_mode=commit_mode,
                 evidence_store=audio_evidence_store,
                 use_native=use_native,
+                adaptive_noise_floor=adaptive_noise_floor,
             )
             ops.extend(aud_res.operations)
 

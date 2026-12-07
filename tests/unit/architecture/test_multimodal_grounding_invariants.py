@@ -53,11 +53,13 @@ TARGET_DIRS = (
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "motion",
     ROOT_DIR / "benchmarks" / "suites" / "sensory",
     ROOT_DIR / "benchmarks" / "suites" / "motion",
+    ROOT_DIR / "benchmarks" / "suites" / "realworld",
 )
 KNOWLEDGE_BRIDGE = ROOT_DIR / "hbllm" / "hcir" / "grounding" / "knowledge_bridge.py"
 EXTRA_FILES = (
     KNOWLEDGE_BRIDGE,
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "audio" / "committer.py",
+    ROOT_DIR / "hbllm" / "hcir" / "grounding" / "scene" / "ocr.py",
     ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "motion_capabilities.py",
     ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "multimodal_capabilities.py",
     ROOT_DIR / "hbllm" / "serving" / "studio" / "motion.py",

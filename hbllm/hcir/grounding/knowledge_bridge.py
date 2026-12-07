@@ -236,7 +236,13 @@ def _node_words(node: HCIRNode, lexicon_by_target: Mapping[str, list[str]]) -> l
         if isinstance(lbl, str) and lbl:
             words.extend(_extract_tokens(lbl))
     elif isinstance(node, PhysicalEntityNode) and node.entity_type == "visual_text":
-        txt = str(node.properties.get("text") or "")
+        ocr_d = node.properties.get("ocr")
+        txt = str(
+            node.properties.get("text")
+            or node.name
+            or (ocr_d.get("text") if isinstance(ocr_d, Mapping) else "")
+            or ""
+        )
         words.extend(_extract_tokens(txt))
     elif isinstance(node, EventNode) and node.event_kind == "acoustic_speech":
         txt = str(node.event_data.get("text") or node.event_data.get("transcript") or "")

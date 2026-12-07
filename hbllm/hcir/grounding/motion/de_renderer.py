@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from hbllm.hcir.graph import HCIREdge
@@ -34,7 +35,13 @@ from hbllm.hcir.grounding.contracts.motion_scene import (
 )
 from hbllm.hcir.grounding.motion.evidence_store import MotionEvidenceBlobStore
 from hbllm.hcir.grounding.relations.dyads import KinematicDyadHistory, SpatialDyad
-from hbllm.hcir.grounding.scene.de_renderer import RawPrimitive, _extract_primitives, _rgba_to_hex
+from hbllm.hcir.grounding.scene.de_renderer import (
+    RawPrimitive,
+    _drop_antialias_border_shells,
+    _extract_primitives,
+    _normalize_illumination_rgba,
+    _rgba_to_hex,
+)
 from hbllm.hcir.nodes import (
     EntityLifecycle,
     EventNode,
@@ -144,12 +151,89 @@ def _enrich_kinematics(kfs: Sequence[TrajectoryKeyframe]) -> tuple[TrajectoryKey
     return tuple(out)
 
 
+def _single_patch_phase_corr(prev_p: np.ndarray, curr_p: np.ndarray) -> tuple[float, float] | None:
+    if prev_p.shape != curr_p.shape or prev_p.ndim != 2:
+        return None
+    h_raw, w_raw = prev_p.shape
+    if h_raw < 18 or w_raw < 18:
+        return None
+    pf = prev_p.astype(np.float64)
+    cf = curr_p.astype(np.float64)
+    pg = (pf[:-1, 1:] - pf[:-1, :-1]) + 1j * (pf[1:, :-1] - pf[:-1, :-1])
+    cg = (cf[:-1, 1:] - cf[:-1, :-1]) + 1j * (cf[1:, :-1] - cf[:-1, :-1])
+    h, w = pg.shape
+    win = np.outer(np.hanning(h).astype(np.float64), np.hanning(w).astype(np.float64))
+    p = pg * win
+    c = cg * win
+    if float(np.std(np.abs(p))) < 1e-3 or float(np.std(np.abs(c))) < 1e-3:
+        return None
+    fp = np.fft.fft2(p)
+    fc = np.fft.fft2(c)
+    cross = fc * np.conj(fp)
+    r_mat = cross / np.maximum(np.abs(cross), 1e-9)
+    corr = np.fft.ifft2(r_mat).real
+    max_idx = int(np.argmax(corr))
+    py, px = divmod(max_idx, w)
+    peak = float(corr[py, px])
+    if peak < 0.05:
+        return None
+
+    xm = (px - 1) % w
+    xp = (px + 1) % w
+    ym = (py - 1) % h
+    yp = (py + 1) % h
+    denom_x = float(corr[py, xm]) - 2.0 * peak + float(corr[py, xp])
+    denom_y = float(corr[ym, px]) - 2.0 * peak + float(corr[yp, px])
+    sub_x = 0.5 * (float(corr[py, xm]) - float(corr[py, xp])) / denom_x if denom_x < -1e-9 else 0.0
+    sub_y = 0.5 * (float(corr[ym, px]) - float(corr[yp, px])) / denom_y if denom_y < -1e-9 else 0.0
+    sub_x = max(-0.5, min(0.5, sub_x))
+    sub_y = max(-0.5, min(0.5, sub_y))
+
+    fx = float(px) + sub_x
+    fy = float(py) + sub_y
+    dx = fx - float(w) if fx > w * 0.5 else fx
+    dy = fy - float(h) if fy > h * 0.5 else fy
+    max_shift = 0.25 * float(min(h, w))
+    if abs(dx) > max_shift or abs(dy) > max_shift:
+        return None
+    return (dx, dy)
+
+
+def _estimate_frame_shift_phase_corr(
+    prev_gray: np.ndarray, curr_gray: np.ndarray
+) -> tuple[float, float]:
+    """Estimate global 2D camera translation (dx, dy) robustly via 2x3 tile median phase corr."""
+    if prev_gray.shape != curr_gray.shape or prev_gray.ndim != 2:
+        return (0.0, 0.0)
+    h, w = prev_gray.shape
+    if h < 48 or w < 48:
+        return _single_patch_phase_corr(prev_gray, curr_gray) or (0.0, 0.0)
+
+    dxs: list[float] = []
+    dys: list[float] = []
+    rows, cols = 2, 3
+    th, tw = h // rows, w // cols
+    for ry in range(rows):
+        for cx in range(cols):
+            y0, y1 = ry * th, h if ry == rows - 1 else (ry + 1) * th
+            x0, x1 = cx * tw, w if cx == cols - 1 else (cx + 1) * tw
+            est = _single_patch_phase_corr(prev_gray[y0:y1, x0:x1], curr_gray[y0:y1, x0:x1])
+            if est is not None:
+                dxs.append(est[0])
+                dys.append(est[1])
+    if len(dxs) >= 2:
+        return (float(np.median(dxs)), float(np.median(dys)))
+    return _single_patch_phase_corr(prev_gray, curr_gray) or (0.0, 0.0)
+
+
 def _extract_tracks_from_frames(
     frames_png: Sequence[tuple[float, bytes]],
     *,
     scene_id: str,
     use_native: bool,
     max_occlusion_frames: int = 3,
+    normalize_illumination: bool = False,
+    compensate_camera_motion: bool = False,
 ) -> list[MotionTrackInput]:
     ordered = sorted(frames_png, key=lambda item: float(item[0]))
     if not ordered:
@@ -161,15 +245,50 @@ def _extract_tracks_from_frames(
     max_dist = max(48.0, diag * 0.25)
 
     active_tracks: list[dict[str, Any]] = []
-    for frame_idx, (ts, png_bytes) in enumerate(ordered):
+    prev_gray: np.ndarray | None = None
+    cum_dx = 0.0
+    cum_dy = 0.0
+    color_tol = 55 if normalize_illumination else 24
+    min_blob_area = 100 if normalize_illumination else 16
+
+    for frame_idx, (ts, raw_png) in enumerate(ordered):
         t_cur = float(ts)
+        if compensate_camera_motion:
+            curr_gray = np.asarray(Image.open(io.BytesIO(raw_png)).convert("L"), dtype=np.float64)
+            if prev_gray is not None:
+                dx, dy = _estimate_frame_shift_phase_corr(prev_gray, curr_gray)
+                cum_dx += dx
+                cum_dy += dy
+            prev_gray = curr_gray
+        png_bytes = _normalize_illumination_rgba(raw_png) if normalize_illumination else raw_png
+
         prims: list[RawPrimitive] = _extract_primitives(
             png_bytes,
-            color_tolerance=24,
-            min_area=16,
+            color_tolerance=color_tol,
+            min_area=min_blob_area,
             max_regions=64,
             use_native=use_native,
         )
+        if normalize_illumination:
+            prims = _drop_antialias_border_shells(prims)
+        if compensate_camera_motion and (cum_dx != 0.0 or cum_dy != 0.0):
+            prims = [
+                RawPrimitive(
+                    kind=p.kind,
+                    x=p.x - cum_dx,
+                    y=p.y - cum_dy,
+                    w=p.w,
+                    h=p.h,
+                    cx=p.cx - cum_dx,
+                    cy=p.cy - cum_dy,
+                    area=p.area,
+                    fill_ratio=p.fill_ratio,
+                    rgba=p.rgba,
+                    points=tuple((px - cum_dx, py - cum_dy) for px, py in p.points),
+                    confidence=p.confidence,
+                )
+                for p in prims
+            ]
         prims_sorted = sorted(prims, key=lambda p: (-p.area, p.cx, p.cy))
 
         if frame_idx == 0:
@@ -266,6 +385,14 @@ def _extract_tracks_from_frames(
                     }
                 )
 
+    confirmed = (
+        [t for t in active_tracks if len(t["keyframes"]) >= 3]
+        if normalize_illumination and len(ordered) >= 4
+        else active_tracks
+    )
+    if not confirmed:
+        confirmed = active_tracks
+
     return [
         MotionTrackInput(
             track_id=str(t["track_id"]),
@@ -275,7 +402,7 @@ def _extract_tracks_from_frames(
             color_hex=str(t["color_hex"]),
             shape_kind=str(t["shape_kind"]),
         )
-        for t in active_tracks
+        for t in confirmed
         if len(t["keyframes"]) >= 1
     ]
 
@@ -729,7 +856,11 @@ def _extract_motion_segments_python(
 
 
 def _segment_track_motion(
-    track: MotionTrackInput, *, motion_id_prefix: str, use_native: bool = True
+    track: MotionTrackInput,
+    *,
+    motion_id_prefix: str,
+    use_native: bool = True,
+    speed_threshold: float = 1.5,
 ) -> list[tuple[MotionNode, float, tuple[MotionAlternative, ...], tuple[TrajectoryKeyframe, ...]]]:
     kfs = _enrich_kinematics(track.keyframes)
     if not kfs:
@@ -747,7 +878,7 @@ def _segment_track_motion(
                 [k.y for k in kfs],
                 [k.z for k in kfs],
                 [k.rot for k in kfs],
-                speed_threshold=1.5,
+                speed_threshold=speed_threshold,
                 accel_threshold=5.0,
             )
             for s in segs_rs:
@@ -793,7 +924,9 @@ def _segment_track_motion(
             raw_segs = []
 
     if not raw_segs:
-        raw_segs = _extract_motion_segments_python(kfs, entity_id=track.entity_id)
+        raw_segs = _extract_motion_segments_python(
+            kfs, entity_id=track.entity_id, speed_threshold=speed_threshold
+        )
 
     multi = len(raw_segs) > 1
     out: list[
@@ -844,6 +977,8 @@ class VideoMotionToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: MotionEvidenceBlobStore | None = None,
         use_native: bool = True,
+        normalize_illumination: bool = False,
+        compensate_camera_motion: bool = False,
     ) -> MotionDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
@@ -876,7 +1011,11 @@ class VideoMotionToSymbolicDeRenderer:
         if clip.frames_png:
             extracted_tracks.extend(
                 _extract_tracks_from_frames(
-                    clip.frames_png, scene_id=resolved_scene, use_native=use_native
+                    clip.frames_png,
+                    scene_id=resolved_scene,
+                    use_native=use_native,
+                    normalize_illumination=normalize_illumination,
+                    compensate_camera_motion=compensate_camera_motion,
                 )
             )
 
@@ -933,6 +1072,7 @@ class VideoMotionToSymbolicDeRenderer:
         unary_count = 0
         dyadic_count = 0
 
+        eff_speed_thresh = 7.5 if (normalize_illumination or compensate_camera_motion) else 1.5
         for idx, trk in enumerate(extracted_tracks):
             kfs = _enrich_kinematics(trk.keyframes)
             enriched_tracks.append((trk, kfs))
@@ -949,6 +1089,7 @@ class VideoMotionToSymbolicDeRenderer:
                 ),
                 motion_id_prefix=base_ev_id,
                 use_native=use_native,
+                speed_threshold=eff_speed_thresh,
             )
             trk_ref = MotionEvidenceBlobStore.make_track_ref(base_ref, trk.track_id)
             last_kf = kfs[-1] if kfs else TrajectoryKeyframe(t_s=0.0, x=0.0, y=0.0)

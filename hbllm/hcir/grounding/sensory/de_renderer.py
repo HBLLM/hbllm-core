@@ -14,6 +14,7 @@ import json
 import math
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -749,6 +750,19 @@ def _extract_clusters(
     return _extract_point_clusters_python(points)
 
 
+def _sanitize_signal_samples(samples: Sequence[float]) -> list[float]:
+    """Replace NaN/Inf dropout samples via linear interpolation across nearest finite neighbors."""
+    raw = [float(x) for x in samples]
+    if all(math.isfinite(x) for x in raw):
+        return raw
+    finite_idx = [i for i, x in enumerate(raw) if math.isfinite(x)]
+    if not finite_idx:
+        return [0.0 for _ in raw]
+    finite_vals = [raw[i] for i in finite_idx]
+    interp = np.interp(np.arange(len(raw), dtype=np.float64), finite_idx, finite_vals)
+    return [float(v) for v in interp]
+
+
 class SensoryToSymbolicDeRenderer:
     """De-renders multi-channel 1D/2D/3D/discrete sensor packets into HCIR operations."""
 
@@ -983,9 +997,10 @@ class SensoryToSymbolicDeRenderer:
                     ch_events.append({"id": ev_id, "start_s": start_s, "end_s": end_s})
 
         # 1. 1D signals
-        for ch_id, samples in pkt.signals_1d.items():
-            if not samples:
+        for ch_id, raw_samples in pkt.signals_1d.items():
+            if not raw_samples:
                 continue
+            samples = _sanitize_signal_samples(raw_samples)
             spec = _spec_for(ch_id, ModalitySource.ENVIRONMENTAL_SENSOR)
             sr = max(1.0, float(spec.sample_rate_hz))
             latest_v = float(samples[-1])
