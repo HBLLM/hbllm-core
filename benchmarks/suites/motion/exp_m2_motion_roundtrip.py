@@ -1,10 +1,12 @@
 """Milestone M2 Benchmark: Epistemically Governed Video & Motion Round-Trip Evaluation.
 
-Runs 8 deterministic cases across 4 families:
+Runs 12 deterministic cases across 6 families:
   - linear_translation
   - oscillation_and_rotation
-  - dyadic_interactions (approach, collide)
-  - video_frame_tracking (multi-frame PNG sequences)
+  - ballistic_and_orbital
+  - piecewise_segmentation
+  - dyadic_interactions (approach, collide, recede)
+  - video_frame_tracking (multi-frame PNG sequences + occlusion re-ID)
 """
 
 from __future__ import annotations
@@ -121,7 +123,7 @@ def _render_motion_frame(
 def run_m2_motion_roundtrip_benchmark(
     seed: int = 42, use_native: bool = True
 ) -> MotionBenchmarkReport:
-    """Run all 8 deterministic M2 motion & video scenarios."""
+    """Run all 12 deterministic M2 motion & video scenarios."""
     _ = seed
     t10 = [i * 0.1 for i in range(11)]
     t20 = [i * 0.1 for i in range(21)]
@@ -147,6 +149,17 @@ def run_m2_motion_roundtrip_benchmark(
             ),
         )
         for ts in t10
+    )
+    vid_occl = tuple(
+        (
+            ts,
+            _render_motion_frame(
+                []
+                if i in (4, 5)
+                else [(30.0 + 140.0 * ts, 80.0, 28.0, 28.0, (37, 99, 235, 255), "rect")]
+            ),
+        )
+        for i, ts in enumerate(t10)
     )
 
     specs: list[
@@ -336,6 +349,102 @@ def run_m2_motion_roundtrip_benchmark(
                 GroundTruthMotionEvent(
                     event_id="gt3", entity_id="ent_sc_vid2_mot_0", kind="approach"
                 ),
+            ],
+        ),
+        (
+            "m2_ballistic_parabola",
+            "ballistic_and_orbital",
+            MotionClipPacket(
+                tracks=(
+                    MotionTrackInput(
+                        track_id="trk_0",
+                        entity_id="ent_sc_ballistic_mot_0",
+                        keyframes=tuple(
+                            TrajectoryKeyframe(
+                                t_s=ts,
+                                x=10.0 + 40.0 * ts,
+                                y=120.0 - 60.0 * ts + 40.0 * ts * ts,
+                            )
+                            for ts in t10
+                        ),
+                    ),
+                ),
+                scene_id="sc_ballistic",
+                timestamp_s=18.0,
+            ),
+            None,
+            [
+                GroundTruthMotionEvent(
+                    event_id="gt1", entity_id="ent_sc_ballistic_mot_0", kind="translate"
+                )
+            ],
+        ),
+        (
+            "m2_circular_orbit",
+            "ballistic_and_orbital",
+            MotionClipPacket(
+                tracks=(
+                    MotionTrackInput(
+                        track_id="trk_0",
+                        entity_id="ent_sc_orbit_mot_0",
+                        keyframes=tuple(
+                            TrajectoryKeyframe(
+                                t_s=ts,
+                                x=100.0 + 40.0 * math.cos(2.0 * math.pi * 0.5 * ts),
+                                y=100.0 + 40.0 * math.sin(2.0 * math.pi * 0.5 * ts),
+                            )
+                            for ts in t20
+                        ),
+                    ),
+                ),
+                scene_id="sc_orbit",
+                timestamp_s=19.0,
+            ),
+            None,
+            [GroundTruthMotionEvent(event_id="gt1", entity_id="ent_sc_orbit_mot_0", kind="orbit")],
+        ),
+        (
+            "m2_piecewise_stop_go",
+            "piecewise_segmentation",
+            MotionClipPacket(
+                tracks=(
+                    MotionTrackInput(
+                        track_id="trk_0",
+                        entity_id="ent_sc_stopgo_mot_0",
+                        keyframes=tuple(
+                            TrajectoryKeyframe(
+                                t_s=ts,
+                                x=30.0 if ts <= 1.0 else 30.0 + 60.0 * (ts - 1.0),
+                                y=70.0,
+                            )
+                            for ts in t20
+                        ),
+                    ),
+                ),
+                scene_id="sc_stopgo",
+                timestamp_s=20.0,
+            ),
+            None,
+            [
+                GroundTruthMotionEvent(
+                    event_id="gt1", entity_id="ent_sc_stopgo_mot_0", kind="rest"
+                ),
+                GroundTruthMotionEvent(
+                    event_id="gt2", entity_id="ent_sc_stopgo_mot_0", kind="translate"
+                ),
+            ],
+        ),
+        (
+            "m2_video_occluded_reid",
+            "video_frame_tracking",
+            MotionClipPacket(
+                frames_png=vid_occl, fps=10.0, scene_id="sc_vid_occl", timestamp_s=21.0
+            ),
+            None,
+            [
+                GroundTruthMotionEvent(
+                    event_id="gt1", entity_id="ent_sc_vid_occl_mot_0", kind="translate"
+                )
             ],
         ),
     ]

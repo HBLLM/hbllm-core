@@ -52,6 +52,17 @@ def _evaluate_motion_at_time(node: MotionNode, t_s: float) -> TrajectoryKeyframe
     if node.op == MotionOp.ROTATE:
         rot = node.rot0 + node.omega * dt
         return TrajectoryKeyframe(t_s=t_s, x=node.x0, y=node.y0, z=node.z0, rot=rot)
+    if node.op == MotionOp.ORBIT:
+        ang = float(node.omega) * dt + float(node.phase_rad)
+        return TrajectoryKeyframe(
+            t_s=t_s,
+            x=node.x0 + float(node.radius) * math.cos(ang),
+            y=node.y0 + float(node.radius) * math.sin(ang),
+            z=node.z0,
+            rot=node.rot0,
+            vx=-float(node.radius) * float(node.omega) * math.sin(ang),
+            vy=float(node.radius) * float(node.omega) * math.cos(ang),
+        )
     if node.op == MotionOp.OSCILLATE:
         ang = 2.0 * math.pi * float(node.freq_hz) * dt + float(node.phase_rad)
         disp = float(node.amplitude) * math.sin(ang)
@@ -200,7 +211,12 @@ class SymbolicMotionProjector:
         )
 
     def synthesize_track(
-        self, patch: MotionPatch, entity_id: str, timestamps: Sequence[float]
+        self,
+        patch: MotionPatch,
+        entity_id: str,
+        timestamps: Sequence[float],
+        *,
+        use_native: bool = True,
     ) -> tuple[TrajectoryKeyframe, ...]:
         """Reconstruct timestamped keyframes for ``entity_id`` from symbolic motion nodes."""
         unary_ops: list[MotionNode] = []
@@ -214,14 +230,34 @@ class SymbolicMotionProjector:
                     MotionOp.COLLIDE,
                 ):
                     unary_ops.append(mn)
-        if not unary_ops:
+        if not unary_ops or not timestamps:
             return ()
         unary_ops.sort(key=lambda m: (m.start_s, m.id))
+        ts_sorted = [float(t) for t in sorted(float(t) for t in timestamps)]
+        has_impulse_kfs = any(m.op == MotionOp.IMPULSE and m.keyframes for m in unary_ops)
+        if use_native and not has_impulse_kfs:
+            try:
+                import hbllm_perception_rs  # type: ignore[import-not-found]
+
+                seg_dicts = [m.to_dict() for m in unary_ops]
+                pts = hbllm_perception_rs.synthesize_motion_track(seg_dicts, ts_sorted)
+                return tuple(
+                    TrajectoryKeyframe(
+                        t_s=float(p[0]),
+                        x=float(p[1]),
+                        y=float(p[2]),
+                        z=float(p[3]),
+                        rot=float(p[4]),
+                    )
+                    for p in pts
+                )
+            except ImportError:
+                pass
         out: list[TrajectoryKeyframe] = []
-        for ts in sorted(float(t) for t in timestamps):
+        for ts in ts_sorted:
             active = unary_ops[-1]
             for mn in unary_ops:
-                if mn.start_s <= ts <= mn.start_s + mn.duration_s + 1e-9:
+                if mn.start_s <= ts <= mn.start_s + mn.duration_s + 1e-9 or ts < mn.start_s:
                     active = mn
                     break
             out.append(_evaluate_motion_at_time(active, ts))
@@ -284,13 +320,16 @@ class SymbolicMotionProjector:
         threshold: float = 0.20,
         ground_truth_events: Sequence[GroundTruthMotionEvent | Mapping[str, Any]] | None = None,
         predicted_semantic_labels: Mapping[str, str] | None = None,
+        use_native: bool = True,
     ) -> MotionSynthesisVerificationResult:
         helper = SymbolicMotionProjector()
         patch = helper.project_diff(graph, tenant_id=tenant_id, scene_id=scene_id, full=True)
         recon_map: dict[str, tuple[TrajectoryKeyframe, ...]] = {}
         for trk in original_tracks:
             ts_list = [k.t_s for k in trk.keyframes]
-            recon_map[trk.entity_id] = helper.synthesize_track(patch, trk.entity_id, ts_list)
+            recon_map[trk.entity_id] = helper.synthesize_track(
+                patch, trk.entity_id, ts_list, use_native=use_native
+            )
 
         metrics = evaluate_motion_verification(
             original_tracks,
@@ -301,6 +340,7 @@ class SymbolicMotionProjector:
             spatial_scale=spatial_scale,
             ground_truth_events=ground_truth_events,
             predicted_semantic_labels=predicted_semantic_labels,
+            use_native=use_native,
         )
         residual = metrics.trajectory_error
         passed = residual <= float(threshold)

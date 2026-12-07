@@ -106,6 +106,10 @@ class KernelEventType(StrEnum):
     SENSORY_PATCH_EMITTED = "sensory.patch_emitted"
     SENSORY_INPUT_RECEIVED = "sensory.input_received"
 
+    # Real-time bidirectional motion & trajectory streams
+    MOTION_PATCH_EMITTED = "motion.patch_emitted"
+    MOTION_INPUT_RECEIVED = "motion.input_received"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Kernel Event

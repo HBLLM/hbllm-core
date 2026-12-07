@@ -5,9 +5,12 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from hbllm.hcir.grounding.contracts.audio_scene import AudioEventOrigin, AudioInputEvent
 from hbllm.hcir.grounding.contracts.enums import ModalitySource
 from hbllm.hcir.grounding.contracts.motion_scene import (
     MotionClipPacket,
+    MotionEventOrigin,
+    MotionInputEvent,
     MotionNode,
     MotionOp,
     MotionTrackInput,
@@ -40,7 +43,9 @@ from hbllm.hcir.nodes import (
     WorldVariableNode,
 )
 from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.serving.studio.motion import MotionSessionHub
 from hbllm.serving.studio.sensory import SensorySessionHub
+from hbllm.serving.studio.soundscape import SoundscapeSessionHub
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 TARGET_DIRS = (
@@ -50,6 +55,13 @@ TARGET_DIRS = (
     ROOT_DIR / "benchmarks" / "suites" / "motion",
 )
 KNOWLEDGE_BRIDGE = ROOT_DIR / "hbllm" / "hcir" / "grounding" / "knowledge_bridge.py"
+EXTRA_FILES = (
+    KNOWLEDGE_BRIDGE,
+    ROOT_DIR / "hbllm" / "hcir" / "capabilities" / "motion_capabilities.py",
+    ROOT_DIR / "hbllm" / "serving" / "studio" / "motion.py",
+    ROOT_DIR / "hbllm" / "serving" / "studio" / "soundscape.py",
+    ROOT_DIR / "hbllm" / "serving" / "studio" / "sensory.py",
+)
 
 _RAW_MUTATION_METHODS = frozenset(
     {"add_node", "upsert_node", "add_edge", "remove_node", "remove_edge"}
@@ -61,7 +73,7 @@ _FORBIDDEN_LLM_IMPORTS = frozenset(
 
 def test_multimodal_modules_never_mutate_graph_raw_or_import_llms() -> None:
     """Zero raw graph mutations and zero external LLM imports in S2/M2/K2 modules."""
-    files = [KNOWLEDGE_BRIDGE]
+    files = list(EXTRA_FILES)
     for folder in TARGET_DIRS:
         files.extend(sorted(folder.glob("*.py")))
 
@@ -216,3 +228,21 @@ def test_canonical_hashes_and_sensory_feedback_loop_prevention() -> None:
             SensoryInputEvent(scene_id="s1", channel_id="ch", event_origin=bad),
         )
         assert ok is False
+
+    m_hub = MotionSessionHub()
+    for bad_m in (MotionEventOrigin.HCIR_PROJECTION, MotionEventOrigin.SYSTEM_REPLAY):
+        ok_m, _, _ = m_hub.accept_input_event(
+            "t1",
+            "s1",
+            MotionInputEvent(scene_id="s1", entity_id="e1", event="nudge", event_origin=bad_m),
+        )
+        assert ok_m is False
+
+    a_hub = SoundscapeSessionHub()
+    for bad_a in (AudioEventOrigin.HCIR_PROJECTION, AudioEventOrigin.SYSTEM_RESYNC):
+        ok_a, _, _ = a_hub.accept_input_event(
+            "t1",
+            "s1",
+            AudioInputEvent(scene_id="s1", event="trigger", event_origin=bad_a),
+        )
+        assert ok_a is False

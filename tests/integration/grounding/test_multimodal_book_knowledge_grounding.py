@@ -24,13 +24,24 @@ from hbllm.hcir.grounding.contracts.sensory_scene import (
     SensoryPacket,
 )
 from hbllm.hcir.grounding.knowledge_bridge import MultimodalKnowledgeBridge
-from hbllm.hcir.grounding.motion import VideoMotionToSymbolicDeRenderer
+from hbllm.hcir.grounding.motion import SymbolicMotionProjector, VideoMotionToSymbolicDeRenderer
 from hbllm.hcir.grounding.scene import ImageToSymbolicDeRenderer
 from hbllm.hcir.grounding.sensory import CrossModalBindingEngine, SensoryToSymbolicDeRenderer
 from hbllm.hcir.language.acquisition.grounded_lexicon import GroundedLexicon
 from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
-from hbllm.hcir.nodes import HCIREdgeType, PredictionErrorNode
+from hbllm.hcir.nodes import (
+    AcousticConceptNode,
+    BeliefNode,
+    ConceptNode,
+    EventNode,
+    HCIREdgeType,
+    NodeLifecycle,
+    PredictionErrorNode,
+)
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import Provenance, Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.serving.studio.motion import get_motion_hub
 
 
 def _make_tone_wav_bytes(
@@ -225,3 +236,181 @@ def test_quad_modal_percepts_map_to_words_and_book_knowledge_with_empirical_veri
     ]
     assert pred_errors
     assert any(e.edge_type == HCIREdgeType.CONTRADICTS for e in ws.graph.all_edges())
+
+
+def test_acoustic_concept_discrete_state_kinematic_beliefs_and_motion_hub() -> None:
+    """Verify AcousticConceptNode label binding, discrete/kinematic book checks, and MotionHub."""
+    ws = HCIRWorkspaceState()
+    tenant = "tenant_k2_ext"
+    scene = "ext_scene"
+    scope = Scope(tenant_id=tenant)
+    prov = Provenance(created_by="test", source_node="test")
+
+    # Book concepts + structured kinematic & discrete beliefs
+    c_chime = ConceptNode(
+        id="t4_concept_chime",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        label="chime",
+        definition="Acoustic chime alert.",
+    )
+    c_sat = ConceptNode(
+        id="t4_concept_satellite",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        label="satellite",
+        definition="Orbital body.",
+    )
+    b_sat_orbit = BeliefNode(
+        id="t4_belief_satellite_orbit",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        claim="satellite orbits planet",
+        statement="A satellite orbits around its primary body.",
+    )
+    c_valve = ConceptNode(
+        id="t4_concept_valve",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        label="valve",
+        definition="Fluid valve.",
+    )
+    b_valve_closed = BeliefNode(
+        id="t4_belief_valve_closed",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        claim="valve state is closed",
+        statement="valve state is closed",
+    )
+
+    # AcousticConceptNodes: one labeled 'chime', one unlabeled emergent (must remain unbound)
+    ac_labeled = AcousticConceptNode(
+        id="ac_chime_0",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        label="emergent_0",
+        semantic_label="chime",
+        properties={"scene_id": scene},
+    )
+    ac_unlabeled = AcousticConceptNode(
+        id="ac_unknown_0",
+        scope=scope,
+        provenance=prov,
+        lifecycle=NodeLifecycle.VALIDATED,
+        label="emergent_1",
+        semantic_label=None,
+        properties={"scene_id": scene},
+    )
+    assert ws.commit_operations(
+        [
+            TransactionOperation(op=TransactionOp.UPSERT_NODE, node=n)
+            for n in (
+                c_chime,
+                c_sat,
+                b_sat_orbit,
+                c_valve,
+                b_valve_closed,
+                ac_labeled,
+                ac_unlabeled,
+            )
+        ],
+        author="test_ext",
+        tenant_id=tenant,
+    ).is_committed
+
+    # Commit circular orbit trajectory for satellite
+    t20 = [i * 0.1 for i in range(21)]
+    mot_res = VideoMotionToSymbolicDeRenderer().de_render(
+        MotionClipPacket(
+            tracks=(
+                MotionTrackInput(
+                    track_id="trk_sat",
+                    entity_id="ent_sat",
+                    keyframes=tuple(
+                        TrajectoryKeyframe(
+                            t_s=ts,
+                            x=100.0 + 40.0 * math.cos(2.0 * math.pi * 0.5 * ts),
+                            y=100.0 + 40.0 * math.sin(2.0 * math.pi * 0.5 * ts),
+                        )
+                        for ts in t20
+                    ),
+                ),
+            ),
+            scene_id=scene,
+            timestamp_s=10.0,
+        ),
+        tenant_id=tenant,
+        scene_id=scene,
+    )
+    assert ws.commit_operations(
+        mot_res.operations, author="test_ext_mot", tenant_id=tenant
+    ).is_committed
+
+    # Commit discrete sensory state valve="open" (contradicts "valve state is closed")
+    sen_res = SensoryToSymbolicDeRenderer().de_render(
+        SensoryPacket(
+            discrete_events=[
+                DiscreteSensorReading(
+                    channel_id="valve",
+                    state_value="open",
+                    timestamp_s=10.0,
+                    modality=ModalitySource.TACTILE,
+                )
+            ],
+            channels={
+                "valve": SensoryChannelSpec(
+                    channel_id="valve", modality=ModalitySource.TACTILE, unit="state"
+                )
+            },
+            timestamp_s=10.0,
+        ),
+        tenant_id=tenant,
+        scene_id=scene,
+    )
+    assert ws.commit_operations(
+        sen_res.operations, author="test_ext_sen", tenant_id=tenant
+    ).is_committed
+
+    sat_ev_id = next(
+        n.id
+        for n in ws.graph.all_nodes()
+        if isinstance(n, EventNode)
+        and n.scope.tenant_id == tenant
+        and n.event_kind.startswith("motion_")
+    )
+    bridge = MultimodalKnowledgeBridge()
+    kb_res = bridge.commit_scene_to_book_knowledge(
+        ws,
+        tenant_id=tenant,
+        scene_id=scene,
+        ostensive_labels={sat_ev_id: ["satellite"]},
+    )
+    assert "ac_chime_0" in kb_res.linked_percept_ids
+    assert "ac_unknown_0" not in kb_res.linked_percept_ids
+
+    chime_prof = bridge.recall_concept_modalities(ws.graph, "chime", tenant_id=tenant)
+    assert chime_prof is not None and "ac_chime_0" in chime_prof.audio_node_ids
+
+    checks = bridge.commit_book_verification(ws, tenant_id=tenant, scene_id=scene)
+    by_id = {c.belief_id: c.verdict for c in checks}
+    assert by_id["t4_belief_satellite_orbit"] == "supports"
+    assert by_id["t4_belief_valve_closed"] == "contradicts"
+    assert any(
+        isinstance(n, PredictionErrorNode) and n.prediction_id == "t4_belief_valve_closed"
+        for n in ws.graph.all_nodes()
+    )
+
+    # Project live scene into MotionSessionHub
+    hub = get_motion_hub()
+    hub.clear_all()
+    patch = SymbolicMotionProjector().project_diff(ws.graph, tenant_id=tenant, scene_id=scene)
+    hub.enqueue_patch(patch)
+    snap = hub.snapshot_patch(tenant, scene)
+    assert snap is not None and len(snap.ops) >= 1
+    hub.clear_all()

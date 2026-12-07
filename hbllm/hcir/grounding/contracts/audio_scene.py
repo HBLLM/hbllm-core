@@ -62,6 +62,14 @@ class AudioPatchOpType(StrEnum):
     TRANSPORT = "transport"
 
 
+class AudioEventOrigin(StrEnum):
+    """Provenance tag preventing HCIR -> Studio WS -> Observation feedback loops."""
+
+    HCIR_PROJECTION = "hcir_projection"
+    USER_INPUT = "user_input"
+    SYSTEM_RESYNC = "system_resync"
+
+
 @dataclass(frozen=True)
 class EnvelopeADSR:
     """Domain-blind ADSR amplitude envelope in seconds / normalized sustain."""
@@ -427,6 +435,10 @@ class AudioPatch:
     sample_rate: int = 16000
     duration_s: float = 0.0
     sim_branch: str = "main"
+    base_revision: int = 0
+    target_revision: int = 0
+    event_origin: AudioEventOrigin = AudioEventOrigin.HCIR_PROJECTION
+    correlation_id: str = ""
     timestamp: float = field(default_factory=time.time)
     type: str = "audio.patch"
 
@@ -439,6 +451,10 @@ class AudioPatch:
             "sample_rate": int(self.sample_rate),
             "duration_s": float(self.duration_s),
             "sim_branch": self.sim_branch,
+            "base_revision": int(self.base_revision),
+            "target_revision": int(self.target_revision),
+            "event_origin": self.event_origin.value,
+            "correlation_id": self.correlation_id,
             "timestamp": float(self.timestamp),
             "ops": [op.to_dict() for op in self.ops],
         }
@@ -449,6 +465,11 @@ class AudioPatch:
         ops = tuple(
             op if isinstance(op, AudioPatchOp) else AudioPatchOp.from_dict(op) for op in raw_ops
         )
+        raw_origin = str(data.get("event_origin", AudioEventOrigin.HCIR_PROJECTION.value))
+        try:
+            origin = AudioEventOrigin(raw_origin)
+        except ValueError:
+            origin = AudioEventOrigin.HCIR_PROJECTION
         return cls(
             tenant_id=str(data.get("tenant_id", "default")),
             scene_id=str(data.get("scene_id", "default")),
@@ -457,6 +478,10 @@ class AudioPatch:
             sample_rate=int(data.get("sample_rate", 16000)),
             duration_s=float(data.get("duration_s", 0.0)),
             sim_branch=str(data.get("sim_branch", "main")),
+            base_revision=int(data.get("base_revision", 0)),
+            target_revision=int(data.get("target_revision", 0)),
+            event_origin=origin,
+            correlation_id=str(data.get("correlation_id", "")),
             timestamp=float(data.get("timestamp", time.time())),
             type=str(data.get("type", "audio.patch")),
         )
@@ -471,6 +496,9 @@ class AudioInputEvent:
     time_s: float = 0.0
     hit_event_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
+    base_revision: int | None = None
+    event_origin: AudioEventOrigin = AudioEventOrigin.USER_INPUT
+    correlation_id: str = ""
     timestamp: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -481,18 +509,31 @@ class AudioInputEvent:
             "time_s": float(self.time_s),
             "hit_event_id": self.hit_event_id,
             "payload": dict(self.payload),
+            "base_revision": self.base_revision,
+            "event_origin": self.event_origin.value,
+            "correlation_id": self.correlation_id,
             "timestamp": float(self.timestamp),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AudioInputEvent:
         hit = data.get("hit_event_id")
+        raw_base_rev = data.get("base_revision")
+        base_rev = int(raw_base_rev) if raw_base_rev is not None else None
+        raw_origin = str(data.get("event_origin", AudioEventOrigin.USER_INPUT.value))
+        try:
+            origin = AudioEventOrigin(raw_origin)
+        except ValueError:
+            origin = AudioEventOrigin.USER_INPUT
         return cls(
             scene_id=str(data.get("scene_id", "default")),
             event=str(data.get("event", "trigger")),
             time_s=float(data.get("time_s", 0.0)),
             hit_event_id=str(hit) if hit is not None else None,
             payload=dict(data.get("payload") or {}),
+            base_revision=base_rev,
+            event_origin=origin,
+            correlation_id=str(data.get("correlation_id", "")),
             timestamp=float(data.get("timestamp", time.time())),
         )
 
@@ -523,6 +564,9 @@ class AudioInputEvent:
                 "time_s": float(self.time_s),
                 "hit_event_id": self.hit_event_id,
                 "payload": dict(self.payload),
+                "base_revision": self.base_revision,
+                "event_origin": self.event_origin.value,
+                "correlation_id": self.correlation_id,
             },
             wall_timestamp=self.timestamp if self.timestamp > 0 else time.time(),
             reference_frame=frame,

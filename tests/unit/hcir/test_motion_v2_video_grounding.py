@@ -2,17 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import math
+import time
 
+import hbllm_perception_rs as _prs
+import jwt
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
+from starlette.websockets import WebSocketDisconnect
 
 from benchmarks.suites.motion import run_m2_motion_roundtrip_benchmark
+from hbllm.hcir.capabilities.motion_capabilities import (
+    MOTION_CAPABILITIES,
+    MotionCapabilityExecutor,
+)
 from hbllm.hcir.grounding.contracts.motion_scene import (
     GroundTruthMotionEvent,
     MotionClipPacket,
+    MotionEventOrigin,
     MotionNode,
     MotionOp,
+    MotionPatchOp,
+    MotionPatchOpType,
     MotionTrackInput,
     TrajectoryKeyframe,
 )
@@ -24,8 +39,14 @@ from hbllm.hcir.grounding.motion import (
     VideoMotionToSymbolicDeRenderer,
     evaluate_motion_verification,
 )
-from hbllm.hcir.nodes import EventNode, ObservationNode, PhysicalEntityNode
+from hbllm.hcir.grounding.motion.de_renderer import _extract_tracks_from_frames
+from hbllm.hcir.kernel.event_bus import KernelEventType
+from hbllm.hcir.kernel.services import KernelServices
+from hbllm.hcir.nodes import EventNode, HCIREdgeType, ObservationNode, PhysicalEntityNode
 from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.serving.auth import JWTAuthMiddleware
+from hbllm.serving.studio.motion import get_motion_hub
+from hbllm.serving.studio.motion import router as motion_router
 
 
 def _render_frame(x: float, y: float) -> bytes:
@@ -127,10 +148,345 @@ def test_m2_four_channel_metrics_and_benchmark() -> None:
     )
 
     report = run_m2_motion_roundtrip_benchmark(seed=42, use_native=True)
-    assert report.total_cases == 8
+    assert report.total_cases == 12
     assert report.mean_trajectory_error < 0.05
     assert report.mean_event_f1 >= 0.95
     assert report.identity_invariance_rate == 1.0
     assert report.provenance_completeness_rate == 1.0
     assert report.blob_isolation_rate == 1.0
     assert report.unlabeled_semantic_none_rate == 1.0
+
+
+def test_m2_rust_python_parity_ballistic_orbit_piecewise_and_occlusion_reid() -> None:
+    """Verify Rust vs Python parity across parabola, orbit, piecewise BEFORE, and occlusion re-ID."""
+    t10 = [i * 0.1 for i in range(11)]
+    t20 = [i * 0.1 for i in range(21)]
+
+    # 1. Ballistic quadratic parabola
+    para_trk = MotionTrackInput(
+        track_id="trk_para",
+        entity_id="ent_para",
+        keyframes=tuple(
+            TrajectoryKeyframe(t_s=ts, x=10.0 + 40.0 * ts, y=120.0 - 60.0 * ts + 40.0 * ts * ts)
+            for ts in t10
+        ),
+    )
+    # 2. Circular orbit
+    orbit_trk = MotionTrackInput(
+        track_id="trk_orb",
+        entity_id="ent_orb",
+        keyframes=tuple(
+            TrajectoryKeyframe(
+                t_s=ts,
+                x=100.0 + 40.0 * math.cos(2.0 * math.pi * 0.5 * ts),
+                y=100.0 + 40.0 * math.sin(2.0 * math.pi * 0.5 * ts),
+            )
+            for ts in t20
+        ),
+    )
+    # 3. Piecewise stop-and-go
+    stopgo_trk = MotionTrackInput(
+        track_id="trk_sg",
+        entity_id="ent_sg",
+        keyframes=tuple(
+            TrajectoryKeyframe(
+                t_s=ts,
+                x=30.0 if ts <= 1.0 else 30.0 + 60.0 * (ts - 1.0),
+                y=70.0,
+            )
+            for ts in t20
+        ),
+    )
+
+    de = VideoMotionToSymbolicDeRenderer()
+    proj = SymbolicMotionProjector()
+
+    for label, trk, scene in (
+        ("para", para_trk, "sc_p"),
+        ("orb", orbit_trk, "sc_o"),
+        ("stopgo", stopgo_trk, "sc_sg"),
+    ):
+        clip = MotionClipPacket(tracks=(trk,), scene_id=scene, timestamp_s=1.0)
+        r_nat = de.de_render(clip, tenant_id="t_par_n", scene_id=scene, use_native=True)
+        r_py = de.de_render(clip, tenant_id="t_par_p", scene_id=scene, use_native=False)
+
+        ws_n = HCIRWorkspaceState()
+        ws_p = HCIRWorkspaceState()
+        ws_n.commit_operations(r_nat.operations, author="t", tenant_id="t_par_n")
+        ws_p.commit_operations(r_py.operations, author="t", tenant_id="t_par_p")
+
+        v_n = proj.verify_analysis_by_synthesis(
+            [trk], ws_n.graph, tenant_id="t_par_n", scene_id=scene, use_native=True
+        )
+        v_p = proj.verify_analysis_by_synthesis(
+            [trk], ws_p.graph, tenant_id="t_par_p", scene_id=scene, use_native=False
+        )
+        assert v_n.metrics is not None and v_p.metrics is not None
+        assert v_n.metrics.trajectory_error < 0.05, label
+        assert v_p.metrics.trajectory_error < 0.05, label
+
+        evs_n = [
+            n
+            for n in ws_n.graph.all_nodes()
+            if isinstance(n, EventNode) and n.scope.tenant_id == "t_par_n"
+        ]
+        if label == "orb":
+            assert any(e.event_kind == "motion_orbit" for e in evs_n)
+        elif label == "stopgo":
+            kinds = {e.event_kind for e in evs_n}
+            assert {"motion_rest", "motion_translate"} <= kinds
+            assert any(e.edge_type == HCIREdgeType.BEFORE for e in ws_n.graph.all_edges())
+
+    # Direct Rust vs Python residual check (4-tuple: t_s, x, y, rot -> (pos_err, rot_err))
+    orig_pts = [(k.t_s, k.x, k.y, k.rot) for k in orbit_trk.keyframes]
+    recon_pts = [(k.t_s, k.x + 1.0, k.y, k.rot) for k in orbit_trk.keyframes]
+    pos_err, rot_err = _prs.compute_trajectory_residual(orig_pts, recon_pts, 200.0)
+    assert math.isclose(pos_err, 1.0 / 200.0, rel_tol=1e-6)
+    assert math.isclose(rot_err, 0.0, abs_tol=1e-9)
+
+    # 4. Occluded PNG tracking: object absent on frames 4 and 5, re-identified seamlessly
+    empty_buf = io.BytesIO()
+    Image.new("RGBA", (200, 140), (15, 23, 42, 255)).save(empty_buf, format="PNG")
+    empty_png = empty_buf.getvalue()
+    occl_frames = tuple(
+        (i * 0.1, empty_png if i in (4, 5) else _render_frame(30.0 + 13.0 * i, 70.0))
+        for i in range(11)
+    )
+    tracks = _extract_tracks_from_frames(occl_frames, scene_id="sc_occl", use_native=True)
+    assert len(tracks) == 1
+    assert len(tracks[0].keyframes) == 9
+
+
+def test_m2_motion_capabilities_and_kernel_event_bus() -> None:
+    """KernelServices exposes motion.* capabilities bridged to MotionSessionHub."""
+    ws = HCIRWorkspaceState()
+    services = KernelServices.create_default(workspace=ws)
+    bus = services.event_bus
+    hub = get_motion_hub()
+    hub.clear_all()
+    hub.attach_kernel_event_bus(bus)
+
+    async def _run() -> dict[str, object]:
+        for cap in MOTION_CAPABILITIES:
+            assert await services.capability_resolver.resolve(cap) is not None
+        executor = MotionCapabilityExecutor(workspace=ws, event_bus=bus)
+        res_emit = await executor.execute(
+            {
+                "capability": "motion.emit_patch",
+                "tenant_id": "t_cap",
+                "scene_id": "sc_cap",
+                "ops": [
+                    MotionPatchOp(
+                        op=MotionPatchOpType.UPSERT,
+                        id="m1",
+                        entity_id="ent_1",
+                        node=MotionNode(
+                            op=MotionOp.ORBIT, id="m1", entity_id="ent_1", radius=25.0
+                        ).to_dict(),
+                    ).to_dict()
+                ],
+            }
+        )
+        res_clr = await executor.execute(
+            {"capability": "motion.clear", "tenant_id": "t_cap", "scene_id": "sc_cap"}
+        )
+        return {"emit": res_emit, "clear": res_clr}
+
+    seen_events: list[str] = []
+    bus.subscribe(KernelEventType.MOTION_PATCH_EMITTED, lambda ev: seen_events.append(ev.source))
+    out = asyncio.run(_run())
+    assert out["emit"]["ok"] is True  # type: ignore[index]
+    assert out["clear"]["ok"] is True  # type: ignore[index]
+    assert seen_events == ["motion_capability", "motion_capability"]
+    hub.clear_all()
+
+
+def test_m2_motion_hub_and_websocket_security_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M2-WS: Fail-closed JWT, origin allowlist, authorized_scene_ids, iss/aud, 409, resync & limits."""
+    secret = "m2_motion_security_secret_32_bytes!"
+    monkeypatch.setenv("HBLLM_JWT_SECRET", secret)
+    monkeypatch.setenv("HBLLM_ENV", "production")
+    monkeypatch.delenv("HBLLM_UNSAFE_DEV_AUTH", raising=False)
+    monkeypatch.setenv("HBLLM_WS_ALLOWED_ORIGINS", "https://studio.hbllm.local")
+    monkeypatch.setenv("HBLLM_JWT_ISSUER", "hbllm-auth")
+    monkeypatch.setenv("HBLLM_JWT_AUDIENCE", "hbllm-motion")
+
+    hub = get_motion_hub()
+    hub.clear_all()
+
+    app = FastAPI()
+    app.add_middleware(JWTAuthMiddleware, secret_key=secret)
+    app.include_router(motion_router)
+    client = TestClient(app)
+
+    now = int(time.time())
+    good_ws_tok = jwt.encode(
+        {
+            "tenant_id": "t_mot_sec",
+            "iss": "hbllm-auth",
+            "aud": "hbllm-motion",
+            "authorized_scene_ids": ["mot_ok"],
+            "exp": now + 3600,
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(WebSocketDisconnect) as exc_orig:
+        with client.websocket_connect(
+            f"/studio/motion/ws?scene_id=mot_ok&token={good_ws_tok}",
+            headers={"Origin": "https://evil.host"},
+        ):
+            pass
+    assert exc_orig.value.code == 1008
+
+    with pytest.raises(WebSocketDisconnect) as exc_scene:
+        with client.websocket_connect(
+            f"/studio/motion/ws?scene_id=forbidden&token={good_ws_tok}",
+            headers={"Origin": "https://studio.hbllm.local"},
+        ):
+            pass
+    assert exc_scene.value.code == 1008
+
+    monkeypatch.delenv("HBLLM_JWT_ISSUER", raising=False)
+    monkeypatch.delenv("HBLLM_JWT_AUDIENCE", raising=False)
+    http_tok = jwt.encode(
+        {"tenant_id": "t_mot_sec", "authorized_scene_ids": ["mot_ok"], "exp": now + 3600},
+        secret,
+        algorithm="HS256",
+    )
+
+    r1 = client.post(
+        "/studio/motion/patch",
+        headers={"Authorization": f"Bearer {http_tok}"},
+        json={
+            "scene_id": "mot_ok",
+            "base_revision": 0,
+            "ops": [
+                MotionPatchOp(
+                    op=MotionPatchOpType.UPSERT,
+                    id="m_orb",
+                    entity_id="ent_sat",
+                    node=MotionNode(
+                        op=MotionOp.ORBIT, id="m_orb", entity_id="ent_sat", radius=30.0, omega=1.5
+                    ).to_dict(),
+                ).to_dict()
+            ],
+        },
+    )
+    assert r1.status_code == 200 and r1.json()["revision"] == 1
+
+    r_conflict = client.post(
+        "/studio/motion/patch",
+        headers={"Authorization": f"Bearer {http_tok}"},
+        json={
+            "scene_id": "mot_ok",
+            "base_revision": 0,
+            "ops": [MotionPatchOp(op=MotionPatchOpType.REMOVE, id="m_orb").to_dict()],
+        },
+    )
+    assert r_conflict.status_code == 409
+
+    # Synthesize & UI HTML endpoints
+    r_synth = client.post(
+        "/studio/motion/synthesize",
+        headers={"Authorization": f"Bearer {http_tok}"},
+        json={"scene_id": "mot_ok", "entity_id": "ent_sat", "timestamps": [0.0, 0.5]},
+    )
+    assert r_synth.status_code == 200 and len(r_synth.json()["keyframes"]) == 2
+    assert client.get("/studio/motion").status_code == 401
+    assert (
+        client.get("/studio/motion", headers={"Authorization": f"Bearer {http_tok}"}).status_code
+        == 200
+    )
+
+    orig_max_bytes = hub._max_payload_bytes
+    orig_rate = hub._max_messages_per_second
+    try:
+        with client.websocket_connect(
+            f"/studio/motion/ws?scene_id=mot_ok&token={http_tok}",
+            headers={"Origin": "https://studio.hbllm.local"},
+        ) as ws_conn:
+            snap = ws_conn.receive_json()
+            assert snap["type"] == "motion.patch" and snap["target_revision"] == 1
+
+            # Loop prevention
+            ws_conn.send_json(
+                {
+                    "entity_id": "ent_sat",
+                    "event": "nudge",
+                    "event_origin": MotionEventOrigin.HCIR_PROJECTION.value,
+                }
+            )
+            assert ws_conn.receive_json()["code"] == "event_rejected"
+
+            # Stale revision -> resync + snapshot
+            ws_conn.send_json({"entity_id": "ent_sat", "event": "nudge", "base_revision": 0})
+            err = ws_conn.receive_json()
+            assert err["code"] == "revision_conflict" and err["needs_resync"] is True
+            assert ws_conn.receive_json()["type"] == "motion.patch"
+
+            # Explicit resync
+            ws_conn.send_json({"type": "motion.resync"})
+            assert ws_conn.receive_json()["type"] == "motion.patch"
+
+            # Anti-spoof scene_id + dedup
+            ws_conn.send_json(
+                {
+                    "scene_id": "evil",
+                    "entity_id": "ent_sat",
+                    "event": "nudge",
+                    "base_revision": 1,
+                    "correlation_id": "mc1",
+                }
+            )
+            ack = ws_conn.receive_json()
+            assert ack["type"] == "motion.ack" and ack["scene_id"] == "mot_ok"
+
+            ws_conn.send_json(
+                {
+                    "entity_id": "ent_sat",
+                    "event": "nudge",
+                    "base_revision": 1,
+                    "correlation_id": "mc1",
+                }
+            )
+            assert ws_conn.receive_json()["code"] == "event_rejected"
+
+            # Payload cap & rate limit
+            hub._max_payload_bytes = 64
+            ws_conn.send_text('{"entity_id":"ent_sat","pad":"' + ("a" * 128) + '"}')
+            assert ws_conn.receive_json()["code"] == "payload_too_large"
+            hub._max_payload_bytes = orig_max_bytes
+
+            hub._ws_rate_windows.clear()
+            hub._max_messages_per_second = 1
+            ws_conn.send_json({"type": "ping"})
+            assert ws_conn.receive_json()["type"] == "pong"
+            ws_conn.send_json({"type": "ping"})
+            assert ws_conn.receive_json()["code"] == "rate_limited"
+            hub._max_messages_per_second = orig_rate
+
+        # Mid-session expiry
+        short_exp = now + 10
+        short_tok = jwt.encode(
+            {"tenant_id": "t_mot_sec", "authorized_scene_ids": ["mot_ok"], "exp": short_exp},
+            secret,
+            algorithm="HS256",
+        )
+        fake_now = float(now)
+        monkeypatch.setattr("hbllm.serving.studio.motion.time.time", lambda: fake_now)
+        with client.websocket_connect(
+            f"/studio/motion/ws?scene_id=mot_ok&token={short_tok}",
+            headers={"Origin": "https://studio.hbllm.local"},
+        ) as ws_exp:
+            _ = ws_exp.receive_json()
+            fake_now = float(short_exp + 5)
+            ws_exp.send_json({"type": "ping"})
+            with pytest.raises(WebSocketDisconnect) as exc_mid:
+                ws_exp.receive_text()
+            assert exc_mid.value.code == 1008
+    finally:
+        hub._max_payload_bytes = orig_max_bytes
+        hub._max_messages_per_second = orig_rate
+        hub.clear_all()

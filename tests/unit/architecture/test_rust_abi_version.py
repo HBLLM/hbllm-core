@@ -221,6 +221,10 @@ def test_all_other_native_crates_abi() -> None:
             "synthesize_sensory_field",
             "compute_field_residual",
             "extract_point_clusters",
+            "ExtractedMotionSegment",
+            "extract_motion_segments",
+            "synthesize_motion_track",
+            "compute_trajectory_residual",
         ),
         hbllm_structure_matcher: ("match_relational_schema",),
         hbllm_tokenizer_rs: ("Vocab", "Trainer"),
@@ -256,3 +260,9 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.extract_sensory_field([1.0], 2, 2)
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_point_clusters([], 0.0)
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.extract_motion_segments([], [], [])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.synthesize_motion_track([], [0.0])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.compute_trajectory_residual([], [])

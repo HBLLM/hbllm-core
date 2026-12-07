@@ -11,11 +11,18 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from hbllm.hcir.grounding.contracts.enums import ModalitySource, TrafficClass
+from hbllm.hcir.grounding.contracts.observation import (
+    CoordinateType,
+    ObservationEnvelope,
+    ReferenceFrame,
+)
 from hbllm.hcir.grounding.contracts.scene import (
     _blake3_or_sha256,
     _canonicalize_json_value,
@@ -29,6 +36,7 @@ class MotionOp(StrEnum):
     TRANSLATE = "translate"
     ROTATE = "rotate"
     OSCILLATE = "oscillate"
+    ORBIT = "orbit"
     IMPULSE = "impulse"
     APPROACH = "approach"
     RECEDE = "recede"
@@ -128,6 +136,7 @@ class MotionNode:
     phase_rad: float = 0.0
     axis_x: float = 1.0
     axis_y: float = 0.0
+    radius: float = 0.0
     keyframes: tuple[TrajectoryKeyframe, ...] = ()
     children: tuple[MotionNode, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -159,6 +168,7 @@ class MotionNode:
             "phase_rad": float(self.phase_rad),
             "axis_x": float(self.axis_x),
             "axis_y": float(self.axis_y),
+            "radius": float(self.radius),
         }
         if self.secondary_entity_id is not None:
             out["secondary_entity_id"] = self.secondary_entity_id
@@ -204,6 +214,7 @@ class MotionNode:
             phase_rad=float(data.get("phase_rad", 0.0)),
             axis_x=float(data.get("axis_x", 1.0)),
             axis_y=float(data.get("axis_y", 0.0)),
+            radius=float(data.get("radius", 0.0)),
             keyframes=kfs,
             children=kids,
             metadata=dict(data.get("metadata") or {}),
@@ -478,6 +489,138 @@ class MotionPatch:
             "ops": [op.to_dict() for op in self.ops],
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MotionPatch:
+        raw_ops = data.get("ops") or ()
+        ops = tuple(
+            op if isinstance(op, MotionPatchOp) else MotionPatchOp.from_dict(op) for op in raw_ops
+        )
+        seq = int(data.get("seq", 0))
+        return cls(
+            tenant_id=str(data.get("tenant_id", "default")),
+            scene_id=str(data.get("scene_id", "default")),
+            seq=seq,
+            ops=ops,
+            sim_branch=str(data.get("sim_branch", "main")),
+            timestamp=float(data.get("timestamp", time.time())),
+            type=str(data.get("type", "motion.patch")),
+            base_revision=int(data.get("base_revision", 0)),
+            target_revision=int(data.get("target_revision", seq)),
+            patch_id=str(data.get("patch_id", "")),
+            schema_version=int(data.get("schema_version", 2)),
+            event_origin=MotionEventOrigin(
+                str(data.get("event_origin", MotionEventOrigin.HCIR_PROJECTION.value))
+            ),
+            correlation_id=str(data.get("correlation_id", "")),
+        )
+
+
+@dataclass(frozen=True)
+class MotionInputEvent:
+    """Client-to-server live pose/velocity injection or trajectory edit event."""
+
+    scene_id: str
+    entity_id: str
+    event: str = "pose_update"
+    pose: tuple[float, float, float, float, float] | None = None
+    velocity: tuple[float, float, float] | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    timestamp: float = field(default_factory=time.time)
+    event_origin: MotionEventOrigin = MotionEventOrigin.USER_INPUT
+    correlation_id: str = ""
+    base_revision: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.event_origin, str) and not isinstance(
+            self.event_origin, MotionEventOrigin
+        ):
+            object.__setattr__(self, "event_origin", MotionEventOrigin(self.event_origin))
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "type": "motion.input",
+            "scene_id": self.scene_id,
+            "entity_id": self.entity_id,
+            "event": self.event,
+            "pose": [float(v) for v in self.pose] if self.pose is not None else None,
+            "velocity": [float(v) for v in self.velocity] if self.velocity is not None else None,
+            "payload": dict(self.payload),
+            "timestamp": float(self.timestamp),
+            "event_origin": self.event_origin.value,
+            "correlation_id": self.correlation_id,
+        }
+        if self.base_revision is not None:
+            out["base_revision"] = int(self.base_revision)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MotionInputEvent:
+        raw_pose = data.get("pose")
+        pose: tuple[float, float, float, float, float] | None = None
+        if isinstance(raw_pose, (list, tuple)) and len(raw_pose) >= 2:
+            vals = list(raw_pose) + [0.0, 0.0, 0.0, 1.0, 1.0]
+            pose = (
+                float(vals[0]),
+                float(vals[1]),
+                float(vals[2]),
+                float(vals[3]),
+                float(vals[4]),
+            )
+        raw_vel = data.get("velocity")
+        velocity: tuple[float, float, float] | None = None
+        if isinstance(raw_vel, (list, tuple)) and len(raw_vel) >= 2:
+            vx, vy = float(raw_vel[0]), float(raw_vel[1])
+            vz = float(raw_vel[2]) if len(raw_vel) >= 3 else 0.0
+            velocity = (vx, vy, vz)
+        base_rev = data.get("base_revision")
+        return cls(
+            scene_id=str(data.get("scene_id", "default")),
+            entity_id=str(data.get("entity_id", "ent_0")),
+            event=str(data.get("event", "pose_update")),
+            pose=pose,
+            velocity=velocity,
+            payload=dict(data.get("payload") or {}),
+            timestamp=float(data.get("timestamp", time.time())),
+            event_origin=MotionEventOrigin(
+                str(data.get("event_origin", MotionEventOrigin.USER_INPUT.value))
+            ),
+            correlation_id=str(data.get("correlation_id", "")),
+            base_revision=int(base_rev) if base_rev is not None else None,
+        )
+
+    def to_observation_envelope(
+        self,
+        tenant_id: str,
+        sequence_number: int = 0,
+    ) -> ObservationEnvelope:
+        """Convert interactive motion input into a governed ``ObservationEnvelope``."""
+        frame = ReferenceFrame.generic_nd(
+            dimensions=3,
+            coordinate_type=CoordinateType.CONTINUOUS,
+            frame_id=f"motion_{self.scene_id}",
+            axes=("x", "y", "z"),
+            unit="px",
+        )
+        return ObservationEnvelope.create(
+            observation_id=f"obs_mot_{uuid.uuid4().hex[:10]}",
+            source_modality=ModalitySource.KINESTHETIC,
+            source_channel_id=f"motion:{tenant_id}:{self.scene_id}:{self.entity_id}",
+            traffic_class=TrafficClass.CLASS_TELEMETRY,
+            sequence_number=max(0, int(sequence_number)),
+            raw_payload_ref=f"motion://{tenant_id}/{self.scene_id}/{self.entity_id}/{self.event}",
+            metadata={
+                "tenant_id": tenant_id,
+                "scene_id": self.scene_id,
+                "entity_id": self.entity_id,
+                "event": self.event,
+                "pose": list(self.pose) if self.pose is not None else None,
+                "velocity": list(self.velocity) if self.velocity is not None else None,
+                "payload": dict(self.payload),
+            },
+            wall_timestamp=self.timestamp if self.timestamp > 0 else time.time(),
+            reference_frame=frame,
+        )
+
 
 @dataclass(frozen=True)
 class GroundTruthMotionEvent:
@@ -541,6 +684,7 @@ __all__ = [
     "MotionAlternative",
     "MotionClipPacket",
     "MotionEventOrigin",
+    "MotionInputEvent",
     "MotionNode",
     "MotionOp",
     "MotionPatch",

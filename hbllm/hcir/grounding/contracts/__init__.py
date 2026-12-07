@@ -7,6 +7,7 @@ from hbllm.hcir.grounding.contracts.actions import (
     SymbolicActionIntent,
 )
 from hbllm.hcir.grounding.contracts.audio_scene import (
+    AudioEventOrigin,
     AudioInputEvent,
     AudioPatch,
     AudioPatchOp,
@@ -50,6 +51,7 @@ from hbllm.hcir.grounding.contracts.motion_scene import (
     MotionAlternative,
     MotionClipPacket,
     MotionEventOrigin,
+    MotionInputEvent,
     MotionNode,
     MotionOp,
     MotionPatch,
@@ -183,6 +185,7 @@ __all__ = [
     # Symbolic Audio & Soundscape
     "SoundOp",
     "AudioPatchOpType",
+    "AudioEventOrigin",
     "EnvelopeADSR",
     "AudioPlacement",
     "SoundNode",
@@ -215,6 +218,7 @@ __all__ = [
     "MotionOp",
     "MotionPatchOpType",
     "MotionEventOrigin",
+    "MotionInputEvent",
     "TrajectoryKeyframe",
     "MotionNode",
     "MotionProvenance",

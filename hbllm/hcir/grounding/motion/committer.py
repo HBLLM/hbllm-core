@@ -10,6 +10,7 @@ from typing import Any
 from hbllm.hcir.graph import CognitiveGraph, HCIREdge
 from hbllm.hcir.grounding.contracts.motion_scene import (
     MotionNode,
+    MotionOp,
     MotionPrimitiveHypothesis,
     TrajectoryKeyframe,
 )
@@ -81,6 +82,7 @@ class MotionHypothesisCommitter:
         promoted_hyp_ids: list[str] = []
         rejected_hyp_ids: list[str] = []
         seen_entities: set[str] = set()
+        per_entity_unary: dict[str, list[tuple[float, str]]] = {}
 
         for hnode in hyps:
             conf = float(hnode.confidence if hnode.confidence is not None else 0.0)
@@ -175,10 +177,31 @@ class MotionHypothesisCommitter:
                         ),
                     )
                 )
+                mform = ev_data.get("motion_form")
+                if isinstance(mform, Mapping) and mform.get("secondary_entity_id") is None:
+                    per_entity_unary.setdefault(ent_id, []).append((ev_ts, ev_id))
 
             promoted_hyp_ids.append(hnode.id)
             validated = hnode.model_copy(update={"lifecycle": NodeLifecycle.VALIDATED})
             ops.append(TransactionOperation(op=TransactionOp.UPSERT_NODE, node=validated))
+
+        for items in per_entity_unary.values():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda pair: (pair[0], pair[1]))
+            for i in range(len(items) - 1):
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.ADD_EDGE,
+                        edge=HCIREdge(
+                            id=f"e_mbef_{uuid.uuid4().hex[:10]}",
+                            edge_type=HCIREdgeType.BEFORE,
+                            sources=[items[i][1]],
+                            targets=[items[i + 1][1]],
+                            provenance=prov,
+                        ),
+                    )
+                )
 
         return MotionPromotionResult(
             promoted_entity_ids=promoted_ent_ids,
@@ -277,6 +300,10 @@ class MotionHypothesisCommitter:
                         )
                         for k in mnode.keyframes
                     )
+                    avg_scale = 0.5 * (
+                        abs(float(frame_transform.transform.sx))
+                        + abs(float(frame_transform.transform.sy))
+                    )
                     transformed = MotionNode(
                         op=mnode.op,
                         id=mnode.id,
@@ -295,11 +322,16 @@ class MotionHypothesisCommitter:
                         az=mnode.az,
                         rot0=mnode.rot0 + float(frame_transform.transform.rot),
                         omega=mnode.omega,
-                        amplitude=mnode.amplitude,
+                        amplitude=mnode.amplitude * avg_scale,
                         freq_hz=mnode.freq_hz,
-                        phase_rad=mnode.phase_rad,
+                        phase_rad=(
+                            mnode.phase_rad + float(frame_transform.transform.rot)
+                            if mnode.op == MotionOp.ORBIT
+                            else mnode.phase_rad
+                        ),
                         axis_x=rax,
                         axis_y=ray,
+                        radius=mnode.radius * avg_scale,
                         keyframes=new_kfs,
                         metadata=dict(mnode.metadata),
                     )

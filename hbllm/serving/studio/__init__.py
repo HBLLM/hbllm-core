@@ -22,6 +22,7 @@ from hbllm.serving.studio.hcir_epistemics import router as hcir_epistemics_route
 from hbllm.serving.studio.knowledge_graph import router as knowledge_graph_router
 from hbllm.serving.studio.learning import router as learning_router
 from hbllm.serving.studio.memory import router as memory_router
+from hbllm.serving.studio.motion import router as motion_router
 from hbllm.serving.studio.perception import router as perception_router
 from hbllm.serving.studio.persona import router as persona_router
 from hbllm.serving.studio.plugins import router as plugins_router
@@ -50,3 +51,4 @@ router.include_router(rbac_router, tags=["studio:rbac"])
 router.include_router(canvas_router, tags=["studio:canvas"])
 router.include_router(soundscape_router, tags=["studio:audio"])
 router.include_router(sensory_router, tags=["studio:sensory"])
+router.include_router(motion_router, tags=["studio:motion"])

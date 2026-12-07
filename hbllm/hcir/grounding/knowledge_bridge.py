@@ -15,8 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.hcir.graph import CognitiveGraph, HCIREdge
+from hbllm.hcir.grounding.contracts.motion_scene import MotionOp
 from hbllm.hcir.grounding.sensory.cross_modal import _modality_group, _node_modality_and_time
 from hbllm.hcir.nodes import (
+    AcousticConceptNode,
     AudioObservationNode,
     BeliefNode,
     ConceptNode,
@@ -45,6 +47,58 @@ _LOWER_BOUND_RE = re.compile(
     r"|(?:<=?)\s*(-?\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
+_DISCRETE_OP_RE = re.compile(
+    r"(?:==)\s*['\"]?([a-zA-Z0-9_\-]+)['\"]?"
+    r"|\b(?:state|status)?\s*is\s+not\s+['\"]?([a-zA-Z0-9_\-]+)['\"]?"
+    r"|\b(?:!=)\s*['\"]?([a-zA-Z0-9_\-]+)['\"]?"
+    r"|\b(?:state|status)\s+(?:is|=|equals)\s+['\"]?([a-zA-Z0-9_\-]+)['\"]?"
+    r"|\bis\s+(?!not\b|a\b|an\b|the\b|above\b|over\b|below\b|under\b|greater\b|less\b|more\b|fewer\b|at\b)([a-zA-Z0-9_\-]+)\b",
+    re.IGNORECASE,
+)
+_DISCRETE_STOP_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "above",
+        "over",
+        "below",
+        "under",
+        "greater",
+        "less",
+        "more",
+        "fewer",
+        "at",
+        "not",
+        "equal",
+        "equals",
+        "measured",
+        "observed",
+        "found",
+        "known",
+        "always",
+        "never",
+    }
+)
+
+
+def _build_motion_expectation_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    patterns: list[tuple[str, re.Pattern[str]]] = []
+    for op in MotionOp:
+        if op == MotionOp.COMPOSITE:
+            continue
+        val = op.value
+        stem = val[:-1] if val.endswith("e") and len(val) > 4 else val
+        pat = re.compile(
+            rf"(?P<neg>\b(?:not|never|cannot|can't|doesn't|does\s+not|is\s+not|isn't)\s+(?:\w+\s+){{0,2}})?"
+            rf"\b(?:{re.escape(val)}|{re.escape(stem)}(?:s|es|ed|ing|ion|s)?)\b",
+            re.IGNORECASE,
+        )
+        patterns.append((val, pat))
+    return tuple(patterns)
+
+
+_MOTION_EXPECTATION_PATTERNS = _build_motion_expectation_patterns()
 
 
 @dataclass(frozen=True)
@@ -110,6 +164,8 @@ def _extract_tokens(text: str) -> list[str]:
 
 
 def _classify_node_modality(node: HCIRNode) -> str | None:
+    if isinstance(node, AcousticConceptNode):
+        return "audio"
     if isinstance(node, VisualObservationNode):
         return "vision"
     if isinstance(node, AudioObservationNode):
@@ -152,7 +208,9 @@ def _node_matches_scene(node: HCIRNode, tenant_id: str, scene_id: str) -> bool:
 
 
 def _is_readable_concept(node: HCIRNode, tenant_id: str) -> bool:
-    if not isinstance(node, ConceptNode) or isinstance(node, GroundedConceptNode):
+    if not isinstance(node, ConceptNode) or isinstance(
+        node, (GroundedConceptNode, AcousticConceptNode)
+    ):
         return False
     if node.lifecycle == NodeLifecycle.FORGOTTEN:
         return False
@@ -173,7 +231,11 @@ def _is_readable_belief(node: HCIRNode, tenant_id: str) -> bool:
 
 def _node_words(node: HCIRNode, lexicon_by_target: Mapping[str, list[str]]) -> list[str]:
     words: list[str] = []
-    if isinstance(node, PhysicalEntityNode) and node.entity_type == "visual_text":
+    if isinstance(node, AcousticConceptNode):
+        lbl = node.semantic_label or node.properties.get("semantic_label")
+        if isinstance(lbl, str) and lbl:
+            words.extend(_extract_tokens(lbl))
+    elif isinstance(node, PhysicalEntityNode) and node.entity_type == "visual_text":
         txt = str(node.properties.get("text") or "")
         words.extend(_extract_tokens(txt))
     elif isinstance(node, EventNode) and node.event_kind == "acoustic_speech":
@@ -210,19 +272,29 @@ class MultimodalKnowledgeBridge:
                 HCIREdgeType.OVERLAPPING,
             }
         )
+        acoustic_edges = frozenset({HCIREdgeType.INSTANCE_OF, HCIREdgeType.EXEMPLAR_OF})
         for _ in range(max_hops):
             next_frontier: list[str] = []
             for nid in frontier:
+                cur_node = graph.get_node(nid)
                 for edge in [*graph.edges_from(nid), *graph.edges_to(nid)]:
                     if edge.edge_type not in allowed_edges:
-                        continue
+                        if edge.edge_type not in acoustic_edges:
+                            continue
+                        endpoints = [graph.get_node(pid) for pid in [*edge.sources, *edge.targets]]
+                        if not isinstance(cur_node, AcousticConceptNode) and not any(
+                            isinstance(ep, AcousticConceptNode) for ep in endpoints
+                        ):
+                            continue
                     for peer_id in [*edge.sources, *edge.targets]:
                         if peer_id in visited:
                             continue
                         pnode = graph.get_node(peer_id)
                         if pnode is None or pnode.scope.tenant_id != tenant_id:
                             continue
-                        if isinstance(pnode, (ConceptNode, BeliefNode)):
+                        if isinstance(pnode, (ConceptNode, BeliefNode)) and not isinstance(
+                            pnode, AcousticConceptNode
+                        ):
                             continue
                         visited.add(peer_id)
                         next_frontier.append(peer_id)
@@ -552,27 +624,41 @@ class MultimodalKnowledgeBridge:
             if not linked_nodes:
                 continue
 
-            # Extract numeric measurements from WorldVariableNode / sensory / motion events
+            # Extract numeric, discrete, and kinematic measurements from linked percepts
             numeric_vals: list[tuple[str, float]] = []
+            discrete_vals: list[tuple[str, str]] = []
+            motion_kinds: list[tuple[str, str]] = []
             for ln in linked_nodes:
-                if (
-                    isinstance(ln, WorldVariableNode)
-                    and isinstance(ln.value, (int, float))
-                    and not isinstance(ln.value, bool)
-                ):
-                    numeric_vals.append((ln.id, float(ln.value)))
+                if isinstance(ln, WorldVariableNode):
+                    if isinstance(ln.value, bool):
+                        discrete_vals.append((ln.id, "true" if ln.value else "false"))
+                    elif isinstance(ln.value, (int, float)):
+                        numeric_vals.append((ln.id, float(ln.value)))
+                    elif isinstance(ln.value, str) and ln.value.strip():
+                        discrete_vals.append((ln.id, _norm_term(ln.value)))
                 elif isinstance(ln, EventNode) and ln.event_kind.startswith("sensory_"):
                     v = ln.event_data.get("value")
-                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if isinstance(v, bool):
+                        discrete_vals.append((ln.id, "true" if v else "false"))
+                    elif isinstance(v, (int, float)):
                         numeric_vals.append((ln.id, float(v)))
+                    elif isinstance(v, str) and v.strip():
+                        discrete_vals.append((ln.id, _norm_term(v)))
                 elif isinstance(ln, EventNode) and ln.event_kind.startswith("motion_"):
                     mform = ln.event_data.get("motion_form")
+                    mkind = (
+                        str(mform.get("op")).lower()
+                        if isinstance(mform, Mapping) and mform.get("op")
+                        else ln.event_kind.removeprefix("motion_").lower()
+                    )
+                    if mkind:
+                        motion_kinds.append((ln.id, mkind))
                     if isinstance(mform, Mapping):
                         spd = float(mform.get("vx", 0.0)) ** 2 + float(mform.get("vy", 0.0)) ** 2
                         if spd > 0.0:
                             numeric_vals.append((ln.id, spd**0.5))
 
-            if not numeric_vals:
+            if not numeric_vals and not discrete_vals and not motion_kinds:
                 continue
 
             for belief in self._related_beliefs_for_concept(graph, node, tenant_id=tenant_id):
@@ -580,29 +666,78 @@ class MultimodalKnowledgeBridge:
                     continue
                 checked_beliefs.add(belief.id)
                 text_to_parse = str(belief.properties.get("sentence") or belief.statement or "")
+
+                ev_id: str | None = None
+                measured: float | str | None = None
+                exp_sum = ""
+                satisfied: bool | None = None
+                delta = 1.0
+                err_mag = 1.0
+
                 up_m = _UPPER_BOUND_RE.search(text_to_parse)
                 lo_m = _LOWER_BOUND_RE.search(text_to_parse)
-                if up_m is None and lo_m is None:
+                if numeric_vals and (up_m is not None or lo_m is not None):
+                    if up_m is not None:
+                        thresh = float(up_m.group(1) or up_m.group(2))
+                        op_mode = "gt"
+                        exp_sum = f"> {thresh}"
+                    else:
+                        assert lo_m is not None
+                        thresh = float(lo_m.group(1) or lo_m.group(2))
+                        op_mode = "lt"
+                        exp_sum = f"< {thresh}"
+                    numeric_vals.sort(
+                        key=lambda item: (0 if item[0].startswith("var_") else 1, item[0])
+                    )
+                    ev_id, num_measured = numeric_vals[0]
+                    measured = num_measured
+                    satisfied = (
+                        (num_measured >= thresh) if op_mode == "gt" else (num_measured <= thresh)
+                    )
+                    delta = abs(num_measured - thresh)
+                    err_mag = min(1.0, delta / max(1.0, abs(thresh)))
+                elif motion_kinds:
+                    motion_match: tuple[str, bool] | None = None
+                    for kind_val, pat in _MOTION_EXPECTATION_PATTERNS:
+                        m = pat.search(text_to_parse)
+                        if m is not None:
+                            motion_match = (kind_val, bool(m.group("neg")))
+                            break
+                    if motion_match is not None:
+                        expected_kind, negated = motion_match
+                        ev_id, observed_kind = sorted(motion_kinds, key=lambda x: x[0])[0]
+                        observed_set = {mk for _, mk in motion_kinds}
+                        measured = observed_kind
+                        satisfied = (
+                            (expected_kind not in observed_set)
+                            if negated
+                            else (expected_kind in observed_set)
+                        )
+                        exp_sum = f"!= {expected_kind}" if negated else f"== {expected_kind}"
+                elif discrete_vals:
+                    disc_m = _DISCRETE_OP_RE.search(text_to_parse)
+                    if disc_m is not None:
+                        g_eq, g_is_not, g_neq, g_state_is, g_bare_is = disc_m.groups()
+                        raw_expected = g_eq or g_is_not or g_neq or g_state_is or g_bare_is or ""
+                        norm_expected = _norm_term(raw_expected)
+                        if norm_expected and norm_expected not in _DISCRETE_STOP_WORDS:
+                            negated = bool(g_is_not or g_neq)
+                            discrete_vals.sort(
+                                key=lambda item: (0 if item[0].startswith("var_") else 1, item[0])
+                            )
+                            ev_id, obs_disc = discrete_vals[0]
+                            measured = obs_disc
+                            satisfied = (
+                                (obs_disc != norm_expected)
+                                if negated
+                                else (obs_disc == norm_expected)
+                            )
+                            exp_sum = f"!= {norm_expected}" if negated else f"== {norm_expected}"
+
+                if satisfied is None or ev_id is None:
                     continue
 
-                if up_m is not None:
-                    thresh = float(up_m.group(1) or up_m.group(2))
-                    op_mode = "gt"
-                    exp_sum = f"> {thresh}"
-                else:
-                    assert lo_m is not None
-                    thresh = float(lo_m.group(1) or lo_m.group(2))
-                    op_mode = "lt"
-                    exp_sum = f"< {thresh}"
-
-                # Prefer WorldVariableNode if present, else first numeric event
-                numeric_vals.sort(
-                    key=lambda item: (0 if item[0].startswith("var_") else 1, item[0])
-                )
-                ev_id, measured = numeric_vals[0]
-                satisfied = (measured >= thresh) if op_mode == "gt" else (measured <= thresh)
                 verdict = "supports" if satisfied else "contradicts"
-
                 checks.append(
                     BookEvidenceCheck(
                         belief_id=belief.id,
@@ -641,8 +776,8 @@ class MultimodalKnowledgeBridge:
                         prediction_id=belief.id,
                         predicted_value={"expected": exp_sum, "statement": belief.statement},
                         observed_value={"measured": measured, "evidence_node_id": ev_id},
-                        delta=abs(measured - thresh),
-                        error_magnitude=min(1.0, abs(measured - thresh) / max(1.0, abs(thresh))),
+                        delta=delta,
+                        error_magnitude=err_mag,
                         suspected_cause="book_claim_contradicted_by_live_perception",
                         properties={"scene_id": scene_id, "concept_id": node.id},
                     )

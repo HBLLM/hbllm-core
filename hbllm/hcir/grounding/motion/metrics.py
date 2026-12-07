@@ -58,6 +58,7 @@ def evaluate_motion_verification(
     spatial_scale: float = 200.0,
     ground_truth_events: Sequence[GroundTruthMotionEvent | Mapping[str, Any]] | None = None,
     predicted_semantic_labels: Mapping[str, str] | None = None,
+    use_native: bool = True,
 ) -> MotionVerificationMetrics:
     """Evaluate symbolic motion reconstruction across 4 independent channels."""
     scale = max(1.0, float(spatial_scale))
@@ -71,6 +72,21 @@ def evaluate_motion_verification(
             pos_errs.append(1.0)
             vel_errs.append(1.0)
             continue
+
+        if use_native:
+            try:
+                import hbllm_perception_rs  # type: ignore[import-not-found]
+
+                te, ke = hbllm_perception_rs.compute_trajectory_residual(
+                    [(k.t_s, k.x, k.y, k.z) for k in orig],
+                    [(k.t_s, k.x, k.y, k.z) for k in recon],
+                    spatial_scale=scale,
+                )
+                pos_errs.append(float(te))
+                vel_errs.append(float(ke))
+                continue
+            except ImportError:
+                pass
 
         orig_v = _finite_vel(orig)
         recon_v = _finite_vel(recon)

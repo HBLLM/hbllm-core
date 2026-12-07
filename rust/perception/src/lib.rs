@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 pub mod audio_primitives;
 pub mod change_detector;
+pub mod motion_primitives;
 pub mod preprocessing;
 pub mod primitives;
 pub mod sensory_primitives;
@@ -19,6 +20,11 @@ use audio_primitives::{
     synthesize_primitives_to_pcm, ExtractedAudioPrimitive,
 };
 use change_detector::ChangeDetector;
+use motion_primitives::{
+    compute_trajectory_residual as compute_trajectory_residual_rs,
+    extract_motion_segments as extract_motion_segments_rs,
+    synthesize_motion_track as synthesize_motion_track_rs, ExtractedMotionSegment, SynthesizedPose,
+};
 use preprocessing::{perceptual_hash, preprocess_image};
 use primitives::{compute_rgba_residual, extract_primitives_from_rgba, ExtractedPrimitive};
 use sensory_primitives::{
@@ -1173,6 +1179,185 @@ pub fn extract_point_clusters(
         .collect())
 }
 
+#[pyclass(
+    name = "ExtractedMotionSegment",
+    module = "hbllm_perception_rs",
+    get_all
+)]
+#[derive(Clone)]
+pub struct PyExtractedMotionSegment {
+    pub kind: String,
+    pub start_s: f64,
+    pub duration_s: f64,
+    pub x0: f64,
+    pub y0: f64,
+    pub z0: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub ax: f64,
+    pub ay: f64,
+    pub az: f64,
+    pub rot0: f64,
+    pub omega: f64,
+    pub amplitude: f64,
+    pub freq_hz: f64,
+    pub phase_rad: f64,
+    pub axis_x: f64,
+    pub axis_y: f64,
+    pub radius: f64,
+    pub confidence: f64,
+}
+
+impl From<ExtractedMotionSegment> for PyExtractedMotionSegment {
+    fn from(s: ExtractedMotionSegment) -> Self {
+        Self {
+            kind: s.kind,
+            start_s: s.start_s,
+            duration_s: s.duration_s,
+            x0: s.x0,
+            y0: s.y0,
+            z0: s.z0,
+            vx: s.vx,
+            vy: s.vy,
+            vz: s.vz,
+            ax: s.ax,
+            ay: s.ay,
+            az: s.az,
+            rot0: s.rot0,
+            omega: s.omega,
+            amplitude: s.amplitude,
+            freq_hz: s.freq_hz,
+            phase_rad: s.phase_rad,
+            axis_x: s.axis_x,
+            axis_y: s.axis_y,
+            radius: s.radius,
+            confidence: s.confidence,
+        }
+    }
+}
+
+fn _dict_f64(d: &Bound<'_, PyDict>, key: &str, default: f64) -> f64 {
+    d.get_item(key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.extract::<f64>().ok())
+        .unwrap_or(default)
+}
+
+fn _extract_motion_seg_arg(obj: &Bound<'_, PyAny>) -> PyResult<ExtractedMotionSegment> {
+    if let Ok(seg) = obj.extract::<PyExtractedMotionSegment>() {
+        return Ok(ExtractedMotionSegment {
+            kind: seg.kind,
+            start_s: seg.start_s,
+            duration_s: seg.duration_s,
+            x0: seg.x0,
+            y0: seg.y0,
+            z0: seg.z0,
+            vx: seg.vx,
+            vy: seg.vy,
+            vz: seg.vz,
+            ax: seg.ax,
+            ay: seg.ay,
+            az: seg.az,
+            rot0: seg.rot0,
+            omega: seg.omega,
+            amplitude: seg.amplitude,
+            freq_hz: seg.freq_hz,
+            phase_rad: seg.phase_rad,
+            axis_x: seg.axis_x,
+            axis_y: seg.axis_y,
+            radius: seg.radius,
+            confidence: seg.confidence,
+        });
+    }
+    let d = obj.downcast::<PyDict>().map_err(|_| {
+        pyo3::exceptions::PyTypeError::new_err("Expected dict or ExtractedMotionSegment")
+    })?;
+    let kind = d
+        .get_item("kind")?
+        .or(d.get_item("op")?)
+        .and_then(|v| v.extract::<String>().ok())
+        .unwrap_or_else(|| "rest".to_string());
+    Ok(ExtractedMotionSegment {
+        kind,
+        start_s: _dict_f64(d, "start_s", 0.0),
+        duration_s: _dict_f64(d, "duration_s", 0.0),
+        x0: _dict_f64(d, "x0", 0.0),
+        y0: _dict_f64(d, "y0", 0.0),
+        z0: _dict_f64(d, "z0", 0.0),
+        vx: _dict_f64(d, "vx", 0.0),
+        vy: _dict_f64(d, "vy", 0.0),
+        vz: _dict_f64(d, "vz", 0.0),
+        ax: _dict_f64(d, "ax", 0.0),
+        ay: _dict_f64(d, "ay", 0.0),
+        az: _dict_f64(d, "az", 0.0),
+        rot0: _dict_f64(d, "rot0", 0.0),
+        omega: _dict_f64(d, "omega", 0.0),
+        amplitude: _dict_f64(d, "amplitude", 0.0),
+        freq_hz: _dict_f64(d, "freq_hz", 0.0),
+        phase_rad: _dict_f64(d, "phase_rad", 0.0),
+        axis_x: _dict_f64(d, "axis_x", 1.0),
+        axis_y: _dict_f64(d, "axis_y", 0.0),
+        radius: _dict_f64(d, "radius", 0.0),
+        confidence: _dict_f64(d, "confidence", 0.9),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (timestamps, xs, ys, zs=None, rots=None, speed_threshold=1.5, accel_threshold=5.0))]
+pub fn extract_motion_segments(
+    timestamps: Vec<f64>,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Option<Vec<f64>>,
+    rots: Option<Vec<f64>>,
+    speed_threshold: f64,
+    accel_threshold: f64,
+) -> PyResult<Vec<PyExtractedMotionSegment>> {
+    let n = timestamps.len();
+    let zs_vec = zs.unwrap_or_else(|| vec![0.0; n]);
+    let rots_vec = rots.unwrap_or_else(|| vec![0.0; n]);
+    let segs = extract_motion_segments_rs(
+        &timestamps,
+        &xs,
+        &ys,
+        &zs_vec,
+        &rots_vec,
+        speed_threshold,
+        accel_threshold,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(segs
+        .into_iter()
+        .map(PyExtractedMotionSegment::from)
+        .collect())
+}
+
+#[pyfunction]
+pub fn synthesize_motion_track(
+    segments: Vec<Bound<'_, PyAny>>,
+    timestamps: Vec<f64>,
+) -> PyResult<Vec<SynthesizedPose>> {
+    let mut parsed = Vec::with_capacity(segments.len());
+    for item in &segments {
+        parsed.push(_extract_motion_seg_arg(item)?);
+    }
+    synthesize_motion_track_rs(&parsed, &timestamps)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (orig, recon, spatial_scale=200.0))]
+pub fn compute_trajectory_residual(
+    orig: Vec<(f64, f64, f64, f64)>,
+    recon: Vec<(f64, f64, f64, f64)>,
+    spatial_scale: f64,
+) -> PyResult<(f64, f64)> {
+    compute_trajectory_residual_rs(&orig, &recon, spatial_scale)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVisionEngine>()?;
@@ -1182,6 +1367,7 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExtractedSignalPrimitive>()?;
     m.add_class::<PyExtractedFieldPrimitive>()?;
     m.add_class::<PyExtractedPointCluster>()?;
+    m.add_class::<PyExtractedMotionSegment>()?;
     m.add_function(wrap_pyfunction!(extract_visual_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(compute_image_residual, m)?)?;
     m.add_function(wrap_pyfunction!(extract_audio_primitives, m)?)?;
@@ -1198,5 +1384,8 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(synthesize_sensory_field, m)?)?;
     m.add_function(wrap_pyfunction!(compute_field_residual, m)?)?;
     m.add_function(wrap_pyfunction!(extract_point_clusters, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_motion_segments, m)?)?;
+    m.add_function(wrap_pyfunction!(synthesize_motion_track, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_trajectory_residual, m)?)?;
     Ok(())
 }

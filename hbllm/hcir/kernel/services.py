@@ -519,6 +519,10 @@ class KernelServices:
             MATH_CAPABILITIES,
             MathCapabilityExecutor,
         )
+        from hbllm.hcir.capabilities.motion_capabilities import (
+            MOTION_CAPABILITIES,
+            MotionCapabilityExecutor,
+        )
         from hbllm.hcir.capabilities.sensory_capabilities import (
             SENSORY_CAPABILITIES,
             SensoryCapabilityExecutor,
@@ -560,12 +564,14 @@ class KernelServices:
 
         shared_canvas_projector: Any | None = None
         from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
+        from hbllm.hcir.grounding.motion.projector import SymbolicMotionProjector
         from hbllm.hcir.grounding.scene.projector import SymbolicSceneProjector
         from hbllm.hcir.grounding.sensory.projector import SymbolicSensoryProjector
 
         shared_canvas_projector = SymbolicSceneProjector()
         shared_audio_projector = SymbolicAudioProjector()
         shared_sensory_projector = SymbolicSensoryProjector()
+        shared_motion_projector = SymbolicMotionProjector()
         for sys_cap, sys_exec in [
             *[
                 (
@@ -614,6 +620,18 @@ class KernelServices:
                     ),
                 )
                 for c in SENSORY_CAPABILITIES
+            ],
+            *[
+                (
+                    c,
+                    MotionCapabilityExecutor(
+                        default_capability=c,
+                        workspace=workspace,
+                        event_bus=event_bus,
+                        projector=shared_motion_projector,
+                    ),
+                )
+                for c in MOTION_CAPABILITIES
             ],
         ]:
             _reg(
