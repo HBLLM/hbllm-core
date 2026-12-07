@@ -59,6 +59,7 @@ KNOWLEDGE_BRIDGE = ROOT_DIR / "hbllm" / "hcir" / "grounding" / "knowledge_bridge
 EXTRA_FILES = (
     KNOWLEDGE_BRIDGE,
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "active_multimodal_learner.py",
+    ROOT_DIR / "hbllm" / "hcir" / "grounding" / "live_multimodal_stream.py",
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "multimodal_dialogue.py",
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "audio" / "committer.py",
     ROOT_DIR / "hbllm" / "hcir" / "grounding" / "audio" / "native_speech.py",

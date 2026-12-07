@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import base64
+import json
+import logging
+import os
+import time
+from collections import defaultdict, deque
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+import jwt as pyjwt
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from hbllm.hcir.grounding.active_multimodal_learner import ActiveMultimodalLearner
@@ -16,10 +22,14 @@ from hbllm.hcir.grounding.audio.native_speech import (
     synthesize_text_speech,
 )
 from hbllm.hcir.grounding.knowledge_bridge import MultimodalKnowledgeBridge
+from hbllm.hcir.grounding.live_multimodal_stream import LiveMultimodalStreamSession
 from hbllm.hcir.grounding.multimodal_dialogue import MultimodalDialogueRuntime
 from hbllm.hcir.grounding.scene.visual_concepts import VisualConceptGroundingEngine
 from hbllm.hcir.grounding.sensory.cross_modal import CrossModalBindingEngine
-from hbllm.serving.studio.helpers import get_tenant_id, resolve_studio_workspace
+from hbllm.network.messages import Message, MessageType
+from hbllm.serving.studio.helpers import get_bus, get_tenant_id, resolve_studio_workspace
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 _bridge = MultimodalKnowledgeBridge()
@@ -440,3 +450,345 @@ async def synthesize_speech_endpoint(
         "wav_size_bytes": len(wav_b),
         "audio_wav_b64": base64.b64encode(wav_b).decode("ascii"),
     }
+
+
+def _resolve_ws_secret(ws: WebSocket) -> str:
+    secret_key = os.environ.get("HBLLM_JWT_SECRET", "")
+    if secret_key:
+        return secret_key
+    app = getattr(ws, "app", None)
+    for mw in getattr(app, "user_middleware", ()):
+        kwargs = getattr(mw, "kwargs", {})
+        if isinstance(kwargs, dict) and kwargs.get("secret_key"):
+            return str(kwargs["secret_key"])
+    return ""
+
+
+class MultimodalStreamHub:
+    """Tenant- and scene-isolated WebSocket hub driving live multimodal perception loops."""
+
+    def __init__(
+        self,
+        *,
+        max_payload_bytes: int = 2_097_152,
+        max_messages_per_second: int = 60,
+    ) -> None:
+        self._max_payload_bytes = max(1024, int(max_payload_bytes))
+        self._max_messages_per_second = max(1, int(max_messages_per_second))
+        self._subscribers: dict[tuple[str, str], set[WebSocket]] = defaultdict(set)
+        self._sessions: dict[tuple[str, str], LiveMultimodalStreamSession] = {}
+        self._rate_windows: dict[int, deque[float]] = defaultdict(deque)
+
+    @property
+    def max_payload_bytes(self) -> int:
+        return self._max_payload_bytes
+
+    def is_origin_allowed(self, origin: str | None) -> bool:
+        raw_allow = os.environ.get("HBLLM_WS_ALLOWED_ORIGINS", "").strip()
+        if not raw_allow:
+            return True
+        allowed = {item.strip().rstrip("/") for item in raw_allow.split(",") if item.strip()}
+        if not origin:
+            return False
+        return origin.strip().rstrip("/") in allowed
+
+    def check_rate_limit(self, ws: WebSocket, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else float(now)
+        win = self._rate_windows[id(ws)]
+        cutoff = t - 1.0
+        while win and win[0] <= cutoff:
+            win.popleft()
+        if len(win) >= self._max_messages_per_second:
+            return False
+        win.append(t)
+        return True
+
+    def register(self, tenant_id: str, scene_id: str, ws: WebSocket) -> None:
+        self._subscribers[(tenant_id, scene_id)].add(ws)
+
+    def unregister(self, tenant_id: str, scene_id: str, ws: WebSocket) -> None:
+        key = (tenant_id, scene_id)
+        subs = self._subscribers.get(key)
+        if subs is not None:
+            subs.discard(ws)
+            if not subs:
+                self._subscribers.pop(key, None)
+        self._rate_windows.pop(id(ws), None)
+
+    def get_or_create_session(
+        self, workspace: Any, *, tenant_id: str, scene_id: str
+    ) -> LiveMultimodalStreamSession:
+        key = (tenant_id, scene_id)
+        sess = self._sessions.get(key)
+        if sess is None:
+            sess = LiveMultimodalStreamSession(
+                workspace,
+                tenant_id=tenant_id,
+                scene_id=scene_id,
+                visual_concepts=_vis_concepts,
+                speech_engine=_speech_engine,
+                bridge=_bridge,
+            )
+            self._sessions[key] = sess
+        return sess
+
+    def list_sessions_for_tenant(self, tenant_id: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for (t_id, s_id), sess in sorted(self._sessions.items()):
+            if t_id != tenant_id:
+                continue
+            snap = sess.status_snapshot()
+            snap["subscriber_count"] = len(self._subscribers.get((t_id, s_id), ()))
+            out.append(snap)
+        return out
+
+    async def broadcast_update(
+        self, tenant_id: str, scene_id: str, payload: dict[str, Any]
+    ) -> None:
+        key = (tenant_id, scene_id)
+        subs = list(self._subscribers.get(key, ()))
+        if subs:
+            text_payload = json.dumps(payload)
+            dead: list[WebSocket] = []
+            for sub_ws in subs:
+                try:
+                    await sub_ws.send_text(text_payload)
+                except Exception as exc:
+                    logger.debug("Multimodal WS send failed (%s:%s): %s", tenant_id, scene_id, exc)
+                    dead.append(sub_ws)
+            for dead_ws in dead:
+                self.unregister(tenant_id, scene_id, dead_ws)
+
+        bus = get_bus()
+        if bus is not None and hasattr(bus, "publish"):
+            try:
+                await bus.publish(
+                    "multimodal.stream.update",
+                    Message(
+                        type=MessageType.EVENT,
+                        source_node_id="studio_multimodal_hub",
+                        topic="multimodal.stream.update",
+                        tenant_id=tenant_id,
+                        session_id=scene_id,
+                        payload=payload,
+                    ),
+                )
+            except Exception as exc:
+                logger.debug("MessageBus multimodal stream publish skipped: %s", exc)
+
+    def reset(self) -> None:
+        self._subscribers.clear()
+        self._sessions.clear()
+        self._rate_windows.clear()
+
+
+_multimodal_stream_hub = MultimodalStreamHub()
+
+
+def get_multimodal_stream_hub() -> MultimodalStreamHub:
+    """Return the shared Studio ``MultimodalStreamHub`` singleton."""
+    return _multimodal_stream_hub
+
+
+@router.get("/studio/multimodal/streams")
+async def list_multimodal_streams_endpoint(request: Request) -> dict[str, Any]:
+    """List live multimodal streaming sessions scoped strictly to caller's ``tenant_id``."""
+    tenant_id = get_tenant_id(request)
+    streams = _multimodal_stream_hub.list_sessions_for_tenant(tenant_id)
+    return {
+        "ok": True,
+        "tenant_id": tenant_id,
+        "streams_count": len(streams),
+        "streams": streams,
+    }
+
+
+def _ws_error(code: str, error: str) -> str:
+    return json.dumps({"type": "multimodal.error", "code": code, "error": error})
+
+
+@router.websocket("/studio/multimodal/ws")
+async def multimodal_stream_websocket(ws: WebSocket) -> None:
+    """Fail-closed JWT WebSocket for live streaming audio PCM, camera frames & telemetry."""
+    origin = ws.headers.get("origin")
+    if not _multimodal_stream_hub.is_origin_allowed(origin):
+        await ws.close(code=1008, reason="Disallowed origin")
+        return
+
+    token = ws.query_params.get("token", "")
+    scene_id = str(ws.query_params.get("scene_id") or "default").strip() or "default"
+    unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    token_exp: float | None = None
+
+    if not token and os.environ.get("HBLLM_ENV", "").lower() != "production" and unsafe_dev_auth:
+        from hbllm.security.identity_resolver import resolve_sovereign_identity
+
+        tenant_id, _ = resolve_sovereign_identity()
+    else:
+        if not token:
+            await ws.close(code=1008, reason="Missing authentication token")
+            return
+        secret_key = _resolve_ws_secret(ws)
+        if not secret_key:
+            await ws.close(code=1011, reason="Server auth not configured")
+            return
+        decode_kwargs: dict[str, Any] = {
+            "algorithms": ["HS256"],
+            "options": {"require": ["exp", "tenant_id"]},
+        }
+        expected_iss = os.environ.get("HBLLM_JWT_ISSUER", "").strip()
+        expected_aud = os.environ.get("HBLLM_JWT_AUDIENCE", "").strip()
+        if expected_iss:
+            decode_kwargs["issuer"] = expected_iss
+        if expected_aud:
+            decode_kwargs["audience"] = expected_aud
+        try:
+            payload = pyjwt.decode(token, secret_key, **decode_kwargs)
+            tenant_id_raw = payload.get("tenant_id")
+            if not tenant_id_raw or not isinstance(tenant_id_raw, str):
+                await ws.close(code=1008, reason="Token missing tenant_id")
+                return
+            tenant_id = tenant_id_raw
+            raw_exp = payload.get("exp")
+            if raw_exp is not None:
+                token_exp = float(raw_exp)
+            authorized_scenes = payload.get("authorized_scene_ids")
+            if authorized_scenes is None:
+                authorized_scenes = payload.get("scene_ids")
+            if authorized_scenes is not None:
+                if not isinstance(authorized_scenes, (list, tuple)) or scene_id not in [
+                    str(s) for s in authorized_scenes
+                ]:
+                    await ws.close(code=1008, reason="Unauthorized scene_id")
+                    return
+        except pyjwt.ExpiredSignatureError:
+            await ws.close(code=1008, reason="Token expired")
+            return
+        except pyjwt.InvalidTokenError:
+            await ws.close(code=1008, reason="Invalid token")
+            return
+
+    await ws.accept()
+    ws_state = resolve_studio_workspace(tenant_id)
+    session = _multimodal_stream_hub.get_or_create_session(
+        ws_state, tenant_id=tenant_id, scene_id=scene_id
+    )
+    _multimodal_stream_hub.register(tenant_id, scene_id, ws)
+
+    try:
+        await ws.send_text(
+            json.dumps({"type": "multimodal.status", "status": session.status_snapshot()})
+        )
+        while True:
+            raw_msg = await ws.receive_text()
+            if token_exp is not None and time.time() >= token_exp:
+                await ws.close(code=1008, reason="Token expired mid-session")
+                break
+
+            if len(raw_msg.encode("utf-8")) > _multimodal_stream_hub.max_payload_bytes:
+                await ws.send_text(
+                    _ws_error(
+                        "payload_too_large",
+                        f"Payload exceeds max_payload_bytes={_multimodal_stream_hub.max_payload_bytes}",
+                    )
+                )
+                continue
+
+            if not _multimodal_stream_hub.check_rate_limit(ws):
+                await ws.send_text(
+                    _ws_error("rate_limited", "WebSocket message rate limit exceeded")
+                )
+                continue
+
+            try:
+                data = json.loads(raw_msg)
+            except json.JSONDecodeError:
+                await ws.send_text(_ws_error("invalid_json", "Invalid JSON"))
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            msg_type = str(data.get("type") or "").strip()
+            if msg_type == "ping":
+                await ws.send_text(json.dumps({"type": "pong", "timestamp": time.time()}))
+                continue
+            if msg_type == "status":
+                await ws.send_text(
+                    json.dumps({"type": "multimodal.status", "status": session.status_snapshot()})
+                )
+                continue
+
+            try:
+                if msg_type == "audio.pcm":
+                    pcm_b = base64.b64decode(str(data.get("pcm_b64") or ""), validate=True)
+                    ts_opt = (
+                        float(data["timestamp_s"]) if data.get("timestamp_s") is not None else None
+                    )
+                    upd = session.ingest_audio_pcm(pcm_b, timestamp_s=ts_opt)
+                elif msg_type == "audio.flush":
+                    ts_opt = (
+                        float(data["timestamp_s"]) if data.get("timestamp_s") is not None else None
+                    )
+                    upd = session.flush_audio(timestamp_s=ts_opt)
+                elif msg_type == "camera.frame":
+                    img_b = base64.b64decode(str(data.get("image_b64") or ""), validate=True)
+                    ts_opt = (
+                        float(data["timestamp_s"]) if data.get("timestamp_s") is not None else None
+                    )
+                    ocr_regions = data.get("ocr_regions") or ()
+                    auto_ocr = bool(data.get("auto_ocr", False))
+                    upd = session.ingest_camera_frame(
+                        img_b,
+                        timestamp_s=ts_opt,
+                        ocr_regions=ocr_regions,
+                        auto_ocr=auto_ocr,
+                    )
+                elif msg_type == "telemetry.sample":
+                    ch = str(data.get("channel") or "").strip()
+                    val = float(data["value"])
+                    unit = str(data.get("unit") or "")
+                    ts_opt = (
+                        float(data["timestamp_s"]) if data.get("timestamp_s") is not None else None
+                    )
+                    flush_flag = bool(data.get("flush", False))
+                    upd = session.ingest_telemetry_sample(
+                        ch, val, unit=unit, timestamp_s=ts_opt, flush=flush_flag
+                    )
+                elif msg_type == "curiosity.resolve":
+                    hyp_id = str(data.get("hypothesis_id") or "").strip()
+                    lbl = str(data.get("label") or "").strip()
+                    img_opt = (
+                        base64.b64decode(str(data["image_b64"]), validate=True)
+                        if data.get("image_b64")
+                        else None
+                    )
+                    wav_opt = (
+                        base64.b64decode(str(data["wav_b64"]), validate=True)
+                        if data.get("wav_b64")
+                        else None
+                    )
+                    upd = session.resolve_curiosity(
+                        hyp_id, lbl, image_bytes=img_opt, wav_bytes=wav_opt
+                    )
+                else:
+                    await ws.send_text(
+                        _ws_error("unsupported_type", f"Unsupported message type {msg_type!r}")
+                    )
+                    continue
+            except (KeyError, TypeError, ValueError) as exc:
+                await ws.send_text(_ws_error("invalid_message", str(exc)))
+                continue
+
+            await _multimodal_stream_hub.broadcast_update(
+                tenant_id,
+                scene_id,
+                {"type": "multimodal.update", "update": upd.to_dict()},
+            )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _multimodal_stream_hub.unregister(tenant_id, scene_id, ws)

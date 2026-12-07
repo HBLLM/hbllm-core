@@ -158,6 +158,12 @@ from hbllm.hcir.grounding.knowledge_bridge import (
     MultimodalKnowledgeBridge,
     PerceptKnowledgeSummary,
 )
+from hbllm.hcir.grounding.live_multimodal_stream import (
+    LiveMultimodalStreamSession,
+    LiveStreamConfig,
+    LiveStreamUpdate,
+    StreamingSpeechVadAdapter,
+)
 from hbllm.hcir.grounding.multimodal_dialogue import (
     MultimodalDialogueRuntime,
     MultimodalDialogueTurn,
@@ -308,6 +314,10 @@ __all__ = [
     "BookEvidenceCheck",
     "KnowledgeBridgeResult",
     "PerceptKnowledgeSummary",
+    "LiveMultimodalStreamSession",
+    "LiveStreamConfig",
+    "LiveStreamUpdate",
+    "StreamingSpeechVadAdapter",
     # Bus & Ingestion
     "ObservationBus",
     "SubscriberCallback",

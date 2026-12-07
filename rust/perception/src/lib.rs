@@ -15,6 +15,7 @@ pub mod primitives;
 pub mod sensory_primitives;
 pub mod speech_features;
 pub mod speech_synth;
+pub mod streaming_vad;
 pub mod visual_features;
 
 use audio_primitives::{
@@ -46,6 +47,7 @@ use speech_features::{
     ExtractedSpeechFrame,
 };
 use speech_synth::{synthesize_articulatory_wav, synthesize_text_wav};
+use streaming_vad::{StreamingSpeechVad, VadSegment};
 use visual_features::{
     extract_natural_regions_from_rgba, extract_visual_descriptor_rgba, ExtractedVisualRegion,
 };
@@ -1554,6 +1556,101 @@ pub fn synthesize_articulatory_speech(
     Ok(PyBytes::new(py, &wav).unbind())
 }
 
+fn vad_segment_to_pydict(py: Python<'_>, seg: VadSegment) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("start_s", seg.start_s)?;
+    d.set_item("end_s", seg.end_s)?;
+    d.set_item("peak_rms", seg.peak_rms)?;
+    d.set_item("mean_rms", seg.mean_rms)?;
+    d.set_item("wav_bytes", PyBytes::new(py, &seg.wav_bytes))?;
+    Ok(d.unbind())
+}
+
+#[pyclass(name = "StreamingSpeechVad", module = "hbllm_perception_rs")]
+pub struct PyStreamingSpeechVad {
+    inner: Mutex<StreamingSpeechVad>,
+}
+
+#[pymethods]
+impl PyStreamingSpeechVad {
+    #[new]
+    #[pyo3(signature = (
+        sample_rate=16000,
+        frame_ms=20,
+        energy_threshold=0.015,
+        min_speech_frames=6,
+        silence_hangover_frames=12,
+        pre_roll_frames=4,
+        max_utterance_s=8.0
+    ))]
+    pub fn new(
+        sample_rate: u32,
+        frame_ms: usize,
+        energy_threshold: f32,
+        min_speech_frames: usize,
+        silence_hangover_frames: usize,
+        pre_roll_frames: usize,
+        max_utterance_s: f32,
+    ) -> PyResult<Self> {
+        let inner = StreamingSpeechVad::new(
+            sample_rate,
+            frame_ms,
+            energy_threshold,
+            min_speech_frames,
+            silence_hangover_frames,
+            pre_roll_frames,
+            max_utterance_s,
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(Self {
+            inner: Mutex::new(inner),
+        })
+    }
+
+    pub fn push_pcm_bytes(&self, py: Python<'_>, pcm_bytes: &[u8]) -> PyResult<Vec<Py<PyDict>>> {
+        let segs = {
+            let mut lock = self.inner.lock().unwrap();
+            lock.push_pcm_i16(pcm_bytes)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?
+        };
+        segs.into_iter()
+            .map(|s| vad_segment_to_pydict(py, s))
+            .collect()
+    }
+
+    pub fn flush(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        let seg_opt = {
+            let mut lock = self.inner.lock().unwrap();
+            lock.flush()
+                .map_err(pyo3::exceptions::PyValueError::new_err)?
+        };
+        match seg_opt {
+            Some(seg) => Ok(Some(vad_segment_to_pydict(py, seg)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn reset(&self) {
+        let mut lock = self.inner.lock().unwrap();
+        lock.reset();
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        let lock = self.inner.lock().unwrap();
+        lock.is_speaking()
+    }
+
+    pub fn noise_floor_rms(&self) -> f32 {
+        let lock = self.inner.lock().unwrap();
+        lock.noise_floor_rms()
+    }
+
+    pub fn total_samples_seen(&self) -> u64 {
+        let lock = self.inner.lock().unwrap();
+        lock.total_samples_seen()
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (text, sample_rate=16000, f0_hz=135.0, phone_duration_s=0.075))]
 pub fn synthesize_text_speech(
@@ -1580,6 +1677,7 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExtractedMotionSegment>()?;
     m.add_class::<PyExtractedVisualRegion>()?;
     m.add_class::<PySpeechFrame>()?;
+    m.add_class::<PyStreamingSpeechVad>()?;
     m.add_function(wrap_pyfunction!(extract_visual_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(extract_visual_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(extract_natural_visual_regions, m)?)?;

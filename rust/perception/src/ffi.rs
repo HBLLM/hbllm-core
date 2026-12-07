@@ -8,6 +8,7 @@ use crate::speech_features::{
     ExtractedSpeechFrame,
 };
 use crate::speech_synth::{synthesize_articulatory_wav, synthesize_text_wav};
+pub use crate::streaming_vad::{StreamingSpeechVad, VadSegment};
 use crate::visual_features::{
     extract_natural_regions_from_rgba, extract_visual_descriptor_rgba, ExtractedVisualRegion,
 };
@@ -87,6 +88,29 @@ impl NativePerceptionCore {
     ) -> Result<Vec<u8>, String> {
         synthesize_text_wav(text, sample_rate, f0_hz, phone_duration_s)
     }
+
+    /// Construct a stateful streaming VAD & utterance chunker with default or tuned settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_streaming_vad(
+        &self,
+        sample_rate: u32,
+        frame_ms: usize,
+        energy_threshold: f32,
+        min_speech_frames: usize,
+        silence_hangover_frames: usize,
+        pre_roll_frames: usize,
+        max_utterance_s: f32,
+    ) -> Result<StreamingSpeechVad, String> {
+        StreamingSpeechVad::new(
+            sample_rate,
+            frame_ms,
+            energy_threshold,
+            min_speech_frames,
+            silence_hangover_frames,
+            pre_roll_frames,
+            max_utterance_s,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -107,5 +131,15 @@ mod tests {
         let vecs: Vec<Vec<f32>> = frames.into_iter().map(|f| f.mfcc_cmvn).collect();
         let self_dtw = core.speech_dtw_distance(&vecs, &vecs, 0.30).unwrap();
         assert!(self_dtw < 1e-4);
+
+        let mut vad = core
+            .new_streaming_vad(16000, 20, 0.015, 5, 10, 3, 8.0)
+            .unwrap();
+        let (_, pcm) = crate::audio_primitives::decode_wav_pcm16(&wav).unwrap();
+        let mut segs = vad.push_samples(&pcm);
+        if let Some(tail) = vad.flush().unwrap() {
+            segs.push(tail);
+        }
+        assert_eq!(segs.len(), 1);
     }
 }

@@ -215,6 +215,7 @@ def test_all_other_native_crates_abi() -> None:
             "extract_audio_window_signature",
             "extract_residual_audio_primitives",
             "SpeechFrame",
+            "StreamingSpeechVad",
             "extract_speech_frames",
             "dtw_speech_distance",
             "subsequence_dtw_best_match",
@@ -277,6 +278,13 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.synthesize_articulatory_speech([])
     with pytest.raises(ValueError):
         hbllm_perception_rs.synthesize_text_speech("")
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.StreamingSpeechVad(sample_rate=100)
+    vad = hbllm_perception_rs.StreamingSpeechVad()
+    with pytest.raises(ValueError):
+        vad.push_pcm_bytes(b"123")
+    assert vad.push_pcm_bytes(b"") == []
+    assert vad.flush() is None
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_sensory_signals([], 100.0)
     with pytest.raises(ValueError):

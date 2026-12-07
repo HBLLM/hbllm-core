@@ -57,6 +57,11 @@ from hbllm.hcir.grounding.contracts.sensory_scene import (
     SensoryPacket,
 )
 from hbllm.hcir.grounding.knowledge_bridge import MultimodalKnowledgeBridge
+from hbllm.hcir.grounding.live_multimodal_stream import (
+    LiveMultimodalStreamSession,
+    LiveStreamConfig,
+    StreamingSpeechVadAdapter,
+)
 from hbllm.hcir.grounding.multimodal_dialogue import MultimodalDialogueRuntime
 from hbllm.hcir.grounding.scene.de_renderer import ImageToSymbolicDeRenderer
 from hbllm.hcir.grounding.scene.visual_concepts import (
@@ -756,8 +761,131 @@ def _run_ow6_active_curiosity_and_skill(rng: np.random.Generator) -> RealWorldTr
     )
 
 
+def _run_ow7_live_streaming_multimodal(rng: np.random.Generator) -> RealWorldTrackSummary:
+    from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
+
+    ws = HCIRWorkspaceState()
+    tenant = "ow7_tenant"
+    scene = "ow7_scene"
+    ReadingCurriculumIngestor().ingest_book(
+        "The turbine temperature must stay below 80 degrees. Cobalt gear regulates turbine speed.",
+        ws,
+        source_name="ow7_manual.md",
+    )
+
+    vis = VisualConceptGroundingEngine()
+    spk = NativeSpeechGroundingEngine()
+    for spk_voice in ("Daniel", "Eddy (English (US))"):
+        spk.learn_spoken_word(
+            ws,
+            _say_to_wav16k("turbine", voice=spk_voice),
+            word="turbine",
+            tenant_id=tenant,
+            speaker_id=spk_voice,
+        )
+
+    # 1. Rust vs Python StreamingSpeechVad parity on unseen speaker chunked speech
+    live_wav = _say_to_wav16k("turbine", voice="Albert")
+    _, spk_pcm = _decode_wav_python(live_wav)
+    sil_pre = np.zeros(int(0.30 * 16000), dtype=np.float32)
+    sil_post = np.zeros(int(0.50 * 16000), dtype=np.float32)
+    full_f32 = np.concatenate([sil_pre, spk_pcm, sil_post])
+    full_i16 = np.round(np.clip(full_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+    vad_rs = StreamingSpeechVadAdapter(use_native=True)
+    vad_py = StreamingSpeechVadAdapter(use_native=False)
+    segs_rs: list[dict[str, Any]] = []
+    segs_py: list[dict[str, Any]] = []
+    chunk_sz = 640  # 20ms mono i16
+    for off in range(0, len(full_i16), chunk_sz):
+        c = full_i16[off : off + chunk_sz]
+        segs_rs.extend(vad_rs.push_pcm_bytes(c))
+        segs_py.extend(vad_py.push_pcm_bytes(c))
+    if (f_rs := vad_rs.flush()) is not None:
+        segs_rs.append(f_rs)
+    if (f_py := vad_py.flush()) is not None:
+        segs_py.append(f_py)
+
+    vad_parity_ok = (
+        vad_rs.is_native
+        and len(segs_rs) == len(segs_py)
+        and len(segs_rs) >= 1
+        and abs(float(segs_rs[0]["start_s"]) - float(segs_py[0]["start_s"])) <= 0.04
+    )
+
+    # 2. Live session: bounded camera frames + telemetry contradiction + streaming audio dialogue
+    session = LiveMultimodalStreamSession(
+        ws,
+        tenant_id=tenant,
+        scene_id=scene,
+        config=LiveStreamConfig(
+            max_camera_window=4, motion_stride_frames=3, telemetry_commit_batch=4
+        ),
+        visual_concepts=vis,
+        speech_engine=spk,
+    )
+
+    motion_seen: list[str] = []
+    self_taught_seen: list[str] = []
+    for idx in range(5):
+        img_bg = Image.new("RGBA", (140, 110), (245, 245, 245, 255))
+        arr = np.asarray(img_bg, dtype=np.uint8).copy()
+        x0 = 20 + idx * 8
+        arr[35:65, x0 : x0 + 28] = (45, 90, 210, 255)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+        ocrs = [OcrTextRegion(text="cobalt gear", bbox=(float(x0), 40.0, 28.0, 20.0))]
+        upd = session.ingest_camera_frame(buf.getvalue(), timestamp_s=idx * 0.1, ocr_regions=ocrs)
+        motion_seen.extend(upd.motion_kinds)
+        self_taught_seen.extend(upd.self_taught_labels)
+
+    verdicts: list[str] = []
+    for s_idx, temp_val in enumerate((89.0, 91.5, 93.0, 94.5)):
+        t_upd = session.ingest_telemetry_sample(
+            "turbine_temperature", temp_val, unit="C", timestamp_s=s_idx * 0.1
+        )
+        verdicts.extend(str(v.get("verdict")) for v in t_upd.verified_beliefs)
+
+    audio_words: list[str] = []
+    reply_wavs: list[str] = []
+    for off in range(0, len(full_i16), chunk_sz):
+        a_upd = session.ingest_audio_pcm(full_i16[off : off + chunk_sz])
+        audio_words.extend(a_upd.recognized_words)
+        if a_upd.reply_wav_b64:
+            reply_wavs.append(a_upd.reply_wav_b64)
+    fl_upd = session.flush_audio()
+    audio_words.extend(fl_upd.recognized_words)
+    if fl_upd.reply_wav_b64:
+        reply_wavs.append(fl_upd.reply_wav_b64)
+
+    passed = (
+        vad_parity_ok
+        and session.camera_window_len <= 4
+        and any(m.startswith("motion_") for m in motion_seen)
+        and "cobalt_gear" in self_taught_seen
+        and "contradicts" in verdicts
+        and "turbine" in audio_words
+        and len(reply_wavs) >= 1
+    )
+    return RealWorldTrackSummary(
+        track_id="live_streaming_multimodal_loop",
+        passed=passed,
+        primary_score=1.0 if passed else 0.0,
+        metrics={
+            "vad_native_parity": vad_parity_ok,
+            "vad_segments": len(segs_rs),
+            "camera_window_len": session.camera_window_len,
+            "motion_kinds": sorted(set(motion_seen)),
+            "self_taught_labels": sorted(set(self_taught_seen)),
+            "telemetry_verdicts": sorted(set(verdicts)),
+            "audio_words_recognized": audio_words,
+            "voice_replies_synthesized": len(reply_wavs),
+        },
+    )
+
+
 def run_r2_openworld_benchmark(*, seed: int = 42) -> OpenWorldBenchmarkReport:
-    """Execute all 6 Pure-Native Open-World Multimodal tracks (Zero LLMs, Zero Moonshine)."""
+    """Execute all 7 Pure-Native Open-World Multimodal tracks (Zero LLMs, Zero Moonshine)."""
     rng = np.random.default_rng(seed)
     tracks = {
         "natural_visual_concepts": _run_ow1_natural_visual_concepts(rng),
@@ -766,6 +894,7 @@ def run_r2_openworld_benchmark(*, seed: int = 42) -> OpenWorldBenchmarkReport:
         "external_corpus_manifest_e2e": _run_ow4_external_manifest_e2e(rng),
         "bidirectional_speech_synthesis": _run_ow5_bidirectional_speech_synthesis(),
         "active_curiosity_self_teaching_and_skill": _run_ow6_active_curiosity_and_skill(rng),
+        "live_streaming_multimodal_loop": _run_ow7_live_streaming_multimodal(rng),
     }
     return OpenWorldBenchmarkReport(
         seed=seed,

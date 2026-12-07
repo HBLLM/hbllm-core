@@ -22,6 +22,22 @@ Every `/studio/multimodal/*` route requires tenant authentication (resolved via 
 | `POST` | `/studio/multimodal/curiosity/self-teach` | `scene_id`, `max_spatial_dist_px` | Autonomously resolves unknowns via co-occurring OCR/book labels |
 | `POST` | `/studio/multimodal/curiosity/resolve` | `hypothesis_id`, `label`, optional `image_b64`/`wav_b64` | Interactive teaching directly from stored descriptor/template |
 | `POST` | `/studio/multimodal/synthesize-speech` | `text` or `articulatory_tokens`, `sample_rate`, `f0_hz` | Pure-Rust formant/articulatory WAV synthesis (`audio_wav_b64`) |
+| `GET` | `/studio/multimodal/streams` | Auth JWT (`tenant_id`) | Active live streaming sessions & open curiosity snapshots for caller's tenant |
+| `WS` | `/studio/multimodal/ws` | Query `token`, `scene_id` | Bidirectional live PCM audio VAD, camera frames, telemetry samples & curiosity resolution |
+
+### Live WebSocket Stream Messages (`WS /studio/multimodal/ws`)
+
+- Client → Server:
+  - `{"type": "audio.pcm", "pcm_b64": "<mono_i16_le_b64>", "timestamp_s": 0.1}`
+  - `{"type": "audio.flush"}`
+  - `{"type": "camera.frame", "image_b64": "<png_or_jpeg_b64>", "ocr_regions": [...], "auto_ocr": false}`
+  - `{"type": "telemetry.sample", "channel": "turbine_temperature", "value": 92.5, "unit": "C", "flush": false}`
+  - `{"type": "curiosity.resolve", "hypothesis_id": "...", "label": "valve"}`
+  - `{"type": "status"}` / `{"type": "ping"}`
+- Server → Clients in `(tenant_id, scene_id)`:
+  - `{"type": "multimodal.status", "status": {...}}`
+  - `{"type": "multimodal.update", "update": {...}}` (contains `recognized_words`, `visual_labels`, `motion_kinds`, `self_taught_labels`, `dialogue_turn`, `reply_wav_b64`, `verified_beliefs`, `curiosity_prompts`)
+  - Also published asynchronously to `MessageBus` topic `multimodal.stream.update`.
 
 ---
 
@@ -32,6 +48,7 @@ Every `/studio/multimodal/*` route requires tenant authentication (resolved via 
 - **Vision:** `visual_descriptor_from_rgba`, `natural_visual_regions_from_rgba` (64-D L2-normalized descriptor + textured-background region proposals).
 - **Speech Recognition & Alignment:** `speech_frames_from_wav` (10 ms CMVN MFCC+Δ + articulatory ratios), `speech_dtw_distance`, `speech_subsequence_match`.
 - **Bidirectional Speech Synthesis:** `synthesize_articulatory_wav`, `synthesize_text_wav` (Klatt-inspired 3-formant resonator excited by harmonic glottal + fricative noise sources driven by `hbllm/hcir/seed/phonetic_priors.yaml`).
+- **Live Streaming VAD:** `new_streaming_vad(...) -> StreamingSpeechVad` (`push_pcm_i16`, `push_samples`, `flush`, adaptive noise floor, bounded pre-roll buffer, max utterance duration cap).
 
 ---
 
