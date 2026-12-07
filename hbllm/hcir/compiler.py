@@ -56,6 +56,7 @@ class IntentType(StrEnum):
     SIMULATE = "simulate"
     MONITOR = "monitor"
     ACT = "act"
+    CONVERSE = "converse"
 
 
 @dataclass

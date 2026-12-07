@@ -12,6 +12,7 @@ The unified orchestrator connecting natural language utterances to HCIR cognitio
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from hbllm.hcir.graph import (
     PhysicalEntityNode,
     SkillNode,
 )
+from hbllm.hcir.language.core.dialogue_state import DialogueStateManager
 from hbllm.hcir.language.core.discourse import DiscourseSegmenter
 from hbllm.hcir.language.core.epistemic_policy import (
     CognitiveEpistemicState,
@@ -32,6 +34,7 @@ from hbllm.hcir.language.core.epistemic_policy import (
 )
 from hbllm.hcir.language.core.gateway import HCIRGateway
 from hbllm.hcir.language.core.grounding import GroundingResolver
+from hbllm.hcir.language.core.pragmatic_dialogue import PragmaticDialogueEngine, PragmaticTurnResult
 from hbllm.hcir.language.core.profile import LanguageProfile
 from hbllm.hcir.language.core.protocol import LanguageParser, LanguageRealizer
 from hbllm.hcir.language.core.reference import ReferenceResolver
@@ -39,6 +42,7 @@ from hbllm.hcir.language.core.semantic_frame import (
     FrameType,
     GroundedSemanticFrame,
     LanguageErrorType,
+    LanguageMetadata,
     SemanticFrame,
 )
 from hbllm.hcir.language.core.universal_engine import (
@@ -112,11 +116,21 @@ class MultilingualLanguageRuntime:
         self._workspace = workspace
         self._ref_resolver = reference_resolver or ReferenceResolver()
         self._epistemic_policy = epistemic_policy or EpistemicRealizationPolicy()
+        tiered_ws = getattr(workspace, "_tiered_workspace", None)
         self._gateway = HCIRGateway(
             graph,
             workspace=workspace,
             ontology_store=None,  # Set after ontology_store init below
-            tiered_workspace=getattr(workspace, "_tiered_workspace", None),
+            tiered_workspace=tiered_ws,
+        )
+        self._dialogue_state = DialogueStateManager(
+            graph=graph, workspace=workspace, tiered_workspace=tiered_ws
+        )
+        self._pragmatic_dialogue = PragmaticDialogueEngine(
+            graph=graph,
+            workspace=workspace,
+            tiered_workspace=tiered_ws,
+            dialogue_state=self._dialogue_state,
         )
         self._dyn_vocab_sig: tuple[int, int] = (-1, -1)
         self._seed_command_verbs: tuple[str, ...] | None = None
@@ -170,6 +184,112 @@ class MultilingualLanguageRuntime:
         # Auto-discover declarative LanguageProfiles (Universal Cognitive Grammar)
         self._profiles: dict[str, LanguageProfile] = {}
         self._load_default_profiles()
+
+    def _sync_tiered_workspace(self, tiered_workspace: Any | None) -> None:
+        """Keep TieredWorkspace attached consistently across gateway and dialogue components."""
+        if tiered_workspace is None:
+            return
+        self._gateway._tiered_workspace = tiered_workspace
+        self._dialogue_state.sync_tiered_workspace(tiered_workspace)
+        self._pragmatic_dialogue.sync_tiered_workspace(tiered_workspace)
+
+    def observe_conversation_pair(
+        self,
+        input_text: str,
+        response_text: str,
+        *,
+        language: str = "en",
+        pragmatic_act: str = "learned_exchange",
+        tenant_id: str | None = None,
+        trigger_tokens: Sequence[str] | None = None,
+        syntactic_template: str | None = None,
+        response_templates: Sequence[str] | None = None,
+        persist_slots: Sequence[str] = (),
+    ) -> tuple[ConstructionNode, SkillNode]:
+        """Teach a new conversational exchange pair bottom-up (ConstructionNode + SkillNode)."""
+        eff_tenant = tenant_id or getattr(self._workspace, "tenant_id", None) or "default"
+        return self._pragmatic_dialogue.observe_turn_pair(
+            input_text,
+            response_text,
+            language=language,
+            pragmatic_act=pragmatic_act,
+            tenant_id=eff_tenant,
+            trigger_tokens=trigger_tokens,
+            syntactic_template=syntactic_template,
+            response_templates=response_templates,
+            persist_slots=persist_slots,
+        )
+
+    def observe_conversation_examples(
+        self,
+        pairs: Sequence[tuple[str, str]],
+        *,
+        language: str = "en",
+        pragmatic_act: str = "induced_exchange",
+        tenant_id: str | None = None,
+        min_support: int = 2,
+    ) -> list[tuple[ConstructionNode, SkillNode]]:
+        """Induce generalized conversational constructions from raw ``(input, reply)`` pairs."""
+        eff_tenant = tenant_id or getattr(self._workspace, "tenant_id", None) or "default"
+        return self._pragmatic_dialogue.observe_examples_and_induce(
+            pairs,
+            language=language,
+            pragmatic_act=pragmatic_act,
+            tenant_id=eff_tenant,
+            min_support=min_support,
+        )
+
+    def record_conversation_feedback(
+        self,
+        construction_id: str,
+        *,
+        positive: bool,
+        tenant_id: str | None = None,
+    ) -> bool:
+        """Update Beta posterior for a conversational ConstructionNode."""
+        eff_tenant = tenant_id or getattr(self._workspace, "tenant_id", None) or "default"
+        return self._pragmatic_dialogue.record_feedback(
+            construction_id, positive=positive, tenant_id=eff_tenant
+        )
+
+    @staticmethod
+    def _build_social_turn_result(
+        *,
+        raw_input: str,
+        language: str,
+        pragmatic: PragmaticTurnResult,
+    ) -> LanguageTurnResult:
+        meta = LanguageMetadata(
+            language=language,
+            raw_text=raw_input,
+            pragmatic_act=pragmatic.pragmatic_act,
+        )
+        frame = SemanticFrame(
+            frame_type=FrameType.SOCIAL,
+            predicate=pragmatic.pragmatic_act,
+            metadata=meta,
+            provenance="pragmatic_dialogue",
+        )
+        ep = CognitiveEpistemicState(
+            target_predicate=pragmatic.pragmatic_act,
+            target_subject=pragmatic.construction_id,
+            confidence=0.25 if pragmatic.is_fallback else min(0.95, max(0.5, pragmatic.score)),
+            uncertainty=0.75
+            if pragmatic.is_fallback
+            else max(0.05, 1.0 - min(0.95, pragmatic.score)),
+            support_count=0 if pragmatic.is_fallback else 1,
+            is_known=not pragmatic.is_fallback,
+            provenance="conversational_context",
+        )
+        return LanguageTurnResult(
+            raw_input=raw_input,
+            language=language,
+            semantic_frame=frame,
+            epistemic_state=ep,
+            response_text=pragmatic.response_text,
+            is_success=True,
+            hcir_node_id=pragmatic.episode_id,
+        )
 
     def attach_ontology_store(self, ontology_store: Any) -> None:
         """Attach or update the LexicalOntologyStore across parsers and gateway."""
@@ -308,8 +428,24 @@ class MultilingualLanguageRuntime:
         """Process a natural language utterance through the complete A16 pipeline."""
         parser = self._parsers.get(language)
         realizer = self._realizers.get(language)
+        eff_tenant = getattr(self._workspace, "tenant_id", None) or "default"
 
         if not parser or not realizer:
+            # Support learned/seeded conversational languages even when no grammar profile exists yet.
+            social_unknown = self._pragmatic_dialogue.handle_turn(
+                text,
+                language=language,
+                speaker_id=speaker,
+                tenant_id=eff_tenant,
+                exact_only=False,
+                allow_fallback=False,
+            )
+            if social_unknown is not None:
+                if advance_turn:
+                    self._ref_resolver.next_turn()
+                return self._build_social_turn_result(
+                    raw_input=text, language=language, pragmatic=social_unknown
+                )
             err_frame = SemanticFrame(
                 frame_type=FrameType.ERROR,
                 error_type=LanguageErrorType.UNSUPPORTED_LANGUAGE,
@@ -329,9 +465,36 @@ class MultilingualLanguageRuntime:
             self._ref_resolver.next_turn()
         self._sync_dynamic_vocabulary(parser)
 
+        # 0b. High-precision exact conversational construction match (Pass 1)
+        exact_social = self._pragmatic_dialogue.handle_turn(
+            text,
+            language=language,
+            speaker_id=speaker,
+            tenant_id=eff_tenant,
+            exact_only=True,
+            allow_fallback=False,
+        )
+        if exact_social is not None:
+            return self._build_social_turn_result(
+                raw_input=text, language=language, pragmatic=exact_social
+            )
+
         # 1. Parse into language-neutral SemanticFrame
         frame = parser.parse(text)
         if frame.is_error:
+            soft_social = self._pragmatic_dialogue.handle_turn(
+                text,
+                language=language,
+                speaker_id=speaker,
+                tenant_id=eff_tenant,
+                min_score=0.60,
+                exact_only=False,
+                allow_fallback=False,
+            )
+            if soft_social is not None:
+                return self._build_social_turn_result(
+                    raw_input=text, language=language, pragmatic=soft_social
+                )
             return LanguageTurnResult(
                 raw_input=text,
                 language=language,
@@ -376,6 +539,24 @@ class MultilingualLanguageRuntime:
                     hcir_node_id=goal_node.id,
                     response_text="Goal accepted.",
                 )
+
+            if (
+                frame.frame_type != FrameType.COMMAND
+                and grounded.grounding_error != LanguageErrorType.AMBIGUOUS_REFERENCE
+            ):
+                grounded_social = self._pragmatic_dialogue.handle_turn(
+                    text,
+                    language=language,
+                    speaker_id=speaker,
+                    tenant_id=eff_tenant,
+                    min_score=0.72,
+                    exact_only=False,
+                    allow_fallback=False,
+                )
+                if grounded_social is not None:
+                    return self._build_social_turn_result(
+                        raw_input=text, language=language, pragmatic=grounded_social
+                    )
 
             err_type = grounded.grounding_error or LanguageErrorType.GROUNDING_FAILED
             err_detail = grounded.grounding_error_detail

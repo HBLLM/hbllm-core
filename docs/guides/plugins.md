@@ -189,6 +189,14 @@ Keeps optional neural models strictly isolated in `plugins/` behind `CognitionPr
 
 - **`CompilerUnitVerifier` (`plugins/compiler-verification/compiler_verification.py`):** Bridges `OutputCompiler` (`UnitVerifier`) with Python AST/JSON syntax validation plus optional isolated `run_sandboxed_command` checks (`py_compile`, tests, linters) gated by `CapabilitySandboxManager` (`allow_network=False`).
 
+### Home Assistant & Smart-Home JARVIS (`plugins/hbllm_home_assistant`)
+
+Connects local Home Assistant REST APIs and MQTT telemetry cleanly outside core:
+
+- **`HomeAssistantBridge` & `HomeAssistantPlugin` (`plugins/hbllm_home_assistant/bridge.py`):** Gates every device action (`lock`, `alarm_control_panel`, `light`, `climate`, `media_player`, `camera`) through `NormativeEvaluator` + ADR 009 `PrincipalContext` / `ConstraintNode`s before HTTP dispatch, logs immutable `EvidenceNode` audits, and ingests live HA/MQTT states via `SensoryToSymbolicDeRenderer` + `MultimodalKnowledgeBridge` manual contradiction checks.
+- **Role Seeds & Bottom-Up Routines (`home_pack.py`):** `bootstrap_home_assistant()` installs universal safety, jurisdiction law, and home authority packs alongside `home_resident` / `home_admin` seeds; `learn_home_routine()` consolidates repeated actions bottom-up via `LibraryLearner`.
+- **Two-Tier Casual Conversation (`conversation.py`):** `HomeConversationPlugin` delegates directly to the core Pure-HCIR `PragmaticDialogueEngine` (`.hcir` `en`/`si`/`ta` seeds + bottom-up `teach_phrase` / `teach_examples` / `record_feedback` with zero hardcoded text), plus optional read-only outer banter via `BoundedLLMTransducerProvider` (`used_outer_llm=True`, `epistemic_modality="fictional"`, zero device/memory mutation).
+
 ---
 
 ## 🧪 Testing Plugins

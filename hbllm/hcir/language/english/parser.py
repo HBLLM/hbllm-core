@@ -23,6 +23,7 @@ from hbllm.hcir.language.english.lexicon import EnglishLexicon, EnglishPOS
 from hbllm.hcir.language.english.morphology import EnglishMorphology, MorphToken
 from hbllm.hcir.language.english.normalizer import (
     COMMAND_VERB_VOCAB,
+    extract_conversational_wrappers,
     strip_conversational_wrappers,
 )
 from hbllm.hcir.language.english.syntax import (
@@ -83,8 +84,13 @@ class EnglishParser:
 
     def parse(self, text: str) -> SemanticFrame:
         """Parse raw English text into a language-neutral SemanticFrame."""
-        meta = LanguageMetadata(language="en", raw_text=text)
-        cleaned_text, _ = strip_conversational_wrappers(text)
+        cleaned_text, wrappers = extract_conversational_wrappers(text)
+        meta = LanguageMetadata(
+            language="en",
+            raw_text=text,
+            conversational_wrappers=wrappers,
+        )
+        _ = strip_conversational_wrappers  # preserve module import surface
 
         # 1. Morphological analysis, tokenization & typo normalization
         tokens = self._morphology.lemmatize_sequence(cleaned_text or text)

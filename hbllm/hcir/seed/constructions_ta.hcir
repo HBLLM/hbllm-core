@@ -115,5 +115,84 @@
           ("default_action" "evaluate_prompt")
           ("description_template" "Query(ta): {subject}"))
         (compiled-template
-          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))))))
-
+          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10)))
+      (construction "ta_converse_open_channel"
+        :id "cxn_ta_converse_open"
+        :language "ta"
+        :intent-type "converse"
+        :template ""
+        (triggers "வணக்கம்" "ஹலோ" "காலை வணக்கம்" "மாலை வணக்கம்")
+        (semantic-mapping
+          ("pragmatic_act" "open_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "வணக்கம் {speaker?}! எப்படி இருக்கிறீர்கள்?"
+              "வணக்கம்! இன்று உங்களுடன் பேசுவதில் மகிழ்ச்சி.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "ta_converse_check_in"
+        :id "cxn_ta_converse_checkin"
+        :language "ta"
+        :intent-type "converse"
+        :template ""
+        (triggers "எப்படி இருக்கிறீர்கள்" "எப்படி இருக்கீங்க")
+        (semantic-mapping
+          ("pragmatic_act" "check_in")
+          ("priority" "high")
+          ("response_templates"
+            (list "நான் நலமாக இருக்கிறேன்! நீங்கள் எப்படி இருக்கிறீர்கள்?"
+              "எல்லாம் நன்றாக உள்ளது. இன்று எதைப் பற்றி பேசலாம்?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "ta_converse_introduce_self"
+        :id "cxn_ta_converse_intro"
+        :language "ta"
+        :intent-type "converse"
+        :template "என் பெயர் {speaker_name}"
+        (triggers "என் பெயர்")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_name"))
+          ("pragmatic_act" "introduce_self")
+          ("priority" "high")
+          ("response_templates"
+            (list "உங்களைச் சந்தித்ததில் மகிழ்ச்சி, {speaker_name}!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "ta_converse_gratitude"
+        :id "cxn_ta_converse_gratitude"
+        :language "ta"
+        :intent-type "converse"
+        :template ""
+        (triggers "நன்றி" "மிக்க நன்றி")
+        (semantic-mapping
+          ("pragmatic_act" "gratitude")
+          ("priority" "high")
+          ("response_templates"
+            (list "மகிழ்ச்சி! எப்போது வேண்டுமானாலும் கேளுங்கள்." "நல்வரவு!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "ta_converse_close_channel"
+        :id "cxn_ta_converse_close"
+        :language "ta"
+        :intent-type "converse"
+        :template ""
+        (triggers "போய் வருகிறேன்" "பிறகு சந்திப்போம்" "இனிய இரவு")
+        (semantic-mapping
+          ("pragmatic_act" "close_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "போய் வாருங்கள்! பிறகு சந்திப்போம்." "நலமுடன் இருங்கள்!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "ta_converse_curiosity_probe"
+        :id "cxn_ta_converse_curiosity"
+        :language "ta"
+        :intent-type "converse"
+        :template "{utterance}"
+        (semantic-mapping
+          ("is_fallback" true)
+          ("pragmatic_act" "curiosity_probe")
+          ("response_templates"
+            (list "\"{utterance}\" பற்றி இன்னும் கொஞ்சம் விளக்க முடியுமா?")))
+        (compiled-template
+          (return :value "{response}" :cost 1))))))

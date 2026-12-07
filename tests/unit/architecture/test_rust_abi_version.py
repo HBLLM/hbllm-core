@@ -194,6 +194,8 @@ def test_all_other_native_crates_abi() -> None:
             "extract_query_rules",
             "extract_propositions_text",
             "extract_propositions_batch",
+            "match_construction_templates",
+            "anti_unify_surface_pairs",
         ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
         hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
@@ -304,3 +306,15 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.synthesize_motion_track([], [0.0])
     with pytest.raises(ValueError):
         hbllm_perception_rs.compute_trajectory_residual([], [])
+
+    matched = hbllm_concept_extract.match_construction_templates(
+        "blim koro?",
+        [("c1", "blim {slot_0}", ["blim"], 0.9)],
+        0.55,
+    )
+    assert matched and matched[0][0] == "c1"
+    induced = hbllm_concept_extract.anti_unify_surface_pairs(
+        [("blim koro?", "floo koro!"), ("blim tara?", "floo tara!")],
+        2,
+    )
+    assert induced and induced[0][0] == "blim {slot_0}"

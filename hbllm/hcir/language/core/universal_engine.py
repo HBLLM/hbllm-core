@@ -70,7 +70,7 @@ class UniversalLanguageParser:
             )
 
         # 1. Strip polite conversational wrappers (e.g. "s'il vous plaît", "please can you")
-        cleaned_no_wrapper = self._strip_polite_wrappers(cleaned)
+        cleaned_no_wrapper = self._strip_polite_wrappers(cleaned, meta=meta)
 
         # Tokenize preserving word and punctuation boundaries
         tokens = self._tokenize(cleaned_no_wrapper)
@@ -122,7 +122,7 @@ class UniversalLanguageParser:
 
     # ── Internal Parsing Subroutines ──────────────────────────────────
 
-    def _strip_polite_wrappers(self, text: str) -> str:
+    def _strip_polite_wrappers(self, text: str, *, meta: LanguageMetadata | None = None) -> str:
         s = text.strip()
         low = s.lower()
         for wrapper in sorted(self.profile.closed_class.polite_wrappers, key=len, reverse=True):
@@ -130,10 +130,14 @@ class UniversalLanguageParser:
             if low.startswith(w_low):
                 rem = s[len(wrapper) :].strip()
                 rem = rem.lstrip(",:;").strip()
+                if meta is not None:
+                    meta.conversational_wrappers.append(s[: len(wrapper)].strip())
                 return rem
             if low.endswith(w_low):
                 rem = s[: -len(wrapper)].strip()
                 rem = rem.rstrip(",:;").strip()
+                if meta is not None:
+                    meta.conversational_wrappers.append(s[-len(wrapper) :].strip())
                 return rem
         return s
 

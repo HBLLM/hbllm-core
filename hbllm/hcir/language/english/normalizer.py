@@ -218,51 +218,46 @@ _TRAILING_POLITE_RE = re.compile(
 )
 
 
-def strip_conversational_wrappers(text: str) -> tuple[str, bool]:
-    """Strip polite/conversational framing & expand contractions deterministically.
-
-    Returns ``(cleaned_text, had_wrapper)`` while preserving trailing punctuation
-    and URLs/filenames.
-    """
+def extract_conversational_wrappers(text: str) -> tuple[str, list[str]]:
+    """Strip polite/conversational framing & return ``(cleaned_text, captured_wrappers)``."""
     cleaned = text.strip()
     if not cleaned:
-        return "", False
+        return "", []
 
-    had_wrapper = False
+    wrappers: list[str] = []
 
-    # Expand safe contractions before pattern stripping
     def _expand(match: re.Match[str]) -> str:
         return CONTRACTIONS[match.group(1).lower()]
 
     expanded = _CONTRACTION_RE.sub(_expand, cleaned)
     if expanded != cleaned:
         cleaned = expanded
-        had_wrapper = True
 
-    # Strip leading list markers (e.g. "1. ", "- ", "Step 2: ")
     m_list = _LIST_MARKER_RE.match(cleaned)
     if m_list and len(cleaned[m_list.end() :].strip()) >= 3:
+        wrappers.append(m_list.group(0).strip())
         cleaned = cleaned[m_list.end() :].strip()
-        had_wrapper = True
 
-    # Iteratively strip polite wrappers and leading sequence adverbs
     for _ in range(4):
         before = cleaned
         m_seq = _SEQ_PREFIX_RE.match(cleaned)
         if m_seq and len(cleaned[m_seq.end() :].split()) >= 2:
+            wrappers.append(m_seq.group(0).strip())
             cleaned = cleaned[m_seq.end() :].strip()
         for pat in _POLITE_PREFIXES:
             m = pat.match(cleaned)
             if m and len(cleaned[m.end() :].strip()) >= 2:
+                wrappers.append(m.group(0).strip())
                 cleaned = cleaned[m.end() :].strip()
-        cleaned_trailing = _TRAILING_POLITE_RE.sub("", cleaned).strip()
-        if cleaned_trailing != cleaned and len(cleaned_trailing) >= 2:
-            cleaned = cleaned_trailing
+        m_trail = _TRAILING_POLITE_RE.search(cleaned)
+        if m_trail:
+            cleaned_trailing = _TRAILING_POLITE_RE.sub("", cleaned).strip()
+            if cleaned_trailing != cleaned and len(cleaned_trailing) >= 2:
+                wrappers.append(m_trail.group(0).strip(" ,"))
+                cleaned = cleaned_trailing
         if cleaned == before:
             break
-        had_wrapper = True
 
-    # Strip trailing punctuation temporarily for rewrite patterns, preserving '?' if present
     end_punct = ""
     if cleaned and cleaned[-1] in ".?!":
         end_punct = cleaned[-1]
@@ -274,28 +269,38 @@ def strip_conversational_wrappers(text: str) -> tuple[str, bool]:
     if m_inf:
         target = m_inf.group(1).strip()
         if target:
-            cleaned = f"explain {target}{end_punct}"
-            had_wrapper = True
-            return cleaned, had_wrapper
+            wrappers.append(core[: m_inf.start(1)].strip())
+            return f"explain {target}{end_punct}", wrappers
 
     m_twh = _TELL_WH_RE.match(core)
     if m_twh:
         wh = m_twh.group(1).lower()
         rest = m_twh.group(2).strip()
         if rest:
-            cleaned = f"{wh} {rest}{end_punct}"
-            had_wrapper = True
-            return cleaned, had_wrapper
+            wrappers.append(core[: m_twh.start(1)].strip())
+            return f"{wh} {rest}{end_punct}", wrappers
 
     m_tabout = _TELL_ABOUT_RE.match(core)
     if m_tabout:
         target = m_tabout.group(1).strip()
         if target:
-            cleaned = f"explain {target}{end_punct}"
-            had_wrapper = True
-            return cleaned, had_wrapper
+            wrappers.append(core[: m_tabout.start(1)].strip())
+            return f"explain {target}{end_punct}", wrappers
 
-    return cleaned, had_wrapper
+    return cleaned, wrappers
+
+
+def strip_conversational_wrappers(text: str) -> tuple[str, bool]:
+    """Strip polite/conversational framing & expand contractions deterministically.
+
+    Returns ``(cleaned_text, had_wrapper)`` while preserving trailing punctuation
+    and URLs/filenames.
+    """
+    cleaned, wrappers = extract_conversational_wrappers(text)
+    if wrappers:
+        return cleaned, True
+    # Also signal True if contraction expansion changed the surface string.
+    return cleaned, bool(text.strip() and cleaned != text.strip())
 
 
 class OrthographicNormalizer(BaseOrthographicNormalizer):
