@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import shutil
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from benchmarks.suites.realworld import (
@@ -37,6 +39,7 @@ def _font(size: int = 24) -> Any:
         return ImageFont.load_default()
 
 
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="tesseract binary not installed")
 def test_realworld_illumination_normalization_and_tesseract_ocr() -> None:
     """Real Tesseract OCR + quadratic illumination normalization recover shaded JPEG diagrams."""
     rng = np.random.default_rng(7)
@@ -68,6 +71,7 @@ def test_realworld_illumination_normalization_and_tesseract_ocr() -> None:
     )
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not installed")
 def test_realworld_reverb_noise_floor_sensory_nans_and_mp4_pan(tmp_path: Path) -> None:
     """Verify SNR=10dB reverb audio, NaN sensory dropouts, and ffmpeg H.264 MP4 pan recovery."""
     rng = np.random.default_rng(11)
@@ -162,6 +166,10 @@ def test_realworld_reverb_noise_floor_sensory_nans_and_mp4_pan(tmp_path: Path) -
     assert av_res.correlations_count >= 1
 
 
+@pytest.mark.skipif(
+    shutil.which("tesseract") is None or shutil.which("ffmpeg") is None,
+    reason="tesseract and ffmpeg binaries required",
+)
 def test_r1_realworld_benchmark_and_external_directory_runner(tmp_path: Path) -> None:
     """All 5 Track R1 real-world stress tracks pass and external directory ingestion works E2E."""
     rep = run_r1_realworld_stress_benchmark(seed=42)

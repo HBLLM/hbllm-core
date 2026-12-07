@@ -93,6 +93,11 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: "pip"
 
+      - name: Install multimedia & OCR system binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg tesseract-ocr
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -165,6 +170,11 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: "pip"
+
+      - name: Install multimedia & OCR system binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg tesseract-ocr
 
       - name: Install dependencies
         run: |

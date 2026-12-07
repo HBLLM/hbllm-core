@@ -250,23 +250,26 @@ def test_evaluate_external_directory_multiformat(tmp_path: Path) -> None:
     speech_wav = _say_to_wav16k("turbine", voice="Daniel")
     (sc / "daniel.wav").write_bytes(speech_wav)
 
-    tmp_wav = tmp_path / "_tmp.wav"
-    tmp_wav.write_bytes(speech_wav)
-    subprocess.run(
-        [
-            ffmpeg_bin,
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(tmp_wav),
-            "-c:a",
-            "libmp3lame",
-            str(tmp_path / "speech.mp3"),
-        ],
-        check=True,
-    )
-    tmp_wav.unlink()
+    if Path(ffmpeg_bin).exists():
+        tmp_wav = tmp_path / "_tmp.wav"
+        tmp_wav.write_bytes(speech_wav)
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(tmp_wav),
+                "-c:a",
+                "libmp3lame",
+                str(tmp_path / "speech.mp3"),
+            ],
+            check=True,
+        )
+        tmp_wav.unlink()
+    else:
+        (tmp_path / "speech.wav").write_bytes(speech_wav)
 
     (tmp_path / "telemetry.csv").write_text(
         "t_s,turbine_temperature\n0.0,92.0\n0.1,93.0\n", encoding="utf-8"

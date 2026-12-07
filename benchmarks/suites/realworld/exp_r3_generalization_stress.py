@@ -18,19 +18,19 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import shutil
-import subprocess
-import tempfile
 import wave
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageFilter
 
 from benchmarks.suites.realworld.exp_r1_realworld_stress import RealWorldTrackSummary
-from benchmarks.suites.realworld.exp_r2_openworld_multimodal import _cosine
+from benchmarks.suites.realworld.exp_r2_openworld_multimodal import (
+    _cached_say_raw_wav16k,
+    _cosine,
+    using_native_speech_synth,
+)
 from hbllm.hcir.grounding.audio.de_renderer import _decode_wav_python, _encode_wav_python
 from hbllm.hcir.grounding.audio.native_speech import (
     NativeSpeechGroundingEngine,
@@ -77,38 +77,7 @@ def _say_accent_wav16k(
     pad_s: float = 0.25,
     seed: int = 7,
 ) -> bytes:
-    say_bin = shutil.which("say") or "/usr/bin/say"
-    ffmpeg_bin = shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg"
-    if not Path(say_bin).exists() or not Path(ffmpeg_bin).exists():
-        raise RuntimeError("macOS `/usr/bin/say` and `/usr/local/bin/ffmpeg` required for R3")
-
-    with tempfile.TemporaryDirectory(prefix="hbllm_r3_say_") as td:
-        aiff = Path(td) / "speech.aiff"
-        wav = Path(td) / "speech.wav"
-        cmd = [say_bin, "-v", voice]
-        if rate is not None:
-            cmd.extend(["-r", str(int(rate))])
-        cmd.extend(["-o", str(aiff), phrase])
-        subprocess.run(cmd, check=True)
-        subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(aiff),
-                "-acodec",
-                "pcm_s16le",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                str(wav),
-            ],
-            check=True,
-        )
-        wav_bytes = wav.read_bytes()
+    wav_bytes = _cached_say_raw_wav16k(phrase, voice, rate)
 
     if noise_std > 0.0:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -260,6 +229,7 @@ def _run_r3_1_multi_accent_noisy_speech() -> RealWorldTrackSummary:
         ("Rishi", 155, 0.015),
         ("Tessa", None, 0.015),
     )
+    dtw_thresh = 0.45 if using_native_speech_synth() else 0.60
     correct = 0
     total = 0
     for idx, (voice, rate, nstd) in enumerate(test_cases):
@@ -274,7 +244,7 @@ def _run_r3_1_multi_accent_noisy_speech() -> RealWorldTrackSummary:
                 wb,
                 tenant_id=tenant,
                 scene_id=f"r3_1_{voice}_{w_idx}",
-                max_dtw_distance=0.60,
+                max_dtw_distance=dtw_thresh,
                 commit_unknowns=False,
                 noise_suppress="auto",
             )
@@ -297,7 +267,7 @@ def _run_r3_1_multi_accent_noisy_speech() -> RealWorldTrackSummary:
         phrase_wav,
         tenant_id=tenant,
         scene_id="r3_1_phrase",
-        max_dtw_distance=0.60,
+        max_dtw_distance=dtw_thresh,
         continuous=True,
         commit_unknowns=False,
         noise_suppress="auto",
@@ -312,7 +282,7 @@ def _run_r3_1_multi_accent_noisy_speech() -> RealWorldTrackSummary:
         ood_wav,
         tenant_id=tenant,
         scene_id="r3_1_ood",
-        max_dtw_distance=0.60,
+        max_dtw_distance=dtw_thresh,
         commit_unknowns=False,
         noise_suppress="auto",
     )
@@ -395,6 +365,7 @@ def _run_r3_2_multilingual_phonetic_speech() -> RealWorldTrackSummary:
             )
         )
 
+    ml_thresh = 0.48 if using_native_speech_synth() else 0.58
     ok_cnt = 0
     for expected_word, wav_b, lang_code in eval_items:
         res = engine.recognize_speech_wav(
@@ -402,7 +373,7 @@ def _run_r3_2_multilingual_phonetic_speech() -> RealWorldTrackSummary:
             wav_b,
             tenant_id=tenant,
             scene_id=f"r3_2_{lang_code}",
-            max_dtw_distance=0.58,
+            max_dtw_distance=ml_thresh,
             continuous=False,
             commit_unknowns=False,
             lang=lang_code,
@@ -422,7 +393,7 @@ def _run_r3_2_multilingual_phonetic_speech() -> RealWorldTrackSummary:
         ood_si,
         tenant_id=tenant,
         scene_id="r3_2_ood_si",
-        max_dtw_distance=0.58,
+        max_dtw_distance=ml_thresh,
         continuous=False,
         commit_unknowns=False,
         lang="si",
@@ -434,7 +405,7 @@ def _run_r3_2_multilingual_phonetic_speech() -> RealWorldTrackSummary:
         ood_ta,
         tenant_id=tenant,
         scene_id="r3_2_ood_ta",
-        max_dtw_distance=0.58,
+        max_dtw_distance=ml_thresh,
         continuous=False,
         commit_unknowns=False,
         lang="ta",
