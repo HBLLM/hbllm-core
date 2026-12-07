@@ -32,6 +32,7 @@ from hbllm.hcir.grounding.contracts.audio_scene import (
 )
 from hbllm.hcir.nodes import (
     AcousticConceptNode,
+    AudioObservationNode,
     ConceptNode,
     HCIREdgeType,
     HypothesisNode,
@@ -95,6 +96,18 @@ class NativeSpeechRecognitionResult:
     articulatory_sequence: tuple[str, ...]
     unknown_structures: tuple[UnknownAcousticStructure, ...]
     operations: tuple[TransactionOperation, ...]
+
+
+@dataclass(frozen=True)
+class SpeechSynthesisVerificationResult:
+    """Closed-loop speech analysis-by-synthesis check without third-party TTS/ASR."""
+
+    source_articulatory: tuple[str, ...]
+    resynthesized_articulatory: tuple[str, ...]
+    articulatory_similarity: float
+    dtw_distance: float
+    synthesized_wav_bytes: bytes
+    passed: bool
 
 
 _FALLBACK_ARTICULATORY_PROTOTYPES: dict[str, dict[str, float]] = {
@@ -572,6 +585,7 @@ def classify_articulatory_sequence(
     prototypes: dict[str, dict[str, float]] | None = None,
     *,
     include_silence: bool = False,
+    min_run_frames: int = 1,
 ) -> tuple[str, ...]:
     """Project raw cochlear frames onto the seeded universal articulatory manner vocabulary."""
     if not frames:
@@ -580,8 +594,7 @@ def classify_articulatory_sequence(
     peak_rms = max(1e-6, max(f.rms for f in frames))
     keys = ("low_ratio", "mid_ratio", "high_ratio", "zcr", "flatness", "flux", "rel_rms")
 
-    seq: list[str] = []
-    last_label = ""
+    runs: list[list[Any]] = []
     for f in frames:
         rel_rms = min(1.0, f.rms / peak_rms)
         if rel_rms < 0.08:
@@ -607,9 +620,21 @@ def classify_articulatory_sequence(
                     best_lbl = cls_name
         if not include_silence and best_lbl == "silence":
             continue
-        if best_lbl != last_label:
-            seq.append(best_lbl)
-            last_label = best_lbl
+        if runs and runs[-1][0] == best_lbl:
+            runs[-1][1] += 1
+        else:
+            runs.append([best_lbl, 1])
+
+    if not runs:
+        return ()
+    min_len = max(1, int(min_run_frames))
+    kept = [str(lbl) for lbl, cnt in runs if int(cnt) >= min_len]
+    if not kept:
+        kept = [str(lbl) for lbl, _ in runs]
+    seq: list[str] = []
+    for lbl in kept:
+        if not seq or seq[-1] != lbl:
+            seq.append(lbl)
     return tuple(seq)
 
 
@@ -1104,6 +1129,7 @@ class NativeSpeechGroundingEngine:
                             "start_s": float(seg_start_s),
                             "end_s": float(seg_end_s),
                             "articulatory_sequence": list(seg_art),
+                            "speech_template": _downsample_template(seg_vecs, max_frames=60),
                             "discovery_reason": reason,
                         },
                     )
@@ -1122,6 +1148,18 @@ class NativeSpeechGroundingEngine:
                     )
 
         if ops and commit_unknowns and workspace is not None:
+            if workspace.graph.get_node(obs_id) is None:
+                obs_node = AudioObservationNode(
+                    id=obs_id,
+                    scope=scope,
+                    provenance=prov,
+                    lifecycle=NodeLifecycle.OBSERVED,
+                    audio_hash=audio_hash,
+                    label=f"Native speech observation ({scene_id})",
+                    event_type="speech",
+                    properties={"scene_id": scene_id},
+                )
+                ops.insert(0, TransactionOperation(op=TransactionOp.UPSERT_NODE, node=obs_node))
             workspace.commit_operations(
                 ops,
                 author="native_speech_grounding",
@@ -1136,16 +1174,418 @@ class NativeSpeechGroundingEngine:
             operations=tuple(ops),
         )
 
+    def synthesize_speech_wav(
+        self,
+        text_or_tokens: str | Sequence[str],
+        *,
+        sample_rate: int = 16000,
+        f0_hz: float = 135.0,
+        phone_duration_s: float = 0.075,
+        use_native: bool = True,
+    ) -> bytes:
+        """Synthesize spoken WAV directly from text or Layer-1 articulatory tokens."""
+        if isinstance(text_or_tokens, str):
+            return synthesize_text_speech(
+                text_or_tokens,
+                sample_rate=sample_rate,
+                f0_hz=f0_hz,
+                phone_duration_s=phone_duration_s,
+                use_native=use_native,
+            )
+        return synthesize_articulatory_speech(
+            text_or_tokens,
+            sample_rate=sample_rate,
+            f0_hz=f0_hz,
+            phone_duration_s=phone_duration_s,
+            use_native=use_native,
+        )
+
+    def verify_speech_analysis_by_synthesis(
+        self,
+        wav_bytes: bytes,
+        workspace: Any | None = None,
+        *,
+        tenant_id: str = "default",
+        f0_hz: float = 135.0,
+        use_native: bool = True,
+    ) -> SpeechSynthesisVerificationResult:
+        """Closed-loop analysis-by-synthesis verification for native speech."""
+        src_frames = extract_speech_frames(wav_bytes, use_native=use_native)
+        protos = _prototypes_from_workspace(workspace, tenant_id=tenant_id)
+        src_art = classify_articulatory_sequence(
+            src_frames, protos, include_silence=False, min_run_frames=3
+        )
+        tokens = src_art or ("vowel_open",)
+        synth_wav = synthesize_articulatory_speech(
+            tokens, sample_rate=16000, f0_hz=f0_hz, phone_duration_s=0.075, use_native=use_native
+        )
+        res_frames = extract_speech_frames(synth_wav, use_native=use_native)
+        res_art = classify_articulatory_sequence(
+            res_frames, protos, include_silence=False, min_run_frames=3
+        )
+        art_sim = articulatory_edit_similarity(src_art, res_art)
+        dtw = dtw_speech_distance(
+            [f.mfcc_cmvn for f in src_frames],
+            [f.mfcc_cmvn for f in res_frames],
+            band_ratio=0.35,
+            use_native=use_native,
+        )
+        return SpeechSynthesisVerificationResult(
+            source_articulatory=src_art,
+            resynthesized_articulatory=res_art,
+            articulatory_similarity=float(art_sim),
+            dtw_distance=float(dtw),
+            synthesized_wav_bytes=synth_wav,
+            passed=bool(len(res_frames) >= 6 and art_sim >= 0.45 and dtw <= 0.78),
+        )
+
+
+_SYNTH_FORMANT_TABLE: dict[
+    str,
+    tuple[
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        bool,
+        bool,
+    ],
+] = {
+    "silence": (
+        300.0,
+        100.0,
+        0.0,
+        1200.0,
+        200.0,
+        0.0,
+        2500.0,
+        300.0,
+        0.0,
+        0.0,
+        0.0,
+        0.70,
+        False,
+        True,
+    ),
+    "vowel_open": (
+        730.0,
+        90.0,
+        1.0,
+        1090.0,
+        110.0,
+        0.72,
+        2440.0,
+        150.0,
+        0.25,
+        1.0,
+        0.0,
+        1.25,
+        False,
+        False,
+    ),
+    "vowel_front": (
+        340.0,
+        70.0,
+        0.85,
+        2150.0,
+        120.0,
+        0.85,
+        2950.0,
+        160.0,
+        0.35,
+        1.0,
+        0.0,
+        1.15,
+        False,
+        False,
+    ),
+    "vowel_back": (
+        380.0,
+        75.0,
+        1.0,
+        780.0,
+        95.0,
+        0.65,
+        2300.0,
+        150.0,
+        0.15,
+        1.0,
+        0.0,
+        1.15,
+        False,
+        False,
+    ),
+    "nasal": (
+        280.0,
+        65.0,
+        1.0,
+        1050.0,
+        160.0,
+        0.22,
+        2200.0,
+        220.0,
+        0.08,
+        0.72,
+        0.0,
+        0.95,
+        False,
+        False,
+    ),
+    "fricative_sibilant": (
+        1800.0,
+        400.0,
+        0.10,
+        3900.0,
+        700.0,
+        0.90,
+        5400.0,
+        900.0,
+        1.0,
+        0.0,
+        0.90,
+        1.0,
+        False,
+        False,
+    ),
+    "fricative_soft": (
+        1200.0,
+        350.0,
+        0.25,
+        2200.0,
+        600.0,
+        0.65,
+        3600.0,
+        800.0,
+        0.55,
+        0.0,
+        0.65,
+        0.90,
+        False,
+        False,
+    ),
+    "plosive_burst": (
+        600.0,
+        220.0,
+        0.35,
+        1650.0,
+        420.0,
+        0.75,
+        3100.0,
+        650.0,
+        0.60,
+        0.25,
+        0.95,
+        0.65,
+        True,
+        False,
+    ),
+    "liquid_glide": (
+        450.0,
+        85.0,
+        0.90,
+        1450.0,
+        130.0,
+        0.70,
+        2450.0,
+        170.0,
+        0.28,
+        0.85,
+        0.05,
+        0.85,
+        False,
+        False,
+    ),
+}
+
+
+def _synthesize_articulatory_speech_python(
+    tokens: Sequence[str],
+    *,
+    sample_rate: int = 16000,
+    f0_hz: float = 135.0,
+    phone_duration_s: float = 0.075,
+) -> bytes:
+    """Pure-Python formant/articulatory synthesizer matching ``rust/perception/src/speech_synth.rs``."""
+    if not tokens:
+        raise ValueError("articulatory token list must be non-empty")
+    if sample_rate < 8000:
+        raise ValueError(f"sample_rate must be >= 8000 Hz, got {sample_rate}")
+    if not math.isfinite(f0_hz) or not (50.0 <= f0_hz <= 500.0):
+        raise ValueError(f"f0_hz must be in [50, 500], got {f0_hz}")
+    if not math.isfinite(phone_duration_s) or not (0.02 <= phone_duration_s <= 0.40):
+        raise ValueError(f"phone_duration_s must be in [0.02, 0.40], got {phone_duration_s}")
+
+    from scipy.signal import lfilter  # type: ignore[import-untyped]
+
+    sr = float(sample_rate)
+    fade_samples = max(4, int(0.008 * sr))
+    chunks: list[np.ndarray] = []
+    phase = 0.0
+    prng = 0x9E3779B97F4A7C15
+    prev_noise = 0.0
+    mask64 = 0xFFFFFFFFFFFFFFFF
+
+    def _bpf_coeffs(center: float, bw: float) -> tuple[np.ndarray, np.ndarray]:
+        fc = max(80.0, min(sr * 0.45, center))
+        q = max(0.5, min(25.0, fc / max(40.0, bw)))
+        w0 = 2.0 * math.pi * fc / sr
+        alpha = math.sin(w0) / (2.0 * q)
+        cos_w0 = math.cos(w0)
+        a0 = 1.0 + alpha
+        b = np.asarray([alpha / a0, 0.0, -alpha / a0], dtype=np.float64)
+        a = np.asarray([1.0, (-2.0 * cos_w0) / a0, (1.0 - alpha) / a0], dtype=np.float64)
+        return b, a
+
+    total_p = len(tokens)
+    for idx, tok in enumerate(tokens):
+        key = tok.strip().lower()
+        params = _SYNTH_FORMANT_TABLE.get(key, _SYNTH_FORMANT_TABLE["liquid_glide"])
+        f1, bw1, g1, f2, bw2, g2, f3, bw3, g3, vg, ng, dscale, is_plos, is_sil = params
+        n_samp = max(fade_samples * 2, int(round(phone_duration_s * dscale * sr)))
+        if is_sil:
+            chunks.append(np.zeros(n_samp, dtype=np.float32))
+            continue
+
+        s_idx = np.arange(n_samp, dtype=np.float64)
+        if is_plos:
+            u = s_idx / float(n_samp)
+            env = np.where(u < 0.35, 0.04, np.exp(-4.0 * (u - 0.35) / 0.65))
+        else:
+            r_in = np.where(
+                s_idx < fade_samples,
+                0.5 * (1.0 - np.cos(math.pi * s_idx / float(fade_samples))),
+                1.0,
+            )
+            rem = (n_samp - 1) - s_idx
+            r_out = np.where(
+                rem < fade_samples,
+                0.5 * (1.0 - np.cos(math.pi * rem / float(fade_samples))),
+                1.0,
+            )
+            env = r_in * r_out
+
+        decline = 1.0 - 0.12 * (float(idx) / float(max(1, total_p)))
+        eff_f0 = f0_hz * decline
+        phases = (phase + np.arange(1, n_samp + 1, dtype=np.float64) * (eff_f0 / sr)) % 1.0
+        phase = float(phases[-1]) if n_samp > 0 else phase
+        glottal = 0.55 * np.sin(2.0 * math.pi * phases) + 0.45 * (2.0 * phases - 1.0)
+
+        noise = np.empty(n_samp, dtype=np.float64)
+        for k in range(n_samp):
+            prng = (prng * 6364136223846793005 + 1442695040888963407) & mask64
+            white = float(prng >> 33) / 1073741823.5 - 1.0
+            noise[k] = white - 0.65 * prev_noise
+            prev_noise = white
+
+        exc = vg * glottal + ng * noise
+        b1, a1 = _bpf_coeffs(f1, bw1)
+        b2, a2 = _bpf_coeffs(f2, bw2)
+        b3, a3 = _bpf_coeffs(f3, bw3)
+        f_out = g1 * lfilter(b1, a1, exc) + g2 * lfilter(b2, a2, exc) + g3 * lfilter(b3, a3, exc)
+        chunks.append((env * f_out).astype(np.float32))
+
+    samples = np.concatenate(chunks)
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    if peak > 1e-6:
+        samples = np.clip(samples * (0.85 / peak), -1.0, 1.0)
+
+    pcm16 = np.round(samples * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+def synthesize_articulatory_speech(
+    tokens: Sequence[str],
+    *,
+    sample_rate: int = 16000,
+    f0_hz: float = 135.0,
+    phone_duration_s: float = 0.075,
+    use_native: bool = True,
+) -> bytes:
+    """Synthesize PCM16 WAV bytes from Layer-1 universal articulatory manner tokens."""
+    tok_list = [str(t) for t in tokens]
+    if use_native:
+        try:
+            import hbllm_perception_rs  # type: ignore[import-not-found]
+
+            return bytes(
+                hbllm_perception_rs.synthesize_articulatory_speech(
+                    tok_list,
+                    sample_rate=int(sample_rate),
+                    f0_hz=float(f0_hz),
+                    phone_duration_s=float(phone_duration_s),
+                )
+            )
+        except ImportError:
+            pass
+    return _synthesize_articulatory_speech_python(
+        tok_list, sample_rate=sample_rate, f0_hz=f0_hz, phone_duration_s=phone_duration_s
+    )
+
+
+def synthesize_text_speech(
+    text: str,
+    *,
+    sample_rate: int = 16000,
+    f0_hz: float = 135.0,
+    phone_duration_s: float = 0.075,
+    use_native: bool = True,
+) -> bytes:
+    """Synthesize PCM16 WAV bytes directly from text via universal articulatory tokens."""
+    if use_native:
+        try:
+            import hbllm_perception_rs  # type: ignore[import-not-found]
+
+            return bytes(
+                hbllm_perception_rs.synthesize_text_speech(
+                    text,
+                    sample_rate=int(sample_rate),
+                    f0_hz=float(f0_hz),
+                    phone_duration_s=float(phone_duration_s),
+                )
+            )
+        except ImportError:
+            pass
+    tokens: list[str] = []
+    for raw_word in text.split():
+        w_toks = list(text_to_articulatory_sequence(raw_word))
+        if not w_toks:
+            continue
+        if tokens:
+            tokens.append("silence")
+        tokens.extend(w_toks)
+    if not tokens:
+        raise ValueError("text contains no pronounceable alphabetic tokens")
+    return _synthesize_articulatory_speech_python(
+        tokens, sample_rate=sample_rate, f0_hz=f0_hz, phone_duration_s=phone_duration_s
+    )
+
 
 __all__ = [
     "NativeSpeechGroundingEngine",
     "NativeSpeechRecognitionResult",
     "RecognizedWordHit",
     "SpeechFrameDescriptor",
+    "SpeechSynthesisVerificationResult",
     "articulatory_edit_similarity",
     "classify_articulatory_sequence",
     "dtw_speech_distance",
     "extract_speech_frames",
     "subsequence_dtw_best_match",
+    "synthesize_articulatory_speech",
+    "synthesize_text_speech",
     "text_to_articulatory_sequence",
 ]

@@ -43,9 +43,12 @@ from hbllm.hcir.grounding.audio.native_speech import (
     NativeSpeechRecognitionResult,
     RecognizedWordHit,
     SpeechFrameDescriptor,
+    SpeechSynthesisVerificationResult,
     dtw_speech_distance,
     extract_speech_frames,
     subsequence_dtw_best_match,
+    synthesize_articulatory_speech,
+    synthesize_text_speech,
 )
 from hbllm.hcir.grounding.audio.predictor import (
     AcousticPrediction,
@@ -89,6 +92,7 @@ __all__ = [
     "RecognizedWordHit",
     "RefinementCandidateOutcome",
     "SpeechFrameDescriptor",
+    "SpeechSynthesisVerificationResult",
     "SymbolicAudioProjector",
     "SymbolicAudioRefiner",
     "build_structural_vector",
@@ -102,4 +106,6 @@ __all__ = [
     "motif_distance",
     "subsequence_dtw_best_match",
     "summarize_grounding_evidence",
+    "synthesize_articulatory_speech",
+    "synthesize_text_speech",
 ]

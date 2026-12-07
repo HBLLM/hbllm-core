@@ -7,6 +7,11 @@ from hbllm.hcir.grounding.actions import (
     GuiRenderer,
     KinematicRenderer,
 )
+from hbllm.hcir.grounding.active_multimodal_learner import (
+    ActiveMultimodalLearner,
+    MultimodalCuriosityPrompt,
+    SelfTeachingOutcome,
+)
 from hbllm.hcir.grounding.bus import (
     BoundedRingBuffer,
     BufferOverflowError,
@@ -292,7 +297,10 @@ __all__ = [
     "MotionPatch",
     "GroundTruthMotionEvent",
     "MotionVerificationMetrics",
-    # Multimodal + Book Knowledge Bridge & Dialogue
+    # Multimodal + Book Knowledge Bridge & Dialogue & Active Curiosity
+    "ActiveMultimodalLearner",
+    "MultimodalCuriosityPrompt",
+    "SelfTeachingOutcome",
     "MultimodalKnowledgeBridge",
     "MultimodalConceptProfile",
     "MultimodalDialogueRuntime",

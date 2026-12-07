@@ -19,8 +19,9 @@ from typing import Any
 import numpy as np
 
 from hbllm.hcir.graph import CognitiveGraph
-from hbllm.hcir.grounding.audio.de_renderer import _decode_wav_python
+from hbllm.hcir.grounding.audio.de_renderer import _decode_wav_python, _encode_wav_python
 from hbllm.hcir.grounding.audio.metrics import evaluate_audio_verification
+from hbllm.hcir.grounding.audio.native_speech import synthesize_text_speech
 from hbllm.hcir.grounding.contracts.audio_scene import (
     AudioEventOrigin,
     AudioPatch,
@@ -510,7 +511,9 @@ class SymbolicAudioProjector:
             event_origin=AudioEventOrigin.HCIR_PROJECTION,
         )
 
-    def synthesize_patch(self, patch: AudioPatch, *, use_native: bool = True) -> bytes:
+    def synthesize_patch(
+        self, patch: AudioPatch, *, use_native: bool = True, synthesize_speech: bool = False
+    ) -> bytes:
         """Synthesize an ``AudioPatch`` into 16-bit PCM WAV bytes."""
         materialized: dict[
             str, tuple[int, tuple[float, float, float, float, float], SoundNode]
@@ -529,8 +532,35 @@ class SymbolicAudioProjector:
                 materialized[op.id] = (track, pl, snode)
 
         flat_prims: list[dict[str, Any]] = []
+        speech_items: list[tuple[float, float, str]] = []
+
+        def _collect_speech(snode: SoundNode, start_s: float, dur_s: float, gain: float) -> None:
+            if snode.op == SoundOp.SPEECH and snode.text and snode.text.strip():
+                speech_items.append((max(0.0, start_s), gain, snode.text.strip()))
+                return
+            if snode.op == SoundOp.MIX and snode.children:
+                for ch in snode.children:
+                    _collect_speech(ch, start_s, dur_s, gain)
+            elif snode.op == SoundOp.SEQUENCE and snode.children:
+                cursor = start_s
+                for ch in snode.children:
+                    cdur = float(
+                        ch.placement.duration_s
+                        if ch.placement
+                        else max(0.05, dur_s / len(snode.children))
+                    )
+                    _collect_speech(ch, cursor, cdur, gain)
+                    cursor += cdur + float(snode.step_s or 0.0)
+            elif snode.op == SoundOp.REPEAT and snode.children:
+                step = float(snode.step_s or dur_s)
+                for idx_r in range(max(0, int(snode.count or 0))):
+                    for ch in snode.children:
+                        _collect_speech(ch, start_s + idx_r * step, dur_s, gain)
+
         for _, (_, pl, snode) in sorted(materialized.items(), key=lambda kv: (kv[1][1][0], kv[0])):
             _flatten_sound_node(snode, pl[0], pl[1], pl[2], pl[4], flat_prims)
+            if synthesize_speech:
+                _collect_speech(snode, pl[0], pl[1], pl[2])
 
         sr = max(1000, int(patch.sample_rate))
         total_dur = max(0.05, float(patch.duration_s))
@@ -538,14 +568,38 @@ class SymbolicAudioProjector:
             try:
                 import hbllm_perception_rs  # type: ignore[import-not-found]
 
-                return bytes(
+                base_wav = bytes(
                     hbllm_perception_rs.synthesize_audio_primitives(
                         flat_prims, sample_rate=sr, total_duration_s=total_dur
                     )
                 )
             except ImportError:
-                pass
-        return _synthesize_python(flat_prims, sr, total_dur)
+                base_wav = _synthesize_python(flat_prims, sr, total_dur)
+        else:
+            base_wav = _synthesize_python(flat_prims, sr, total_dur)
+
+        if not synthesize_speech or not speech_items:
+            return base_wav
+
+        _, base_samples = _decode_wav_python(base_wav)
+        buf = base_samples.astype(np.float32).copy()
+        for sp_start, sp_gain, sp_text in speech_items:
+            try:
+                sp_wav = synthesize_text_speech(
+                    sp_text, sample_rate=max(8000, sr), use_native=use_native
+                )
+            except ValueError:
+                continue
+            _, sp_pcm = _decode_wav_python(sp_wav)
+            st_idx = max(0, int(round(sp_start * sr)))
+            needed = st_idx + int(sp_pcm.size)
+            if needed > buf.size:
+                buf = np.pad(buf, (0, needed - buf.size))
+            buf[st_idx:needed] += sp_pcm * float(sp_gain)
+        peak = float(np.max(np.abs(buf))) if buf.size else 0.0
+        if peak > 1.0:
+            buf = buf / peak
+        return _encode_wav_python(buf, sr)
 
     def verify_analysis_by_synthesis(
         self,

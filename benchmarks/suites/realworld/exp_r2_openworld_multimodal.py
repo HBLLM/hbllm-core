@@ -28,20 +28,37 @@ from benchmarks.suites.realworld.exp_r1_realworld_stress import (
     RealWorldTrackSummary,
     evaluate_external_directory,
 )
-from hbllm.hcir.grounding.audio.de_renderer import AudioToSymbolicDeRenderer, _encode_wav_python
+from hbllm.hcir.grounding.active_multimodal_learner import ActiveMultimodalLearner
+from hbllm.hcir.grounding.audio.de_renderer import (
+    AudioToSymbolicDeRenderer,
+    _decode_wav_python,
+    _encode_wav_python,
+)
 from hbllm.hcir.grounding.audio.native_speech import (
     NativeSpeechGroundingEngine,
     dtw_speech_distance,
     extract_speech_frames,
     subsequence_dtw_best_match,
+    synthesize_articulatory_speech,
+    synthesize_text_speech,
+)
+from hbllm.hcir.grounding.audio.projector import SymbolicAudioProjector
+from hbllm.hcir.grounding.contracts.audio_scene import (
+    AudioPatch,
+    AudioPatchOp,
+    AudioPatchOpType,
+    SoundNode,
+    SoundOp,
 )
 from hbllm.hcir.grounding.contracts.enums import ModalitySource
+from hbllm.hcir.grounding.contracts.scene import OcrTextRegion
 from hbllm.hcir.grounding.contracts.sensory_scene import (
     SensoryChannelSpec,
     SensoryPacket,
 )
 from hbllm.hcir.grounding.knowledge_bridge import MultimodalKnowledgeBridge
 from hbllm.hcir.grounding.multimodal_dialogue import MultimodalDialogueRuntime
+from hbllm.hcir.grounding.scene.de_renderer import ImageToSymbolicDeRenderer
 from hbllm.hcir.grounding.scene.visual_concepts import (
     VisualConceptGroundingEngine,
     extract_visual_descriptor,
@@ -569,14 +586,186 @@ def _run_ow4_external_manifest_e2e(rng: np.random.Generator) -> RealWorldTrackSu
     )
 
 
+def _run_ow5_bidirectional_speech_synthesis() -> RealWorldTrackSummary:
+    ws = HCIRWorkspaceState()
+    tenant = "ow5_tenant"
+    engine = NativeSpeechGroundingEngine()
+    engine.seed_phonetic_priors(ws, tenant_id=tenant)
+
+    # 1. Rust vs Python articulatory speech synthesizer parity
+    toks = ("plosive_burst", "vowel_open", "nasal", "fricative_sibilant")
+    w_rs = synthesize_articulatory_speech(toks, sample_rate=16000, f0_hz=135.0, use_native=True)
+    w_py = synthesize_articulatory_speech(toks, sample_rate=16000, f0_hz=135.0, use_native=False)
+    fr_rs = extract_speech_frames(w_rs, use_native=True)
+    fr_py = extract_speech_frames(w_py, use_native=False)
+    parity_dtw = dtw_speech_distance(
+        [f.mfcc_cmvn for f in fr_rs], [f.mfcc_cmvn for f in fr_py], use_native=True
+    )
+
+    # 2. Spectral contrast between sibilant and back vowel
+    sib_wav = synthesize_articulatory_speech(
+        ("fricative_sibilant", "fricative_sibilant"), use_native=True
+    )
+    vow_wav = synthesize_articulatory_speech(("vowel_back", "vowel_back"), use_native=True)
+    f_sib = extract_speech_frames(sib_wav, use_native=True)
+    f_vow = extract_speech_frames(vow_wav, use_native=True)
+    high_sib = sum(f.high_ratio for f in f_sib) / max(1, len(f_sib))
+    high_vow = sum(f.high_ratio for f in f_vow) / max(1, len(f_vow))
+
+    # 3. SoundPatch SoundOp.SPEECH synthesis + closed-loop verification
+    projector = SymbolicAudioProjector()
+    speech_node = SoundNode(op=SoundOp.SPEECH, id="sp_ow5", text="turbine valve")
+    patch = AudioPatch(
+        tenant_id=tenant,
+        scene_id="ow5",
+        seq=1,
+        ops=(
+            AudioPatchOp(
+                op=AudioPatchOpType.UPSERT,
+                id="ev_sp_ow5",
+                node=speech_node.to_dict(),
+                placement=(0.05, 0.8, 0.8, 0.0, 0.0),
+            ),
+        ),
+        sample_rate=16000,
+        duration_s=1.0,
+    )
+    mixed_wav = projector.synthesize_patch(patch, use_native=True, synthesize_speech=True)
+    _, mixed_pcm = _decode_wav_python(mixed_wav)
+
+    real_wav = _say_to_wav16k("turbine valve", voice="Daniel")
+    abs_res = engine.verify_speech_analysis_by_synthesis(
+        real_wav, ws, tenant_id=tenant, use_native=True
+    )
+    txt_wav = synthesize_text_speech("turbine alert", use_native=True)
+    passed = (
+        parity_dtw < 0.08
+        and high_sib > high_vow + 0.25
+        and float(np.sqrt(np.mean(mixed_pcm * mixed_pcm))) > 0.02
+        and len(txt_wav) > 2000
+        and abs_res.passed
+    )
+    return RealWorldTrackSummary(
+        track_id="bidirectional_speech_synthesis",
+        passed=passed,
+        primary_score=round(
+            min(1.0, 0.5 * abs_res.articulatory_similarity + 0.5 * (1.0 - min(1.0, parity_dtw))),
+            4,
+        ),
+        metrics={
+            "rust_python_synth_dtw": round(parity_dtw, 5),
+            "sibilant_high_ratio": round(high_sib, 4),
+            "vowel_high_ratio": round(high_vow, 4),
+            "analysis_by_synth_art_sim": round(abs_res.articulatory_similarity, 4),
+            "analysis_by_synth_dtw": round(abs_res.dtw_distance, 4),
+            "analysis_by_synth_passed": abs_res.passed,
+        },
+    )
+
+
+def _run_ow6_active_curiosity_and_skill(rng: np.random.Generator) -> RealWorldTrackSummary:
+    ws = HCIRWorkspaceState()
+    tenant = "ow6_tenant"
+    scene = "ow6_scene"
+
+    ReadingCurriculumIngestor().ingest_book(
+        "The cobalt gear regulates pressure. A turbine is a rotary machine.",
+        ws,
+        source_name="manual_ow6.md",
+    )
+
+    # 1. Unknown visual object + co-occurring OCR text -> autonomous OCR self-teaching
+    unk_img = _render_natural_textured_image("cobalt_grid", rng=rng)
+    vis_concepts = VisualConceptGroundingEngine()
+    rec_pre = vis_concepts.recognize_and_ground(ws, unk_img, tenant_id=tenant, scene_id=scene)
+    ImageToSymbolicDeRenderer().commit_to_workspace(
+        ws,
+        unk_img,
+        tenant_id=tenant,
+        scene_id=scene,
+        ocr_regions=[OcrTextRegion(text="cobalt gear", bbox=(50.0, 40.0, 60.0, 24.0))],
+    )
+
+    learner = ActiveMultimodalLearner(visual_concepts=vis_concepts)
+    prompts_before = learner.discover_curiosity_prompts(
+        ws, tenant_id=tenant, scene_id=scene, commit_goals=True
+    )
+    self_out = learner.self_teach_from_cross_modal_context(ws, tenant_id=tenant, scene_id=scene)
+
+    # Unseen shifted image of the self-taught concept must now recognize as 'cobalt_gear'
+    probe_img = _render_natural_textured_image(
+        "cobalt_grid", rng=rng, brightness=16.0, dx=-8, blur_r=0.6
+    )
+    rec_post = vis_concepts.recognize_and_ground(
+        ws, probe_img, tenant_id=tenant, scene_id=f"{scene}_probe"
+    )
+    vis_taught_ok = any(
+        (not m.is_unknown) and m.concept_label == "cobalt_gear" for m in rec_post.matches
+    )
+
+    # 2. Unknown spoken word -> interactive resolve from stored hypothesis template (no wav re-upload)
+    spk = NativeSpeechGroundingEngine()
+    spk.seed_phonetic_priors(ws, tenant_id=tenant)
+    unk_speech_wav = _say_to_wav16k("pressure", voice="Daniel")
+    spk_res_pre = spk.recognize_speech_wav(
+        ws, unk_speech_wav, tenant_id=tenant, scene_id=f"{scene}_spk", commit_unknowns=True
+    )
+    spk_hyp_id = spk_res_pre.unknown_structures[0].structure_id
+    res_out = learner.resolve_curiosity_with_label(
+        ws, hypothesis_id=spk_hyp_id, label="pressure", tenant_id=tenant
+    )
+    spk_res_post = spk.recognize_speech_wav(
+        ws, unk_speech_wav, tenant_id=tenant, scene_id=f"{scene}_spk2", commit_unknowns=False
+    )
+    spk_taught_ok = bool(spk_res_post.hits and spk_res_post.hits[0].word == "pressure")
+
+    # 3. Consolidate homoiconic ISA v2 SkillNode with executable bytecode_stream
+    skill = learner.consolidate_multimodal_skill(
+        ws,
+        skill_name="verify_cobalt_gear",
+        tenant_id=tenant,
+        scene_id=scene,
+        target_concept="cobalt_gear",
+    )
+    skill_ok = (
+        skill.bytecode_stream is not None
+        and len(skill.bytecode_stream.get("instructions", [])) >= 4
+        and any(i.get("opcode") == "EXECUTE" for i in skill.bytecode_stream["instructions"])
+    )
+
+    passed = (
+        len(rec_pre.unknown_structures) >= 1
+        and len(prompts_before) >= 1
+        and len(self_out.learned_concept_ids) >= 1
+        and vis_taught_ok
+        and len(res_out.learned_concept_ids) >= 1
+        and spk_taught_ok
+        and skill_ok
+    )
+    return RealWorldTrackSummary(
+        track_id="active_curiosity_self_teaching_and_skill",
+        passed=passed,
+        primary_score=1.0 if passed else 0.0,
+        metrics={
+            "prompts_discovered": len(prompts_before),
+            "vis_self_taught": vis_taught_ok,
+            "spk_interactive_resolved": spk_taught_ok,
+            "skill_id": skill.id,
+            "skill_has_bytecode": skill_ok,
+        },
+    )
+
+
 def run_r2_openworld_benchmark(*, seed: int = 42) -> OpenWorldBenchmarkReport:
-    """Execute all 4 Pure-Native Open-World Multimodal tracks (Zero LLMs, Zero Moonshine)."""
+    """Execute all 6 Pure-Native Open-World Multimodal tracks (Zero LLMs, Zero Moonshine)."""
     rng = np.random.default_rng(seed)
     tracks = {
         "natural_visual_concepts": _run_ow1_natural_visual_concepts(rng),
         "native_speech_grounding": _run_ow2_native_speech_grounding(),
         "multimodal_dialogue_qa": _run_ow3_multimodal_dialogue_qa(rng),
         "external_corpus_manifest_e2e": _run_ow4_external_manifest_e2e(rng),
+        "bidirectional_speech_synthesis": _run_ow5_bidirectional_speech_synthesis(),
+        "active_curiosity_self_teaching_and_skill": _run_ow6_active_curiosity_and_skill(rng),
     }
     return OpenWorldBenchmarkReport(
         seed=seed,

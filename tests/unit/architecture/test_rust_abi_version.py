@@ -218,6 +218,8 @@ def test_all_other_native_crates_abi() -> None:
             "extract_speech_frames",
             "dtw_speech_distance",
             "subsequence_dtw_best_match",
+            "synthesize_articulatory_speech",
+            "synthesize_text_speech",
             "ExtractedSignalPrimitive",
             "ExtractedFieldPrimitive",
             "ExtractedPointCluster",
@@ -271,6 +273,10 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.dtw_speech_distance([], [[1.0]])
     with pytest.raises(ValueError):
         hbllm_perception_rs.subsequence_dtw_best_match([], [[1.0]])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.synthesize_articulatory_speech([])
+    with pytest.raises(ValueError):
+        hbllm_perception_rs.synthesize_text_speech("")
     with pytest.raises(ValueError):
         hbllm_perception_rs.extract_sensory_signals([], 100.0)
     with pytest.raises(ValueError):

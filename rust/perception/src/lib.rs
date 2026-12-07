@@ -3,16 +3,18 @@
 use image::imageops::FilterType;
 use ort::session::Session;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 use std::sync::Mutex;
 
 pub mod audio_primitives;
 pub mod change_detector;
+pub mod ffi;
 pub mod motion_primitives;
 pub mod preprocessing;
 pub mod primitives;
 pub mod sensory_primitives;
 pub mod speech_features;
+pub mod speech_synth;
 pub mod visual_features;
 
 use audio_primitives::{
@@ -43,6 +45,7 @@ use speech_features::{
     dtw_speech_distance_rs, extract_speech_frames_from_wav, subsequence_dtw_best_match_rs,
     ExtractedSpeechFrame,
 };
+use speech_synth::{synthesize_articulatory_wav, synthesize_text_wav};
 use visual_features::{
     extract_natural_regions_from_rgba, extract_visual_descriptor_rgba, ExtractedVisualRegion,
 };
@@ -1537,6 +1540,34 @@ pub fn subsequence_dtw_best_match(
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+#[pyfunction]
+#[pyo3(signature = (tokens, sample_rate=16000, f0_hz=135.0, phone_duration_s=0.075))]
+pub fn synthesize_articulatory_speech(
+    py: Python<'_>,
+    tokens: Vec<String>,
+    sample_rate: u32,
+    f0_hz: f32,
+    phone_duration_s: f32,
+) -> PyResult<Py<PyBytes>> {
+    let wav = synthesize_articulatory_wav(&tokens, sample_rate, f0_hz, phone_duration_s)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &wav).unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (text, sample_rate=16000, f0_hz=135.0, phone_duration_s=0.075))]
+pub fn synthesize_text_speech(
+    py: Python<'_>,
+    text: &str,
+    sample_rate: u32,
+    f0_hz: f32,
+    phone_duration_s: f32,
+) -> PyResult<Py<PyBytes>> {
+    let wav = synthesize_text_wav(text, sample_rate, f0_hz, phone_duration_s)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &wav).unbind())
+}
+
 #[pymodule]
 fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVisionEngine>()?;
@@ -1555,6 +1586,8 @@ fn hbllm_perception_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_speech_frames, m)?)?;
     m.add_function(wrap_pyfunction!(dtw_speech_distance, m)?)?;
     m.add_function(wrap_pyfunction!(subsequence_dtw_best_match, m)?)?;
+    m.add_function(wrap_pyfunction!(synthesize_articulatory_speech, m)?)?;
+    m.add_function(wrap_pyfunction!(synthesize_text_speech, m)?)?;
     m.add_function(wrap_pyfunction!(compute_image_residual, m)?)?;
     m.add_function(wrap_pyfunction!(extract_audio_primitives, m)?)?;
     m.add_function(wrap_pyfunction!(synthesize_audio_primitives, m)?)?;
