@@ -5,9 +5,9 @@ description: "API documentation for HBLLM's message bus, messages, circuit break
 
 # Network API
 
-The network layer provides asynchronous Pub/Sub communication between all cognitive nodes.
+The `hbllm.network` layer provides asynchronous Pub/Sub communication for outer serving, edge gateways, perception nodes, and plugins (`MessageBus`), while the Pure-HCIR Cognitive Core uses `KernelEventBus` (`hbllm.hcir.kernel.event_bus`).
 
-> **See also:** [Adaptive Hybrid Network Architecture](../architecture/adaptive-network.md) for the full Transport Layer, Routing Intelligence Layer, NodeState Engine, and Discovery system documentation.
+> **See also:** [Message Bus Architecture](../architecture/message-bus.md) for the `KernelEventBus` vs `MessageBus` split and [Adaptive Hybrid Network Architecture](../architecture/adaptive-network.md) for the Transport Layer, Routing Intelligence Layer, NodeState Engine, and Discovery system.
 
 ## MessageBus
 
@@ -55,10 +55,10 @@ All inter-node communication uses the `Message` Pydantic model:
 from hbllm.network.messages import Message, MessageType, Priority
 
 msg = Message(
-    type=MessageType.QUERY,
-    source_node_id="router-01",
-    topic="query.route",
-    payload={"text": "Hello, world!"},
+    type=MessageType.EVENT,
+    source_node_id="perception-01",
+    topic="perception.temperature",
+    payload={"value": 92.5},
     priority=Priority.HIGH,
     tenant_id="tenant-001",
     ttl_seconds=30.0,
@@ -96,12 +96,12 @@ error = msg.create_error(error="Something went wrong", code="ERR_01")
 | `EVENT` | Fire-and-forget notification |
 | `ROUTE_REQUEST` | Intent routing request |
 | `ROUTE_DECISION` | Routing decision result |
-| `TASK_DECOMPOSE` | GoT task breakdown |
+| `TASK_DECOMPOSE` | Sub-task decomposition |
 | `TASK_RESULT` | Task execution result |
 | `MEMORY_STORE` / `MEMORY_SEARCH` / `MEMORY_RESULT` | Memory operations |
 | `HEARTBEAT` / `HEARTBEAT_ACK` | Health monitoring |
 | `FEEDBACK` / `LEARNING_UPDATE` | Learning pipeline |
-| `SPAWN_REQUEST` / `SPAWN_COMPLETE` | Neurogenesis |
+| `SPAWN_REQUEST` / `SPAWN_COMPLETE` | Worker spawning |
 | `SYSTEM_IMPROVE` | Self-improvement trigger |
 | `SALIENCE_SCORE` | Experience salience |
 

@@ -1,7 +1,7 @@
 """
 WebSocket Transport — Global spine for hierarchical Hub ↔ Edge communication.
 
-Wraps WebSocket client logic (UplinkNode-style) into the Transport abstraction.
+Wraps WebSocket client logic into the Transport abstraction.
 This transport connects an edge device to a central Hub's SynapseGateway,
 advertises local capabilities upstream, and bridges tool calls bidirectionally.
 """

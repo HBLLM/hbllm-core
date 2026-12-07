@@ -2,7 +2,7 @@
 Comprehensive tests for the HBLLM network layer.
 
 Covers: InProcessBus, Node, ServiceRegistry, CircuitBreaker,
-FallbackManager, DegradedModeManager, and integration scenarios.
+FallbackManager, and integration scenarios.
 """
 
 from __future__ import annotations
