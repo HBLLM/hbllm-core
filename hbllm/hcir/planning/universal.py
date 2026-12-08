@@ -18,12 +18,14 @@ from hbllm.hcir.graph import (
     ConstraintNode,
     SkillNode,
 )
+from hbllm.hcir.planning.abstract_transform_planner import AbstractTransformPlanner
 from hbllm.hcir.planning.adversarial_kinematics import (
     AdversarialSearchPlanner,
     TurnBasedKinematicModel,
 )
 from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
 from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
+from hbllm.hcir.planning.causal_affordance import CausalAffordanceModel
 from hbllm.hcir.planning.causal_chaining import detect_and_record_causal_unlocks
 from hbllm.hcir.planning.control_synergies import (
     assimilate_continuous_controller,
@@ -182,6 +184,8 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._recent_causal_trigger: tuple[int, int] | None = None
         self._causal_step_counter: int = 0
         self._recalibration_probes: int = 0
+        self._transform_planner = AbstractTransformPlanner()
+        self._causal_affordance = CausalAffordanceModel()
         self.reflex_arc = SpikingReflexArc()
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
@@ -709,6 +713,12 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             rec = ExperienceRecord()
             self.experience_ledger[exp_key] = rec
 
+        self._causal_affordance.observe_fact_drift(
+            prev_facts=prev_facts,
+            action_id=action_id,
+            param_key=pkey,
+            curr_facts=curr_facts,
+        )
         deltas, changed_count = compute_fact_diff(prev_facts, curr_facts)
         if (
             isinstance(curr_metadata, Mapping)
@@ -718,6 +728,14 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         ):
             deltas = {}
             changed_count = 0
+        else:
+            eff_deltas = self._causal_affordance.effective_controllable_deltas(deltas)
+            if not is_failure and not is_success and not eff_deltas:
+                deltas = {}
+                changed_count = 0
+            else:
+                deltas = eff_deltas
+                changed_count = len(eff_deltas)
         rec.attempts += 1
         if is_success:
             rec.success_count += 1
@@ -816,8 +834,39 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 st[1] += 1.0
             if g_dist < float("inf") and self._prev_goal_dist < float("inf"):
                 st[2] += max(-1.0, min(2.0, self._prev_goal_dist - g_dist))
+        if pkey and isinstance(prev_metadata, Mapping):
+            b_attrs_p = prev_metadata.get("binding_attributes")
+            if isinstance(b_attrs_p, Mapping):
+                raw_ap = b_attrs_p.get(f"{action_id}:{pkey}") or b_attrs_p.get(pkey)
+                if isinstance(raw_ap, Mapping) and raw_ap.get("control_group"):
+                    self._causal_affordance.observe_control_group(
+                        action_id,
+                        str(raw_ap["control_group"]),
+                        mutated=(changed_count > 0 or is_success),
+                    )
+        if not pkey:
+            self._causal_affordance.observe_context_outcome(
+                action_id, prev_facts, mutated=(changed_count > 0 or is_success)
+            )
+        if is_success and not goals and not self.goals:
+            self._causal_affordance.observe_terminal_success(
+                prev_facts=prev_facts, curr_facts=curr_facts
+            )
+        p_sv = prev_facts.get("state_vars")
+        c_sv = curr_facts.get("state_vars")
+        if isinstance(p_sv, Mapping) and isinstance(c_sv, Mapping):
+            self._transform_planner.observe_var_transition(p_sv, action_id, pkey, c_sv)
+        prev_step_gdist = float(self._prev_goal_dist)
         if g_dist < float("inf"):
             self._prev_goal_dist = g_dist
+        self._transform_planner.record_transition(
+            prev_sig=p_sig,
+            action_id=action_id,
+            param_key=pkey,
+            curr_sig=c_sig,
+            prev_gdist=prev_step_gdist,
+            curr_gdist=g_dist,
+        )
 
         # Note preconditions from prior snapshot (before this step changed them)
         prev_snapshot = {k: v for k, v in prev_facts.items() if isinstance(v, (bool, int, str))}
@@ -1390,7 +1439,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         pkey = canonical_param_key(params)
         raw = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
         if isinstance(raw, Mapping) and raw:
-            return canonical_state_signature(raw)
+            filtered = {k: v for k, v in raw.items() if k != "affordance_prior"}
+            if filtered:
+                return canonical_state_signature(filtered)
         return None
 
     def _score_candidate_exploration(
@@ -1550,16 +1601,44 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 mut_rate = lstats[1] / lstats[0]
                 mean_gd = lstats[2] / lstats[0]
                 if lstats[0] >= 2.0 and lstats[1] == 0.0:
-                    first_try_bonus = min(first_try_bonus, 0.02)
-                    lifted_bonus = -0.75
+                    first_try_bonus = 0.0
+                    lifted_bonus = -1.50
                 elif mut_rate > 0.0:
                     lifted_bonus = 0.40 * mut_rate + 0.50 * max(0.0, mean_gd)
+        region_bonus = 0.0
+        if pkey and isinstance(observation.metadata, Mapping):
+            b_attrs = observation.metadata.get("binding_attributes")
+            if isinstance(b_attrs, Mapping):
+                raw_attr = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
+                if isinstance(raw_attr, Mapping):
+                    c_grp = (
+                        str(raw_attr["control_group"])
+                        if raw_attr.get("control_group") is not None
+                        else None
+                    )
+                    raw_prior = float(raw_attr.get("affordance_prior", 0.0) or 0.0)
+                    grp_bonus, trusted_prior, suppress_first = (
+                        self._causal_affordance.score_control_group(action_id, c_grp, raw_prior)
+                    )
+                    if suppress_first:
+                        first_try_bonus = 0.0
+                    region_bonus += grp_bonus + 0.45 * trusted_prior
+        if not pkey:
+            ctx_bonus, waive_inert = self._causal_affordance.context_precondition_adjustment(
+                action_id, observation.facts, global_attempts, global_mutations
+            )
+            if waive_inert:
+                inert_penalty = 0.0
+            region_bonus += ctx_bonus + self._causal_affordance.replenish_bonus(
+                action_id, observation.facts
+            )
         return (
             0.65 * progress_weight * bias
             + 0.35 * float(neuromod_explore) * ig_bits
             + mem_prior
             + (0.0 if aid_globally_inert else first_try_bonus)
             + lifted_bonus
+            + region_bonus
             - inert_penalty
             - aid_inert_penalty
             - recency_penalty
@@ -2006,6 +2085,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             if isinstance(observation.metadata, Mapping)
             else None
         )
+        if isinstance(observation.metadata, Mapping) and observation.metadata.get(
+            "sensor_recalibrated"
+        ):
+            self._entity_tracker.reset_episode()
         if isinstance(pg_here, Mapping) and self._entity_tracker._step == 0:
             ego_h = pg_here.get("ego")
             ego_f = (float(ego_h[0]), float(ego_h[1])) if ego_h else None
@@ -2173,6 +2256,95 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         if topo_exec is not None:
             return self._finalize_execution(topo_exec)
 
+        s_vars = observation.facts.get("state_vars")
+        t_vars = (
+            observation.metadata.get("target_state_vars")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        if isinstance(s_vars, Mapping) and isinstance(t_vars, Mapping):
+            cf_cands = build_exploration_candidates(
+                observation.candidate_bindings, avail_ids, avail_set
+            )
+            cf_hops = self._transform_planner.plan_counterfactual_var_descent(
+                curr_vars=s_vars,
+                target_vars=t_vars,
+                available_candidates=cf_cands,
+                param_key_fn=canonical_param_key,
+                start_sig=state_sig,
+                is_blocked_fn=lambda sg, aid, prm: (
+                    self.is_prefix_failed(sg, aid, prm)
+                    or self._is_memory_blocked(observation.facts, aid)
+                    or self._is_fatal_step(observation, aid, prm)
+                ),
+                is_oscillating_fn=lambda sg, aid, prm: self._is_oscillating_partial_step(
+                    sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
+                ),
+            )
+            if cf_hops:
+                cf_steps = [
+                    PlannedStep(action_id=aid, params=prm, rule_id=rid) for aid, prm, rid in cf_hops
+                ]
+                cf_gid = (
+                    observation.goals[0].goal_id
+                    if observation.goals
+                    else "counterfactual_alignment"
+                )
+                cf_stream = compile_symbolic_plan_to_stream(cf_steps, goal_id=cf_gid)
+                if len(cf_steps) > 1:
+                    self.active_plan_queue = deque(cf_steps[1:])
+                return self._finalize_execution(
+                    PlannedExecution(
+                        steps=cf_steps,
+                        goal_id=cf_gid,
+                        instruction_stream=cf_stream,
+                        branch="abstract_counterfactual_model",
+                        confidence=0.82,
+                    )
+                )
+
+        eff_goals = observation.goals
+        eff_gdist = observation.goal_distance
+        if not eff_goals:
+            ind_goal, ind_dist = self._causal_affordance.synthesize_induced_goal(observation.facts)
+            if ind_goal is not None and ind_dist is not None:
+                eff_goals = (ind_goal,)
+                eff_gdist = ind_dist
+
+        if eff_goals and eff_gdist is not None:
+            desc_hops = self._transform_planner.plan_goal_descent(
+                start_sig=state_sig,
+                curr_gdist=float(eff_gdist),
+                transition_graph=self.transition_graph,
+                state_visit_counts=self._state_visit_counts,
+                param_registry=self._param_registry,
+                is_blocked_fn=lambda sg, aid, prm: (
+                    self.is_prefix_failed(sg, aid, prm)
+                    or self._is_memory_blocked(observation.facts, aid)
+                    or self._is_fatal_step(observation, aid, prm)
+                ),
+                is_oscillating_fn=lambda sg, aid, prm: self._is_oscillating_partial_step(
+                    sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
+                ),
+            )
+            if desc_hops:
+                d_steps = [
+                    PlannedStep(action_id=aid, params=prm, rule_id=rid)
+                    for aid, prm, rid in desc_hops
+                ]
+                d_stream = compile_symbolic_plan_to_stream(d_steps, goal_id=eff_goals[0].goal_id)
+                if len(d_steps) > 1:
+                    self.active_plan_queue = deque(d_steps[1:])
+                return self._finalize_execution(
+                    PlannedExecution(
+                        steps=d_steps,
+                        goal_id=eff_goals[0].goal_id,
+                        instruction_stream=d_stream,
+                        branch=desc_hops[0][2],
+                        confidence=0.78,
+                    )
+                )
+
         if not observation.goals:
             mcts_exec = self._plan_belief_mcts_step(
                 observation,
@@ -2280,6 +2452,12 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._causal_step_counter = 0
         self._recalibration_probes = 0
         self._affordance_map.reset_episode()
+        self._transform_planner.reset_episode(
+            retain_knowledge=retain_knowledge, is_same_context=is_same_context
+        )
+        self._causal_affordance.reset_episode(
+            retain_knowledge=retain_knowledge, is_same_context=is_same_context
+        )
         if retain_knowledge and not is_same_context:
             self.transition_graph.clear()
             self.experience_ledger.clear()

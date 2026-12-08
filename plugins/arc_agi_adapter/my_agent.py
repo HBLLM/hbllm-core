@@ -368,6 +368,8 @@ class MyAgent(Agent):
         self.last_grid = None
         self._grid_before_action = None
         if is_new_level or not retain_dynamics:
+            self._last_decided_action = None
+            self._last_decided_params = None
             adapter = getattr(self.internal_engine, "perception_adapter", None)
             if adapter is not None and hasattr(adapter, "clear_level_transient_state"):
                 ctx_key = str(self.game_id or self.current_game_id or "default_context")
@@ -831,6 +833,10 @@ class MyAgent(Agent):
             _meta: dict[str, Any] = {}
             if self._step_limit is not None:
                 _meta["step_limit"] = self._step_limit
+            if self._last_decided_action is not None:
+                _meta["last_action_id"] = int(self._last_decided_action)
+                if isinstance(self._last_decided_params, dict):
+                    _meta["last_action_params"] = dict(self._last_decided_params)
             if self._actuation_rejected:
                 _meta["actuation_rejected"] = True
                 if isinstance(self._last_decided_params, dict):

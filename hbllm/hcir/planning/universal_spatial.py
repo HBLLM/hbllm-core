@@ -280,6 +280,19 @@ class UniversalSpatialPlanMixin:
             return None
         H, W = int(shape[0]), int(shape[1])
         mr, mc = int(ego[0]), int(ego[1])
+        if isinstance(observation.metadata, Mapping) and observation.metadata.get(
+            "sensor_recalibrated"
+        ):
+            self._entity_tracker.reset_episode()
+            self._entity_tracker.observe(
+                pg,
+                ego_pos=(float(mr), float(mc)),
+                fatal_features=self._fatal_features,
+                fatal_shapes=self._fatal_shapes,
+                goal_features=self._terminal_success_features,
+                goal_shapes=self._terminal_success_shapes,
+            )
+
         obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
         entities = list(pg.get("entities") or ())
         occ_entities = self._entity_tracker.occluded_entities()
@@ -706,6 +719,17 @@ class UniversalSpatialPlanMixin:
                         for aid, prm, rid in bound_hops
                     ]
                 found = _attach_pursuit_expected(found)
+                is_goal_feat = ef in self._terminal_success_features
+                is_looping_pursuit = self._is_oscillating_partial_step(
+                    start_sig, found[0], reaches_top_goal=is_goal_feat
+                ) or (
+                    used_spacetime
+                    and not is_goal_feat
+                    and len(self.episode_trajectory) >= 6
+                    and len({t[0] for t in self.episode_trajectory[-6:]}) <= 3
+                )
+                if is_looping_pursuit:
+                    continue
                 return self._build_stream_execution(
                     found,
                     goal_id=f"target_feat_{ef}",

@@ -1,0 +1,378 @@
+"""Unit tests for AbstractTransformPlanner, pursuit oscillation breaking, & class pruning."""
+
+from __future__ import annotations
+
+from hbllm.hcir.planning.abstract_transform_planner import AbstractTransformPlanner
+from hbllm.hcir.planning.universal import (
+    ActionSchema,
+    GoalSpec,
+    SymbolicObservation,
+    TransitionEdge,
+    UniversalSymbolicPlanner,
+    canonical_param_key,
+    canonical_state_signature,
+)
+
+
+def test_abstract_transform_planner_goal_descent_and_recovery() -> None:
+    """Verify multi-step goal-distance descent and shortest-path recovery from regressions."""
+    tp = AbstractTransformPlanner()
+    s0 = b"state_0"
+    s1 = b"state_1"  # better: d=2
+    s2 = b"state_2"  # worse exploratory branch from s1: d=5
+    s3 = b"state_3"  # solved from s1: d=0
+
+    tgraph: dict[bytes, dict[tuple[str | int, str], TransitionEdge]] = {
+        s0: {
+            ("a1", ""): TransitionEdge(
+                next_sig=s1, changed_count=1, is_failure=False, is_success=False
+            )
+        },
+        s1: {
+            ("a_bad", ""): TransitionEdge(
+                next_sig=s2, changed_count=1, is_failure=False, is_success=False
+            ),
+            ("a_good", ""): TransitionEdge(
+                next_sig=s3, changed_count=1, is_failure=False, is_success=False
+            ),
+        },
+        s2: {
+            ("a_undo", ""): TransitionEdge(
+                next_sig=s1, changed_count=1, is_failure=False, is_success=False
+            )
+        },
+    }
+    preg: dict[str, dict[str, int] | None] = {"": None}
+
+    tp.record_transition(
+        prev_sig=s0, action_id="a1", param_key="", curr_sig=s1, prev_gdist=4.0, curr_gdist=2.0
+    )
+    tp.record_transition(
+        prev_sig=s1,
+        action_id="a_bad",
+        param_key="",
+        curr_sig=s2,
+        prev_gdist=2.0,
+        curr_gdist=5.0,
+    )
+
+    # Regressed at s2 (d=5.0 vs best d=2.0 at s1): recover via a_undo -> s1
+    rec_path = tp.plan_goal_descent(
+        start_sig=s2,
+        curr_gdist=5.0,
+        transition_graph=tgraph,
+        state_visit_counts={s0: 1, s1: 1, s2: 1},
+        param_registry=preg,
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+    )
+    assert rec_path is not None
+    assert rec_path[0][0] == "a_undo"
+
+    # Multi-hop descent from s0 reaches s1 (d=2 < d=4) or s3 (d=0)
+    tp.record_transition(
+        prev_sig=s1,
+        action_id="a_good",
+        param_key="",
+        curr_sig=s3,
+        prev_gdist=2.0,
+        curr_gdist=0.0,
+    )
+    desc = tp.plan_goal_descent(
+        start_sig=s0,
+        curr_gdist=4.0,
+        transition_graph=tgraph,
+        state_visit_counts={s0: 1},
+        param_registry=preg,
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+    )
+    assert desc is not None
+    assert [step[0] for step in desc] in (["a1"], ["a1", "a_good"])
+
+
+def test_pursuit_cycle_breaker_escapes_two_state_oscillation() -> None:
+    """Verify _plan_entity_pursuit refuses to return a 2-state ping-pong step."""
+    planner = UniversalSymbolicPlanner()
+    planner._motion_vectors[(1, "")] = (-1, 0)
+    planner._motion_vectors[(2, "")] = (1, 0)
+    planner._motion_vectors[(3, "")] = (0, -1)
+    planner._motion_vectors[(4, "")] = (0, 1)
+
+    facts_a = {"state_hex": "aaa", "ego_r": 4, "ego_c": 4}
+    facts_b = {"state_hex": "bbb", "ego_r": 3, "ego_c": 4}
+    sig_a = canonical_state_signature(facts_a)
+    sig_b = canonical_state_signature(facts_b)
+
+    # Populate oscillating transition & trajectory A <-> B under action 1 and 2
+    planner.transition_graph[sig_a] = {
+        (1, ""): TransitionEdge(
+            next_sig=sig_b, changed_count=1, is_failure=False, is_success=False
+        ),
+    }
+    planner.transition_graph[sig_b] = {
+        (2, ""): TransitionEdge(
+            next_sig=sig_a, changed_count=1, is_failure=False, is_success=False
+        ),
+    }
+    planner._state_visit_counts[sig_a] = 3
+    planner._state_visit_counts[sig_b] = 3
+    for _ in range(3):
+        planner.episode_trajectory.append((sig_a, 1, "", sig_b, 1, 2.0, facts_a))
+        planner.episode_trajectory.append((sig_b, 2, "", sig_a, 1, 2.0, facts_b))
+
+    # Moving fake entity above triggers spacetime pursuit toward north (action 1 -> sig_b),
+    # which reverses sig_b -> sig_a and must be rejected as oscillating!
+    pg = {
+        "shape": (10, 10),
+        "ego": (4, 4),
+        "mover_feat": 2,
+        "barriers": [],
+        "entities": [
+            {
+                "feat": 5,
+                "pos": (1, 4),
+                "cells": [(1, 4)],
+                "size": 1,
+                "reachable": True,
+                "geo_dist": 3,
+            }
+        ],
+    }
+    obs = SymbolicObservation(
+        facts=facts_a,
+        available_actions=(1, 2, 3, 4),
+        state_signature=sig_a,
+        metadata={"perceptual_graph": pg},
+    )
+    planner._entity_tracker.observe(
+        {
+            "shape": (10, 10),
+            "ego": (5, 4),
+            "entities": [{"feat": 5, "pos": (1, 5), "cells": [(1, 5)], "size": 1}],
+        },
+        ego_pos=(5.0, 4.0),
+    )
+    planner._entity_tracker.observe(pg, ego_pos=(4.0, 4.0))
+
+    res = planner.plan(obs, execute_in_vm=False)
+    # Must NOT get stuck taking the already-looped (action=1) spacetime step if untried moves exist
+    assert res is not None
+    assert res.steps[0].action_id in (3, 4) or res.branch != "spacetime_pursuit"
+
+
+def test_lifted_class_pruning_and_affordance_priority() -> None:
+    """Inert lifted classes rank below positive-affordance & high-prior click candidates."""
+    planner = UniversalSymbolicPlanner()
+    dead_prm = {"a": 2, "b": 2}
+    prod_prm = {"a": 20, "b": 20}
+    mm_prm = {"a": 24, "b": 24}
+
+    dead_attr = {"feat": 9, "size_b": 2, "count_b": "many", "interior": True}
+    prod_attr = {
+        "feat": 4,
+        "size_b": 1,
+        "count_b": "many",
+        "interior": True,
+        "control_group": "grp_active",
+        "affordance_prior": 0.55,
+    }
+    mm_attr = {
+        "feat": 3,
+        "size_b": 1,
+        "count_b": "pair",
+        "interior": True,
+        "control_group": "grp_active",
+        "affordance_prior": 1.40,
+    }
+
+    b_attrs = {
+        canonical_param_key(dead_prm): dead_attr,
+        canonical_param_key(prod_prm): prod_attr,
+        canonical_param_key(mm_prm): mm_attr,
+    }
+    obs = SymbolicObservation(
+        facts={"state_hex": "s0", "delta_count": 4},
+        available_actions=(ActionSchema(action_id="interact", name="INTERACT"),),
+        candidate_bindings=(("interact", dead_prm), ("interact", prod_prm), ("interact", mm_prm)),
+        goals=(GoalSpec(goal_id="target_alignment", target_facts={"delta_count": 0}),),
+        goal_distance=4.0,
+        metadata={"binding_attributes": b_attrs},
+    )
+    # Record 3 zero-effect misses on dead_attr signature
+    sig_dead = canonical_state_signature(dead_attr)
+    planner._lifted_class_stats[("interact", sig_dead)] = [3.0, 0.0, 0.0]
+
+    s_dead = planner._score_candidate_exploration(obs, "interact", dead_prm)
+    s_prod = planner._score_candidate_exploration(obs, "interact", prod_prm)
+    s_mm = planner._score_candidate_exploration(obs, "interact", mm_prm)
+    assert s_dead < s_prod < s_mm
+
+
+def test_exogenous_drift_and_resource_replenishment() -> None:
+    """Monotonic action-invariant timer/energy drift is separated and replenishment boosted."""
+    planner = UniversalSymbolicPlanner()
+    acts = ["step_a", "step_b", "recharge"]
+    # 3 consecutive steps across 2 distinct actions decrement timer without controllable change
+    for i, aid in enumerate(acts[:2] + acts[:1]):
+        rec = planner.record_transition(
+            prev_facts={"state_hex": f"h{i}", "battery": 10 - i, "door_open": False},
+            action_id=aid,
+            params=None,
+            curr_facts={"state_hex": f"h{i + 1}", "battery": 9 - i, "door_open": False},
+            goals=(),
+        )
+        assert rec is not None
+
+    assert planner._causal_affordance.is_exogenous_key("battery")
+    # Next drift-only transition has changed_count == 0
+    s_cur = {"state_hex": "h3", "battery": 7, "door_open": False}
+    s_nxt = {"state_hex": "h4", "battery": 6, "door_open": False}
+    planner.record_transition(prev_facts=s_cur, action_id="step_b", params=None, curr_facts=s_nxt)
+    edge = planner.transition_graph[canonical_state_signature(s_cur)][("step_b", "")]
+    assert edge.changed_count == 0
+
+    # Recharge at adjacent station increases depleting exogenous key -> recorded as replenisher
+    planner.record_transition(
+        prev_facts={"state_hex": "h4", "battery": 6, "nbr_station": 9},
+        action_id="recharge",
+        params=None,
+        curr_facts={"state_hex": "h5", "battery": 10, "nbr_station": 9},
+    )
+    # When battery < 35% of peak (3 < 3.5) near station, replenish_bonus boosts 'recharge'
+    low_facts = {"state_hex": "h6", "battery": 3, "nbr_station": 9}
+    assert planner._causal_affordance.replenish_bonus("recharge", low_facts) > 0.0
+
+    # Controllable scalar advancing under a single repeated action or pausing on others is NOT exogenous
+    for step_i in range(5):
+        planner.record_transition(
+            prev_facts={
+                "state_hex": f"m{step_i}",
+                "agent_x": float(step_i),
+                "progress_val": step_i,
+            },
+            action_id="move_east",
+            params=None,
+            curr_facts={
+                "state_hex": f"m{step_i + 1}",
+                "agent_x": float(step_i + 1),
+                "progress_val": step_i + 1,
+            },
+        )
+    planner.record_transition(
+        prev_facts={"state_hex": "m5", "agent_x": 5.0, "progress_val": 5},
+        action_id="wait",
+        params=None,
+        curr_facts={"state_hex": "m5", "agent_x": 5.0, "progress_val": 5},
+    )
+    assert not planner._causal_affordance.is_exogenous_key("agent_x")
+    assert not planner._causal_affordance.is_exogenous_key("progress_val")
+
+
+def test_control_group_epistemic_override_and_context_precondition() -> None:
+    """Read-only control groups lose untrusted priors; novel contexts waive global inertness."""
+    planner = UniversalSymbolicPlanner()
+    ro_prm = {"slot": 1}
+    act_prm = {"slot": 2}
+    meta = {
+        "binding_attributes": {
+            canonical_param_key(ro_prm): {
+                "feat": 3,
+                "control_group": "display_panel",
+                "affordance_prior": 1.25,
+            },
+            canonical_param_key(act_prm): {
+                "feat": 3,
+                "control_group": "control_panel",
+                "affordance_prior": 0.40,
+            },
+        }
+    }
+    # 2 clicks in display_panel yield zero mutations -> read-only override suppresses prior
+    for _ in range(2):
+        planner.record_transition(
+            prev_facts={"state_hex": "s0"},
+            action_id="select",
+            params=ro_prm,
+            curr_facts={"state_hex": "s0"},
+            prev_metadata=meta,
+        )
+    obs = SymbolicObservation(
+        facts={"state_hex": "s0"},
+        available_actions=("select",),
+        candidate_bindings=(("select", ro_prm), ("select", act_prm)),
+        metadata=meta,
+    )
+    sc_ro = planner._score_candidate_exploration(obs, "select", ro_prm)
+    sc_act = planner._score_candidate_exploration(obs, "select", act_prm)
+    assert sc_ro < sc_act
+
+    # Non-parametric action 'toggle' fails in context A (nbr_u=0), then succeeds when adjacent in context B (nbr_u=5)
+    planner.record_transition(
+        prev_facts={"state_hex": "ca", "nbr_u": 0},
+        action_id="toggle",
+        params=None,
+        curr_facts={"state_hex": "ca", "nbr_u": 0},
+    )
+    bonus_ctx_a, waive_a = planner._causal_affordance.context_precondition_adjustment(
+        "toggle", {"nbr_u": 0}, 1, 0
+    )
+    bonus_ctx_b, waive_b = planner._causal_affordance.context_precondition_adjustment(
+        "toggle", {"nbr_u": 5}, 1, 0
+    )
+    assert bonus_ctx_a < 0.0 and not waive_a
+    assert bonus_ctx_b > 0.0 and waive_b
+
+
+def test_counterfactual_var_model_escapes_local_minimum() -> None:
+    """Empirical variable-delta forward model solves coupled toggles needing temporary regression."""
+    tp = AbstractTransformPlanner()
+    target = {"v0": 1, "v1": 1, "v2": 1}
+    p0 = {"id": 0}
+    p1 = {"id": 1}
+    k0 = canonical_param_key(p0)
+    k1 = canonical_param_key(p1)
+
+    # Op0 flips {v0, v1} (0<->1); Op1 flips {v1, v2} (0<->1)
+    # Observe Op0 forward & backward, and Op1 forward & backward across training transitions
+    tp.observe_var_transition({"v0": 0, "v1": 0, "v2": 0}, "act", k0, {"v0": 1, "v1": 1, "v2": 0})
+    tp.observe_var_transition({"v0": 1, "v1": 1, "v2": 0}, "act", k0, {"v0": 0, "v1": 0, "v2": 0})
+    tp.observe_var_transition({"v0": 0, "v1": 0, "v2": 0}, "act", k1, {"v0": 0, "v1": 1, "v2": 1})
+    tp.observe_var_transition({"v0": 0, "v1": 1, "v2": 1}, "act", k1, {"v0": 0, "v1": 0, "v2": 0})
+    tp.observe_var_transition({"v0": 1, "v1": 1, "v2": 0}, "act", k1, {"v0": 1, "v1": 0, "v2": 1})
+    tp.observe_var_transition({"v0": 1, "v1": 0, "v2": 1}, "act", k1, {"v0": 1, "v1": 1, "v2": 0})
+
+    # Start at {v0: 0, v1: 1, v2: 0} (d=2): any single op stays at d=2 or worsens!
+    # Exact 2-step sequence [Op0 -> {1,0,0} (d=2), Op1 -> {1,1,1} (d=0)] solves it!
+    plan = tp.plan_counterfactual_var_descent(
+        curr_vars={"v0": 0, "v1": 1, "v2": 0},
+        target_vars=target,
+        available_candidates=[("act", p0), ("act", p1)],
+        param_key_fn=canonical_param_key,
+        start_sig=b"cur",
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+    )
+    assert plan is not None
+    assert len(plan) == 2
+    assert [step[1] for step in plan] == [p0, p1]
+
+
+def test_outcome_driven_terminal_goal_induction() -> None:
+    """Winning without explicit goals induces a transferable GoalSpec for subsequent episodes."""
+    planner = UniversalSymbolicPlanner()
+    planner.record_transition(
+        prev_facts={"state_hex": "w0", "unpaired_count": 1, "beacon_locked": False},
+        action_id="align",
+        params=None,
+        curr_facts={"state_hex": "w1", "unpaired_count": 0, "beacon_locked": True},
+        goals=(),
+        is_success=True,
+    )
+    goal, dist = planner._causal_affordance.synthesize_induced_goal(
+        {"state_hex": "next", "unpaired_count": 2, "beacon_locked": False}
+    )
+    assert goal is not None
+    assert goal.goal_id == "induced_terminal_goal"
+    assert goal.target_facts["unpaired_count"] == 0
+    assert dist == 3.0
