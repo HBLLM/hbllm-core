@@ -3,6 +3,8 @@
 //! Converts physical, temporal, and computing quantities into canonical SI / binary
 //! units and checks interval/tolerance compatibility deterministically.
 
+use std::collections::{HashMap, HashSet};
+
 /// Normalize `(value, unit)` into `(canonical_value, canonical_unit)`.
 ///
 /// Returns `None` if `value` is non-finite or `unit` is unrecognized.
@@ -183,6 +185,116 @@ pub fn intervals_compatible(
     }
 }
 
+/// Find all ordered claim index pairs `(i, j)` (`i < j`) sharing at least `min_shared_tokens`
+/// whose quantitative intervals are incompatible under `(rel_tol, abs_tol)`.
+pub fn find_incompatible_claim_pairs(
+    operators: &[String],
+    lows: &[f64],
+    highs: &[f64],
+    token_sets: &[Vec<String>],
+    rel_tol: f64,
+    abs_tol: f64,
+    min_shared_tokens: usize,
+) -> Vec<(usize, usize)> {
+    let n = operators
+        .len()
+        .min(lows.len())
+        .min(highs.len())
+        .min(token_sets.len());
+    if n < 2 {
+        return Vec::new();
+    }
+
+    if min_shared_tokens == 0 {
+        let mut out = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if !intervals_compatible(
+                    &operators[i],
+                    lows[i],
+                    highs[i],
+                    &operators[j],
+                    lows[j],
+                    highs[j],
+                    rel_tol,
+                    abs_tol,
+                ) {
+                    out.push((i, j));
+                }
+            }
+        }
+        return out;
+    }
+
+    let mut tok_to_id: HashMap<&str, usize> = HashMap::new();
+    let mut postings: Vec<Vec<usize>> = Vec::new();
+    let mut claim_toks: Vec<Vec<usize>> = Vec::with_capacity(n);
+
+    for (i, raw_toks) in token_sets.iter().take(n).enumerate() {
+        let mut seen_for_claim: HashSet<usize> = HashSet::with_capacity(raw_toks.len());
+        let mut ids: Vec<usize> = Vec::with_capacity(raw_toks.len());
+        for raw in raw_toks {
+            let tid = match tok_to_id.get(raw.as_str()) {
+                Some(&existing) => existing,
+                None => {
+                    let next_id = postings.len();
+                    tok_to_id.insert(raw.as_str(), next_id);
+                    postings.push(Vec::new());
+                    next_id
+                }
+            };
+            if seen_for_claim.insert(tid) {
+                ids.push(tid);
+                postings[tid].push(i);
+            }
+        }
+        claim_toks.push(ids);
+    }
+
+    let mut counts: Vec<usize> = vec![0; n];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+
+    for i in 0..n {
+        touched.clear();
+        candidates.clear();
+        for &tid in &claim_toks[i] {
+            for &j in &postings[tid] {
+                if j <= i {
+                    continue;
+                }
+                if counts[j] == 0 {
+                    touched.push(j);
+                }
+                counts[j] += 1;
+                if counts[j] == min_shared_tokens {
+                    candidates.push(j);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        for &j in &candidates {
+            if !intervals_compatible(
+                &operators[i],
+                lows[i],
+                highs[i],
+                &operators[j],
+                lows[j],
+                highs[j],
+                rel_tol,
+                abs_tol,
+            ) {
+                out.push((i, j));
+            }
+        }
+        for &idx in &touched {
+            counts[idx] = 0;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +375,29 @@ mod tests {
         assert!(!intervals_compatible(
             "gte", 35.0, 35.0, "gte", 40.0, 40.0, 1e-6, 0.0
         ));
+    }
+
+    #[test]
+    fn test_find_incompatible_claim_pairs_inverted_index_and_parity() {
+        let ops = vec![
+            "eq".to_string(),
+            "eq".to_string(),
+            "eq".to_string(),
+            "eq".to_string(),
+        ];
+        let lows = vec![0.10, 0.12, 0.10, 0.25];
+        let highs = vec![0.10, 0.12, 0.10, 0.25];
+        let toks = vec![
+            vec![
+                "roof".to_string(),
+                "insulation".to_string(),
+                "thickness".to_string(),
+            ],
+            vec!["roof".to_string(), "insulation".to_string()],
+            vec!["roof".to_string(), "insulation".to_string()],
+            vec!["foundation".to_string(), "depth".to_string()],
+        ];
+        let pairs = find_incompatible_claim_pairs(&ops, &lows, &highs, &toks, 1e-6, 0.0, 2);
+        assert_eq!(pairs, vec![(0, 1), (1, 2)]);
     }
 }

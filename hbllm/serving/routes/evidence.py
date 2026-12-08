@@ -475,6 +475,13 @@ async def escalate_evidence_conflict(
         return rec.to_dict()
 
     ticket = await _run_on_tenant_system(tenant_id, _create_ticket)
+    await run_in_threadpool(
+        svc.attach_conflict_intervention,
+        tenant_id=tenant_id,
+        conflict_id=conflict_id,
+        intervention_id=str(ticket["intervention_id"]),
+        authorized_project_ids=allowed_projects,
+    )
     return {
         "conflict_id": conflict_id,
         "intervention_id": ticket["intervention_id"],

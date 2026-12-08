@@ -23,6 +23,7 @@ from benchmarks.evidence.hcir_adapter import (
     Step2HCIRAdapter,
     Step3AHCIRAdapter,
 )
+from benchmarks.evidence.messy_suite import run_messy_enterprise_benchmark
 from benchmarks.evidence.rag_baseline import ConventionalChunkedRAGBaseline
 from benchmarks.evidence.schema import (
     BenchmarkCollection,
@@ -227,6 +228,7 @@ def run_benchmark(
     systems: Sequence[str] = ("rag", "hcir_current"),
     json_out: str | Path | None = None,
     scale_docs: int = 0,
+    messy: bool = False,
 ) -> dict[str, Any]:
     """Execute requested systems across selected benchmark datasets."""
     collections = get_benchmark_collections()
@@ -255,6 +257,8 @@ def run_benchmark(
     }
     if scale_docs > 0:
         report["scale_benchmark"] = run_scale_benchmark(scale_docs)
+    if messy:
+        report["messy_benchmark"] = run_messy_enterprise_benchmark()
     if json_out is not None:
         out_path = Path(json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,6 +282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0,
         help="Run cold vs warm GLOBAL_AUDIT scale benchmark for N docs",
     )
+    parser.add_argument(
+        "--messy",
+        action="store_true",
+        help="Run 30-doc 5-format messy enterprise benchmark v2",
+    )
     parser.add_argument("--json-out", default="", help="Optional path to write JSON report")
     args = parser.parse_args(argv)
 
@@ -287,6 +296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         systems=systems,
         json_out=args.json_out or None,
         scale_docs=args.scale_docs,
+        messy=args.messy,
     )
     score_objs = [
         CollectionScore(
@@ -317,6 +327,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{sb['warm_conflicts']} conflicts): cold={sb['cold_audit_ms']} ms, "
             f"index={sb['index_claims_ms']} ms, warm={sb['warm_audit_ms']} ms, "
             f"navigator_warm={sb['navigator_warm_audit_ms']} ms, speedup={sb['speedup_ratio']}x"
+        )
+    if "messy_benchmark" in report:
+        mb = report["messy_benchmark"]
+        print(
+            f"\nMessy Multi-Format Benchmark v2 ({mb['doc_count']} docs {mb['format_counts']}, "
+            f"{mb['query_count']} queries): answer_recall={mb['answer_recall']}, "
+            f"evidence_recall={mb['evidence_recall']}, conflict_accuracy={mb['conflict_accuracy']}, "
+            f"abstention_accuracy={mb['abstention_accuracy']}, "
+            f"page_attribution={mb['page_attribution_accuracy']}, "
+            f"mean_latency={mb['mean_latency_ms']} ms, p95={mb['p95_latency_ms']} ms, "
+            f"llm_tokens={mb['llm_tokens_used']}"
         )
     if args.json_out:
         print(f"\nReport written to {args.json_out}")

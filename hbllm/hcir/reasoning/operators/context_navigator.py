@@ -1325,6 +1325,7 @@ class ContextNavigatorOperator:
                 for ft in focus_terms
                 if ft not in {"policy", "policies", "standard", "standards", "numerical", "values"}
             ]
+            best_by_span: dict[tuple[str, str], tuple[float, str]] = {}
             for cf in classified:
                 classified_records.append(
                     {
@@ -1356,7 +1357,7 @@ class ContextNavigatorOperator:
                 )
                 if cf.reasoning_path:
                     graph_paths.append(list(cf.reasoning_path))
-                if cf.conflict_class in (
+                if len(contradictions) < 256 and cf.conflict_class in (
                     ConflictClassification.GENUINE_CONTRADICTION,
                     ConflictClassification.STALE_REFERENCE_CONFLICT,
                     ConflictClassification.INDETERMINATE,
@@ -1371,7 +1372,6 @@ class ContextNavigatorOperator:
                             reason=cf.lineage_explanation,
                         )
                     )
-                cf_hay = f"{cf.doc_a} {cf.doc_b} {cf.claim_a_text} {cf.claim_b_text} {cf.lineage_explanation}".lower()
                 rel_bonus = 0.0
                 if mentioned_set:
                     if (
@@ -1383,38 +1383,52 @@ class ContextNavigatorOperator:
                     elif cf.doc_a in mentioned_set or cf.doc_b in mentioned_set:
                         rel_bonus += 1.0
                 if audit_filter_terms:
-                    term_hits = sum(1 for ft in audit_filter_terms if _term_in_text(ft, cf_hay))
+                    cf_hay = (f"{cf.doc_a} {cf.doc_b} {cf.claim_a_text} {cf.claim_b_text}").lower()
+                    term_hits = sum(1 for ft in audit_filter_terms if ft in cf_hay)
                     rel_bonus += 0.5 * term_hits
 
                 base_cf_score = (2.0 if cf.requires_human_review else 1.2) + rel_bonus
+                reason_tag = f"classified:{cf.conflict_class.value}"
                 for sid, did in ((cf.span_a, cf.doc_a), (cf.span_b, cf.doc_b)):
+                    side_score = base_cf_score
+                    m_side = manifest_by_id.get(did)
+                    if (
+                        cf.conflict_class == ConflictClassification.SCOPED_DIFFERENCE
+                        and m_side is not None
+                        and m_side.approval_status == ApprovalStatus.SUPERSEDED
+                        and did not in mentioned_set
+                    ):
+                        side_score *= 0.5
+                    span_key = (did, sid)
+                    prev = best_by_span.get(span_key)
+                    if prev is None or side_score > prev[0]:
+                        best_by_span[span_key] = (side_score, reason_tag)
+
+            if best_by_span:
+                top_cf_score = max(sc for sc, _ in best_by_span.values())
+                min_keep = top_cf_score * 0.75 if top_cf_score > 2.2 else -1.0
+                filtered_spans = [
+                    (sc, did, sid, reason_tag)
+                    for (did, sid), (sc, reason_tag) in best_by_span.items()
+                    if sc >= min_keep
+                ]
+                filtered_spans.sort(key=lambda item: (-item[0], item[1], item[2]))
+                hydration_cap = max(max_items * 3, 48)
+                for sc, did, sid, reason_tag in filtered_spans[:hydration_cap]:
                     sp = store.get_span(tenant_id, sid)
                     if sp is not None:
-                        side_score = base_cf_score
-                        m_side = manifest_by_id.get(did)
-                        if (
-                            cf.conflict_class == ConflictClassification.SCOPED_DIFFERENCE
-                            and m_side is not None
-                            and m_side.approval_status == ApprovalStatus.SUPERSEDED
-                            and did not in mentioned_set
-                        ):
-                            side_score *= 0.5
                         candidates.append(
                             CandidateSpan(
                                 span_id=sid,
                                 tenant_id=tenant_id,
                                 doc_id=did,
                                 ordinal=sp.ordinal,
-                                score=side_score,
+                                score=sc,
                                 section_path=sp.section_path,
                                 retrieval_mode="global_audit",
-                                reasons=(f"classified:{cf.conflict_class.value}",),
+                                reasons=(reason_tag,),
                             )
                         )
-            if candidates:
-                top_cf_score = max(c.score for c in candidates)
-                if top_cf_score > 2.2:
-                    candidates = [c for c in candidates if c.score >= top_cf_score * 0.75]
                 bundle_confidence = 0.95
             elif h_idx is not None and query.strip():
                 fallback_hits = [

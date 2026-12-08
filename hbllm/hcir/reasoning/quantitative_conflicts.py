@@ -36,6 +36,9 @@ try:
         dimensions_compatible as _rust_dimensions_compatible,
     )
     from hbllm_knowledge_graph import (
+        find_incompatible_claim_pairs as _rust_find_incompatible_claim_pairs,
+    )
+    from hbllm_knowledge_graph import (
         intervals_compatible as _rust_intervals_compatible,
     )
     from hbllm_knowledge_graph import (
@@ -45,6 +48,7 @@ except (ImportError, AttributeError):
     _rust_normalize_quantity = None
     _rust_dimensions_compatible = None
     _rust_intervals_compatible = None
+    _rust_find_incompatible_claim_pairs = None
 
 
 class ConflictClassification(StrEnum):
@@ -283,6 +287,108 @@ def _py_intervals_compatible(
     max_lo = max(a_lo, b_lo)
     min_hi = min(a_hi, b_hi)
     return max_lo <= min_hi or _approx_equal(max_lo, min_hi, r_tol, a_tol)
+
+
+def _py_find_incompatible_claim_pairs(
+    operators: Sequence[str],
+    lows: Sequence[float],
+    highs: Sequence[float],
+    token_sets: Sequence[Sequence[str]],
+    *,
+    rel_tol: float = 1e-6,
+    abs_tol: float = 0.0,
+    min_shared_tokens: int = 2,
+) -> list[tuple[int, int]]:
+    """Pure-Python inverted-index fallback mirroring Rust ``find_incompatible_claim_pairs``."""
+    n = min(len(operators), len(lows), len(highs), len(token_sets))
+    if n < 2:
+        return []
+    if min_shared_tokens <= 0:
+        return [
+            (i, j)
+            for i in range(n)
+            for j in range(i + 1, n)
+            if not intervals_compatible(
+                operators[i],
+                lows[i],
+                highs[i],
+                operators[j],
+                lows[j],
+                highs[j],
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+        ]
+
+    postings: dict[str, list[int]] = {}
+    claim_toks: list[tuple[str, ...]] = []
+    for idx in range(n):
+        uniq = tuple(dict.fromkeys(token_sets[idx]))
+        claim_toks.append(uniq)
+        for tok in uniq:
+            postings.setdefault(tok, []).append(idx)
+
+    out: list[tuple[int, int]] = []
+    for i in range(n):
+        counts: dict[int, int] = {}
+        cands: list[int] = []
+        for tok in claim_toks[i]:
+            for j in postings[tok]:
+                if j <= i:
+                    continue
+                cnt = counts.get(j, 0) + 1
+                counts[j] = cnt
+                if cnt == min_shared_tokens:
+                    cands.append(j)
+        cands.sort()
+        for j in cands:
+            if not intervals_compatible(
+                operators[i],
+                lows[i],
+                highs[i],
+                operators[j],
+                lows[j],
+                highs[j],
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            ):
+                out.append((i, j))
+    return out
+
+
+def find_incompatible_claim_pairs(
+    operators: Sequence[str],
+    lows: Sequence[float],
+    highs: Sequence[float],
+    token_sets: Sequence[Sequence[str]],
+    *,
+    rel_tol: float = 1e-6,
+    abs_tol: float = 0.0,
+    min_shared_tokens: int = 2,
+) -> list[tuple[int, int]]:
+    """Find ordered ``(i, j)`` pairs sharing subject tokens with incompatible intervals."""
+    if _rust_find_incompatible_claim_pairs is not None:
+        return [
+            (int(i), int(j))
+            for i, j in _rust_find_incompatible_claim_pairs(
+                list(operators),
+                [float(x) for x in lows],
+                [float(x) for x in highs],
+                [list(ts) for ts in token_sets],
+                float(rel_tol),
+                float(abs_tol),
+                int(min_shared_tokens),
+            )
+        ]
+    return _py_find_incompatible_claim_pairs(
+        operators,
+        lows,
+        highs,
+        token_sets,
+        rel_tol=rel_tol,
+        abs_tol=abs_tol,
+        min_shared_tokens=min_shared_tokens,
+    )
 
 
 def normalize_quantity(
@@ -1084,30 +1190,25 @@ class CollectionConflictAnalyzer:
             claims_by_unit.setdefault(cl.canonical_unit, []).append(cl)
 
         for unit_key, unit_claims in claims_by_unit.items():
+            if len(unit_claims) < 2:
+                continue
             rel_tol, abs_tol = policy.tolerances_for(unit_key)
-            for i in range(len(unit_claims)):
+            incompatible_pairs = find_incompatible_claim_pairs(
+                [cl.operator for cl in unit_claims],
+                [cl.canonical_low for cl in unit_claims],
+                [cl.canonical_high for cl in unit_claims],
+                [list(cl.subject_tokens) for cl in unit_claims],
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+                min_shared_tokens=2,
+            )
+            for i, j in incompatible_pairs:
                 ca = unit_claims[i]
+                cb = unit_claims[j]
                 ma = manifest_by_id[ca.doc_id]
-                for j in range(i + 1, len(unit_claims)):
-                    cb = unit_claims[j]
-                    mb = manifest_by_id[cb.doc_id]
+                mb = manifest_by_id[cb.doc_id]
 
-                    if not _claims_match_topic(ca, cb):
-                        continue
-
-                    compat = intervals_compatible(
-                        ca.operator,
-                        ca.canonical_low,
-                        ca.canonical_high,
-                        cb.operator,
-                        cb.canonical_low,
-                        cb.canonical_high,
-                        rel_tol=rel_tol,
-                        abs_tol=abs_tol,
-                    )
-                    if compat:
-                        continue
-
+                if ca.doc_id in manifest_by_id and cb.doc_id in manifest_by_id:
                     # 1. Scoped difference (opposing universal scope axes)
                     if _have_opposing_scopes(ca, cb):
                         if (
@@ -1246,20 +1347,24 @@ class CollectionConflictAnalyzer:
 
                     if sup_a is None and sup_b is None:
                         # 3. Stale reference conflict
-                        a_cites_pred_of_b = any(
-                            pred_id != ca.doc_id
-                            and (mb.supersedes_doc_id == pred_id or mb.amends_doc_id == pred_id)
-                            and _doc_cites_predecessor(ca.doc_id, pred_id)
-                            for pred_id in replaced_by
-                            if mb in replaced_by.get(pred_id, ())
-                        )
-                        b_cites_pred_of_a = any(
-                            pred_id != cb.doc_id
-                            and (ma.supersedes_doc_id == pred_id or ma.amends_doc_id == pred_id)
-                            and _doc_cites_predecessor(cb.doc_id, pred_id)
-                            for pred_id in replaced_by
-                            if ma in replaced_by.get(pred_id, ())
-                        )
+                        if replaced_by:
+                            a_cites_pred_of_b = any(
+                                pred_id != ca.doc_id
+                                and (mb.supersedes_doc_id == pred_id or mb.amends_doc_id == pred_id)
+                                and _doc_cites_predecessor(ca.doc_id, pred_id)
+                                for pred_id in replaced_by
+                                if mb in replaced_by.get(pred_id, ())
+                            )
+                            b_cites_pred_of_a = any(
+                                pred_id != cb.doc_id
+                                and (ma.supersedes_doc_id == pred_id or ma.amends_doc_id == pred_id)
+                                and _doc_cites_predecessor(cb.doc_id, pred_id)
+                                for pred_id in replaced_by
+                                if ma in replaced_by.get(pred_id, ())
+                            )
+                        else:
+                            a_cites_pred_of_b = False
+                            b_cites_pred_of_a = False
                         if a_cites_pred_of_b or b_cites_pred_of_a:
                             stale_c, active_c = (ca, cb) if a_cites_pred_of_b else (cb, ca)
                             stale_m = manifest_by_id[stale_c.doc_id]

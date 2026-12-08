@@ -198,6 +198,32 @@ fn intervals_compatible(
     quantity_alu::intervals_compatible(op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol, abs_tol)
 }
 
+#[pyfunction]
+#[pyo3(signature = (operators, lows, highs, token_sets, rel_tol=1e-6, abs_tol=0.0, min_shared_tokens=2))]
+#[allow(clippy::too_many_arguments)]
+fn find_incompatible_claim_pairs(
+    py: Python<'_>,
+    operators: Vec<String>,
+    lows: Vec<f64>,
+    highs: Vec<f64>,
+    token_sets: Vec<Vec<String>>,
+    rel_tol: f64,
+    abs_tol: f64,
+    min_shared_tokens: usize,
+) -> Vec<(usize, usize)> {
+    py.allow_threads(|| {
+        quantity_alu::find_incompatible_claim_pairs(
+            &operators,
+            &lows,
+            &highs,
+            &token_sets,
+            rel_tol,
+            abs_tol,
+            min_shared_tokens,
+        )
+    })
+}
+
 // ── Incremental Multi-Tenant Cross-Span Graph (Phase P1-B) ──────────────────
 
 type EdgeTriple = (String, String, String);
@@ -718,6 +744,7 @@ fn hbllm_knowledge_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalize_quantity, m)?)?;
     m.add_function(wrap_pyfunction!(dimensions_compatible, m)?)?;
     m.add_function(wrap_pyfunction!(intervals_compatible, m)?)?;
+    m.add_function(wrap_pyfunction!(find_incompatible_claim_pairs, m)?)?;
     m.add_class::<NativeCrossSpanGraph>()?;
     Ok(())
 }

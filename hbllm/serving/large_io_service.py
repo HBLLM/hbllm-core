@@ -45,6 +45,12 @@ from hbllm.hcir.stores.claim_store import (
     PostgresClaimStore,
     SQLiteClaimStore,
 )
+from hbllm.hcir.stores.evidence_audit_store import (
+    IEvidenceAuditStore,
+    InMemoryEvidenceAuditStore,
+    PostgresEvidenceAuditStore,
+    SQLiteEvidenceAuditStore,
+)
 from hbllm.hcir.stores.hybrid_span_index import DenseVectorIndex, HybridSpanIndex
 from hbllm.hcir.stores.postgres_span_store import PostgresSpanStore
 from hbllm.hcir.stores.span_store import (
@@ -79,6 +85,7 @@ class LargeIOService:
         db_path: str | Path | None = None,
         span_store: ISpanStore | None = None,
         claim_store: IClaimStore | None = None,
+        audit_store: IEvidenceAuditStore | None = None,
         hybrid_index: HybridSpanIndex | None = None,
         hierarchical_index: HierarchicalCorpusIndex | None = None,
         workspace: Any | None = None,
@@ -93,6 +100,7 @@ class LargeIOService:
         self._db_path = os.fspath(db_path) if db_path is not None else None
         self._owns_span_store = span_store is None
         self._owns_claim_store = claim_store is None
+        self._owns_audit_store = audit_store is None
         if span_store is not None:
             self.span_store = span_store
         elif self._db_path is not None:
@@ -111,6 +119,15 @@ class LargeIOService:
                 self.claim_store = SQLiteClaimStore(self._db_path)
         else:
             self.claim_store = InMemoryClaimStore()
+        if audit_store is not None:
+            self.audit_store: IEvidenceAuditStore = audit_store
+        elif self._db_path is not None:
+            if _is_postgres_dsn(self._db_path):
+                self.audit_store = PostgresEvidenceAuditStore(dsn=self._db_path)
+            else:
+                self.audit_store = SQLiteEvidenceAuditStore(self._db_path)
+        else:
+            self.audit_store = InMemoryEvidenceAuditStore()
         self.hybrid_index = hybrid_index or HybridSpanIndex(
             use_native=True, dense_encoder=dense_encoder
         )
@@ -121,9 +138,6 @@ class LargeIOService:
         )
         self._workspace = workspace
         self._lock = threading.RLock()
-        self._collections: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._executions: dict[tuple[str, str], dict[str, Any]] = {}
-        self._known_conflicts: dict[tuple[str, str], dict[str, Any]] = {}
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
@@ -228,16 +242,20 @@ class LargeIOService:
             reloaded += 1
 
         for tenant_id, project_id, collection_id in sorted(seen_collections):
-            with self._lock:
-                self._collections.setdefault(
-                    (tenant_id, project_id, collection_id),
-                    {
-                        "tenant_id": tenant_id,
-                        "project_id": project_id,
-                        "collection_id": collection_id,
-                        "name": collection_id,
-                        "metadata": {},
-                    },
+            existing_cols = {
+                (c["project_id"], c["collection_id"])
+                for c in self.audit_store.list_collections(tenant_id, project_id=project_id)
+            }
+            if (project_id, collection_id) not in existing_cols:
+                now_ts = time.time()
+                self.audit_store.upsert_collection(
+                    tenant_id,
+                    project_id,
+                    collection_id,
+                    collection_id,
+                    {},
+                    now_ts,
+                    now_ts,
                 )
             self.hierarchical_index.build_collection_from_span_store(
                 self.span_store,
@@ -295,6 +313,10 @@ class LargeIOService:
             self.claim_store, (SQLiteClaimStore, PostgresClaimStore)
         ):
             self.claim_store.close()
+        if self._owns_audit_store and isinstance(
+            self.audit_store, (SQLiteEvidenceAuditStore, PostgresEvidenceAuditStore)
+        ):
+            self.audit_store.close()
 
     @property
     def cognition_provider(self) -> CognitionProvider | None:
@@ -642,21 +664,22 @@ class LargeIOService:
             raise ValueError("collection_id must be a non-empty string")
         clean_pid = str(project_id or "default").strip() or "default"
         now_ts = time.time()
-        with self._lock:
-            key = (tenant_id, clean_pid, clean_cid)
-            existing = self._collections.get(key)
-            record = {
-                "tenant_id": tenant_id,
-                "project_id": clean_pid,
-                "collection_id": clean_cid,
-                "name": str(name or (existing["name"] if existing else clean_cid)),
-                "metadata": dict(metadata)
-                if metadata is not None
-                else dict(existing["metadata"] if existing else {}),
-                "created_at": existing["created_at"] if existing else now_ts,
-                "updated_at": now_ts,
-            }
-            self._collections[key] = record
+        existing_map = {
+            (c["project_id"], c["collection_id"]): c
+            for c in self.audit_store.list_collections(tenant_id, project_id=clean_pid)
+        }
+        existing = existing_map.get((clean_pid, clean_cid))
+        record = self.audit_store.upsert_collection(
+            tenant_id,
+            clean_pid,
+            clean_cid,
+            str(name or (existing["name"] if existing else clean_cid)),
+            dict(metadata)
+            if metadata is not None
+            else dict(existing["metadata"] if existing else {}),
+            float(existing["created_at"]) if existing else now_ts,
+            now_ts,
+        )
         docs = self.span_store.list_documents(
             tenant_id,
             project_id=clean_pid,
@@ -688,15 +711,13 @@ class LargeIOService:
             counts[pk] = counts.get(pk, 0) + 1
 
         merged: dict[tuple[str, str], dict[str, Any]] = {}
-        with self._lock:
-            for (t_id, p_id, c_id), rec in self._collections.items():
-                if t_id != tenant_id:
-                    continue
-                if project_id is not None and p_id != project_id:
-                    continue
-                if authorized_project_ids is not None and p_id not in authorized_project_ids:
-                    continue
-                merged[(p_id, c_id)] = {**rec, "document_count": counts.get((p_id, c_id), 0)}
+        for rec in self.audit_store.list_collections(
+            tenant_id,
+            project_id=project_id,
+            authorized_project_ids=authorized_project_ids,
+        ):
+            pk = (rec["project_id"], rec["collection_id"])
+            merged[pk] = {**rec, "document_count": counts.get(pk, 0)}
         for (p_id, c_id), cnt in counts.items():
             if (p_id, c_id) not in merged:
                 merged[(p_id, c_id)] = {
@@ -848,18 +869,20 @@ class LargeIOService:
                 candidate_extractor=self._candidate_extractor,
             )
 
-        with self._lock:
-            self._collections.setdefault(
-                (tenant_id, project_id, collection_id),
-                {
-                    "tenant_id": tenant_id,
-                    "project_id": project_id,
-                    "collection_id": collection_id,
-                    "name": collection_id,
-                    "metadata": {},
-                    "created_at": time.time(),
-                    "updated_at": time.time(),
-                },
+        existing_cols = {
+            (c["project_id"], c["collection_id"])
+            for c in self.audit_store.list_collections(tenant_id, project_id=project_id)
+        }
+        if (project_id, collection_id) not in existing_cols:
+            now_ts = time.time()
+            self.audit_store.upsert_collection(
+                tenant_id,
+                project_id,
+                collection_id,
+                collection_id,
+                {},
+                now_ts,
+                now_ts,
             )
 
         return {
@@ -876,8 +899,9 @@ class LargeIOService:
         cf_dict: Mapping[str, Any],
         execution_id: str | None = None,
     ) -> dict[str, Any]:
-        record = {
-            "conflict_id": str(cf_dict["conflict_id"]),
+        conflict_id = str(cf_dict["conflict_id"])
+        record: dict[str, Any] = {
+            "conflict_id": conflict_id,
             "conflict_class": str(cf_dict["conflict_class"]),
             "doc_a": str(cf_dict["doc_a"]),
             "doc_b": str(cf_dict["doc_b"]),
@@ -895,9 +919,9 @@ class LargeIOService:
             "collection_id": collection_id,
             "execution_id": execution_id,
         }
-        with self._lock:
-            self._known_conflicts[(tenant_id, record["conflict_id"])] = dict(record)
-        return record
+        self.audit_store.upsert_conflict(tenant_id, record)
+        stored = self.audit_store.get_conflict(tenant_id, conflict_id)
+        return stored if stored is not None else record
 
     async def query_collection(
         self,
@@ -1076,16 +1100,16 @@ class LargeIOService:
                 "llm_tokens_used": tokens_used,
             },
         }
-        with self._lock:
-            self._executions[(tenant_id, execution_id)] = {
-                **response,
-                "query": query,
-                "include_superseded": include_superseded,
-                "recorded_at": time.time(),
-            }
-            if len(self._executions) > 2000:
-                oldest_key = next(iter(self._executions))
-                self._executions.pop(oldest_key, None)
+        self.audit_store.save_execution(
+            tenant_id,
+            execution_id,
+            project_id,
+            collection_id,
+            query,
+            nav_mode.value,
+            time.time(),
+            {**response, "include_superseded": include_superseded},
+        )
         return response
 
     def list_collection_conflicts(
@@ -1163,14 +1187,29 @@ class LargeIOService:
         conflict_id: str,
         authorized_project_ids: Sequence[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Fetch a cached classified conflict owned by *tenant_id*."""
-        with self._lock:
-            rec = self._known_conflicts.get((tenant_id, conflict_id))
-            if rec is None:
-                return None
-            copy_rec = dict(rec)
-        self._check_project_auth(str(copy_rec.get("project_id", "default")), authorized_project_ids)
-        return copy_rec
+        """Fetch a persisted classified conflict owned by *tenant_id*."""
+        rec = self.audit_store.get_conflict(tenant_id, conflict_id)
+        if rec is None:
+            return None
+        self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        return rec
+
+    def attach_conflict_intervention(
+        self,
+        *,
+        tenant_id: str,
+        conflict_id: str,
+        intervention_id: str,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> bool:
+        """Persist the ADR 010 ``intervention_id`` linked to an escalated conflict."""
+        rec = self.audit_store.get_conflict(tenant_id, conflict_id)
+        if rec is None:
+            return False
+        self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        return self.audit_store.attach_conflict_intervention(
+            tenant_id, conflict_id, intervention_id
+        )
 
     def get_execution_record(
         self,
@@ -1179,14 +1218,12 @@ class LargeIOService:
         execution_id: str,
         authorized_project_ids: Sequence[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Fetch a recorded evidence execution audit & replay record owned by *tenant_id*."""
-        with self._lock:
-            rec = self._executions.get((tenant_id, execution_id))
-            if rec is None:
-                return None
-            copy_rec = dict(rec)
-        self._check_project_auth(str(copy_rec.get("project_id", "default")), authorized_project_ids)
-        return copy_rec
+        """Fetch a persisted evidence execution audit & replay record owned by *tenant_id*."""
+        rec = self.audit_store.get_execution(tenant_id, execution_id)
+        if rec is None:
+            return None
+        self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        return rec
 
 
 def build_artifact_blueprint_from_dicts(
