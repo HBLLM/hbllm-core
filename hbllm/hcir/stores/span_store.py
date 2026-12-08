@@ -25,9 +25,10 @@ import time
 import weakref
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -308,9 +309,170 @@ class VerbatimSpan(BaseModel):
         )
 
 
+class ApprovalStatus(StrEnum):
+    """Lifecycle and normative approval status of an authoritative document revision."""
+
+    DRAFT = "draft"
+    APPROVED = "approved"
+    SUPERSEDED = "superseded"
+    ARCHIVED = "archived"
+    REJECTED = "rejected"
+
+
+class RevisionImmutabilityError(ValueError):
+    """Raised when attempting to overwrite content or identity of an immutable revision."""
+
+
+_IMMUTABLE_STATUSES: frozenset[ApprovalStatus] = frozenset(
+    {ApprovalStatus.APPROVED, ApprovalStatus.SUPERSEDED, ApprovalStatus.ARCHIVED}
+)
+
+_ALLOWED_GOVERNANCE_TRANSITIONS: dict[ApprovalStatus, frozenset[ApprovalStatus]] = {
+    ApprovalStatus.DRAFT: frozenset(
+        {
+            ApprovalStatus.DRAFT,
+            ApprovalStatus.APPROVED,
+            ApprovalStatus.REJECTED,
+            ApprovalStatus.ARCHIVED,
+        }
+    ),
+    ApprovalStatus.APPROVED: frozenset(
+        {ApprovalStatus.APPROVED, ApprovalStatus.SUPERSEDED, ApprovalStatus.ARCHIVED}
+    ),
+    ApprovalStatus.SUPERSEDED: frozenset({ApprovalStatus.SUPERSEDED, ApprovalStatus.ARCHIVED}),
+    ApprovalStatus.ARCHIVED: frozenset({ApprovalStatus.ARCHIVED}),
+    ApprovalStatus.REJECTED: frozenset({ApprovalStatus.REJECTED, ApprovalStatus.ARCHIVED}),
+}
+
+
+def _cmp_iso_temporal(a: str, b: str) -> int:
+    """Compare two ISO-8601 date/timestamp strings cleanly across YYYY-MM-DD and full timestamps."""
+    lhs = a.strip()
+    rhs = b.strip()
+    if len(lhs) == 10 or len(rhs) == 10:
+        lhs = lhs[:10]
+        rhs = rhs[:10]
+    if lhs < rhs:
+        return -1
+    if lhs > rhs:
+        return 1
+    return 0
+
+
+def is_manifest_effective_at(manifest: DocumentManifest, as_of_date: str | None) -> bool:
+    """Return True when *manifest* is temporally valid at *as_of_date*."""
+    if manifest.approval_status == ApprovalStatus.REJECTED:
+        return False
+    if as_of_date is None:
+        return True
+    if (
+        manifest.effective_from is not None
+        and _cmp_iso_temporal(manifest.effective_from, as_of_date) > 0
+    ):
+        return False
+    if (
+        manifest.effective_until is not None
+        and _cmp_iso_temporal(as_of_date, manifest.effective_until) > 0
+    ):
+        return False
+    return True
+
+
+def _validate_immutable_header_update(
+    existing: DocumentManifest, candidate: DocumentManifest
+) -> None:
+    """Reject content, revision, or scope mutations on an immutable document manifest."""
+    if not existing.is_immutable:
+        return
+    if (
+        existing.content_hash != candidate.content_hash
+        or existing.revision_id != candidate.revision_id
+        or existing.project_id != candidate.project_id
+        or existing.collection_id != candidate.collection_id
+        or existing.span_count != candidate.span_count
+        or existing.total_bytes != candidate.total_bytes
+        or existing.effective_lineage_id != candidate.effective_lineage_id
+        or existing.supersedes_doc_id != candidate.supersedes_doc_id
+        or existing.amends_doc_id != candidate.amends_doc_id
+        or existing.amended_clauses != candidate.amended_clauses
+    ):
+        raise RevisionImmutabilityError(
+            f"Document {existing.doc_id!r} (revision={existing.revision_id!r}, "
+            f"status={existing.approval_status.value!r}) is immutable; create a new revision instead"
+        )
+    allowed_targets = _ALLOWED_GOVERNANCE_TRANSITIONS.get(existing.approval_status, frozenset())
+    if candidate.approval_status not in allowed_targets:
+        raise RevisionImmutabilityError(
+            f"Illegal approval_status transition {existing.approval_status.value!r} -> "
+            f"{candidate.approval_status.value!r} for {existing.doc_id!r}"
+        )
+
+
+def _filter_manifests_for_query(
+    manifests: Sequence[DocumentManifest],
+    *,
+    project_id: str | None = None,
+    collection_id: str | None = None,
+    authorized_project_ids: Sequence[str] | None = None,
+    doc_lineage_id: str | None = None,
+    approval_statuses: Sequence[ApprovalStatus | str] | None = None,
+    as_of_date: str | None = None,
+    include_superseded: bool = True,
+) -> list[DocumentManifest]:
+    """Apply fail-closed project authorization, scope, lineage, status, and temporal filters."""
+    allowed_projects: set[str] | None = None
+    if authorized_project_ids is not None:
+        allowed_projects = {str(p) for p in authorized_project_ids}
+        if project_id is not None and project_id not in allowed_projects:
+            raise PermissionError(f"Principal is not authorized to access project {project_id!r}")
+
+    status_filter: set[ApprovalStatus] | None = None
+    if approval_statuses is not None:
+        status_filter = {ApprovalStatus(str(s)) for s in approval_statuses}
+
+    candidates: list[DocumentManifest] = []
+    for m in manifests:
+        if allowed_projects is not None and m.project_id not in allowed_projects:
+            continue
+        if project_id is not None and m.project_id != project_id:
+            continue
+        if collection_id is not None and m.collection_id != collection_id:
+            continue
+        if doc_lineage_id is not None and m.effective_lineage_id != doc_lineage_id:
+            continue
+        if status_filter is not None and m.approval_status not in status_filter:
+            continue
+        if not is_manifest_effective_at(m, as_of_date):
+            continue
+        if (
+            as_of_date is None
+            and not include_superseded
+            and m.approval_status == ApprovalStatus.SUPERSEDED
+        ):
+            continue
+        candidates.append(m)
+
+    if as_of_date is not None and not include_superseded:
+        superseded_by_active = {
+            m.supersedes_doc_id
+            for m in candidates
+            if m.supersedes_doc_id
+            and m.approval_status in {ApprovalStatus.APPROVED, ApprovalStatus.SUPERSEDED}
+        }
+        candidates = [
+            m
+            for m in candidates
+            if m.doc_id not in superseded_by_active
+            and (m.approval_status != ApprovalStatus.SUPERSEDED or m.effective_until is not None)
+        ]
+
+    candidates.sort(key=lambda m: (m.project_id, m.collection_id, m.doc_id))
+    return candidates
+
+
 @dataclass(frozen=True)
 class DocumentManifest:
-    """Summary manifest committed per ingested document."""
+    """Authoritative document registry manifest committed per ingested document revision."""
 
     tenant_id: str
     doc_id: str
@@ -321,6 +483,41 @@ class DocumentManifest:
     content_hash: str
     source_uri: str = ""
     created_at: float = 0.0
+    project_id: str = "default"
+    collection_id: str = "default"
+    revision_id: str = "rev-1"
+    doc_lineage_id: str = ""
+    effective_from: str | None = None
+    effective_until: str | None = None
+    approval_status: ApprovalStatus = ApprovalStatus.DRAFT
+    supersedes_doc_id: str | None = None
+    amends_doc_id: str | None = None
+    amended_clauses: tuple[str, ...] = ()
+    ingested_at: float = 0.0
+    approved_at: str | None = None
+    doc_metadata: Mapping[str, Any] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.approval_status, ApprovalStatus):
+            object.__setattr__(
+                self, "approval_status", ApprovalStatus(str(self.approval_status).lower())
+            )
+        if self.ingested_at == 0.0 and self.created_at > 0.0:
+            object.__setattr__(self, "ingested_at", float(self.created_at))
+        if not isinstance(self.amended_clauses, tuple):
+            object.__setattr__(self, "amended_clauses", tuple(str(c) for c in self.amended_clauses))
+        if not isinstance(self.doc_metadata, dict):
+            object.__setattr__(self, "doc_metadata", dict(self.doc_metadata))
+
+    @property
+    def is_immutable(self) -> bool:
+        """Return True once the revision is approved, superseded, or archived."""
+        return self.approval_status in _IMMUTABLE_STATUSES
+
+    @property
+    def effective_lineage_id(self) -> str:
+        """Return explicit ``doc_lineage_id`` or fallback to ``doc_id``."""
+        return self.doc_lineage_id or self.doc_id
 
 
 class ISpanStore(ABC):
@@ -362,6 +559,164 @@ class ISpanStore(ABC):
     def list_all_documents(self) -> list[tuple[str, str]]:
         """List all persisted ``(tenant_id, doc_id)`` pairs ordered deterministically."""
         ...
+
+    def update_document_governance(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        *,
+        approval_status: ApprovalStatus | str | None = None,
+        approved_at: str | None = None,
+        effective_from: str | None = None,
+        effective_until: str | None = None,
+    ) -> DocumentManifest:
+        """Update lifecycle/governance fields without mutating immutable revision content."""
+        existing = self.get_document_manifest(tenant_id, doc_id)
+        if existing is None:
+            raise KeyError(f"Unknown document {doc_id!r} for tenant {tenant_id!r}")
+        next_status = (
+            existing.approval_status
+            if approval_status is None
+            else ApprovalStatus(str(approval_status).lower())
+        )
+        allowed = _ALLOWED_GOVERNANCE_TRANSITIONS.get(existing.approval_status, frozenset())
+        if next_status not in allowed:
+            raise RevisionImmutabilityError(
+                f"Illegal approval_status transition {existing.approval_status.value!r} -> "
+                f"{next_status.value!r} for {doc_id!r}"
+            )
+        updated = DocumentManifest(
+            tenant_id=existing.tenant_id,
+            doc_id=existing.doc_id,
+            span_count=existing.span_count,
+            total_bytes=existing.total_bytes,
+            total_chars=existing.total_chars,
+            total_tokens_est=existing.total_tokens_est,
+            content_hash=existing.content_hash,
+            source_uri=existing.source_uri,
+            created_at=existing.created_at,
+            project_id=existing.project_id,
+            collection_id=existing.collection_id,
+            revision_id=existing.revision_id,
+            doc_lineage_id=existing.doc_lineage_id,
+            effective_from=effective_from
+            if effective_from is not None
+            else existing.effective_from,
+            effective_until=effective_until
+            if effective_until is not None
+            else existing.effective_until,
+            approval_status=next_status,
+            supersedes_doc_id=existing.supersedes_doc_id,
+            amends_doc_id=existing.amends_doc_id,
+            amended_clauses=existing.amended_clauses,
+            ingested_at=existing.ingested_at,
+            approved_at=approved_at if approved_at is not None else existing.approved_at,
+            doc_metadata=dict(existing.doc_metadata),
+        )
+        self.put_document_header(updated)
+        return updated
+
+    def list_documents(
+        self,
+        tenant_id: str,
+        *,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        doc_lineage_id: str | None = None,
+        approval_statuses: Sequence[ApprovalStatus | str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+    ) -> list[DocumentManifest]:
+        """List authoritative manifests scoped by tenant, project, collection, and time."""
+        manifests: list[DocumentManifest] = []
+        for t_id, d_id in self.list_all_documents():
+            if t_id != tenant_id:
+                continue
+            m = self.get_document_manifest(t_id, d_id)
+            if m is not None:
+                manifests.append(m)
+        return _filter_manifests_for_query(
+            manifests,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            doc_lineage_id=doc_lineage_id,
+            approval_statuses=approval_statuses,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
+
+    def list_collection_spans(
+        self,
+        tenant_id: str,
+        *,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+    ) -> list[VerbatimSpan]:
+        """List spans across all authorized documents matching the project/collection scope."""
+        manifests = self.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
+        out: list[VerbatimSpan] = []
+        for m in manifests:
+            out.extend(self.list_document_spans(tenant_id, m.doc_id))
+        return out
+
+    def get_revision_lineage(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        *,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> list[DocumentManifest]:
+        """Return ordered revision history for *doc_id* within its project and collection."""
+        root = self.get_document_manifest(tenant_id, doc_id)
+        if root is None:
+            return []
+        if authorized_project_ids is not None and root.project_id not in set(
+            authorized_project_ids
+        ):
+            raise PermissionError(
+                f"Principal is not authorized to access project {root.project_id!r}"
+            )
+        col_docs = self.list_documents(
+            tenant_id,
+            project_id=root.project_id,
+            collection_id=root.collection_id,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        target_lineage = root.effective_lineage_id
+        related_ids: set[str] = {root.doc_id}
+        changed = True
+        while changed:
+            changed = False
+            for m in col_docs:
+                if m.effective_lineage_id == target_lineage and m.doc_id not in related_ids:
+                    related_ids.add(m.doc_id)
+                    changed = True
+                if (
+                    m.supersedes_doc_id in related_ids or m.amends_doc_id in related_ids
+                ) and m.doc_id not in related_ids:
+                    related_ids.add(m.doc_id)
+                    changed = True
+                if m.doc_id in related_ids:
+                    for parent_id in (m.supersedes_doc_id, m.amends_doc_id):
+                        if parent_id and parent_id not in related_ids:
+                            related_ids.add(parent_id)
+                            changed = True
+        lineage = [m for m in col_docs if m.doc_id in related_ids]
+        lineage.sort(key=lambda m: (m.effective_from or "", m.ingested_at, m.doc_id))
+        return lineage
 
     def read_span_text(
         self,
@@ -464,6 +819,9 @@ class InMemorySpanStore(ISpanStore):
 
     def put_document_header(self, manifest: DocumentManifest) -> None:
         with self._lock:
+            existing = self._docs.get((manifest.tenant_id, manifest.doc_id))
+            if existing is not None:
+                _validate_immutable_header_update(existing, manifest)
             self._docs[(manifest.tenant_id, manifest.doc_id)] = manifest
 
     def put_spans_batch(self, items: Sequence[tuple[VerbatimSpan, bytes, bytes]]) -> None:
@@ -530,18 +888,56 @@ class InMemorySpanStore(ISpanStore):
         with self._lock:
             return sorted(self._docs.keys())
 
+    def list_documents(
+        self,
+        tenant_id: str,
+        *,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        doc_lineage_id: str | None = None,
+        approval_statuses: Sequence[ApprovalStatus | str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+    ) -> list[DocumentManifest]:
+        with self._lock:
+            manifests = [m for (t_id, _), m in self._docs.items() if t_id == tenant_id]
+        return _filter_manifests_for_query(
+            manifests,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            doc_lineage_id=doc_lineage_id,
+            approval_statuses=approval_statuses,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
+
 
 _CREATE_SPAN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS hcir_documents (
-    tenant_id        TEXT NOT NULL,
-    doc_id           TEXT NOT NULL,
-    span_count       INTEGER NOT NULL DEFAULT 0,
-    total_bytes      INTEGER NOT NULL DEFAULT 0,
-    total_chars      INTEGER NOT NULL DEFAULT 0,
-    total_tokens_est INTEGER NOT NULL DEFAULT 0,
-    content_hash     TEXT NOT NULL,
-    source_uri       TEXT NOT NULL DEFAULT '',
-    created_at       REAL NOT NULL,
+    tenant_id            TEXT NOT NULL,
+    doc_id               TEXT NOT NULL,
+    span_count           INTEGER NOT NULL DEFAULT 0,
+    total_bytes          INTEGER NOT NULL DEFAULT 0,
+    total_chars          INTEGER NOT NULL DEFAULT 0,
+    total_tokens_est     INTEGER NOT NULL DEFAULT 0,
+    content_hash         TEXT NOT NULL,
+    source_uri           TEXT NOT NULL DEFAULT '',
+    created_at           REAL NOT NULL,
+    project_id           TEXT NOT NULL DEFAULT 'default',
+    collection_id        TEXT NOT NULL DEFAULT 'default',
+    revision_id          TEXT NOT NULL DEFAULT 'rev-1',
+    doc_lineage_id       TEXT NOT NULL DEFAULT '',
+    effective_from       TEXT,
+    effective_until      TEXT,
+    approval_status      TEXT NOT NULL DEFAULT 'draft',
+    supersedes_doc_id    TEXT,
+    amends_doc_id        TEXT,
+    amended_clauses_json TEXT NOT NULL DEFAULT '[]',
+    ingested_at          REAL NOT NULL DEFAULT 0.0,
+    approved_at          TEXT,
+    doc_metadata_json    TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (tenant_id, doc_id)
 );
 
@@ -571,6 +967,59 @@ CREATE INDEX IF NOT EXISTS idx_hcir_spans_doc
 CREATE INDEX IF NOT EXISTS idx_hcir_spans_hash
     ON hcir_spans(tenant_id, content_hash);
 """
+
+_SQLITE_DOC_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
+    ("collection_id", "TEXT NOT NULL DEFAULT 'default'"),
+    ("revision_id", "TEXT NOT NULL DEFAULT 'rev-1'"),
+    ("doc_lineage_id", "TEXT NOT NULL DEFAULT ''"),
+    ("effective_from", "TEXT"),
+    ("effective_until", "TEXT"),
+    ("approval_status", "TEXT NOT NULL DEFAULT 'draft'"),
+    ("supersedes_doc_id", "TEXT"),
+    ("amends_doc_id", "TEXT"),
+    ("amended_clauses_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("ingested_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("approved_at", "TEXT"),
+    ("doc_metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
+_DOCUMENT_SELECT_COLS = (
+    "tenant_id, doc_id, span_count, total_bytes, total_chars, "
+    "total_tokens_est, content_hash, source_uri, created_at, "
+    "project_id, collection_id, revision_id, doc_lineage_id, "
+    "effective_from, effective_until, approval_status, supersedes_doc_id, "
+    "amends_doc_id, amended_clauses_json, ingested_at, approved_at, doc_metadata_json"
+)
+
+
+def _row_to_manifest(row: tuple[Any, ...]) -> DocumentManifest:
+    clauses_raw = json.loads(row[18]) if row[18] else []
+    meta_raw = json.loads(row[21]) if row[21] else {}
+    return DocumentManifest(
+        tenant_id=str(row[0]),
+        doc_id=str(row[1]),
+        span_count=int(row[2]),
+        total_bytes=int(row[3]),
+        total_chars=int(row[4]),
+        total_tokens_est=int(row[5]),
+        content_hash=str(row[6]),
+        source_uri=str(row[7]),
+        created_at=float(row[8]),
+        project_id=str(row[9] or "default"),
+        collection_id=str(row[10] or "default"),
+        revision_id=str(row[11] or "rev-1"),
+        doc_lineage_id=str(row[12] or ""),
+        effective_from=str(row[13]) if row[13] is not None else None,
+        effective_until=str(row[14]) if row[14] is not None else None,
+        approval_status=ApprovalStatus(str(row[15] or "draft").lower()),
+        supersedes_doc_id=str(row[16]) if row[16] is not None else None,
+        amends_doc_id=str(row[17]) if row[17] is not None else None,
+        amended_clauses=tuple(str(c) for c in clauses_raw),
+        ingested_at=float(row[19]) if row[19] is not None else float(row[8]),
+        approved_at=str(row[20]) if row[20] is not None else None,
+        doc_metadata=dict(meta_raw) if isinstance(meta_raw, dict) else {},
+    )
 
 
 class SQLiteSpanStore(ISpanStore):
@@ -602,7 +1051,28 @@ class SQLiteSpanStore(ISpanStore):
         self._finalizer = weakref.finalize(self, conn.close)
         with self._conn() as c:
             c.executescript(_CREATE_SPAN_SCHEMA)
+            self._migrate_schema(c)
             c.commit()
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add Phase 2A/2B Document Registry columns and indexes."""
+        existing_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(hcir_documents)").fetchall()
+        }
+        for col_name, col_def in _SQLITE_DOC_MIGRATION_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(
+                    f"ALTER TABLE hcir_documents ADD COLUMN {col_name} {col_def}"  # nosec B608
+                )
+        conn.execute("UPDATE hcir_documents SET ingested_at = created_at WHERE ingested_at = 0.0")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hcir_docs_scope "
+            "ON hcir_documents(tenant_id, project_id, collection_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hcir_docs_lineage "
+            "ON hcir_documents(tenant_id, doc_lineage_id)"
+        )
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -643,12 +1113,19 @@ class SQLiteSpanStore(ISpanStore):
 
     def put_document_header(self, manifest: DocumentManifest) -> None:
         with self._conn() as conn:
+            existing = self.get_document_manifest(manifest.tenant_id, manifest.doc_id)
+            if existing is not None:
+                _validate_immutable_header_update(existing, manifest)
             conn.execute(
                 """
                 INSERT INTO hcir_documents (
                     tenant_id, doc_id, span_count, total_bytes, total_chars,
-                    total_tokens_est, content_hash, source_uri, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_tokens_est, content_hash, source_uri, created_at,
+                    project_id, collection_id, revision_id, doc_lineage_id,
+                    effective_from, effective_until, approval_status,
+                    supersedes_doc_id, amends_doc_id, amended_clauses_json,
+                    ingested_at, approved_at, doc_metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tenant_id, doc_id) DO UPDATE SET
                     span_count = excluded.span_count,
                     total_bytes = excluded.total_bytes,
@@ -656,7 +1133,20 @@ class SQLiteSpanStore(ISpanStore):
                     total_tokens_est = excluded.total_tokens_est,
                     content_hash = excluded.content_hash,
                     source_uri = excluded.source_uri,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    project_id = excluded.project_id,
+                    collection_id = excluded.collection_id,
+                    revision_id = excluded.revision_id,
+                    doc_lineage_id = excluded.doc_lineage_id,
+                    effective_from = excluded.effective_from,
+                    effective_until = excluded.effective_until,
+                    approval_status = excluded.approval_status,
+                    supersedes_doc_id = excluded.supersedes_doc_id,
+                    amends_doc_id = excluded.amends_doc_id,
+                    amended_clauses_json = excluded.amended_clauses_json,
+                    ingested_at = excluded.ingested_at,
+                    approved_at = excluded.approved_at,
+                    doc_metadata_json = excluded.doc_metadata_json
                 """,
                 (
                     manifest.tenant_id,
@@ -668,6 +1158,19 @@ class SQLiteSpanStore(ISpanStore):
                     manifest.content_hash,
                     manifest.source_uri,
                     manifest.created_at,
+                    manifest.project_id,
+                    manifest.collection_id,
+                    manifest.revision_id,
+                    manifest.doc_lineage_id,
+                    manifest.effective_from,
+                    manifest.effective_until,
+                    manifest.approval_status.value,
+                    manifest.supersedes_doc_id,
+                    manifest.amends_doc_id,
+                    json.dumps(list(manifest.amended_clauses)),
+                    manifest.ingested_at if manifest.ingested_at > 0.0 else manifest.created_at,
+                    manifest.approved_at,
+                    json.dumps(dict(manifest.doc_metadata)),
                 ),
             )
             self._maybe_commit(conn)
@@ -821,27 +1324,47 @@ class SQLiteSpanStore(ISpanStore):
     def get_document_manifest(self, tenant_id: str, doc_id: str) -> DocumentManifest | None:
         with self._conn() as conn:
             row = conn.execute(
-                """
-                SELECT tenant_id, doc_id, span_count, total_bytes, total_chars,
-                       total_tokens_est, content_hash, source_uri, created_at
+                f"""
+                SELECT {_DOCUMENT_SELECT_COLS}
                 FROM hcir_documents
                 WHERE tenant_id = ? AND doc_id = ?
-                """,
+                """,  # nosec B608
                 (tenant_id, doc_id),
             ).fetchone()
-            if row is None:
-                return None
-            return DocumentManifest(
-                tenant_id=str(row[0]),
-                doc_id=str(row[1]),
-                span_count=int(row[2]),
-                total_bytes=int(row[3]),
-                total_chars=int(row[4]),
-                total_tokens_est=int(row[5]),
-                content_hash=str(row[6]),
-                source_uri=str(row[7]),
-                created_at=float(row[8]),
-            )
+            return _row_to_manifest(row) if row is not None else None
+
+    def list_documents(
+        self,
+        tenant_id: str,
+        *,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        doc_lineage_id: str | None = None,
+        approval_statuses: Sequence[ApprovalStatus | str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+    ) -> list[DocumentManifest]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_DOCUMENT_SELECT_COLS}
+                FROM hcir_documents
+                WHERE tenant_id = ?
+                """,  # nosec B608
+                (tenant_id,),
+            ).fetchall()
+        manifests = [_row_to_manifest(r) for r in rows]
+        return _filter_manifests_for_query(
+            manifests,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            doc_lineage_id=doc_lineage_id,
+            approval_statuses=approval_statuses,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
 
     def delete_document_spans_from(self, tenant_id: str, doc_id: str, from_ordinal: int) -> int:
         with self._conn() as conn:
@@ -886,6 +1409,19 @@ def ingest_stream(
     commit_batch_size: int = 64,
     workspace: Any | None = None,
     hybrid_index: Any | None = None,
+    project_id: str = "default",
+    collection_id: str = "default",
+    revision_id: str = "rev-1",
+    doc_lineage_id: str = "",
+    effective_from: str | None = None,
+    effective_until: str | None = None,
+    approval_status: ApprovalStatus | str = ApprovalStatus.DRAFT,
+    approved_at: str | None = None,
+    supersedes_doc_id: str | None = None,
+    amends_doc_id: str | None = None,
+    amended_clauses: Sequence[str] = (),
+    doc_metadata: Mapping[str, Any] | None = None,
+    claim_store: Any | None = None,
 ) -> DocumentManifest:
     """Stream arbitrary byte/text chunks into lossless out-of-core spans without full buffering.
 
@@ -893,6 +1429,13 @@ def ingest_stream(
     aligned on structural & UTF-8 boundaries, updating optional workspace evidence nodes
     and ``hybrid_index`` incrementally.
     """
+    existing = store.get_document_manifest(tenant_id, doc_id)
+    if existing is not None and existing.is_immutable:
+        raise RevisionImmutabilityError(
+            f"Cannot re-ingest immutable document {doc_id!r} "
+            f"(revision={existing.revision_id!r}, status={existing.approval_status.value!r})"
+        )
+    resolved_status = ApprovalStatus(str(approval_status).lower())
     target_b = max(256, int(target_span_bytes))
     min_b = max(64, min(int(min_span_bytes), target_b - 64))
     ov_b = max(0, int(overlap_bytes))
@@ -1004,6 +1547,7 @@ def ingest_stream(
         store.delete_document_spans_from(tenant_id, doc_id, ordinal)
     doc_hash = _manifest_digest_from_span_hashes(span_hashes)
 
+    now_ts = time.time()
     manifest = DocumentManifest(
         tenant_id=tenant_id,
         doc_id=doc_id,
@@ -1013,9 +1557,24 @@ def ingest_stream(
         total_tokens_est=total_tokens_est,
         content_hash=doc_hash,
         source_uri=source_uri,
-        created_at=time.time(),
+        created_at=now_ts,
+        project_id=project_id,
+        collection_id=collection_id,
+        revision_id=revision_id,
+        doc_lineage_id=doc_lineage_id,
+        effective_from=effective_from,
+        effective_until=effective_until,
+        approval_status=resolved_status,
+        supersedes_doc_id=supersedes_doc_id,
+        amends_doc_id=amends_doc_id,
+        amended_clauses=tuple(str(c) for c in amended_clauses),
+        ingested_at=now_ts,
+        approved_at=approved_at,
+        doc_metadata=dict(doc_metadata) if doc_metadata is not None else {},
     )
     store.put_document_header(manifest)
+    if claim_store is not None:
+        claim_store.delete_document_claims(tenant_id, doc_id)
     return manifest
 
 
@@ -1033,11 +1592,32 @@ def ingest_text(
     workspace: Any | None = None,
     hybrid_index: Any | None = None,
     use_native: bool = True,
+    project_id: str = "default",
+    collection_id: str = "default",
+    revision_id: str = "rev-1",
+    doc_lineage_id: str = "",
+    effective_from: str | None = None,
+    effective_until: str | None = None,
+    approval_status: ApprovalStatus | str = ApprovalStatus.DRAFT,
+    approved_at: str | None = None,
+    supersedes_doc_id: str | None = None,
+    amends_doc_id: str | None = None,
+    amended_clauses: Sequence[str] = (),
+    doc_metadata: Mapping[str, Any] | None = None,
+    claim_store: Any | None = None,
 ) -> DocumentManifest:
     """Ingest bytes/text via native Rust chunking & hashing (with exact Python fallback)."""
+    existing = store.get_document_manifest(tenant_id, doc_id)
+    if existing is not None and existing.is_immutable:
+        raise RevisionImmutabilityError(
+            f"Cannot re-ingest immutable document {doc_id!r} "
+            f"(revision={existing.revision_id!r}, status={existing.approval_status.value!r})"
+        )
+    resolved_status = ApprovalStatus(str(approval_status).lower())
     raw = text_or_bytes.encode("utf-8") if isinstance(text_or_bytes, str) else text_or_bytes
     if use_native and _rust_chunk_and_extract is not None:
         if not raw:
+            now_ts = time.time()
             manifest = DocumentManifest(
                 tenant_id=tenant_id,
                 doc_id=doc_id,
@@ -1047,9 +1627,24 @@ def ingest_text(
                 total_tokens_est=0,
                 content_hash=_manifest_digest_from_span_hashes([]),
                 source_uri=source_uri,
-                created_at=time.time(),
+                created_at=now_ts,
+                project_id=project_id,
+                collection_id=collection_id,
+                revision_id=revision_id,
+                doc_lineage_id=doc_lineage_id,
+                effective_from=effective_from,
+                effective_until=effective_until,
+                approval_status=resolved_status,
+                supersedes_doc_id=supersedes_doc_id,
+                amends_doc_id=amends_doc_id,
+                amended_clauses=tuple(str(c) for c in amended_clauses),
+                ingested_at=now_ts,
+                approved_at=approved_at,
+                doc_metadata=dict(doc_metadata) if doc_metadata is not None else {},
             )
             store.put_document_header(manifest)
+            if claim_store is not None:
+                claim_store.delete_document_claims(tenant_id, doc_id)
             return manifest
 
         target_b = max(256, int(target_span_bytes))
@@ -1141,6 +1736,7 @@ def ingest_text(
         _flush_native()
         if hasattr(store, "delete_document_spans_from"):
             store.delete_document_spans_from(tenant_id, doc_id, len(native_rows))
+        now_ts = time.time()
         manifest = DocumentManifest(
             tenant_id=tenant_id,
             doc_id=doc_id,
@@ -1150,9 +1746,24 @@ def ingest_text(
             total_tokens_est=total_tokens_est,
             content_hash=_manifest_digest_from_span_hashes(span_hashes),
             source_uri=source_uri,
-            created_at=time.time(),
+            created_at=now_ts,
+            project_id=project_id,
+            collection_id=collection_id,
+            revision_id=revision_id,
+            doc_lineage_id=doc_lineage_id,
+            effective_from=effective_from,
+            effective_until=effective_until,
+            approval_status=resolved_status,
+            supersedes_doc_id=supersedes_doc_id,
+            amends_doc_id=amends_doc_id,
+            amended_clauses=tuple(str(c) for c in amended_clauses),
+            ingested_at=now_ts,
+            approved_at=approved_at,
+            doc_metadata=dict(doc_metadata) if doc_metadata is not None else {},
         )
         store.put_document_header(manifest)
+        if claim_store is not None:
+            claim_store.delete_document_claims(tenant_id, doc_id)
         return manifest
 
     chunk_sz = 32768
@@ -1175,18 +1786,34 @@ def ingest_text(
         commit_batch_size=commit_batch_size,
         workspace=workspace,
         hybrid_index=hybrid_index,
+        project_id=project_id,
+        collection_id=collection_id,
+        revision_id=revision_id,
+        doc_lineage_id=doc_lineage_id,
+        effective_from=effective_from,
+        effective_until=effective_until,
+        approval_status=resolved_status,
+        approved_at=approved_at,
+        supersedes_doc_id=supersedes_doc_id,
+        amends_doc_id=amends_doc_id,
+        amended_clauses=amended_clauses,
+        doc_metadata=doc_metadata,
+        claim_store=claim_store,
     )
 
 
 __all__ = [
+    "ApprovalStatus",
     "DocumentManifest",
     "ISpanStore",
     "InMemorySpanStore",
+    "RevisionImmutabilityError",
     "SQLiteSpanStore",
     "VerbatimSpan",
     "has_native_span_ops",
     "ingest_stream",
     "ingest_text",
+    "is_manifest_effective_at",
     "parallel_filter_matching_indices",
     "parallel_scan_terms_lines",
 ]

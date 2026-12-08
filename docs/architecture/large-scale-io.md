@@ -58,20 +58,20 @@ flowchart TB
 
 **Modules:** `hbllm.hcir.stores.span_store`, `hbllm.hcir.stores.hybrid_span_index`, `rust/semantic_search/src/span_ops.rs`
 
-- **Lossless Disjoint Tiling:** `ingest_text` / `ingest_stream` partition byte streams into contiguous canonical slices (`[byte_start, byte_end)`) aligned on Markdown headings, function/class headers, paragraphs, and valid UTF-8 codepoint boundaries, storing optional overlap separately in `[context_byte_start, context_byte_end)`.
+- **Lossless Disjoint Tiling & Authoritative Document Registry:** `ingest_text` / `ingest_stream` partition byte streams into contiguous canonical slices (`[byte_start, byte_end)`) aligned on Markdown headings, function/class headers, paragraphs, and valid UTF-8 codepoint boundaries, storing optional overlap separately in `[context_byte_start, context_byte_end)`. `hcir_documents` (`DocumentManifest`) serves as the authoritative multi-project collection and immutable revision registry (`project_id`, `collection_id`, `revision_id`, `doc_lineage_id`, `effective_from`, `effective_until`, `approval_status`, `supersedes_doc_id`, `amends_doc_id`, `amended_clauses`, `ingested_at`, `approved_at`) with idempotent SQLite/PostgreSQL schema migrations and `RevisionImmutabilityError` enforcement.
 - **Transparent `HBZ1` Compression, Pooling & PostgreSQL Parity:** `SQLiteSpanStore` reuses a thread-locked connection cleanly (with `weakref.finalize` cleanup) and `PostgresSpanStore` activates automatically when `HBLLM_DATABASE_URL` points to PostgreSQL. Both compress payloads `>= 256` bytes with `HBZ1`-prefixed zlib frames when space is saved while passing legacy or corrupted raw bytes straight through so BLAKE3 tamper detection (`reconstruct_bytes(..., verify_hashes=True)`) remains exact.
 - **Batched Multi-Span I/O:** `read_spans_bytes_batch` and `read_spans_text_batch` execute chunked `IN (...)` queries (`450` IDs/batch) for fast reconstruction, global sweeps, and training replay.
-- **Four-Channel Incremental & Disk-Backed Hybrid Search:** `NativeHybridSpanIndex` fuses exact substring offsets, case-preserving symbol postings, BM25 lexical scores, and TF-IDF cosine via Reciprocal Rank Fusion (`RRF`), with SQLite disk-backed postings in `HybridSpanIndex` for bounded-RAM multi-million-span ingestion plus optional `DenseVectorIndex` support (`encode_span` / `encode_query`).
+- **Four-Channel Incremental & Disk-Backed Hybrid Search:** `NativeHybridSpanIndex` fuses exact substring offsets, case-preserving symbol postings, BM25 lexical scores, and TF-IDF cosine via Reciprocal Rank Fusion (`RRF`), with `doc_ids` / project / collection / temporal `as_of_date` filtering, SQLite disk-backed postings in `HybridSpanIndex` for bounded-RAM multi-million-span ingestion, and optional `DenseVectorIndex` support (`encode_span` / `encode_query`).
 
 ---
 
 ## 2. Phase P1 & P2 — Hierarchy, Cross-Span Graph & Map-Reduce Navigation
 
-**Modules:** `hbllm.hcir.memory.hierarchical_index`, `hbllm.hcir.reasoning.evidence_bundle`, `hbllm.hcir.reasoning.operators.context_navigator`
+**Modules:** `hbllm.hcir.memory.hierarchical_index`, `hbllm.hcir.reasoning.evidence_bundle`, `hbllm.hcir.reasoning.operators.context_navigator`, `hbllm.hcir.reasoning.quantitative_conflicts`
 
-1. **`HierarchicalCorpusIndex`** aggregates spans into L1 `SectionNode`s (exported symbols, entities, claims) and an L2 `GlobalCorpusMap` directory so navigation inspects structure before reading raw payloads.
-2. **`NativeCrossSpanGraph`** links symbols and claims across distant spans with `DEFINES`, `REFERENCES`, `DEPENDS_ON`, `DERIVED_FROM`, and `CONTRADICTS` edges.
-3. **`ContextNavigatorOperator`** executes budget-governed retrieval and deterministic partition map-reduce in six modes (`LOCAL`, `MULTI_HOP`, `GLOBAL_ENUMERATION`, `GLOBAL_AGGREGATION`, `GLOBAL_AUDIT`, `GRAPH_REASONING`). On `GLOBAL_ENUMERATION`, `GLOBAL_AGGREGATION`, and `GLOBAL_AUDIT`, partitions load via `read_spans_text_batch` and pre-filter in Rust Rayon (`parallel_filter_matching_indices`, `parallel_scan_terms_lines`) before regex group extraction.
+1. **`HierarchicalCorpusIndex`** aggregates spans into L1 `SectionNode`s (exported symbols, entities, claims) and an L2 `GlobalCorpusMap` directory, and builds multi-document project collection graphs (`build_collection_from_span_store`) linking `PART_OF`, `SUPERSEDES`, `AMENDS`, `REFERENCES`, and `DEPENDS_ON` across documents.
+2. **`NativeCrossSpanGraph`** links symbols, documents, and claims with `DEFINES`, `REFERENCES`, `DEPENDS_ON`, `DERIVED_FROM`, `SUPERSEDES`, `AMENDS`, and `CONTRADICTS` edges while enforcing `allowed_docs` project/collection boundaries in Rust and Python.
+3. **`ContextNavigatorOperator`** executes budget-governed retrieval (`navigate` for single-doc and `navigate_collection` for multi-doc project collections) and deterministic partition map-reduce in six modes (`LOCAL`, `MULTI_HOP`, `GLOBAL_ENUMERATION`, `GLOBAL_AGGREGATION`, `GLOBAL_AUDIT`, `GRAPH_REASONING`). `CollectionConflictAnalyzer` combines Rust `quantity_alu` unit normalization/interval checks (`hbllm_knowledge_graph`) with revision lineage and universal scopes to separate `GENUINE_CONTRADICTION`, `LEGITIMATE_SUPERSESSION`, `STALE_REFERENCE_CONFLICT`, and `SCOPED_DIFFERENCE`.
 
 ---
 

@@ -140,6 +140,28 @@ def _section_node_id(tenant_id: str, doc_id: str, ordinal: int) -> str:
     return f"sec::{tenant_id}::{doc_id}::{ordinal:05d}"
 
 
+def _doc_node_id(tenant_id: str, doc_id: str) -> str:
+    return f"doc::{tenant_id}::{doc_id}"
+
+
+def _collection_symbol_node_id(
+    tenant_id: str, project_id: str, collection_id: str, sym: str
+) -> str:
+    return f"csym::{tenant_id}::{project_id}::{collection_id}::{sym}"
+
+
+def _node_belongs_to_allowed_docs(tenant_id: str, node_id: str, allowed: frozenset[str]) -> bool:
+    doc_prefix = f"doc::{tenant_id}::"
+    if node_id.startswith(doc_prefix):
+        return node_id[len(doc_prefix) :] in allowed
+    if node_id.startswith("ev_"):
+        rest = node_id[3:]
+        sep_idx = rest.find("::s")
+        if sep_idx != -1:
+            return rest[:sep_idx] in allowed
+    return True
+
+
 def _map_node_id(tenant_id: str, doc_id: str) -> str:
     return f"map::{tenant_id}::{doc_id}"
 
@@ -182,6 +204,7 @@ class _PyTenantGraph:
     adj: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     rev_adj: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     edge_set: set[EdgeTriple] = field(default_factory=set)
+    edge_docs: dict[EdgeTriple, set[str]] = field(default_factory=dict)
     node_meta: dict[str, str] = field(default_factory=dict)
     doc_edges: dict[str, list[EdgeTriple]] = field(default_factory=dict)
 
@@ -217,16 +240,38 @@ class PythonCrossSpanGraph:
     ) -> bool:
         tg = self._tg(tenant_id)
         key = (source, relation, target)
-        if key in tg.edge_set:
+        is_new = key not in tg.edge_set
+        if doc_id:
+            owners = tg.edge_docs.setdefault(key, set())
+            if doc_id not in owners:
+                owners.add(doc_id)
+                tg.doc_edges.setdefault(doc_id, []).append(key)
+        if not is_new:
             return False
         tg.edge_set.add(key)
         tg.node_meta.setdefault(source, "")
         tg.node_meta.setdefault(target, "")
         tg.adj.setdefault(source, []).append((target, relation))
         tg.rev_adj.setdefault(target, []).append((source, relation))
-        if doc_id:
-            tg.doc_edges.setdefault(doc_id, []).append(key)
         return True
+
+    @staticmethod
+    def _is_edge_allowed(
+        tenant_id: str,
+        tg: _PyTenantGraph,
+        edge: EdgeTriple,
+        allowed: frozenset[str] | None,
+    ) -> bool:
+        if allowed is None:
+            return True
+        if not allowed:
+            return False
+        if not _node_belongs_to_allowed_docs(
+            tenant_id, edge[0], allowed
+        ) or not _node_belongs_to_allowed_docs(tenant_id, edge[2], allowed):
+            return False
+        owners = tg.edge_docs.get(edge)
+        return bool(owners and any(d in allowed for d in owners))
 
     def link_edges_batch(self, tenant_id: str, edges: Sequence[EdgeBatchItem]) -> int:
         added = 0
@@ -244,7 +289,15 @@ class PythonCrossSpanGraph:
             return 0
         removed = 0
         for edge in edges:
-            if edge in tg.edge_set:
+            owners = tg.edge_docs.get(edge)
+            still_owned = False
+            if owners is not None:
+                owners.discard(doc_id)
+                if owners:
+                    still_owned = True
+                else:
+                    tg.edge_docs.pop(edge, None)
+            if not still_owned and edge in tg.edge_set:
                 tg.edge_set.remove(edge)
                 src, rel, tgt = edge
                 out_list = tg.adj.get(src)
@@ -272,19 +325,29 @@ class PythonCrossSpanGraph:
         node_id: str,
         relation_filter: str | None = None,
         direction: str = "both",
+        allowed_docs: Sequence[str] | None = None,
     ) -> list[EdgeTriple]:
         tg = self._tenants.get(tenant_id)
         if tg is None:
+            return []
+        allowed_set = frozenset(allowed_docs) if allowed_docs is not None else None
+        if allowed_set is not None and (
+            not allowed_set or not _node_belongs_to_allowed_docs(tenant_id, node_id, allowed_set)
+        ):
             return []
         out: list[EdgeTriple] = []
         if direction in ("out", "both"):
             for tgt, rel in tg.adj.get(node_id, ()):
                 if relation_filter is None or rel == relation_filter:
-                    out.append((node_id, rel, tgt))
+                    triple = (node_id, rel, tgt)
+                    if self._is_edge_allowed(tenant_id, tg, triple, allowed_set):
+                        out.append(triple)
         if direction in ("in", "both"):
             for src, rel in tg.rev_adj.get(node_id, ()):
                 if relation_filter is None or rel == relation_filter:
-                    out.append((src, rel, node_id))
+                    triple = (src, rel, node_id)
+                    if self._is_edge_allowed(tenant_id, tg, triple, allowed_set):
+                        out.append(triple)
         return sorted(set(out))
 
     def bfs_shortest_path(
@@ -295,9 +358,17 @@ class PythonCrossSpanGraph:
         max_depth: int = 6,
         relation_filter: Sequence[str] | None = None,
         undirected: bool = True,
+        allowed_docs: Sequence[str] | None = None,
     ) -> list[EdgeTriple]:
         tg = self._tenants.get(tenant_id)
         if tg is None or start == end or max_depth == 0:
+            return []
+        allowed_set = frozenset(allowed_docs) if allowed_docs is not None else None
+        if allowed_set is not None and (
+            not allowed_set
+            or not _node_belongs_to_allowed_docs(tenant_id, start, allowed_set)
+            or not _node_belongs_to_allowed_docs(tenant_id, end, allowed_set)
+        ):
             return []
         if start not in tg.node_meta or end not in tg.node_meta:
             return []
@@ -314,11 +385,15 @@ class PythonCrossSpanGraph:
             candidates: list[tuple[str, EdgeTriple]] = []
             for tgt, rel in tg.adj.get(cur, ()):
                 if rel_set is None or rel in rel_set:
-                    candidates.append((tgt, (cur, rel, tgt)))
+                    triple = (cur, rel, tgt)
+                    if self._is_edge_allowed(tenant_id, tg, triple, allowed_set):
+                        candidates.append((tgt, triple))
             if undirected:
                 for src, rel in tg.rev_adj.get(cur, ()):
                     if rel_set is None or rel in rel_set:
-                        candidates.append((src, (src, rel, cur)))
+                        triple = (src, rel, cur)
+                        if self._is_edge_allowed(tenant_id, tg, triple, allowed_set):
+                            candidates.append((src, triple))
             candidates.sort(key=lambda item: (item[0], item[1][1]))
             for next_node, edge_triple in candidates:
                 if next_node in visited:
@@ -351,9 +426,15 @@ class PythonCrossSpanGraph:
         max_nodes: int = 256,
         relation_filter: Sequence[str] | None = None,
         undirected: bool = True,
+        allowed_docs: Sequence[str] | None = None,
     ) -> tuple[list[str], list[EdgeTriple]]:
         tg = self._tenants.get(tenant_id)
         if tg is None or max_nodes == 0 or center not in tg.node_meta:
+            return ([], [])
+        allowed_set = frozenset(allowed_docs) if allowed_docs is not None else None
+        if allowed_set is not None and (
+            not allowed_set or not _node_belongs_to_allowed_docs(tenant_id, center, allowed_set)
+        ):
             return ([], [])
         rel_set = set(relation_filter) if relation_filter is not None else None
         visited: set[str] = {center}
@@ -367,11 +448,15 @@ class PythonCrossSpanGraph:
             step_items: list[tuple[str, EdgeTriple]] = []
             for tgt, rel in tg.adj.get(cur, ()):
                 if rel_set is None or rel in rel_set:
-                    step_items.append((tgt, (cur, rel, tgt)))
+                    triple = (cur, rel, tgt)
+                    if self._is_edge_allowed(tenant_id, tg, triple, allowed_set):
+                        step_items.append((tgt, triple))
             if undirected:
                 for src, rel in tg.rev_adj.get(cur, ()):
                     if rel_set is None or rel in rel_set:
-                        step_items.append((src, (src, rel, cur)))
+                        triple = (src, rel, cur)
+                        if self._is_edge_allowed(tenant_id, tg, triple, allowed_set):
+                            step_items.append((src, triple))
             step_items.sort(key=lambda item: (item[0], item[1]))
             for nbr, triple in step_items:
                 if nbr not in visited:
@@ -432,8 +517,10 @@ class CrossSpanGraph:
         node_id: str,
         relation_filter: str | None = None,
         direction: str = "both",
+        allowed_docs: Sequence[str] | None = None,
     ) -> list[EdgeTriple]:
-        raw = self._backend.neighbors(tenant_id, node_id, relation_filter, direction)
+        ad = list(allowed_docs) if allowed_docs is not None else None
+        raw = self._backend.neighbors(tenant_id, node_id, relation_filter, direction, ad)
         return [(str(s), str(r), str(t)) for (s, r, t) in raw]
 
     def bfs_shortest_path(
@@ -445,9 +532,11 @@ class CrossSpanGraph:
         max_depth: int = 6,
         relation_filter: Sequence[str] | None = None,
         undirected: bool = True,
+        allowed_docs: Sequence[str] | None = None,
     ) -> list[EdgeTriple]:
         rf = list(relation_filter) if relation_filter is not None else None
-        raw = self._backend.bfs_shortest_path(tenant_id, start, end, max_depth, rf, undirected)
+        ad = list(allowed_docs) if allowed_docs is not None else None
+        raw = self._backend.bfs_shortest_path(tenant_id, start, end, max_depth, rf, undirected, ad)
         return [(str(s), str(r), str(t)) for (s, r, t) in raw]
 
     def extract_subgraph(
@@ -459,10 +548,12 @@ class CrossSpanGraph:
         max_nodes: int = 256,
         relation_filter: Sequence[str] | None = None,
         undirected: bool = True,
+        allowed_docs: Sequence[str] | None = None,
     ) -> tuple[list[str], list[EdgeTriple]]:
         rf = list(relation_filter) if relation_filter is not None else None
+        ad = list(allowed_docs) if allowed_docs is not None else None
         nodes, edges = self._backend.extract_subgraph(
-            tenant_id, center, depth, max_nodes, rf, undirected
+            tenant_id, center, depth, max_nodes, rf, undirected, ad
         )
         return ([str(n) for n in nodes], [(str(s), str(r), str(t)) for (s, r, t) in edges])
 
@@ -1483,3 +1574,228 @@ class HierarchicalCorpusIndex:
     def find_contradictions(self, tenant_id: str, doc_id: str) -> tuple[ContradictionLink, ...]:
         cmap = self._maps.get((tenant_id, doc_id))
         return cmap.contradiction_pairs if cmap is not None else ()
+
+    def build_collection_from_span_store(
+        self,
+        span_store: ISpanStore,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str = "default",
+        authorized_project_ids: Sequence[str] | None = None,
+        workspace: Any | None = None,
+        max_spans_per_section: int = 12,
+        min_spans_per_section: int = 4,
+        candidate_extractor: CandidateClaimExtractor | None = None,
+        use_discourse_propositions: bool = True,
+    ) -> dict[str, GlobalCorpusMap]:
+        """Build per-document maps and cross-document lineage/reference edges for a collection."""
+        manifests = span_store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        maps: dict[str, GlobalCorpusMap] = {}
+        if not manifests:
+            return maps
+
+        target_ws = workspace
+        col_doc_ids = [m.doc_id for m in manifests]
+        doc_patterns = {
+            did: re.compile(rf"(?<![A-Za-z0-9_\-]){re.escape(did)}(?![A-Za-z0-9_\-])")
+            for did in col_doc_ids
+        }
+
+        for m in manifests:
+            cmap = self.build_from_span_store(
+                span_store,
+                tenant_id=tenant_id,
+                doc_id=m.doc_id,
+                workspace=target_ws,
+                max_spans_per_section=max_spans_per_section,
+                min_spans_per_section=min_spans_per_section,
+                candidate_extractor=candidate_extractor,
+                use_discourse_propositions=use_discourse_propositions,
+            )
+            maps[m.doc_id] = cmap
+            doc_nid = _doc_node_id(tenant_id, m.doc_id)
+            self._graph.put_node(
+                tenant_id,
+                doc_nid,
+                json.dumps(
+                    {
+                        "kind": "document",
+                        "doc_id": m.doc_id,
+                        "project_id": m.project_id,
+                        "collection_id": m.collection_id,
+                        "revision_id": m.revision_id,
+                        "approval_status": m.approval_status.value,
+                    }
+                ),
+            )
+
+        batch_edges: list[EdgeBatchItem] = []
+        tx_ops: list[TransactionOperation] = []
+
+        for m in manifests:
+            doc_nid = _doc_node_id(tenant_id, m.doc_id)
+            # Document-level revision lineage edges
+            if m.supersedes_doc_id:
+                tgt_nid = _doc_node_id(tenant_id, m.supersedes_doc_id)
+                self._graph.put_node(
+                    tenant_id,
+                    tgt_nid,
+                    json.dumps({"kind": "document", "doc_id": m.supersedes_doc_id}),
+                )
+                batch_edges.append((doc_nid, HCIREdgeType.SUPERSEDES.value, tgt_nid, m.doc_id, ""))
+                if target_ws is not None:
+                    tx_ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_EDGE,
+                            edge_data=HCIREdge(
+                                id=f"e::sup::{tenant_id}::{m.doc_id}::{m.supersedes_doc_id}",
+                                edge_type=HCIREdgeType.SUPERSEDES,
+                                sources=[doc_nid],
+                                targets=[tgt_nid],
+                                provenance=Provenance(
+                                    created_by="hierarchical_index",
+                                    source_type="observed",
+                                    reason=f"{m.doc_id} supersedes {m.supersedes_doc_id}",
+                                ),
+                            ).model_dump(),
+                        )
+                    )
+            if m.amends_doc_id:
+                tgt_nid = _doc_node_id(tenant_id, m.amends_doc_id)
+                self._graph.put_node(
+                    tenant_id, tgt_nid, json.dumps({"kind": "document", "doc_id": m.amends_doc_id})
+                )
+                batch_edges.append((doc_nid, HCIREdgeType.AMENDS.value, tgt_nid, m.doc_id, ""))
+                if target_ws is not None:
+                    tx_ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_EDGE,
+                            edge_data=HCIREdge(
+                                id=f"e::amd::{tenant_id}::{m.doc_id}::{m.amends_doc_id}",
+                                edge_type=HCIREdgeType.AMENDS,
+                                sources=[doc_nid],
+                                targets=[tgt_nid],
+                                provenance=Provenance(
+                                    created_by="hierarchical_index",
+                                    source_type="observed",
+                                    reason=f"{m.doc_id} amends {m.amends_doc_id}",
+                                ),
+                            ).model_dump(),
+                        )
+                    )
+
+            spans = span_store.list_document_spans(tenant_id, m.doc_id)
+            span_texts = span_store.read_spans_text_batch(
+                tenant_id, [s.span_id for s in spans], include_overlap=False
+            )
+            for sp in spans:
+                ev_nid = _span_ev_id(sp.span_id)
+                batch_edges.append(
+                    (ev_nid, HCIREdgeType.PART_OF.value, doc_nid, m.doc_id, sp.span_id)
+                )
+                for sym in sp.symbols:
+                    csym_nid = _collection_symbol_node_id(
+                        tenant_id, m.project_id, m.collection_id, sym
+                    )
+                    self._graph.put_node(
+                        tenant_id,
+                        csym_nid,
+                        json.dumps({"kind": "collection_symbol", "symbol": sym}),
+                    )
+                    batch_edges.append(
+                        (ev_nid, HCIREdgeType.REFERENCES.value, csym_nid, m.doc_id, sp.span_id)
+                    )
+
+                raw_txt = span_texts.get(sp.span_id, "")
+                if not raw_txt:
+                    continue
+                for other_id, pat in doc_patterns.items():
+                    if other_id == m.doc_id:
+                        continue
+                    if not pat.search(raw_txt):
+                        continue
+                    other_nid = _doc_node_id(tenant_id, other_id)
+                    batch_edges.append(
+                        (ev_nid, HCIREdgeType.REFERENCES.value, other_nid, m.doc_id, sp.span_id)
+                    )
+                    # Determine doc-level DEPENDS_ON vs REFERENCES without misclassifying supersession lines
+                    is_dep = any(
+                        pat.search(ln)
+                        and any(
+                            kw in ln.lower()
+                            for kw in ("depend", "require", "compliance with", "per ")
+                        )
+                        for ln in raw_txt.splitlines()
+                    )
+                    doc_rel = HCIREdgeType.DEPENDS_ON if is_dep else HCIREdgeType.REFERENCES
+                    batch_edges.append((doc_nid, doc_rel.value, other_nid, m.doc_id, sp.span_id))
+
+        if batch_edges:
+            self._graph.link_edges_batch(tenant_id, batch_edges)
+        if target_ws is not None and tx_ops:
+            target_ws.commit_operations(
+                tx_ops,
+                author="hierarchical_index",
+                tenant_id=tenant_id,
+            )
+        return maps
+
+    def locate_collection_sections(
+        self,
+        tenant_id: str,
+        doc_ids: Sequence[str],
+        *,
+        query_symbols: Sequence[str] = (),
+        query_terms: Sequence[str] = (),
+        top_k: int = 8,
+    ) -> list[SectionSummary]:
+        """Locate relevant Level-1 sections across multiple authorized documents."""
+        combined: list[SectionSummary] = []
+        for did in doc_ids:
+            combined.extend(
+                self.locate_sections(
+                    tenant_id,
+                    did,
+                    query_symbols=query_symbols,
+                    query_terms=query_terms,
+                    top_k=max(2, top_k),
+                )
+            )
+        terms_low = [t.strip().lower() for t in query_terms if t.strip()]
+        syms_low = [s.strip().lower() for s in query_symbols if s.strip()]
+
+        def _sec_score(sec: SectionSummary) -> tuple[int, str]:
+            hay = " ".join((*sec.section_path, *sec.local_symbols)).lower()
+            hits = sum(2 for s in syms_low if s in hay) + sum(1 for t in terms_low if t in hay)
+            return (-hits, sec.section_id)
+
+        combined.sort(key=_sec_score)
+        return combined[: max(1, top_k)]
+
+    def trace_document_connection(
+        self,
+        tenant_id: str,
+        start_doc_id: str,
+        end_doc_id: str,
+        *,
+        allowed_docs: Sequence[str] | None = None,
+        max_depth: int = 6,
+        relation_filter: Sequence[str] | None = None,
+    ) -> list[EdgeTriple]:
+        """Trace shortest authorized cross-document path between *start_doc_id* and *end_doc_id*."""
+        return self._graph.bfs_shortest_path(
+            tenant_id,
+            _doc_node_id(tenant_id, start_doc_id),
+            _doc_node_id(tenant_id, end_doc_id),
+            max_depth=max_depth,
+            relation_filter=relation_filter,
+            undirected=True,
+            allowed_docs=allowed_docs,
+        )

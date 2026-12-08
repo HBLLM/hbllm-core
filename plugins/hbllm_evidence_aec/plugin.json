@@ -1,0 +1,15 @@
+{
+    "name": "hbllm-evidence-aec",
+    "version": "0.1.0",
+    "description": "Engineering & Construction Evidence starter pack (CSI divisions, field tolerances, order-of-precedence triage, and audit report templates).",
+    "author": "HBLLM Core",
+    "entry_point": "pack.py",
+    "manifest_version": 2,
+    "capabilities": [
+        "aec_tolerance_policy",
+        "aec_csi_classify",
+        "aec_audit_report",
+        "aec_pilot_load"
+    ]
+}
+

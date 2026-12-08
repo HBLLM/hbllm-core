@@ -24,6 +24,7 @@ from hbllm.hcir.memory.hierarchical_index import (
     ContradictionLink,
     EdgeTriple,
     HierarchicalCorpusIndex,
+    _doc_node_id,
 )
 from hbllm.hcir.reasoning.evidence_bundle import (
     CandidateSpan,
@@ -39,8 +40,15 @@ from hbllm.hcir.reasoning.operators.base import (
     ResourceCost,
     ResultStatus,
 )
+from hbllm.hcir.reasoning.quantitative_conflicts import (
+    AcceptanceTolerancePolicy,
+    CollectionConflictAnalyzer,
+    ConflictClassification,
+)
+from hbllm.hcir.stores.claim_store import IClaimStore
 from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
 from hbllm.hcir.stores.span_store import (
+    ApprovalStatus,
     ISpanStore,
     VerbatimSpan,
     parallel_filter_matching_indices,
@@ -56,6 +64,176 @@ def _extract_query_terms(query: str) -> list[str]:
             seen.add(tok)
             out.append(tok)
     return out
+
+
+_FOCUS_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "what",
+        "which",
+        "when",
+        "where",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "how",
+        "does",
+        "do",
+        "did",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "shall",
+        "will",
+        "would",
+        "could",
+        "can",
+        "may",
+        "might",
+        "must",
+        "should",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "these",
+        "those",
+        "into",
+        "onto",
+        "upon",
+        "about",
+        "over",
+        "under",
+        "across",
+        "between",
+        "within",
+        "through",
+        "by",
+        "of",
+        "in",
+        "on",
+        "to",
+        "at",
+        "as",
+        "if",
+        "or",
+        "an",
+        "not",
+        "no",
+        "yes",
+        "any",
+        "all",
+        "every",
+        "both",
+        "each",
+        "other",
+        "same",
+        "such",
+        "than",
+        "then",
+        "there",
+        "their",
+        "list",
+        "show",
+        "find",
+        "give",
+        "tell",
+        "report",
+        "check",
+        "verify",
+        "explain",
+        "describe",
+        "compare",
+        "audit",
+        "enumerate",
+        "identify",
+        "required",
+        "mandated",
+        "specified",
+        "active",
+        "current",
+        "currently",
+        "present",
+        "latest",
+        "recent",
+        "now",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "file",
+        "files",
+        "project",
+        "projects",
+        "collection",
+        "collections",
+        "repository",
+        "contain",
+        "contains",
+        "conflict",
+        "conflicts",
+        "contradict",
+        "contradicts",
+        "supersede",
+        "superseded",
+        "supersedes",
+        "regarding",
+        "related",
+        "relation",
+        "trace",
+        "chain",
+        "path",
+    }
+)
+
+
+def _extract_focus_terms(query: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in _extract_query_terms(query):
+        low = raw.lower()
+        if low in _FOCUS_STOP_WORDS or len(low) < 2:
+            continue
+        if low not in seen:
+            seen.add(low)
+            out.append(low)
+    return out
+
+
+def _term_in_text(term: str, hay_lower: str) -> bool:
+    if term in hay_lower:
+        return True
+    if len(term) > 4 and term.endswith("ies") and (term[:-3] + "y") in hay_lower:
+        return True
+    if len(term) > 4 and term.endswith("es") and term[:-2] in hay_lower:
+        return True
+    if len(term) > 3 and term.endswith("s") and term[:-1] in hay_lower:
+        return True
+    return False
+
+
+def _find_mentioned_docs(query: str, doc_ids: Sequence[str]) -> list[str]:
+    q_low = query.lower()
+    mentioned = [did for did in doc_ids if did.lower() in q_low]
+    if mentioned:
+        return mentioned
+    q_tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", query) if "-" in t}
+    if q_tokens:
+        for did in doc_ids:
+            d_low = did.lower()
+            if any(tok in d_low for tok in q_tokens):
+                mentioned.append(did)
+    return mentioned
 
 
 @dataclass
@@ -704,6 +882,580 @@ class ContextNavigatorOperator:
             total_partitions=total_partitions,
             coverage_score=coverage_override,
             completeness_satisfied=completeness_override,
+        )
+        return bundle, budget_exhausted
+
+    def navigate_collection(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str = "default",
+        query: str,
+        mode: NavigatorTaskMode = NavigatorTaskMode.LOCAL,
+        authorized_project_ids: Sequence[str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+        span_store: ISpanStore | None = None,
+        hybrid_index: HybridSpanIndex | None = None,
+        hierarchical_index: HierarchicalCorpusIndex | None = None,
+        top_k: int = 8,
+        max_hops: int = 3,
+        max_bundle_tokens: int = 4096,
+        max_items: int = 16,
+        partition_size: int = 32,
+        seed_symbols: Sequence[str] = (),
+        relation_filter: Sequence[str] | None = None,
+        enum_pattern: str | None = None,
+        verify_hashes: bool = True,
+        compute_budget_ms: int = 5000,
+        claim_store: IClaimStore | None = None,
+        tolerance_policy: AcceptanceTolerancePolicy | None = None,
+        min_relevance_score: float = 0.015,
+        score_margin_ratio: float = 0.72,
+    ) -> tuple[EvidenceBundle, bool]:
+        """Navigate an authorized multi-document project collection with temporal & conflict awareness."""
+        store = span_store or self._span_store
+        h_idx = hybrid_index or self._hybrid_index
+        hier = hierarchical_index or self._hierarchical_index
+        if store is None:
+            raise ValueError("ISpanStore must be configured on ContextNavigatorOperator")
+
+        t0 = time.perf_counter()
+        budget_ms = max(50, int(compute_budget_ms))
+        manifests = store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
+        allowed_doc_ids = [m.doc_id for m in manifests]
+        manifest_by_id = {m.doc_id: m for m in manifests}
+        scope_doc_id = f"collection:{project_id}:{collection_id}"
+
+        if not allowed_doc_ids:
+            empty_bundle = EvidenceBundleBuilder.build(
+                store,
+                (),
+                tenant_id=tenant_id,
+                doc_id=scope_doc_id,
+                query=query,
+                task_mode=mode,
+                max_bundle_tokens=max_bundle_tokens,
+                max_items=max_items,
+                verify_hashes=verify_hashes,
+                extra_provenance={
+                    "project_id": project_id,
+                    "collection_id": collection_id,
+                    "as_of_date": as_of_date,
+                    "allowed_doc_ids": [],
+                    "classified_conflicts": [],
+                },
+            )
+            return empty_bundle, False
+
+        def _over_budget() -> bool:
+            return ((time.perf_counter() - t0) * 1000.0) >= float(budget_ms)
+
+        query_terms = _extract_query_terms(query)
+        focus_terms = _extract_focus_terms(query)
+        mentioned_docs = _find_mentioned_docs(query, allowed_doc_ids)
+        mentioned_set = set(mentioned_docs)
+        seeds = list(dict.fromkeys([*seed_symbols, *query_terms]))
+        candidates: list[CandidateSpan] = []
+        contradictions: list[ContradictionLink] = []
+        graph_paths: list[list[EdgeTriple]] = []
+        enumerated: list[dict[str, Any]] = []
+        audit_findings: list[dict[str, Any]] = []
+        classified_records: list[dict[str, Any]] = []
+        partitions_scanned = 0
+        total_partitions = 0
+        budget_exhausted = False
+        coverage_override: float | None = None
+        completeness_override: bool | None = None
+        abstained = False
+        abstention_reason = ""
+        bundle_confidence: float | None = None
+
+        def _prune_candidates(
+            raw: list[CandidateSpan],
+            *,
+            apply_abstention: bool = True,
+        ) -> list[CandidateSpan]:
+            nonlocal abstained, abstention_reason, bundle_confidence
+            if not raw:
+                if apply_abstention:
+                    abstained = True
+                    abstention_reason = "insufficient_evidence: no candidate spans retrieved"
+                    bundle_confidence = 0.0
+                return []
+
+            dedup: dict[tuple[str, str], CandidateSpan] = {}
+            for cand in raw:
+                key = (cand.doc_id, cand.span_id)
+                prev = dedup.get(key)
+                if prev is None or cand.score > prev.score:
+                    dedup[key] = cand
+
+            span_ids = [c.span_id for c in dedup.values()]
+            texts = store.read_spans_text_batch(tenant_id, span_ids, include_overlap=False)
+
+            scored: list[tuple[int, float, CandidateSpan]] = []
+            max_focus_hits = 0
+            for cand in dedup.values():
+                txt = texts.get(cand.span_id, "")
+                hay = f"{cand.doc_id} {' '.join(cand.section_path)} {txt}".lower()
+                hits = sum(1 for ft in focus_terms if _term_in_text(ft, hay))
+                max_focus_hits = max(max_focus_hits, hits)
+                frac = (hits / len(focus_terms)) if focus_terms else 1.0
+                doc_boost = 0.50 if cand.doc_id in mentioned_set else 0.0
+                new_score = float(cand.score) + doc_boost + (0.50 * (frac**2))
+                sig = dict(cand.signals)
+                sig["focus_hits"] = float(hits)
+                sig["focus_frac"] = round(frac, 4)
+                scored.append(
+                    (
+                        hits,
+                        float(cand.score),
+                        CandidateSpan(
+                            span_id=cand.span_id,
+                            tenant_id=cand.tenant_id,
+                            doc_id=cand.doc_id,
+                            ordinal=cand.ordinal,
+                            score=new_score,
+                            signals=sig,
+                            section_path=cand.section_path,
+                            exact_offset=cand.exact_offset,
+                            retrieval_mode=cand.retrieval_mode,
+                            reasons=cand.reasons,
+                        ),
+                    )
+                )
+
+            scored.sort(key=lambda item: (-item[2].score, -item[0], item[2].ordinal))
+            top_cand = scored[0][2]
+            top_raw_score = max(item[1] for item in scored)
+
+            if apply_abstention:
+                if top_cand.score < float(min_relevance_score):
+                    abstained = True
+                    abstention_reason = f"insufficient_evidence: top score {top_cand.score:.4f} < {min_relevance_score:.4f}"
+                    bundle_confidence = 0.0
+                    return []
+                if (
+                    focus_terms
+                    and max_focus_hits == 0
+                    and not mentioned_set
+                    and top_raw_score < 0.05
+                ):
+                    abstained = True
+                    abstention_reason = (
+                        "insufficient_evidence: no focus term matches above minimum threshold"
+                    )
+                    bundle_confidence = 0.0
+                    return []
+
+            threshold = top_cand.score * float(score_margin_ratio)
+            pruned: list[CandidateSpan] = []
+            for hits, _raw_sc, cand in scored:
+                if cand.score >= threshold or (cand.doc_id in mentioned_set and hits >= 1):
+                    pruned.append(cand)
+            if not pruned:
+                pruned = [top_cand]
+            bundle_confidence = min(1.0, max(0.25, top_cand.score))
+            return pruned
+
+        if mode == NavigatorTaskMode.LOCAL:
+            if hier is not None and query_terms:
+                sections = hier.locate_collection_sections(
+                    tenant_id,
+                    allowed_doc_ids,
+                    query_symbols=seeds,
+                    query_terms=query_terms,
+                    top_k=max(2, top_k),
+                )
+                for rank, sec in enumerate(sections):
+                    bonus = 0.004 / (rank + 1)
+                    for sid in sec.span_ids[:2]:
+                        sp = store.get_span(tenant_id, sid)
+                        if sp is not None and sp.doc_id in manifest_by_id:
+                            candidates.append(
+                                CandidateSpan(
+                                    span_id=sid,
+                                    tenant_id=tenant_id,
+                                    doc_id=sp.doc_id,
+                                    ordinal=sp.ordinal,
+                                    score=bonus,
+                                    section_path=sp.section_path,
+                                    retrieval_mode="hierarchical_map",
+                                    reasons=(f"map_section:{sec.section_id}",),
+                                )
+                            )
+            if h_idx is not None and query.strip():
+                for hit in h_idx.query(
+                    tenant_id=tenant_id,
+                    query_text=query,
+                    top_k=top_k,
+                    doc_ids=allowed_doc_ids,
+                ):
+                    candidates.append(CandidateSpan.from_search_hit(hit, retrieval_mode="hybrid"))
+            candidates = _prune_candidates(candidates, apply_abstention=True)
+
+        elif mode in (NavigatorTaskMode.MULTI_HOP, NavigatorTaskMode.GRAPH_REASONING):
+            frontier_spans: dict[str, float] = {}
+            hybrid_docs: list[str] = []
+
+            if h_idx is not None and query.strip():
+                for hit in h_idx.query(
+                    tenant_id=tenant_id,
+                    query_text=query,
+                    top_k=max(4, top_k),
+                    doc_ids=allowed_doc_ids,
+                ):
+                    frontier_spans[hit.span_id] = max(
+                        frontier_spans.get(hit.span_id, 0.0), float(hit.score) + 0.35
+                    )
+                    if hit.doc_id not in hybrid_docs:
+                        hybrid_docs.append(hit.doc_id)
+                    candidates.append(
+                        CandidateSpan.from_search_hit(hit, retrieval_mode="multi_hop_seed")
+                    )
+
+            for m_doc in mentioned_docs:
+                for sp in store.list_document_spans(tenant_id, m_doc)[:2]:
+                    frontier_spans[sp.span_id] = max(frontier_spans.get(sp.span_id, 0.0), 0.75)
+
+            path_docs: set[str] = set(mentioned_docs)
+            if hier is not None:
+                centers = [_doc_node_id(tenant_id, did) for did in mentioned_docs[:4]] + [
+                    f"ev_{sid}" for sid in list(frontier_spans.keys())[:4]
+                ]
+                seen_graph_edges: set[EdgeTriple] = set()
+                seed_docs: list[str] = list(dict.fromkeys([*mentioned_docs, *hybrid_docs[:3]]))
+                discovered_docs: list[str] = list(seed_docs)
+                doc_prefix = f"doc::{tenant_id}::"
+
+                for center in centers:
+                    if _over_budget():
+                        budget_exhausted = True
+                        break
+                    nodes, edges = hier.cross_span_graph.extract_subgraph(
+                        tenant_id,
+                        center,
+                        depth=max(1, max_hops),
+                        max_nodes=max(48, top_k * 8),
+                        relation_filter=relation_filter,
+                        undirected=True,
+                        allowed_docs=allowed_doc_ids,
+                    )
+                    for nid in nodes:
+                        if nid.startswith(doc_prefix):
+                            did = nid[len(doc_prefix) :]
+                            if did in manifest_by_id and did not in discovered_docs:
+                                discovered_docs.append(did)
+                        elif nid.startswith("ev_") and not nid.startswith("ev_bundle_"):
+                            sp_id = nid.removeprefix("ev_")
+                            frontier_spans[sp_id] = max(frontier_spans.get(sp_id, 0.0), 0.55)
+                    seen_graph_edges.update(edges)
+
+                trace_targets = seed_docs if len(seed_docs) >= 2 else discovered_docs[:4]
+                if len(trace_targets) >= 2:
+                    anchor_doc = trace_targets[0]
+                    for other_doc in trace_targets[1 : min(len(trace_targets), 6)]:
+                        if _over_budget():
+                            budget_exhausted = True
+                            break
+                        path = hier.trace_document_connection(
+                            tenant_id,
+                            anchor_doc,
+                            other_doc,
+                            allowed_docs=allowed_doc_ids,
+                            max_depth=max(2, max_hops * 2),
+                            relation_filter=relation_filter,
+                        )
+                        if path:
+                            graph_paths.append(path)
+                            for src_n, _rel_n, dst_n in path:
+                                for node_n in (src_n, dst_n):
+                                    if node_n.startswith(doc_prefix):
+                                        path_docs.add(node_n[len(doc_prefix) :])
+                                    elif node_n.startswith("ev_") and not node_n.startswith(
+                                        "ev_bundle_"
+                                    ):
+                                        sp_n = store.get_span(tenant_id, node_n.removeprefix("ev_"))
+                                        if sp_n is not None and sp_n.doc_id in manifest_by_id:
+                                            path_docs.add(sp_n.doc_id)
+                if not graph_paths and seen_graph_edges:
+                    graph_paths.append(sorted(seen_graph_edges)[:16])
+
+                for did in path_docs or set(trace_targets[:3]):
+                    for sp in store.list_document_spans(tenant_id, did)[:2]:
+                        frontier_spans[sp.span_id] = max(frontier_spans.get(sp.span_id, 0.0), 0.65)
+
+            for sp_id, sc in frontier_spans.items():
+                sp = store.get_span(tenant_id, sp_id)
+                if sp is not None and sp.doc_id in manifest_by_id:
+                    if path_docs and sp.doc_id not in path_docs and len(path_docs) >= 2:
+                        continue
+                    candidates.append(
+                        CandidateSpan(
+                            span_id=sp_id,
+                            tenant_id=tenant_id,
+                            doc_id=sp.doc_id,
+                            ordinal=sp.ordinal,
+                            score=sc,
+                            section_path=sp.section_path,
+                            retrieval_mode=mode.value,
+                            reasons=(f"cross_doc_hop:{mode.value}",),
+                        )
+                    )
+            if path_docs and len(path_docs) >= 2:
+                candidates = [c for c in candidates if c.doc_id in path_docs] or candidates
+            candidates = _prune_candidates(candidates, apply_abstention=True)
+
+        elif mode == NavigatorTaskMode.GLOBAL_ENUMERATION:
+            all_spans = store.list_collection_spans(
+                tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+            )
+            p_size = max(1, int(partition_size))
+            partitions = [all_spans[i : i + p_size] for i in range(0, len(all_spans), p_size)]
+            total_partitions = len(partitions)
+            compiled_rx = re.compile(enum_pattern) if enum_pattern else None
+            enum_terms = focus_terms or [t.lower() for t in query_terms]
+
+            for part in partitions:
+                if _over_budget():
+                    budget_exhausted = True
+                    break
+                part_texts = store.read_spans_text_batch(
+                    tenant_id, [sp.span_id for sp in part], include_overlap=False
+                )
+                for sp in part:
+                    txt = part_texts.get(sp.span_id, "")
+                    section_low = " ".join(sp.section_path).lower()
+                    strict_lines: list[tuple[int, str, int]] = []
+                    relaxed_lines: list[tuple[int, str, int]] = []
+                    for lno, ln in enumerate(txt.splitlines()):
+                        ln_s = ln.strip()
+                        if not ln_s:
+                            continue
+                        if compiled_rx is not None:
+                            if compiled_rx.search(ln_s):
+                                strict_lines.append((lno, ln_s, len(enum_terms) or 1))
+                        elif enum_terms:
+                            hay_low = f"{section_low} {ln_s.lower()}"
+                            hit_cnt = sum(1 for t in enum_terms if _term_in_text(t, hay_low))
+                            if hit_cnt == len(enum_terms):
+                                strict_lines.append((lno, ln_s, hit_cnt))
+                            elif hit_cnt >= max(2, (len(enum_terms) + 1) // 2):
+                                relaxed_lines.append((lno, ln_s, hit_cnt))
+                        else:
+                            strict_lines.append((lno, ln_s, 1))
+                    chosen_lines = strict_lines if strict_lines else relaxed_lines
+                    if chosen_lines:
+                        for lno, ln_s, _hcnt in chosen_lines:
+                            enumerated.append(
+                                {
+                                    "doc_id": sp.doc_id,
+                                    "span_id": sp.span_id,
+                                    "ordinal": sp.ordinal,
+                                    "line_no": lno,
+                                    "line": ln_s,
+                                    "section_path": sp.section_path,
+                                }
+                            )
+                        best_line_hits = max(h for _, _, h in chosen_lines)
+                        candidates.append(
+                            CandidateSpan(
+                                span_id=sp.span_id,
+                                tenant_id=tenant_id,
+                                doc_id=sp.doc_id,
+                                ordinal=sp.ordinal,
+                                score=float(best_line_hits) + 0.1 * len(chosen_lines),
+                                section_path=sp.section_path,
+                                retrieval_mode="global_enumeration",
+                                reasons=(f"collection_enum:{len(chosen_lines)}",),
+                            )
+                        )
+                partitions_scanned += 1
+            if not candidates and focus_terms:
+                abstained = True
+                abstention_reason = "insufficient_evidence: no lines matched enumeration criteria"
+                bundle_confidence = 0.0
+
+        elif mode == NavigatorTaskMode.GLOBAL_AUDIT:
+            analyzer = CollectionConflictAnalyzer()
+            _claims, classified = analyzer.analyze_collection(
+                store,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+                hierarchical_index=hier,
+                claim_store=claim_store,
+                tolerance_policy=tolerance_policy,
+            )
+            all_spans = store.list_collection_spans(
+                tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+            )
+            total_partitions = max(
+                1, (len(all_spans) + max(1, partition_size) - 1) // max(1, partition_size)
+            )
+            partitions_scanned = total_partitions
+            coverage_override = 1.0
+            completeness_override = True
+
+            # Determine if the audit query targets specific document IDs or topic focus terms
+            audit_filter_terms = [
+                ft
+                for ft in focus_terms
+                if ft not in {"policy", "policies", "standard", "standards", "numerical", "values"}
+            ]
+            for cf in classified:
+                classified_records.append(
+                    {
+                        "conflict_id": cf.conflict_id,
+                        "conflict_class": cf.conflict_class.value,
+                        "doc_a": cf.doc_a,
+                        "doc_b": cf.doc_b,
+                        "span_a": cf.span_a,
+                        "span_b": cf.span_b,
+                        "claim_a_text": cf.claim_a_text,
+                        "claim_b_text": cf.claim_b_text,
+                        "canonical_unit": cf.canonical_unit,
+                        "value_a_canonical": list(cf.value_a_canonical),
+                        "value_b_canonical": list(cf.value_b_canonical),
+                        "lineage_explanation": cf.lineage_explanation,
+                        "reasoning_path": [list(e) for e in cf.reasoning_path],
+                        "requires_human_review": cf.requires_human_review,
+                    }
+                )
+                audit_findings.append(
+                    {
+                        "kind": cf.conflict_class.value,
+                        "conflict_id": cf.conflict_id,
+                        "doc_a": cf.doc_a,
+                        "doc_b": cf.doc_b,
+                        "requires_human_review": cf.requires_human_review,
+                        "explanation": cf.lineage_explanation,
+                    }
+                )
+                if cf.reasoning_path:
+                    graph_paths.append(list(cf.reasoning_path))
+                if cf.conflict_class in (
+                    ConflictClassification.GENUINE_CONTRADICTION,
+                    ConflictClassification.STALE_REFERENCE_CONFLICT,
+                    ConflictClassification.INDETERMINATE,
+                ):
+                    contradictions.append(
+                        ContradictionLink(
+                            claim_a_id=f"{cf.doc_a}:{cf.span_a}",
+                            claim_b_id=f"{cf.doc_b}:{cf.span_b}",
+                            span_a_id=cf.span_a,
+                            span_b_id=cf.span_b,
+                            canonical_key=(cf.canonical_unit, cf.conflict_class.value),
+                            reason=cf.lineage_explanation,
+                        )
+                    )
+                cf_hay = f"{cf.doc_a} {cf.doc_b} {cf.claim_a_text} {cf.claim_b_text} {cf.lineage_explanation}".lower()
+                rel_bonus = 0.0
+                if mentioned_set:
+                    if (
+                        len(mentioned_set) >= 2
+                        and cf.doc_a in mentioned_set
+                        and cf.doc_b in mentioned_set
+                    ):
+                        rel_bonus += 2.0
+                    elif cf.doc_a in mentioned_set or cf.doc_b in mentioned_set:
+                        rel_bonus += 1.0
+                if audit_filter_terms:
+                    term_hits = sum(1 for ft in audit_filter_terms if _term_in_text(ft, cf_hay))
+                    rel_bonus += 0.5 * term_hits
+
+                base_cf_score = (2.0 if cf.requires_human_review else 1.2) + rel_bonus
+                for sid, did in ((cf.span_a, cf.doc_a), (cf.span_b, cf.doc_b)):
+                    sp = store.get_span(tenant_id, sid)
+                    if sp is not None:
+                        side_score = base_cf_score
+                        m_side = manifest_by_id.get(did)
+                        if (
+                            cf.conflict_class == ConflictClassification.SCOPED_DIFFERENCE
+                            and m_side is not None
+                            and m_side.approval_status == ApprovalStatus.SUPERSEDED
+                            and did not in mentioned_set
+                        ):
+                            side_score *= 0.5
+                        candidates.append(
+                            CandidateSpan(
+                                span_id=sid,
+                                tenant_id=tenant_id,
+                                doc_id=did,
+                                ordinal=sp.ordinal,
+                                score=side_score,
+                                section_path=sp.section_path,
+                                retrieval_mode="global_audit",
+                                reasons=(f"classified:{cf.conflict_class.value}",),
+                            )
+                        )
+            if candidates:
+                top_cf_score = max(c.score for c in candidates)
+                if top_cf_score > 2.2:
+                    candidates = [c for c in candidates if c.score >= top_cf_score * 0.75]
+                bundle_confidence = 0.95
+            elif h_idx is not None and query.strip():
+                fallback_hits = [
+                    CandidateSpan.from_search_hit(hit, retrieval_mode="hybrid")
+                    for hit in h_idx.query(
+                        tenant_id=tenant_id,
+                        query_text=query,
+                        top_k=top_k,
+                        doc_ids=allowed_doc_ids,
+                    )
+                ]
+                candidates = _prune_candidates(fallback_hits, apply_abstention=True)
+
+        bundle = EvidenceBundleBuilder.build(
+            store,
+            candidates,
+            tenant_id=tenant_id,
+            doc_id=scope_doc_id,
+            query=query,
+            task_mode=mode,
+            max_bundle_tokens=max_bundle_tokens,
+            max_items=max_items,
+            verify_hashes=verify_hashes,
+            contradictions=contradictions,
+            graph_paths=graph_paths,
+            enumerated_records=enumerated,
+            audit_findings=audit_findings,
+            partitions_scanned=partitions_scanned,
+            total_partitions=total_partitions,
+            coverage_score=coverage_override,
+            completeness_satisfied=completeness_override,
+            abstained=abstained,
+            abstention_reason=abstention_reason,
+            confidence=bundle_confidence,
+            extra_provenance={
+                "project_id": project_id,
+                "collection_id": collection_id,
+                "as_of_date": as_of_date,
+                "allowed_doc_ids": allowed_doc_ids,
+                "classified_conflicts": classified_records,
+            },
         )
         return bundle, budget_exhausted
 

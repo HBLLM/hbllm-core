@@ -9,6 +9,8 @@
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub mod quantity_alu;
+
 // ── Graph Algorithms ────────────────────────────────────────────────────────
 
 /// BFS shortest path between two nodes in an adjacency list graph.
@@ -167,11 +169,54 @@ fn entity_similarity(a: &str, b: &str) -> f64 {
     jaccard_similarity(a, b)
 }
 
+/// Normalize `(value, unit)` into canonical SI / binary units.
+#[pyfunction]
+fn normalize_quantity(value: f64, unit: &str) -> Option<(f64, String)> {
+    quantity_alu::normalize_quantity(value, unit)
+}
+
+/// Return true when *unit_a* and *unit_b* share the same canonical physical dimension.
+#[pyfunction]
+fn dimensions_compatible(unit_a: &str, unit_b: &str) -> bool {
+    quantity_alu::dimensions_compatible(unit_a, unit_b)
+}
+
+/// Evaluate whether two normalized quantitative intervals `(op, lo, hi)` are compatible.
+#[pyfunction]
+#[pyo3(signature = (op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol=1e-6, abs_tol=0.0))]
+#[allow(clippy::too_many_arguments)]
+fn intervals_compatible(
+    op_a: &str,
+    lo_a: f64,
+    hi_a: f64,
+    op_b: &str,
+    lo_b: f64,
+    hi_b: f64,
+    rel_tol: f64,
+    abs_tol: f64,
+) -> bool {
+    quantity_alu::intervals_compatible(op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol, abs_tol)
+}
+
 // ── Incremental Multi-Tenant Cross-Span Graph (Phase P1-B) ──────────────────
 
 type EdgeTriple = (String, String, String);
 type EdgeBatchItem = (String, String, String, String, String);
 type SubgraphResult = (Vec<String>, Vec<EdgeTriple>);
+
+fn node_belongs_to_allowed_docs(tenant_id: &str, node_id: &str, allowed: &HashSet<String>) -> bool {
+    let doc_prefix = format!("doc::{tenant_id}::");
+    if let Some(doc_id) = node_id.strip_prefix(&doc_prefix) {
+        return allowed.contains(doc_id);
+    }
+    if let Some(rest) = node_id.strip_prefix("ev_") {
+        if let Some(sep_idx) = rest.find("::s") {
+            let doc_id = &rest[..sep_idx];
+            return allowed.contains(doc_id);
+        }
+    }
+    true
+}
 
 #[derive(Default)]
 struct TenantCrossSpanGraph {
@@ -181,6 +226,8 @@ struct TenantCrossSpanGraph {
     rev_adj: HashMap<String, Vec<(String, String)>>,
     /// Exact edge deduplication: (source, relation, target)
     edge_set: HashSet<EdgeTriple>,
+    /// Owning doc_ids per edge for project/collection authorization filtering
+    edge_docs: HashMap<EdgeTriple, HashSet<String>>,
     /// Compact node metadata JSON / descriptor keyed by node_id
     node_meta: HashMap<String, String>,
     /// Edges associated with each doc_id for O(doc_edges) incremental removal
@@ -201,7 +248,21 @@ impl TenantCrossSpanGraph {
 
     fn add_edge(&mut self, source: &str, relation: &str, target: &str, doc_id: &str) -> bool {
         let key = (source.to_string(), relation.to_string(), target.to_string());
-        if !self.edge_set.insert(key.clone()) {
+        let is_new = self.edge_set.insert(key.clone());
+        if !doc_id.is_empty() {
+            let inserted_doc = self
+                .edge_docs
+                .entry(key.clone())
+                .or_default()
+                .insert(doc_id.to_string());
+            if inserted_doc {
+                self.doc_edges
+                    .entry(doc_id.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        if !is_new {
             return false;
         }
         self.node_meta.entry(source.to_string()).or_default();
@@ -214,13 +275,29 @@ impl TenantCrossSpanGraph {
             .entry(target.to_string())
             .or_default()
             .push((source.to_string(), relation.to_string()));
-        if !doc_id.is_empty() {
-            self.doc_edges
-                .entry(doc_id.to_string())
-                .or_default()
-                .push(key);
-        }
         true
+    }
+
+    fn is_edge_allowed(
+        &self,
+        tenant_id: &str,
+        edge: &EdgeTriple,
+        allowed_docs: Option<&HashSet<String>>,
+    ) -> bool {
+        let Some(allowed) = allowed_docs else {
+            return true;
+        };
+        if allowed.is_empty() {
+            return false;
+        }
+        if !node_belongs_to_allowed_docs(tenant_id, &edge.0, allowed)
+            || !node_belongs_to_allowed_docs(tenant_id, &edge.2, allowed)
+        {
+            return false;
+        }
+        self.edge_docs
+            .get(edge)
+            .is_some_and(|owners| owners.iter().any(|d| allowed.contains(d)))
     }
 
     fn remove_document(&mut self, doc_id: &str) -> usize {
@@ -229,7 +306,18 @@ impl TenantCrossSpanGraph {
         };
         let mut removed = 0usize;
         for edge in edges {
-            if self.edge_set.remove(&edge) {
+            let still_owned = if let Some(owners) = self.edge_docs.get_mut(&edge) {
+                owners.remove(doc_id);
+                if owners.is_empty() {
+                    self.edge_docs.remove(&edge);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if !still_owned && self.edge_set.remove(&edge) {
                 let (ref src, ref rel, ref tgt) = edge;
                 if let Some(vec) = self.adj.get_mut(src) {
                     vec.retain(|(t, r)| !(t == tgt && r == rel));
@@ -251,10 +339,17 @@ impl TenantCrossSpanGraph {
 
     fn neighbors(
         &self,
+        tenant_id: &str,
         node_id: &str,
         relation_filter: Option<&str>,
         direction: &str,
+        allowed_docs: Option<&HashSet<String>>,
     ) -> Vec<EdgeTriple> {
+        if let Some(allowed) = allowed_docs {
+            if allowed.is_empty() || !node_belongs_to_allowed_docs(tenant_id, node_id, allowed) {
+                return Vec::new();
+            }
+        }
         let mut out: Vec<EdgeTriple> = Vec::new();
         let want_out = direction == "out" || direction == "both";
         let want_in = direction == "in" || direction == "both";
@@ -263,7 +358,10 @@ impl TenantCrossSpanGraph {
             if let Some(list) = self.adj.get(node_id) {
                 for (tgt, rel) in list {
                     if relation_filter.is_none_or(|f| f == rel) {
-                        out.push((node_id.to_string(), rel.clone(), tgt.clone()));
+                        let triple = (node_id.to_string(), rel.clone(), tgt.clone());
+                        if self.is_edge_allowed(tenant_id, &triple, allowed_docs) {
+                            out.push(triple);
+                        }
                     }
                 }
             }
@@ -272,7 +370,10 @@ impl TenantCrossSpanGraph {
             if let Some(list) = self.rev_adj.get(node_id) {
                 for (src, rel) in list {
                     if relation_filter.is_none_or(|f| f == rel) {
-                        out.push((src.clone(), rel.clone(), node_id.to_string()));
+                        let triple = (src.clone(), rel.clone(), node_id.to_string());
+                        if self.is_edge_allowed(tenant_id, &triple, allowed_docs) {
+                            out.push(triple);
+                        }
                     }
                 }
             }
@@ -282,16 +383,27 @@ impl TenantCrossSpanGraph {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bfs_shortest_path(
         &self,
+        tenant_id: &str,
         start: &str,
         end: &str,
         max_depth: usize,
         relation_filter: Option<&HashSet<String>>,
         undirected: bool,
+        allowed_docs: Option<&HashSet<String>>,
     ) -> Vec<EdgeTriple> {
         if start == end || max_depth == 0 {
             return Vec::new();
+        }
+        if let Some(allowed) = allowed_docs {
+            if allowed.is_empty()
+                || !node_belongs_to_allowed_docs(tenant_id, start, allowed)
+                || !node_belongs_to_allowed_docs(tenant_id, end, allowed)
+            {
+                return Vec::new();
+            }
         }
         if !self.node_meta.contains_key(start) || !self.node_meta.contains_key(end) {
             return Vec::new();
@@ -314,7 +426,10 @@ impl TenantCrossSpanGraph {
             if let Some(list) = self.adj.get(&cur) {
                 for (tgt, rel) in list {
                     if relation_filter.is_none_or(|f| f.contains(rel)) {
-                        candidates.push((tgt.clone(), (cur.clone(), rel.clone(), tgt.clone())));
+                        let triple = (cur.clone(), rel.clone(), tgt.clone());
+                        if self.is_edge_allowed(tenant_id, &triple, allowed_docs) {
+                            candidates.push((tgt.clone(), triple));
+                        }
                     }
                 }
             }
@@ -322,7 +437,10 @@ impl TenantCrossSpanGraph {
                 if let Some(list) = self.rev_adj.get(&cur) {
                     for (src, rel) in list {
                         if relation_filter.is_none_or(|f| f.contains(rel)) {
-                            candidates.push((src.clone(), (src.clone(), rel.clone(), cur.clone())));
+                            let triple = (src.clone(), rel.clone(), cur.clone());
+                            if self.is_edge_allowed(tenant_id, &triple, allowed_docs) {
+                                candidates.push((src.clone(), triple));
+                            }
                         }
                     }
                 }
@@ -363,16 +481,24 @@ impl TenantCrossSpanGraph {
         path
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_subgraph(
         &self,
+        tenant_id: &str,
         center: &str,
         depth: usize,
         max_nodes: usize,
         relation_filter: Option<&HashSet<String>>,
         undirected: bool,
+        allowed_docs: Option<&HashSet<String>>,
     ) -> SubgraphResult {
         if max_nodes == 0 || !self.node_meta.contains_key(center) {
             return (Vec::new(), Vec::new());
+        }
+        if let Some(allowed) = allowed_docs {
+            if allowed.is_empty() || !node_belongs_to_allowed_docs(tenant_id, center, allowed) {
+                return (Vec::new(), Vec::new());
+            }
         }
         let mut visited: HashSet<String> = HashSet::new();
         let mut seen_edges: HashSet<EdgeTriple> = HashSet::new();
@@ -390,7 +516,10 @@ impl TenantCrossSpanGraph {
             if let Some(list) = self.adj.get(&cur) {
                 for (tgt, rel) in list {
                     if relation_filter.is_none_or(|f| f.contains(rel)) {
-                        step_items.push((tgt.clone(), (cur.clone(), rel.clone(), tgt.clone())));
+                        let triple = (cur.clone(), rel.clone(), tgt.clone());
+                        if self.is_edge_allowed(tenant_id, &triple, allowed_docs) {
+                            step_items.push((tgt.clone(), triple));
+                        }
                     }
                 }
             }
@@ -398,7 +527,10 @@ impl TenantCrossSpanGraph {
                 if let Some(list) = self.rev_adj.get(&cur) {
                     for (src, rel) in list {
                         if relation_filter.is_none_or(|f| f.contains(rel)) {
-                            step_items.push((src.clone(), (src.clone(), rel.clone(), cur.clone())));
+                            let triple = (src.clone(), rel.clone(), cur.clone());
+                            if self.is_edge_allowed(tenant_id, &triple, allowed_docs) {
+                                step_items.push((src.clone(), triple));
+                            }
                         }
                     }
                 }
@@ -493,20 +625,29 @@ impl NativeCrossSpanGraph {
             .and_then(|tg| tg.node_meta.get(node_id).cloned())
     }
 
-    #[pyo3(signature = (tenant_id, node_id, relation_filter=None, direction="both"))]
+    #[pyo3(signature = (tenant_id, node_id, relation_filter=None, direction="both", allowed_docs=None))]
     pub fn neighbors(
         &self,
         tenant_id: &str,
         node_id: &str,
         relation_filter: Option<&str>,
         direction: &str,
+        allowed_docs: Option<Vec<String>>,
     ) -> Vec<EdgeTriple> {
+        let allowed_set = allowed_docs.map(|v| v.into_iter().collect::<HashSet<String>>());
         self.tenants.get(tenant_id).map_or_else(Vec::new, |tg| {
-            tg.neighbors(node_id, relation_filter, direction)
+            tg.neighbors(
+                tenant_id,
+                node_id,
+                relation_filter,
+                direction,
+                allowed_set.as_ref(),
+            )
         })
     }
 
-    #[pyo3(signature = (tenant_id, start, end, max_depth=6, relation_filter=None, undirected=true))]
+    #[pyo3(signature = (tenant_id, start, end, max_depth=6, relation_filter=None, undirected=true, allowed_docs=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn bfs_shortest_path(
         &self,
         tenant_id: &str,
@@ -515,15 +656,26 @@ impl NativeCrossSpanGraph {
         max_depth: usize,
         relation_filter: Option<Vec<String>>,
         undirected: bool,
+        allowed_docs: Option<Vec<String>>,
     ) -> Vec<EdgeTriple> {
         let Some(tg) = self.tenants.get(tenant_id) else {
             return Vec::new();
         };
         let filter_set = relation_filter.map(|v| v.into_iter().collect::<HashSet<String>>());
-        tg.bfs_shortest_path(start, end, max_depth, filter_set.as_ref(), undirected)
+        let allowed_set = allowed_docs.map(|v| v.into_iter().collect::<HashSet<String>>());
+        tg.bfs_shortest_path(
+            tenant_id,
+            start,
+            end,
+            max_depth,
+            filter_set.as_ref(),
+            undirected,
+            allowed_set.as_ref(),
+        )
     }
 
-    #[pyo3(signature = (tenant_id, center, depth=2, max_nodes=256, relation_filter=None, undirected=true))]
+    #[pyo3(signature = (tenant_id, center, depth=2, max_nodes=256, relation_filter=None, undirected=true, allowed_docs=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn extract_subgraph(
         &self,
         tenant_id: &str,
@@ -532,12 +684,22 @@ impl NativeCrossSpanGraph {
         max_nodes: usize,
         relation_filter: Option<Vec<String>>,
         undirected: bool,
+        allowed_docs: Option<Vec<String>>,
     ) -> SubgraphResult {
         let Some(tg) = self.tenants.get(tenant_id) else {
             return (Vec::new(), Vec::new());
         };
         let filter_set = relation_filter.map(|v| v.into_iter().collect::<HashSet<String>>());
-        tg.extract_subgraph(center, depth, max_nodes, filter_set.as_ref(), undirected)
+        let allowed_set = allowed_docs.map(|v| v.into_iter().collect::<HashSet<String>>());
+        tg.extract_subgraph(
+            tenant_id,
+            center,
+            depth,
+            max_nodes,
+            filter_set.as_ref(),
+            undirected,
+            allowed_set.as_ref(),
+        )
     }
 
     pub fn stats(&self, tenant_id: &str) -> (usize, usize) {
@@ -553,6 +715,9 @@ fn hbllm_knowledge_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(subgraph, m)?)?;
     m.add_function(wrap_pyfunction!(disambiguate_entities, m)?)?;
     m.add_function(wrap_pyfunction!(entity_similarity, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize_quantity, m)?)?;
+    m.add_function(wrap_pyfunction!(dimensions_compatible, m)?)?;
+    m.add_function(wrap_pyfunction!(intervals_compatible, m)?)?;
     m.add_class::<NativeCrossSpanGraph>()?;
     Ok(())
 }
@@ -681,7 +846,7 @@ mod tests {
         assert_eq!(g.stats("t2").1, 1);
 
         // Undirected 2-hop connection from late usage back to early definition
-        let path = g.bfs_shortest_path("t1", "span_late", "span_early", 4, None, true);
+        let path = g.bfs_shortest_path("t1", "span_late", "span_early", 4, None, true, None);
         assert_eq!(path.len(), 2);
         assert_eq!(
             path[0],
@@ -700,16 +865,39 @@ mod tests {
             )
         );
 
-        // Subgraph extraction
-        let (nodes, edges) = g.extract_subgraph("t1", "sym:QuotaGuard", 1, 10, None, true);
+        // Subgraph extraction & project/collection allowed_docs isolation
+        let (nodes, edges) = g.extract_subgraph("t1", "sym:QuotaGuard", 1, 10, None, true, None);
         assert_eq!(nodes.len(), 3);
         assert_eq!(edges.len(), 2);
 
+        // Cross-doc supersession + allowed_docs fail-closed isolation
+        g.link_edge(
+            "t1",
+            "doc::t1::doc_2",
+            "supersedes",
+            "doc::t1::doc_1",
+            "doc_2",
+        );
+        assert!(g
+            .bfs_shortest_path(
+                "t1",
+                "span_late",
+                "span_early",
+                4,
+                None,
+                true,
+                Some(vec!["doc_1".into()])
+            )
+            .is_empty());
+        assert!(g
+            .neighbors("t1", "doc::t1::doc_2", None, "both", Some(vec![]))
+            .is_empty());
+
         // Document removal only deletes doc_2 edges
-        assert_eq!(g.remove_document("t1", "doc_2"), 1);
+        assert_eq!(g.remove_document("t1", "doc_2"), 2);
         assert_eq!(g.stats("t1").1, 1);
         assert!(g
-            .bfs_shortest_path("t1", "span_late", "span_early", 4, None, true)
+            .bfs_shortest_path("t1", "span_late", "span_early", 4, None, true, None)
             .is_empty());
     }
 }

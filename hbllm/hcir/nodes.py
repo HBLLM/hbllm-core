@@ -199,6 +199,8 @@ class HCIREdgeType(StrEnum):
     PART_OF = "part_of"
     DEFINES = "defines"  # Span/Section/Symbol defines entity or symbol
     REFERENCES = "references"  # Span/Section/Symbol references entity or symbol
+    SUPERSEDES = "supersedes"  # Document/revision completely supersedes predecessor
+    AMENDS = "amends"  # Document/revision selectively amends clauses of predecessor
 
     # Epistemic relations — scientific reasoning edges
     FALSIFIES = "falsifies"  # Evidence that disproves a hypothesis

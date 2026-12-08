@@ -257,9 +257,15 @@ impl TenantIndex {
         top_k: usize,
         query_vec: Option<&[f64]>,
         doc_filter: Option<&str>,
+        doc_ids: Option<&HashSet<&str>>,
     ) -> Vec<HitTuple> {
         if self.active_count == 0 || top_k == 0 {
             return Vec::new();
+        }
+        if let Some(allowed) = doc_ids {
+            if allowed.is_empty() {
+                return Vec::new();
+            }
         }
         let q_trim = query_text.trim();
         let q_tokens = tokenize_lower(q_trim);
@@ -331,6 +337,11 @@ impl TenantIndex {
             }
             if let Some(df) = doc_filter {
                 if rec.doc_id != df {
+                    continue;
+                }
+            }
+            if let Some(allowed) = doc_ids {
+                if !allowed.contains(rec.doc_id.as_str()) {
                     continue;
                 }
             }
@@ -596,7 +607,7 @@ impl NativeHybridSpanIndex {
         self.tenants.get(tenant_id).map_or(0, |t| t.active_count)
     }
 
-    #[pyo3(signature = (tenant_id, query_text, top_k=10, query_vec=None, doc_filter=None))]
+    #[pyo3(signature = (tenant_id, query_text, top_k=10, query_vec=None, doc_filter=None, doc_ids=None))]
     fn query(
         &self,
         tenant_id: &str,
@@ -604,11 +615,21 @@ impl NativeHybridSpanIndex {
         top_k: usize,
         query_vec: Option<Vec<f64>>,
         doc_filter: Option<&str>,
+        doc_ids: Option<Vec<String>>,
     ) -> Vec<HitTuple> {
         let Some(t) = self.tenants.get(tenant_id) else {
             return Vec::new();
         };
-        t.query(query_text, top_k, query_vec.as_deref(), doc_filter)
+        let allowed_set: Option<HashSet<&str>> = doc_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(|s| s.as_str()).collect());
+        t.query(
+            query_text,
+            top_k,
+            query_vec.as_deref(),
+            doc_filter,
+            allowed_set.as_ref(),
+        )
     }
 
     /// Persist all active tenant spans into an atomic compressed `.hbhs` snapshot file.
@@ -712,12 +733,39 @@ mod tests {
             None,
         );
 
-        let hits_t1 = idx.query("t1", "calculate_tax_rate", 5, None, None);
+        let hits_t1 = idx.query("t1", "calculate_tax_rate", 5, None, None, None);
         assert_eq!(hits_t1.len(), 1);
         assert_eq!(hits_t1[0].0, "s0");
         assert!(hits_t1[0].4 >= 2.0);
         assert!(hits_t1[0].9 == Some(3));
         assert_eq!(idx.get_section_path("t1", "s0"), vec!["tax".to_string()]);
+
+        // Multi-doc filter & fail-closed empty filter
+        assert_eq!(
+            idx.query(
+                "t1",
+                "calculate_tax_rate",
+                5,
+                None,
+                None,
+                Some(vec!["d1".into()])
+            )
+            .len(),
+            1
+        );
+        assert!(idx
+            .query("t1", "calculate_tax_rate", 5, None, None, Some(vec![]))
+            .is_empty());
+        assert!(idx
+            .query(
+                "t1",
+                "calculate_tax_rate",
+                5,
+                None,
+                None,
+                Some(vec!["d99".into()])
+            )
+            .is_empty());
 
         // Snapshot binary roundtrip via R0 pure-Rust persistence
         let snap_path =
@@ -747,7 +795,7 @@ mod tests {
         );
         assert_eq!(idx.span_count("t1"), 1);
         assert!(idx
-            .query("t1", "calculate_tax_rate", 5, None, None)
+            .query("t1", "calculate_tax_rate", 5, None, None, None)
             .is_empty());
         assert_eq!(idx.remove_document("t1", "d1"), 1);
         assert_eq!(idx.span_count("t1"), 0);

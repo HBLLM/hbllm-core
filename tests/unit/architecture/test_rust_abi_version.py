@@ -110,6 +110,8 @@ def test_native_semantic_search_abi_and_ffi_bounds() -> None:
         assert hasattr(idx, method_name), f"Missing NativeHybridSpanIndex method: {method_name}"
     idx.upsert_span("t1", "s1", "d1", 0, "hello rust world", ["hello_rust"], [1.0, 0.0])
     assert idx.span_count("t1") == 1
+    assert len(idx.query("t1", "hello", 5, None, None, ["d1"])) == 1
+    assert idx.query("t1", "hello", 5, None, None, []) == []
     assert idx.remove_span("t1", "s1") is True
     assert idx.span_count("t1") == 0
 
@@ -198,7 +200,14 @@ def test_all_other_native_crates_abi() -> None:
             "anti_unify_surface_pairs",
         ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
-        hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
+        hbllm_knowledge_graph: (
+            "NativeCrossSpanGraph",
+            "shortest_path",
+            "entity_similarity",
+            "normalize_quantity",
+            "dimensions_compatible",
+            "intervals_compatible",
+        ),
         hbllm_perception_rs: (
             "VisionEngine",
             "ChangeDetector",
