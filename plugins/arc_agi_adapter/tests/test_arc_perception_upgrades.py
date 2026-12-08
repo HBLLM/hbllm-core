@@ -123,3 +123,32 @@ def test_dynamic_border_hud_detection_lifts_resource_strip() -> None:
     assert "top" in adapter._active_hud_strips.get("hud_ctx", set())
     assert "resource_strip" in obs2.facts
     assert obs2.metadata.get("actuation_rejected") is True
+
+
+def test_large_tiled_panel_emits_compact_slot_state_vars() -> None:
+    """Large lined >64px interactive boards map cleanly to <=64 compact logical slot vars."""
+    adapter = ARCPerceptionAdapter()
+    g = np.zeros((48, 48), dtype=int)
+    # Small 3x3 reference panel at top-left (r=4..6, c=4..6)
+    g[4:7, 4:7] = 2
+    g[4, 4] = 3
+
+    # Large lined 3x3 board at (r=18..37, c=18..37): three 6x6 cells separated by 1px line (color=5)
+    # Rows: 18..23, line 24, 25..30, line 31, 32..37
+    g[18:38, 18:38] = 2
+    g[24, 18:38] = 5
+    g[31, 18:38] = 5
+    g[18:38, 24] = 5
+    g[18:38, 31] = 5
+    # Mismatch in top-left cell vs ref? Ref is 3 at (0,0) and 2 elsewhere; board has 4 at (2,2)
+    g[18:24, 18:24] = 3
+    g[32:38, 32:38] = 4
+
+    obs = adapter.lift_to_symbolic_observation(g, [6], context_id="lined_ctx")
+    sv = obs.facts.get("state_vars")
+    tv = obs.metadata.get("target_state_vars")
+    assert isinstance(sv, dict) and len(sv) == 9
+    assert isinstance(tv, dict) and len(tv) == 9
+    assert sv["v_0_0"] == 3 and sv["v_2_2"] == 4 and tv["v_2_2"] == 2
+    b_attrs = obs.metadata.get("binding_attributes", {})
+    assert any("var_anchor" in v for v in b_attrs.values())

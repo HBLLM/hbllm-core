@@ -48,6 +48,7 @@ class AbstractTransformPlanner:
         self._search_cache: dict[
             tuple[Any, ...], list[tuple[str | int, dict[str, Any] | None, str]] | None
         ] = {}
+        self._last_anchor_by_action: dict[tuple[str | int, str], tuple[str | None, str | None]] = {}
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Clear transient episode anchors while optionally preserving operator stats."""
@@ -65,6 +66,7 @@ class AbstractTransformPlanner:
             self.var_transitions.clear()
             self.var_model_accuracy.clear()
             self._observed_var_palette.clear()
+            self._last_anchor_by_action.clear()
             self._model_version += 1
 
     def _record_sig_dist(self, sig: bytes, dist: float) -> None:
@@ -250,7 +252,12 @@ class AbstractTransformPlanner:
         changed_keys = [
             k for k in prev_vars if k in curr_vars and int(prev_vars[k]) != int(curr_vars[k])
         ]
-        if 1 <= len(changed_keys) <= 24:
+        if control_group or var_anchor:
+            self._last_anchor_by_action[act_key] = (control_group, var_anchor)
+        elif act_key in self._last_anchor_by_action:
+            control_group, var_anchor = self._last_anchor_by_action[act_key]
+
+        if 1 <= len(changed_keys) <= 32:
             if (
                 act_key not in self.var_transitions
                 and len(self.var_transitions) >= _MAX_MODELED_ACTIONS

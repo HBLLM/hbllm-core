@@ -121,10 +121,13 @@ class RelationalOperatorInducer:
             return None
         grp_key = (action_id, str(control_group))
         samples = self._sample_counts.get(grp_key, 0)
-        if samples < 2:
-            return None
+        sc = self._stencil_counts.get(grp_key, {})
         anchor_idx = parse_var_index(var_anchor)
         if anchor_idx is None:
+            return None
+        zero_off = tuple(0 for _ in anchor_idx)
+        is_pure_local_self_toggle = len(sc) == 1 and zero_off in sc
+        if samples < (1 if is_pure_local_self_toggle else 2):
             return None
 
         dims = len(anchor_idx)
@@ -134,7 +137,6 @@ class RelationalOperatorInducer:
             if idx is not None and len(idx) == dims:
                 index_to_key[idx] = k
 
-        sc = self._stencil_counts.get(grp_key, {})
         vc = self._value_cycle.get(grp_key, {})
         gvm = self._global_value_map.get(grp_key, {})
         g_flat: dict[int, int] = {ov: cnts.most_common(1)[0][0] for ov, cnts in gvm.items() if cnts}

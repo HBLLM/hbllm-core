@@ -424,6 +424,9 @@ class UniversalSpatialPlanMixin:
         for pre_f in self._causal_affordance.get_precondition_target_features(non_motion_avail):
             if pre_f not in hard_fatal:
                 causal_boosts[pre_f] = max(causal_boosts.get(pre_f, 0.0), 3.0)
+        for dep_f in self._causal_affordance.get_dependency_target_features(observation.facts):
+            if dep_f not in hard_fatal:
+                causal_boosts[dep_f] = max(causal_boosts.get(dep_f, 0.0), 4.0)
         cut_set_cells: set[tuple[int, int]] | None = None
         if sep_count > 0 and H * W <= 4096:
             unreachable_goals: list[tuple[int, int]] = []

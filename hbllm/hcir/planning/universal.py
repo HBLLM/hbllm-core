@@ -720,7 +720,11 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             action_id=action_id,
             param_key=pkey,
             curr_facts=curr_facts,
+            actuation_rejected=bool(
+                isinstance(curr_metadata, Mapping) and curr_metadata.get("actuation_rejected")
+            ),
             prev_metadata=prev_metadata,
+            curr_metadata=curr_metadata,
         )
         deltas, changed_count = compute_fact_diff(prev_facts, curr_facts)
         if (
@@ -853,7 +857,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             )
         if is_success and not goals and not self.goals:
             self._causal_affordance.observe_terminal_success(
-                prev_facts=prev_facts, curr_facts=curr_facts
+                prev_facts=prev_facts,
+                curr_facts=curr_facts,
+                prev_metadata=prev_metadata,
+                curr_metadata=curr_metadata,
             )
         p_sv = prev_facts.get("state_vars")
         c_sv = curr_facts.get("state_vars")
@@ -2388,7 +2395,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         eff_goals = observation.goals
         eff_gdist = observation.goal_distance
         if not eff_goals:
-            ind_goal, ind_dist = self._causal_affordance.synthesize_induced_goal(observation.facts)
+            ind_goal, ind_dist = self._causal_affordance.synthesize_induced_goal(
+                observation.facts, curr_metadata=observation.metadata
+            )
             if ind_goal is not None and ind_dist is not None:
                 eff_goals = (ind_goal,)
                 eff_gdist = ind_dist

@@ -536,3 +536,152 @@ def test_rust_python_counterfactual_search_parity_and_cache() -> None:
     assert res_rs == res_py
     assert res_rs is not None and [s[1] for s in res_rs] == [p0, p1]
     assert len(tp._search_cache) >= 2
+
+
+def test_counterfactual_exogenous_rejects_active_progress_counts() -> None:
+    """Monotonic controllable counters changing alongside other state vars are NOT exogenous."""
+    planner = UniversalSymbolicPlanner()
+    ca = planner._causal_affordance
+    # Clicking 3 distinct controls decrements count_a while changing target_delta -> NOT exogenous
+    for i in range(4):
+        ca.observe_fact_drift(
+            prev_facts={"count_a": 10 - i, "delta_val": 10 - i},
+            action_id="interact",
+            param_key=f"p{i}",
+            curr_facts={"count_a": 9 - i, "delta_val": 9 - i},
+        )
+    assert not ca.is_exogenous_key("count_a")
+    assert not ca.is_exogenous_key("delta_val")
+
+    # By contrast, a key ticking when actuation_rejected=True is exogenous after >= 2 distinct ops
+    for j in range(2):
+        ca.observe_fact_drift(
+            prev_facts={"timer_bar": 8 - j, "panel_a": 1},
+            action_id="interact",
+            param_key=f"q{j}",
+            curr_facts={"timer_bar": 7 - j, "panel_a": 1},
+            actuation_rejected=(j == 1),
+        )
+    assert ca.is_exogenous_key("timer_bar")
+
+
+def test_factored_global_dynamics_handles_static_clutter_and_inplace_flip() -> None:
+    """Factored set dynamics ignores static features and learns in-place mode flips."""
+    planner = UniversalSymbolicPlanner()
+    gd = planner._global_dynamics
+
+    def _pg(active_pos: tuple[int, int], mode_feat: int) -> dict[str, object]:
+        # Static clutter feat=9 never moves; feat=2 moves; feat=mode_feat flips in place at (0,0)
+        return {
+            "shape": (8, 8),
+            "ego": None,
+            "barriers": [],
+            "entities": [
+                {"feat": 9, "pos": (7, 7)},
+                {"feat": 9, "pos": (7, 6)},
+                {"feat": 2, "pos": active_pos},
+                {"feat": mode_feat, "pos": (0, 0)},
+            ],
+        }
+
+    # Action 'up' moves feat=2 by (-1, 0) while feat=9 stays stationary
+    gd.observe_transition(_pg((4, 4), 5), "up", _pg((3, 4), 5))
+    gd.observe_transition(_pg((3, 4), 5), "up", _pg((2, 4), 5))
+    # Action 'flip' flips entity at (0, 0) between feat=5 and feat=6 in place
+    gd.observe_transition(_pg((2, 4), 5), "flip", _pg((2, 4), 6))
+
+    pred_up = gd.predict_next_entities(
+        ((0, 0, 5), (2, 2, 4), (9, 7, 6), (9, 7, 7)),
+        "up",
+        set(),
+        (8, 8),
+    )
+    assert pred_up == ((0, 0, 5), (2, 1, 4), (9, 7, 6), (9, 7, 7))
+    plan = gd.plan_non_ego_action(
+        pg=_pg((2, 4), 6),
+        avail_ids=("up", "flip"),
+        is_blocked_fn=lambda _: False,
+        goal_target_positions=[(1, 4)],
+    )
+    assert plan is not None
+    assert plan[0][0] == "up"
+
+
+def test_single_probe_local_toggle_lifting_and_partial_var_overlap() -> None:
+    """One pure local self-toggle lifts across unseen anchors in the same control_group."""
+    tp = AbstractTransformPlanner()
+    v0 = {"v_0_0": 1, "v_0_1": 1, "v_1_0": 2, "v_1_1": 1}
+    v1 = {"v_0_0": 2, "v_0_1": 1, "v_1_0": 2, "v_1_1": 1}
+    p_a = {"slot": 0}
+    p_b = {"slot": 1}
+    tp.observe_var_transition(
+        v0,
+        "tap",
+        canonical_param_key(p_a),
+        v1,
+        control_group="panel_main",
+        var_anchor="v_0_0",
+    )
+    target = {"v_0_0": 2, "v_0_1": 2, "v_1_0": 2, "v_1_1": 1}
+    b_attrs = {
+        canonical_param_key(p_a): {"control_group": "panel_main", "var_anchor": "v_0_0"},
+        canonical_param_key(p_b): {"control_group": "panel_main", "var_anchor": "v_0_1"},
+    }
+    plan = tp.plan_counterfactual_var_descent(
+        curr_vars=v1,
+        target_vars=target,
+        available_candidates=[("tap", p_a), ("tap", p_b)],
+        param_key_fn=canonical_param_key,
+        start_sig=b"local1",
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+        binding_attributes=b_attrs,
+    )
+    assert plan is not None
+    assert len(plan) == 1
+    assert plan[0][1] == p_b
+
+
+def test_relational_terminal_goal_and_state_transform_dependency() -> None:
+    """Winning via mode transform + entity alignment induces relational GoalSpec & dependency."""
+    planner = UniversalSymbolicPlanner()
+    ca = planner._causal_affordance
+    # Step 1: agent touches modifier feat=7 -> avatar_patch_sig mutates
+    ca.observe_fact_drift(
+        prev_facts={"avatar_patch_sig": "mode_a", "nbr_r": 7},
+        action_id="move",
+        param_key="",
+        curr_facts={"avatar_patch_sig": "mode_b", "nbr_r": 7},
+    )
+    # Step 2: winning transition brings feat=4 and feat=5 into pair alignment without count->0
+    p_meta = {
+        "perceptual_graph": {
+            "ego": (2, 2),
+            "entities": [{"feat": 4, "pos": (2, 6)}, {"feat": 5, "pos": (6, 2)}],
+        }
+    }
+    c_meta = {
+        "perceptual_graph": {
+            "ego": (2, 3),
+            "entities": [{"feat": 4, "pos": (2, 4)}, {"feat": 5, "pos": (2, 5)}],
+        }
+    }
+    planner.record_transition(
+        prev_facts={"avatar_patch_sig": "mode_b"},
+        action_id="move",
+        params=None,
+        curr_facts={"avatar_patch_sig": "mode_b"},
+        prev_metadata=p_meta,
+        curr_metadata=c_meta,
+        is_success=True,
+    )
+    assert ca.requires_state_transform is True
+    assert 7 in ca.state_modifier_features
+    assert any(r[0] == "pair_align" for r in ca.induced_win_relations)
+
+    # New episode: before transforming mode, modifier feature 7 is returned as dependency target
+    planner.reset_episode(retain_knowledge=True, is_same_context=True)
+    assert 7 in ca.get_dependency_target_features({"avatar_patch_sig": "mode_a"})
+    ind_g, ind_d = ca.synthesize_induced_goal({"avatar_patch_sig": "mode_a"}, curr_metadata=p_meta)
+    assert ind_g is not None and ind_g.goal_id == "induced_relational_goal"
+    assert ind_d is not None and ind_d > 0.0

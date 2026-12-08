@@ -471,6 +471,112 @@ def _lookup_region_stat(
     return best_val
 
 
+def _sample_logical_panel_vars(
+    mut_raw: np.ndarray,
+    ref_raw: np.ndarray,
+    mut_aligned: np.ndarray,
+    ref_aligned: np.ndarray,
+    mut_box: tuple[int, int, int, int],
+    scale_mut: int,
+    bg: int,
+    mut_centers: list[list[tuple[int, int]]] | None = None,
+) -> tuple[dict[str, int] | None, dict[str, int] | None, list[tuple[int, int, str]]]:
+    """Extract <=64 compact discrete slot variables & global ``(gx, gy, var_key)`` anchors."""
+    mh, mw = mut_raw.shape
+    rh, rw = ref_raw.shape
+    mr0, mc0, _, _ = mut_box
+    slots: list[tuple[int, int, str]] = []
+    sv: dict[str, int] = {}
+    tv: dict[str, int] = {}
+
+    if mut_aligned.shape[0] * mut_aligned.shape[1] <= 64 and mut_aligned.size > 0:
+        for r_i in range(mut_aligned.shape[0]):
+            for c_i in range(mut_aligned.shape[1]):
+                k = f"v_{r_i}_{c_i}"
+                sv[k] = int(mut_aligned[r_i, c_i])
+                tv[k] = int(ref_aligned[r_i, c_i])
+                if mut_centers is not None:
+                    lr, lc = mut_centers[r_i][c_i]
+                    gx, gy = mc0 + lc, mr0 + lr
+                else:
+                    gx = mc0 + c_i * scale_mut + scale_mut // 2
+                    gy = mr0 + r_i * scale_mut + scale_mut // 2
+                slots.append((int(gx), int(gy), k))
+        return sv, tv, slots
+
+    row_seps = [
+        i for i in range(mh) if int(np.unique(mut_raw[i, :]).size) == 1 and int(mut_raw[i, 0]) != bg
+    ]
+    col_seps = [
+        j for j in range(mw) if int(np.unique(mut_raw[:, j]).size) == 1 and int(mut_raw[0, j]) != bg
+    ]
+    rb = [-1, *row_seps, mh]
+    cb = [-1, *col_seps, mw]
+    r_spans = [(rb[i] + 1, rb[i + 1] - 1) for i in range(len(rb) - 1) if rb[i + 1] - rb[i] >= 3]
+    c_spans = [(cb[j] + 1, cb[j + 1] - 1) for j in range(len(cb) - 1) if cb[j + 1] - cb[j] >= 3]
+    if 2 <= len(r_spans) <= 8 and 2 <= len(c_spans) <= 8:
+        nr, nc = len(r_spans), len(c_spans)
+        for ri, (rs0, rs1) in enumerate(r_spans):
+            mr_local = (rs0 + rs1) // 2
+            rr_local = min(rh - 1, max(0, int(((ri + 0.5) * rh) / nr)))
+            for ci, (cs0, cs1) in enumerate(c_spans):
+                mc_local = (cs0 + cs1) // 2
+                rc_local = min(rw - 1, max(0, int(((ci + 0.5) * rw) / nc)))
+                k = f"v_{ri}_{ci}"
+                sv[k] = int(mut_raw[mr_local, mc_local])
+                tv[k] = int(ref_raw[rr_local, rc_local])
+                slots.append((int(mc0 + mc_local), int(mr0 + mr_local), k))
+        return sv, tv, slots
+
+    for p in (8, 6, 5, 4, 3, 2):
+        if 2 * p <= mh and 2 * p <= mw and (mh // p) <= 8 and (mw // p) <= 8:
+            nr, nc = mh // p, mw // p
+            for ri in range(nr):
+                mr_local = min(mh - 1, ri * p + p // 2)
+                rr_local = min(rh - 1, max(0, int(((ri + 0.5) * rh) / nr)))
+                for ci in range(nc):
+                    mc_local = min(mw - 1, ci * p + p // 2)
+                    rc_local = min(rw - 1, max(0, int(((ci + 0.5) * rw) / nc)))
+                    k = f"v_{ri}_{ci}"
+                    sv[k] = int(mut_raw[mr_local, mc_local])
+                    tv[k] = int(ref_raw[rr_local, rc_local])
+                    slots.append((int(mc0 + mc_local), int(mr0 + mr_local), k))
+            return sv, tv, slots
+
+    return None, None, []
+
+
+def _extract_lined_cell_grid(
+    patch: np.ndarray, bg: int
+) -> tuple[np.ndarray, list[list[tuple[int, int]]]] | None:
+    """If *patch* has internal separator lines forming a regular tile grid, return sampled grid."""
+    mh, mw = patch.shape
+    row_seps = [
+        i for i in range(mh) if int(np.unique(patch[i, :]).size) == 1 and int(patch[i, 0]) != bg
+    ]
+    col_seps = [
+        j for j in range(mw) if int(np.unique(patch[:, j]).size) == 1 and int(patch[0, j]) != bg
+    ]
+    rb = [-1, *row_seps, mh]
+    cb = [-1, *col_seps, mw]
+    r_spans = [(rb[i] + 1, rb[i + 1] - 1) for i in range(len(rb) - 1) if rb[i + 1] - rb[i] >= 3]
+    c_spans = [(cb[j] + 1, cb[j + 1] - 1) for j in range(len(cb) - 1) if cb[j + 1] - cb[j] >= 3]
+    if not (2 <= len(r_spans) <= 8 and 2 <= len(c_spans) <= 8):
+        return None
+    nr, nc = len(r_spans), len(c_spans)
+    grid_out = np.zeros((nr, nc), dtype=patch.dtype)
+    centers: list[list[tuple[int, int]]] = []
+    for ri, (rs0, rs1) in enumerate(r_spans):
+        mr = (rs0 + rs1) // 2
+        row_c: list[tuple[int, int]] = []
+        for ci, (cs0, cs1) in enumerate(c_spans):
+            mc = (cs0 + cs1) // 2
+            grid_out[ri, ci] = patch[mr, mc]
+            row_c.append((mr, mc))
+        centers.append(row_c)
+    return grid_out, centers
+
+
 def _infer_panel_alignment_goal(
     arr: np.ndarray,
     regions: Sequence[tuple[int, int, int, int, int]],
@@ -485,10 +591,11 @@ def _infer_panel_alignment_goal(
     tuple[int, int, int, int] | None,
     dict[str, int] | None,
     dict[str, int] | None,
+    list[tuple[int, int, str]],
 ]:
     """Compare equal-shape or integer-scaled composite panels and resolve mutability polarity."""
     if arr.ndim != 2 or arr.size == 0:
-        return None, {}, None, None, None, None
+        return None, {}, None, None, None, None, []
     cands: list[tuple[int, int, int, int]] = []
     seen_boxes: set[tuple[int, int, int, int]] = set()
     for r0, c0, r1, c1, _ in regions[:12]:
@@ -499,7 +606,16 @@ def _infer_panel_alignment_goal(
     for o in objs:
         b = o.bounding_box
         hb, wb = b[2] - b[0] + 1, b[3] - b[1] + 1
-        if hb >= 4 and wb >= 4 and (hb * wb) < (arr.size // 2) and b not in seen_boxes:
+        inside_existing = any(
+            rb[0] <= b[0] and b[2] <= rb[2] and rb[1] <= b[1] and b[3] <= rb[3] for rb in cands
+        )
+        if (
+            not inside_existing
+            and hb >= 4
+            and wb >= 4
+            and (hb * wb) < (arr.size // 2)
+            and b not in seen_boxes
+        ):
             seen_boxes.add(b)
             cands.append(b)
             if len(cands) >= 14:
@@ -512,6 +628,7 @@ def _infer_panel_alignment_goal(
     best_readonly: tuple[int, int, int, int] | None = None
     best_state_vars: dict[str, int] | None = None
     best_target_vars: dict[str, int] | None = None
+    best_slots: list[tuple[int, int, str]] = []
     inert_map = region_inert_counts or {}
 
     for ia in range(len(cands)):
@@ -530,9 +647,13 @@ def _infer_panel_alignment_goal(
             pal_b = {int(v) for v in np.unique(pb_raw) if int(v) != bg}
             if not pal_b:
                 continue
+            if len(pal_a) < 2 and len(pal_b) < 2:
+                continue
 
             scale_a = 1
             scale_b = 1
+            centers_a: list[list[tuple[int, int]]] | None = None
+            centers_b: list[list[tuple[int, int]]] | None = None
             if (ha, wa) == (hb, wb):
                 pa, pb = pa_raw, pb_raw
             elif (
@@ -556,7 +677,42 @@ def _infer_panel_alignment_goal(
                 scale_a = ha // hb
                 pa, pb = _downsample_block_mode(pa_raw, scale_a), pb_raw
             else:
-                continue
+                matched_lined = False
+                lg_a = _extract_lined_cell_grid(pa_raw, bg)
+                if lg_a is not None:
+                    ga, ca = lg_a
+                    nr, nc = ga.shape
+                    if (
+                        hb % nr == 0
+                        and wb % nc == 0
+                        and (hb // nr) == (wb // nc)
+                        and (hb // nr) in (1, 2, 3, 4)
+                    ):
+                        sb = hb // nr
+                        pa = ga
+                        pb = _downsample_block_mode(pb_raw, sb) if sb > 1 else pb_raw
+                        scale_b = sb
+                        centers_a = ca
+                        matched_lined = True
+                if not matched_lined:
+                    lg_b = _extract_lined_cell_grid(pb_raw, bg)
+                    if lg_b is not None:
+                        gb, cb = lg_b
+                        nr, nc = gb.shape
+                        if (
+                            ha % nr == 0
+                            and wa % nc == 0
+                            and (ha // nr) == (wa // nc)
+                            and (ha // nr) in (1, 2, 3, 4)
+                        ):
+                            sa = ha // nr
+                            pa = _downsample_block_mode(pa_raw, sa) if sa > 1 else pa_raw
+                            pb = gb
+                            scale_a = sa
+                            centers_b = cb
+                            matched_lined = True
+                if not matched_lined:
+                    continue
 
             fg_a = pa != bg
             fg_b = pb != bg
@@ -592,31 +748,50 @@ def _infer_panel_alignment_goal(
                 m_pts: dict[tuple[int, int], tuple[int, int, int, int]] = {}
                 if mutable_box != bb:
                     for dr, dc in d_pts.tolist()[:32]:
-                        gx = ba[1] + int(dc) * scale_a + scale_a // 2
-                        gy = ba[0] + int(dr) * scale_a + scale_a // 2
+                        if centers_a is not None:
+                            lr, lc = centers_a[int(dr)][int(dc)]
+                            gx, gy = ba[1] + lc, ba[0] + lr
+                        else:
+                            gx = ba[1] + int(dc) * scale_a + scale_a // 2
+                            gy = ba[0] + int(dr) * scale_a + scale_a // 2
                         m_pts[(gx, gy)] = ba
                 if mutable_box != ba:
                     for dr, dc in d_pts.tolist()[:32]:
-                        gx = bb[1] + int(dc) * scale_b + scale_b // 2
-                        gy = bb[0] + int(dr) * scale_b + scale_b // 2
+                        if centers_b is not None:
+                            lr, lc = centers_b[int(dr)][int(dc)]
+                            gx, gy = bb[1] + lc, bb[0] + lr
+                        else:
+                            gx = bb[1] + int(dc) * scale_b + scale_b // 2
+                            gy = bb[0] + int(dr) * scale_b + scale_b // 2
                         m_pts[(gx, gy)] = bb
                 best_mismatches = m_pts
                 best_mutable = mutable_box
                 best_readonly = readonly_box
-                if mutable_box is not None and pa.shape[0] * pa.shape[1] <= 64:
-                    mut_arr, ref_arr = (pa, pb) if mutable_box == ba else (pb, pa)
-                    sv: dict[str, int] = {}
-                    tv: dict[str, int] = {}
-                    for r_i in range(mut_arr.shape[0]):
-                        for c_i in range(mut_arr.shape[1]):
-                            k = f"v_{r_i}_{c_i}"
-                            sv[k] = int(mut_arr[r_i, c_i])
-                            tv[k] = int(ref_arr[r_i, c_i])
+                slot_box = mutable_box
+                if slot_box is None:
+                    if (hb * wb) > (ha * wa):
+                        slot_box = bb
+                    elif (ha * wa) > (hb * wb):
+                        slot_box = ba
+                if slot_box is not None:
+                    is_a = slot_box == ba
+                    sv, tv, slots = _sample_logical_panel_vars(
+                        pa_raw if is_a else pb_raw,
+                        pb_raw if is_a else pa_raw,
+                        pa if is_a else pb,
+                        pb if is_a else pa,
+                        slot_box,
+                        scale_a if is_a else scale_b,
+                        bg,
+                        mut_centers=centers_a if is_a else centers_b,
+                    )
                     best_state_vars = sv
                     best_target_vars = tv
+                    best_slots = slots
                 else:
                     best_state_vars = None
                     best_target_vars = None
+                    best_slots = []
 
     return (
         best_diff,
@@ -625,6 +800,7 @@ def _infer_panel_alignment_goal(
         best_readonly,
         best_state_vars,
         best_target_vars,
+        best_slots,
     )
 
 
@@ -1199,6 +1375,7 @@ class ARCPerceptionAdapter:
             readonly_box,
             panel_state_vars,
             panel_target_vars,
+            panel_slots,
         ) = _infer_panel_alignment_goal(
             arr, composite_regions, objs, bg, mut_counts, inert_reg_counts
         )
@@ -1284,7 +1461,19 @@ class ARCPerceptionAdapter:
                 "control_group": _region_group_for(gx, gy, feat_px),
                 "affordance_prior": prior_val,
             }
-            if (
+            if panel_slots and (
+                (mutable_box is not None and _in_box(gx, gy, mutable_box))
+                or (
+                    not _in_box(gx, gy, readonly_box)
+                    and any(abs(int(gx) - sx) + abs(int(gy) - sy) <= 8 for sx, sy, _ in panel_slots)
+                )
+            ):
+                _, _, nearest_vk = min(
+                    panel_slots,
+                    key=lambda item: abs(int(gx) - item[0]) + abs(int(gy) - item[1]),
+                )
+                attr_entry["var_anchor"] = nearest_vk
+            elif (
                 mutable_box is not None
                 and _in_box(gx, gy, mutable_box)
                 and n_panel_r > 0
