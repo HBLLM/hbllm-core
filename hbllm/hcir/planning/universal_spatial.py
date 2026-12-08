@@ -420,6 +420,10 @@ class UniversalSpatialPlanMixin:
             step_blocked_targets=self._step_blocked_targets,
             goal_features=self._terminal_success_features,
         )
+        non_motion_avail = {aid for aid, _ in non_motion}
+        for pre_f in self._causal_affordance.get_precondition_target_features(non_motion_avail):
+            if pre_f not in hard_fatal:
+                causal_boosts[pre_f] = max(causal_boosts.get(pre_f, 0.0), 3.0)
         cut_set_cells: set[tuple[int, int]] | None = None
         if sep_count > 0 and H * W <= 4096:
             unreachable_goals: list[tuple[int, int]] = []
@@ -564,6 +568,54 @@ class UniversalSpatialPlanMixin:
             return self.is_prefix_failed(start_sig, aid, prm) or self._is_fatal_step(
                 observation, aid, prm
             )
+
+        seek_rep, rep_feats, rep_pos = self._causal_affordance.should_seek_replenish(
+            observation.facts
+        )
+        if seek_rep:
+            rep_targets: list[tuple[tuple[int, int], int, set[tuple[int, int]]]] = []
+            for ent in entities:
+                ef_r = int(ent.get("feat", -1))
+                pos_r = (int(ent["pos"][0]), int(ent["pos"][1]))
+                if (ef_r in rep_feats or pos_r in rep_pos) and ef_r not in hard_fatal:
+                    rep_targets.append((pos_r, ef_r, extract_entity_footprint(ent) or {pos_r}))
+            if not rep_targets:
+                for pos_r in sorted(rep_pos):
+                    rep_targets.append((pos_r, -3, {pos_r}))
+            for r_pos, r_feat, r_cells in rep_targets:
+                if r_pos == (mr, mc):
+                    continue
+                rep_hops = plan_geodesic_reach(
+                    start=(mr, mc),
+                    target_pos=r_pos,
+                    target_feat=r_feat,
+                    target_cells=r_cells,
+                    shape=(H, W),
+                    move_acts=move_acts,
+                    obstacles=obstacles,
+                    fatal_cells=fatal_cells,
+                    other_entities=all_entity_cells - r_cells,
+                    dir_blocked_targets=self._dir_blocked_targets,
+                    first_step_blocked_fn=_first_step_blocked,
+                    adj_only=False,
+                    step_stride=step_stride,
+                )
+                if rep_hops:
+                    rep_found = _attach_pursuit_expected(
+                        [PlannedStep(action_id=a, params=p, rule_id=r) for a, p, r in rep_hops]
+                    )
+                    if not self._is_oscillating_partial_step(
+                        start_sig, rep_found[0], reaches_top_goal=True
+                    ):
+                        return self._build_stream_execution(
+                            rep_found,
+                            goal_id="resource_replenish",
+                            branch="resource_replenish_subgoal",
+                            confidence=0.84,
+                            workspace=workspace,
+                            services=services,
+                            execute_in_vm=execute_in_vm,
+                        )
 
         for _, ent in candidates:
             tpos = (int(ent["pos"][0]), int(ent["pos"][1]))

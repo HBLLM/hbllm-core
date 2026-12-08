@@ -81,6 +81,8 @@ def test_scaled_visual_panel_goal_and_tiled_grid_prioritization() -> None:
     obs_mut = adapter.lift_to_symbolic_observation(g_mut, [6], context_id="tile_ctx")
     assert isinstance(obs_mut.facts.get("state_vars"), dict)
     assert isinstance(obs_mut.metadata.get("target_state_vars"), dict)
+    mut_attrs = obs_mut.metadata.get("binding_attributes", {})
+    assert any("var_anchor" in v for v in mut_attrs.values())
     # No candidate inside read-only panel (4..7, 4..7) once polarity is locked
     ro_clicks = [
         p

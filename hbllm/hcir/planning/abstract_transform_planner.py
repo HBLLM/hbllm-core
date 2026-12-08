@@ -13,10 +13,18 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from hbllm.hcir.planning.relational_operators import RelationalOperatorInducer
+
 _MAX_TRACKED_STATES = 2048
 _MAX_RECOVERY_DEPTH = 5
 _MAX_MODEL_VARS = 64
 _MAX_MODELED_ACTIONS = 64
+_MAX_SEARCH_CACHE = 256
+
+try:
+    import hbllm_simulation_engine as _sim_rs
+except ImportError:  # pragma: no cover
+    _sim_rs = None  # type: ignore[assignment]
 
 
 class AbstractTransformPlanner:
@@ -35,6 +43,11 @@ class AbstractTransformPlanner:
         # (action_id, pkey) -> [predictions, exact_hits]
         self.var_model_accuracy: dict[tuple[str | int, str], list[float]] = {}
         self._observed_var_palette: set[int] = set()
+        self.relational_inducer = RelationalOperatorInducer()
+        self._model_version: int = 0
+        self._search_cache: dict[
+            tuple[Any, ...], list[tuple[str | int, dict[str, Any] | None, str]] | None
+        ] = {}
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Clear transient episode anchors while optionally preserving operator stats."""
@@ -42,12 +55,17 @@ class AbstractTransformPlanner:
         self.best_goal_sig = None
         self.goal_dist_by_sig.clear()
         self._recent_edge = None
+        self._search_cache.clear()
+        self.relational_inducer.reset_episode(
+            retain_knowledge=retain_knowledge, is_same_context=is_same_context
+        )
         if not retain_knowledge or not is_same_context:
             self.action_delta_stats.clear()
             self.reversible_actions.clear()
             self.var_transitions.clear()
             self.var_model_accuracy.clear()
             self._observed_var_palette.clear()
+            self._model_version += 1
 
     def _record_sig_dist(self, sig: bytes, dist: float) -> None:
         if dist >= float("inf"):
@@ -197,6 +215,9 @@ class AbstractTransformPlanner:
         action_id: str | int,
         param_key: str,
         curr_vars: Mapping[str, int],
+        *,
+        control_group: str | None = None,
+        var_anchor: str | None = None,
     ) -> None:
         """Induce and validate empirical discrete variable transition stencils."""
         if not prev_vars or not curr_vars or len(prev_vars) > _MAX_MODEL_VARS:
@@ -229,106 +250,68 @@ class AbstractTransformPlanner:
         changed_keys = [
             k for k in prev_vars if k in curr_vars and int(prev_vars[k]) != int(curr_vars[k])
         ]
-        if not (1 <= len(changed_keys) <= 24):
-            return
-        if (
-            act_key not in self.var_transitions
-            and len(self.var_transitions) >= _MAX_MODELED_ACTIONS
-        ):
-            self.var_transitions.pop(next(iter(self.var_transitions)), None)
-        tmap = self.var_transitions.setdefault(act_key, {})
-        for k in changed_keys:
-            v_map = tmap.setdefault(str(k), {})
-            v_map[int(prev_vars[k])] = int(curr_vars[k])
+        if 1 <= len(changed_keys) <= 24:
+            if (
+                act_key not in self.var_transitions
+                and len(self.var_transitions) >= _MAX_MODELED_ACTIONS
+            ):
+                self.var_transitions.pop(next(iter(self.var_transitions)), None)
+            tmap = self.var_transitions.setdefault(act_key, {})
+            for k in changed_keys:
+                v_map = tmap.setdefault(str(k), {})
+                v_map[int(prev_vars[k])] = int(curr_vars[k])
+            self._model_version += 1
 
-    def plan_counterfactual_var_descent(
+        if self.relational_inducer.observe_transition(
+            prev_vars=prev_vars,
+            action_id=action_id,
+            control_group=control_group,
+            var_anchor=var_anchor,
+            curr_vars=curr_vars,
+        ):
+            self._model_version += 1
+
+    def _python_search_counterfactual_vars(
         self,
         *,
-        curr_vars: Mapping[str, int],
-        target_vars: Mapping[str, int],
-        available_candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
-        param_key_fn: Callable[[Mapping[str, Any] | None], str],
-        start_sig: bytes,
-        is_blocked_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
-        is_oscillating_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
-    ) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
-        """Bounded best-first counterfactual rollout over learned ``var_transitions``."""
-        shared_keys = tuple(sorted(k for k in target_vars if k in curr_vars))
-        if not shared_keys or len(shared_keys) > _MAX_MODEL_VARS:
-            return None
-        start_vals = tuple(int(curr_vars[k]) for k in shared_keys)
-        goal_vals = tuple(int(target_vars[k]) for k in shared_keys)
+        start_vals: tuple[int, ...],
+        goal_vals: tuple[int, ...],
+        ops_indexed: Sequence[Sequence[tuple[int, Sequence[tuple[int, int]]]]],
+        blocked_first: set[int],
+        max_depth: int = 6,
+        max_expansions: int = 500,
+    ) -> list[int] | None:
         d0 = sum(1 for a, b in zip(start_vals, goal_vals, strict=True) if a != b)
         if d0 == 0:
             return None
-        idx_by_key = {k: i for i, k in enumerate(shared_keys)}
-
-        ops: list[tuple[str | int, dict[str, Any] | None, dict[int, Mapping[int, int]]]] = []
-        seen_ops: set[tuple[str | int, str]] = set()
-        for aid, prm in available_candidates:
-            pk = param_key_fn(prm)
-            ak = (aid, pk)
-            if ak in seen_ops:
-                continue
-            seen_ops.add(ak)
-            tmap = self.var_transitions.get(ak)
-            if not tmap:
-                continue
-            acc = self.var_model_accuracy.get(ak)
-            if acc is not None and acc[0] >= 2.0 and (acc[1] / acc[0]) < 0.70:
-                continue
-            indexed_map: dict[int, Mapping[int, int]] = {
-                idx_by_key[k]: v_map for k, v_map in tmap.items() if k in idx_by_key
-            }
-            if indexed_map:
-                ops.append((aid, dict(prm) if prm else None, indexed_map))
-
-        if not ops:
-            return None
-        if len(ops) == 1:
-            # Single operator only qualifies if it immediately reduces d0 without unknown prediction
-            aid0, prm0, imap0 = ops[0]
-            if is_blocked_fn(start_sig, aid0, prm0) or is_oscillating_fn(start_sig, aid0, prm0):
-                return None
-            lst0 = list(start_vals)
-            for idx_k, v_map in imap0.items():
-                nv = self._predict_var(v_map, lst0[idx_k])
-                if nv is not None:
-                    lst0[idx_k] = nv
-            d1 = sum(1 for a, b in zip(lst0, goal_vals, strict=True) if a != b)
-            if d1 < d0:
-                return [(aid0, prm0, "abstract_counterfactual_model")]
-            return None
-
+        ops_maps: list[list[tuple[int, dict[int, int]]]] = [
+            [(idx_k, dict(pairs)) for idx_k, pairs in op] for op in ops_indexed
+        ]
         tie = 0
-        pq: list[
-            tuple[
-                int, int, int, int, tuple[int, ...], list[tuple[str | int, dict[str, Any] | None]]
-            ]
-        ] = [(d0, d0, 0, tie, start_vals, [])]
+        pq: list[tuple[int, int, int, int, tuple[int, ...], list[int]]] = [
+            (d0, d0, 0, tie, start_vals, [])
+        ]
         visited_best_g: dict[tuple[int, ...], int] = {start_vals: 0}
         expansions = 0
-        best_reducing: tuple[int, int, list[tuple[str | int, dict[str, Any] | None]]] | None = None
+        best_reducing: tuple[int, int, list[int]] | None = None
 
-        while pq and expansions < 500:
+        while pq and expansions < max_expansions:
             _, h_cur, g_cur, _, state_vals, path = heapq.heappop(pq)
             expansions += 1
             if h_cur == 0 and path:
-                return [(aid, prm, "abstract_counterfactual_model") for aid, prm in path]
+                return path
             if state_vals != start_vals and h_cur < d0 and path:
                 if best_reducing is None or (h_cur, g_cur) < (best_reducing[0], best_reducing[1]):
                     best_reducing = (h_cur, g_cur, path)
-            if g_cur >= 6:
+            if g_cur >= max_depth:
                 continue
 
-            for aid, prm, indexed_map in ops:
-                if g_cur == 0 and (
-                    is_blocked_fn(start_sig, aid, prm) or is_oscillating_fn(start_sig, aid, prm)
-                ):
+            for op_idx, op_rules in enumerate(ops_maps):
+                if g_cur == 0 and op_idx in blocked_first:
                     continue
                 nxt_list = list(state_vals)
                 changed_any = False
-                for idx_k, v_map in indexed_map.items():
+                for idx_k, v_map in op_rules:
                     nv = self._predict_var(v_map, nxt_list[idx_k])
                     if nv is not None and nv != nxt_list[idx_k]:
                         nxt_list[idx_k] = nv
@@ -345,9 +328,149 @@ class AbstractTransformPlanner:
                 tie += 1
                 heapq.heappush(
                     pq,
-                    (ng + nh, nh, ng, tie, nxt_vals, [*path, (aid, prm)]),
+                    (ng + nh, nh, ng, tie, nxt_vals, [*path, op_idx]),
                 )
 
         if best_reducing is not None and best_reducing[2]:
-            return [(aid, prm, "abstract_counterfactual_model") for aid, prm in best_reducing[2]]
+            return best_reducing[2]
         return None
+
+    def plan_counterfactual_var_descent(
+        self,
+        *,
+        curr_vars: Mapping[str, int],
+        target_vars: Mapping[str, int],
+        available_candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
+        param_key_fn: Callable[[Mapping[str, Any] | None], str],
+        start_sig: bytes,
+        is_blocked_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
+        is_oscillating_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
+        binding_attributes: Mapping[str, Mapping[str, Any]] | None = None,
+        use_native: bool = True,
+    ) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
+        """Bounded best-first counterfactual rollout over grounded & lifted var transitions."""
+        shared_keys = tuple(sorted(k for k in target_vars if k in curr_vars))
+        if not shared_keys or len(shared_keys) > _MAX_MODEL_VARS:
+            return None
+        start_vals = tuple(int(curr_vars[k]) for k in shared_keys)
+        goal_vals = tuple(int(target_vars[k]) for k in shared_keys)
+        d0 = sum(1 for a, b in zip(start_vals, goal_vals, strict=True) if a != b)
+        if d0 == 0:
+            return None
+        idx_by_key = {k: i for i, k in enumerate(shared_keys)}
+
+        ops: list[
+            tuple[str | int, dict[str, Any] | None, str, Mapping[str, Mapping[int, int]]]
+        ] = []
+        seen_ops: set[tuple[str | int, str]] = set()
+        for aid, prm in available_candidates:
+            pk = param_key_fn(prm)
+            ak = (aid, pk)
+            if ak in seen_ops:
+                continue
+            seen_ops.add(ak)
+            tmap: Mapping[str, Mapping[int, int]] | None = self.var_transitions.get(ak)
+            if tmap is not None:
+                acc = self.var_model_accuracy.get(ak)
+                if acc is not None and acc[0] >= 2.0 and (acc[1] / acc[0]) < 0.70:
+                    continue
+            elif binding_attributes is not None and pk:
+                raw_attr = binding_attributes.get(f"{aid}:{pk}") or binding_attributes.get(pk)
+                if isinstance(raw_attr, Mapping):
+                    grp = (
+                        str(raw_attr["control_group"])
+                        if raw_attr.get("control_group") is not None
+                        else None
+                    )
+                    anc = (
+                        str(raw_attr["var_anchor"])
+                        if raw_attr.get("var_anchor") is not None
+                        else None
+                    )
+                    tmap = self.relational_inducer.predict_operator_for_anchor(
+                        action_id=aid,
+                        control_group=grp,
+                        var_anchor=anc,
+                        state_var_keys=shared_keys,
+                    )
+            if not tmap:
+                continue
+            if any(k in idx_by_key for k in tmap):
+                ops.append((aid, dict(prm) if prm else None, pk, tmap))
+
+        if not ops:
+            return None
+        if len(ops) == 1:
+            aid0, prm0, _, tmap0 = ops[0]
+            if is_blocked_fn(start_sig, aid0, prm0) or is_oscillating_fn(start_sig, aid0, prm0):
+                return None
+            lst0 = list(start_vals)
+            for k, v_map in tmap0.items():
+                idx_k = idx_by_key.get(k)
+                if idx_k is None:
+                    continue
+                nv = self._predict_var(v_map, lst0[idx_k])
+                if nv is not None:
+                    lst0[idx_k] = nv
+            d1 = sum(1 for a, b in zip(lst0, goal_vals, strict=True) if a != b)
+            if d1 < d0:
+                return [(aid0, prm0, "abstract_counterfactual_model")]
+            return None
+
+        blocked_first: list[int] = []
+        ops_indexed: list[list[tuple[int, list[tuple[int, int]]]]] = []
+        for idx_op, (aid, prm, _, tmap) in enumerate(ops):
+            if is_blocked_fn(start_sig, aid, prm) or is_oscillating_fn(start_sig, aid, prm):
+                blocked_first.append(idx_op)
+            op_entries = [
+                (idx_by_key[k], sorted((int(ov), int(nv)) for ov, nv in v_map.items()))
+                for k, v_map in sorted(tmap.items())
+                if k in idx_by_key
+            ]
+            ops_indexed.append(op_entries)
+
+        cache_key = (
+            start_vals,
+            goal_vals,
+            tuple((aid, pk) for aid, _, pk, _ in ops),
+            tuple(blocked_first),
+            self._model_version,
+            use_native,
+        )
+        if cache_key in self._search_cache:
+            return self._search_cache[cache_key]
+
+        op_path: list[int] | None = None
+        if use_native and _sim_rs is not None and hasattr(_sim_rs, "search_counterfactual_vars"):
+            try:
+                palette_list = sorted(self._observed_var_palette)
+                op_path = _sim_rs.search_counterfactual_vars(
+                    list(start_vals),
+                    list(goal_vals),
+                    ops_indexed,
+                    blocked_first,
+                    palette_list,
+                    6,
+                    500,
+                )
+            except Exception:
+                op_path = None
+        if op_path is None and (
+            not use_native or _sim_rs is None or not hasattr(_sim_rs, "search_counterfactual_vars")
+        ):
+            op_path = self._python_search_counterfactual_vars(
+                start_vals=start_vals,
+                goal_vals=goal_vals,
+                ops_indexed=ops_indexed,
+                blocked_first=set(blocked_first),
+                max_depth=6,
+                max_expansions=500,
+            )
+
+        res: list[tuple[str | int, dict[str, Any] | None, str]] | None = None
+        if op_path:
+            res = [(ops[i][0], ops[i][1], "abstract_counterfactual_model") for i in op_path]
+        if len(self._search_cache) >= _MAX_SEARCH_CACHE:
+            self._search_cache.pop(next(iter(self._search_cache)), None)
+        self._search_cache[cache_key] = res
+        return res

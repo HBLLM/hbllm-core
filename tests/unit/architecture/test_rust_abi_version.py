@@ -141,8 +141,31 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "analyze_weighted_cut_set",
         "compute_weighted_min_cut",
         "compute_betti_invariants",
+        "search_counterfactual_vars",
     ):
         assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_counterfactual_vars([], [], [], [], [], 6, 500)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_counterfactual_vars([0, 1], [1], [], [], [], 6, 500)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_counterfactual_vars(
+            [0, 1], [1, 1], [[(5, [(0, 1)])]], [], [], 6, 500
+        )
+    cf_res = hbllm_simulation_engine.search_counterfactual_vars(
+        [0, 1, 0],
+        [1, 1, 1],
+        [
+            [(0, [(0, 1), (1, 0)]), (1, [(0, 1), (1, 0)])],
+            [(1, [(0, 1), (1, 0)]), (2, [(0, 1), (1, 0)])],
+        ],
+        [],
+        [0, 1],
+        6,
+        500,
+    )
+    assert cf_res == [0, 1]
 
     with pytest.raises(ValueError):
         hbllm_simulation_engine.compute_betti_invariants(0, 0, [])
@@ -207,6 +230,7 @@ def test_all_other_native_crates_abi() -> None:
             "normalize_quantity",
             "dimensions_compatible",
             "intervals_compatible",
+            "find_incompatible_claim_pairs",
         ),
         hbllm_perception_rs: (
             "VisionEngine",

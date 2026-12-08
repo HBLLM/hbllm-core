@@ -1,6 +1,7 @@
 //! Native Mental Simulation Engine & Resident Cognitive Runtime — PyO3 Bindings.
 
 pub mod adversarial_search;
+pub mod counterfactual_search;
 pub mod geometry;
 pub mod graph_search;
 pub mod rollout;
@@ -15,6 +16,7 @@ use crate::adversarial_search::{
     run_adversarial_search_cached as rust_adversarial_search_cached, AdversarialSearchCache,
     MoveSpec, RootMoveInput, UnitClassMeta,
 };
+use crate::counterfactual_search::{rust_search_counterfactual_vars, OpTransitions};
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
     run_betti_invariants as rust_betti_invariants, run_frontier_bfs as rust_frontier_bfs,
@@ -840,6 +842,33 @@ fn compute_betti_invariants(
         .map_err(PyValueError::new_err)
 }
 
+/// Bounded A* counterfactual search over discrete variable transition rules with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_counterfactual_vars(
+    py: Python<'_>,
+    start_vals: Vec<i32>,
+    goal_vals: Vec<i32>,
+    ops: Vec<OpTransitions>,
+    blocked_first_ops: Vec<usize>,
+    palette: Vec<i32>,
+    max_depth: usize,
+    max_expansions: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    py.allow_threads(move || {
+        rust_search_counterfactual_vars(
+            &start_vals,
+            &goal_vals,
+            &ops,
+            &blocked_first_ops,
+            &palette,
+            max_depth,
+            max_expansions,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -855,5 +884,6 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(analyze_weighted_cut_set, m)?)?;
     m.add_function(wrap_pyfunction!(compute_weighted_min_cut, m)?)?;
     m.add_function(wrap_pyfunction!(compute_betti_invariants, m)?)?;
+    m.add_function(wrap_pyfunction!(search_counterfactual_vars, m)?)?;
     Ok(())
 }

@@ -43,6 +43,7 @@ from hbllm.hcir.planning.dynamics_synergies import (
     update_entity_probe_state,
 )
 from hbllm.hcir.planning.general_mpc import GeneralMPCPlanner
+from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
 from hbllm.hcir.planning.hierarchical import HierarchicalPlannerCoordinator
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.spatiotemporal import (
@@ -186,6 +187,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._recalibration_probes: int = 0
         self._transform_planner = AbstractTransformPlanner()
         self._causal_affordance = CausalAffordanceModel()
+        self._global_dynamics = GlobalSetDynamicsModel()
         self.reflex_arc = SpikingReflexArc()
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
@@ -718,6 +720,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             action_id=action_id,
             param_key=pkey,
             curr_facts=curr_facts,
+            prev_metadata=prev_metadata,
         )
         deltas, changed_count = compute_fact_diff(prev_facts, curr_facts)
         if (
@@ -855,7 +858,22 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         p_sv = prev_facts.get("state_vars")
         c_sv = curr_facts.get("state_vars")
         if isinstance(p_sv, Mapping) and isinstance(c_sv, Mapping):
-            self._transform_planner.observe_var_transition(p_sv, action_id, pkey, c_sv)
+            c_grp, v_anc = self._transform_planner.relational_inducer.extract_action_meta(
+                action_id, params, prev_metadata, canonical_param_key
+            )
+            self._transform_planner.observe_var_transition(
+                p_sv,
+                action_id,
+                pkey,
+                c_sv,
+                control_group=c_grp,
+                var_anchor=v_anc,
+            )
+        if not pkey and isinstance(prev_metadata, Mapping) and isinstance(curr_metadata, Mapping):
+            p_pg = prev_metadata.get("perceptual_graph")
+            c_pg = curr_metadata.get("perceptual_graph")
+            if isinstance(p_pg, Mapping) and isinstance(c_pg, Mapping) and p_pg.get("ego") is None:
+                self._global_dynamics.observe_transition(p_pg, action_id, c_pg)
         prev_step_gdist = float(self._prev_goal_dist)
         if g_dist < float("inf"):
             self._prev_goal_dist = g_dist
@@ -2256,9 +2274,72 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         if topo_exec is not None:
             return self._finalize_execution(topo_exec)
 
+        non_motion_avail = {
+            a
+            for a in avail_set
+            if (a, "") not in self._motion_vectors and (a, "") not in self._metric_vectors
+        }
+        ready_aid = self._causal_affordance.get_precondition_ready_action(
+            non_motion_avail, observation.facts, self.transition_graph.get(state_sig, {})
+        )
+        last_aid = self.episode_trajectory[-1][1] if self.episode_trajectory else None
+        if (
+            ready_aid is not None
+            and ready_aid != last_aid
+            and not self.is_prefix_failed(state_sig, ready_aid, None)
+            and not self._is_memory_blocked(observation.facts, ready_aid)
+            and not self._is_fatal_step(observation, ready_aid, None)
+            and not self._is_oscillating_partial_step(
+                state_sig, PlannedStep(action_id=ready_aid), reaches_top_goal=False
+            )
+        ):
+            r_step = PlannedStep(action_id=ready_aid, params=None, rule_id="precondition_ready")
+            r_stream = compile_symbolic_plan_to_stream([r_step], goal_id="precondition_chain")
+            return self._finalize_execution(
+                PlannedExecution(
+                    steps=[r_step],
+                    goal_id="precondition_chain",
+                    instruction_stream=r_stream,
+                    branch="precondition_chained_action",
+                    confidence=0.82,
+                )
+            )
+
+        if isinstance(pg_here, Mapping) and pg_here.get("ego") is None:
+            g_hops = self._global_dynamics.plan_non_ego_action(
+                pg=pg_here,
+                avail_ids=avail_ids,
+                is_blocked_fn=lambda aid: (
+                    self.is_prefix_failed(state_sig, aid, None)
+                    or self._is_memory_blocked(observation.facts, aid)
+                    or self._is_fatal_step(observation, aid, None)
+                ),
+            )
+            if g_hops:
+                g_steps = [
+                    PlannedStep(action_id=aid, params=prm, rule_id=rid) for aid, prm, rid in g_hops
+                ]
+                g_stream = compile_symbolic_plan_to_stream(g_steps, goal_id="global_set_dynamics")
+                if len(g_steps) > 1:
+                    self.active_plan_queue = deque(g_steps[1:])
+                return self._finalize_execution(
+                    PlannedExecution(
+                        steps=g_steps,
+                        goal_id="global_set_dynamics",
+                        instruction_stream=g_stream,
+                        branch="global_set_dynamics",
+                        confidence=0.76,
+                    )
+                )
+
         s_vars = observation.facts.get("state_vars")
         t_vars = (
             observation.metadata.get("target_state_vars")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        b_attrs_cf = (
+            observation.metadata.get("binding_attributes")
             if isinstance(observation.metadata, Mapping)
             else None
         )
@@ -2280,6 +2361,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 is_oscillating_fn=lambda sg, aid, prm: self._is_oscillating_partial_step(
                     sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
                 ),
+                binding_attributes=b_attrs_cf if isinstance(b_attrs_cf, Mapping) else None,
             )
             if cf_hops:
                 cf_steps = [
@@ -2456,6 +2538,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             retain_knowledge=retain_knowledge, is_same_context=is_same_context
         )
         self._causal_affordance.reset_episode(
+            retain_knowledge=retain_knowledge, is_same_context=is_same_context
+        )
+        self._global_dynamics.reset_episode(
             retain_knowledge=retain_knowledge, is_same_context=is_same_context
         )
         if retain_knowledge and not is_same_context:

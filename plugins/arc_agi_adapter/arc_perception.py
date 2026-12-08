@@ -1212,12 +1212,25 @@ class ARCPerceptionAdapter:
             return box is not None and box[0] <= gy <= box[2] and box[1] <= gx <= box[3]
 
         def _region_group_for(gx: int, gy: int, feat_px: int) -> str:
+            if _in_box(gx, gy, mutable_box):
+                return "panel_mutable"
+            if _in_box(gx, gy, readonly_box):
+                return "panel_readonly"
             for r0, c0, r1, c1, _ in composite_regions[:12]:
                 if r0 <= gy <= r1 and c0 <= gx <= c1:
                     return f"panel_{r0}_{c0}"
             sr = min(2, (3 * int(gy)) // max(1, H))
             sc = min(2, (3 * int(gx)) // max(1, W))
             return f"sec_{sr}_{sc}_f{feat_px}"
+
+        n_panel_r = 0
+        n_panel_c = 0
+        if mutable_box is not None and panel_state_vars:
+            for vk in panel_state_vars:
+                parts = vk.split("_")
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    n_panel_r = max(n_panel_r, int(parts[1]) + 1)
+                    n_panel_c = max(n_panel_c, int(parts[2]) + 1)
 
         # Diverse round-robin candidate bindings for parameterized point actions (ACTION=6)
         bindings: list[tuple[int, dict[str, Any] | None]] = []
@@ -1263,7 +1276,7 @@ class ARCPerceptionAdapter:
                 prior_val += 0.85
             if is_prod:
                 prior_val += 0.55
-            binding_attrs[canonical_param_key(prm)] = {
+            attr_entry: dict[str, Any] = {
                 "feat": feat_px,
                 "size_b": sz_b,
                 "count_b": cnt_b,
@@ -1271,6 +1284,19 @@ class ARCPerceptionAdapter:
                 "control_group": _region_group_for(gx, gy, feat_px),
                 "affordance_prior": prior_val,
             }
+            if (
+                mutable_box is not None
+                and _in_box(gx, gy, mutable_box)
+                and n_panel_r > 0
+                and n_panel_c > 0
+            ):
+                mr0, mc0, mr1, mc1 = mutable_box
+                sc_r = max(1, (mr1 - mr0 + 1) // n_panel_r)
+                sc_c = max(1, (mc1 - mc0 + 1) // n_panel_c)
+                ar = max(0, min(n_panel_r - 1, (int(gy) - mr0) // sc_r))
+                ac = max(0, min(n_panel_c - 1, (int(gx) - mc0) // sc_c))
+                attr_entry["var_anchor"] = f"v_{ar}_{ac}"
+            binding_attrs[canonical_param_key(prm)] = attr_entry
 
         for a in avail:
             if a == 6:

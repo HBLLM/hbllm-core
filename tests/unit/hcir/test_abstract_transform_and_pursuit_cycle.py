@@ -376,3 +376,163 @@ def test_outcome_driven_terminal_goal_induction() -> None:
     assert goal.goal_id == "induced_terminal_goal"
     assert goal.target_facts["unpaired_count"] == 0
     assert dist == 3.0
+
+
+def test_lifted_relational_operator_generalizes_to_unseen_actuators() -> None:
+    """Probing 2 actuators lifts relative stencil law to solve an untouched 3rd actuator."""
+    tp = AbstractTransformPlanner()
+    base_vars = {f"v_{r}_{c}": 0 for r in range(3) for c in range(3)}
+
+    def _toggle_plus(state: dict[str, int], ar: int, ac: int) -> dict[str, int]:
+        nxt = dict(state)
+        for dr, dc in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+            k = f"v_{ar + dr}_{ac + dc}"
+            if k in nxt:
+                nxt[k] = 1 - nxt[k]
+        return nxt
+
+    p_a = {"slot": 0}
+    p_b = {"slot": 1}
+    p_unseen = {"slot": 2}
+    # Observe only (1, 1) and (0, 0) in shared control_group 'switch_bank'
+    s1 = _toggle_plus(base_vars, 1, 1)
+    tp.observe_var_transition(
+        base_vars,
+        "press",
+        canonical_param_key(p_a),
+        s1,
+        control_group="switch_bank",
+        var_anchor="v_1_1",
+    )
+    s2 = _toggle_plus(s1, 0, 0)
+    tp.observe_var_transition(
+        s1,
+        "press",
+        canonical_param_key(p_b),
+        s2,
+        control_group="switch_bank",
+        var_anchor="v_0_0",
+    )
+
+    # Now ask planner to reach target obtained by pressing UNTOUCHED actuator at (2, 2)
+    target = _toggle_plus(base_vars, 2, 2)
+    b_attrs = {
+        canonical_param_key(p_a): {"control_group": "switch_bank", "var_anchor": "v_1_1"},
+        canonical_param_key(p_b): {"control_group": "switch_bank", "var_anchor": "v_0_0"},
+        canonical_param_key(p_unseen): {"control_group": "switch_bank", "var_anchor": "v_2_2"},
+    }
+    plan = tp.plan_counterfactual_var_descent(
+        curr_vars=base_vars,
+        target_vars=target,
+        available_candidates=[("press", p_a), ("press", p_b), ("press", p_unseen)],
+        param_key_fn=canonical_param_key,
+        start_sig=b"rel_s0",
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+        binding_attributes=b_attrs,
+    )
+    assert plan is not None
+    assert len(plan) == 1
+    assert plan[0][1] == p_unseen
+
+
+def test_resource_replenish_subgoal_and_precondition_chaining() -> None:
+    """Depleting resource triggers replenish subgoal; proven precondition triggers chained action."""
+    planner = UniversalSymbolicPlanner()
+    ca = planner._causal_affordance
+    for i, aid in enumerate(("move_a", "move_b", "move_a")):
+        ca.observe_fact_drift(
+            prev_facts={"energy": 10 - i, "ego_r": 2, "ego_c": 2},
+            action_id=aid,
+            param_key="",
+            curr_facts={"energy": 9 - i, "ego_r": 2, "ego_c": 3},
+        )
+    # Replenish at station feature 7 / pos (4, 4)
+    ca.observe_fact_drift(
+        prev_facts={"energy": 7, "ego_r": 4, "ego_c": 4, "nbr_u": 7},
+        action_id="charge",
+        param_key="",
+        curr_facts={"energy": 10, "ego_r": 4, "ego_c": 4, "nbr_u": 7},
+    )
+    needed, feats, positions = ca.should_seek_replenish({"energy": 3})
+    assert needed is True
+    assert 7 in feats and (4, 4) in positions
+
+    # Action 'activate' fails in open context (nbr_u=0), succeeds when adjacent to feature 6
+    ca.observe_context_outcome("activate", {"nbr_u": 0}, mutated=False)
+    ca.observe_context_outcome("activate", {"nbr_u": 6}, mutated=True)
+    assert 6 in ca.get_precondition_target_features({"activate"})
+    assert ca.get_precondition_ready_action({"activate"}, {"nbr_u": 6}, {}) == "activate"
+
+
+def test_global_set_dynamics_non_ego_navigation() -> None:
+    """GlobalSetDynamicsModel learns collective multi-entity shifts without an ego anchor."""
+    planner = UniversalSymbolicPlanner()
+    gd = planner._global_dynamics
+
+    def _pg(pts: list[tuple[int, int, int]]) -> dict[str, object]:
+        return {
+            "shape": (8, 8),
+            "ego": None,
+            "barriers": [],
+            "entities": [{"feat": f, "pos": (r, c)} for f, r, c in pts],
+        }
+
+    # Observe two distinct global shift actions ('shift_down' -> (+1,0), 'shift_right' -> (0,+1))
+    s0 = _pg([(3, 2, 2), (4, 3, 4)])
+    s1 = _pg([(3, 3, 2), (4, 4, 4)])
+    s2 = _pg([(3, 4, 2), (4, 5, 4)])
+    s3 = _pg([(3, 4, 3), (4, 5, 5)])
+    s4 = _pg([(3, 4, 4), (4, 5, 6)])
+    gd.observe_transition(s0, "shift_down", s1)
+    gd.observe_transition(s1, "shift_down", s2)
+    gd.observe_transition(s2, "shift_right", s3)
+    gd.observe_transition(s3, "shift_right", s4)
+
+    plan = gd.plan_non_ego_action(
+        pg=s4,
+        avail_ids=("shift_down", "shift_right"),
+        is_blocked_fn=lambda _: False,
+        goal_target_positions=[(6, 6)],
+    )
+    assert plan is not None
+    assert plan[0][0] == "shift_down"
+
+
+def test_rust_python_counterfactual_search_parity_and_cache() -> None:
+    """Native Rust counterfactual search matches pure-Python fallback and populates search cache."""
+    tp = AbstractTransformPlanner()
+    target = {"v0": 1, "v1": 1, "v2": 1}
+    p0, p1 = {"id": 0}, {"id": 1}
+    k0, k1 = canonical_param_key(p0), canonical_param_key(p1)
+
+    tp.observe_var_transition({"v0": 0, "v1": 0, "v2": 0}, "act", k0, {"v0": 1, "v1": 1, "v2": 0})
+    tp.observe_var_transition({"v0": 1, "v1": 1, "v2": 0}, "act", k0, {"v0": 0, "v1": 0, "v2": 0})
+    tp.observe_var_transition({"v0": 0, "v1": 0, "v2": 0}, "act", k1, {"v0": 0, "v1": 1, "v2": 1})
+    tp.observe_var_transition({"v0": 0, "v1": 1, "v2": 1}, "act", k1, {"v0": 0, "v1": 0, "v2": 0})
+
+    cur = {"v0": 0, "v1": 1, "v2": 0}
+    cands = [("act", p0), ("act", p1)]
+    res_rs = tp.plan_counterfactual_var_descent(
+        curr_vars=cur,
+        target_vars=target,
+        available_candidates=cands,
+        param_key_fn=canonical_param_key,
+        start_sig=b"par",
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+        use_native=True,
+    )
+    res_py = tp.plan_counterfactual_var_descent(
+        curr_vars=cur,
+        target_vars=target,
+        available_candidates=cands,
+        param_key_fn=canonical_param_key,
+        start_sig=b"par",
+        is_blocked_fn=lambda *_: False,
+        is_oscillating_fn=lambda *_: False,
+        use_native=False,
+    )
+    assert res_rs == res_py
+    assert res_rs is not None and [s[1] for s in res_rs] == [p0, p1]
+    assert len(tp._search_cache) >= 2

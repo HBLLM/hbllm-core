@@ -48,11 +48,16 @@ class CausalAffordanceModel:
         self.replenish_operators: dict[
             str, set[tuple[str | int, tuple[tuple[str, Any], ...] | None]]
         ] = {}
+        self.replenish_features: dict[str, set[int]] = {}
+        self.replenish_positions: dict[str, set[tuple[int, int]]] = {}
 
         # (action_id, control_group) -> [attempts, mutations, consecutive_noops]
         self._group_stats: dict[tuple[str | int, str], list[int]] = {}
         # (action_id, local_context) -> [attempts, mutations]
         self._context_stats: dict[tuple[str | int, tuple[tuple[str, Any], ...]], list[int]] = {}
+        self._actions_with_noops: set[str | int] = set()
+        self.precondition_features: dict[str | int, set[int]] = {}
+        self.active_precondition_contexts: dict[str | int, set[tuple[tuple[str, Any], ...]]] = {}
         # Induced terminal predicate counts across episodes: (key, target_val) -> freq
         self._win_predicate_counts: dict[tuple[str, int | bool], int] = {}
         self._induced_target_facts: dict[str, int | bool] = {}
@@ -63,18 +68,16 @@ class CausalAffordanceModel:
         self._resource_peaks.clear()
         self._last_resource_ratio.clear()
         self._group_stats.clear()
-        if not retain_knowledge:
+        if not retain_knowledge or not is_same_context:
             self._drift_sign.clear()
             self.exogenous_keys.clear()
             self.replenish_operators.clear()
+            self.replenish_features.clear()
+            self.replenish_positions.clear()
             self._context_stats.clear()
-            self._win_predicate_counts.clear()
-            self._induced_target_facts.clear()
-        elif not is_same_context:
-            self._drift_sign.clear()
-            self.exogenous_keys.clear()
-            self.replenish_operators.clear()
-            self._context_stats.clear()
+            self._actions_with_noops.clear()
+            self.precondition_features.clear()
+            self.active_precondition_contexts.clear()
             self._win_predicate_counts.clear()
             self._induced_target_facts.clear()
 
@@ -101,8 +104,10 @@ class CausalAffordanceModel:
         action_id: str | int,
         curr_facts: Mapping[str, Any],
         param_key: str = "",
+        prev_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         """Update per-key monotonic drift and replenish operator detection."""
+        del prev_metadata
         prev_ctx = self.extract_local_context(prev_facts)
         action_tok = (action_id, param_key)
         for key, prev_v in prev_facts.items():
@@ -124,6 +129,12 @@ class CausalAffordanceModel:
 
             if key in self.exogenous_keys and self._drift_sign.get(key, 0) < 0 and sign > 0:
                 self.replenish_operators.setdefault(key, set()).add((action_id, prev_ctx))
+                er, ec = prev_facts.get("ego_r"), prev_facts.get("ego_c")
+                if isinstance(er, int) and isinstance(ec, int):
+                    self.replenish_positions.setdefault(key, set()).add((er, ec))
+                for nk, nv in prev_facts.items():
+                    if nk.startswith("nbr_") and isinstance(nv, int) and nv > 0:
+                        self.replenish_features.setdefault(key, set()).add(nv)
                 continue
 
             entry = self._drift_stats.get(key)
@@ -174,6 +185,26 @@ class CausalAffordanceModel:
                 return 0.45
         return 0.0
 
+    def should_seek_replenish(
+        self, curr_facts: Mapping[str, Any]
+    ) -> tuple[bool, set[int], set[tuple[int, int]]]:
+        """Return ``(needed, feats, positions)`` when a depleting resource drops below 40%."""
+        feats: set[int] = set()
+        positions: set[tuple[int, int]] = set()
+        for key in self.exogenous_keys:
+            if self._drift_sign.get(key, 0) >= 0:
+                continue
+            peak = self._resource_peaks.get(key, 0.0)
+            cur_v = curr_facts.get(key)
+            if peak <= 0.0 or not _is_numeric_non_bool(cur_v):
+                continue
+            if (float(cur_v) / peak) < 0.40:
+                feats.update(self.replenish_features.get(key, ()))
+                positions.update(self.replenish_positions.get(key, ()))
+        if feats or positions:
+            return True, feats, positions
+        return False, set(), set()
+
     def observe_control_group(
         self,
         action_id: str | int,
@@ -222,6 +253,8 @@ class CausalAffordanceModel:
         mutated: bool,
     ) -> None:
         """Record action controllability conditioned on local context preconditions."""
+        if not mutated:
+            self._actions_with_noops.add(action_id)
         ctx = self.extract_local_context(prev_facts)
         if ctx is None:
             return
@@ -229,6 +262,35 @@ class CausalAffordanceModel:
         st[0] += 1
         if mutated:
             st[1] += 1
+            if action_id in self._actions_with_noops:
+                self.active_precondition_contexts.setdefault(action_id, set()).add(ctx)
+                for nk, nv in prev_facts.items():
+                    if nk.startswith("nbr_") and isinstance(nv, int) and nv > 0:
+                        self.precondition_features.setdefault(action_id, set()).add(nv)
+
+    def get_precondition_ready_action(
+        self,
+        avail_set: set[str | int],
+        curr_facts: Mapping[str, Any],
+        tried_edges: Mapping[tuple[str | int, str], Any],
+    ) -> str | int | None:
+        """Return an untried context-conditioned action whose learned precondition holds."""
+        ctx = self.extract_local_context(curr_facts)
+        if ctx is None:
+            return None
+        for aid in sorted(self.active_precondition_contexts, key=str):
+            if aid not in avail_set or (aid, "") in tried_edges:
+                continue
+            if ctx in self.active_precondition_contexts[aid]:
+                return aid
+        return None
+
+    def get_precondition_target_features(self, avail_set: set[str | int]) -> set[int]:
+        """Return union of neighbor features known to enable available conditioned actions."""
+        out: set[int] = set()
+        for aid in avail_set:
+            out.update(self.precondition_features.get(aid, ()))
+        return out
 
     def context_precondition_adjustment(
         self,
