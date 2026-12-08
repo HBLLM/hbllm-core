@@ -1,0 +1,400 @@
+"""Unit tests for dynamic bottom-up compositional planning & recursive macro promotion."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from hbllm.hcir.bytecode import InstructionStream, Opcode
+from hbllm.hcir.graph import SkillNode
+from hbllm.hcir.interpreter import SyscallAllowlist
+from hbllm.hcir.nodes import HCIRNodeType
+from hbllm.hcir.planning.plan_composer import (
+    CompositionalPlanEngine,
+    extract_planning_predicates,
+)
+from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
+from hbllm.hcir.planning.universal_types import (
+    GoalSpec,
+    PlannedExecution,
+    PlannedStep,
+    SymbolicObservation,
+    compile_symbolic_plan_to_stream,
+)
+from hbllm.hcir.skills.library_learner import LibraryLearner
+from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+
+def test_level1_micro_plan_skills_are_homoiconic_and_allowlist_clean() -> None:
+    """Every Level-1 micro-plan SkillNode must carry executable bytecode and pass allowlist."""
+    engine = CompositionalPlanEngine(tenant_id="tenant_plan_l1")
+    allowlist = SyscallAllowlist(strict=True)
+    assert len(engine.micro_skills) >= 12
+    for name, sk in engine.micro_skills.items():
+        assert isinstance(sk, SkillNode)
+        assert sk.precondition_pattern
+        assert sk.postcondition_pattern is not None
+        assert sk.postcondition_pattern.get("primitive") == name
+        assert sk.bytecode_stream is not None
+        stream = InstructionStream(**sk.bytecode_stream)
+        opcodes = [ins.opcode for ins in stream.instructions]
+        assert Opcode.UNIFY in opcodes
+        assert Opcode.CALL in opcodes
+        assert opcodes[-1] == Opcode.RETURN
+        for ins in stream.instructions:
+            if ins.opcode == Opcode.EXECUTE:
+                cap = str((ins.params or {}).get("capability", ""))
+                assert allowlist.classify(cap) == "allowed"
+
+
+def test_dynamic_composition_promotes_l2_and_recursive_l3_via_library_learner() -> None:
+    """Winning multi-phase chains promote to Level-2 composites, fold into Level-3, and feed LibraryLearner."""
+    tw = TieredWorkspace(tenant_id="tenant_comp")
+    learner = LibraryLearner()
+    engine = CompositionalPlanEngine(tenant_id="tenant_comp")
+
+    preds = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=False,
+        has_induced_goal=True,
+        has_goal_distance=True,
+        has_state_vars=True,
+        has_target_vars=True,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=True,
+        has_non_ego_active=False,
+    )
+
+    def _run_phase(active_name: str) -> None:
+        handlers: dict[str, Callable[[], str | None]] = {
+            spec_name: (lambda n=spec_name: f"exec_{n}" if n == active_name else None)
+            for spec_name in engine.micro_skills
+        }
+        res, prim, _ = engine.select_and_execute(preds, handlers)
+        assert res == f"exec_{active_name}"
+        assert prim == active_name
+
+    # Episode 1: two-phase win (perceptual_topology -> counterfactual_var_align)
+    _run_phase("perceptual_topology")
+    engine.record_outcome(progressed=True, is_success=False, is_failure=False, was_noop=False)
+    _run_phase("counterfactual_var_align")
+    engine.record_outcome(progressed=True, is_success=True, is_failure=False, was_noop=False)
+
+    stats1 = engine.consolidate_composite_plans(
+        library_learner=learner, workspace=tw, tenant_id="tenant_comp"
+    )
+    assert stats1.promoted_this_pass == 1
+    assert stats1.l2_composite_plans == 1
+    l2_skill = next(iter(engine.composite_skills.values()))
+    assert (l2_skill.properties or {}).get("hierarchy_level") == 2
+    assert (l2_skill.properties or {}).get("plan_chain") == [
+        "perceptual_topology",
+        "counterfactual_var_align",
+    ]
+    l2_stream = InstructionStream(**(l2_skill.bytecode_stream or {}))
+    assert sum(1 for i in l2_stream.instructions if i.opcode == Opcode.CALL) == 2
+
+    # Episode 2: deeper winning chain embedding the L2 composite sub-chain triggers L3 folding
+    engine.reset_episode(retain_knowledge=True)
+    _run_phase("causal_precondition_act")
+    engine.record_outcome(progressed=True, is_success=False, is_failure=False, was_noop=False)
+    _run_phase("perceptual_topology")
+    engine.record_outcome(progressed=True, is_success=False, is_failure=False, was_noop=False)
+    _run_phase("counterfactual_var_align")
+    engine.record_outcome(progressed=True, is_success=True, is_failure=False, was_noop=False)
+
+    stats2 = engine.consolidate_composite_plans(
+        library_learner=learner, workspace=tw, tenant_id="tenant_comp"
+    )
+    assert stats2.l2_composite_plans == 2
+    l3_skills = [
+        sk
+        for sk in engine.composite_skills.values()
+        if (sk.properties or {}).get("hierarchy_level") == 3
+    ]
+    assert len(l3_skills) == 1
+    l3_props = l3_skills[0].properties or {}
+    assert l2_skill.id in (l3_props.get("child_skill_ids") or ())
+    assert l3_skills[0].id in tw.brain.graph.nodes
+
+    # Both streams drained into LibraryLearner (wake traces recorded across both episodes)
+    assert len(learner.wake_traces) >= 2
+    brain_skills = [
+        n
+        for n in tw.brain.graph.nodes_by_type(HCIRNodeType.SKILL)
+        if "plan_composite_skill" in (getattr(n, "tags", ()) or ())
+    ]
+    assert len(brain_skills) == 2
+
+
+def test_context_beta_reordering_preserves_cold_start_and_adapts_online() -> None:
+    """Cold start follows base priority; repeated no-ops/successes dynamically reorder Tier 2 while keeping Tier 2 > Tier 3."""
+    engine = CompositionalPlanEngine()
+    preds = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=False,
+        has_induced_goal=True,
+        has_goal_distance=True,
+        has_state_vars=True,
+        has_target_vars=True,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=False,
+        has_non_ego_active=False,
+    )
+    called_order: list[str] = []
+
+    def _make_handlers(*, fail_topo: bool = False) -> dict[str, Callable[[], str | None]]:
+        called_order.clear()
+        out: dict[str, Callable[[], str | None]] = {}
+        for name in engine.micro_skills:
+
+            def _h(n: str = name) -> str | None:
+                called_order.append(n)
+                if fail_topo and n in {"continuous_control", "perceptual_topology"}:
+                    return None
+                if n in {"continuous_control", "perceptual_topology", "counterfactual_var_align"}:
+                    return f"hit_{n}"
+                if n == "frontier_discovery":
+                    return "hit_frontier"
+                return None
+
+            out[name] = _h
+        return out
+
+    # Cold start: continuous_control (80) > perceptual_topology (75) > counterfactual_var_align (60)
+    res0, prim0, _ = engine.select_and_execute(preds, _make_handlers())
+    assert prim0 == "continuous_control"
+    assert res0 == "hit_continuous_control"
+    assert called_order == ["continuous_control"]
+
+    # Record repeated no-ops on continuous_control & perceptual_topology and successes on counterfactual_var_align
+    for _ in range(20):
+        engine.select_and_execute(preds, _make_handlers())
+        engine.record_outcome(progressed=False, is_success=False, is_failure=False, was_noop=True)
+    for _ in range(20):
+        engine.select_and_execute(
+            preds,
+            {
+                **{k: (lambda: None) for k in engine.micro_skills},
+                "perceptual_topology": lambda: "hit_perceptual_topology",
+            },
+        )
+        engine.record_outcome(progressed=False, is_success=False, is_failure=False, was_noop=True)
+    for _ in range(15):
+        engine.select_and_execute(preds, _make_handlers(fail_topo=True))
+        engine.record_outcome(progressed=True, is_success=True, is_failure=False, was_noop=False)
+        engine.reset_episode(retain_knowledge=True)
+
+    # Clear composites so we directly test Tier-2 Bayesian priority adaptation
+    engine.composite_skills.clear()
+    res1, prim1, _ = engine.select_and_execute(preds, _make_handlers())
+    assert prim1 == "counterfactual_var_align"
+    assert res1 == "hit_counterfactual_var_align"
+
+    # Even if frontier_discovery (Tier 3) gets many successes, Tier-2 continuous_control still outranks Tier 3
+    for _ in range(10):
+        handlers_t3 = {
+            name: (lambda n=name: "t3" if n == "frontier_discovery" else None)
+            for name in engine.micro_skills
+        }
+        engine.select_and_execute(preds, handlers_t3)
+        engine.record_outcome(progressed=True, is_success=True, is_failure=False, was_noop=False)
+        engine.reset_episode(retain_knowledge=True)
+
+    _, prim2, _ = engine.select_and_execute(preds, _make_handlers())
+    assert prim2 != "frontier_discovery"
+
+
+def test_universal_planner_persists_hydrates_and_chains_composite_plan() -> None:
+    """UniversalSymbolicPlanner persists composed plan into brain tier, hydrates into fresh planner, and steps stages."""
+    tw = TieredWorkspace(tenant_id="tenant_hydrate")
+    planner1 = UniversalSymbolicPlanner()
+
+    obs_a = SymbolicObservation(
+        facts={"state_vars": {"a": 0}, "phase": 0},
+        available_actions=(1, 2),
+        goals=(GoalSpec(goal_id="g", target_facts={"phase": 2}),),
+        goal_distance=2.0,
+        metadata={
+            "target_state_vars": {"a": 1},
+            "perceptual_graph": {"ego": (0, 0), "entities": []},
+        },
+    )
+    obs_b = SymbolicObservation(
+        facts={"state_vars": {"a": 1}, "phase": 1},
+        available_actions=(1, 2),
+        goals=(GoalSpec(goal_id="g", target_facts={"phase": 2}),),
+        goal_distance=1.0,
+        metadata={
+            "target_state_vars": {"a": 1},
+            "perceptual_graph": {"ego": (0, 0), "entities": []},
+        },
+    )
+
+    # Simulate two productive phases using the internal composer directly & verify persistence/hydration
+    preds = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=True,
+        has_induced_goal=False,
+        has_goal_distance=True,
+        has_state_vars=True,
+        has_target_vars=True,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=True,
+        has_non_ego_active=False,
+    )
+    planner1._plan_composer.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in planner1._plan_composer.micro_skills},
+            "perceptual_topology": lambda: PlannedExecution(
+                steps=[PlannedStep(action_id=1)],
+                goal_id="g",
+                instruction_stream=compile_symbolic_plan_to_stream([PlannedStep(1)], goal_id="g"),
+                branch="topo_test",
+            ),
+        },
+    )
+    planner1._plan_composer.record_outcome(
+        progressed=True, is_success=False, is_failure=False, was_noop=False
+    )
+    planner1._plan_composer.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in planner1._plan_composer.micro_skills},
+            "counterfactual_var_align": lambda: PlannedExecution(
+                steps=[PlannedStep(action_id=2)],
+                goal_id="g",
+                instruction_stream=compile_symbolic_plan_to_stream([PlannedStep(2)], goal_id="g"),
+                branch="cf_test",
+            ),
+        },
+    )
+    planner1._plan_composer.record_outcome(
+        progressed=True, is_success=True, is_failure=False, was_noop=False
+    )
+    planner1._plan_composer.consolidate_composite_plans(workspace=tw, tenant_id="tenant_hydrate")
+
+    planner2 = UniversalSymbolicPlanner()
+    hydrated = planner2.hydrate_from_workspace(tw)
+    assert hydrated >= 1
+    assert len(planner2._plan_composer.composite_skills) == 1
+
+    # Stage 0 returns None -> automatically advances to stage 1 ('counterfactual_var_align')
+    stage_calls: list[str] = []
+
+    def _topo_none() -> Any:
+        stage_calls.append("perceptual_topology")
+        return None
+
+    def _cf_hit() -> PlannedExecution:
+        stage_calls.append("counterfactual_var_align")
+        return PlannedExecution(
+            steps=[PlannedStep(action_id=2)],
+            goal_id=obs_b.goals[0].goal_id,
+            instruction_stream=compile_symbolic_plan_to_stream([PlannedStep(2)], goal_id="g"),
+            branch="cf_test",
+        )
+
+    res, prim, comp_id = planner2._plan_composer.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in planner2._plan_composer.micro_skills},
+            "perceptual_topology": _topo_none,
+            "counterfactual_var_align": _cf_hit,
+        },
+    )
+    assert obs_a.facts["phase"] == 0
+    assert res is not None and prim == "counterfactual_var_align"
+    assert comp_id is not None and comp_id in planner2._plan_composer.composite_skills
+    assert stage_calls == ["perceptual_topology", "counterfactual_var_align"]
+
+
+def test_tier3_exploration_never_promoted_and_stalled_stage_advances() -> None:
+    """Tier-3 exploration must never enter composite chains, and stalled composite stages auto-advance."""
+    engine = CompositionalPlanEngine()
+    preds = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=False,
+        has_induced_goal=True,
+        has_goal_distance=True,
+        has_state_vars=True,
+        has_target_vars=True,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=False,
+        has_non_ego_active=False,
+    )
+
+    # Part A: frontier_discovery (Tier 3) followed by perceptual_topology (Tier 2) -> win
+    engine.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "frontier_discovery": lambda: "explore",
+        },
+    )
+    engine.record_outcome(progressed=False, is_success=False, is_failure=False, was_noop=False)
+    engine.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "perceptual_topology": lambda: "topo",
+        },
+    )
+    engine.record_outcome(progressed=True, is_success=True, is_failure=False, was_noop=False)
+    stats = engine.consolidate_composite_plans()
+    assert stats.promoted_this_pass == 0
+    assert engine.composite_skills == {}
+
+    # Part B: Promote valid Tier-2 composite [perceptual_topology, counterfactual_var_align]
+    engine.reset_episode(retain_knowledge=True)
+    engine.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "perceptual_topology": lambda: "topo",
+        },
+    )
+    engine.record_outcome(progressed=True, is_success=False, is_failure=False, was_noop=False)
+    engine.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "counterfactual_var_align": lambda: "cf",
+        },
+    )
+    engine.record_outcome(progressed=True, is_success=True, is_failure=False, was_noop=False)
+    stats2 = engine.consolidate_composite_plans()
+    assert stats2.promoted_this_pass == 1
+    engine.reset_episode(retain_knowledge=True)
+
+    both_handlers = {
+        **{k: (lambda: None) for k in engine.micro_skills},
+        "perceptual_topology": lambda: "topo",
+        "counterfactual_var_align": lambda: "cf",
+    }
+    # Execute stage 0 twice with no-op outcomes
+    _, p0, cid0 = engine.select_and_execute(preds, both_handlers)
+    assert p0 == "perceptual_topology" and cid0 is not None
+    engine.record_outcome(progressed=False, is_success=False, is_failure=False, was_noop=True)
+    _, p1, cid1 = engine.select_and_execute(preds, both_handlers)
+    assert p1 == "perceptual_topology" and cid1 == cid0
+    engine.record_outcome(progressed=False, is_success=False, is_failure=False, was_noop=True)
+
+    # Third call automatically advances to stage 1 even though stage 0 handler still returns non-None
+    res2, p2, cid2 = engine.select_and_execute(preds, both_handlers)
+    assert res2 == "cf"
+    assert p2 == "counterfactual_var_align"
+    assert cid2 == cid0

@@ -399,7 +399,16 @@ class AutonomousEpistemicEngine:
             else "default"
         )
         generalized_rules = self.planner.generalize_rules(workspace=self.tiered_workspace)
-        summary: dict[str, Any] = {"generalized_rules": generalized_rules, "promoted_count": 0}
+        comp_stats = self.planner._plan_composer.consolidate_composite_plans(
+            library_learner=self.library_learner,
+            workspace=self.tiered_workspace,
+            tenant_id=eff_tenant,
+        )
+        summary: dict[str, Any] = {
+            "generalized_rules": generalized_rules,
+            "promoted_count": 0,
+            "composite_plans_promoted": comp_stats.promoted_this_pass,
+        }
         if len(self.library_learner.wake_traces) >= 2:
             if len(self.library_learner.wake_traces) > 16:
                 self.library_learner.wake_traces = self.library_learner.wake_traces[-16:]

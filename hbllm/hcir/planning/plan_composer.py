@@ -1,0 +1,799 @@
+"""Dynamic Compositional Planning Engine unified with Wake-Sleep Library Learning.
+
+Models planning capabilities as Level-1 homoiconic ``SkillNode`` micro-plans with
+symbolic preconditions, postconditions, and executable ISA v2 ``InstructionStream``s
+that dynamically compose into Level-2+ / Level-3+ macro-plan ``SkillNode``s via
+``Opcode.CALL`` and ``LibraryLearner``, ranked by empirical context-scoped Beta
+posteriors.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+from hbllm.hcir.graph import NodeLifecycle, SkillNode
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import Provenance, Scope
+
+T = TypeVar("T")
+
+_CONTEXT_KEY_ORDER: tuple[str, ...] = (
+    "has_ego",
+    "has_perceptual_graph",
+    "has_explicit_goals",
+    "has_var_alignment",
+    "has_actuator_bounds",
+    "has_non_ego_active",
+)
+_MAX_COMPOSITE_SKILLS = 32
+
+
+@dataclass(frozen=True)
+class MicroPlanSpec:
+    """Declarative descriptor for an irreducible Level-1 planning micro-skill."""
+
+    name: str
+    tier: int
+    base_priority: float
+    precondition_predicates: tuple[str, ...]
+    postcondition_effect: str
+    description: str
+
+
+@dataclass(frozen=True)
+class PlanCompositionStats:
+    """Summary metrics emitted when consolidating compositional plan hierarchies."""
+
+    l1_micro_plans: int
+    l2_composite_plans: int
+    promoted_this_pass: int
+    active_chain: tuple[str, ...] = ()
+
+
+DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
+    MicroPlanSpec(
+        name="belief_mcts_goal",
+        tier=2,
+        base_priority=100.0,
+        precondition_predicates=("has_explicit_goals",),
+        postcondition_effect="goal_progress",
+        description="Search belief tree under explicit symbolic goal specifications.",
+    ),
+    MicroPlanSpec(
+        name="symbolic_rule_search",
+        tier=2,
+        base_priority=90.0,
+        precondition_predicates=("has_rules",),
+        postcondition_effect="goal_progress",
+        description="Forward symbolic search over induced transition rules.",
+    ),
+    MicroPlanSpec(
+        name="subgoal_backchain",
+        tier=2,
+        base_priority=85.0,
+        precondition_predicates=("has_rules",),
+        postcondition_effect="precondition_unlocked",
+        description="Backward-chain unmet symbolic rule preconditions into active subgoals.",
+    ),
+    MicroPlanSpec(
+        name="continuous_control",
+        tier=2,
+        base_priority=80.0,
+        precondition_predicates=("always",),
+        postcondition_effect="goal_progress",
+        description="Synthesize SE(2) or continuous manifold control actions.",
+    ),
+    MicroPlanSpec(
+        name="perceptual_topology",
+        tier=2,
+        base_priority=75.0,
+        precondition_predicates=("has_perceptual_graph",),
+        postcondition_effect="topology_navigated",
+        description="Navigate topological cut-sets and interactable entity structures.",
+    ),
+    MicroPlanSpec(
+        name="causal_precondition_act",
+        tier=2,
+        base_priority=70.0,
+        precondition_predicates=("has_causal_precondition",),
+        postcondition_effect="precondition_unlocked",
+        description="Trigger non-locomotion actions whose causal preconditions are satisfied.",
+    ),
+    MicroPlanSpec(
+        name="non_ego_global_dynamics",
+        tier=2,
+        base_priority=65.0,
+        precondition_predicates=("has_non_ego_active",),
+        postcondition_effect="non_ego_progressed",
+        description="Plan actions over factored non-ego entity dynamics.",
+    ),
+    MicroPlanSpec(
+        name="counterfactual_var_align",
+        tier=2,
+        base_priority=60.0,
+        precondition_predicates=("has_var_alignment",),
+        postcondition_effect="var_aligned",
+        description="Run bounded counterfactual search to align symbolic state slots.",
+    ),
+    MicroPlanSpec(
+        name="goal_descent_search",
+        tier=2,
+        base_priority=55.0,
+        precondition_predicates=("has_any_goal", "has_goal_distance"),
+        postcondition_effect="goal_progress",
+        description="Descend empirical goal distance over observed transition graphs.",
+    ),
+    MicroPlanSpec(
+        name="belief_mcts_explore",
+        tier=3,
+        base_priority=40.0,
+        precondition_predicates=("always",),
+        postcondition_effect="info_gained",
+        description="Explore uncertain transitions via belief-tree simulation when no explicit goal exists.",
+    ),
+    MicroPlanSpec(
+        name="frontier_discovery",
+        tier=3,
+        base_priority=30.0,
+        precondition_predicates=("always",),
+        postcondition_effect="info_gained",
+        description="Select high-information unprobed candidate actions on the epistemic frontier.",
+    ),
+    MicroPlanSpec(
+        name="safe_fallback_step",
+        tier=3,
+        base_priority=10.0,
+        precondition_predicates=("always",),
+        postcondition_effect="safe_step",
+        description="Select minimum-risk non-looping action avoiding known hazards and dead ends.",
+    ),
+)
+
+
+def extract_planning_predicates(
+    *,
+    has_perceptual_graph: bool,
+    has_ego: bool,
+    has_explicit_goals: bool,
+    has_induced_goal: bool,
+    has_goal_distance: bool,
+    has_state_vars: bool,
+    has_target_vars: bool,
+    has_rules: bool,
+    has_consolidated_skills: bool,
+    has_actuator_bounds: bool,
+    has_causal_precondition: bool,
+    has_non_ego_active: bool,
+) -> dict[str, bool]:
+    """Compute O(1) symbolic context predicates governing micro-plan applicability."""
+    return {
+        "always": True,
+        "has_perceptual_graph": has_perceptual_graph,
+        "has_ego": has_ego,
+        "has_explicit_goals": has_explicit_goals,
+        "has_any_goal": has_explicit_goals or has_induced_goal,
+        "has_goal_distance": has_goal_distance,
+        "has_var_alignment": has_state_vars and has_target_vars,
+        "has_rules": has_rules,
+        "has_consolidated_skills": has_consolidated_skills,
+        "has_actuator_bounds": has_actuator_bounds,
+        "has_causal_precondition": has_causal_precondition,
+        "has_non_ego_active": has_non_ego_active,
+    }
+
+
+def structural_context_key(predicates: Mapping[str, bool]) -> str:
+    """Return a stable canonical context signature from active structural predicates."""
+    active = [k for k in _CONTEXT_KEY_ORDER if predicates.get(k, False)]
+    return "|".join(active) if active else "minimal"
+
+
+def build_level1_micro_plan_skill(spec: MicroPlanSpec, *, tenant_id: str = "default") -> SkillNode:
+    """Construct a Level-1 homoiconic `SkillNode` wrapping a single planning micro-strategy."""
+    pre_pattern = {pred: True for pred in spec.precondition_predicates}
+    stream = InstructionStream(
+        author="compositional_plan_seed",
+        description=f"Level-1 planning micro-skill for {spec.name}",
+        instructions=[
+            Instruction(
+                opcode=Opcode.UNIFY,
+                cost_estimate=5,
+                params={"pattern": dict(pre_pattern), "bind": "$r0"},
+            ),
+            Instruction(
+                opcode=Opcode.CALL,
+                cost_estimate=10,
+                params={
+                    "goal_pattern": {"intent": "micro_plan", "primitive": spec.name},
+                    "bind": "$r1",
+                },
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r1"]}),
+        ],
+    )
+    return SkillNode(
+        id=f"skill_plan_l1_{spec.name}",
+        skill_name=f"plan_{spec.name}",
+        description=spec.description,
+        parameters=[
+            {"name": "context", "role": "state_predicates", "required": True, "default": None}
+        ],
+        precondition_pattern=pre_pattern,
+        postcondition_pattern={
+            "intent": "micro_plan",
+            "primitive": spec.name,
+            "effect": spec.postcondition_effect,
+        },
+        bytecode_stream=stream.model_dump(),
+        alpha_success=3.0,
+        beta_failure=1.0,
+        success_rate=0.75,
+        invocation_count=0,
+        lifecycle=NodeLifecycle.ACTIVE,
+        provenance=Provenance(created_by="compositional_plan_seed"),
+        scope=Scope(tenant_id=tenant_id),
+        properties={
+            "hierarchy_level": 1,
+            "primitive": spec.name,
+            "tier": spec.tier,
+            "base_priority": spec.base_priority,
+        },
+        tags=["plan_l1_micro", spec.name],
+    )
+
+
+def build_composite_plan_skill(
+    chain: Sequence[str],
+    *,
+    context_predicates: Mapping[str, bool],
+    context_key: str,
+    hierarchy_level: int = 2,
+    child_skill_ids: Sequence[str] = (),
+    alpha_init: float = 3.0,
+    tenant_id: str = "default",
+) -> SkillNode:
+    """Construct a Level-2+ / Level-3+ composite `SkillNode` chaining micro-plans via CALL."""
+    clean_chain = [str(step) for step in chain if step]
+    chain_str = "->".join(clean_chain)
+    digest = hashlib.sha256(f"{context_key}:{chain_str}".encode()).hexdigest()[:10]
+    pre_pattern = {
+        str(k): True for k, v in sorted(context_predicates.items()) if v and k != "always"
+    }
+    instructions: list[Instruction] = [
+        Instruction(
+            opcode=Opcode.UNIFY,
+            cost_estimate=5,
+            params={"pattern": dict(pre_pattern), "bind": "$r0"},
+        )
+    ]
+    call_targets: list[dict[str, Any]] = (
+        [{"intent": "composite_plan", "skill_id": str(sid)} for sid in child_skill_ids]
+        if child_skill_ids
+        else [{"intent": "micro_plan", "primitive": step} for step in clean_chain]
+    )
+    for goal_pat in call_targets:
+        instructions.append(
+            Instruction(
+                opcode=Opcode.CALL,
+                cost_estimate=10,
+                params={"goal_pattern": goal_pat, "bind": "$r1"},
+            )
+        )
+    instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r1"]}))
+    stream = InstructionStream(
+        author="compositional_plan_learner",
+        description=f"Level-{hierarchy_level} composite plan ({chain_str})",
+        instructions=instructions,
+    )
+    return SkillNode(
+        id=f"skill_plan_l{hierarchy_level}_{digest}",
+        skill_name=f"composite_plan_l{hierarchy_level}_{digest}",
+        description=f"Composed plan chain: {chain_str} [ctx={context_key}]",
+        parameters=[
+            {"name": "context", "role": "state_predicates", "required": True, "default": None}
+        ],
+        precondition_pattern=pre_pattern,
+        postcondition_pattern={
+            "intent": "composite_plan",
+            "produces": "goal_progress",
+            "chain_len": len(clean_chain),
+        },
+        bytecode_stream=stream.model_dump(),
+        alpha_success=alpha_init,
+        beta_failure=1.0,
+        success_rate=alpha_init / (alpha_init + 1.0),
+        invocation_count=1,
+        lifecycle=NodeLifecycle.ACTIVE,
+        provenance=Provenance(created_by="compositional_plan_learner"),
+        scope=Scope(tenant_id=tenant_id),
+        properties={
+            "hierarchy_level": hierarchy_level,
+            "plan_chain": clean_chain,
+            "context_key": context_key,
+            "child_skill_ids": list(child_skill_ids),
+        },
+        tags=["plan_composite_skill", "auto_composed"],
+    )
+
+
+def _predicates_match(pattern: Mapping[str, Any] | None, predicates: Mapping[str, bool]) -> bool:
+    if not pattern:
+        return True
+    return all(bool(predicates.get(str(k), False)) == bool(v) for k, v in pattern.items())
+
+
+def _find_child_folding(
+    chain: tuple[str, ...], composite_skills: Mapping[str, SkillNode]
+) -> tuple[int, tuple[str, ...]]:
+    """Detect whether `chain` strictly contains an existing promoted composite sub-chain."""
+    best_level = 1
+    children: list[str] = []
+    # Greedily check longest matching existing sub-chains first
+    sorted_existing = sorted(
+        composite_skills.values(),
+        key=lambda sk: (
+            int((sk.properties or {}).get("hierarchy_level", 2)),
+            len((sk.properties or {}).get("plan_chain") or ()),
+        ),
+        reverse=True,
+    )
+    matched_intervals: list[tuple[int, int, SkillNode]] = []
+    n = len(chain)
+    for sk in sorted_existing:
+        sub = tuple(str(x) for x in ((sk.properties or {}).get("plan_chain") or ()))
+        m = len(sub)
+        if m < 2 or m >= n:
+            continue
+        lvl = int((sk.properties or {}).get("hierarchy_level", 2))
+        for start in range(0, n - m + 1):
+            if chain[start : start + m] == sub and not any(
+                not (start + m <= a or start >= b) for a, b, _ in matched_intervals
+            ):
+                matched_intervals.append((start, start + m, sk))
+                best_level = max(best_level, lvl)
+                break
+    if not matched_intervals:
+        return 2, ()
+    matched_intervals.sort(key=lambda item: item[0])
+    cursor = 0
+    for start, end, sk in matched_intervals:
+        while cursor < start:
+            children.append(f"skill_plan_l1_{chain[cursor]}")
+            cursor += 1
+        children.append(sk.id)
+        cursor = end
+    while cursor < n:
+        children.append(f"skill_plan_l1_{chain[cursor]}")
+        cursor += 1
+    return best_level + 1, tuple(children)
+
+
+class CompositionalPlanEngine:
+    """Goal-directed dynamic composer for Level-1 micro-plans and Level-2+ macro-plans."""
+
+    def __init__(
+        self,
+        specs: Sequence[MicroPlanSpec] = DEFAULT_MICRO_PLAN_SPECS,
+        *,
+        tenant_id: str = "default",
+    ) -> None:
+        self._tenant_id = tenant_id
+        self._specs: dict[str, MicroPlanSpec] = {s.name: s for s in specs}
+        self.micro_skills: dict[str, SkillNode] = {
+            s.name: build_level1_micro_plan_skill(s, tenant_id=tenant_id) for s in specs
+        }
+        self.composite_skills: dict[str, SkillNode] = {}
+        self._context_beta: dict[tuple[str, str], list[float]] = {}
+        self._episode_phases: list[str] = []
+        self._episode_context_preds: dict[str, bool] = {}
+        self._episode_context_key: str = "minimal"
+        self._last_selected_primitive: str | None = None
+        self._last_selected_composite_id: str | None = None
+        self._last_context_key: str = "minimal"
+        self._active_composite_id: str | None = None
+        self._active_stage_idx: int = 0
+        self._active_stage_stalls: int = 0
+        self._completed_traces: list[tuple[str, dict[str, bool], tuple[str, ...]]] = []
+        self._pending_streams: list[InstructionStream] = []
+
+    def _beta_pair(self, ctx_key: str, item_key: str) -> list[float]:
+        key = (ctx_key, item_key)
+        pair = self._context_beta.get(key)
+        if pair is None:
+            pair = [2.0, 2.0]
+            self._context_beta[key] = pair
+        return pair
+
+    def _context_beta_mean(self, ctx_key: str, item_key: str) -> float:
+        pair = self._context_beta.get((ctx_key, item_key))
+        if pair is None:
+            return 0.5
+        return pair[0] / max(1e-6, pair[0] + pair[1])
+
+    def _priority_boost(self, ctx_key: str, prim_name: str) -> float:
+        pair = self._context_beta.get((ctx_key, prim_name))
+        if pair is None:
+            return 0.0
+        a, b = pair[0], pair[1]
+        if (a + b - 4.0) < 3.0:
+            return 0.0
+        return max(-12.0, min(18.0, 30.0 * ((a / max(1e-6, a + b)) - 0.5)))
+
+    def _is_valid_tier2_chain(self, chain: Sequence[Any]) -> bool:
+        """Return True iff `chain` has >= 2 stages and every stage is a Tier-2 model-based skill."""
+        if len(chain) < 2:
+            return False
+        return all((spec := self._specs.get(str(p))) is not None and spec.tier == 2 for p in chain)
+
+    def hydrate_composite_skill(self, skill: SkillNode) -> bool:
+        """Merge a persisted composite planning `SkillNode` from workspace storage."""
+        if "plan_composite_skill" not in (skill.tags or ()):
+            return False
+        chain = (skill.properties or {}).get("plan_chain")
+        if not isinstance(chain, list) or not self._is_valid_tier2_chain(chain):
+            return False
+        existing = self.composite_skills.get(skill.id)
+        if existing is not None and (
+            existing.invocation_count > skill.invocation_count
+            or (
+                existing.invocation_count == skill.invocation_count
+                and existing.alpha_success >= skill.alpha_success
+            )
+        ):
+            return False
+        self.composite_skills[skill.id] = skill
+        return True
+
+    def _record_selection(
+        self,
+        *,
+        prim_name: str,
+        composite_id: str | None,
+        ctx_key: str,
+        predicates: Mapping[str, bool],
+    ) -> None:
+        self._last_selected_primitive = prim_name
+        self._last_selected_composite_id = composite_id
+        self._last_context_key = ctx_key
+        self._episode_context_key = ctx_key
+        for k, v in predicates.items():
+            if v:
+                self._episode_context_preds[str(k)] = True
+        spec = self._specs.get(prim_name)
+        if spec is not None and spec.tier == 2:
+            if not self._episode_phases or self._episode_phases[-1] != prim_name:
+                self._episode_phases.append(prim_name)
+
+    def select_and_execute(
+        self,
+        predicates: Mapping[str, bool],
+        handlers: Mapping[str, Callable[[], T | None]],
+    ) -> tuple[T | None, str | None, str | None]:
+        """Compose & execute matching composite skills first, then Tier 2 -> Tier 3 micro-plans."""
+        ctx_key = structural_context_key(predicates)
+
+        # Phase A (Tier 1): Resume active composite plan or select highest-utility matching composite
+        candidate_composites: list[SkillNode] = []
+        if self._active_composite_id is not None:
+            active_sk = self.composite_skills.get(self._active_composite_id)
+            if (
+                active_sk is not None
+                and active_sk.alpha_success >= 3.0
+                and active_sk.reliability_mean >= 0.60
+                and self._is_valid_tier2_chain((active_sk.properties or {}).get("plan_chain") or ())
+                and _predicates_match(active_sk.precondition_pattern, predicates)
+            ):
+                candidate_composites.append(active_sk)
+            else:
+                self._active_composite_id = None
+                self._active_stage_idx = 0
+                self._active_stage_stalls = 0
+
+        if not candidate_composites and self.composite_skills:
+            matching = [
+                sk
+                for sk in self.composite_skills.values()
+                if sk.alpha_success >= 3.0
+                and sk.reliability_mean >= 0.60
+                and self._is_valid_tier2_chain((sk.properties or {}).get("plan_chain") or ())
+                and _predicates_match(sk.precondition_pattern, predicates)
+            ]
+            matching.sort(
+                key=lambda sk: (
+                    self._context_beta_mean(ctx_key, sk.id),
+                    sk.reliability_mean,
+                    len((sk.properties or {}).get("plan_chain") or ()),
+                ),
+                reverse=True,
+            )
+            candidate_composites = matching
+
+        for comp_sk in candidate_composites:
+            chain = [str(s) for s in ((comp_sk.properties or {}).get("plan_chain") or ())]
+            start_idx = self._active_stage_idx if comp_sk.id == self._active_composite_id else 0
+            for idx in range(start_idx, len(chain)):
+                prim_name = chain[idx]
+                spec = self._specs.get(prim_name)
+                fn = handlers.get(prim_name)
+                if spec is None or fn is None:
+                    continue
+                if not all(predicates.get(p, False) for p in spec.precondition_predicates):
+                    continue
+                result = fn()
+                if result is not None:
+                    if comp_sk.id != self._active_composite_id or idx != self._active_stage_idx:
+                        self._active_stage_stalls = 0
+                    self._active_composite_id = comp_sk.id
+                    self._active_stage_idx = idx
+                    self._record_selection(
+                        prim_name=prim_name,
+                        composite_id=comp_sk.id,
+                        ctx_key=ctx_key,
+                        predicates=predicates,
+                    )
+                    return result, prim_name, comp_sk.id
+            if comp_sk.id == self._active_composite_id:
+                self._active_composite_id = None
+                self._active_stage_idx = 0
+                self._active_stage_stalls = 0
+
+        # Phase B (Tier 2 -> Tier 3): Dynamic context-scored micro-plan execution
+        for tier in (2, 3):
+            eligible = [
+                spec
+                for spec in self._specs.values()
+                if spec.tier == tier
+                and spec.name in handlers
+                and all(predicates.get(p, False) for p in spec.precondition_predicates)
+            ]
+            eligible.sort(
+                key=lambda s: (
+                    s.base_priority + self._priority_boost(ctx_key, s.name),
+                    s.base_priority,
+                ),
+                reverse=True,
+            )
+            for spec in eligible:
+                result = handlers[spec.name]()
+                if result is not None:
+                    self._record_selection(
+                        prim_name=spec.name,
+                        composite_id=None,
+                        ctx_key=ctx_key,
+                        predicates=predicates,
+                    )
+                    return result, spec.name, None
+
+        return None, None, None
+
+    def record_outcome(
+        self,
+        *,
+        progressed: bool,
+        is_success: bool,
+        is_failure: bool,
+        was_noop: bool,
+    ) -> None:
+        """Update empirical context-scoped Beta posteriors and capture winning chains."""
+        prim = self._last_selected_primitive
+        if prim is None:
+            return
+        ctx_key = self._last_context_key
+        pair = self._beta_pair(ctx_key, prim)
+        if is_success:
+            pair[0] += 1.5
+        elif progressed:
+            pair[0] += 0.5
+        elif is_failure:
+            pair[1] += 1.5
+        elif was_noop:
+            pair[1] += 0.35
+
+        comp_id = self._last_selected_composite_id
+        if comp_id is not None and comp_id in self.composite_skills:
+            comp_pair = self._beta_pair(ctx_key, comp_id)
+            if is_success:
+                comp_pair[0] += 1.5
+            elif progressed:
+                comp_pair[0] += 0.5
+            elif is_failure:
+                comp_pair[1] += 1.5
+            elif was_noop:
+                comp_pair[1] += 0.35
+
+        if is_success or is_failure:
+            micro = self.micro_skills.get(prim)
+            if micro is not None:
+                a_new = micro.alpha_success + (1.0 if is_success else 0.0)
+                b_new = micro.beta_failure + (1.0 if is_failure else 0.0)
+                self.micro_skills[prim] = micro.model_copy(
+                    update={
+                        "alpha_success": a_new,
+                        "beta_failure": b_new,
+                        "invocation_count": micro.invocation_count + 1,
+                        "success_rate": a_new / max(1e-9, a_new + b_new),
+                    }
+                )
+            if comp_id is not None and comp_id in self.composite_skills:
+                csk = self.composite_skills[comp_id]
+                ca_new = csk.alpha_success + (1.0 if is_success else 0.0)
+                cb_new = csk.beta_failure + (1.0 if is_failure else 0.0)
+                self.composite_skills[comp_id] = csk.model_copy(
+                    update={
+                        "alpha_success": ca_new,
+                        "beta_failure": cb_new,
+                        "invocation_count": csk.invocation_count + 1,
+                        "success_rate": ca_new / max(1e-9, ca_new + cb_new),
+                    }
+                )
+            if is_failure and self._active_composite_id is not None:
+                self._active_composite_id = None
+                self._active_stage_idx = 0
+                self._active_stage_stalls = 0
+
+        if self._active_composite_id is not None and not is_failure:
+            active_sk = self.composite_skills.get(self._active_composite_id)
+            active_chain = (
+                (active_sk.properties or {}).get("plan_chain") or ()
+                if active_sk is not None
+                else ()
+            )
+            if progressed or is_success:
+                self._active_stage_stalls = 0
+            elif was_noop or not progressed:
+                self._active_stage_stalls += 1
+                if self._active_stage_stalls >= 2:
+                    self._active_stage_idx += 1
+                    self._active_stage_stalls = 0
+                    if self._active_stage_idx >= len(active_chain):
+                        self._active_composite_id = None
+                        self._active_stage_idx = 0
+
+        if is_success and len(self._episode_phases) >= 2:
+            chain = tuple(self._episode_phases[:6])
+            self._completed_traces.append(
+                (self._episode_context_key, dict(self._episode_context_preds), chain)
+            )
+            if len(self._completed_traces) > 32:
+                self._completed_traces = self._completed_traces[-32:]
+            stream = InstructionStream(
+                author="compositional_plan_wake",
+                description=f"Winning multi-phase plan chain: {'->'.join(chain)}",
+                instructions=[
+                    Instruction(
+                        opcode=Opcode.CALL,
+                        cost_estimate=10,
+                        params={
+                            "goal_pattern": {"intent": "micro_plan", "primitive": phase},
+                            "bind": "$r0",
+                        },
+                    )
+                    for phase in chain
+                ]
+                + [Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]})],
+            )
+            self._pending_streams.append(stream)
+            if len(self._pending_streams) > 16:
+                self._pending_streams = self._pending_streams[-16:]
+
+    def _persist_composite_skills(
+        self, skills: Sequence[SkillNode], workspace: Any | None, tenant_id: str
+    ) -> None:
+        if workspace is None or not skills:
+            return
+        from hbllm.hcir.workspace import HCIRWorkspaceState
+        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+        target_ws: Any | None
+        grant: Any | None = None
+        eff_tenant = getattr(workspace, "tenant_id", None) or tenant_id or "default"
+        if isinstance(workspace, TieredWorkspace):
+            target_ws = workspace.brain
+            grant = workspace.system_grant
+        elif isinstance(workspace, HCIRWorkspaceState):
+            target_ws = workspace
+        else:
+            target_ws = getattr(workspace, "brain", None)
+        if not isinstance(target_ws, HCIRWorkspaceState):
+            return
+        ops: list[TransactionOperation] = []
+        for sk in skills:
+            data = sk.model_dump()
+            scope_d = data.get("scope")
+            if not isinstance(scope_d, dict):
+                scope_d = {}
+                data["scope"] = scope_d
+            scope_d["tenant_id"] = eff_tenant
+            ops.append(
+                TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=sk.id, node_data=data)
+            )
+        target_ws.commit_operations(
+            ops,
+            author="compositional_plan_learner",
+            grant=grant,
+            tenant_id=eff_tenant,
+        )
+
+    def consolidate_composite_plans(
+        self,
+        *,
+        library_learner: Any | None = None,
+        workspace: Any | None = None,
+        tenant_id: str = "default",
+    ) -> PlanCompositionStats:
+        """Promote winning multi-phase traces into Level-2+ / Level-3+ composite `SkillNode`s."""
+        eff_tenant = getattr(workspace, "tenant_id", None) or tenant_id or self._tenant_id
+        if library_learner is not None and self._pending_streams:
+            for stream in self._pending_streams:
+                library_learner.record_stream(stream, success=True, tenant_id=eff_tenant)
+            self._pending_streams.clear()
+
+        promoted = 0
+        touched: list[SkillNode] = []
+        for ctx_key, ctx_preds, chain in self._completed_traces:
+            if not self._is_valid_tier2_chain(chain):
+                continue
+            level, child_ids = _find_child_folding(chain, self.composite_skills)
+            candidate = build_composite_plan_skill(
+                chain,
+                context_predicates=ctx_preds,
+                context_key=ctx_key,
+                hierarchy_level=level,
+                child_skill_ids=child_ids,
+                tenant_id=eff_tenant,
+            )
+            existing = self.composite_skills.get(candidate.id)
+            if existing is not None:
+                a_new = existing.alpha_success + 1.0
+                updated = existing.model_copy(
+                    update={
+                        "alpha_success": a_new,
+                        "invocation_count": existing.invocation_count + 1,
+                        "success_rate": a_new / max(1e-9, a_new + existing.beta_failure),
+                    }
+                )
+                self.composite_skills[candidate.id] = updated
+                touched.append(updated)
+            else:
+                if len(self.composite_skills) >= _MAX_COMPOSITE_SKILLS:
+                    weakest = min(
+                        self.composite_skills.values(),
+                        key=lambda s: (s.reliability_mean, s.invocation_count),
+                    )
+                    self.composite_skills.pop(weakest.id, None)
+                self.composite_skills[candidate.id] = candidate
+                touched.append(candidate)
+                promoted += 1
+        self._completed_traces.clear()
+        self._persist_composite_skills(touched, workspace, eff_tenant)
+        return PlanCompositionStats(
+            l1_micro_plans=len(self.micro_skills),
+            l2_composite_plans=len(self.composite_skills),
+            promoted_this_pass=promoted,
+            active_chain=tuple(self._episode_phases),
+        )
+
+    def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
+        """Reset transient per-episode chains; optionally clear learned composite plans."""
+        self._episode_phases.clear()
+        self._episode_context_preds.clear()
+        self._episode_context_key = "minimal"
+        self._last_selected_primitive = None
+        self._last_selected_composite_id = None
+        self._last_context_key = "minimal"
+        self._active_composite_id = None
+        self._active_stage_idx = 0
+        self._active_stage_stalls = 0
+        if not retain_knowledge:
+            self.composite_skills.clear()
+            self._context_beta.clear()
+            self._completed_traces.clear()
+            self._pending_streams.clear()
+            self.micro_skills = {
+                s.name: build_level1_micro_plan_skill(s, tenant_id=self._tenant_id)
+                for s in self._specs.values()
+            }

@@ -338,6 +338,8 @@ class UniversalWorkspaceMixin:
                     if existing is None or node.invocation_count > existing.invocation_count:
                         self.consolidated_skills[node.id] = node
                         hydrated += 1
+                    if "plan_composite_skill" in (node.tags or ()):
+                        self._plan_composer.hydrate_composite_skill(node)
                 elif isinstance(node, GoalNode):
                     gs = GoalSpec.from_goal_node(node)
                     if gs is not None and gs.goal_id not in self.goals:

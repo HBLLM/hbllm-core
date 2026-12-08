@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from hbllm.hcir.graph import (
@@ -45,6 +45,10 @@ from hbllm.hcir.planning.dynamics_synergies import (
 from hbllm.hcir.planning.general_mpc import GeneralMPCPlanner
 from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
 from hbllm.hcir.planning.hierarchical import HierarchicalPlannerCoordinator
+from hbllm.hcir.planning.plan_composer import (
+    CompositionalPlanEngine,
+    extract_planning_predicates,
+)
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.spatiotemporal import (
     ContinuousControlSynthesizer,
@@ -188,6 +192,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._transform_planner = AbstractTransformPlanner()
         self._causal_affordance = CausalAffordanceModel()
         self._global_dynamics = GlobalSetDynamicsModel()
+        self._plan_composer = CompositionalPlanEngine()
         self.reflex_arc = SpikingReflexArc()
 
     def set_multi_agent_blackboard(self, blackboard: Any | None) -> None:
@@ -940,6 +945,14 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             goal_improved=goal_improved,
             workspace=workspace,
         )
+        self._plan_composer.record_outcome(
+            progressed=bool(is_success or goal_improved or self._newly_unlocked_features),
+            is_success=is_success,
+            is_failure=is_failure,
+            was_noop=bool(c_sig == p_sig and not is_success and not is_failure),
+        )
+        if is_success:
+            self._plan_composer.consolidate_composite_plans(workspace=workspace)
         goal_sig = "|".join(sorted(g.goal_id for g in goals)) if goals else ""
         self.reflex_arc.observe_outcome(
             p_sig,
@@ -2223,174 +2236,126 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         if skill_exec is not None:
             return self._finalize_execution(skill_exec)
 
-        # 1b. Stochastic POMCP / MCTS belief-tree search (prioritized only with explicit goals)
-        if observation.goals:
-            mcts_exec = self._plan_belief_mcts_step(
-                observation,
-                state_sig,
-                avail_ids,
-                avail_set,
-                workspace=workspace,
-                services=services,
-                execute_in_vm=execute_in_vm,
+        def _hops_exec(
+            hops: Sequence[tuple[str | int, dict[str, Any] | None, str]]
+            | Sequence[tuple[str | int, None, str]]
+            | None,
+            goal_id: str,
+            branch: str,
+            conf: float,
+            *,
+            queue_tail: bool = True,
+        ) -> PlannedExecution | None:
+            if not hops:
+                return None
+            steps = [
+                PlannedStep(action_id=aid, params=dict(prm) if prm else None, rule_id=rid)
+                for aid, prm, rid in hops
+            ]
+            if queue_tail and len(steps) > 1:
+                self.active_plan_queue = deque(steps[1:])
+            return PlannedExecution(
+                steps=steps,
+                goal_id=goal_id,
+                instruction_stream=compile_symbolic_plan_to_stream(steps, goal_id=goal_id),
+                branch=branch,
+                confidence=conf,
             )
-            if mcts_exec is not None:
-                return self._finalize_execution(mcts_exec)
 
-        # 2. Multi-step search over bottom-up induced SymbolicTransitionRules
-        rule_exec = self._plan_multi_step_rules(
-            observation,
-            avail_set,
-            workspace=workspace,
-            services=services,
-            execute_in_vm=execute_in_vm,
-        )
-        if rule_exec is not None:
-            return self._finalize_execution(rule_exec)
-
-        # 2b. Generalized subgoal stack & backward-chaining over unmet rule preconditions
-        subgoal_exec = self._plan_with_subgoal_stack(
-            observation,
-            avail_set,
-            workspace=workspace,
-            services=services,
-            execute_in_vm=execute_in_vm,
-        )
-        if subgoal_exec is not None:
-            return self._finalize_execution(subgoal_exec)
-
-        # 2c. Domain-blind topological, SE(2), continuous MPC, & empirical kinematic search
-        cont_or_se2 = self._plan_continuous_or_se2(
-            observation,
-            pg_here,
-            avail_set,
-            workspace=workspace,
-            services=services,
-            execute_in_vm=execute_in_vm,
-        )
-        if cont_or_se2 is not None:
-            return self._finalize_execution(cont_or_se2)
-
-        topo_exec = self._plan_perceptual_topology(
-            observation,
-            avail_set,
-            workspace=workspace,
-            services=services,
-            execute_in_vm=execute_in_vm,
-        )
-        if topo_exec is not None:
-            return self._finalize_execution(topo_exec)
-
-        non_motion_avail = {
-            a
-            for a in avail_set
-            if (a, "") not in self._motion_vectors and (a, "") not in self._metric_vectors
-        }
-        ready_aid = self._causal_affordance.get_precondition_ready_action(
-            non_motion_avail, observation.facts, self.transition_graph.get(state_sig, {})
-        )
-        last_aid = self.episode_trajectory[-1][1] if self.episode_trajectory else None
-        if (
-            ready_aid is not None
-            and ready_aid != last_aid
-            and not self.is_prefix_failed(state_sig, ready_aid, None)
-            and not self._is_memory_blocked(observation.facts, ready_aid)
-            and not self._is_fatal_step(observation, ready_aid, None)
-            and not self._is_oscillating_partial_step(
-                state_sig, PlannedStep(action_id=ready_aid), reaches_top_goal=False
+        def _blk(sg: bytes, aid: str | int, prm: dict[str, Any] | None) -> bool:
+            return (
+                self.is_prefix_failed(sg, aid, prm)
+                or self._is_memory_blocked(observation.facts, aid)
+                or self._is_fatal_step(observation, aid, prm)
             )
-        ):
-            r_step = PlannedStep(action_id=ready_aid, params=None, rule_id="precondition_ready")
-            r_stream = compile_symbolic_plan_to_stream([r_step], goal_id="precondition_chain")
-            return self._finalize_execution(
-                PlannedExecution(
-                    steps=[r_step],
-                    goal_id="precondition_chain",
-                    instruction_stream=r_stream,
-                    branch="precondition_chained_action",
-                    confidence=0.82,
+
+        def _osc(sg: bytes, aid: str | int, prm: dict[str, Any] | None) -> bool:
+            return self._is_oscillating_partial_step(
+                sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
+            )
+
+        def _run_causal_precond() -> PlannedExecution | None:
+            aid = self._causal_affordance.get_precondition_ready_action(
+                non_motion_avail, observation.facts, self.transition_graph.get(state_sig, {})
+            )
+            last_aid = self.episode_trajectory[-1][1] if self.episode_trajectory else None
+            if (
+                aid is not None
+                and aid != last_aid
+                and not _blk(state_sig, aid, None)
+                and not _osc(state_sig, aid, None)
+            ):
+                return _hops_exec(
+                    [(aid, None, "precondition_ready")],
+                    "precondition_chain",
+                    "precondition_chained_action",
+                    0.82,
+                    queue_tail=False,
                 )
-            )
+            return None
 
-        if isinstance(pg_here, Mapping) and pg_here.get("ego") is None:
-            g_hops = self._global_dynamics.plan_non_ego_action(
+        def _run_non_ego_dynamics() -> PlannedExecution | None:
+            if not (isinstance(pg_here, Mapping) and pg_here.get("ego") is None):
+                return None
+            hops = self._global_dynamics.plan_non_ego_action(
                 pg=pg_here,
                 avail_ids=avail_ids,
-                is_blocked_fn=lambda aid: (
-                    self.is_prefix_failed(state_sig, aid, None)
-                    or self._is_memory_blocked(observation.facts, aid)
-                    or self._is_fatal_step(observation, aid, None)
-                ),
+                is_blocked_fn=lambda aid: _blk(state_sig, aid, None),
             )
-            if g_hops:
-                g_steps = [
-                    PlannedStep(action_id=aid, params=prm, rule_id=rid) for aid, prm, rid in g_hops
-                ]
-                g_stream = compile_symbolic_plan_to_stream(g_steps, goal_id="global_set_dynamics")
-                if len(g_steps) > 1:
-                    self.active_plan_queue = deque(g_steps[1:])
-                return self._finalize_execution(
-                    PlannedExecution(
-                        steps=g_steps,
-                        goal_id="global_set_dynamics",
-                        instruction_stream=g_stream,
-                        branch="global_set_dynamics",
-                        confidence=0.76,
-                    )
-                )
+            return _hops_exec(hops, "global_set_dynamics", "global_set_dynamics", 0.76)
 
-        s_vars = observation.facts.get("state_vars")
-        t_vars = (
-            observation.metadata.get("target_state_vars")
-            if isinstance(observation.metadata, Mapping)
-            else None
-        )
-        b_attrs_cf = (
-            observation.metadata.get("binding_attributes")
-            if isinstance(observation.metadata, Mapping)
-            else None
-        )
-        if isinstance(s_vars, Mapping) and isinstance(t_vars, Mapping):
-            cf_cands = build_exploration_candidates(
-                observation.candidate_bindings, avail_ids, avail_set
-            )
-            cf_hops = self._transform_planner.plan_counterfactual_var_descent(
+        def _run_cf_var_align() -> PlannedExecution | None:
+            if not (isinstance(s_vars, Mapping) and isinstance(t_vars, Mapping)):
+                return None
+            hops = self._transform_planner.plan_counterfactual_var_descent(
                 curr_vars=s_vars,
                 target_vars=t_vars,
-                available_candidates=cf_cands,
+                available_candidates=_get_candidates(),
                 param_key_fn=canonical_param_key,
                 start_sig=state_sig,
-                is_blocked_fn=lambda sg, aid, prm: (
-                    self.is_prefix_failed(sg, aid, prm)
-                    or self._is_memory_blocked(observation.facts, aid)
-                    or self._is_fatal_step(observation, aid, prm)
-                ),
-                is_oscillating_fn=lambda sg, aid, prm: self._is_oscillating_partial_step(
-                    sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
-                ),
+                is_blocked_fn=_blk,
+                is_oscillating_fn=_osc,
                 binding_attributes=b_attrs_cf if isinstance(b_attrs_cf, Mapping) else None,
             )
-            if cf_hops:
-                cf_steps = [
-                    PlannedStep(action_id=aid, params=prm, rule_id=rid) for aid, prm, rid in cf_hops
-                ]
-                cf_gid = (
-                    observation.goals[0].goal_id
-                    if observation.goals
-                    else "counterfactual_alignment"
-                )
-                cf_stream = compile_symbolic_plan_to_stream(cf_steps, goal_id=cf_gid)
-                if len(cf_steps) > 1:
-                    self.active_plan_queue = deque(cf_steps[1:])
-                return self._finalize_execution(
-                    PlannedExecution(
-                        steps=cf_steps,
-                        goal_id=cf_gid,
-                        instruction_stream=cf_stream,
-                        branch="abstract_counterfactual_model",
-                        confidence=0.82,
-                    )
-                )
+            gid = observation.goals[0].goal_id if observation.goals else "counterfactual_alignment"
+            return _hops_exec(hops, gid, "abstract_counterfactual_model", 0.82)
+
+        def _run_goal_descent() -> PlannedExecution | None:
+            if not (eff_goals and eff_gdist is not None):
+                return None
+            hops = self._transform_planner.plan_goal_descent(
+                start_sig=state_sig,
+                curr_gdist=float(eff_gdist),
+                transition_graph=self.transition_graph,
+                state_visit_counts=self._state_visit_counts,
+                param_registry=self._param_registry,
+                is_blocked_fn=_blk,
+                is_oscillating_fn=_osc,
+            )
+            return _hops_exec(hops, eff_goals[0].goal_id, hops[0][2], 0.78) if hops else None
+
+        def _run_safe_fallback() -> PlannedExecution | None:
+            safe_hop = rank_safe_fallback(
+                state_sig=state_sig,
+                candidates=_get_candidates(),
+                edges_here=self.transition_graph.get(state_sig, {}),
+                prev_traj_sig=self.episode_trajectory[-1][0] if self.episode_trajectory else None,
+                conflict_level=min(1.0, self.conflict_level * caution_factor),
+                state_visit_counts=self._state_visit_counts,
+                action_progress_bias=self._action_progress_bias,
+                memory_prior_fn=lambda aid, prm: self._score_memory_prior(observation, aid, prm),
+                unsafe_fn=lambda sg, aid, prm: (
+                    aid in reflex.vetoed_actions
+                    or self.is_dead_end(sg, aid, prm)
+                    or _blk(sg, aid, prm)
+                ),
+                param_key_fn=canonical_param_key,
+            )
+            return (
+                _hops_exec([safe_hop], "fallback", "safe_fallback", 0.35, queue_tail=False)
+                if safe_hop is not None
+                else None
+            )
 
         eff_goals = observation.goals
         eff_gdist = observation.goal_distance
@@ -2401,98 +2366,78 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             if ind_goal is not None and ind_dist is not None:
                 eff_goals = (ind_goal,)
                 eff_gdist = ind_dist
+        s_vars = observation.facts.get("state_vars")
+        meta = observation.metadata if isinstance(observation.metadata, Mapping) else {}
+        t_vars = meta.get("target_state_vars")
+        b_attrs_cf = meta.get("binding_attributes")
+        non_motion_avail = {
+            a
+            for a in avail_set
+            if (a, "") not in self._motion_vectors and (a, "") not in self._metric_vectors
+        }
+        cands_cache: list[tuple[str | int, dict[str, Any] | None]] | None = None
 
-        if eff_goals and eff_gdist is not None:
-            desc_hops = self._transform_planner.plan_goal_descent(
-                start_sig=state_sig,
-                curr_gdist=float(eff_gdist),
-                transition_graph=self.transition_graph,
-                state_visit_counts=self._state_visit_counts,
-                param_registry=self._param_registry,
-                is_blocked_fn=lambda sg, aid, prm: (
-                    self.is_prefix_failed(sg, aid, prm)
-                    or self._is_memory_blocked(observation.facts, aid)
-                    or self._is_fatal_step(observation, aid, prm)
-                ),
-                is_oscillating_fn=lambda sg, aid, prm: self._is_oscillating_partial_step(
-                    sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
-                ),
-            )
-            if desc_hops:
-                d_steps = [
-                    PlannedStep(action_id=aid, params=prm, rule_id=rid)
-                    for aid, prm, rid in desc_hops
-                ]
-                d_stream = compile_symbolic_plan_to_stream(d_steps, goal_id=eff_goals[0].goal_id)
-                if len(d_steps) > 1:
-                    self.active_plan_queue = deque(d_steps[1:])
-                return self._finalize_execution(
-                    PlannedExecution(
-                        steps=d_steps,
-                        goal_id=eff_goals[0].goal_id,
-                        instruction_stream=d_stream,
-                        branch=desc_hops[0][2],
-                        confidence=0.78,
-                    )
+        def _get_candidates() -> list[tuple[str | int, dict[str, Any] | None]]:
+            nonlocal cands_cache
+            if cands_cache is None:
+                cands_cache = build_exploration_candidates(
+                    observation.candidate_bindings, avail_ids, avail_set
                 )
+            return cands_cache
 
-        if not observation.goals:
-            mcts_exec = self._plan_belief_mcts_step(
-                observation,
-                state_sig,
-                avail_ids,
-                avail_set,
-                workspace=workspace,
-                services=services,
-                execute_in_vm=execute_in_vm,
+        predicates = extract_planning_predicates(
+            has_perceptual_graph=isinstance(pg_here, Mapping),
+            has_ego=isinstance(pg_here, Mapping) and pg_here.get("ego") is not None,
+            has_explicit_goals=bool(observation.goals),
+            has_induced_goal=bool(eff_goals and not observation.goals),
+            has_goal_distance=eff_gdist is not None,
+            has_state_vars=isinstance(s_vars, Mapping),
+            has_target_vars=isinstance(t_vars, Mapping),
+            has_rules=bool(self.rules or self.goals),
+            has_consolidated_skills=bool(self.consolidated_skills),
+            has_actuator_bounds=bool(self._actuator_bounds),
+            has_causal_precondition=bool(non_motion_avail),
+            has_non_ego_active=isinstance(pg_here, Mapping) and pg_here.get("ego") is None,
+        )
+
+        def _vm(fn: Any, *args: Any) -> PlannedExecution | None:
+            res: PlannedExecution | None = fn(
+                *args, workspace=workspace, services=services, execute_in_vm=execute_in_vm
             )
-            if mcts_exec is not None:
-                return self._finalize_execution(mcts_exec)
+            return res
 
-        # 3. Domain-blind candidate pool for exploration & frontier discovery
-        candidates = build_exploration_candidates(
-            observation.candidate_bindings, avail_ids, avail_set
-        )
+        def _mcts() -> PlannedExecution | None:
+            return _vm(self._plan_belief_mcts_step, observation, state_sig, avail_ids, avail_set)
 
-        front_exec = self._plan_frontier_discovery(
-            observation, candidates, neuromod_explore=explore_factor
-        )
-        if front_exec is not None:
-            return self._finalize_execution(front_exec)
-
-        # 4. Safe fallback avoiding dead-ends, self-loops, immediate reversals, and revisited states
-        safe_hop = rank_safe_fallback(
-            state_sig=state_sig,
-            candidates=candidates,
-            edges_here=self.transition_graph.get(state_sig, {}),
-            prev_traj_sig=self.episode_trajectory[-1][0] if self.episode_trajectory else None,
-            conflict_level=min(1.0, self.conflict_level * caution_factor),
-            state_visit_counts=self._state_visit_counts,
-            action_progress_bias=self._action_progress_bias,
-            memory_prior_fn=lambda aid, prm: self._score_memory_prior(observation, aid, prm),
-            unsafe_fn=lambda sg, aid, prm: (
-                aid in reflex.vetoed_actions
-                or self.is_dead_end(sg, aid, prm)
-                or self.is_prefix_failed(sg, aid, prm)
-                or self._is_memory_blocked(observation.facts, aid)
-                or self._is_fatal_step(observation, aid, prm)
+        handlers: dict[str, Callable[[], PlannedExecution | None]] = {
+            "belief_mcts_goal": _mcts,
+            "symbolic_rule_search": lambda: _vm(
+                self._plan_multi_step_rules, observation, avail_set
             ),
-            param_key_fn=canonical_param_key,
-        )
-        if safe_hop is not None:
-            aid, prm, rid = safe_hop
-            step = PlannedStep(action_id=aid, params=prm, rule_id=rid)
-            stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
-            return self._finalize_execution(
-                PlannedExecution(
-                    steps=[step],
-                    goal_id="fallback",
-                    instruction_stream=stream,
-                    branch="safe_fallback",
-                    confidence=0.35,
-                )
-            )
+            "subgoal_backchain": lambda: _vm(self._plan_with_subgoal_stack, observation, avail_set),
+            "continuous_control": lambda: _vm(
+                self._plan_continuous_or_se2, observation, pg_here, avail_set
+            ),
+            "perceptual_topology": lambda: _vm(
+                self._plan_perceptual_topology, observation, avail_set
+            ),
+            "causal_precondition_act": _run_causal_precond,
+            "non_ego_global_dynamics": _run_non_ego_dynamics,
+            "counterfactual_var_align": _run_cf_var_align,
+            "goal_descent_search": _run_goal_descent,
+            "belief_mcts_explore": lambda: None if observation.goals else _mcts(),
+            "frontier_discovery": lambda: self._plan_frontier_discovery(
+                observation, _get_candidates(), neuromod_explore=explore_factor
+            ),
+            "safe_fallback_step": _run_safe_fallback,
+        }
+        comp_exec, _, comp_sid = self._plan_composer.select_and_execute(predicates, handlers)
+        if comp_exec is not None:
+            if comp_sid is not None and comp_exec.source_skill_id is None:
+                comp_exec.source_skill_id = comp_sid
+            return self._finalize_execution(comp_exec)
 
+        candidates = _get_candidates()
         first_aid, first_prm = candidates[0]
         step = PlannedStep(action_id=first_aid, params=first_prm, rule_id="exhausted_fallback")
         stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
@@ -2550,6 +2495,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             retain_knowledge=retain_knowledge, is_same_context=is_same_context
         )
         self._global_dynamics.reset_episode(
+            retain_knowledge=retain_knowledge, is_same_context=is_same_context
+        )
+        self._plan_composer.reset_episode(
             retain_knowledge=retain_knowledge, is_same_context=is_same_context
         )
         if retain_knowledge and not is_same_context:
