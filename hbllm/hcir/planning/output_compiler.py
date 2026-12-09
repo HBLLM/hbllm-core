@@ -51,6 +51,8 @@ from hbllm.hcir.tier_types import WorkspaceTier
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
 
+_MAX_DPO_PAIR_CHARS = 8192
+
 
 class ArtifactFormat(StrEnum):
     """Supported output serialization & structural validation formats."""
@@ -837,13 +839,24 @@ class OutputCompiler:
                         )
                         if any(v.severity == "HARD" for v in ver_resumed.violations):
                             continue
+                        r_asserts: tuple[str, ...] = ()
+                        if self._enable_contradiction_check and self._contradiction_op is not None:
+                            r_asserts = _extract_assertion_lines(resumed_txt)
+                            if r_asserts and verified_unit_claims:
+                                contra_resumed, _ = _check_contradiction_operator(
+                                    unit_id=spec.unit_id,
+                                    candidate_claims=r_asserts,
+                                    verified_claims_by_unit=verified_unit_claims,
+                                    tenant_id=blueprint.tenant_id,
+                                    operator=self._contradiction_op,
+                                )
+                                if contra_resumed:
+                                    continue
                         self._contracts.record_verified_unit(
                             blueprint.tenant_id, spec.unit_id, ver_resumed
                         )
-                        if self._enable_contradiction_check and self._contradiction_op is not None:
-                            r_asserts = _extract_assertion_lines(resumed_txt)
-                            if r_asserts:
-                                verified_unit_claims[spec.unit_id] = r_asserts
+                        if r_asserts:
+                            verified_unit_claims[spec.unit_id] = r_asserts
                     compiled_units[spec.unit_id] = prev
                     resumed_count += 1
 
@@ -981,7 +994,7 @@ class OutputCompiler:
                     repair_records.append(
                         RepairAttemptRecord(
                             attempt_number=attempts,
-                            rejected_content=content[:8192],
+                            rejected_content=content[:_MAX_DPO_PAIR_CHARS],
                             violation_reasons=tuple(v.reason for v in extra_v),
                         )
                     )
@@ -1357,21 +1370,23 @@ def export_dpo_preference_pairs(
         u = result.units[uid]
         if u.status != UnitStatus.VERIFIED or not u.repair_traces:
             continue
-        chosen = result.get_unit_content(uid, span_store=span_store)
-        if not chosen:
+        chosen_raw = result.get_unit_content(uid, span_store=span_store)
+        if not chosen_raw:
             continue
+        chosen = chosen_raw[:_MAX_DPO_PAIR_CHARS]
         prompt = u.synthesis_prompt_context or (
             f"Synthesize verified {u.artifact_format.value} artifact unit `{uid}` "
             f"for blueprint {result.blueprint_id}."
         )
         for rec in u.repair_traces:
-            if not rec.rejected_content or rec.rejected_content == chosen:
+            rejected = rec.rejected_content[:_MAX_DPO_PAIR_CHARS]
+            if not rejected or rejected == chosen:
                 continue
             pairs.append(
                 {
                     "prompt": prompt,
                     "chosen": chosen,
-                    "rejected": rec.rejected_content,
+                    "rejected": rejected,
                     "metadata": {
                         "blueprint_id": result.blueprint_id,
                         "unit_id": uid,

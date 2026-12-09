@@ -6,12 +6,17 @@ from typing import Any
 
 from hbllm.hcir.graph import CognitiveGraph, ConceptNode, HCIREdge, HCIREdgeType
 from hbllm.hcir.planning.output_compiler import (
+    _MAX_DPO_PAIR_CHARS,
     ArtifactBlueprint,
     ArtifactFormat,
     ArtifactUnitSpec,
+    CompiledArtifactResult,
+    CompiledArtifactUnit,
     OutputCompiler,
+    RepairAttemptRecord,
     SynthesisContext,
     UnitStatus,
+    export_dpo_preference_pairs,
 )
 from hbllm.hcir.reasoning.operators.base import (
     CognitiveContext,
@@ -172,3 +177,123 @@ def test_graph_validator_catches_two_node_cycle_with_sibling_edge() -> None:
 
     report = GraphValidator().validate(g)
     assert any(issue.code == "DEPENDENCY_CYCLE" for issue in report.issues)
+
+
+def test_output_compiler_rejects_conflicting_resumed_unit_and_aligns_dpo_limits() -> None:
+    bp = ArtifactBlueprint(
+        blueprint_id="bp_res_conflict",
+        tenant_id="t_res2",
+        doc_id="doc_res2",
+        title="Resumed Conflict & DPO Truncation",
+        target_format=ArtifactFormat.MARKDOWN,
+        units=(
+            ArtifactUnitSpec(unit_id="u1", title="First", ordinal=1),
+            ArtifactUnitSpec(unit_id="u2", title="Second", ordinal=2),
+        ),
+    )
+    bad_checkpoint = CompiledArtifactResult(
+        blueprint_id=bp.blueprint_id,
+        tenant_id=bp.tenant_id,
+        doc_id=bp.doc_id,
+        target_format=ArtifactFormat.MARKDOWN,
+        passed=True,
+        units={
+            "u1": CompiledArtifactUnit(
+                unit_id="u1",
+                ordinal=1,
+                status=UnitStatus.VERIFIED,
+                artifact_format=ArtifactFormat.MARKDOWN,
+                spec_digest=bp.units[0].spec_digest(),
+                content_hash="h1",
+                token_estimate=8,
+                byte_len=36,
+                attempt_count=1,
+                repair_count=0,
+                exported_symbols=(),
+                exported_types=(),
+                in_memory_content="Claim: The safety latch is locked.\n",
+            ),
+            "u2": CompiledArtifactUnit(
+                unit_id="u2",
+                ordinal=2,
+                status=UnitStatus.VERIFIED,
+                artifact_format=ArtifactFormat.MARKDOWN,
+                spec_digest=bp.units[1].spec_digest(),
+                content_hash="h2",
+                token_estimate=9,
+                byte_len=40,
+                attempt_count=1,
+                repair_count=0,
+                exported_symbols=(),
+                exported_types=(),
+                in_memory_content="Claim: The safety latch is not locked.\n",
+            ),
+        },
+        ordered_unit_ids=("u1", "u2"),
+        waves=(("u1", "u2"),),
+        total_tokens_est=17,
+        total_bytes=76,
+        verified_count=2,
+        failed_count=0,
+        total_repairs=0,
+        resumed_count=0,
+    )
+
+    def _repair_synth(ctx: SynthesisContext) -> str:
+        return "Claim: Telemetry heartbeat is nominal.\n"
+
+    resumed = OutputCompiler(
+        synthesizer=_CallbackSynthesizer(_repair_synth),
+        max_repairs_per_unit=0,
+        enable_contradiction_check=True,
+    ).compile_blueprint(bp, resume_from=bad_checkpoint)
+    assert resumed.resumed_count == 1
+    assert resumed.passed is True
+    assert resumed.units["u2"].in_memory_content == "Claim: Telemetry heartbeat is nominal.\n"
+
+    # Verify DPO chosen & rejected share the exact same truncation cap
+    long_chosen = "C" * (_MAX_DPO_PAIR_CHARS + 500)
+    long_rejected = "R" * (_MAX_DPO_PAIR_CHARS + 500)
+    dpo_res = CompiledArtifactResult(
+        blueprint_id="bp_dpo",
+        tenant_id="t_dpo",
+        doc_id="doc_dpo",
+        target_format=ArtifactFormat.MARKDOWN,
+        passed=True,
+        units={
+            "u1": CompiledArtifactUnit(
+                unit_id="u1",
+                ordinal=1,
+                status=UnitStatus.VERIFIED,
+                artifact_format=ArtifactFormat.MARKDOWN,
+                spec_digest="d1",
+                content_hash="hd1",
+                token_estimate=2100,
+                byte_len=len(long_chosen),
+                attempt_count=2,
+                repair_count=1,
+                exported_symbols=(),
+                exported_types=(),
+                in_memory_content=long_chosen,
+                repair_traces=(
+                    RepairAttemptRecord(
+                        attempt_number=1,
+                        rejected_content=long_rejected,
+                        violation_reasons=("size",),
+                    ),
+                ),
+            ),
+        },
+        ordered_unit_ids=("u1",),
+        waves=(("u1",),),
+        total_tokens_est=2100,
+        total_bytes=len(long_chosen),
+        verified_count=1,
+        failed_count=0,
+        total_repairs=1,
+        resumed_count=0,
+    )
+    pairs = export_dpo_preference_pairs(dpo_res)
+    assert len(pairs) == 1
+    assert len(pairs[0]["chosen"]) == _MAX_DPO_PAIR_CHARS
+    assert len(pairs[0]["rejected"]) == _MAX_DPO_PAIR_CHARS
