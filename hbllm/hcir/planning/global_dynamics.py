@@ -70,6 +70,7 @@ class GlobalSetDynamicsModel:
         # action_id -> [predictions, active_f1_hits]
         self._accuracy: dict[str | int, list[float]] = {}
         self._sample_counts: dict[str | int, int] = {}
+        self.attempted_actions: set[str | int] = set()
         self._visited_set_sigs: dict[tuple[tuple[int, int, int], ...], None] = {}
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
@@ -83,6 +84,7 @@ class GlobalSetDynamicsModel:
             self._feat_moved_counts.clear()
             self._accuracy.clear()
             self._sample_counts.clear()
+            self.attempted_actions.clear()
 
     def _analyze_transition(
         self,
@@ -231,6 +233,7 @@ class GlobalSetDynamicsModel:
                 if pred == curr_pts or f1 >= 0.45:
                     acc[1] += 1.0
 
+        self.attempted_actions.add(action_id)
         matches, flips, static_feats = self._analyze_transition(prev_pts, curr_pts)
         sc = self._feat_static_counts.setdefault(action_id, {})
         for sf in static_feats:
@@ -257,6 +260,7 @@ class GlobalSetDynamicsModel:
         avail_ids: Sequence[str | int],
         is_blocked_fn: Callable[[str | int], bool],
         goal_target_positions: Sequence[tuple[int, int]] | None = None,
+        recent_actions: Sequence[str | int] | None = None,
         use_native: bool = True,
     ) -> list[tuple[str | int, None, str]] | None:
         """Bounded BFS/A* over factored non-ego set physics toward targets or unvisited states."""
@@ -300,6 +304,22 @@ class GlobalSetDynamicsModel:
             if isinstance(pt, (tuple, list)) and len(pt) >= 2
         }
 
+        streak_blocked: set[str | int] = set()
+        if not goal_target_positions and recent_actions and len(recent_actions) >= 3:
+            streak_aid = recent_actions[-1]
+            is_streak = all(ra == streak_aid for ra in recent_actions[-3:])
+            is_two_cycle = (
+                len(recent_actions) >= 4
+                and recent_actions[-1] == recent_actions[-3]
+                and recent_actions[-2] == recent_actions[-4]
+            )
+            if is_streak or is_two_cycle:
+                non_streak = [
+                    aid for aid in modeled_acts if aid != streak_aid and not is_blocked_fn(aid)
+                ]
+                if non_streak:
+                    streak_blocked.add(streak_aid)
+
         if use_native:
             try:
                 from hbllm_simulation_engine import search_entity_set_dynamics
@@ -335,7 +355,9 @@ class GlobalSetDynamicsModel:
                     )
                     rust_actions.append((f_deltas, g_delta, flips, a_feats))
                 blocked_indices = [
-                    idx for idx, aid in enumerate(modeled_acts) if is_blocked_fn(aid)
+                    idx
+                    for idx, aid in enumerate(modeled_acts)
+                    if is_blocked_fn(aid) or aid in streak_blocked
                 ]
                 visited_list = [list(vs) for vs in list(visited_proj_dict)[-256:]]
                 targets = [(int(r), int(c)) for r, c in (goal_target_positions or ())]
@@ -396,7 +418,7 @@ class GlobalSetDynamicsModel:
             if len(path) >= _MAX_BFS_DEPTH:
                 continue
             for aid in modeled_acts:
-                if not path and is_blocked_fn(aid):
+                if not path and (is_blocked_fn(aid) or aid in streak_blocked):
                     continue
                 nxt_pts = self.predict_next_entities(cur_pts, aid, barriers, shape)
                 if nxt_pts is None or nxt_pts in seen:

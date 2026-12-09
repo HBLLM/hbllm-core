@@ -32,3 +32,4 @@
 | 20261209_095654 | `cc1d2fc3` | `widened_dev` | handcrafted | 0.8917 | 0.8245 | 0 | 4.24 / 14.63 | `dev_widened_dev_handcrafted_20261209_095654.json` |
 | 20261209_095746 | `cc1d2fc3` | `independent` | handcrafted | 0.9250 | 0.8084 | 0 | 2.73 / 7.46 | `dev_independent_handcrafted_20261209_095746.json` |
 | 20261209_100441 | `cc1d2fc3` | `novelty` | handcrafted | 0.8500 | 0.8240 | 0 | 6.88 / 26.70 | `dev_novelty_handcrafted_20261209_100441.json` |
+| 20261209_120650 | `a03b0eaa` | `dev` | handcrafted | 0.9375 | 0.7147 | 0 | 6.04 / 40.88 | `dev_handcrafted_20261209_120650.json` |

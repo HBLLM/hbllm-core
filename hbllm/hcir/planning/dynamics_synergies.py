@@ -72,7 +72,7 @@ def calibrate_grid_displacement(
     if motion_histograms is not None:
         hist = motion_histograms.setdefault(b_key, {})
         hist[vec] = hist.get(vec, 0) + 1
-        weighted_cands: list[tuple[int, float, str, Vector2I, BindingKey]] = []
+        weighted_cands: list[tuple[int, int, float, str, Vector2I, BindingKey]] = []
         unparam_keys: list[BindingKey] = []
         for k, k_hist in motion_histograms.items():
             if k[1] != "" or not k_hist:
@@ -80,13 +80,18 @@ def calibrate_grid_displacement(
             unparam_keys.append(k)
             k_total = max(1, sum(k_hist.values()))
             for kv, kcnt in k_hist.items():
-                if kcnt > 0:
-                    weighted_cands.append((int(kcnt), float(kcnt) / float(k_total), str(k), kv, k))
-        # Assign unparameterized motion vectors via descending support without collisions first
-        weighted_cands.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+                stride = abs(kv[0]) + abs(kv[1])
+                if kcnt <= 0:
+                    continue
+                is_compact = 0 if stride <= 4 else (1 if stride <= 6 else 2)
+                weighted_cands.append(
+                    (is_compact, -int(kcnt), -float(kcnt) / float(k_total), str(k), kv, k)
+                )
+        # Assign unparameterized motion vectors via compact stride & descending support without collisions first
+        weighted_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
         claimed_keys: set[BindingKey] = set()
         claimed_vecs: set[Vector2I] = set()
-        for _, _, _, cand_vec, cand_key in weighted_cands:
+        for _, _, _, _, cand_vec, cand_key in weighted_cands:
             if cand_key in claimed_keys or cand_vec in claimed_vecs:
                 continue
             motion_vectors[cand_key] = cand_vec
@@ -95,7 +100,13 @@ def calibrate_grid_displacement(
         for cand_key in unparam_keys:
             if cand_key not in claimed_keys:
                 k_hist = motion_histograms[cand_key]
-                motion_vectors[cand_key] = max(k_hist.items(), key=lambda kv: kv[1])[0]
+                compact = {
+                    kv: cnt
+                    for kv, cnt in k_hist.items()
+                    if abs(kv[0]) + abs(kv[1]) <= 6 or cnt >= 2
+                }
+                src_hist = compact or k_hist
+                motion_vectors[cand_key] = max(src_hist.items(), key=lambda kv: kv[1])[0]
     else:
         motion_vectors[b_key] = vec
     non_motion_actions.discard(b_key)

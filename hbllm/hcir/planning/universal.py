@@ -52,6 +52,7 @@ from hbllm.hcir.planning.plan_composer import (
     CompositionalPlanEngine,
     extract_planning_predicates,
     is_proven_inert_candidate,
+    score_param_exploration_adjustments,
 )
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.spatiotemporal import (
@@ -1645,27 +1646,21 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         progress_weight = max(0.0, 1.0 - self.conflict_level)
         bias = 0.0 if is_uncalibrated else self._action_progress_bias.get((action_id, pkey), 0.0)
         mem_prior = self._score_memory_prior(observation, action_id, params)
-        recency_penalty = 0.0
-        if pkey and self.episode_trajectory:
-            recent_same = sum(
-                1
-                for item in self.episode_trajectory[-16:]
-                if item[1] == action_id and item[2] == pkey
-            )
-            if recent_same >= 2:
-                recency_penalty = 0.55 * float(recent_same - 1)
-        lifted_bonus = 0.0
         attr_sig = self._extract_binding_attr_sig(action_id, params, observation.metadata)
-        if attr_sig is not None:
-            lstats = self._lifted_class_stats.get((action_id, attr_sig))
-            if lstats is not None and lstats[0] >= 1.0:
-                mut_rate = lstats[1] / lstats[0]
-                mean_gd = lstats[2] / lstats[0]
-                if lstats[0] >= 2.0 and lstats[1] == 0.0:
-                    first_try_bonus = 0.0
-                    lifted_bonus = -2.50
-                elif mut_rate > 0.0:
-                    lifted_bonus = 0.40 * mut_rate + 0.50 * max(0.0, mean_gd)
+        lstats = (
+            self._lifted_class_stats.get((action_id, attr_sig)) if attr_sig is not None else None
+        )
+        dstats = self._transform_planner.action_delta_stats.get((action_id, pkey))
+        recency_penalty, lifted_bonus, suppress_first = score_param_exploration_adjustments(
+            action_id=action_id,
+            pkey=pkey,
+            global_attempts=global_attempts,
+            lstats=lstats,
+            delta_stats=dstats,
+            episode_trajectory=self.episode_trajectory,
+        )
+        if suppress_first:
+            first_try_bonus = 0.0
         region_bonus = 0.0
         if pkey and isinstance(observation.metadata, Mapping):
             b_attrs = observation.metadata.get("binding_attributes")
@@ -2338,11 +2333,19 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 self._terminal_success_features
                 | self._causal_affordance.get_dependency_target_features(observation.facts)
             )
+            goal_positions = extract_goal_target_positions(pg_here, target_feats)
+            if not goal_positions and any(
+                aid not in self._global_dynamics.attempted_actions
+                and not _blk(state_sig, aid, None)
+                for aid in avail_ids
+            ):
+                return None
             hops = self._global_dynamics.plan_non_ego_action(
                 pg=pg_here,
                 avail_ids=avail_ids,
                 is_blocked_fn=lambda aid: _blk(state_sig, aid, None),
-                goal_target_positions=extract_goal_target_positions(pg_here, target_feats),
+                goal_target_positions=goal_positions,
+                recent_actions=[t[1] for t in self.episode_trajectory[-4:]],
             )
             return _hops_exec(hops, "global_set_dynamics", "global_set_dynamics", 0.76)
 

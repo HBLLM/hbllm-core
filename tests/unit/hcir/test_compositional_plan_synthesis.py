@@ -494,3 +494,85 @@ def test_mid_episode_subgoal_skill_promotion_and_immediate_reuse() -> None:
     )
     assert res == "reuse_refill"
     assert prim == "causal_precondition_act"
+
+
+def test_param_exploration_repeat_suppression_and_compact_calibration() -> None:
+    """Non-progressing repeats are penalized globally and compact strides beat jump outliers."""
+    from hbllm.hcir.planning.dynamics_synergies import calibrate_grid_displacement
+    from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
+    from hbllm.hcir.planning.plan_composer import score_param_exploration_adjustments
+
+    traj = [(b"s0", 6, '{"x":10,"y":10}', b"s1", 1, 0.0, {})]
+    pen_repeat, bonus_repeat, _ = score_param_exploration_adjustments(
+        action_id=6,
+        pkey='{"x":10,"y":10}',
+        global_attempts=1,
+        lstats=[6.0, 6.0, 0.0],
+        delta_stats=[1.0, 0.0, 0.0, 0.0],
+        episode_trajectory=traj,
+    )
+    pen_fresh, bonus_fresh, _ = score_param_exploration_adjustments(
+        action_id=6,
+        pkey='{"x":20,"y":20}',
+        global_attempts=0,
+        lstats=None,
+        delta_stats=None,
+        episode_trajectory=traj,
+    )
+    assert pen_repeat > pen_fresh
+    assert bonus_repeat == 0.0
+    assert bonus_fresh == 0.0
+
+    # Compact stride takes precedence over a 1-sample outlier jump
+    mvecs: dict[tuple[str | int, str], tuple[int, int]] = {}
+    hists: dict[tuple[str | int, str], dict[tuple[int, int], int]] = {}
+    non_motion: set[tuple[str | int, str]] = set()
+    calibrate_grid_displacement(
+        prev_facts={"ego_r": 2, "ego_c": 12},
+        curr_facts={"ego_r": 0, "ego_c": 1},
+        b_key=(2, ""),
+        pkey="",
+        is_failure=False,
+        is_success=False,
+        motion_vectors=mvecs,
+        non_motion_actions=non_motion,
+        motion_histograms=hists,
+    )
+    assert mvecs[(2, "")] == (-2, -11)  # retained when no compact stride exists yet
+    calibrate_grid_displacement(
+        prev_facts={"ego_r": 5, "ego_c": 5},
+        curr_facts={"ego_r": 6, "ego_c": 5},
+        b_key=(2, ""),
+        pkey="",
+        is_failure=False,
+        is_success=False,
+        motion_vectors=mvecs,
+        non_motion_actions=non_motion,
+        motion_histograms=hists,
+    )
+    assert mvecs[(2, "")] == (1, 0)  # compact stride overrides equal-count jump outlier
+
+    # GlobalSetDynamicsModel tracks attempted_actions even on no-match transitions and breaks 2-cycles
+    gd = GlobalSetDynamicsModel()
+    pg_same = {
+        "shape": (6, 6),
+        "ego": None,
+        "barriers": [],
+        "entities": [{"feat": 3, "pos": (1, 1)}],
+    }
+    gd.observe_transition(pg_same, 1, pg_same)
+    assert 1 in gd.attempted_actions
+
+    pg_m1 = {"shape": (6, 6), "ego": None, "barriers": [], "entities": [{"feat": 3, "pos": (2, 1)}]}
+    pg_m2 = {"shape": (6, 6), "ego": None, "barriers": [], "entities": [{"feat": 3, "pos": (2, 2)}]}
+    pg_m3 = {"shape": (6, 6), "ego": None, "barriers": [], "entities": [{"feat": 3, "pos": (2, 3)}]}
+    gd.observe_transition(pg_m1, 2, pg_m2)
+    gd.observe_transition(pg_m2, 3, pg_m3)
+    gd.observe_transition(pg_m2, 4, pg_m1)
+    hops = gd.plan_non_ego_action(
+        pg=pg_m2,
+        avail_ids=[2, 3, 4],
+        is_blocked_fn=lambda _: False,
+        recent_actions=[3, 4, 3, 4],
+    )
+    assert hops is not None and hops[0][0] != 4

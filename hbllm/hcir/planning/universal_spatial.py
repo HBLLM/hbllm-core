@@ -1333,6 +1333,9 @@ class UniversalSpatialPlanMixin:
                 or self.is_prefix_failed(sg, aid, prm)
                 or self._is_memory_blocked(observation.facts, aid)
                 or self._is_fatal_step(observation, aid, prm)
+                or self._is_oscillating_partial_step(
+                    sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
+                )
             ),
             param_key_fn=canonical_param_key,
         )
@@ -1349,6 +1352,10 @@ class UniversalSpatialPlanMixin:
         if mcts_res is None:
             return None
         m_aid, m_prm, m_conf = mcts_res
+        if self._is_oscillating_partial_step(
+            state_sig, PlannedStep(action_id=m_aid, params=m_prm), reaches_top_goal=False
+        ):
+            return None
         return self._build_stream_execution(
             [PlannedStep(action_id=m_aid, params=m_prm, rule_id="belief_mcts_pomcp")],
             goal_id="belief_mcts_pomcp",

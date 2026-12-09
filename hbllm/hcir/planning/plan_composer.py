@@ -1090,3 +1090,46 @@ def is_proven_inert_candidate(
                 if suppress:
                     return True
     return False
+
+
+def score_param_exploration_adjustments(
+    *,
+    action_id: str | int,
+    pkey: str,
+    global_attempts: int,
+    lstats: Sequence[float] | None,
+    delta_stats: Sequence[float] | None,
+    episode_trajectory: Sequence[tuple[Any, ...]],
+) -> tuple[float, float, bool]:
+    """Compute `(recency_penalty, lifted_bonus, suppress_first_try)` without oscillation traps."""
+    recency_penalty = 0.0
+    improved_binding = bool(
+        delta_stats is not None and len(delta_stats) >= 3 and delta_stats[2] > 0.0
+    )
+    if pkey and episode_trajectory:
+        recent_same = sum(
+            1 for item in episode_trajectory[-16:] if item[1] == action_id and item[2] == pkey
+        )
+        ep_tries = sum(1 for item in episode_trajectory if item[1] == action_id and item[2] == pkey)
+        if not improved_binding:
+            if ep_tries >= 1:
+                recency_penalty += 0.55 * float(min(4, ep_tries))
+            if recent_same >= 1:
+                recency_penalty += 0.45 * float(recent_same)
+        elif recent_same >= 2:
+            recency_penalty = 0.55 * float(recent_same - 1)
+
+    lifted_bonus = 0.0
+    suppress_first_try = False
+    if lstats is not None and lstats[0] >= 1.0:
+        mut_rate = float(lstats[1]) / float(lstats[0])
+        mean_gd = float(lstats[2]) / float(lstats[0])
+        if lstats[0] >= 2.0 and lstats[1] == 0.0:
+            suppress_first_try = True
+            lifted_bonus = -2.50
+        elif mut_rate > 0.0:
+            if mean_gd > 1e-6:
+                lifted_bonus = 0.40 * mut_rate + 0.50 * mean_gd
+            elif global_attempts == 0 and lstats[0] < 4.0:
+                lifted_bonus = 0.25 * mut_rate
+    return recency_penalty, lifted_bonus, suppress_first_try
