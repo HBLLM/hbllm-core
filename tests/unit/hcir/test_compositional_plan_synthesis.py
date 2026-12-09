@@ -398,3 +398,99 @@ def test_tier3_exploration_never_promoted_and_stalled_stage_advances() -> None:
     assert res2 == "cf"
     assert p2 == "counterfactual_var_align"
     assert cid2 == cid0
+
+
+def test_zero_shot_htn_backward_chaining_composes_prerequisites() -> None:
+    """Zero-shot HTN backchaining prioritizes unmet prerequisite plans ahead of goal closure."""
+    engine = CompositionalPlanEngine()
+    preds_no_dep = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=False,
+        has_induced_goal=True,
+        has_goal_distance=True,
+        has_state_vars=True,
+        has_target_vars=True,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=False,
+        has_non_ego_active=False,
+    )
+    # Without active dependency flags, backward_chain_plan returns empty -> parity preserved
+    assert engine.backward_chain_plan(preds_no_dep) == ()
+
+    preds_dep = {
+        **preds_no_dep,
+        "has_state_transform_dependency": True,
+        "has_separated_target": True,
+    }
+    chain = engine.backward_chain_plan(preds_dep)
+    assert len(chain) >= 2
+    assert "perceptual_topology" in chain
+    assert chain[-1] == "goal_descent_search"
+
+    # Without any prior win (episode 0), continuous_control (base=80) would beat perceptual_topology (75),
+    # EXCEPT HTN backward-chaining selects perceptual_topology first to unlock dependencies!
+    res, prim, cid = engine.select_and_execute(
+        preds_dep,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "continuous_control": lambda: "cont",
+            "perceptual_topology": lambda: "topo_unlock",
+            "goal_descent_search": lambda: "desc",
+        },
+    )
+    assert cid is None
+    assert res == "topo_unlock"
+    assert prim == "perceptual_topology"
+
+
+def test_mid_episode_subgoal_skill_promotion_and_immediate_reuse() -> None:
+    """Mid-episode milestone promotes a reusable subgoal SkillNode persisted and reused same episode."""
+    tw = TieredWorkspace(tenant_id="tenant_subgoal")
+    engine = CompositionalPlanEngine(tenant_id="tenant_subgoal")
+    preds = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=False,
+        has_induced_goal=True,
+        has_goal_distance=True,
+        has_state_vars=False,
+        has_target_vars=False,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=True,
+        has_non_ego_active=False,
+        has_low_resource=True,
+    )
+    # Simulate an episode action using causal_precondition_act that restores a resource mid-episode
+    engine.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "causal_precondition_act": lambda: "trigger_refill",
+        },
+    )
+    engine.record_outcome(progressed=True, is_success=False, is_failure=False, was_noop=False)
+    sk = engine.record_subgoal_milestone(
+        effect="resource_restored", workspace=tw, tenant_id="tenant_subgoal"
+    )
+    assert sk is not None
+    assert "resource_restored" in engine.subgoal_skills
+    assert sk.id in tw.brain.graph.nodes
+    assert "plan_subgoal_skill" in (sk.tags or ())
+
+    # Same episode (even with lower base priority on causal_precondition_act=70 vs perceptual_topology=75):
+    # backward_chain_plan immediately reuses the promoted 'resource_restored' subgoal skill!
+    res, prim, _ = engine.select_and_execute(
+        preds,
+        {
+            **{k: (lambda: None) for k in engine.micro_skills},
+            "perceptual_topology": lambda: "topo",
+            "causal_precondition_act": lambda: "reuse_refill",
+        },
+    )
+    assert res == "reuse_refill"
+    assert prim == "causal_precondition_act"

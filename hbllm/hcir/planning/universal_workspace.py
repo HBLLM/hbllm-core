@@ -340,6 +340,8 @@ class UniversalWorkspaceMixin:
                         hydrated += 1
                     if "plan_composite_skill" in (node.tags or ()):
                         self._plan_composer.hydrate_composite_skill(node)
+                    if "plan_subgoal_skill" in (node.tags or ()):
+                        self._plan_composer.hydrate_subgoal_skill(node)
                 elif isinstance(node, GoalNode):
                     gs = GoalSpec.from_goal_node(node)
                     if gs is not None and gs.goal_id not in self.goals:

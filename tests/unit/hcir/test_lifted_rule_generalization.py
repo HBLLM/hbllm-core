@@ -130,7 +130,7 @@ def test_arc_perception_infers_template_goal_and_binding_attributes() -> None:
     grid[5, 13] = 0
     grid[6, 14] = 0
     sym = adapter.lift_to_symbolic_observation(grid, available_actions=[6], context_id="tpl")
-    assert sym.goals and sym.goals[0].goal_id == "arc_match_template"
+    assert sym.goals and sym.goals[0].goal_id == "visual_patch_alignment"
     assert sym.facts.get("template_diff") == 2
     assert isinstance(sym.metadata.get("binding_attributes"), dict)
     assert len(sym.metadata["binding_attributes"]) >= 2

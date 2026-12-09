@@ -647,7 +647,11 @@ def _infer_panel_alignment_goal(
             pal_b = {int(v) for v in np.unique(pb_raw) if int(v) != bg}
             if not pal_b:
                 continue
-            if len(pal_a) < 2 and len(pal_b) < 2:
+            if (
+                len(pal_a) < 2
+                and len(pal_b) < 2
+                and not (bool(np.any(pa_raw == bg)) or bool(np.any(pb_raw == bg)))
+            ):
                 continue
 
             scale_a = 1

@@ -42,6 +42,8 @@ class MicroPlanSpec:
     precondition_predicates: tuple[str, ...]
     postcondition_effect: str
     description: str
+    unmet_prereq_for: tuple[str, ...] = ()
+    achieves_effects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
         precondition_predicates=("has_rules",),
         postcondition_effect="precondition_unlocked",
         description="Backward-chain unmet symbolic rule preconditions into active subgoals.",
+        achieves_effects=("precondition_unlocked", "unlocked_region"),
     ),
     MicroPlanSpec(
         name="continuous_control",
@@ -94,6 +97,12 @@ DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
         precondition_predicates=("has_perceptual_graph",),
         postcondition_effect="topology_navigated",
         description="Navigate topological cut-sets and interactable entity structures.",
+        achieves_effects=(
+            "topology_navigated",
+            "resource_restored",
+            "unlocked_region",
+            "state_transformed",
+        ),
     ),
     MicroPlanSpec(
         name="causal_precondition_act",
@@ -102,6 +111,7 @@ DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
         precondition_predicates=("has_causal_precondition",),
         postcondition_effect="precondition_unlocked",
         description="Trigger non-locomotion actions whose causal preconditions are satisfied.",
+        achieves_effects=("precondition_unlocked", "state_transformed"),
     ),
     MicroPlanSpec(
         name="non_ego_global_dynamics",
@@ -110,6 +120,7 @@ DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
         precondition_predicates=("has_non_ego_active",),
         postcondition_effect="non_ego_progressed",
         description="Plan actions over factored non-ego entity dynamics.",
+        achieves_effects=("non_ego_progressed",),
     ),
     MicroPlanSpec(
         name="counterfactual_var_align",
@@ -118,6 +129,7 @@ DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
         precondition_predicates=("has_var_alignment",),
         postcondition_effect="var_aligned",
         description="Run bounded counterfactual search to align symbolic state slots.",
+        achieves_effects=("var_aligned", "state_transformed"),
     ),
     MicroPlanSpec(
         name="goal_descent_search",
@@ -126,6 +138,7 @@ DEFAULT_MICRO_PLAN_SPECS: tuple[MicroPlanSpec, ...] = (
         precondition_predicates=("has_any_goal", "has_goal_distance"),
         postcondition_effect="goal_progress",
         description="Descend empirical goal distance over observed transition graphs.",
+        achieves_effects=("goal_progress",),
     ),
     MicroPlanSpec(
         name="belief_mcts_explore",
@@ -168,6 +181,9 @@ def extract_planning_predicates(
     has_actuator_bounds: bool,
     has_causal_precondition: bool,
     has_non_ego_active: bool,
+    has_low_resource: bool = False,
+    has_state_transform_dependency: bool = False,
+    has_separated_target: bool = False,
 ) -> dict[str, bool]:
     """Compute O(1) symbolic context predicates governing micro-plan applicability."""
     return {
@@ -183,6 +199,9 @@ def extract_planning_predicates(
         "has_actuator_bounds": has_actuator_bounds,
         "has_causal_precondition": has_causal_precondition,
         "has_non_ego_active": has_non_ego_active,
+        "has_low_resource": has_low_resource,
+        "has_state_transform_dependency": has_state_transform_dependency,
+        "has_separated_target": has_separated_target,
     }
 
 
@@ -387,6 +406,7 @@ class CompositionalPlanEngine:
             s.name: build_level1_micro_plan_skill(s, tenant_id=tenant_id) for s in specs
         }
         self.composite_skills: dict[str, SkillNode] = {}
+        self.subgoal_skills: dict[str, SkillNode] = {}
         self._context_beta: dict[tuple[str, str], list[float]] = {}
         self._episode_phases: list[str] = []
         self._episode_context_preds: dict[str, bool] = {}
@@ -448,6 +468,221 @@ class CompositionalPlanEngine:
         self.composite_skills[skill.id] = skill
         return True
 
+    def hydrate_subgoal_skill(self, skill: SkillNode) -> bool:
+        """Merge a persisted mid-episode subgoal milestone `SkillNode` from workspace storage."""
+        if "plan_subgoal_skill" not in (skill.tags or ()):
+            return False
+        props = skill.properties or {}
+        eff = str(props.get("milestone_effect") or "")
+        chain = props.get("plan_chain")
+        if not eff or not isinstance(chain, list) or not chain:
+            return False
+        if not all((spec := self._specs.get(str(p))) is not None and spec.tier == 2 for p in chain):
+            return False
+        existing = self.subgoal_skills.get(eff)
+        if existing is not None and existing.alpha_success >= skill.alpha_success:
+            return False
+        self.subgoal_skills[eff] = skill
+        return True
+
+    def record_subgoal_milestone(
+        self,
+        *,
+        effect: str,
+        workspace: Any | None = None,
+        tenant_id: str = "default",
+    ) -> SkillNode | None:
+        """Promote recent Tier-2 phases into an immediately reusable subgoal `SkillNode`."""
+        eff_clean = str(effect).strip()
+        if not eff_clean:
+            return None
+        recent = [
+            p
+            for p in self._episode_phases[-3:]
+            if (spec := self._specs.get(p)) is not None and spec.tier == 2
+        ]
+        if not recent:
+            return None
+        ctx_preds = dict(self._episode_context_preds)
+        ctx_key = self._episode_context_key or structural_context_key(ctx_preds)
+        chain_str = "->".join(recent)
+        digest = hashlib.sha256(f"{eff_clean}:{ctx_key}".encode()).hexdigest()[:10]
+        pre_pattern = {str(k): True for k, v in sorted(ctx_preds.items()) if v and k != "always"}
+        instructions = [
+            Instruction(
+                opcode=Opcode.UNIFY,
+                cost_estimate=5,
+                params={"pattern": dict(pre_pattern), "bind": "$r0"},
+            )
+        ] + [
+            Instruction(
+                opcode=Opcode.CALL,
+                cost_estimate=10,
+                params={"goal_pattern": {"intent": "micro_plan", "primitive": step}, "bind": "$r1"},
+            )
+            for step in recent
+        ]
+        instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r1"]}))
+        stream = InstructionStream(
+            author="compositional_plan_subgoal",
+            description=f"Subgoal milestone {eff_clean} ({chain_str})",
+            instructions=instructions,
+        )
+        eff_tenant = getattr(workspace, "tenant_id", None) or tenant_id or self._tenant_id
+        existing = self.subgoal_skills.get(eff_clean)
+        if existing is not None:
+            a_new = existing.alpha_success + 1.0
+            node = existing.model_copy(
+                update={
+                    "precondition_pattern": pre_pattern,
+                    "bytecode_stream": stream.model_dump(),
+                    "alpha_success": a_new,
+                    "invocation_count": existing.invocation_count + 1,
+                    "success_rate": a_new / max(1e-9, a_new + existing.beta_failure),
+                    "properties": {
+                        "hierarchy_level": 2,
+                        "plan_chain": recent,
+                        "context_key": ctx_key,
+                        "milestone_effect": eff_clean,
+                    },
+                }
+            )
+        else:
+            node = SkillNode(
+                id=f"skill_plan_subgoal_{eff_clean}_{digest}",
+                skill_name=f"subgoal_{eff_clean}",
+                description=f"Mid-episode subgoal plan for {eff_clean}: {chain_str}",
+                parameters=[
+                    {
+                        "name": "context",
+                        "role": "state_predicates",
+                        "required": True,
+                        "default": None,
+                    }
+                ],
+                precondition_pattern=pre_pattern,
+                postcondition_pattern={
+                    "intent": "subgoal_plan",
+                    "effect": eff_clean,
+                    "chain_len": len(recent),
+                },
+                bytecode_stream=stream.model_dump(),
+                alpha_success=3.0,
+                beta_failure=1.0,
+                success_rate=0.75,
+                invocation_count=1,
+                lifecycle=NodeLifecycle.ACTIVE,
+                provenance=Provenance(created_by="compositional_plan_subgoal"),
+                scope=Scope(tenant_id=eff_tenant),
+                properties={
+                    "hierarchy_level": 2,
+                    "plan_chain": recent,
+                    "context_key": ctx_key,
+                    "milestone_effect": eff_clean,
+                },
+                tags=["plan_subgoal_skill", eff_clean],
+            )
+        self.subgoal_skills[eff_clean] = node
+        self._pending_streams.append(stream)
+        if len(self._pending_streams) > 16:
+            self._pending_streams = self._pending_streams[-16:]
+        self._persist_composite_skills([node], workspace, eff_tenant)
+        return node
+
+    def check_and_record_milestones(
+        self,
+        *,
+        unlocked_features: bool,
+        rep_targets_before: bool,
+        depleting_keys: Sequence[str] | set[str],
+        prev_facts: Mapping[str, Any],
+        curr_facts: Mapping[str, Any],
+        prev_mode_tx: bool,
+        curr_mode_tx: bool,
+        workspace: Any | None = None,
+    ) -> None:
+        """Promote verified intermediate breakthroughs immediately into subgoal `SkillNode`s."""
+        if unlocked_features:
+            self.record_subgoal_milestone(effect="unlocked_region", workspace=workspace)
+        if rep_targets_before and any(
+            isinstance(prev_facts.get(k), (int, float))
+            and isinstance(curr_facts.get(k), (int, float))
+            and float(curr_facts[k]) > float(prev_facts[k])
+            for k in depleting_keys
+        ):
+            self.record_subgoal_milestone(effect="resource_restored", workspace=workspace)
+        if (not prev_mode_tx) and curr_mode_tx:
+            self.record_subgoal_milestone(effect="state_transformed", workspace=workspace)
+
+    def backward_chain_plan(
+        self,
+        predicates: Mapping[str, bool],
+        *,
+        target_effect: str = "goal_progress",
+        max_depth: int = 3,
+    ) -> tuple[str, ...]:
+        """Compose a zero-shot prerequisite chain via HTN backward-chaining when dependencies hold."""
+        req_effects: list[str] = []
+        if predicates.get("has_low_resource", False):
+            req_effects.append("resource_restored")
+        if predicates.get("has_state_transform_dependency", False):
+            req_effects.append("state_transformed")
+        if predicates.get("has_separated_target", False):
+            req_effects.append("unlocked_region")
+        if not req_effects:
+            return ()
+
+        ctx_key = structural_context_key(predicates)
+        chain: list[str] = []
+
+        def _append_step(name: str) -> None:
+            if name and (not chain or chain[-1] != name):
+                chain.append(name)
+
+        def _eligible_tier2(effect_filter: str) -> list[MicroPlanSpec]:
+            cands = [
+                spec
+                for spec in self._specs.values()
+                if spec.tier == 2
+                and effect_filter in spec.achieves_effects
+                and all(predicates.get(p, False) for p in spec.precondition_predicates)
+            ]
+            cands.sort(
+                key=lambda s: (
+                    s.base_priority + self._priority_boost(ctx_key, s.name),
+                    s.base_priority,
+                ),
+                reverse=True,
+            )
+            return cands
+
+        for req_eff in req_effects:
+            sub_sk = self.subgoal_skills.get(req_eff)
+            used_sub = False
+            if sub_sk is not None and _predicates_match(sub_sk.precondition_pattern, predicates):
+                sub_chain = [str(x) for x in ((sub_sk.properties or {}).get("plan_chain") or ())]
+                if sub_chain and all(
+                    (sp := self._specs.get(p)) is not None
+                    and sp.tier == 2
+                    and all(predicates.get(pr, False) for pr in sp.precondition_predicates)
+                    for p in sub_chain
+                ):
+                    for p in sub_chain:
+                        _append_step(p)
+                    used_sub = True
+            if not used_sub:
+                cands = _eligible_tier2(req_eff)
+                if cands:
+                    _append_step(cands[0].name)
+
+        if not chain:
+            return ()
+
+        closers = _eligible_tier2(target_effect) or _eligible_tier2("var_aligned")
+        if closers:
+            _append_step(closers[0].name)
+        return tuple(chain[: max_depth + 1])
+
     def _record_selection(
         self,
         *,
@@ -475,6 +710,7 @@ class CompositionalPlanEngine:
     ) -> tuple[T | None, str | None, str | None]:
         """Compose & execute matching composite skills first, then Tier 2 -> Tier 3 micro-plans."""
         ctx_key = structural_context_key(predicates)
+        tried_prims: set[str] = set()
 
         # Phase A (Tier 1): Resume active composite plan or select highest-utility matching composite
         candidate_composites: list[SkillNode] = []
@@ -517,12 +753,15 @@ class CompositionalPlanEngine:
             start_idx = self._active_stage_idx if comp_sk.id == self._active_composite_id else 0
             for idx in range(start_idx, len(chain)):
                 prim_name = chain[idx]
+                if prim_name in tried_prims:
+                    continue
                 spec = self._specs.get(prim_name)
                 fn = handlers.get(prim_name)
                 if spec is None or fn is None:
                     continue
                 if not all(predicates.get(p, False) for p in spec.precondition_predicates):
                     continue
+                tried_prims.add(prim_name)
                 result = fn()
                 if result is not None:
                     if comp_sk.id != self._active_composite_id or idx != self._active_stage_idx:
@@ -541,6 +780,28 @@ class CompositionalPlanEngine:
                 self._active_stage_idx = 0
                 self._active_stage_stalls = 0
 
+        # Zero-shot HTN backward-chaining over active unmet dependencies & subgoal skills
+        if self._active_composite_id is None:
+            for prim_name in self.backward_chain_plan(predicates):
+                if prim_name in tried_prims:
+                    continue
+                spec = self._specs.get(prim_name)
+                fn = handlers.get(prim_name)
+                if spec is None or fn is None:
+                    continue
+                if not all(predicates.get(p, False) for p in spec.precondition_predicates):
+                    continue
+                tried_prims.add(prim_name)
+                result = fn()
+                if result is not None:
+                    self._record_selection(
+                        prim_name=prim_name,
+                        composite_id=None,
+                        ctx_key=ctx_key,
+                        predicates=predicates,
+                    )
+                    return result, prim_name, None
+
         # Phase B (Tier 2 -> Tier 3): Dynamic context-scored micro-plan execution
         for tier in (2, 3):
             eligible = [
@@ -558,6 +819,9 @@ class CompositionalPlanEngine:
                 reverse=True,
             )
             for spec in eligible:
+                if spec.name in tried_prims:
+                    continue
+                tried_prims.add(spec.name)
                 result = handlers[spec.name]()
                 if result is not None:
                     self._record_selection(
@@ -790,6 +1054,7 @@ class CompositionalPlanEngine:
         self._active_stage_stalls = 0
         if not retain_knowledge:
             self.composite_skills.clear()
+            self.subgoal_skills.clear()
             self._context_beta.clear()
             self._completed_traces.clear()
             self._pending_streams.clear()
@@ -797,3 +1062,31 @@ class CompositionalPlanEngine:
                 s.name: build_level1_micro_plan_skill(s, tenant_id=self._tenant_id)
                 for s in self._specs.values()
             }
+
+
+def is_proven_inert_candidate(
+    action_id: str | int,
+    metadata: Mapping[str, Any] | None,
+    attr_sig: bytes | None,
+    lifted_class_stats: Mapping[tuple[str | int, bytes], list[float]],
+    causal_affordance: Any,
+    param_key: str,
+) -> bool:
+    """Return True when an action's attribute class or control group is empirically inert."""
+    if attr_sig is not None:
+        lstats = lifted_class_stats.get((action_id, attr_sig))
+        if lstats is not None and lstats[0] >= 2.0 and lstats[1] == 0.0:
+            return True
+    if param_key and isinstance(metadata, Mapping):
+        b_attrs = metadata.get("binding_attributes")
+        if isinstance(b_attrs, Mapping):
+            raw_attr = b_attrs.get(f"{action_id}:{param_key}") or b_attrs.get(param_key)
+            if isinstance(raw_attr, Mapping) and raw_attr.get("control_group") is not None:
+                _, _, suppress = causal_affordance.score_control_group(
+                    action_id,
+                    str(raw_attr["control_group"]),
+                    float(raw_attr.get("affordance_prior", 0.0) or 0.0),
+                )
+                if suppress:
+                    return True
+    return False

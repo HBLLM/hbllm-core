@@ -655,6 +655,7 @@ class UniversalSpatialPlanMixin:
                 )
                 used_spacetime = reach_hops is not None
 
+            used_ssp = False
             if reach_hops is None and slip_rate > 0.03:
                 reach_hops = plan_stochastic_shortest_path(
                     start=(mr, mc),
@@ -672,6 +673,7 @@ class UniversalSpatialPlanMixin:
                     adj_only=adj_only,
                     step_stride=step_stride,
                 )
+                used_ssp = reach_hops is not None
 
             if reach_hops is None:
                 risk_sources = fatal_cells | (multi_entity_cells - target_cells)
@@ -775,8 +777,30 @@ class UniversalSpatialPlanMixin:
                     ]
                 found = _attach_pursuit_expected(found)
                 is_goal_feat = ef in self._terminal_success_features
-                is_looping_pursuit = self._is_oscillating_partial_step(
-                    start_sig, found[0], reaches_top_goal=is_goal_feat
+                is_uniform_stride_slip = (
+                    slip_rate > 0.03
+                    and bool(self._motion_histograms)
+                    and all(
+                        (abs(dr) + abs(dc)) == step_stride
+                        for hist in self._motion_histograms.values()
+                        for dr, dc in hist
+                    )
+                )
+                first_rec = self.experience_ledger.get(
+                    (start_sig, found[0].action_id, canonical_param_key(found[0].params))
+                )
+                allow_ssp_retry = used_ssp and (
+                    self._nondeterministic_transitions > 0
+                    or is_uniform_stride_slip
+                    or first_rec is None
+                    or first_rec.attempts < 2
+                )
+                is_looping_pursuit = (
+                    False
+                    if allow_ssp_retry
+                    else self._is_oscillating_partial_step(
+                        start_sig, found[0], reaches_top_goal=is_goal_feat
+                    )
                 ) or (
                     used_spacetime
                     and not is_goal_feat

@@ -142,6 +142,7 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "compute_weighted_min_cut",
         "compute_betti_invariants",
         "search_counterfactual_vars",
+        "search_entity_set_dynamics",
     ):
         assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
 
@@ -166,6 +167,24 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         500,
     )
     assert cf_res == [0, 1]
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_entity_set_dynamics(
+            [(1, 0, 0)], 0, 5, [], [], [], [], [], 6, 100
+        )
+    es_res = hbllm_simulation_engine.search_entity_set_dynamics(
+        [(3, 1, 1)],
+        6,
+        6,
+        [(1, 2)],
+        [([(3, 0, 1)], (0, 1), [], [3]), ([(3, 1, 0)], (1, 0), [], [3])],
+        [],
+        [],
+        [(2, 2)],
+        8,
+        512,
+    )
+    assert es_res == [1, 0]
 
     with pytest.raises(ValueError):
         hbllm_simulation_engine.compute_betti_invariants(0, 0, [])

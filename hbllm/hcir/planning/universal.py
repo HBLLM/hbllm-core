@@ -43,11 +43,15 @@ from hbllm.hcir.planning.dynamics_synergies import (
     update_entity_probe_state,
 )
 from hbllm.hcir.planning.general_mpc import GeneralMPCPlanner
-from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
+from hbllm.hcir.planning.global_dynamics import (
+    GlobalSetDynamicsModel,
+    extract_goal_target_positions,
+)
 from hbllm.hcir.planning.hierarchical import HierarchicalPlannerCoordinator
 from hbllm.hcir.planning.plan_composer import (
     CompositionalPlanEngine,
     extract_planning_predicates,
+    is_proven_inert_candidate,
 )
 from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.spatiotemporal import (
@@ -144,6 +148,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self._motion_vectors: dict[tuple[str | int, str], tuple[int, int]] = {}
         self._motion_histograms: dict[tuple[str | int, str], dict[tuple[int, int], int]] = {}
         self._cross_seed_soft_fatal: bool = False
+        self._nondeterministic_transitions: int = 0
         self._metric_vectors: dict[tuple[str | int, str], tuple[float, float]] = {}
         self._non_motion_actions: set[tuple[str | int, str]] = set()
         self._zero_motion_trials: dict[tuple[str | int, str], int] = {}
@@ -720,6 +725,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             rec = ExperienceRecord()
             self.experience_ledger[exp_key] = rec
 
+        prev_unlocked = frozenset(self._newly_unlocked_features)
+        prev_mode_tx = self._causal_affordance._mode_transformed_this_ep
+        rep_needed_before, _, _ = self._causal_affordance.should_seek_replenish(prev_facts)
         self._causal_affordance.observe_fact_drift(
             prev_facts=prev_facts,
             action_id=action_id,
@@ -772,6 +780,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
 
         if len(self.transition_graph) >= _MAX_TRANSITIONS and p_sig not in self.transition_graph:
             self.transition_graph.pop(next(iter(self.transition_graph)), None)
+        prev_edge = self.transition_graph.get(p_sig, {}).get((action_id, pkey))
+        if prev_edge is not None and prev_edge.next_sig != c_sig:
+            self._nondeterministic_transitions += 1
         self.transition_graph.setdefault(p_sig, {})[(action_id, pkey)] = TransitionEdge(
             next_sig=c_sig,
             changed_count=changed_count,
@@ -945,12 +956,24 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             goal_improved=goal_improved,
             workspace=workspace,
         )
+        just_unlocked_now = bool(self._newly_unlocked_features - prev_unlocked)
         self._plan_composer.record_outcome(
-            progressed=bool(is_success or goal_improved or self._newly_unlocked_features),
+            progressed=bool(is_success or goal_improved or just_unlocked_now),
             is_success=is_success,
             is_failure=is_failure,
             was_noop=bool(c_sig == p_sig and not is_success and not is_failure),
         )
+        if not is_failure:
+            self._plan_composer.check_and_record_milestones(
+                unlocked_features=just_unlocked_now,
+                rep_targets_before=rep_needed_before,
+                depleting_keys=[k for k, s in self._causal_affordance._drift_sign.items() if s < 0],
+                prev_facts=prev_facts,
+                curr_facts=curr_facts,
+                prev_mode_tx=prev_mode_tx,
+                curr_mode_tx=self._causal_affordance._mode_transformed_this_ep,
+                workspace=workspace,
+            )
         if is_success:
             self._plan_composer.consolidate_composite_plans(workspace=workspace)
         goal_sig = "|".join(sorted(g.goal_id for g in goals)) if goals else ""
@@ -1640,7 +1663,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 mean_gd = lstats[2] / lstats[0]
                 if lstats[0] >= 2.0 and lstats[1] == 0.0:
                     first_try_bonus = 0.0
-                    lifted_bonus = -1.50
+                    lifted_bonus = -2.50
                 elif mut_rate > 0.0:
                     lifted_bonus = 0.40 * mut_rate + 0.50 * max(0.0, mean_gd)
         region_bonus = 0.0
@@ -1807,6 +1830,20 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         stalled_param_aid: str | int | None = None
         fallback_untried: PlannedExecution | None = None
         if untried:
+            md, lc, ca = observation.metadata, self._lifted_class_stats, self._causal_affordance
+            active_untried = [
+                u
+                for u in untried
+                if not is_proven_inert_candidate(
+                    u[2],
+                    md,
+                    self._extract_binding_attr_sig(u[2], u[3], md),
+                    lc,
+                    ca,
+                    canonical_param_key(u[3]),
+                )
+            ]
+            untried = active_untried or untried
             untried.sort(key=lambda item: (-round(item[0], 6), item[1]))
             best_score, _, best_aid, best_prm = untried[0]
             best_bkey = (best_aid, canonical_param_key(best_prm))
@@ -2297,10 +2334,15 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         def _run_non_ego_dynamics() -> PlannedExecution | None:
             if not (isinstance(pg_here, Mapping) and pg_here.get("ego") is None):
                 return None
+            target_feats = (
+                self._terminal_success_features
+                | self._causal_affordance.get_dependency_target_features(observation.facts)
+            )
             hops = self._global_dynamics.plan_non_ego_action(
                 pg=pg_here,
                 avail_ids=avail_ids,
                 is_blocked_fn=lambda aid: _blk(state_sig, aid, None),
+                goal_target_positions=extract_goal_target_positions(pg_here, target_feats),
             )
             return _hops_exec(hops, "global_set_dynamics", "global_set_dynamics", 0.76)
 
@@ -2398,6 +2440,11 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             has_actuator_bounds=bool(self._actuator_bounds),
             has_causal_precondition=bool(non_motion_avail),
             has_non_ego_active=isinstance(pg_here, Mapping) and pg_here.get("ego") is None,
+            has_low_resource=self._causal_affordance.should_seek_replenish(observation.facts)[0],
+            has_state_transform_dependency=bool(
+                self._causal_affordance.get_dependency_target_features(observation.facts)
+            ),
+            has_separated_target=bool(self._separated_features),
         )
 
         def _vm(fn: Any, *args: Any) -> PlannedExecution | None:
@@ -2525,6 +2572,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             self._motion_vectors.clear()
             self._motion_histograms.clear()
             self._cross_seed_soft_fatal = False
+            self._nondeterministic_transitions = 0
             self._metric_vectors.clear()
             self._non_motion_actions.clear()
             self._zero_motion_trials.clear()

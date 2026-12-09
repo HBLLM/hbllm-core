@@ -2,6 +2,7 @@
 
 pub mod adversarial_search;
 pub mod counterfactual_search;
+pub mod entity_set_search;
 pub mod geometry;
 pub mod graph_search;
 pub mod rollout;
@@ -17,6 +18,7 @@ use crate::adversarial_search::{
     MoveSpec, RootMoveInput, UnitClassMeta,
 };
 use crate::counterfactual_search::{rust_search_counterfactual_vars, OpTransitions};
+use crate::entity_set_search::{rust_search_entity_set_dynamics, EntityActionModel, EntityTriplet};
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
     run_betti_invariants as rust_betti_invariants, run_frontier_bfs as rust_frontier_bfs,
@@ -869,6 +871,57 @@ fn search_counterfactual_vars(
     .map_err(PyValueError::new_err)
 }
 
+type RawEntityActionTuple = (
+    Vec<(i32, i32, i32)>,
+    Option<(i32, i32)>,
+    Vec<(i32, i32)>,
+    Vec<i32>,
+);
+
+/// Bounded multi-step search over factored active entity-set dynamics with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_entity_set_dynamics(
+    py: Python<'_>,
+    start_entities: Vec<EntityTriplet>,
+    height: i32,
+    width: i32,
+    barriers: Vec<(i32, i32)>,
+    actions: Vec<RawEntityActionTuple>,
+    blocked_first_actions: Vec<usize>,
+    visited_projections: Vec<Vec<EntityTriplet>>,
+    goal_targets: Vec<(i32, i32)>,
+    max_depth: usize,
+    max_expansions: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    let models: Vec<EntityActionModel> = actions
+        .into_iter()
+        .map(
+            |(feat_deltas, global_delta, inplace_flips, active_feats)| EntityActionModel {
+                feat_deltas,
+                global_delta,
+                inplace_flips,
+                active_feats,
+            },
+        )
+        .collect();
+    py.allow_threads(move || {
+        rust_search_entity_set_dynamics(
+            &start_entities,
+            height,
+            width,
+            &barriers,
+            &models,
+            &blocked_first_actions,
+            &visited_projections,
+            &goal_targets,
+            max_depth,
+            max_expansions,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -885,5 +938,6 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_weighted_min_cut, m)?)?;
     m.add_function(wrap_pyfunction!(compute_betti_invariants, m)?)?;
     m.add_function(wrap_pyfunction!(search_counterfactual_vars, m)?)?;
+    m.add_function(wrap_pyfunction!(search_entity_set_dynamics, m)?)?;
     Ok(())
 }

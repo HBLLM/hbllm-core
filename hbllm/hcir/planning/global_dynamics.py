@@ -14,8 +14,8 @@ from typing import Any
 _MAX_ENTITIES = 32
 _MAX_MATCH_DIST = 12
 _MAX_VISITED_SIGS = 1024
-_MAX_BFS_EXPANSIONS = 200
-_MAX_BFS_DEPTH = 4
+_MAX_BFS_EXPANSIONS = 256
+_MAX_BFS_DEPTH = 6
 
 
 def _extract_entity_tuples(pg: Mapping[str, Any] | None) -> tuple[tuple[int, int, int], ...]:
@@ -37,6 +37,24 @@ def _extract_entity_tuples(pg: Mapping[str, Any] | None) -> tuple[tuple[int, int
     return tuple(pts)
 
 
+def extract_goal_target_positions(
+    pg: Mapping[str, Any] | None, target_features: set[int]
+) -> list[tuple[int, int]] | None:
+    """Return `(row, col)` coordinates of entities in `pg` matching `target_features`."""
+    if not target_features or not isinstance(pg, Mapping):
+        return None
+    out = [
+        (int(ent["pos"][0]), int(ent["pos"][1]))
+        for ent in (pg.get("entities") or ())
+        if isinstance(ent, Mapping)
+        and isinstance(ent.get("pos"), (tuple, list))
+        and len(ent["pos"]) >= 2
+        and isinstance(ent.get("feat"), int)
+        and int(ent["feat"]) in target_features
+    ]
+    return out or None
+
+
 class GlobalSetDynamicsModel:
     """Learns collective entity-set transition laws without an ego avatar anchor."""
 
@@ -52,7 +70,7 @@ class GlobalSetDynamicsModel:
         # action_id -> [predictions, active_f1_hits]
         self._accuracy: dict[str | int, list[float]] = {}
         self._sample_counts: dict[str | int, int] = {}
-        self._visited_set_sigs: set[tuple[tuple[int, int, int], ...]] = set()
+        self._visited_set_sigs: dict[tuple[tuple[int, int, int], ...], None] = {}
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Reset visited set configurations while keeping learned non-ego physics if same context."""
@@ -191,10 +209,10 @@ class GlobalSetDynamicsModel:
         curr_pts = _extract_entity_tuples(curr_pg)
         if not prev_pts or not curr_pts:
             return
-        if len(self._visited_set_sigs) >= _MAX_VISITED_SIGS:
-            self._visited_set_sigs.clear()
-        self._visited_set_sigs.add(prev_pts)
-        self._visited_set_sigs.add(curr_pts)
+        while len(self._visited_set_sigs) >= _MAX_VISITED_SIGS:
+            self._visited_set_sigs.pop(next(iter(self._visited_set_sigs)), None)
+        self._visited_set_sigs[prev_pts] = None
+        self._visited_set_sigs[curr_pts] = None
 
         shape_raw = prev_pg.get("shape") or (10, 10)
         shape = (int(shape_raw[0]), int(shape_raw[1]))
@@ -239,14 +257,15 @@ class GlobalSetDynamicsModel:
         avail_ids: Sequence[str | int],
         is_blocked_fn: Callable[[str | int], bool],
         goal_target_positions: Sequence[tuple[int, int]] | None = None,
+        use_native: bool = True,
     ) -> list[tuple[str | int, None, str]] | None:
-        """Bounded BFS over factored non-ego set physics toward targets or unvisited states."""
+        """Bounded BFS/A* over factored non-ego set physics toward targets or unvisited states."""
         if pg.get("ego") is not None:
             return None
         start_pts = _extract_entity_tuples(pg)
         if not start_pts:
             return None
-        self._visited_set_sigs.add(start_pts)
+        self._visited_set_sigs[start_pts] = None
 
         modeled_acts: list[str | int] = []
         active_feats: set[int] = set()
@@ -270,7 +289,8 @@ class GlobalSetDynamicsModel:
             sub = tuple(pt for pt in pts if pt[0] in active_feats)
             return sub or pts
 
-        visited_proj = {_proj(vs) for vs in self._visited_set_sigs}
+        visited_proj_dict = dict.fromkeys(_proj(vs) for vs in self._visited_set_sigs)
+        visited_proj = visited_proj_dict
 
         shape_raw = pg.get("shape") or (10, 10)
         shape = (int(shape_raw[0]), int(shape_raw[1]))
@@ -280,13 +300,69 @@ class GlobalSetDynamicsModel:
             if isinstance(pt, (tuple, list)) and len(pt) >= 2
         }
 
+        if use_native:
+            try:
+                from hbllm_simulation_engine import search_entity_set_dynamics
+            except ImportError:
+                search_entity_set_dynamics = None
+            if search_entity_set_dynamics is not None:
+                rust_actions = []
+                for aid in modeled_acts:
+                    f_deltas = [
+                        (
+                            int(f),
+                            int(cnts.most_common(1)[0][0][0]),
+                            int(cnts.most_common(1)[0][0][1]),
+                        )
+                        for f, cnts in self._feat_deltas.get(aid, {}).items()
+                        if cnts
+                    ]
+                    g_cnts = self._global_deltas.get(aid)
+                    g_delta = (
+                        (int(g_cnts.most_common(1)[0][0][0]), int(g_cnts.most_common(1)[0][0][1]))
+                        if g_cnts
+                        else None
+                    )
+                    flips = [
+                        (int(of), int(cnts.most_common(1)[0][0]))
+                        for of, cnts in self._inplace_attr_deltas.get(aid, {}).items()
+                        if cnts
+                    ]
+                    a_feats = sorted(
+                        int(f)
+                        for f in self._feat_moved_counts.get(aid, {})
+                        if self._is_feat_active_for(aid, f)
+                    )
+                    rust_actions.append((f_deltas, g_delta, flips, a_feats))
+                blocked_indices = [
+                    idx for idx, aid in enumerate(modeled_acts) if is_blocked_fn(aid)
+                ]
+                visited_list = [list(vs) for vs in list(visited_proj_dict)[-256:]]
+                targets = [(int(r), int(c)) for r, c in (goal_target_positions or ())]
+                path_idx = search_entity_set_dynamics(
+                    list(start_pts),
+                    int(shape[0]),
+                    int(shape[1]),
+                    sorted(barriers),
+                    rust_actions,
+                    blocked_indices,
+                    visited_list,
+                    targets,
+                    _MAX_BFS_DEPTH,
+                    _MAX_BFS_EXPANSIONS,
+                )
+                if path_idx:
+                    return [(modeled_acts[i], None, "global_set_dynamics") for i in path_idx]
+                return None
+
         def _min_target_dist(pts: tuple[tuple[int, int, int], ...]) -> float:
-            if not goal_target_positions:
+            if not goal_target_positions or not pts:
                 return float("inf")
+            sub = _proj(pts)
             return float(
                 min(
                     abs(rr - gr) + abs(cc - gc)
-                    for _, rr, cc in pts
+                    for _, rr, cc in sub
                     for gr, gc in goal_target_positions
                 )
             )
@@ -297,14 +373,22 @@ class GlobalSetDynamicsModel:
         )
         seen: set[tuple[tuple[int, int, int], ...]] = {start_pts}
         expansions = 0
+        best_reducing: tuple[float, int, list[str | int]] | None = None
         best_novel: list[str | int] | None = None
 
         while queue and expansions < _MAX_BFS_EXPANSIONS:
             cur_pts, path = queue.popleft()
             expansions += 1
             if cur_pts != start_pts and path:
-                if goal_target_positions and _min_target_dist(cur_pts) < base_d - 1e-6:
-                    return [(aid, None, "global_set_dynamics") for aid in path]
+                if goal_target_positions:
+                    d_cur = _min_target_dist(cur_pts)
+                    if d_cur <= 1e-6:
+                        return [(aid, None, "global_set_dynamics") for aid in path]
+                    if d_cur < base_d - 1e-6 and (
+                        best_reducing is None
+                        or (d_cur, len(path)) < (best_reducing[0], best_reducing[1])
+                    ):
+                        best_reducing = (d_cur, len(path), path)
                 if _proj(cur_pts) not in visited_proj and best_novel is None:
                     best_novel = path
                     if not goal_target_positions:
@@ -320,6 +404,8 @@ class GlobalSetDynamicsModel:
                 seen.add(nxt_pts)
                 queue.append((nxt_pts, [*path, aid]))
 
+        if best_reducing is not None:
+            return [(aid, None, "global_set_dynamics") for aid in best_reducing[2]]
         if best_novel:
             return [(aid, None, "global_set_dynamics") for aid in best_novel]
         return None

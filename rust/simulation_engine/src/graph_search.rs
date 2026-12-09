@@ -1556,7 +1556,7 @@ mod tests {
         }
         let traversable: Vec<bool> = blocked.iter().map(|&b| !b).collect();
         let mut caps = vec![2.0; h * w];
-        caps[1 * w + 2] = 0.25;
+        caps[w + 2] = 0.25;
         let (max_flow, cut_edges, _, _, crit) =
             run_weighted_min_cut(h, w, 1, 0, 1, 4, &traversable, &blocked, &caps).unwrap();
         // 3 rows @ 2.0 + 1 row @ 0.25 = 6.25

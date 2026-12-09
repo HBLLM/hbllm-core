@@ -453,15 +453,12 @@ async def synthesize_speech_endpoint(
 
 
 def _resolve_ws_secret(ws: WebSocket) -> str:
-    secret_key = os.environ.get("HBLLM_JWT_SECRET", "")
-    if secret_key:
-        return secret_key
     app = getattr(ws, "app", None)
     for mw in getattr(app, "user_middleware", ()):
         kwargs = getattr(mw, "kwargs", {})
         if isinstance(kwargs, dict) and kwargs.get("secret_key"):
             return str(kwargs["secret_key"])
-    return ""
+    return os.environ.get("HBLLM_JWT_SECRET", "")
 
 
 class MultimodalStreamHub:

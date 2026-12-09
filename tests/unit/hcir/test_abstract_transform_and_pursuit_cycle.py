@@ -685,3 +685,130 @@ def test_relational_terminal_goal_and_state_transform_dependency() -> None:
     ind_g, ind_d = ca.synthesize_induced_goal({"avatar_patch_sig": "mode_a"}, curr_metadata=p_meta)
     assert ind_g is not None and ind_g.goal_id == "induced_relational_goal"
     assert ind_d is not None and ind_d > 0.0
+
+
+def test_rust_entity_set_search_matches_python_fallback_and_handles_flips() -> None:
+    """Native Rust entity-set search matches pure-Python BFS on both translation and attribute flips."""
+    from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
+
+    gd = GlobalSetDynamicsModel()
+    # Learn action 1 moves active feat=3 right while feat=9 clutter stays fixed
+    p0 = {
+        "ego": None,
+        "shape": (6, 6),
+        "barriers": [(1, 3)],
+        "entities": [{"feat": 3, "pos": (1, 1)}, {"feat": 9, "pos": (5, 5)}],
+    }
+    p1 = {
+        "ego": None,
+        "shape": (6, 6),
+        "barriers": [(1, 3)],
+        "entities": [{"feat": 3, "pos": (1, 2)}, {"feat": 9, "pos": (5, 5)}],
+    }
+    gd.observe_transition(p0, 1, p1)
+    # Learn action 2 moves active feat=3 down
+    p2 = {
+        "ego": None,
+        "shape": (6, 6),
+        "barriers": [(1, 3)],
+        "entities": [{"feat": 3, "pos": (2, 2)}, {"feat": 9, "pos": (5, 5)}],
+    }
+    gd.observe_transition(p1, 2, p2)
+
+    rust_plan = gd.plan_non_ego_action(
+        pg=p0,
+        avail_ids=[1, 2],
+        is_blocked_fn=lambda _: False,
+        goal_target_positions=[(2, 3)],
+        use_native=True,
+    )
+    py_plan = gd.plan_non_ego_action(
+        pg=p0,
+        avail_ids=[1, 2],
+        is_blocked_fn=lambda _: False,
+        goal_target_positions=[(2, 3)],
+        use_native=False,
+    )
+    assert rust_plan is not None and py_plan is not None
+    assert [s[0] for s in rust_plan] == [s[0] for s in py_plan]
+
+    # Also test pure in-place flip search via Rust ALU
+    gd2 = GlobalSetDynamicsModel()
+    f0 = {
+        "ego": None,
+        "shape": (5, 5),
+        "entities": [{"feat": 5, "pos": (2, 2)}, {"feat": 1, "pos": (0, 0)}],
+    }
+    f1 = {
+        "ego": None,
+        "shape": (5, 5),
+        "entities": [{"feat": 6, "pos": (2, 2)}, {"feat": 1, "pos": (0, 0)}],
+    }
+    f2 = {
+        "ego": None,
+        "shape": (5, 5),
+        "entities": [{"feat": 7, "pos": (2, 2)}, {"feat": 1, "pos": (0, 0)}],
+    }
+    gd2.observe_transition(f0, 10, f1)
+    gd2.observe_transition(f1, 11, f2)
+    f_q = {
+        "ego": None,
+        "shape": (5, 5),
+        "entities": [{"feat": 5, "pos": (3, 3)}, {"feat": 1, "pos": (0, 0)}],
+    }
+    gd2._visited_set_sigs[((1, 0, 0), (6, 3, 3))] = None
+    flip_rust = gd2.plan_non_ego_action(
+        pg=f_q, avail_ids=[10, 11], is_blocked_fn=lambda _: False, use_native=True
+    )
+    flip_py = gd2.plan_non_ego_action(
+        pg=f_q, avail_ids=[10, 11], is_blocked_fn=lambda _: False, use_native=False
+    )
+    assert flip_rust is not None and flip_py is not None
+    assert [s[0] for s in flip_rust] == [s[0] for s in flip_py] == [10, 11]
+
+
+def test_frontier_discovery_prunes_proven_inert_attribute_classes() -> None:
+    """Proven-inert lifted classes (>= 2 attempts, 0 mutations) are filtered ahead of active candidates."""
+    planner = UniversalSymbolicPlanner()
+    p_inert_a = {"x": 1, "y": 1}
+    p_inert_b = {"x": 2, "y": 2}
+    p_active = {"x": 5, "y": 5}
+    meta = {
+        "binding_attributes": {
+            f"click:{canonical_param_key(p_inert_a)}": {
+                "shape": (2, 2),
+                "color": 4,
+                "control_group": "g_inert",
+            },
+            f"click:{canonical_param_key(p_inert_b)}": {
+                "shape": (2, 2),
+                "color": 4,
+                "control_group": "g_inert",
+            },
+            f"click:{canonical_param_key(p_active)}": {
+                "shape": (1, 1),
+                "color": 8,
+                "control_group": "g_active",
+            },
+        }
+    }
+    # Record 2 zero-mutation trials on p_inert_a -> marks (shape=2x2, color=4) & g_inert as proven inert
+    for _ in range(2):
+        planner.record_transition(
+            prev_facts={"v": 0},
+            action_id="click",
+            params=p_inert_a,
+            curr_facts={"v": 0},
+            prev_metadata=meta,
+            curr_metadata=meta,
+        )
+    # Ask frontier discovery between p_inert_b (same inert class!) and p_active
+    obs = SymbolicObservation(
+        facts={"v": 0},
+        available_actions=("click",),
+        candidate_bindings=(("click", p_inert_b), ("click", p_active)),
+        metadata=meta,
+    )
+    exec_plan = planner._plan_frontier_discovery(obs, [("click", p_inert_b), ("click", p_active)])
+    assert exec_plan is not None
+    assert exec_plan.steps[0].params == p_active
