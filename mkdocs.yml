@@ -132,6 +132,8 @@ nav:
       - ADR 008 (Large-Scale Out-of-Core I/O): adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
       - ADR 009 (Epistemic Usage, Normative Laws & Principal Authority): adr/0009-epistemic-usage-normative-governance-and-principal-authority.md
       - ADR 010 (Human-in-the-Loop Interventions & Closed-Loop Feedback): adr/0010-human-in-the-loop-interventions-and-closed-loop-feedback.md
+      - ADR 011 (Capability Refinement & Architectural Stability Policy — CRASP): adr/0011-capability-refinement-and-architectural-stability-policy.md
+      - Capability Excellence Roadmap (CRASP): architecture/capability-excellence-roadmap.md
       - HCIR Cognitive OS Kernel: architecture/hcir-kernel-os.md
       - Large-Scale Out-of-Core I/O: architecture/large-scale-io.md
       - Canonical .hcir Format Spec: architecture/hcir-canonical-format.md

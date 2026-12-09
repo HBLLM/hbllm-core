@@ -1,6 +1,7 @@
 # HBLLM — Remaining Work & Hugging Face Knowledge Ingestion Guide
 
 > **Baseline:** Branch `feat/snn-planning-alu-and-benchmarks` (`e22ab96f`, `2026-12-05`, covering P0–P3 remediation, LOC decomposition, Rust SNN/planning ALUs, live SNN cognitive integration, and closed-loop SSP/probe/occlusion fixes).
+> **Active Governance Policy:** [ADR 011 (CRASP)](../adr/0011-capability-refinement-and-architectural-stability-policy.md) & [Capability Excellence Roadmap](capability-excellence-roadmap.md) — **Phase 1: Planning Excellence** (architectural expansion frozen; prove-or-prune and 5-dimension scorecard active).
 
 ---
 
