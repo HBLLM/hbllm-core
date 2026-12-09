@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -297,6 +297,7 @@ def _extract_composite_regions(
     bg: int,
     wall_val: int,
     has_wall: bool,
+    active_hud: Collection[str] = (),
 ) -> list[tuple[int, int, int, int, int]]:
     """Segment 4-connected multi-color foreground regions as ``(r0, c0, r1, c1, area)``."""
     if arr.ndim != 2 or arr.size == 0:
@@ -307,10 +308,14 @@ def _extract_composite_regions(
         mask = mask & (arr != wall_val)
     if H >= 48 and W >= 48:
         mask = mask.copy()
-        mask[:3, :] = False
-        mask[-3:, :] = False
-        mask[:, :3] = False
-        mask[:, -3:] = False
+        top_m = 3 if "top" in active_hud else 2
+        bot_m = 3 if "bottom" in active_hud else 2
+        left_m = 3 if "left" in active_hud else 2
+        right_m = 3 if "right" in active_hud else 2
+        mask[:top_m, :] = False
+        mask[-bot_m:, :] = False
+        mask[:, :left_m] = False
+        mask[:, -right_m:] = False
 
     regions: list[tuple[int, int, int, int, int]] = []
     if _cv2 is not None:
@@ -463,12 +468,15 @@ def _lookup_region_stat(
         return int(stats[box])
     best_iou = 0.0
     best_val = 0
+    sub_sum = 0
     for k, v in stats.items():
         iou = _box_iou(box, k)
         if iou >= 0.50 and iou > best_iou:
             best_iou = iou
             best_val = int(v)
-    return best_val
+        elif box[0] <= k[0] and k[2] <= box[2] and box[1] <= k[1] and k[3] <= box[3]:
+            sub_sum += int(v)
+    return best_val if best_val > 0 else sub_sum
 
 
 def _sample_logical_panel_vars(
@@ -577,6 +585,97 @@ def _extract_lined_cell_grid(
     return grid_out, centers
 
 
+def _cluster_panel_grids(
+    arr: np.ndarray,
+    regions: Sequence[tuple[int, int, int, int, int]],
+    bg: int,
+) -> dict[tuple[int, int, int, int], tuple[np.ndarray, list[list[tuple[int, int]]]]]:
+    """Cluster regular lattices of nearby small tiles into macro-panel cell grids."""
+    small = [
+        (r0, c0, r1, c1)
+        for r0, c0, r1, c1, _ in regions
+        if 3 <= (r1 - r0 + 1) <= 12 and 3 <= (c1 - c0 + 1) <= 12
+    ]
+    n = len(small)
+    if n < 4:
+        return {}
+    visited = [False] * n
+    out: dict[tuple[int, int, int, int], tuple[np.ndarray, list[list[tuple[int, int]]]]] = {}
+    for i in range(n):
+        if visited[i]:
+            continue
+        visited[i] = True
+        comp = [small[i]]
+        q: deque[int] = deque([i])
+        ref_h = small[i][2] - small[i][0] + 1
+        ref_w = small[i][3] - small[i][1] + 1
+        while q:
+            cur = q.popleft()
+            ar0, ac0, ar1, ac1 = small[cur]
+            for j in range(n):
+                if visited[j]:
+                    continue
+                br0, bc0, br1, bc1 = small[j]
+                bh, bw = br1 - br0 + 1, bc1 - bc0 + 1
+                if abs(bh - ref_h) > 1 or abs(bw - ref_w) > 1:
+                    continue
+                gap_r = max(0, max(ar0, br0) - min(ar1, br1) - 1)
+                gap_c = max(0, max(ac0, bc0) - min(ac1, bc1) - 1)
+                same_band = (max(ar0, br0) <= min(ar1, br1) and gap_c <= 4) or (
+                    max(ac0, bc0) <= min(ac1, bc1) and gap_r <= 4
+                )
+                if same_band:
+                    visited[j] = True
+                    comp.append(small[j])
+                    q.append(j)
+        if not (4 <= len(comp) <= 16):
+            continue
+        # Bin centers into distinct rows and columns to verify an R x C lattice
+        row_clusters: list[list[tuple[int, int, int, int]]] = []
+        for b in sorted(comp, key=lambda x: x[0]):
+            cy = (b[0] + b[2]) / 2.0
+            if row_clusters and abs(
+                cy - (row_clusters[-1][0][0] + row_clusters[-1][0][2]) / 2.0
+            ) <= max(2, ref_h // 2):
+                row_clusters[-1].append(b)
+            else:
+                row_clusters.append([b])
+        if not (2 <= len(row_clusters) <= 8):
+            continue
+        cols_per_row = {len(rc) for rc in row_clusters}
+        if len(cols_per_row) != 1:
+            continue
+        nr = len(row_clusters)
+        nc = next(iter(cols_per_row))
+        if nc < 2 or nr * nc != len(comp):
+            continue
+        mr0 = min(b[0] for b in comp)
+        mc0 = min(b[1] for b in comp)
+        mr1 = max(b[2] for b in comp)
+        mc1 = max(b[3] for b in comp)
+        grid_out = np.zeros((nr, nc), dtype=arr.dtype)
+        centers: list[list[tuple[int, int]]] = []
+        for ri, row_boxes in enumerate(row_clusters):
+            row_boxes.sort(key=lambda x: x[1])
+            row_c: list[tuple[int, int]] = []
+            for ci, (br0, bc0, br1, bc1) in enumerate(row_boxes):
+                cy = (br0 + br1) // 2
+                cx = (bc0 + bc1) // 2
+                tile = arr[br0 : br1 + 1, bc0 : bc1 + 1]
+                # Sample center pixel; if tile center equals bg, fall back to modal non-bg
+                val = int(arr[cy, cx])
+                if val == bg and tile.size > 0:
+                    nz = tile[tile != bg]
+                    if nz.size > 0:
+                        vs, cs = np.unique(nz, return_counts=True)
+                        val = int(vs[int(np.argmax(cs))])
+                grid_out[ri, ci] = val
+                row_c.append((int(cy - mr0), int(cx - mc0)))
+            centers.append(row_c)
+        out[(mr0, mc0, mr1, mc1)] = (grid_out, centers)
+    return out
+
+
 def _infer_panel_alignment_goal(
     arr: np.ndarray,
     regions: Sequence[tuple[int, int, int, int, int]],
@@ -584,6 +683,7 @@ def _infer_panel_alignment_goal(
     bg: int,
     region_mut_counts: Mapping[tuple[int, int, int, int], int],
     region_inert_counts: Mapping[tuple[int, int, int, int], int] | None = None,
+    cached_pair: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None = None,
 ) -> tuple[
     int | None,
     dict[tuple[int, int], tuple[int, int, int, int]],
@@ -596,13 +696,35 @@ def _infer_panel_alignment_goal(
     """Compare equal-shape or integer-scaled composite panels and resolve mutability polarity."""
     if arr.ndim != 2 or arr.size == 0:
         return None, {}, None, None, None, None, []
+    clustered = _cluster_panel_grids(arr, regions, bg)
+    clustered_subs: set[tuple[int, int, int, int]] = set()
+    if clustered:
+        for cb in clustered:
+            for r0, c0, r1, c1, _ in regions:
+                if cb[0] <= r0 and r1 <= cb[2] and cb[1] <= c0 and c1 <= cb[3]:
+                    clustered_subs.add((r0, c0, r1, c1))
+
     cands: list[tuple[int, int, int, int]] = []
     seen_boxes: set[tuple[int, int, int, int]] = set()
-    for r0, c0, r1, c1, _ in regions[:12]:
+    for cb in sorted(
+        clustered.keys(),
+        key=lambda b: ((b[2] - b[0] + 1) * (b[3] - b[1] + 1), b[0], b[1]),
+        reverse=True,
+    ):
+        if cb not in seen_boxes:
+            seen_boxes.add(cb)
+            cands.append(cb)
+    for r0, c0, r1, c1, _ in regions[:36]:
         b = (r0, c0, r1, c1)
-        if b not in seen_boxes:
+        if b not in seen_boxes and b not in clustered_subs:
             seen_boxes.add(b)
             cands.append(b)
+    if cached_pair is not None:
+        H, W = arr.shape
+        for cb in cached_pair:
+            if 0 <= cb[0] <= cb[2] < H and 0 <= cb[1] <= cb[3] < W and cb not in seen_boxes:
+                seen_boxes.add(cb)
+                cands.append(cb)
     for o in objs:
         b = o.bounding_box
         hb, wb = b[2] - b[0] + 1, b[3] - b[1] + 1
@@ -618,7 +740,7 @@ def _infer_panel_alignment_goal(
         ):
             seen_boxes.add(b)
             cands.append(b)
-            if len(cands) >= 14:
+            if len(cands) >= 18:
                 break
 
     best_score = -1.0
@@ -658,8 +780,51 @@ def _infer_panel_alignment_goal(
             scale_b = 1
             centers_a: list[list[tuple[int, int]]] | None = None
             centers_b: list[list[tuple[int, int]]] | None = None
-            if (ha, wa) == (hb, wb):
-                pa, pb = pa_raw, pb_raw
+            cl_a = clustered.get(ba)
+            cl_b = clustered.get(bb)
+            if cl_a is not None and cl_b is not None:
+                pa, centers_a = cl_a
+                pb, centers_b = cl_b
+                if pa.shape != pb.shape:
+                    continue
+            elif cl_a is not None:
+                pa, centers_a = cl_a
+                lg_b = _extract_lined_cell_grid(pb_raw, bg)
+                if lg_b is not None and lg_b[0].shape == pa.shape:
+                    pb, centers_b = lg_b
+                elif (
+                    hb % pa.shape[0] == 0
+                    and wb % pa.shape[1] == 0
+                    and (hb // pa.shape[0]) == (wb // pa.shape[1])
+                    and (hb // pa.shape[0]) in (1, 2, 3, 4)
+                ):
+                    scale_b = hb // pa.shape[0]
+                    pb = _downsample_block_mode(pb_raw, scale_b) if scale_b > 1 else pb_raw
+                else:
+                    continue
+            elif cl_b is not None:
+                pb, centers_b = cl_b
+                lg_a = _extract_lined_cell_grid(pa_raw, bg)
+                if lg_a is not None and lg_a[0].shape == pb.shape:
+                    pa, centers_a = lg_a
+                elif (
+                    ha % pb.shape[0] == 0
+                    and wa % pb.shape[1] == 0
+                    and (ha // pb.shape[0]) == (wa // pb.shape[1])
+                    and (ha // pb.shape[0]) in (1, 2, 3, 4)
+                ):
+                    scale_a = ha // pb.shape[0]
+                    pa = _downsample_block_mode(pa_raw, scale_a) if scale_a > 1 else pa_raw
+                else:
+                    continue
+            elif (ha, wa) == (hb, wb):
+                lg_a = _extract_lined_cell_grid(pa_raw, bg)
+                lg_b = _extract_lined_cell_grid(pb_raw, bg)
+                if lg_a is not None and lg_b is not None and lg_a[0].shape == lg_b[0].shape:
+                    pa, centers_a = lg_a
+                    pb, centers_b = lg_b
+                else:
+                    pa, pb = pa_raw, pb_raw
             elif (
                 ha > 0
                 and wa > 0
@@ -727,20 +892,46 @@ def _infer_panel_alignment_goal(
             color_diff = int(np.sum(pa != pb))
             if color_diff == 0:
                 continue
-            shared_colors = len(pal_a & pal_b)
+            pal_pa = {int(v) for v in np.unique(pa) if int(v) != bg}
+            pal_pb = {int(v) for v in np.unique(pb) if int(v) != bg}
+            shared_colors = len(pal_pa & pal_pb)
             struct_iou = struct_inter / float(union)
             if shared_colors == 0 and struct_iou < 0.20:
                 continue
-            pair_score = struct_iou + 0.15 * float(shared_colors)
+            mut_a = _lookup_region_stat(ba, region_mut_counts)
+            mut_b = _lookup_region_stat(bb, region_mut_counts)
+            in_a = _lookup_region_stat(ba, inert_map)
+            in_b = _lookup_region_stat(bb, inert_map)
+            grid_bonus = 0.45 if (centers_a is not None or centers_b is not None) else 0.0
+            lined_cluster_bonus = (
+                0.08
+                if (
+                    (cl_a is None) != (cl_b is None)
+                    and (centers_a is not None or centers_b is not None)
+                )
+                else 0.0
+            )
+            cached_bonus = (
+                0.35 if (cached_pair is not None and {ba, bb} == set(cached_pair)) else 0.0
+            )
+            polarity_bonus = (
+                0.55
+                if mut_a != mut_b
+                else (0.25 if ((in_a >= 2 and in_b == 0) or (in_b >= 2 and in_a == 0)) else 0.0)
+            )
+            pair_score = (
+                struct_iou
+                + 0.15 * float(shared_colors)
+                + grid_bonus
+                + lined_cluster_bonus
+                + cached_bonus
+                + polarity_bonus
+            )
             if pair_score > best_score:
                 best_score = pair_score
                 best_diff = color_diff
                 diff_mask = pa != pb
                 d_pts = np.argwhere(diff_mask)
-                mut_a = _lookup_region_stat(ba, region_mut_counts)
-                mut_b = _lookup_region_stat(bb, region_mut_counts)
-                in_a = _lookup_region_stat(ba, inert_map)
-                in_b = _lookup_region_stat(bb, inert_map)
 
                 mutable_box: tuple[int, int, int, int] | None = None
                 readonly_box: tuple[int, int, int, int] | None = None
@@ -830,6 +1021,15 @@ class ARCPerceptionAdapter:
         self._region_inert_counts: dict[str, dict[tuple[int, int, int, int], int]] = {}
         self._border_drift_counts: dict[str, dict[str, int]] = {}
         self._active_hud_strips: dict[str, set[str]] = {}
+        self._last_low_ego: dict[str, tuple[int, int]] = {}
+        self._last_low_arr: dict[str, np.ndarray] = {}
+        self._dir_delta_obs: dict[str, dict[int, tuple[int, int]]] = {}
+        self._learned_barriers: dict[str, set[tuple[int, int]]] = {}
+        self._walked_colors: dict[str, set[int]] = {}
+        self._blocked_color_counts: dict[str, dict[int, int]] = {}
+        self._cached_panel_pair: dict[
+            str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]
+        ] = {}
 
     def clear_level_transient_state(self, context_id: str) -> None:
         """Reset transient click/mover state on level transition while keeping learned stride."""
@@ -849,6 +1049,12 @@ class ARCPerceptionAdapter:
         self._applied_unit.pop(context_id, None)
         self._prev_grid.pop(context_id, None)
         self._prev_centroids.pop(context_id, None)
+        self._last_low_ego.pop(context_id, None)
+        self._last_low_arr.pop(context_id, None)
+        self._learned_barriers.pop(context_id, None)
+        self._walked_colors.pop(context_id, None)
+        self._blocked_color_counts.pop(context_id, None)
+        self._cached_panel_pair.pop(context_id, None)
 
     def lift_percept(
         self, raw_observation: Any, context: Any = None, **kwargs: Any
@@ -957,8 +1163,10 @@ class ARCPerceptionAdapter:
                     rejected_hint = bool(metadata.get("actuation_rejected")) or (
                         diff is not None and interior_diff == 0
                     )
+                    p_q = self._productive_click_coords.get(context_id)
                     if rejected_hint or last_aid is None:
-                        self._inert_click_coords.setdefault(context_id, set()).add((rx, ry))
+                        if not (p_q and (rx, ry) in p_q):
+                            self._inert_click_coords.setdefault(context_id, set()).add((rx, ry))
                         cnts_c = self._inert_click_counts.setdefault(context_id, {})
                         cnts_c[val_px] = cnts_c.get(val_px, 0) + 1
                         cls_misses = self._inert_class_misses.setdefault(context_id, {})
@@ -968,8 +1176,10 @@ class ARCPerceptionAdapter:
                             if r_box[0] <= ry <= r_box[2] and r_box[1] <= rx <= r_box[3]:
                                 in_cnts[r_box] = in_cnts.get(r_box, 0) + 1
                     elif interior_diff > 0:
+                        dead_set = self._inert_click_coords.get(context_id)
+                        if dead_set is not None:
+                            dead_set.discard((rx, ry))
                         self._productive_classes.setdefault(context_id, set()).add(cls_key)
-                        p_q = self._productive_click_coords.get(context_id)
                         if p_q is None:
                             p_q = deque(maxlen=32)
                             self._productive_click_coords[context_id] = p_q
@@ -981,6 +1191,8 @@ class ARCPerceptionAdapter:
             return False, None
         if metadata and metadata.get("is_terminal_frame"):
             self._prev_grid.pop(context_id, None)
+            self._last_low_ego.pop(context_id, None)
+            self._last_low_arr.pop(context_id, None)
             return False, None
 
         if diff is None or prev is None:
@@ -1019,19 +1231,30 @@ class ARCPerceptionAdapter:
             span_old = max(span_old_h, span_old_w)
             min_dim_ok = min(span_new_h, span_new_w) <= 24 and min(span_old_h, span_old_w) <= 24
             if span_new <= 36 and span_old <= 36 and min_dim_ok:
-                min_r, max_r = int(pts_new[:, 0].min()), int(pts_new[:, 0].max())
-                min_c, max_c = int(pts_new[:, 1].min()), int(pts_new[:, 1].max())
-                nr = int(round(float(pts_new[:, 0].mean())))
-                nc = int(round(float(pts_new[:, 1].mean())))
-                or_ = int(round(float(pts_old[:, 0].mean())))
-                oc = int(round(float(pts_old[:, 1].mean())))
+                prev_pal = self._mover_palette.get(context_id)
+                fg_m_now = fg_now
+                fg_m_old = fg_old
+                if prev_pal:
+                    cand_now = fg_now & np.isin(arr, list(prev_pal))
+                    cand_old = fg_old & np.isin(prev, list(prev_pal))
+                    if int(cand_now.sum()) >= 4 and int(cand_old.sum()) >= 4:
+                        fg_m_now = cand_now
+                        fg_m_old = cand_old
+                pts_m_new = np.argwhere(fg_m_now)
+                pts_m_old = np.argwhere(fg_m_old)
+                min_r, max_r = int(pts_m_new[:, 0].min()), int(pts_m_new[:, 0].max())
+                min_c, max_c = int(pts_m_new[:, 1].min()), int(pts_m_new[:, 1].max())
+                nr = int(round(float(pts_m_new[:, 0].mean())))
+                nc = int(round(float(pts_m_new[:, 1].mean())))
+                or_ = int(round(float(pts_m_old[:, 0].mean())))
+                oc = int(round(float(pts_m_old[:, 1].mean())))
                 dr, dc = nr - or_, nc - oc
                 step_span = max(abs(dr), abs(dc))
                 if 2 <= step_span <= 32 and (dr == 0 or dc == 0):
                     self._observed_stride[context_id] = step_span
                     self._mover_pos_px[context_id] = (nr, nc)
                     self._mover_bbox_px[context_id] = (min_r, min_c, max_r, max_c)
-                    vals_m, cnts_m = np.unique(arr[fg_now], return_counts=True)
+                    vals_m, cnts_m = np.unique(arr[fg_m_now], return_counts=True)
                     self._mover_palette[context_id] = {int(v) for v in vals_m.tolist()}
                     self._mover_feature[context_id] = int(vals_m[int(np.argmax(cnts_m))])
                     return False, (nr, nc)
@@ -1202,10 +1425,61 @@ class ARCPerceptionAdapter:
             b_pts = np.argwhere(low_arr == wall_val)
             barrier_cells = {(int(p[0]), int(p[1])) for p in b_pts}
 
+        # Empirical directional barrier & walkable-material learning from observed moves
+        if has_directional and mr is not None and mc is not None and lH > 0 and lW > 0:
+            prev_ego_l = self._last_low_ego.get(context_id)
+            prev_low_l = self._last_low_arr.get(context_id)
+            last_aid = metadata.get("last_action_id") if metadata else None
+            if (
+                prev_ego_l is not None
+                and prev_low_l is not None
+                and prev_low_l.shape == (lH, lW)
+                and last_aid in (1, 2, 3, 4)
+            ):
+                dr_l, dc_l = mr - prev_ego_l[0], mc - prev_ego_l[1]
+                if not hud_only_rejected and (dr_l, dc_l) != (0, 0):
+                    if max(abs(dr_l), abs(dc_l)) <= 2 and (dr_l == 0 or dc_l == 0):
+                        self._dir_delta_obs.setdefault(context_id, {})[int(last_aid)] = (
+                            1 if dr_l > 0 else (-1 if dr_l < 0 else 0),
+                            1 if dc_l > 0 else (-1 if dc_l < 0 else 0),
+                        )
+                    self._walked_colors.setdefault(context_id, set()).add(int(prev_low_l[mr, mc]))
+                elif hud_only_rejected or (dr_l, dc_l) == (0, 0):
+                    known_d = self._dir_delta_obs.get(context_id, {}).get(int(last_aid))
+                    if known_d is not None:
+                        br, bc = prev_ego_l[0] + known_d[0], prev_ego_l[1] + known_d[1]
+                        if 0 <= br < lH and 0 <= bc < lW:
+                            self._learned_barriers.setdefault(context_id, set()).add((br, bc))
+                            b_col = int(low_arr[br, bc])
+                            if b_col != bg:
+                                b_cnts = self._blocked_color_counts.setdefault(context_id, {})
+                                b_cnts[b_col] = b_cnts.get(b_col, 0) + 1
+            if not (metadata and metadata.get("is_terminal_frame")):
+                self._last_low_ego[context_id] = (mr, mc)
+                self._last_low_arr[context_id] = low_arr.copy()
+
+        learned_pts = self._learned_barriers.get(context_id)
+        if learned_pts:
+            barrier_cells.update(
+                (br, bc) for br, bc in learned_pts if 0 <= br < lH and 0 <= bc < lW
+            )
+        walked_cols = self._walked_colors.get(context_id, set())
+        blocked_cols = self._blocked_color_counts.get(context_id, {})
+        for b_col, b_hits in blocked_cols.items():
+            if (
+                b_hits >= 2
+                and b_col not in walked_cols
+                and b_col != bg
+                and color_counts.get(f"feat_{b_col}_count", 0) >= 2
+            ):
+                for p in np.argwhere(low_arr == b_col):
+                    barrier_cells.add((int(p[0]), int(p[1])))
+
         bfs_dist: dict[tuple[int, int], int] = {}
         if mr is not None and mc is not None and 0 <= mr < lH and 0 <= mc < lW:
             raw_low = low_arr.tolist()
             bg_int = int(bg)
+            walkable_set = {bg_int, *walked_cols}
             bfs_dist[(mr, mc)] = 0
             bq: deque[tuple[int, int]] = deque([(mr, mc)])
             while bq:
@@ -1217,7 +1491,7 @@ class ARCPerceptionAdapter:
                         continue
                     if (nr, nc) in barrier_cells:
                         continue
-                    if int(raw_low[nr][nc]) == bg_int:
+                    if int(raw_low[nr][nc]) in walkable_set:
                         bfs_dist[(nr, nc)] = cd + 1
                         bq.append((nr, nc))
 
@@ -1241,10 +1515,11 @@ class ARCPerceptionAdapter:
                 break
 
         active_mover_bbox = self._mover_bbox_px.get(context_id) if has_directional else None
+        mover_pal = self._mover_palette.get(context_id, set()) if has_directional else set()
         for o in diverse_compact:
             if mover_obj is not None and o is mover_obj:
                 continue
-            if active_mover_bbox is not None:
+            if active_mover_bbox is not None and (mover_obj is None or o.feature in mover_pal):
                 ab_r0, ab_c0, ab_r1, ab_c1 = active_mover_bbox
                 if (ab_r0 - 1) <= o.centroid[0] <= (ab_r1 + 1) and (ab_c0 - 1) <= o.centroid[1] <= (
                     ab_c1 + 1
@@ -1347,7 +1622,9 @@ class ARCPerceptionAdapter:
             facts["smallest_anchor"] = f"{primary.centroid[0]},{primary.centroid[1]}"
 
         # Segment multi-color composite panels, track per-region mutations (IoU-matched), & infer visual goals
-        composite_regions = _extract_composite_regions(arr, bg, wall_val, has_wall)
+        composite_regions = _extract_composite_regions(
+            arr, bg, wall_val, has_wall, active_hud=active_hud
+        )
         prev_crops = self._prev_region_crops.setdefault(context_id, {})
         mut_counts = self._region_mut_counts.setdefault(context_id, {})
         inert_reg_counts = self._region_inert_counts.setdefault(context_id, {})
@@ -1372,6 +1649,7 @@ class ARCPerceptionAdapter:
                 mut_counts[box] = mut_counts.get(box, 0) + 1
             prev_crops[box] = crop_bytes
 
+        cached_pair = self._cached_panel_pair.get(context_id)
         (
             found_template_diff,
             mismatch_pts_map,
@@ -1381,8 +1659,21 @@ class ARCPerceptionAdapter:
             panel_target_vars,
             panel_slots,
         ) = _infer_panel_alignment_goal(
-            arr, composite_regions, objs, bg, mut_counts, inert_reg_counts
+            arr,
+            composite_regions,
+            objs,
+            bg,
+            mut_counts,
+            inert_reg_counts,
+            cached_pair=cached_pair,
         )
+        if (
+            found_template_diff is not None
+            and found_template_diff > 0
+            and mutable_box is not None
+            and readonly_box is not None
+        ):
+            self._cached_panel_pair[context_id] = (mutable_box, readonly_box)
         tile_centers = (
             _detect_tiled_region_centers(arr, composite_regions, bg)
             if 6 in [int(a) for a in available_actions]
@@ -1517,8 +1808,12 @@ class ARCPerceptionAdapter:
                     diversified_by_c[fk] = ordered_c
 
                 # Pass 0: mismatched mutable panel cells & productive/tiled region centers first
+                slot_pt_set = {(sx, sy) for sx, sy, _ in panel_slots}
                 priority_pts: list[tuple[int, int, bool]] = []
-                for mx, my in sorted(mismatch_pts_map.keys()):
+                for mx, my in sorted(
+                    mismatch_pts_map.keys(),
+                    key=lambda pt: (0 if pt in slot_pt_set else 1, pt[0], pt[1]),
+                ):
                     if 0 <= mx < W and 0 <= my < H and not _in_box(mx, my, readonly_box):
                         priority_pts.append((mx, my, True))
                 for tx, ty in tile_centers:
@@ -1574,11 +1869,15 @@ class ARCPerceptionAdapter:
                         else 1
                     )
                 )
+
+                def _is_edge_hud_pt(gx: int, gy: int) -> bool:
+                    return H >= 48 and W >= 48 and (gy < 3 or gy >= H - 3 or gx < 3 or gx >= W - 3)
+
                 for o in ordered_active:
                     if len(seen_pts) >= 24:
                         break
                     pt = (int(o.centroid[1]), int(o.centroid[0]))
-                    if pt not in seen_pts and pt not in dead_coords:
+                    if pt not in seen_pts and pt not in dead_coords and not _is_edge_hud_pt(*pt):
                         seen_pts.add(pt)
                         _register_click(pt[0], pt[1], obj_ref=o)
 
@@ -1591,7 +1890,11 @@ class ARCPerceptionAdapter:
                             continue
                         for cy_pt in (o.cells[0], o.cells[-1]):
                             pt = (int(cy_pt[1]), int(cy_pt[0]))
-                            if pt not in seen_pts and pt not in dead_coords:
+                            if (
+                                pt not in seen_pts
+                                and pt not in dead_coords
+                                and not _is_edge_hud_pt(*pt)
+                            ):
                                 seen_pts.add(pt)
                                 _register_click(pt[0], pt[1], obj_ref=o)
                                 if len(seen_pts) >= 24:
@@ -1627,13 +1930,32 @@ class ARCPerceptionAdapter:
                         seen_pts.add(pt)
                         _register_click(pt[0], pt[1], obj_ref=None)
 
+                # Pass 3b: keep proven-productive repeatable controls accessible
+                if prod_coords and len(seen_pts) < 18:
+                    for pt in reversed(prod_coords):
+                        if len(seen_pts) >= 20:
+                            break
+                        if (
+                            0 <= pt[0] < W
+                            and 0 <= pt[1] < H
+                            and pt not in seen_pts
+                            and pt not in dead_coords
+                            and not _is_edge_hud_pt(*pt)
+                        ):
+                            seen_pts.add(pt)
+                            _register_click(pt[0], pt[1], obj_ref=None)
+
                 # Pass 4: inert object fallback ONLY when fewer than 4 active candidates were found
                 if len(seen_pts) < 4:
                     for o in inert_objs:
                         if len(seen_pts) >= 12:
                             break
                         pt = (int(o.centroid[1]), int(o.centroid[0]))
-                        if pt not in seen_pts and pt not in dead_coords:
+                        if (
+                            pt not in seen_pts
+                            and pt not in dead_coords
+                            and not _is_edge_hud_pt(*pt)
+                        ):
                             seen_pts.add(pt)
                             _register_click(pt[0], pt[1], obj_ref=o)
 

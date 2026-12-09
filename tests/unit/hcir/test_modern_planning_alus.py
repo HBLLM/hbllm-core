@@ -1098,3 +1098,141 @@ def test_kinematic_detour_continuous_subcell_and_occluded_permanence() -> None:
     plan2 = planner.plan(obs2, execute_in_vm=False)
     assert plan2 is not None and plan2.branch == "kinematic_detour_plan"
     assert plan2.steps[0].action_id == 4
+
+
+def test_repeatable_entity_pursuit_and_empirical_cell_blocks() -> None:
+    """Repeatable state transformers re-enter pursuit (<4 visits) and non-entity bumps record blocked cells."""
+    from collections.abc import Mapping
+    from typing import Any
+
+    from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
+    from hbllm.hcir.planning.dynamics_synergies import update_entity_probe_state
+    from hbllm.hcir.planning.synergies import rank_pursuit_targets
+
+    amap = CoreSpatialAffordanceMap()
+    # Non-entity cell bump records coordinate in amap.blocked_cells
+    p_ent0: list[Mapping[str, Any]] = [
+        {"feat": 7, "pos": (2, 2), "cells": [(2, 2)], "reachable": True}
+    ]
+    update_entity_probe_state(
+        p_entities=p_ent0,
+        p_er=1,
+        p_ec=1,
+        b_key=(1, ""),
+        moved_grid=False,
+        non_ego_mutated=False,
+        motion_vectors={(1, ""): (-1, 0)},
+        dir_blocked_targets=set(),
+        step_blocked_targets=set(),
+        probed_entity_actions={},
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        slip_rate=0.0,
+        noop_attempts=1,
+        blocked_cells=amap.blocked_cells,
+    )
+    assert (0, 1) in amap.blocked_cells
+
+    # Productive step onto surviving entity (2, 2) marks it repeatable (visit=1)
+    probed: dict[tuple[tuple[int, int], int], set[tuple[str | int, str]]] = {}
+    ents: list[Mapping[str, Any]] = [
+        {
+            "feat": 7,
+            "pos": (2, 2),
+            "cells": [(2, 2)],
+            "size": 1,
+            "count": 1,
+            "reachable": True,
+            "geo_dist": 1,
+        }
+    ]
+    update_entity_probe_state(
+        p_entities=ents,
+        p_er=1,
+        p_ec=2,
+        b_key=(2, ""),
+        moved_grid=True,
+        non_ego_mutated=False,
+        motion_vectors={(2, ""): (1, 0)},
+        dir_blocked_targets=set(),
+        step_blocked_targets=set(),
+        probed_entity_actions=probed,
+        probed_feature_actions={},
+        entity_probe_done=set(),
+        separated_features=set(),
+        dr_obs=1,
+        dc_obs=0,
+        c_entities=ents,
+        c_er=2,
+        c_ec=2,
+        state_mutated=True,
+        repeatable_visits=amap.repeatable_entity_visits,
+    )
+    assert amap.repeatable_entity_visits.get(((2, 2), 7)) == 1
+
+    # While away from (2, 2) and visits < 4, target stays rankable despite already_stepped=True
+    cands_away, _ = rank_pursuit_targets(
+        entities=ents,
+        move_acts=[(2, None, (1, 0))],
+        non_motion=[],
+        fatal_features=set(),
+        fatal_shapes=set(),
+        terminal_success_features=set(),
+        terminal_success_shapes=set(),
+        fatal_positions=set(),
+        step_blocked_targets=set(),
+        entity_probe_done=set(),
+        probed_entity_actions=probed,
+        separated_features=set(),
+        coupled_features=set(),
+        sep_count=0,
+        param_key_fn=lambda _: "",
+        ego_pos=(1, 2),
+        repeatable_visits=amap.repeatable_entity_visits,
+    )
+    assert len(cands_away) == 1
+
+    # When standing ON (2, 2) or once visits reach 4, target is skipped
+    cands_on, _ = rank_pursuit_targets(
+        entities=ents,
+        move_acts=[(2, None, (1, 0))],
+        non_motion=[],
+        fatal_features=set(),
+        fatal_shapes=set(),
+        terminal_success_features=set(),
+        terminal_success_shapes=set(),
+        fatal_positions=set(),
+        step_blocked_targets=set(),
+        entity_probe_done=set(),
+        probed_entity_actions=probed,
+        separated_features=set(),
+        coupled_features=set(),
+        sep_count=0,
+        param_key_fn=lambda _: "",
+        ego_pos=(2, 2),
+        repeatable_visits=amap.repeatable_entity_visits,
+    )
+    assert len(cands_on) == 0
+
+    amap.repeatable_entity_visits[((2, 2), 7)] = 4
+    cands_capped, _ = rank_pursuit_targets(
+        entities=ents,
+        move_acts=[(2, None, (1, 0))],
+        non_motion=[],
+        fatal_features=set(),
+        fatal_shapes=set(),
+        terminal_success_features=set(),
+        terminal_success_shapes=set(),
+        fatal_positions=set(),
+        step_blocked_targets=set(),
+        entity_probe_done=set(),
+        probed_entity_actions=probed,
+        separated_features=set(),
+        coupled_features=set(),
+        sep_count=0,
+        param_key_fn=lambda _: "",
+        ego_pos=(1, 2),
+        repeatable_visits=amap.repeatable_entity_visits,
+    )
+    assert len(cands_capped) == 0

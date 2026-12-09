@@ -162,7 +162,9 @@ class UniversalSpatialPlanMixin:
             return None
         H, W = int(shape[0]), int(shape[1])
         er0, ec0 = int(ego[0]), int(ego[1])
-        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        obstacles = {
+            tuple(pt) for pt in (pg.get("barriers") or ())
+        } | self._affordance_map.blocked_cells
         entities = list(pg.get("entities") or ())
         occ_entities = self._entity_tracker.occluded_entities()
         if occ_entities:
@@ -293,7 +295,9 @@ class UniversalSpatialPlanMixin:
                 goal_shapes=self._terminal_success_shapes,
             )
 
-        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        obstacles = {
+            tuple(pt) for pt in (pg.get("barriers") or ())
+        } | self._affordance_map.blocked_cells
         entities = list(pg.get("entities") or ())
         occ_entities = self._entity_tracker.occluded_entities()
         if occ_entities:
@@ -496,6 +500,8 @@ class UniversalSpatialPlanMixin:
             obstacles=obstacles,
             newly_unlocked_features=self._newly_unlocked_features,
             cut_set_cells=cut_set_cells,
+            ego_pos=(mr, mc),
+            repeatable_visits=self._affordance_map.repeatable_entity_visits,
         )
         # Prevent soft cross-seed suspects from self-poisoning Dijkstra when we chose to explore them
         candidate_feats = {int(ent.get("feat", -1)) for _, ent in candidates}

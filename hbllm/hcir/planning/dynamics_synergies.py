@@ -11,7 +11,7 @@ Follows the two-tier control model used across `hbllm.hcir.planning`:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
 
@@ -261,21 +261,32 @@ def update_entity_probe_state(
     slip_rate: float = 0.0,
     noop_attempts: int = 1,
     non_motion_actions: AbstractSet[BindingKey] | None = None,
+    blocked_cells: set[Vector2I] | None = None,
+    c_entities: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] = (),
+    c_er: Any = None,
+    c_ec: Any = None,
+    state_mutated: bool = False,
+    repeatable_visits: dict[EntityPosKey, int] | None = None,
 ) -> None:
     """Update directional blocks, reachability separations, and adjacent entity probes."""
-    if not moved_grid and b_key in motion_vectors and (slip_rate <= 0.03 or noop_attempts >= 3):
+    if not moved_grid and b_key in motion_vectors and (slip_rate <= 0.03 or noop_attempts >= 2):
         vr, vc = motion_vectors[b_key]
         stepped_pos = (p_er + vr, p_ec + vc)
         all_vecs = set(motion_vectors.values())
+        hit_entity = False
         for ent in p_entities:
             ent_cells = _extract_pg_entity_cells(ent)
             if stepped_pos in ent_cells:
-                ef_b = int(ent["feat"])
-                raw_pos_b = ent.get("pos", stepped_pos)
-                epos_b = (int(raw_pos_b[0]), int(raw_pos_b[1]))
-                dir_blocked_targets.add((epos_b, ef_b, (vr, vc)))
-                if all((epos_b, ef_b, dvec) in dir_blocked_targets for dvec in all_vecs):
-                    step_blocked_targets.add((epos_b, ef_b))
+                hit_entity = True
+                if slip_rate <= 0.03 or noop_attempts >= 3:
+                    ef_b = int(ent["feat"])
+                    raw_pos_b = ent.get("pos", stepped_pos)
+                    epos_b = (int(raw_pos_b[0]), int(raw_pos_b[1]))
+                    dir_blocked_targets.add((epos_b, ef_b, (vr, vc)))
+                    if all((epos_b, ef_b, dvec) in dir_blocked_targets for dvec in all_vecs):
+                        step_blocked_targets.add((epos_b, ef_b))
+        if blocked_cells is not None and not non_ego_mutated and not hit_entity:
+            blocked_cells.add(stepped_pos)
 
     is_motion_act = b_key in motion_vectors
     motion_vec = motion_vectors.get(b_key)
@@ -292,6 +303,14 @@ def update_entity_probe_state(
             if moved_grid:
                 if (p_er + dr_obs, p_ec + dc_obs) in ent_cells:
                     probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
+                    if (
+                        repeatable_visits is not None
+                        and state_mutated
+                        and isinstance(c_er, int)
+                        and isinstance(c_ec, int)
+                        and (c_er, c_ec) == (p_er + dr_obs, p_ec + dc_obs)
+                    ):
+                        repeatable_visits[(epos, ef)] = repeatable_visits.get((epos, ef), 0) + 1
             elif (slip_rate <= 0.03 or noop_attempts >= 3) and (
                 p_er + motion_vec[0],
                 p_ec + motion_vec[1],
@@ -410,6 +429,65 @@ def resolve_tracker_ego_point(
     return None
 
 
+def record_kb_outcomes(
+    *,
+    transition_kb: Any,
+    motion_vectors: Mapping[BindingKey, Vector2I],
+    fatal_features: set[int],
+    current_episode_fatal_features: set[int],
+    terminal_success_features: set[int],
+    p_entities: Sequence[Mapping[str, Any]],
+    p_er: int,
+    p_ec: int,
+    c_er: Any,
+    c_ec: Any,
+    b_key: BindingKey,
+    moved_grid: bool,
+    is_failure: bool,
+    is_success: bool,
+    before_fatal: set[int],
+    before_goal: set[int],
+) -> None:
+    """Record Dirichlet transition outcomes into ``TransitionKnowledgeBase``."""
+    from hbllm.hcir.world.causal.transition_kb import TransitionOutcome
+
+    newly_fatal = fatal_features - before_fatal
+    newly_goal = terminal_success_features - before_goal
+    if is_failure:
+        for ff in newly_fatal:
+            current_episode_fatal_features.add(int(ff))
+            transition_kb.retract_outcome(int(ff), TransitionOutcome.TERMINAL_WIN, scope="feature")
+            transition_kb.record_outcome(
+                int(ff), TransitionOutcome.TERMINAL_FAIL, scope="feature", weight=1.5
+            )
+    elif is_success:
+        for gf in newly_goal:
+            current_episode_fatal_features.discard(int(gf))
+            transition_kb.retract_outcome(int(gf), TransitionOutcome.TERMINAL_FAIL, scope="feature")
+            transition_kb.record_outcome(
+                int(gf), TransitionOutcome.TERMINAL_WIN, scope="feature", weight=1.5
+            )
+    elif moved_grid and isinstance(c_er, int) and isinstance(c_ec, int):
+        dst = (int(c_er), int(c_ec))
+        for ent in p_entities:
+            if dst in _extract_pg_entity_cells(ent):
+                ef = int(ent.get("feat", -1))
+                if ef >= 0:
+                    transition_kb.record_outcome(
+                        ef, TransitionOutcome.TRAVERSED, scope="feature", weight=1.0
+                    )
+    elif (not moved_grid) and b_key in motion_vectors:
+        vr, vc = motion_vectors[b_key]
+        stepped = (p_er + vr, p_ec + vc)
+        for ent in p_entities:
+            if stepped in _extract_pg_entity_cells(ent):
+                ef = int(ent.get("feat", -1))
+                if ef >= 0:
+                    transition_kb.record_outcome(
+                        ef, TransitionOutcome.BLOCKED, scope="feature", weight=0.5
+                    )
+
+
 def invalidate_unlocked_obstacles(
     *,
     curr_facts: Mapping[str, Any],
@@ -422,6 +500,7 @@ def invalidate_unlocked_obstacles(
     probed_entity_actions: dict[EntityPosKey, set[BindingKey]],
     entity_probe_done: set[EntityPosKey],
     on_unlock_fn: Callable[[], None],
+    blocked_cells: set[Vector2I] | None = None,
 ) -> int | None:
     """Clear stale step-blocks when topological cut-sets shrink or static world state mutates."""
     c_sep = curr_facts.get("sep_count")
@@ -432,6 +511,8 @@ def invalidate_unlocked_obstacles(
         }
         step_blocked_targets.clear()
         dir_blocked_targets.clear()
+        if sep_unlocked and blocked_cells is not None:
+            blocked_cells.clear()
         has_locked_regions = sep_unlocked or (isinstance(c_sep, int) and c_sep > 0)
         for k in blocked_keys:
             if has_locked_regions:

@@ -575,4 +575,66 @@ def test_param_exploration_repeat_suppression_and_compact_calibration() -> None:
         is_blocked_fn=lambda _: False,
         recent_actions=[3, 4, 3, 4],
     )
-    assert hops is not None and hops[0][0] != 4
+    assert hops is not None and hops[0][0] == 2
+
+    # Stagnation without goal targets eventually yields None so fallback / untried actions run
+    gd_stag = GlobalSetDynamicsModel()
+    gd_stag.observe_transition(pg_m1, 3, pg_m2)
+    gd_stag.observe_transition(pg_m2, 4, pg_m1)
+    stag_res: Any = None
+    for _ in range(7):
+        stag_res = gd_stag.plan_non_ego_action(
+            pg=pg_m2,
+            avail_ids=[3, 4],
+            is_blocked_fn=lambda _: False,
+            recent_actions=[3, 4, 3, 4],
+        )
+    assert stag_res is None
+
+
+def test_abstract_transform_planner_cycle_learning_and_depth() -> None:
+    """Learning a cyclic discrete operator avoids premature blacklisting and plans depth > 6."""
+    from hbllm.hcir.planning.abstract_transform_planner import AbstractTransformPlanner
+
+    tp = AbstractTransformPlanner()
+    # Observe 3-cycle 0 -> 3 -> 5 -> 0 on var v0 under action 6
+    tp.observe_var_transition({"v0": 0, "v1": 0}, 6, '{"x":1,"y":1}', {"v0": 3, "v1": 0})
+    tp.observe_var_transition({"v0": 3, "v1": 0}, 6, '{"x":1,"y":1}', {"v0": 5, "v1": 0})
+    tp.observe_var_transition({"v0": 5, "v1": 0}, 6, '{"x":1,"y":1}', {"v0": 0, "v1": 0})
+    # Also model a toggle on v1 under action 6b so ops has >= 2 operators
+    tp.observe_var_transition({"v0": 0, "v1": 0}, 6, '{"x":2,"y":2}', {"v0": 0, "v1": 1})
+    tp.observe_var_transition({"v0": 0, "v1": 1}, 6, '{"x":2,"y":2}', {"v0": 0, "v1": 0})
+
+    plan = tp.plan_counterfactual_var_descent(
+        curr_vars={"v0": 0, "v1": 0},
+        target_vars={"v0": 5, "v1": 1},
+        available_candidates=[(6, {"x": 1, "y": 1}), (6, {"x": 2, "y": 2})],
+        param_key_fn=lambda p: f'{{"x":{p["x"]},"y":{p["y"]}}}' if p else "",
+        start_sig=b"s0",
+        is_blocked_fn=lambda _s, _a, _p: False,
+        is_oscillating_fn=lambda _s, _a, _p: False,
+        use_native=False,
+    )
+    assert plan is not None and len(plan) == 3
+
+    # Depth-7 chain with compact operator count succeeds (previously capped at 6)
+    tp_deep = AbstractTransformPlanner()
+    keys = [f"k{i}" for i in range(7)]
+    cands = [(6, {"x": i, "y": 0}) for i in range(7)]
+    zero_state = {k: 0 for k in keys}
+    goal_state = {k: 1 for k in keys}
+    for i, k in enumerate(keys):
+        nxt = dict(zero_state)
+        nxt[k] = 1
+        tp_deep.observe_var_transition(zero_state, 6, f'{{"x":{i},"y":0}}', nxt)
+        tp_deep.observe_var_transition(nxt, 6, f'{{"x":{i},"y":0}}', zero_state)
+    deep_plan = tp_deep.plan_counterfactual_var_descent(
+        curr_vars=zero_state,
+        target_vars=goal_state,
+        available_candidates=cands,
+        param_key_fn=lambda p: f'{{"x":{p["x"]},"y":{p["y"]}}}' if p else "",
+        start_sig=b"deep0",
+        is_blocked_fn=lambda _s, _a, _p: False,
+        is_oscillating_fn=lambda _s, _a, _p: False,
+    )
+    assert deep_plan is not None and len(deep_plan) == 7

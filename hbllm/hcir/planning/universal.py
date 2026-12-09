@@ -39,6 +39,7 @@ from hbllm.hcir.planning.dynamics_synergies import (
     compute_non_ego_signature,
     discover_coupled_entity_features,
     invalidate_unlocked_obstacles,
+    record_kb_outcomes,
     resolve_tracker_ego_point,
     update_entity_probe_state,
 )
@@ -325,55 +326,24 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         before_goal: set[int],
     ) -> None:
         """Record Dirichlet transition outcomes into `TransitionKnowledgeBase`."""
-        newly_fatal = self._fatal_features - before_fatal
-        newly_goal = self._terminal_success_features - before_goal
-        if is_failure:
-            for ff in newly_fatal:
-                self._current_episode_fatal_features.add(int(ff))
-                self.transition_kb.retract_outcome(
-                    int(ff), TransitionOutcome.TERMINAL_WIN, scope="feature"
-                )
-                self.transition_kb.record_outcome(
-                    int(ff), TransitionOutcome.TERMINAL_FAIL, scope="feature", weight=1.5
-                )
-        elif is_success:
-            for gf in newly_goal:
-                self._current_episode_fatal_features.discard(int(gf))
-                self.transition_kb.retract_outcome(
-                    int(gf), TransitionOutcome.TERMINAL_FAIL, scope="feature"
-                )
-                self.transition_kb.record_outcome(
-                    int(gf), TransitionOutcome.TERMINAL_WIN, scope="feature", weight=1.5
-                )
-        elif moved_grid and isinstance(c_er, int) and isinstance(c_ec, int):
-            dst = (int(c_er), int(c_ec))
-            for ent in p_entities:
-                cells = {
-                    (int(pt[0]), int(pt[1]))
-                    for pt in (ent.get("cells") or (ent.get("pos", ()),))
-                    if isinstance(pt, (list, tuple)) and len(pt) == 2
-                }
-                if dst in cells:
-                    ef = int(ent.get("feat", -1))
-                    if ef >= 0:
-                        self.transition_kb.record_outcome(
-                            ef, TransitionOutcome.TRAVERSED, scope="feature", weight=1.0
-                        )
-        elif (not moved_grid) and b_key in self._motion_vectors:
-            vr, vc = self._motion_vectors[b_key]
-            stepped = (p_er + vr, p_ec + vc)
-            for ent in p_entities:
-                cells = {
-                    (int(pt[0]), int(pt[1]))
-                    for pt in (ent.get("cells") or (ent.get("pos", ()),))
-                    if isinstance(pt, (list, tuple)) and len(pt) == 2
-                }
-                if stepped in cells:
-                    ef = int(ent.get("feat", -1))
-                    if ef >= 0:
-                        self.transition_kb.record_outcome(
-                            ef, TransitionOutcome.BLOCKED, scope="feature", weight=0.5
-                        )
+        record_kb_outcomes(
+            transition_kb=self.transition_kb,
+            motion_vectors=self._motion_vectors,
+            fatal_features=self._fatal_features,
+            current_episode_fatal_features=self._current_episode_fatal_features,
+            terminal_success_features=self._terminal_success_features,
+            p_entities=p_entities,
+            p_er=p_er,
+            p_ec=p_ec,
+            c_er=c_er,
+            c_ec=c_ec,
+            b_key=b_key,
+            moved_grid=moved_grid,
+            is_failure=is_failure,
+            is_success=is_success,
+            before_fatal=before_fatal,
+            before_goal=before_goal,
+        )
         self._sync_role_views_from_kb()
 
     def observe_raw_lattice(
@@ -550,6 +520,14 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 slip_rate=self._empirical_slip_rate(),
                 noop_attempts=noop_attempts,
                 non_motion_actions=self._non_motion_actions,
+                blocked_cells=self._affordance_map.blocked_cells,
+                c_entities=(curr_pg.get("entities") or ()) if isinstance(curr_pg, Mapping) else (),
+                c_er=c_er,
+                c_ec=c_ec,
+                state_mutated=bool(
+                    non_ego_mutated or prev_facts.get("state_vars") != curr_facts.get("state_vars")
+                ),
+                repeatable_visits=self._affordance_map.repeatable_entity_visits,
             )
             before_fatal = set(self._fatal_features)
             before_goal = set(self._terminal_success_features)
@@ -648,6 +626,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             probed_entity_actions=self._probed_entity_actions,
             entity_probe_done=self._entity_probe_done,
             on_unlock_fn=_reset_unlock_conflict,
+            blocked_cells=self._affordance_map.blocked_cells,
         )
         if isinstance(curr_pg, Mapping) and not is_failure and not is_success:
             curr_reach_feats = {
@@ -2345,17 +2324,28 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 avail_ids=avail_ids,
                 is_blocked_fn=lambda aid: _blk(state_sig, aid, None),
                 goal_target_positions=goal_positions,
-                recent_actions=[t[1] for t in self.episode_trajectory[-4:]],
+                recent_actions=[t[1] for t in self.episode_trajectory[-6:]],
             )
             return _hops_exec(hops, "global_set_dynamics", "global_set_dynamics", 0.76)
 
         def _run_cf_var_align() -> PlannedExecution | None:
             if not (isinstance(s_vars, Mapping) and isinstance(t_vars, Mapping)):
                 return None
+            cf_cands = list(_get_candidates())
+            if any(p is not None for _, p in cf_cands):
+                cf_seen = {(a, canonical_param_key(p)) for a, p in cf_cands}
+                cf_cands.extend(
+                    (a, self._param_registry[pk])
+                    for a, pk in self._transform_planner.var_transitions
+                    if a in avail_set
+                    and pk
+                    and pk in self._param_registry
+                    and (a, pk) not in cf_seen
+                )
             hops = self._transform_planner.plan_counterfactual_var_descent(
                 curr_vars=s_vars,
                 target_vars=t_vars,
-                available_candidates=_get_candidates(),
+                available_candidates=cf_cands,
                 param_key_fn=canonical_param_key,
                 start_sig=state_sig,
                 is_blocked_fn=_blk,

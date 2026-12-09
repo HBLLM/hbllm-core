@@ -237,7 +237,10 @@ class AbstractTransformPlanner:
             for var_k, val_map in existing.items():
                 if var_k not in prev_vars or var_k not in curr_vars:
                     continue
-                pred_v = self._predict_var(val_map, int(prev_vars[var_k]))
+                pv_i = int(prev_vars[var_k])
+                if pv_i not in val_map and len(val_map) < 3:
+                    continue
+                pred_v = self._predict_var(val_map, pv_i)
                 if pred_v is not None:
                     tested += 1
                     if pred_v != int(curr_vars[var_k]):
@@ -376,12 +379,20 @@ class AbstractTransformPlanner:
             if ak in seen_ops:
                 continue
             seen_ops.add(ak)
-            tmap: Mapping[str, Mapping[int, int]] | None = self.var_transitions.get(ak)
+            tmap_grounded: Mapping[str, Mapping[int, int]] | None = self.var_transitions.get(ak)
+            tmap: dict[str, dict[int, int]] | None = (
+                {
+                    str(k): {int(ov): int(nv) for ov, nv in vm.items()}
+                    for k, vm in tmap_grounded.items()
+                }
+                if tmap_grounded is not None
+                else None
+            )
             if tmap is not None:
                 acc = self.var_model_accuracy.get(ak)
-                if acc is not None and acc[0] >= 2.0 and (acc[1] / acc[0]) < 0.70:
+                if acc is not None and acc[0] >= 4.0 and (acc[1] / acc[0]) < 0.40:
                     continue
-            elif binding_attributes is not None and pk:
+            if binding_attributes is not None and pk:
                 raw_attr = binding_attributes.get(f"{aid}:{pk}") or binding_attributes.get(pk)
                 if isinstance(raw_attr, Mapping):
                     grp = (
@@ -394,12 +405,21 @@ class AbstractTransformPlanner:
                         if raw_attr.get("var_anchor") is not None
                         else None
                     )
-                    tmap = self.relational_inducer.predict_operator_for_anchor(
+                    rel_tmap = self.relational_inducer.predict_operator_for_anchor(
                         action_id=aid,
                         control_group=grp,
                         var_anchor=anc,
                         state_var_keys=shared_keys,
                     )
+                    if rel_tmap:
+                        if tmap is None:
+                            tmap = rel_tmap
+                        else:
+                            for rk, r_vm in rel_tmap.items():
+                                dst_vm = tmap.setdefault(rk, {})
+                                for rov, rnv in r_vm.items():
+                                    if rov not in dst_vm:
+                                        dst_vm[rov] = rnv
             if not tmap:
                 continue
             if any(k in idx_by_key for k in tmap):
@@ -436,6 +456,8 @@ class AbstractTransformPlanner:
             ]
             ops_indexed.append(op_entries)
 
+        depth_lim = 8 if len(ops) <= 12 else 6
+        exp_lim = 1000 if len(ops) <= 12 else 500
         cache_key = (
             start_vals,
             goal_vals,
@@ -443,6 +465,7 @@ class AbstractTransformPlanner:
             tuple(blocked_first),
             self._model_version,
             use_native,
+            depth_lim,
         )
         if cache_key in self._search_cache:
             return self._search_cache[cache_key]
@@ -457,8 +480,8 @@ class AbstractTransformPlanner:
                     ops_indexed,
                     blocked_first,
                     palette_list,
-                    6,
-                    500,
+                    depth_lim,
+                    exp_lim,
                 )
             except Exception:
                 op_path = None
@@ -470,8 +493,8 @@ class AbstractTransformPlanner:
                 goal_vals=goal_vals,
                 ops_indexed=ops_indexed,
                 blocked_first=set(blocked_first),
-                max_depth=6,
-                max_expansions=500,
+                max_depth=depth_lim,
+                max_expansions=exp_lim,
             )
 
         res: list[tuple[str | int, dict[str, Any] | None, str]] | None = None

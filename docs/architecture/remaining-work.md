@@ -35,6 +35,7 @@ The following audit waves and architectural upgrades are implemented, verified, 
 
 1. **Invariant #7 & #9 Purity Cleanup:**
    - Relocate domain-specific chess evaluation heuristics (`adversarial_kinematics.py` and `rust/simulation_engine/src/adversarial_search.rs`) into `plugins/chess_adapter` (or learnable priors).
+   - Generalize 2D discrete occupancy-lattice (`cells` / `blocked_cells` / `(row, col)` tuple) planning abstractions in `hbllm/hcir/planning/` (`universal_spatial.py`, `affordance_map.py`, `dynamics_synergies.py`, `synergies.py`, `spatiotemporal.py`) into a generic topological/region adjacency graph model so 2D occupancy grids act strictly as one grounded spatial adapter instance alongside non-geometric/3D/symbolic graphs.
    - Complete remaining multi-hop edge cases in `compiler.py` unknown-instruction `QUERY`/`WAIT` resolution across `TieredWorkspace`.
 2. **Remaining Static Analysis Ratchets (Correctness Bugs Resolved):**
    - Verified resolved in `tests/unit/hcir/test_output_compiler_hardening.py`: `output_compiler.py` same-wave sibling contradictions, resumed-unit cross-contradiction checks, aligned `8192`-char DPO `chosen`/`rejected` truncation, `GraphValidator._check_dependency_cycles` 2-node cycles with sibling edges, and `ContextNavigatorOperator` `bind_substrates()` wiring.

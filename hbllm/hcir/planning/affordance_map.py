@@ -24,6 +24,8 @@ class CoreSpatialAffordanceMap:
         self.prev_raw_grid: np.ndarray | None = None
         self.visible_bounds: tuple[int, int, int, int] | None = None
         self.visited_cells: set[tuple[int, int]] = set()
+        self.blocked_cells: set[tuple[int, int]] = set()
+        self.repeatable_entity_visits: dict[tuple[tuple[int, int], int], int] = {}
         self.traversable_features: set[int] = set()
         self.impassable_features: set[int] = set()
 
@@ -38,6 +40,8 @@ class CoreSpatialAffordanceMap:
         self.prev_raw_grid = None
         self.visible_bounds = None
         self.visited_cells.clear()
+        self.blocked_cells.clear()
+        self.repeatable_entity_visits.clear()
 
     def observe_lattice(
         self,
@@ -101,7 +105,9 @@ class CoreSpatialAffordanceMap:
 
         # 3. Classify tile affordances strictly from observed movement outcomes
         if ego_pos is not None:
-            self.visited_cells.add((int(ego_pos[0]), int(ego_pos[1])))
+            ego_tup = (int(ego_pos[0]), int(ego_pos[1]))
+            self.visited_cells.add(ego_tup)
+            self.blocked_cells.discard(ego_tup)
 
         if (
             self.prev_raw_grid is not None

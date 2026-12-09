@@ -72,10 +72,14 @@ class GlobalSetDynamicsModel:
         self._sample_counts: dict[str | int, int] = {}
         self.attempted_actions: set[str | int] = set()
         self._visited_set_sigs: dict[tuple[tuple[int, int, int], ...], None] = {}
+        self._last_visited_count: int = 0
+        self._stagnant_plan_calls: int = 0
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Reset visited set configurations while keeping learned non-ego physics if same context."""
         self._visited_set_sigs.clear()
+        self._last_visited_count = 0
+        self._stagnant_plan_calls = 0
         if not retain_knowledge or not is_same_context:
             self._feat_deltas.clear()
             self._global_deltas.clear()
@@ -270,6 +274,14 @@ class GlobalSetDynamicsModel:
         if not start_pts:
             return None
         self._visited_set_sigs[start_pts] = None
+        curr_vis_n = len(self._visited_set_sigs)
+        if curr_vis_n > self._last_visited_count:
+            self._last_visited_count = curr_vis_n
+            self._stagnant_plan_calls = 0
+        elif not goal_target_positions:
+            self._stagnant_plan_calls += 1
+            if self._stagnant_plan_calls >= 6:
+                return None
 
         modeled_acts: list[str | int] = []
         active_feats: set[int] = set()
@@ -312,8 +324,24 @@ class GlobalSetDynamicsModel:
                 len(recent_actions) >= 4
                 and recent_actions[-1] == recent_actions[-3]
                 and recent_actions[-2] == recent_actions[-4]
+                and recent_actions[-1] != recent_actions[-2]
             )
-            if is_streak or is_two_cycle:
+            if is_two_cycle:
+                cycle_pair = {recent_actions[-1], recent_actions[-2]}
+                non_cycle = [
+                    aid for aid in modeled_acts if aid not in cycle_pair and not is_blocked_fn(aid)
+                ]
+                if non_cycle:
+                    streak_blocked.update(cycle_pair)
+                elif self._stagnant_plan_calls >= 3:
+                    return None
+                else:
+                    non_streak = [
+                        aid for aid in modeled_acts if aid != streak_aid and not is_blocked_fn(aid)
+                    ]
+                    if non_streak:
+                        streak_blocked.add(streak_aid)
+            elif is_streak:
                 non_streak = [
                     aid for aid in modeled_acts if aid != streak_aid and not is_blocked_fn(aid)
                 ]

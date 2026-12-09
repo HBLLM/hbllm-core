@@ -226,6 +226,9 @@ def rank_pursuit_targets(
     obstacles: set[tuple[int, int]] | None = None,
     newly_unlocked_features: set[int] | None = None,
     cut_set_cells: set[tuple[int, int]] | None = None,
+    ego_pos: tuple[int, int] | None = None,
+    repeatable_visits: Mapping[tuple[tuple[int, int], int], int] | None = None,
+    max_repeatable_visits: int = 4,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
     """Rank reachable candidate target entities by Spelke priors, Dirichlet risk, and novelty."""
     hard_fatal = hard_fatal_features if hard_fatal_features is not None else fatal_features
@@ -260,9 +263,18 @@ def rank_pursuit_targets(
             )
             already_stepped = any((aid, param_key_fn(prm)) in probed for aid, prm, _ in move_acts)
             is_goal = is_entity_of_kind(ent, terminal_success_features, terminal_success_shapes)
+            rep_cnt = (
+                int(repeatable_visits.get((epos, ef), 0)) if repeatable_visits is not None else 0
+            )
+            can_repeat = (
+                repeatable_visits is not None
+                and (epos, ef) in repeatable_visits
+                and rep_cnt < max_repeatable_visits
+                and (ego_pos is None or epos != ego_pos)
+            )
             if step_blocked and not unprobed_nm:
                 continue
-            if already_stepped and not unprobed_nm and not is_goal:
+            if already_stepped and not unprobed_nm and not is_goal and not can_repeat:
                 continue
             if ef in coupled_features and any(
                 int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
@@ -309,6 +321,7 @@ def rank_pursuit_targets(
                 0 if (is_wall_gate and not step_blocked) else 1,
                 0 if (newly_unlocked_features and ef in newly_unlocked_features) else 1,
                 0 if not step_blocked else 1,
+                1 if (already_stepped and can_repeat) else 0,
                 int(raw_gd if raw_gd is not None else 999),
             )
             out.append((pri, ent))
