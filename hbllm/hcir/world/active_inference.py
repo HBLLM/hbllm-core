@@ -114,8 +114,12 @@ class ActiveInferenceEngine:
 
         for action in candidate_actions:
             # Expected reward heuristic
-            risk_factor = getattr(action, "risk_factor", 0.1)
-            cost_val = getattr(action, "estimated_cost", 10.0)
+            if isinstance(action, ActionNode):
+                risk_factor = float(action.risk_factor)
+                cost_val = float(action.estimated_cost) if action.estimated_cost else 10.0
+            else:
+                risk_factor = 0.1
+                cost_val = 10.0
 
             reward = 1.0 - (risk_factor * 0.5)
             info_gain = info_map.get(action.id, 0.4)
@@ -455,13 +459,13 @@ class HierarchicalActiveInferenceEngine:
 
         for action in candidate_actions:
             info_gain = info_map.get(action.id, 0.4)
-            risk = getattr(action, "risk_factor", 0.1)
+            risk = float(action.risk_factor) if isinstance(action, ActionNode) else 0.1
 
-            # Goal divergence heuristic
+            # Goal divergence heuristic (N-D safe)
             goal_div = 0.5
             if goal_pos is not None and action.id in pos_map:
                 pred_p = pos_map[action.id]
-                dist = math.hypot(pred_p[0] - goal_pos[0], pred_p[1] - goal_pos[1])
+                dist = math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(pred_p, goal_pos)))
                 goal_div = min(2.0, dist / 10.0)
 
             g = self.compute_expected_free_energy_g(

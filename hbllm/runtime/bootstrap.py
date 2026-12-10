@@ -289,7 +289,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     # 5. Wire Grounding Bridge with the exact same KernelServices only when enabled
     bridge: Any | None = None
     if cfg.enable_grounding:
-        from hbllm.hcir.world.cortical_grounding_bridge import CorticalGroundingBridge
+        from hbllm.hcir.world.grounding import CorticalGroundingBridge
 
         bridge = CorticalGroundingBridge(
             workspace=workspace,

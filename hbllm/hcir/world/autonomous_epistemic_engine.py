@@ -8,12 +8,16 @@ and plans executable ISA v2 `InstructionStream`s toward any symbolic goal.
 from __future__ import annotations
 
 import logging
+import time
+import uuid
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from hbllm.hcir.grounding.contracts.references import GroundedRef
 from hbllm.hcir.planning.universal import (
     ActionSchema,
     GoalSpec,
@@ -26,6 +30,7 @@ from hbllm.hcir.skills.library_learner import LibraryLearner
 from hbllm.hcir.snn.eligibility import SpikingEligibilityTracker
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.causal import HCIRSymbolicWorldTheory, TransitionOutcome
+from hbllm.hcir.world.causal.discovery import BaseCausalDiscoveryEngine
 from hbllm.hcir.world.percept import (
     EmbodiedObservation,
     EpisodeBoundaryKind,
@@ -36,6 +41,8 @@ from hbllm.hcir.world.percept import (
 )
 from hbllm.hcir.world.predictive_reality import PredictiveRealityModel
 from hbllm.hcir.world.surprise_engine import SurpriseEngine
+from hbllm.hcir.world.verification_gate import RiskLevel, VerificationGate
+from hbllm.hcir.world.world_belief import WorldBeliefNode
 from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
 
 logger = logging.getLogger(__name__)
@@ -119,11 +126,19 @@ class AutonomousEpistemicEngine:
         self.planner = UniversalSymbolicPlanner(transition_kb=self.symbolic_theory.transition_kb)
         self.working_memory = _WorkingMemoryView(universal_planner=self.planner)
         self.predictive_reality = PredictiveRealityModel()
+        self.verification_gate = VerificationGate()
+        self._causal_discovery = BaseCausalDiscoveryEngine()
         self.surprise_engine = SurpriseEngine()
         self.eligibility_tracker = SpikingEligibilityTracker()
         self.library_learner = LibraryLearner(tiered_workspace=tiered_workspace)
         self.episodic_cortex: Any | None = None
         self.hydrated_constraints: dict[str, dict[str, Any]] = {}
+        self._causal_obs_window: deque[dict[str, Any]] = deque(maxlen=24)
+        self._verified_mediators: dict[str, dict[str, Any]] = {}
+        self._last_episode_succeeded: bool = False
+        self._stalled_steps: int = 0
+        if services is not None and services.world_kernel is not None:
+            services.world_kernel.epistemic_engine = self
 
         self.step_counter: int = 0
         self.step_limit: int | None = None
@@ -283,6 +298,8 @@ class AutonomousEpistemicEngine:
         obs_lattice = observation.lattice if isinstance(observation, EmbodiedObservation) else None
         eff_failure = bool(is_failure or obs_terminal == TerminalSignal.FAILURE)
         eff_success = bool(is_success or obs_terminal == TerminalSignal.SUCCESS)
+        if eff_success:
+            self._last_episode_succeeded = True
         self.planner.record_transition(
             prev_facts=self.prev_facts,
             action_id=self.last_action_id,
@@ -412,6 +429,79 @@ class AutonomousEpistemicEngine:
             except Exception as exc:
                 logger.debug("grounding_bridge assimilation sync error: %s", exc)
 
+        # Record contingency sample and run Pearl causal mediation + VerificationGate
+        changed_key = next(
+            (k for k, v in curr_facts.items() if self.prev_facts.get(k) != v),
+            None,
+        )
+        action_tok = str(self.last_action_id)
+        med_tok = str(changed_key) if changed_key is not None else "unchanged"
+        progressed_flag = bool(
+            eff_success
+            or (
+                obs_goal_dist is not None
+                and self.planner._prev_goal_dist < float("inf")
+                and float(obs_goal_dist) < self.planner._prev_goal_dist
+            )
+            or (self.prev_sig is not None and curr_sig != self.prev_sig)
+        )
+        self._stalled_steps = (
+            0 if (progressed_flag and not eff_failure) else self._stalled_steps + 1
+        )
+        self._causal_obs_window.append(
+            {
+                "action": action_tok,
+                "mediator": med_tok,
+                "outcome": 1 if (progressed_flag and not eff_failure) else 0,
+            }
+        )
+        if (
+            self.last_surprise is not None
+            and (self.last_surprise.is_surprising or eff_success or eff_failure)
+            and len(self._causal_obs_window) >= 6
+        ):
+            alt_act = next(
+                (o["action"] for o in self._causal_obs_window if o["action"] != action_tok),
+                None,
+            )
+            if alt_act is not None:
+                med_res = self._causal_discovery.compute_causal_mediation(
+                    list(self._causal_obs_window),
+                    treatment="action",
+                    mediator="mediator",
+                    outcome="outcome",
+                    baseline_treatment=alt_act,
+                    active_treatment=action_tok,
+                )
+                ver = self.verification_gate.evaluate_verification(
+                    confirmations=len(self._causal_obs_window),
+                    confidence=min(1.0, abs(float(med_res.total_effect)) + 0.55),
+                    risk_level=RiskLevel.HIGH if eff_failure else RiskLevel.LOW,
+                )
+                if ver.is_approved:
+                    self._verified_mediators[action_tok] = {
+                        "total_effect": float(med_res.total_effect),
+                        "nie": float(med_res.natural_indirect_effect),
+                        "proportion_mediated": float(med_res.proportion_mediated),
+                        "identified": bool(med_res.is_causally_identified),
+                        "verified": True,
+                    }
+
+        wk = self.services.world_kernel if self.services is not None else None
+        if wk is not None and self.last_surprise is not None and self.last_surprise.is_persistent:
+            wk.belief_graph.add_belief(
+                WorldBeliefNode(
+                    belief_id=f"b_confounder_{action_tok}",
+                    subject=action_tok,
+                    predicate="unexpected_transition_shift",
+                    value=curr_sig.hex()[:8],
+                    confidence=0.75,
+                    evidence_sources=["epistemic_surprise_loop"],
+                    is_latent=True,
+                    distribution={action_tok: 0.75, "baseline": 0.25},
+                )
+            )
+
     def consolidate_skills(self) -> dict[str, Any]:
         """Generalize recurring rules and anti-unify wake streams via `LibraryLearner`."""
         eff_tenant = (
@@ -439,7 +529,87 @@ class AutonomousEpistemicEngine:
             for sid, skill in list(self.library_learner.promoted_skills.items())[-32:]:
                 self.planner.consolidated_skills[sid] = skill
             summary.update(lib_summary)
+        if (
+            self._last_episode_succeeded
+            and summary.get("promoted_count", 0) == 0
+            and self.tiered_workspace is not None
+            and self.last_execution is not None
+            and self.last_execution.instruction_stream is not None
+            and len(self.last_execution.instruction_stream.instructions) >= 2
+            and self.last_execution.confidence >= 0.85
+        ):
+            from hbllm.hcir.abi import ExecutionMetrics
+            from hbllm.hcir.learning_loop import SkillCompiler
+            from hbllm.hcir.receipt import ExecutionReceipt
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+            rec = ExecutionReceipt(
+                execution_id=f"ep_{uuid.uuid4().hex[:8]}",
+                process_id="autonomous_epistemic_engine",
+                thread_id=self.world_id,
+                instruction_stream_hash=self.last_execution.goal_id or "goal",
+                input_snapshot_version=0,
+                final_snapshot_version=1,
+                capabilities_used=[],
+                metrics=ExecutionMetrics(),
+                success=True,
+            )
+            compiled = SkillCompiler().compile_receipt_to_skill(
+                rec,
+                skill_name=f"compiled_{self.world_id}_{self.step_counter}",
+                description="Consolidated verified epistemic execution stream",
+                tenant_id=eff_tenant,
+                source_stream=self.last_execution.instruction_stream,
+            )
+            self.tiered_workspace.brain.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=compiled.id,
+                        node_data=compiled.model_dump(),
+                    )
+                ],
+                author="skill_compiler",
+            )
+            summary["compiled_skills"] = int(summary.get("compiled_skills", 0)) + 1
         return summary
+
+    def _extract_epistemic_targets(self) -> list[dict[str, Any]]:
+        """Extract N-D coordinates of unresolved surprising/moving entities for curiosity planning."""
+        if self.grounding_bridge is None:
+            return []
+        st = self.grounding_bridge.state
+        ent_states = st.last_entity_states or {}
+        if not ent_states:
+            return []
+        surprise_ids: set[str] = {str(a.entity_ref.id) for a in (st.last_surprise_alerts or ())}
+        goal_ids: set[str] = {
+            str(g.target_entity.id)
+            for g in (st.pending_epistemic_goals or ())
+            if isinstance(g.target_entity, GroundedRef)
+        }
+        targets: list[dict[str, Any]] = []
+        for eid, info in ent_states.items():
+            if not isinstance(info, Mapping):
+                continue
+            pos = info.get("position")
+            if not isinstance(pos, (tuple, list)) or not pos:
+                continue
+            moved = bool(info.get("moved", False))
+            eid_s = str(eid)
+            if eid_s not in surprise_ids and eid_s not in goal_ids and not moved:
+                continue
+            prio = 0.85 if eid_s in surprise_ids else (0.70 if eid_s in goal_ids else 0.55)
+            targets.append(
+                {
+                    "entity_id": eid_s,
+                    "position": tuple(float(x) for x in pos),
+                    "priority": prio,
+                    "color": info.get("color"),
+                }
+            )
+        targets.sort(key=lambda t: float(t["priority"]), reverse=True)
+        return targets[:8]
 
     def _build_world_model_context(
         self,
@@ -462,9 +632,10 @@ class AutonomousEpistemicEngine:
             if self.grounding_bridge is not None
             else []
         )
+        epistemic_targets = self._extract_epistemic_targets()
         snapshot = WorldStateSnapshot(
             world_id=self.world_id,
-            timestamp=0.0,
+            timestamp=time.time(),
             variables=dict(facts),
             entity_states=ent_states,
         )
@@ -482,11 +653,26 @@ class AutonomousEpistemicEngine:
                 "traversability": float(pred.predicted_state.get("traversability_posterior", 0.5)),
                 "effects": list(pred.predicted_state.get("predicted_effects", ())),
             }
+        wk = self.services.world_kernel if self.services is not None else None
+        latent_beliefs = (
+            {
+                b.subject: {
+                    "predicate": b.predicate,
+                    "confidence": float(b.confidence),
+                }
+                for b in wk.belief_graph.get_latent_beliefs()
+            }
+            if wk is not None
+            else {}
+        )
         return {
             "role_priors": role_priors,
             "entity_states": ent_states,
             "epistemic_goals": epistemic_goals,
+            "epistemic_targets": epistemic_targets,
             "action_predictions": action_predictions,
+            "verified_mediators": dict(self._verified_mediators),
+            "latent_beliefs": latent_beliefs,
         }
 
     def step(
@@ -620,6 +806,42 @@ class AutonomousEpistemicEngine:
                 self.tiered_workspace.working_state if self.tiered_workspace is not None else None
             )
         )
+        if (
+            self.services is not None
+            and self.services.reasoning_runtime is not None
+            and ws_for_vm is not None
+            and ws_for_vm.graph.node_count > 0
+            and self._stalled_steps >= 8
+            and self.step_counter % 8 == 0
+        ):
+            try:
+                from hbllm.hcir.reasoning.operators.base import (
+                    ProblemType,
+                    ReasoningBudget,
+                    ReasoningProblem,
+                )
+                from hbllm.hcir.types import Scope
+
+                r_trace = self.services.reasoning_runtime.reason(
+                    graph=ws_for_vm.graph,
+                    problem=ReasoningProblem(
+                        problem_id=f"epistemic_stall_{self.step_counter}",
+                        problem_type=ProblemType.DIAGNOSIS,
+                        description=f"Resolve stalled progress in world '{self.world_id}'",
+                    ),
+                    budget=ReasoningBudget(compute_ms=15),
+                    scope=Scope(tenant_id=ws_for_vm.tenant_id),
+                )
+                if (
+                    r_trace.proposed_transaction is not None
+                    and r_trace.proposed_transaction.operations
+                ):
+                    ws_for_vm.commit_operations(
+                        r_trace.proposed_transaction.operations,
+                        author="reasoning_runtime",
+                    )
+            except Exception as exc:
+                logger.debug("reasoning_runtime stall consultation error: %s", exc)
         plan_exec = self.planner.plan(
             sym_obs,
             workspace=ws_for_vm,
@@ -754,10 +976,16 @@ class AutonomousEpistemicEngine:
         self.last_action_id = None
         self.last_action_params = None
         self.last_execution = None
+        self._last_episode_succeeded = False
+        self._stalled_steps = 0
         if kind == EpisodeBoundaryKind.CONTEXT_RESET and not retain_dyn:
             self.surprise_engine.reset_ledger()
+            self._causal_obs_window.clear()
+            self._verified_mediators.clear()
             if self.services is not None and self.services.neuromodulation is not None:
                 self.services.neuromodulation.reset()
+            if self.services is not None and self.services.world_kernel is not None:
+                self.services.world_kernel.transition_kb = self.symbolic_theory.transition_kb
 
     def reset_episode(
         self,
@@ -780,6 +1008,11 @@ class AutonomousEpistemicEngine:
         self.last_action_params = None
         self.last_execution = None
         self.last_action = None
+        self._last_episode_succeeded = False
+        self._stalled_steps = 0
+        if not keep:
+            self._causal_obs_window.clear()
+            self._verified_mediators.clear()
 
 
 __all__ = ["AutonomousEpistemicEngine"]

@@ -14,22 +14,29 @@ import math
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from itertools import zip_longest
 from typing import Any
 
 Vector2I = tuple[int, int]
+VectorND = tuple[int, ...]
 Vector2F = tuple[float, float]
 BindingKey = tuple[str | int, str]
 EntityPosKey = tuple[Vector2I, int]
 
 
-def _extract_pg_entity_cells(ent: Mapping[str, Any]) -> set[Vector2I]:
-    """Return perceptual-graph low-res lattice cells covered by an entity descriptor."""
+def _extract_pg_entity_coords(ent: Mapping[str, Any]) -> set[VectorND]:
+    """Return perceptual-graph coordinates of arbitrary dimension covered by an entity."""
     raw = ent.get("cells") or (ent.get("pos", ()),)
-    out: set[Vector2I] = set()
+    out: set[VectorND] = set()
     for pt in raw:
-        if isinstance(pt, (list, tuple)) and len(pt) == 2:
-            out.add((int(pt[0]), int(pt[1])))
+        if isinstance(pt, (list, tuple)) and pt:
+            out.add(tuple(int(v) for v in pt))
     return out
+
+
+def _extract_pg_entity_cells(ent: Mapping[str, Any]) -> set[Vector2I]:
+    """Return 2D perceptual-graph lattice cells covered by an entity descriptor."""
+    return {(c[0], c[1]) for c in _extract_pg_entity_coords(ent) if len(c) == 2}
 
 
 def _extract_entity_shape(ent: Mapping[str, Any]) -> Vector2I | None:
@@ -1155,6 +1162,27 @@ def should_defer_revert_calibration(
     return curr_sig == last[0] and b_key != (last[1], str(last[2]))
 
 
+def _extract_param_coord_nd(params: Mapping[str, Any] | None) -> tuple[float, ...] | None:
+    """Extract an N-D coordinate vector from heterogeneous action parameter dicts."""
+    if not isinstance(params, Mapping) or not params:
+        return None
+    for seq_key in ("pos", "coord", "position", "target_pos", "coords"):
+        val = params.get(seq_key)
+        if (
+            isinstance(val, (tuple, list))
+            and val
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val)
+        ):
+            return tuple(float(x) for x in val)
+    for pair_keys in (("x", "y", "z"), ("x", "y"), ("r", "c"), ("row", "col")):
+        if all(
+            k in params and isinstance(params[k], (int, float)) and not isinstance(params[k], bool)
+            for k in pair_keys
+        ):
+            return tuple(float(params[k]) for k in pair_keys)
+    return None
+
+
 def score_world_and_external_priors(
     *,
     metadata: Mapping[str, Any] | None,
@@ -1162,6 +1190,7 @@ def score_world_and_external_priors(
     pkey: str,
     global_attempts: int,
     causal_affordance: Any,
+    params: Mapping[str, Any] | None = None,
 ) -> tuple[float, bool]:
     """Combine Core World-Model predictions & grounded roles while attenuating external priors."""
     raw_attr: Mapping[str, Any] | None = None
@@ -1229,7 +1258,133 @@ def score_world_and_external_priors(
         if best_pos >= 0.50:
             wm_score += 0.35 * best_pos
 
+    # Epistemic curiosity alignment over N-D surprising/moving tracked entities
+    param_coord = _extract_param_coord_nd(params)
+    ep_targets = wm.get("epistemic_targets")
+    if param_coord is not None and isinstance(ep_targets, Sequence):
+        for tgt in ep_targets:
+            if not isinstance(tgt, Mapping):
+                continue
+            t_pos = tgt.get("position")
+            if not isinstance(t_pos, (tuple, list)) or not t_pos:
+                continue
+            dist = math.sqrt(
+                sum((a - float(b)) ** 2 for a, b in zip_longest(param_coord, t_pos, fillvalue=0.0))
+            )
+            if dist <= 2.0:
+                prio = float(tgt.get("priority", 0.5) or 0.5)
+                wm_score += 0.10 * prio * (1.0 - 0.25 * min(2.0, dist))
+                break
+
+    # Verified causal mediation lift
+    med_map = wm.get("verified_mediators")
+    med_info = med_map.get(str(action_id)) if isinstance(med_map, Mapping) else None
+    if isinstance(med_info, Mapping) and med_info.get("identified"):
+        te = float(med_info.get("total_effect", 0.0) or 0.0)
+        if te > 0.1:
+            wm_score += 0.08 * min(1.0, te)
+
     if eff_prior > 0.0 and (has_empirical_role or global_attempts >= 12):
         eff_prior *= 0.25
 
     return grp_bonus + wm_score + 0.45 * eff_prior, suppress_first
+
+
+def sync_role_views_from_kb(
+    transition_kb: Any,
+    fatal_features: set[int],
+    current_episode_fatal_features: set[int],
+    terminal_success_features: set[int],
+) -> None:
+    """Synchronize compatibility role sets from Dirichlet posteriors in `TransitionKnowledgeBase`."""
+    for feat_key, belief in transition_kb._feature_beliefs.items():
+        if not isinstance(feat_key, int) or isinstance(feat_key, bool):
+            continue
+        post = belief.dirichlet_posterior()
+        if feat_key in current_episode_fatal_features or (
+            post.p_lethal >= 0.45
+            and post.p_lethal > post.p_goal
+            and not belief.resists_single_fatal_override()
+        ):
+            fatal_features.add(feat_key)
+            terminal_success_features.discard(feat_key)
+        elif post.p_goal >= 0.45 and post.p_goal > post.p_lethal:
+            terminal_success_features.add(feat_key)
+            fatal_features.discard(feat_key)
+        elif belief.resists_single_fatal_override():
+            fatal_features.discard(feat_key)
+
+
+def score_memory_prior_pure(
+    *,
+    facts: Mapping[str, Any],
+    memory_constraints: Mapping[str, Any],
+    memory_beliefs: Mapping[str, Any],
+    action_id: str | int,
+    params: Mapping[str, Any] | None,
+    facts_match_fn: Callable[[Mapping[str, Any], Mapping[str, Any]], bool],
+) -> float:
+    """Score seeded/persisted `BeliefNode` and SOFT `ConstraintNode` priors domain-blindly."""
+    score = 0.0
+    aid_str = str(action_id).lower()
+    for cn in memory_constraints.values():
+        if str(getattr(cn, "enforcement", "HARD")).upper() == "HARD":
+            continue
+        props = cn.properties or {}
+        if props.get("action_id") == action_id:
+            pre = props.get("preconditions")
+            if not isinstance(pre, Mapping) or facts_match_fn(facts, pre):
+                score += float(props.get("bias", -0.5))
+
+    for bn in memory_beliefs.values():
+        conf = float(
+            bn.epistemic_confidence
+            if bn.epistemic_confidence is not None
+            else bn.uncertainty.confidence
+        )
+        props = bn.properties or {}
+        if "action_id" in props:
+            if props["action_id"] != action_id:
+                continue
+            if isinstance(prm_req := props.get("params"), Mapping) and (params or {}) != dict(
+                prm_req
+            ):
+                continue
+            pre = props.get("preconditions")
+            if isinstance(pre, Mapping) and not facts_match_fn(facts, pre):
+                continue
+            if "bias" in props:
+                score += float(props["bias"]) * conf
+            elif str(bn.belief_type).lower() in ("constraint", "warning", "negative"):
+                score -= 0.6 * conf
+            else:
+                score += 0.35 * conf
+        elif bn.claim and aid_str and aid_str in bn.claim.lower().split():
+            if str(bn.belief_type).lower() in ("constraint", "warning", "negative"):
+                score -= 0.4 * conf
+            elif str(bn.belief_type).lower() in ("strategic", "preference", "procedural"):
+                score += 0.25 * conf
+    return score
+
+
+def extract_binding_attr_sig(
+    action_id: str | int,
+    params: Mapping[str, Any] | None,
+    metadata: Mapping[str, Any] | None,
+    *,
+    param_key_fn: Callable[[Mapping[str, Any]], str],
+    state_sig_fn: Callable[[Any], bytes],
+) -> bytes | None:
+    """Extract canonical structural attribute signature for a parameterized binding."""
+    if not params or not isinstance(metadata, Mapping):
+        return None
+    b_attrs = metadata.get("binding_attributes")
+    if not isinstance(b_attrs, Mapping):
+        return None
+    pkey = param_key_fn(params)
+    raw = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
+    if isinstance(raw, Mapping) and raw:
+        filtered = {k: v for k, v in raw.items() if k != "affordance_prior"}
+        if filtered:
+            return state_sig_fn(filtered)
+    return None

@@ -40,12 +40,15 @@ from hbllm.hcir.planning.dynamics_synergies import (
     classify_unparameterized_non_motion,
     compute_non_ego_signature,
     discover_coupled_entity_features,
+    extract_binding_attr_sig,
     invalidate_unlocked_obstacles,
     record_kb_outcomes,
     record_turn_based_outcome,
     resolve_tracker_ego_point,
+    score_memory_prior_pure,
     score_world_and_external_priors,
     should_defer_revert_calibration,
+    sync_role_views_from_kb,
     synthesize_entity_point_bindings,
     update_entity_probe_state,
 )
@@ -274,22 +277,12 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
 
     def _sync_role_views_from_kb(self) -> None:
         """Synchronize compatibility role sets from Dirichlet posteriors in `TransitionKnowledgeBase`."""
-        for feat_key, belief in self.transition_kb._feature_beliefs.items():
-            if not isinstance(feat_key, int) or isinstance(feat_key, bool):
-                continue
-            post = belief.dirichlet_posterior()
-            if feat_key in self._current_episode_fatal_features or (
-                post.p_lethal >= 0.45
-                and post.p_lethal > post.p_goal
-                and not belief.resists_single_fatal_override()
-            ):
-                self._fatal_features.add(feat_key)
-                self._terminal_success_features.discard(feat_key)
-            elif post.p_goal >= 0.45 and post.p_goal > post.p_lethal:
-                self._terminal_success_features.add(feat_key)
-                self._fatal_features.discard(feat_key)
-            elif belief.resists_single_fatal_override():
-                self._fatal_features.discard(feat_key)
+        sync_role_views_from_kb(
+            self.transition_kb,
+            self._fatal_features,
+            self._current_episode_fatal_features,
+            self._terminal_success_features,
+        )
 
     def apply_mission_priors(self, goal_features: set[int], hazard_features: set[int]) -> None:
         """Record grounded linguistic mission priors as strong Dirichlet beliefs in `TransitionKB`."""
@@ -1465,47 +1458,14 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         params: Mapping[str, Any] | None,
     ) -> float:
         """Score seeded/persisted `BeliefNode` and SOFT `ConstraintNode` priors domain-blindly."""
-        score = 0.0
-        facts = observation.facts
-        aid_str = str(action_id).lower()
-        for cn in self.memory_constraints.values():
-            if str(getattr(cn, "enforcement", "HARD")).upper() == "HARD":
-                continue
-            props = cn.properties or {}
-            if props.get("action_id") == action_id:
-                pre = props.get("preconditions")
-                if not isinstance(pre, Mapping) or self._facts_match_pattern(facts, pre):
-                    score += float(props.get("bias", -0.5))
-
-        for bn in self.memory_beliefs.values():
-            conf = float(
-                bn.epistemic_confidence
-                if bn.epistemic_confidence is not None
-                else bn.uncertainty.confidence
-            )
-            props = bn.properties or {}
-            if "action_id" in props:
-                if props["action_id"] != action_id:
-                    continue
-                if isinstance(prm_req := props.get("params"), Mapping) and (params or {}) != dict(
-                    prm_req
-                ):
-                    continue
-                pre = props.get("preconditions")
-                if isinstance(pre, Mapping) and not self._facts_match_pattern(facts, pre):
-                    continue
-                if "bias" in props:
-                    score += float(props["bias"]) * conf
-                elif str(bn.belief_type).lower() in ("constraint", "warning", "negative"):
-                    score -= 0.6 * conf
-                else:
-                    score += 0.35 * conf
-            elif bn.claim and aid_str and aid_str in bn.claim.lower().split():
-                if str(bn.belief_type).lower() in ("constraint", "warning", "negative"):
-                    score -= 0.4 * conf
-                elif str(bn.belief_type).lower() in ("strategic", "preference", "procedural"):
-                    score += 0.25 * conf
-        return score
+        return score_memory_prior_pure(
+            facts=observation.facts,
+            memory_constraints=self.memory_constraints,
+            memory_beliefs=self.memory_beliefs,
+            action_id=action_id,
+            params=params,
+            facts_match_fn=self._facts_match_pattern,
+        )
 
     @staticmethod
     def _extract_binding_attr_sig(
@@ -1514,18 +1474,13 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         metadata: Mapping[str, Any] | None,
     ) -> bytes | None:
         """Extract canonical structural attribute signature for a parameterized binding."""
-        if not params or not isinstance(metadata, Mapping):
-            return None
-        b_attrs = metadata.get("binding_attributes")
-        if not isinstance(b_attrs, Mapping):
-            return None
-        pkey = canonical_param_key(params)
-        raw = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
-        if isinstance(raw, Mapping) and raw:
-            filtered = {k: v for k, v in raw.items() if k != "affordance_prior"}
-            if filtered:
-                return canonical_state_signature(filtered)
-        return None
+        return extract_binding_attr_sig(
+            action_id,
+            params,
+            metadata,
+            param_key_fn=canonical_param_key,
+            state_sig_fn=canonical_state_signature,
+        )
 
     def _score_candidate_exploration(
         self,
@@ -1681,6 +1636,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             pkey=pkey,
             global_attempts=global_attempts,
             causal_affordance=self._causal_affordance,
+            params=params,
         )
         if suppress_wm_first:
             first_try_bonus = 0.0

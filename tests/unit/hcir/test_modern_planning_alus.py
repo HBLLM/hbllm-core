@@ -1720,3 +1720,80 @@ def test_world_model_closed_loop_and_external_prior_priority() -> None:
         causal_affordance=ca,
     )
     assert s0 > s1 * 2.0
+
+
+def test_nd_affordance_map_epistemic_curiosity_mediation_and_kernel_sync() -> None:
+    """Verify N-D affordance map, epistemic target scoring, mediation + VerificationGate, and WorldKernel sync."""
+    from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
+    from hbllm.hcir.planning.causal_affordance import CausalAffordanceModel
+    from hbllm.hcir.planning.dynamics_synergies import score_world_and_external_priors
+    from hbllm.hcir.world.percept import EmbodiedObservation, EpisodeBoundary, EpisodeBoundaryKind
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    # 1. N-D CoreSpatialAffordanceMap tracks 3D visited/blocked coords and ranks N-D frontier
+    amap = CoreSpatialAffordanceMap()
+    amap.observe_nd_transition(
+        coord=(1, 2, 4),
+        prev_coord=(1, 2, 3),
+        intended_delta=(0, 0, 1),
+        moved=True,
+        target_feature=7,
+    )
+    amap.observe_nd_transition(
+        prev_coord=(1, 2, 4),
+        intended_delta=(0, 1, 0),
+        moved=False,
+        target_feature=9,
+    )
+    assert (1, 2, 4) in amap.visited_coords
+    assert (1, 3, 4) in amap.blocked_coords
+    assert 7 in amap.traversable_features and 9 in amap.impassable_features
+    frontier = amap.nd_frontier_coords((1, 2, 4), ((1, 3, 4), (1, 2, 5), (4, 5, 6)))
+    assert frontier == [(1, 2, 5), (4, 5, 6)]
+
+    # 2. score_world_and_external_priors lifts N-D epistemic_targets and verified_mediators
+    ca = CausalAffordanceModel()
+    wm_curious = {
+        "action_predictions": {},
+        "role_priors": {},
+        "epistemic_targets": [{"entity_id": "e1", "position": (2.0, 4.0, 6.0), "priority": 0.9}],
+        "verified_mediators": {"probe_3d": {"total_effect": 0.75, "identified": True}},
+    }
+    near_s, _ = score_world_and_external_priors(
+        metadata={"world_model_context": wm_curious},
+        action_id="probe_3d",
+        pkey="p",
+        global_attempts=0,
+        causal_affordance=ca,
+        params={"x": 2.0, "y": 4.0, "z": 6.5},
+    )
+    far_s, _ = score_world_and_external_priors(
+        metadata={"world_model_context": wm_curious},
+        action_id="other_act",
+        pkey="p",
+        global_attempts=0,
+        causal_affordance=ca,
+        params={"x": 20.0, "y": 40.0, "z": 60.0},
+    )
+    assert near_s > far_s + 0.10
+
+    # 3. Full CognitiveSystem unifies engine <-> WorldKernel TransitionKB & mediation contingency loop
+    sys = build_cognitive_system(
+        CognitiveSystemConfig(world_id="nd_clean_world", enable_logging=False)
+    )
+    assert sys.services.world_kernel is not None
+    assert sys.services.world_kernel.transition_kb is sys.engine.symbolic_theory.transition_kb
+
+    for step_idx in range(8):
+        obs = EmbodiedObservation(
+            facts={"step": step_idx, "mode": step_idx % 2},
+            available_actions=("probe_a", "probe_b"),
+            entities=({"id": "target", "position": (float(step_idx), 1.0, 2.0), "color": 3},),
+        )
+        act, _ = sys.engine.step(obs)
+        assert act in ("probe_a", "probe_b")
+    assert len(sys.engine._causal_obs_window) >= 6
+    sys.engine.on_boundary(
+        EpisodeBoundary(kind=EpisodeBoundaryKind.CONTEXT_RESET, retain_dynamics=False)
+    )
+    assert len(sys.engine._causal_obs_window) == 0
