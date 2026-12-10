@@ -50,6 +50,7 @@ def calibrate_grid_displacement(
     motion_vectors: dict[BindingKey, Vector2I],
     non_motion_actions: set[BindingKey],
     motion_histograms: dict[BindingKey, dict[Vector2I, int]] | None = None,
+    zero_motion_trials: Mapping[BindingKey, int] | None = None,
 ) -> tuple[bool, int, int]:
     """Update discrete grid displacement calibration for unparameterized actions."""
     if is_failure or is_success:
@@ -76,18 +77,27 @@ def calibrate_grid_displacement(
         unparam_keys: list[BindingKey] = [
             k for k, k_hist in motion_histograms.items() if k[1] == "" and k_hist
         ]
-        # Track minimal unit/axial displacement observed across unparameterized actions
+        z_map = zero_motion_trials or {}
+        # Track minimal unit/axial displacement observed across reliable unparameterized actions
         axial_strides = [
             abs(kv[0]) + abs(kv[1])
             for k in unparam_keys
-            for kv in motion_histograms[k]
-            if (kv[0] == 0) != (kv[1] == 0)
+            for kv, kcnt in motion_histograms[k].items()
+            if (kv[0] == 0) != (kv[1] == 0) and not (kcnt == 1 and int(z_map.get(k, 0)) >= 3)
         ]
+        if not axial_strides:
+            axial_strides = [
+                abs(kv[0]) + abs(kv[1])
+                for k in unparam_keys
+                for kv in motion_histograms[k]
+                if (kv[0] == 0) != (kv[1] == 0)
+            ]
         min_axial = min(axial_strides) if axial_strides else 1
         weighted_cands: list[tuple[int, int, float, int, str, Vector2I, BindingKey]] = []
         for k in unparam_keys:
             k_hist = motion_histograms[k]
-            k_total = max(1, sum(k_hist.values()))
+            z_cnt = int(z_map.get(k, 0))
+            k_total = max(1, sum(k_hist.values()) + z_cnt)
             for kv, kcnt in k_hist.items():
                 if kcnt <= 0:
                     continue
@@ -95,6 +105,9 @@ def calibrate_grid_displacement(
                 stride = abs(kv[0]) + abs(kv[1])
                 if not is_axial and kcnt < 2:
                     # Do not lock onto single-shot diagonal jumps/teleports
+                    continue
+                if kcnt == 1 and z_cnt >= 3:
+                    # Ignore fluke displacement from mostly in-place / zero-motion actions
                     continue
                 if is_axial and stride <= max(2, min_axial):
                     tier = 0
@@ -130,14 +143,25 @@ def calibrate_grid_displacement(
             if cand_key in claimed_keys:
                 continue
             k_hist = motion_histograms[cand_key]
+            z_cnt = int(z_map.get(cand_key, 0))
             best_kv, best_cnt = max(k_hist.items(), key=lambda kv: kv[1])
             is_best_axial = (best_kv[0] == 0) != (best_kv[1] == 0)
-            if best_kv not in claimed_vecs and (is_best_axial or best_cnt >= 2 or len(k_hist) == 1):
+            if best_kv not in claimed_vecs and (
+                (is_best_axial and not (best_cnt == 1 and z_cnt >= 3))
+                or best_cnt >= 2
+                or (len(k_hist) == 1 and z_cnt < 3)
+            ):
                 motion_vectors[cand_key] = best_kv
-            elif is_best_axial and best_cnt >= 3 and best_cnt >= max(1, sum(k_hist.values())) * 0.8:
+            elif (
+                is_best_axial
+                and best_cnt >= 3
+                and best_cnt >= max(1, sum(k_hist.values()) + z_cnt) * 0.8
+            ):
                 motion_vectors[cand_key] = best_kv
             else:
                 motion_vectors.pop(cand_key, None)
+                if best_cnt <= 1 and z_cnt >= 3:
+                    non_motion_actions.add(cand_key)
     else:
         motion_vectors[b_key] = vec
     non_motion_actions.discard(b_key)
@@ -192,11 +216,12 @@ def classify_unparameterized_non_motion(
     is_failure: bool,
     is_success: bool,
     moved_any: bool,
-    motion_vectors: Mapping[BindingKey, Vector2I],
+    motion_vectors: dict[BindingKey, Vector2I],
     actuator_bounds: Mapping[str | int, Any],
     zero_motion_trials: dict[BindingKey, int],
     non_motion_actions: set[BindingKey],
     ego_locked: bool = True,
+    motion_histograms: Mapping[BindingKey, Mapping[Vector2I, int]] | None = None,
 ) -> None:
     """Classify unparameterized zero-displacement actions as non-motion away from walls."""
     if (
@@ -205,12 +230,20 @@ def classify_unparameterized_non_motion(
         or moved_any
         or pkey
         or not ego_locked
-        or b_key in motion_vectors
         or action_id in actuator_bounds
     ):
         return
     adjacent_obstacle = any(prev_facts.get(f"nbr_{d}", 0) != 0 for d in ("u", "d", "l", "r"))
-    if adjacent_obstacle:
+    if adjacent_obstacle and changed_count == 0:
+        return
+    if b_key in motion_vectors:
+        move_cnt = sum((motion_histograms or {}).get(b_key, {}).values())
+        if changed_count > 0 and move_cnt <= 1:
+            trials = zero_motion_trials.get(b_key, 0) + 1
+            zero_motion_trials[b_key] = trials
+            if trials >= 3:
+                motion_vectors.pop(b_key, None)
+                non_motion_actions.add(b_key)
         return
     trials = zero_motion_trials.get(b_key, 0) + 1
     zero_motion_trials[b_key] = trials
@@ -686,6 +719,7 @@ class ParamDiversityAndUndoTracker:
         self.cf_ref_best_dist: float = float("inf")
         self.cf_calls_no_gain: int = 0
         self.cf_cooldown: int = 0
+        self.cf_plan_hits: dict[tuple[bytes | None, tuple[tuple[str | int, str], ...]], int] = {}
         self.subgoal_best_dist: float = float("inf")
         self.subgoal_sig_hits: dict[tuple[str, bytes], int] = {}
         self.subgoal_id_hits: dict[str, int] = {}
@@ -701,6 +735,7 @@ class ParamDiversityAndUndoTracker:
         self.cf_ref_best_dist = float("inf")
         self.cf_calls_no_gain = 0
         self.cf_cooldown = 0
+        self.cf_plan_hits.clear()
         self.subgoal_best_dist = float("inf")
         self.subgoal_sig_hits.clear()
         self.subgoal_id_hits.clear()
@@ -739,19 +774,30 @@ class ParamDiversityAndUndoTracker:
         self.subgoal_id_hits[sg_id] = id_c
         return sig_c <= 1 and id_c <= 3
 
+    def allow_subgoal_push(self, sg_id: str, state_sig: bytes, best_dist: float) -> bool:
+        if best_dist < self.subgoal_best_dist - 1e-6:
+            self.subgoal_best_dist = best_dist
+            self.subgoal_sig_hits.clear()
+            self.subgoal_id_hits.clear()
+        return (
+            self.subgoal_sig_hits.get((sg_id, state_sig), 0) == 0
+            and self.subgoal_id_hits.get(sg_id, 0) < 3
+        )
+
     def allow_cf_call(self, best_dist: float) -> bool:
         if best_dist < self.cf_ref_best_dist - 1e-6:
             self.cf_ref_best_dist = best_dist
             self.cf_calls_no_gain = 0
             self.cf_cooldown = 0
+            self.cf_plan_hits.clear()
             return True
         if self.cf_cooldown > 0:
             self.cf_cooldown -= 1
             if self.cf_cooldown == 0:
                 self.cf_calls_no_gain = 0
             return False
-        if self.cf_calls_no_gain >= 24:
-            self.cf_cooldown = 12
+        if self.cf_calls_no_gain >= 8:
+            self.cf_cooldown = 16
             return False
         return True
 
@@ -760,14 +806,23 @@ class ParamDiversityAndUndoTracker:
         hops: Sequence[tuple[str | int, dict[str, Any] | None, str]] | None,
         episode_trajectory: Sequence[tuple[Any, ...]],
         param_key_fn: Callable[[Mapping[str, Any] | None], str],
+        *,
+        start_sig: bytes | None = None,
     ) -> bool:
         if not hops:
             return False
-        h_bk = (hops[0][0], param_key_fn(hops[0][1]))
-        if sum(1 for t in episode_trajectory[-8:] if (t[1], str(t[2])) == h_bk) >= 3:
-            self.cf_calls_no_gain += 1
-            return False
+        plan_sig = tuple((h[0], param_key_fn(h[1])) for h in hops)
+        h_bk = plan_sig[0]
+        hit_key = (start_sig, plan_sig)
+        hits = self.cf_plan_hits.get(hit_key, 0) + 1
+        self.cf_plan_hits[hit_key] = hits
+        if len(self.cf_plan_hits) > 128:
+            self.cf_plan_hits.pop(next(iter(self.cf_plan_hits)), None)
+        recent_hits = sum(1 for t in episode_trajectory[-10:] if (t[1], str(t[2])) == h_bk)
         self.cf_calls_no_gain += 1
+        if hits >= 2 or recent_hits >= (2 if len(hops) >= 3 else 3):
+            self.cf_cooldown = max(self.cf_cooldown, 12)
+            return False
         return True
 
     @staticmethod
@@ -906,16 +961,19 @@ class ParamDiversityAndUndoTracker:
             return 0.0
         score = 0.0
         d_inert = self._min_euclid(num_here, self.inert_vecs.get(action_id, deque()))
+        tq = self.tried_vecs.get(action_id, deque())
+        d_tried = self._min_euclid(num_here, tq)
         if not multi_actions:
             if global_attempts == 0:
                 return 0.20 + (min(0.25, 0.01 * d_inert) if d_inert is not None else 0.0)
+            if d_tried is not None and d_tried < 3.0:
+                return -0.50
             return 0.0
         if d_inert is not None:
             if d_inert < 2.5:
                 score -= 2.0
             elif d_inert < 5.0:
                 score -= 1.25 * (1.0 - d_inert / 5.0)
-        d_tried = self._min_euclid(num_here, self.tried_vecs.get(action_id, deque()))
         if d_tried is not None:
             if d_tried < 3.0:
                 score -= 2.0
@@ -965,9 +1023,10 @@ def synthesize_entity_point_bindings(
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
     *,
     max_added: int = 24,
+    enabled: bool = True,
 ) -> list[tuple[str | int, dict[str, Any] | None]]:
     """Augment spatial coordinate candidates with proportional entity centroids from `perceptual_graph`."""
-    if not isinstance(perceptual_graph, Mapping) or not cands:
+    if not enabled or not isinstance(perceptual_graph, Mapping) or not cands:
         return cands
     coord_aid: str | int | None = None
     for aid, prm in cands:
@@ -1065,3 +1124,32 @@ def record_turn_based_outcome(
         mid_grid=m_g,
         terminal_outcome=term_out,
     )
+
+
+def should_defer_revert_calibration(
+    *,
+    pkey: str,
+    curr_sig: bytes | None,
+    b_key: BindingKey,
+    p_er: Any,
+    p_ec: Any,
+    c_er: Any,
+    c_ec: Any,
+    motion_vectors: Mapping[BindingKey, Vector2I],
+    episode_trajectory: Sequence[tuple[Any, ...]],
+) -> bool:
+    """Defer 1-step revert calibration only when another action already owns that vector."""
+    if pkey or curr_sig is None or b_key in motion_vectors or not episode_trajectory:
+        return False
+    if not (
+        isinstance(p_er, int)
+        and isinstance(p_ec, int)
+        and isinstance(c_er, int)
+        and isinstance(c_ec, int)
+    ):
+        return False
+    obs_vec = (c_er - p_er, c_ec - p_ec)
+    if not any(k != b_key and v == obs_vec for k, v in motion_vectors.items()):
+        return False
+    last = episode_trajectory[-1]
+    return curr_sig == last[0] and b_key != (last[1], str(last[2]))

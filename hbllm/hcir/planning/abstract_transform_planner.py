@@ -249,6 +249,9 @@ class AbstractTransformPlanner:
                     if pred_v != int(curr_vars[var_k]):
                         all_ok = False
                         break
+            if any(k not in existing for k in changed_keys):
+                all_ok = False
+                tested += 1
             if tested > 0:
                 acc = self.var_model_accuracy.setdefault(act_key, [0.0, 0.0])
                 acc[0] += 1.0

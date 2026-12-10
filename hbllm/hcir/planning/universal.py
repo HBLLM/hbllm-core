@@ -44,6 +44,7 @@ from hbllm.hcir.planning.dynamics_synergies import (
     record_kb_outcomes,
     record_turn_based_outcome,
     resolve_tracker_ego_point,
+    should_defer_revert_calibration,
     synthesize_entity_point_bindings,
     update_entity_probe_state,
 )
@@ -423,25 +424,17 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 else:
                     skip_grid_cal = True
 
-        obs_vec_raw = (
-            (int(c_er) - int(p_er), int(c_ec) - int(p_ec))
-            if (p_er is not None and p_ec is not None and c_er is not None and c_ec is not None)
-            else None
-        )
-        obs_vec_claimed = obs_vec_raw is not None and any(
-            k != b_key and v == obs_vec_raw for k, v in self._motion_vectors.items()
-        )
-        if (
-            not skip_grid_cal
-            and not pkey
-            and curr_sig is not None
-            and b_key not in self._motion_vectors
-            and obs_vec_claimed
-            and len(self.episode_trajectory) >= 1
-            and curr_sig == self.episode_trajectory[-1][0]
-            and b_key != (self.episode_trajectory[-1][1], str(self.episode_trajectory[-1][2]))
+        if not skip_grid_cal and should_defer_revert_calibration(
+            pkey=pkey,
+            curr_sig=curr_sig,
+            b_key=b_key,
+            p_er=p_er,
+            p_ec=p_ec,
+            c_er=c_er,
+            c_ec=c_ec,
+            motion_vectors=self._motion_vectors,
+            episode_trajectory=self.episode_trajectory,
         ):
-            # Defer calibration on a 1-step revert when the observed vector is already calibrated
             skip_grid_cal = True
 
         if skip_grid_cal:
@@ -457,6 +450,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 motion_vectors=self._motion_vectors,
                 non_motion_actions=self._non_motion_actions,
                 motion_histograms=self._motion_histograms,
+                zero_motion_trials=self._zero_motion_trials,
             )
         if is_failure:
             self._cross_seed_soft_fatal = False
@@ -517,6 +511,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             zero_motion_trials=self._zero_motion_trials,
             non_motion_actions=self._non_motion_actions,
             ego_locked=prev_ego_locked,
+            motion_histograms=self._motion_histograms,
         )
         if moved_grid:
             discover_coupled_entity_features(
@@ -1411,6 +1406,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             if not unmet_pre:
                 continue
             sg_id = f"subgoal_{rule.rule_id}"
+            if sg_id not in active_ids and not self._explore_tracker.allow_subgoal_push(
+                sg_id, start_sig, self._best_goal_dist
+            ):
+                continue
             if sg_id not in active_ids and len(self.subgoal_stack) < 6:
                 self.subgoal_stack.append(
                     GoalSpec(
@@ -1640,7 +1639,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             if is_uncalibrated
             else (
                 param_div_bonus
-                if (param_div_bonus > 0.0 and global_attempts == 0)
+                if (
+                    (param_div_bonus > 0.0 and global_attempts == 0)
+                    or (not multi_actions and param_div_bonus < 0.0)
+                )
                 else (0.35 if unprobed_adj else (0.02 if global_attempts == 0 else 0.0))
             )
         )
@@ -2312,7 +2314,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         def _run_cf_var_align() -> PlannedExecution | None:
             if not (isinstance(s_vars, Mapping) and isinstance(t_vars, Mapping)):
                 return None
-            if len(avail_set) > 1 and not self._explore_tracker.allow_cf_call(self._best_goal_dist):
+            if not self._explore_tracker.allow_cf_call(self._best_goal_dist):
                 return None
             cf_cands = list(_get_candidates())
             if any(p is not None for _, p in cf_cands):
@@ -2336,8 +2338,8 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 binding_attributes=b_attrs_cf if isinstance(b_attrs_cf, Mapping) else None,
             )
             gid = observation.goals[0].goal_id if observation.goals else "counterfactual_alignment"
-            if len(avail_set) > 1 and not self._explore_tracker.check_cf_loop_and_note(
-                hops, self.episode_trajectory, canonical_param_key
+            if not self._explore_tracker.check_cf_loop_and_note(
+                hops, self.episode_trajectory, canonical_param_key, start_sig=state_sig
             ):
                 return None
             return _hops_exec(hops, gid, "abstract_counterfactual_model", 0.82)
@@ -2408,12 +2410,12 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 base_cands = build_exploration_candidates(
                     observation.candidate_bindings, avail_ids, avail_set
                 )
-                cands_cache = (
-                    synthesize_entity_point_bindings(
-                        base_cands, pg_here, observation.facts, canonical_param_key
-                    )
-                    if len(avail_set) > 1
-                    else base_cands
+                cands_cache = synthesize_entity_point_bindings(
+                    base_cands,
+                    pg_here,
+                    observation.facts,
+                    canonical_param_key,
+                    enabled=(len(avail_set) > 1),
                 )
             return cands_cache
 
@@ -2565,7 +2567,6 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             self._belief_tree.clear()
             self._turn_kinematics = TurnBasedKinematicModel()
             self._adversarial_search = AdversarialSearchPlanner(self._turn_kinematics)
-        if not retain_knowledge:
             self.transition_kb.clear()
             self._affordance_map.clear()
             self.rules.clear()

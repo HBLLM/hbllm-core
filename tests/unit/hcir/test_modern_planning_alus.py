@@ -1282,6 +1282,10 @@ def test_param_diversity_schema_shift_and_non_motion_undo() -> None:
     )
     assert (
         tracker.score_param_diversity(6, {"x": 10, "y": 10}, multi_actions=False, global_attempts=1)
+        <= -0.5
+    )
+    assert (
+        tracker.score_param_diversity(6, {"x": 30, "y": 30}, multi_actions=False, global_attempts=1)
         == 0.0
     )
 
@@ -1437,3 +1441,140 @@ def test_global_dynamics_cooldown_and_oscillation_guard() -> None:
         motion_vectors={(3, ""): (0, -1), (4, ""): (0, 1)},
     )
     assert osc is True
+
+
+def test_zero_motion_fluke_rejection_and_adjacent_mutation_classification() -> None:
+    """Fluke shifts from in-place actions never steal motion vectors, and in-place mutations classify near tiles."""
+    from hbllm.hcir.planning.dynamics_synergies import (
+        calibrate_grid_displacement,
+        classify_unparameterized_non_motion,
+        should_defer_revert_calibration,
+    )
+
+    mvecs: dict[tuple[str | int, str], tuple[int, int]] = {}
+    hists: dict[tuple[str | int, str], dict[tuple[int, int], int]] = {
+        (3, ""): {(-1, -1): 1, (0, -1): 1},
+    }
+    z_trials: dict[tuple[str | int, str], int] = {(5, ""): 3}
+    nm: set[tuple[str | int, str]] = set()
+
+    # Fluke 1-shot shift on action 5 with z_trials >= 2 must NOT claim (0, -1) over action 3
+    calibrate_grid_displacement(
+        prev_facts={"ego_r": 4, "ego_c": 4},
+        curr_facts={"ego_r": 4, "ego_c": 3},
+        b_key=(5, ""),
+        pkey="",
+        is_failure=False,
+        is_success=False,
+        motion_vectors=mvecs,
+        non_motion_actions=nm,
+        motion_histograms=hists,
+        zero_motion_trials=z_trials,
+    )
+    assert mvecs.get((3, "")) == (0, -1)
+    assert (5, "") not in mvecs
+
+    # In-place mutation (changed_count > 0) classifies cleanly even adjacent to non-zero neighbor tile
+    z_adj: dict[tuple[str | int, str], int] = {}
+    nm_adj: set[tuple[str | int, str]] = set()
+    for _ in range(2):
+        classify_unparameterized_non_motion(
+            prev_facts={"nbr_u": 0, "nbr_d": 6, "nbr_l": 6, "nbr_r": 0},
+            action_id=4,
+            b_key=(4, ""),
+            pkey="",
+            changed_count=12,
+            is_failure=False,
+            is_success=False,
+            moved_any=False,
+            motion_vectors=mvecs,
+            actuator_bounds={},
+            zero_motion_trials=z_adj,
+            non_motion_actions=nm_adj,
+            ego_locked=True,
+        )
+    assert (4, "") in nm_adj
+
+    # Opposite motion (action 1 -> (-1, 0) reversing action 2 -> (1, 0)) is NOT deferred when unclaimed
+    assert not should_defer_revert_calibration(
+        pkey="",
+        curr_sig=b"s0",
+        b_key=(1, ""),
+        p_er=2,
+        p_ec=2,
+        c_er=1,
+        c_ec=2,
+        motion_vectors={(2, ""): (1, 0)},
+        episode_trajectory=[(b"s0", 2, "", b"s1")],
+    )
+    # Undo key reverting (4 -> (0, 1)) while (3 -> (0, -1)) already owns (0, -1) IS deferred
+    assert should_defer_revert_calibration(
+        pkey="",
+        curr_sig=b"s0",
+        b_key=(7, ""),
+        p_er=2,
+        p_ec=3,
+        c_er=2,
+        c_ec=2,
+        motion_vectors={(3, ""): (0, -1), (4, ""): (0, 1)},
+        episode_trajectory=[(b"s0", 4, "", b"s1")],
+    )
+
+
+def test_cf_loop_subgoal_push_cluster_saturation_and_side_effect_accuracy() -> None:
+    """CF loop guard, subgoal push limit, cluster saturation, and unexpected side-effect accuracy."""
+    from hbllm.hcir.planning.abstract_transform_planner import AbstractTransformPlanner
+    from hbllm.hcir.planning.dynamics_synergies import ParamDiversityAndUndoTracker
+
+    tracker = ParamDiversityAndUndoTracker()
+    tracker.observe_transition(
+        action_id=6,
+        params={"x": 18, "y": 58},
+        pkey='{"x":18,"y":58}',
+        curr_sig=b"a",
+        curr_facts={},
+        changed_count=20,
+        is_failure=False,
+        is_success=False,
+        is_motion=False,
+        episode_trajectory=[],
+        motion_vectors={},
+        motion_histograms={},
+    )
+    tracker.clear()
+    assert len(tracker.tried_vecs.get(6, ())) == 0
+
+    # Nearby probes within < 3px are penalized while distant novel centroids stay rewarded
+    tracker.observe_transition(
+        action_id=6,
+        params={"x": 19, "y": 57},
+        pkey='{"x":19,"y":57}',
+        curr_sig=b"a",
+        curr_facts={},
+        changed_count=20,
+        is_failure=False,
+        is_success=False,
+        is_motion=False,
+        episode_trajectory=[],
+        motion_vectors={},
+        motion_histograms={},
+    )
+    assert tracker.score_param_diversity(6, {"x": 20, "y": 58}, multi_actions=True) <= -2.0
+    assert tracker.score_param_diversity(6, {"x": 38, "y": 24}, multi_actions=True) > 0.35
+
+    # Repeating identical multi-step CF plan from same start_sig triggers loop rejection
+    hops = [(6, {"x": 36, "y": 36}, "cf"), (6, {"x": 56, "y": 56}, "cf")]
+    assert tracker.check_cf_loop_and_note(hops, [], canonical_param_key, start_sig=b"cf0") is True
+    assert tracker.check_cf_loop_and_note(hops, [], canonical_param_key, start_sig=b"cf0") is False
+
+    # Re-pushing exhausted subgoal ID is blocked
+    for _ in range(3):
+        tracker.allow_subgoal_step("sg_dead", b"x0", 5.0)
+    assert tracker.allow_subgoal_push("sg_dead", b"x1", 5.0) is False
+
+    # Unexpected variable mutation outside `existing` records inaccuracy
+    tp = AbstractTransformPlanner()
+    tp.observe_var_transition({"v_0": 9, "v_1": 9}, 6, "k", {"v_0": 8, "v_1": 9})
+    tp.observe_var_transition({"v_0": 8, "v_1": 9}, 6, "k", {"v_0": 9, "v_1": 8})
+    acc = tp.var_model_accuracy.get((6, "k"))
+    assert acc is not None and acc[0] >= 1.0 and acc[1] == 0.0
