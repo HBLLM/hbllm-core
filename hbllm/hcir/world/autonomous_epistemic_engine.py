@@ -34,7 +34,9 @@ from hbllm.hcir.world.percept import (
     hash_payload_signature,
     resolve_boundary_flags,
 )
+from hbllm.hcir.world.predictive_reality import PredictiveRealityModel
 from hbllm.hcir.world.surprise_engine import SurpriseEngine
+from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,7 @@ class AutonomousEpistemicEngine:
         self.symbolic_theory = HCIRSymbolicWorldTheory(world_id=world_id)
         self.planner = UniversalSymbolicPlanner(transition_kb=self.symbolic_theory.transition_kb)
         self.working_memory = _WorkingMemoryView(universal_planner=self.planner)
+        self.predictive_reality = PredictiveRealityModel()
         self.surprise_engine = SurpriseEngine()
         self.eligibility_tracker = SpikingEligibilityTracker()
         self.library_learner = LibraryLearner(tiered_workspace=tiered_workspace)
@@ -391,6 +394,24 @@ class AutonomousEpistemicEngine:
                 neuromod.signal_reward(0.15)
                 neuromod.signal_attention_focus(0.65)
 
+        if self.grounding_bridge is not None:
+            try:
+                if self.grounding_bridge.state.active_predictions:
+                    self.grounding_bridge.process_assimilation(
+                        current_entity_states=self.grounding_bridge.state.last_entity_states,
+                        terminal=obs_terminal,
+                    )
+                    if len(self.grounding_bridge.state.pending_epistemic_goals) > 8:
+                        self.grounding_bridge.state.pending_epistemic_goals = (
+                            self.grounding_bridge.state.pending_epistemic_goals[-8:]
+                        )
+                self.grounding_bridge.sync_theory_roles(
+                    self.symbolic_theory,
+                    hazard_features=self.planner._fatal_features,
+                )
+            except Exception as exc:
+                logger.debug("grounding_bridge assimilation sync error: %s", exc)
+
     def consolidate_skills(self) -> dict[str, Any]:
         """Generalize recurring rules and anti-unify wake streams via `LibraryLearner`."""
         eff_tenant = (
@@ -419,6 +440,54 @@ class AutonomousEpistemicEngine:
                 self.planner.consolidated_skills[sid] = skill
             summary.update(lib_summary)
         return summary
+
+    def _build_world_model_context(
+        self,
+        facts: Mapping[str, Any],
+        action_ids: Sequence[Any],
+    ) -> dict[str, Any]:
+        """Build domain-agnostic World-Model predictions & role beliefs for planning."""
+        ent_states = (
+            dict(self.grounding_bridge.state.last_entity_states)
+            if self.grounding_bridge is not None
+            else {}
+        )
+        role_priors = (
+            {int(k): dict(v) for k, v in self.grounding_bridge.state.last_role_priors.items()}
+            if self.grounding_bridge is not None
+            else {}
+        )
+        epistemic_goals = (
+            [g.goal_intent for g in self.grounding_bridge.state.pending_epistemic_goals[-4:]]
+            if self.grounding_bridge is not None
+            else []
+        )
+        snapshot = WorldStateSnapshot(
+            world_id=self.world_id,
+            timestamp=0.0,
+            variables=dict(facts),
+            entity_states=ent_states,
+        )
+        action_predictions: dict[str, dict[str, Any]] = {}
+        kb = self.symbolic_theory.transition_kb
+        for aid in action_ids:
+            pred = self.predictive_reality.predict(
+                snapshot,
+                str(aid),
+                transition_kb=kb,
+            )
+            action_predictions[str(aid)] = {
+                "confidence": float(pred.confidence),
+                "lethal_prob": float(pred.predicted_state.get("lethal_prob", 0.0)),
+                "traversability": float(pred.predicted_state.get("traversability_posterior", 0.5)),
+                "effects": list(pred.predicted_state.get("predicted_effects", ())),
+            }
+        return {
+            "role_priors": role_priors,
+            "entity_states": ent_states,
+            "epistemic_goals": epistemic_goals,
+            "action_predictions": action_predictions,
+        }
 
     def step(
         self,
@@ -468,16 +537,23 @@ class AutonomousEpistemicEngine:
                 obs_meta = observation.metadata if (is_sym or is_emb) else None
                 if not entities and isinstance(obs_meta, Mapping):
                     entities = list(obs_meta.get("entities") or ())
+                    if not entities and isinstance(obs_meta.get("perceptual_graph"), Mapping):
+                        pg_e = obs_meta["perceptual_graph"].get("entities")
+                        if pg_e:
+                            entities = list(pg_e)[:48]
                 if not entities and raw_lat_obs is not None:
                     arr = np.asarray(raw_lat_obs)
                     if arr.ndim == 2 and np.issubdtype(arr.dtype, np.number):
                         from hbllm.hcir.primitives import segment_entities
 
                         entities = list(segment_entities(arr))
-                self.grounding_bridge.process_perception(
+                sge_out = self.grounding_bridge.process_perception(
                     ctx=None,
                     extracted_entities=entities,
                 )
+                sge_ent = sge_out.get("sge_entity_states")
+                if isinstance(sge_ent, Mapping):
+                    self.grounding_bridge.state.last_entity_states = dict(sge_ent)
                 mission_raw = (
                     meta.get("mission") or meta.get("instruction") or meta.get("rule_hint")
                     if isinstance(meta, Mapping)
@@ -535,6 +611,8 @@ class AutonomousEpistemicEngine:
             ego_tup0 = (int(ego0[0]), int(ego0[1])) if ego0 else None
             self.planner.observe_raw_lattice(raw_lat_obs, ego_pos=ego_tup0)
 
+        wm_ctx = self._build_world_model_context(sym_obs.facts, sym_obs.resolved_action_ids())
+        sym_obs.metadata["world_model_context"] = wm_ctx
         ws_for_vm = (
             self.services.workspace
             if (self.services is not None and self.services.workspace is not None)
@@ -565,6 +643,19 @@ class AutonomousEpistemicEngine:
             stream = plan_exec.instruction_stream
             steps_out = [{"action_id": s.action_id, "params": s.params} for s in plan_exec.steps]
             conf = plan_exec.confidence
+
+        if (
+            self.grounding_bridge is not None
+            and chosen_id is not None
+            and self.grounding_bridge.state.last_entity_states
+        ):
+            self.grounding_bridge.state.active_predictions = (
+                self.grounding_bridge.predictor.predict_next_state(
+                    self.grounding_bridge.state.last_entity_states,
+                    action_type=str(chosen_id),
+                    dt=1.0,
+                )
+            )
 
         self.phase = (
             EpistemicPhase.EXPLOITATION

@@ -92,6 +92,18 @@ class PredictiveRealityModel:
                 pred_state["predicted_effects"] = [r.effect_signature for r in rules]
                 confidence = max(confidence, max(float(r.confidence) for r in rules))
             belief = transition_kb.get_belief(action_intent, scope="feature")
+            if (
+                belief is None
+                and isinstance(action_intent, str)
+                and action_intent.lstrip("-").isdigit()
+            ):
+                belief = transition_kb.get_belief(int(action_intent), scope="feature")
+            if (
+                belief is None
+                and isinstance(action_intent, str)
+                and action_intent.lstrip("-").isdigit()
+            ):
+                belief = transition_kb.get_belief(int(action_intent), scope="feature")
             if belief is not None and belief.total_observations() > 0.0:
                 post = belief.dirichlet_posterior()
                 pred_state["traversability_posterior"] = belief.traversability_posterior()

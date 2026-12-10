@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Any
 
 from hbllm.hcir.fuzzy import (
@@ -478,30 +479,32 @@ class RelationLearner:
                 obj_bbox = obj_st.get("bbox")
                 obj_ext = extents[obj_id]
 
-                # Relative displacements
-                dx = obj_pos[0] - sub_pos[0]
-                dy = obj_pos[1] - sub_pos[1]
-                dz = (obj_pos[2] - sub_pos[2]) if len(sub_pos) > 2 and len(obj_pos) > 2 else 0.0
-                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                # Relative displacements (N-D)
+                diffs = tuple(
+                    float(a) - float(b) for a, b in zip_longest(obj_pos, sub_pos, fillvalue=0.0)
+                )
+                dx = diffs[0] if len(diffs) > 0 else 0.0
+                dy = diffs[1] if len(diffs) > 1 else 0.0
+                dz = diffs[2] if len(diffs) > 2 else 0.0
+                dist = math.sqrt(sum(d * d for d in diffs))
 
                 max_reach = max(self._proximity_threshold, sub_ext + obj_ext + 1.0)
                 if dist > max_reach:
                     continue
 
-                # Relative and centroid speeds
-                dvx = obj_vel[0] - sub_vel[0]
-                dvy = obj_vel[1] - sub_vel[1]
-                dvz = (obj_vel[2] - sub_vel[2]) if len(sub_vel) > 2 and len(obj_vel) > 2 else 0.0
-                rel_speed = math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
-
-                cvx = (obj_vel[0] + sub_vel[0]) / 2.0
-                cvy = (obj_vel[1] + sub_vel[1]) / 2.0
-                cvz = (
-                    (obj_vel[2] + sub_vel[2]) / 2.0
-                    if len(sub_vel) > 2 and len(obj_vel) > 2
-                    else 0.0
+                # Relative and centroid speeds (N-D)
+                rel_speed = math.sqrt(
+                    sum(
+                        (float(a) - float(b)) ** 2
+                        for a, b in zip_longest(obj_vel, sub_vel, fillvalue=0.0)
+                    )
                 )
-                centroid_speed = math.sqrt(cvx * cvx + cvy * cvy + cvz * cvz)
+                centroid_speed = math.sqrt(
+                    sum(
+                        ((float(a) + float(b)) * 0.5) ** 2
+                        for a, b in zip_longest(obj_vel, sub_vel, fillvalue=0.0)
+                    )
+                )
 
                 # Topology metrics
                 contact = False

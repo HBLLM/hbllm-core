@@ -1153,3 +1153,83 @@ def should_defer_revert_calibration(
         return False
     last = episode_trajectory[-1]
     return curr_sig == last[0] and b_key != (last[1], str(last[2]))
+
+
+def score_world_and_external_priors(
+    *,
+    metadata: Mapping[str, Any] | None,
+    action_id: str | int,
+    pkey: str,
+    global_attempts: int,
+    causal_affordance: Any,
+) -> tuple[float, bool]:
+    """Combine Core World-Model predictions & grounded roles while attenuating external priors."""
+    raw_attr: Mapping[str, Any] | None = None
+    grp_bonus = 0.0
+    trusted_prior = 0.0
+    suppress_first = False
+    if pkey and isinstance(metadata, Mapping):
+        b_attrs = metadata.get("binding_attributes")
+        if isinstance(b_attrs, Mapping):
+            cand_attr = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
+            if isinstance(cand_attr, Mapping):
+                raw_attr = cand_attr
+                c_grp = (
+                    str(cand_attr["control_group"])
+                    if cand_attr.get("control_group") is not None
+                    else None
+                )
+                raw_prior = float(cand_attr.get("affordance_prior", 0.0) or 0.0)
+                grp_bonus, trusted_prior, suppress_first = causal_affordance.score_control_group(
+                    action_id, c_grp, raw_prior
+                )
+
+    wm = metadata.get("world_model_context") if isinstance(metadata, Mapping) else None
+    if not isinstance(wm, Mapping):
+        return grp_bonus + 0.45 * trusted_prior, suppress_first
+
+    wm_score = 0.0
+    eff_prior = trusted_prior
+
+    ap_map = wm.get("action_predictions")
+    pred_key = (
+        f"{action_id}:{pkey}"
+        if pkey and f"{action_id}:{pkey}" in (ap_map or {})
+        else str(action_id)
+    )
+    pred = ap_map.get(pred_key) if isinstance(ap_map, Mapping) else None
+    if isinstance(pred, Mapping) and (not pkey or pred_key != str(action_id)):
+        lethal_p = float(pred.get("lethal_prob", 0.0) or 0.0)
+        conf_p = float(pred.get("confidence", 0.5) or 0.5)
+        effects = pred.get("effects")
+        if lethal_p >= 0.60:
+            return grp_bonus - 2.5, suppress_first
+        # Reward predictive confidence only for targeted parameter bindings;
+        # avoid biasing untargeted movement directions over frontier exploration.
+        if pkey and pred_key != str(action_id) and effects and conf_p >= 0.65:
+            wm_score += 0.18
+
+    feat_id = raw_attr.get("feat") if isinstance(raw_attr, Mapping) else None
+    role_map = wm.get("role_priors")
+    roles = (
+        role_map.get(int(feat_id))
+        if isinstance(role_map, Mapping) and isinstance(feat_id, int)
+        else None
+    )
+    has_empirical_role = False
+    if isinstance(roles, Mapping):
+        haz_r = float(roles.get("hazard", 0.0) or 0.0)
+        if haz_r >= 0.60:
+            return grp_bonus + wm_score - 2.5, suppress_first
+        best_pos = max(
+            float(roles.get("goal", 0.0) or 0.0),
+            float(roles.get("actuator", 0.0) or 0.0),
+        )
+        has_empirical_role = max((float(v) for v in roles.values()), default=0.0) >= 0.60
+        if best_pos >= 0.50:
+            wm_score += 0.35 * best_pos
+
+    if eff_prior > 0.0 and (has_empirical_role or global_attempts >= 12):
+        eff_prior *= 0.25
+
+    return grp_bonus + wm_score + 0.45 * eff_prior, suppress_first

@@ -42,17 +42,16 @@ class ExtractedEntityFields:
 
 
 def _sample_pos_for_centroid(pos: tuple[float, ...], cells: Any) -> tuple[float, ...] | None:
-    if not isinstance(cells, (list, tuple)) or not cells:
+    if not isinstance(cells, (list, tuple)) or not cells or len(pos) < 2:
         return None
-    r_rnd = int(round(pos[0]))
-    c_rnd = int(round(pos[1]))
-    if (r_rnd, c_rnd) in cells:
+    rnd = tuple(int(round(c)) for c in pos)
+    if rnd in cells:
         return None
     best_cell = min(
         cells,
-        key=lambda pt: (pt[0] - pos[0]) ** 2 + (pt[1] - pos[1]) ** 2,
+        key=lambda pt: sum((float(a) - float(b)) ** 2 for a, b in zip(pt, pos, strict=False)),
     )
-    return (float(best_cell[0]), float(best_cell[1]))
+    return tuple(float(c) for c in best_cell)
 
 
 def _extract_from_mapping(ent: Mapping[str, Any]) -> ExtractedEntityFields:

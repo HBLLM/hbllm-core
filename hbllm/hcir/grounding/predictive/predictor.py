@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Any
 
 from hbllm.hcir.grounding.causal.schema import CausalSchema
@@ -54,8 +56,12 @@ class ForwardWorldPredictor:
             if not isinstance(ref, GroundedRef):
                 continue
 
-            pos = tuple(st.get("position", (0.0, 0.0)))
-            vel = tuple(st.get("velocity", (0.0, 0.0)))
+            raw_pos = st.get("position", (0.0, 0.0))
+            pos = tuple(float(c) for c in raw_pos) if raw_pos is not None else ()
+            raw_vel = st.get("velocity", ())
+            vel = tuple(float(v) for v in raw_vel) if raw_vel is not None else ()
+            if pos and not vel:
+                vel = tuple(0.0 for _ in pos)
             props = {
                 k: v
                 for k, v in st.items()
@@ -73,14 +79,26 @@ class ForwardWorldPredictor:
                 eff_post = effect.get("post_state", {})
                 props.update(eff_post)
 
-                # If effect specifies motion or displacement
-                if "speed" in eff_post:
+                # If effect specifies N-D velocity/delta or scalar speed
+                if isinstance(eff_post.get("velocity"), (list, tuple)):
+                    vel = tuple(float(v) for v in eff_post["velocity"])
+                elif "speed" in eff_post:
                     spd = float(eff_post["speed"])
-                    vel = (spd, 0.0)
+                    vel_norm = math.sqrt(sum(v * v for v in vel))
+                    if vel_norm > 1e-9:
+                        vel = tuple(spd * v / vel_norm for v in vel)
+                    else:
+                        dims = max(1, len(pos))
+                        vel = (spd,) + (0.0,) * (dims - 1)
 
-                pred_pos = (
-                    pos[0] + vel[0] * dt,
-                    pos[1] + vel[1] * dt,
+                eff_delta = (
+                    tuple(float(d) for d in eff_post["delta"])
+                    if isinstance(eff_post.get("delta"), (list, tuple))
+                    else ()
+                )
+                step_delta = eff_delta if eff_delta else tuple(float(v) * dt for v in vel)
+                pred_pos = tuple(
+                    float(p) + float(d) for p, d in zip_longest(pos, step_delta, fillvalue=0.0)
                 )
                 predictions[ent_id] = PredictedEntityState(
                     entity_ref=ref,
@@ -92,10 +110,9 @@ class ForwardWorldPredictor:
                     timestamp=now + dt,
                 )
             else:
-                # Default kinematic extrapolation
-                pred_pos = (
-                    pos[0] + vel[0] * dt,
-                    pos[1] + vel[1] * dt,
+                # Default N-D kinematic extrapolation
+                pred_pos = tuple(
+                    float(p) + float(v) * dt for p, v in zip_longest(pos, vel, fillvalue=0.0)
                 )
                 predictions[ent_id] = PredictedEntityState(
                     entity_ref=ref,

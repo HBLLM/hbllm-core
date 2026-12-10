@@ -1578,3 +1578,145 @@ def test_cf_loop_subgoal_push_cluster_saturation_and_side_effect_accuracy() -> N
     tp.observe_var_transition({"v_0": 8, "v_1": 9}, 6, "k", {"v_0": 9, "v_1": 8})
     acc = tp.var_model_accuracy.get((6, "k"))
     assert acc is not None and acc[0] >= 1.0 and acc[1] == 0.0
+
+
+def test_nd_world_grounding_prediction_and_transition_kb() -> None:
+    """World/grounding predictors, surprise assimilator, and TransitionKB support 1D/3D/5D states."""
+    from hbllm.hcir.grounding.contracts.references import GroundedEntityRef
+    from hbllm.hcir.grounding.predictive.assimilator import GroundingSurpriseAssimilator
+    from hbllm.hcir.grounding.predictive.predictor import ForwardWorldPredictor
+    from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
+    from hbllm.hcir.world.grounding.bridge import CorticalGroundingBridge
+
+    predictor = ForwardWorldPredictor()
+    assimilator = GroundingSurpriseAssimilator(surprise_threshold=0.25, spatial_sigma=0.5)
+    ref5 = GroundedEntityRef("e_drone5d")
+    preds = predictor.predict_next_state(
+        {
+            "e_drone5d": {
+                "ref": ref5,
+                "position": (1.0, 2.0, 3.0, 0.5, -1.0),
+                "velocity": (0.0, 0.0, 1.0, 0.5, 2.0),
+                "color": 4,
+            }
+        },
+        dt=1.0,
+    )
+    assert preds["e_drone5d"].predicted_position == (1.0, 2.0, 4.0, 1.0, 1.0)
+    # Deviation solely on dim-5 (beyond 3D) triggers surprise
+    alerts = assimilator.evaluate_observation(
+        preds,
+        {"e_drone5d": {"position": (1.0, 2.0, 4.0, 1.0, 9.0), "color": 4}},
+    )
+    assert len(alerts) == 1 and abs(alerts[0].position_error - 8.0) < 1e-6
+
+    # 3D and 1D entity tracking preserves N-D velocity & computes distances without truncation
+    bridge = CorticalGroundingBridge()
+    r1 = bridge.process_perception(
+        extracted_entities=[
+            {"id": "arm1", "position": (1.0, 2.0, 5.0), "color": 3},
+            {"id": "slider", "position": (4.0,), "color": 2},
+        ]
+    )
+    arm_st1 = next(st for st in r1["sge_entity_states"].values() if st["color"] == 3)
+    slider_st1 = next(st for st in r1["sge_entity_states"].values() if st["color"] == 2)
+    assert arm_st1["velocity"] == (0.0, 0.0, 0.0)
+    assert slider_st1["velocity"] == (0.0,)
+    r2 = bridge.process_perception(
+        extracted_entities=[
+            {"id": "arm1", "position": (1.0, 2.0, 8.0), "color": 3},
+            {"id": "slider", "position": (6.0,), "color": 2},
+        ]
+    )
+    arm_st2 = next(st for st in r2["sge_entity_states"].values() if st["color"] == 3)
+    slider_st2 = next(st for st in r2["sge_entity_states"].values() if st["color"] == 2)
+    assert arm_st2["velocity"] == (0.0, 0.0, 3.0)
+    assert arm_st2["moved"] is True
+    assert slider_st2["velocity"] == (2.0,)
+
+    # TransitionKB preserves 3D locus beliefs across serialization/hydration
+    kb = TransitionKnowledgeBase()
+    kb.record_outcome((2, 4, 9), TransitionOutcome.BLOCKED, scope="locus")
+    kb.record_action_outcome((2, 4, 9), "ascend", TransitionOutcome.TRAVERSED)
+    assert (2, 4, 9) in kb.impassable_loci()
+    b3 = kb.get_action_belief((2, 4, 9), "ascend")
+    assert b3 is not None and b3.counts["traversed"] == 1.0
+
+
+def test_world_model_closed_loop_and_external_prior_priority() -> None:
+    """Engine wires forward prediction/assimilation/role-sync into planner and overrides bad priors."""
+    from hbllm.hcir.planning.causal_affordance import CausalAffordanceModel
+    from hbllm.hcir.planning.dynamics_synergies import score_world_and_external_priors
+    from hbllm.hcir.world.autonomous_epistemic_engine import AutonomousEpistemicEngine
+    from hbllm.hcir.world.causal.transition_kb import TransitionOutcome
+    from hbllm.hcir.world.grounding.bridge import CorticalGroundingBridge
+    from hbllm.hcir.world.percept import EmbodiedObservation, TerminalSignal
+
+    bridge = CorticalGroundingBridge()
+    engine = AutonomousEpistemicEngine(world_id="nd_loop")
+    engine.attach_grounding_bridge(bridge)
+
+    # Pure non-2D 3D observation (no lattice) + symbolic variables
+    obs0 = EmbodiedObservation(
+        facts={"pose_x": 0.0, "pose_y": 0.0, "pose_z": 1.0},
+        available_actions=("thrust_up", "vent"),
+        entities=(
+            {
+                "id": "probe",
+                "position": (0.0, 0.0, 1.0),
+                "color": 3,
+                "velocity": (0.0, 0.0, 0.0),
+            },
+        ),
+    )
+    act0, meta0 = engine.step(obs0)
+    assert act0 in ("thrust_up", "vent")
+    assert "world_model_context" not in meta0  # kept cleanly internal to planner input
+    assert len(bridge.state.active_predictions) == 1
+
+    # Second step causes unexpected jump in Z -> assimilation + role sync runs cleanly
+    obs1 = EmbodiedObservation(
+        facts={"pose_x": 0.0, "pose_y": 0.0, "pose_z": 7.0},
+        available_actions=("thrust_up", "vent"),
+        terminal=TerminalSignal.SUCCESS,
+        entities=({"id": "probe", "position": (0.0, 0.0, 7.0), "color": 3},),
+    )
+    engine.step(obs1)
+    assert bridge.state.last_surprise_alerts  # ForwardWorldPredictor flagged Z mismatch
+
+    # Core World Model suppresses unparameterized repeated-lethal action or hazardous feature
+    ca = CausalAffordanceModel()
+    engine.symbolic_theory.transition_kb.record_outcome("bad_act", TransitionOutcome.TERMINAL_FAIL)
+    engine.symbolic_theory.transition_kb.record_outcome("bad_act", TransitionOutcome.TERMINAL_FAIL)
+    wm_ctx = engine._build_world_model_context(obs1.facts, ("bad_act", "safe_act"))
+    score_bad, _ = score_world_and_external_priors(
+        metadata={"world_model_context": wm_ctx},
+        action_id="bad_act",
+        pkey="",
+        global_attempts=0,
+        causal_affordance=ca,
+    )
+    assert score_bad <= -2.0
+
+    # External prior decays strongly once exploration accumulates or empirical roles ground
+    s0, _ = score_world_and_external_priors(
+        metadata={
+            "binding_attributes": {"safe_act:p": {"affordance_prior": 0.80, "feat": 2}},
+            "world_model_context": wm_ctx,
+        },
+        action_id="safe_act",
+        pkey="p",
+        global_attempts=0,
+        causal_affordance=ca,
+    )
+    s1, _ = score_world_and_external_priors(
+        metadata={
+            "binding_attributes": {"safe_act:p": {"affordance_prior": 0.80, "feat": 2}},
+            "world_model_context": wm_ctx,
+        },
+        action_id="safe_act",
+        pkey="p",
+        global_attempts=12,
+        causal_affordance=ca,
+    )
+    assert s0 > s1 * 2.0

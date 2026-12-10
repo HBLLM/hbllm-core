@@ -7,6 +7,7 @@ import math
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -199,6 +200,7 @@ class CorticalGroundingBridge:
         self.state.committed_fuzzy_assertions.clear()
         self.state.adapted_role_pairs.clear()
         self.state.promoted_concept_ids.clear()
+        self.state.last_entity_states.clear()
         self.relation_learner.reset()
         self.tracker.reset()
         self._committed_beliefs.clear()
@@ -285,7 +287,12 @@ class CorticalGroundingBridge:
                         continue
                     if c.spatial_trajectory:
                         last_p = c.spatial_trajectory[-1]
-                        dist = math.sqrt((pos[0] - last_p[0]) ** 2 + (pos[1] - last_p[1]) ** 2)
+                        dist = math.sqrt(
+                            sum(
+                                (float(a) - float(b)) ** 2
+                                for a, b in zip_longest(pos, last_p, fillvalue=0.0)
+                            )
+                        )
                         if dist < best_dist and dist <= self.tracker._spatial_distance_threshold:
                             best_dist = dist
                             prev_coords = last_p
@@ -320,12 +327,13 @@ class CorticalGroundingBridge:
             ):
                 prev_coords = cand_state.spatial_trajectory[-2]
             vel = (
-                (float(pos[0]) - float(prev_coords[0]), float(pos[1]) - float(prev_coords[1]))
+                tuple(float(a) - float(b) for a, b in zip_longest(pos, prev_coords, fillvalue=0.0))
                 if prev_coords is not None
-                else (0.0, 0.0)
+                else tuple(0.0 for _ in pos)
             )
-            moved = bool(prev_coords is not None and (vel[0] != 0.0 or vel[1] != 0.0))
+            moved = bool(prev_coords is not None and any(v != 0.0 for v in vel))
             entity_states[cand.id] = {
+                "ref": cand,
                 "position": pos,
                 "sample_pos": sample_pos or pos,
                 "bbox": bbox,
@@ -352,12 +360,8 @@ class CorticalGroundingBridge:
             self.tracker.prune_inactive(max_tracklets=256)
 
         scene_sig = tuple(
-            (
-                int(round(st["position"][0])),
-                int(round(st["position"][1])),
-                int(st["color"]),
-                int(st["size"]),
-            )
+            tuple(int(round(float(c))) for c in st["position"])
+            + (int(st["color"]), int(st["size"]))
             for _, st in sorted(entity_states.items())
         )
         if scene_sig == self.state.last_scene_sig and self.state.last_feature_vectors:
@@ -401,9 +405,11 @@ class CorticalGroundingBridge:
                 moved_pairs = set(cand_pairs)
 
             def _pair_dist_sq(pk: tuple[str, str]) -> float:
-                p0 = entity_states.get(pk[0], {}).get("position", (0.0, 0.0))
-                p1 = entity_states.get(pk[1], {}).get("position", (0.0, 0.0))
-                return (float(p0[0]) - float(p1[0])) ** 2 + (float(p0[1]) - float(p1[1])) ** 2
+                p0 = entity_states.get(pk[0], {}).get("position", ())
+                p1 = entity_states.get(pk[1], {}).get("position", ())
+                return sum(
+                    (float(a) - float(b)) ** 2 for a, b in zip_longest(p0, p1, fillvalue=0.0)
+                )
 
             max_pairs = 10 if step == 0 else 6
             if len(moved_pairs) > max_pairs:

@@ -44,6 +44,7 @@ from hbllm.hcir.planning.dynamics_synergies import (
     record_kb_outcomes,
     record_turn_based_outcome,
     resolve_tracker_ego_point,
+    score_world_and_external_priors,
     should_defer_revert_calibration,
     synthesize_entity_point_bindings,
     update_entity_probe_state,
@@ -1674,24 +1675,15 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         )
         if suppress_first:
             first_try_bonus = 0.0
-        region_bonus = 0.0
-        if pkey and isinstance(observation.metadata, Mapping):
-            b_attrs = observation.metadata.get("binding_attributes")
-            if isinstance(b_attrs, Mapping):
-                raw_attr = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
-                if isinstance(raw_attr, Mapping):
-                    c_grp = (
-                        str(raw_attr["control_group"])
-                        if raw_attr.get("control_group") is not None
-                        else None
-                    )
-                    raw_prior = float(raw_attr.get("affordance_prior", 0.0) or 0.0)
-                    grp_bonus, trusted_prior, suppress_first = (
-                        self._causal_affordance.score_control_group(action_id, c_grp, raw_prior)
-                    )
-                    if suppress_first:
-                        first_try_bonus = 0.0
-                    region_bonus += grp_bonus + 0.45 * trusted_prior
+        region_bonus, suppress_wm_first = score_world_and_external_priors(
+            metadata=observation.metadata if isinstance(observation.metadata, Mapping) else None,
+            action_id=action_id,
+            pkey=pkey,
+            global_attempts=global_attempts,
+            causal_affordance=self._causal_affordance,
+        )
+        if suppress_wm_first:
+            first_try_bonus = 0.0
         if not pkey:
             ctx_bonus, waive_inert = self._causal_affordance.context_precondition_adjustment(
                 action_id, observation.facts, global_attempts, global_mutations
