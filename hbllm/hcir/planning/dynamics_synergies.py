@@ -1388,3 +1388,180 @@ def extract_binding_attr_sig(
         if filtered:
             return state_sig_fn(filtered)
     return None
+
+
+def extract_belief_action_priors(
+    metadata: Mapping[str, Any] | None,
+    candidates: Sequence[tuple[str | int, Any, str]],
+) -> dict[tuple[str | int, str], float]:
+    """Derive bounded VOI action priors from ``world_model_context`` predictions & mediators."""
+    if not isinstance(metadata, Mapping) or not candidates:
+        return {}
+    wm = metadata.get("world_model_context")
+    if not isinstance(wm, Mapping):
+        return {}
+    ap_map = wm.get("action_predictions")
+    med_map = wm.get("verified_mediators")
+    ep_targets = wm.get("epistemic_targets")
+
+    priors: dict[tuple[str | int, str], float] = {}
+    for aid, prm, pk in candidates:
+        score = 0.0
+        if isinstance(ap_map, Mapping):
+            pred_key = f"{aid}:{pk}" if pk and f"{aid}:{pk}" in ap_map else str(aid)
+            pred = ap_map.get(pred_key)
+            if isinstance(pred, Mapping):
+                lethal_p = float(pred.get("lethal_prob", 0.0) or 0.0)
+                if lethal_p >= 0.55:
+                    priors[(aid, pk)] = -1.5
+                    continue
+                conf_p = float(pred.get("confidence", 0.5) or 0.5)
+                trav_p = float(pred.get("traversability", 0.5) or 0.5)
+                effects = pred.get("effects")
+                score += conf_p * (0.25 if effects else 0.05) + 0.15 * max(0.0, trav_p - 0.5)
+        if isinstance(med_map, Mapping):
+            med_info = med_map.get(str(aid))
+            if isinstance(med_info, Mapping) and med_info.get("identified"):
+                te = float(med_info.get("total_effect", 0.0) or 0.0)
+                if te > 0.05:
+                    score += 0.35 * min(1.0, te)
+        if prm is not None and isinstance(ep_targets, Sequence):
+            p_coord = _extract_param_coord_nd(prm)
+            if p_coord is not None:
+                for tgt in ep_targets:
+                    if not isinstance(tgt, Mapping):
+                        continue
+                    t_pos = tgt.get("position")
+                    if not isinstance(t_pos, (tuple, list)) or not t_pos:
+                        continue
+                    dist = math.sqrt(
+                        sum(
+                            (a - float(b)) ** 2
+                            for a, b in zip_longest(p_coord, t_pos, fillvalue=0.0)
+                        )
+                    )
+                    if dist <= 2.0:
+                        prio = float(tgt.get("priority", 0.5) or 0.5)
+                        score += 0.25 * prio * (1.0 - 0.25 * min(2.0, dist))
+                        break
+        if abs(score) > 1e-6:
+            priors[(aid, pk)] = max(-1.5, min(1.2, score))
+    return priors
+
+
+def extract_local_context_features(
+    facts: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None,
+) -> frozenset[int]:
+    """Extract dimension-agnostic adjacent feature IDs for reflex hazard generalization."""
+    feats: set[int] = {
+        int(v)
+        for k, v in facts.items()
+        if isinstance(k, str) and k.startswith("nbr_") and isinstance(v, int) and v > 0
+    }
+    pg = metadata.get("perceptual_graph") if isinstance(metadata, Mapping) else None
+    if not isinstance(pg, Mapping):
+        return frozenset(feats)
+    raw_ego = pg.get("ego")
+    entities = pg.get("entities")
+    if not isinstance(entities, Sequence):
+        return frozenset(feats)
+    if isinstance(raw_ego, (list, tuple)) and raw_ego:
+        ego_coord = tuple(int(v) for v in raw_ego)
+        dims = len(ego_coord)
+        for ent in entities:
+            if not isinstance(ent, Mapping):
+                continue
+            ef = ent.get("feat")
+            if not isinstance(ef, int) or ef <= 0:
+                continue
+            for coord in _extract_pg_entity_coords(ent):
+                if len(coord) == dims and all(
+                    abs(coord[d] - ego_coord[d]) <= 1 for d in range(dims)
+                ):
+                    feats.add(int(ef))
+                    break
+    return frozenset(feats)
+
+
+def find_stalled_state_transform_hop(
+    *,
+    start_sig: bytes,
+    candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
+    edges_map: Mapping[bytes, Mapping[tuple[str | int, str], Any]],
+    motion_vectors: Mapping[BindingKey, Any],
+    param_registry: Mapping[str, Mapping[str, Any] | None],
+    param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    is_blocked_fn: Callable[[bytes, str | int, Mapping[str, Any] | None], bool],
+    is_oscillating_fn: Callable[[bytes, str | int, Mapping[str, Any] | None], bool],
+    is_inert_fn: Callable[[str | int, dict[str, Any] | None], bool],
+    max_depth: int = 6,
+    max_expansions: int = 128,
+) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
+    """BFS over observed transitions for an unprobed non-positional transform when stalled."""
+    edges_here = edges_map.get(start_sig, {})
+    non_motion_cands: list[tuple[str | int, dict[str, Any] | None, str]] = []
+    for aid, prm in candidates:
+        pk = param_key_fn(prm)
+        if (aid, pk) in motion_vectors:
+            continue
+        if is_inert_fn(aid, prm):
+            continue
+        non_motion_cands.append((aid, prm, pk))
+
+    for aid, prm, pk in non_motion_cands:
+        if (
+            (aid, pk) not in edges_here
+            and not is_blocked_fn(start_sig, aid, prm)
+            and not is_oscillating_fn(start_sig, aid, prm)
+        ):
+            return [(aid, prm, "stalled_transform_probe")]
+
+    if not non_motion_cands and not edges_map:
+        return None
+
+    queue: deque[tuple[bytes, list[tuple[str | int, dict[str, Any] | None, str]]]] = deque(
+        [(start_sig, [])]
+    )
+    visited: set[bytes] = {start_sig}
+    expansions = 0
+
+    while queue and expansions < max_expansions:
+        cur_sig, path = queue.popleft()
+        expansions += 1
+        cur_edges = edges_map.get(cur_sig, {})
+        if cur_sig != start_sig and path:
+            for aid, prm, pk in non_motion_cands:
+                if (aid, pk) not in cur_edges and not is_blocked_fn(cur_sig, aid, prm):
+                    return [*path, (aid, prm, "stalled_transform_bfs")]
+        if len(path) >= max_depth:
+            continue
+        for (aid, pk), edge in sorted(cur_edges.items(), key=lambda item: str(item[0])):
+            if edge.next_sig == cur_sig or edge.next_sig in visited:
+                continue
+            raw_p = param_registry.get(pk) if pk else None
+            prm = dict(raw_p) if raw_p is not None else None
+            if is_blocked_fn(cur_sig, aid, prm):
+                continue
+            if not path and is_oscillating_fn(cur_sig, aid, prm):
+                continue
+            visited.add(edge.next_sig)
+            queue.append((edge.next_sig, [*path, (aid, prm, "stalled_transform_bfs")]))
+    return None
+
+
+def extract_mediator_action_boosts(
+    metadata: Mapping[str, Any] | None,
+    avail_ids: Sequence[str | int],
+) -> dict[str | int, float] | None:
+    """Return identified causal mediator effect boosts for available actions."""
+    wm = metadata.get("world_model_context") if isinstance(metadata, Mapping) else None
+    med_map = wm.get("verified_mediators") if isinstance(wm, Mapping) else None
+    if not isinstance(med_map, Mapping):
+        return None
+    boosts = {
+        aid: float(med_map[str(aid)].get("total_effect", 0.0) or 0.0)
+        for aid in avail_ids
+        if str(aid) in med_map and med_map[str(aid)].get("identified")
+    }
+    return boosts or None

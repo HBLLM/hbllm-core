@@ -14,8 +14,19 @@ from typing import Any
 _MAX_ENTITIES = 64
 _MAX_MATCH_DIST = 12
 _MAX_VISITED_SIGS = 1024
-_MAX_BFS_EXPANSIONS = 256
-_MAX_BFS_DEPTH = 6
+_MAX_BFS_EXPANSIONS = 1024
+_MAX_BFS_DEPTH = 10
+
+
+def _normalize_shape_2d(pg: Mapping[str, Any] | None) -> tuple[int, int]:
+    """Return bounded `(H, W)` shape safely supporting 1D `(L,)` and 2D+ perceptual graphs."""
+    raw = pg.get("shape") if isinstance(pg, Mapping) else None
+    if isinstance(raw, (tuple, list)):
+        if len(raw) >= 2:
+            return (max(1, int(raw[0])), max(1, int(raw[1])))
+        if len(raw) == 1:
+            return (max(1, int(raw[0])), 1)
+    return (10, 10)
 
 
 def _extract_entity_tuples(pg: Mapping[str, Any] | None) -> tuple[tuple[int, int, int], ...]:
@@ -29,10 +40,10 @@ def _extract_entity_tuples(pg: Mapping[str, Any] | None) -> tuple[tuple[int, int
         if not isinstance(ent, Mapping):
             continue
         pos = ent.get("pos")
-        if not isinstance(pos, (tuple, list)) or len(pos) < 2:
+        if not isinstance(pos, (tuple, list)) or not pos:
             continue
         feat = int(ent.get("feat", 0))
-        pts.append((feat, int(pos[0]), int(pos[1])))
+        pts.append((feat, int(pos[0]), int(pos[1]) if len(pos) >= 2 else 0))
     pts.sort()
     return tuple(pts)
 
@@ -44,11 +55,11 @@ def extract_goal_target_positions(
     if not target_features or not isinstance(pg, Mapping):
         return None
     out = [
-        (int(ent["pos"][0]), int(ent["pos"][1]))
+        (int(ent["pos"][0]), int(ent["pos"][1]) if len(ent["pos"]) >= 2 else 0)
         for ent in (pg.get("entities") or ())
         if isinstance(ent, Mapping)
         and isinstance(ent.get("pos"), (tuple, list))
-        and len(ent["pos"]) >= 2
+        and len(ent["pos"]) >= 1
         and isinstance(ent.get("feat"), int)
         and int(ent["feat"]) in target_features
     ]
@@ -72,6 +83,10 @@ class GlobalSetDynamicsModel:
         self._sample_counts: dict[str | int, int] = {}
         self.attempted_actions: set[str | int] = set()
         self._visited_set_sigs: dict[tuple[tuple[int, int, int], ...], None] = {}
+        # N-D generalization for 3D+ coordinates (0D/1D/2D use fast tuple+Rust ALU)
+        self._nd_feat_deltas: dict[str | int, dict[int, Counter[tuple[int, ...]]]] = {}
+        self._nd_moved_counts: dict[str | int, dict[int, int]] = {}
+        self._nd_static_counts: dict[str | int, dict[int, int]] = {}
         self._last_visited_count: int = 0
         self._stagnant_plan_calls: int = 0
         self._cycle_cooldown: int = 0
@@ -88,6 +103,9 @@ class GlobalSetDynamicsModel:
             self._inplace_attr_deltas.clear()
             self._feat_static_counts.clear()
             self._feat_moved_counts.clear()
+            self._nd_feat_deltas.clear()
+            self._nd_moved_counts.clear()
+            self._nd_static_counts.clear()
             self._accuracy.clear()
             self._sample_counts.clear()
             self.attempted_actions.clear()
@@ -213,6 +231,16 @@ class GlobalSetDynamicsModel:
         """Observe non-ego entity-set transition and update displacement histograms."""
         if prev_pg.get("ego") is not None or curr_pg.get("ego") is not None:
             return
+        raw_p = prev_pg.get("entities") or ()
+        raw_c = curr_pg.get("entities") or ()
+        if any(
+            isinstance(e, Mapping)
+            and isinstance(e.get("pos"), (tuple, list))
+            and len(e["pos"]) >= 3
+            for e in (*raw_p, *raw_c)
+        ):
+            self._observe_transition_nd(raw_p, action_id, raw_c)
+            return
         prev_pts = _extract_entity_tuples(prev_pg)
         curr_pts = _extract_entity_tuples(curr_pg)
         if not prev_pts or not curr_pts:
@@ -222,10 +250,11 @@ class GlobalSetDynamicsModel:
         self._visited_set_sigs[prev_pts] = None
         self._visited_set_sigs[curr_pts] = None
 
-        shape_raw = prev_pg.get("shape") or (10, 10)
-        shape = (int(shape_raw[0]), int(shape_raw[1]))
+        shape = _normalize_shape_2d(prev_pg)
         barriers = {
-            (int(pt[0]), int(pt[1])) for pt in (prev_pg.get("barriers") or ()) if len(pt) >= 2
+            (int(pt[0]), int(pt[1]) if len(pt) >= 2 else 0)
+            for pt in (prev_pg.get("barriers") or ())
+            if isinstance(pt, (tuple, list)) and len(pt) >= 1
         }
         if action_id in self._sample_counts and self._sample_counts[action_id] >= 1:
             pred = self.predict_next_entities(prev_pts, action_id, barriers, shape)
@@ -259,19 +288,105 @@ class GlobalSetDynamicsModel:
             mc[old_f] = mc.get(old_f, 0) + 1
         self._sample_counts[action_id] = self._sample_counts.get(action_id, 0) + 1
 
+    def _observe_transition_nd(
+        self,
+        raw_p: Sequence[Any],
+        action_id: str | int,
+        raw_c: Sequence[Any],
+    ) -> None:
+        """Record factored N-D entity displacements for 3D+ perceptual graphs."""
+        dims = max(
+            (
+                len(e["pos"])
+                for e in (*raw_p, *raw_c)
+                if isinstance(e, Mapping) and isinstance(e.get("pos"), (tuple, list))
+            ),
+            default=3,
+        )
+        p_pts = [
+            (int(e.get("feat", 0)), *(int(v) for v in e["pos"]))
+            for e in raw_p
+            if isinstance(e, Mapping)
+            and isinstance(e.get("pos"), (tuple, list))
+            and len(e["pos"]) == dims
+        ]
+        c_pts = [
+            (int(e.get("feat", 0)), *(int(v) for v in e["pos"]))
+            for e in raw_c
+            if isinstance(e, Mapping)
+            and isinstance(e.get("pos"), (tuple, list))
+            and len(e["pos"]) == dims
+        ]
+        if not p_pts or not c_pts:
+            return
+        self.attempted_actions.add(action_id)
+        used_c: set[int] = set()
+        nd_fd = self._nd_feat_deltas.setdefault(action_id, {})
+        mc = self._feat_moved_counts.setdefault(action_id, {})
+        sc = self._feat_static_counts.setdefault(action_id, {})
+        matched_any = False
+        c_set = {pt: idx for idx, pt in enumerate(c_pts)}
+        rem_p: list[tuple[int, ...]] = []
+        for pt in p_pts:
+            idx = c_set.get(pt)
+            if idx is not None and idx not in used_c:
+                used_c.add(idx)
+                sc[pt[0]] = sc.get(pt[0], 0) + 1
+            else:
+                rem_p.append(pt)
+        for pt in rem_p:
+            feat = pt[0]
+            best_i = -1
+            best_d = _MAX_MATCH_DIST + 1
+            for idx, cp in enumerate(c_pts):
+                if idx in used_c or cp[0] != feat:
+                    continue
+                d = sum(abs(cp[k] - pt[k]) for k in range(1, dims + 1))
+                if d < best_d:
+                    best_d = d
+                    best_i = idx
+            if best_i >= 0:
+                used_c.add(best_i)
+                delta = tuple(c_pts[best_i][k] - pt[k] for k in range(1, dims + 1))
+                nd_fd.setdefault(feat, Counter())[delta] += 1
+                mc[feat] = mc.get(feat, 0) + 1
+                matched_any = True
+        if matched_any:
+            self._sample_counts[action_id] = self._sample_counts.get(action_id, 0) + 1
+
     def plan_non_ego_action(
         self,
         *,
         pg: Mapping[str, Any],
         avail_ids: Sequence[str | int],
         is_blocked_fn: Callable[[str | int], bool],
-        goal_target_positions: Sequence[tuple[int, int]] | None = None,
+        goal_target_positions: Sequence[tuple[int, ...]] | None = None,
         recent_actions: Sequence[str | int] | None = None,
+        action_boosts: Mapping[str | int, float] | None = None,
         use_native: bool = True,
     ) -> list[tuple[str | int, None, str]] | None:
         """Bounded BFS/A* over factored non-ego set physics toward targets or unvisited states."""
         if pg.get("ego") is not None:
             return None
+        # Check whether entities inhabit N >= 3 spatial dimensions
+        raw_ents = pg.get("entities")
+        if (
+            isinstance(raw_ents, Sequence)
+            and raw_ents
+            and any(
+                isinstance(e, Mapping)
+                and isinstance(e.get("pos"), (tuple, list))
+                and len(e["pos"]) >= 3
+                for e in raw_ents
+            )
+        ):
+            return self._plan_non_ego_nd(
+                pg=pg,
+                avail_ids=avail_ids,
+                is_blocked_fn=is_blocked_fn,
+                goal_target_positions=goal_target_positions,
+                action_boosts=action_boosts,
+            )
         start_pts = _extract_entity_tuples(pg)
         if not start_pts:
             return None
@@ -304,6 +419,10 @@ class GlobalSetDynamicsModel:
                     active_feats.add(feat)
         if len(modeled_acts) < 2:
             return None
+        if action_boosts:
+            modeled_acts.sort(
+                key=lambda a: (-float(action_boosts.get(a, 0.0)), str(a)),
+            )
 
         def _proj(pts: tuple[tuple[int, int, int], ...]) -> tuple[tuple[int, int, int], ...]:
             if not active_feats:
@@ -314,12 +433,11 @@ class GlobalSetDynamicsModel:
         visited_proj_dict = dict.fromkeys(_proj(vs) for vs in self._visited_set_sigs)
         visited_proj = visited_proj_dict
 
-        shape_raw = pg.get("shape") or (10, 10)
-        shape = (int(shape_raw[0]), int(shape_raw[1]))
+        shape = _normalize_shape_2d(pg)
         barriers = {
-            (int(pt[0]), int(pt[1]))
+            (int(pt[0]), int(pt[1]) if len(pt) >= 2 else 0)
             for pt in (pg.get("barriers") or ())
-            if isinstance(pt, (tuple, list)) and len(pt) >= 2
+            if isinstance(pt, (tuple, list)) and len(pt) >= 1
         }
 
         streak_blocked: set[str | int] = set()
@@ -459,4 +577,121 @@ class GlobalSetDynamicsModel:
             return [(aid, None, "global_set_dynamics") for aid in best_reducing[2]]
         if best_novel:
             return [(aid, None, "global_set_dynamics") for aid in best_novel]
+        return None
+
+    def _plan_non_ego_nd(
+        self,
+        *,
+        pg: Mapping[str, Any],
+        avail_ids: Sequence[str | int],
+        is_blocked_fn: Callable[[str | int], bool],
+        goal_target_positions: Sequence[tuple[int, ...]] | None = None,
+        action_boosts: Mapping[str | int, float] | None = None,
+    ) -> list[tuple[str | int, None, str]] | None:
+        """Factored non-ego N-D BFS fallback for 3D+ perceptual graphs."""
+        raw = pg.get("entities")
+        if not isinstance(raw, Sequence) or not raw or len(raw) > _MAX_ENTITIES:
+            return None
+        dims = max(
+            (
+                len(e["pos"])
+                for e in raw
+                if isinstance(e, Mapping) and isinstance(e.get("pos"), (tuple, list))
+            ),
+            default=3,
+        )
+        start_nd = tuple(
+            sorted(
+                (int(e.get("feat", 0)), *(int(v) for v in e["pos"]))
+                for e in raw
+                if isinstance(e, Mapping)
+                and isinstance(e.get("pos"), (tuple, list))
+                and len(e["pos"]) == dims
+            )
+        )
+        if not start_nd:
+            return None
+        modeled_acts = [aid for aid in avail_ids if self._sample_counts.get(aid, 0) >= 1]
+        if len(modeled_acts) < 2:
+            return None
+        if action_boosts:
+            modeled_acts.sort(key=lambda a: (-float(action_boosts.get(a, 0.0)), str(a)))
+        raw_shp = pg.get("shape")
+        bounds = (
+            tuple(max(1, int(raw_shp[d])) for d in range(dims))
+            if isinstance(raw_shp, (tuple, list)) and len(raw_shp) >= dims
+            else tuple(10 for _ in range(dims))
+        )
+
+        def _pred_nd(
+            pts: tuple[tuple[int, ...], ...], aid: str | int
+        ) -> tuple[tuple[int, ...], ...] | None:
+            changed = False
+            out: list[tuple[int, ...]] = []
+            fd = self._nd_feat_deltas.get(aid, {}) or self._feat_deltas.get(aid, {})
+            gd = self._global_deltas.get(aid)
+            g_delta = gd.most_common(1)[0][0] if gd else None
+            for pt in pts:
+                feat = pt[0]
+                if not self._is_feat_active_for(aid, feat):
+                    out.append(pt)
+                    continue
+                cnts = fd.get(feat)
+                delta = cnts.most_common(1)[0][0] if cnts else g_delta
+                if delta is None or all(v == 0 for v in delta):
+                    out.append(pt)
+                    continue
+                new_coords = [
+                    max(0, min(bounds[d] - 1, pt[d + 1] + (int(delta[d]) if d < len(delta) else 0)))
+                    for d in range(dims)
+                ]
+                if tuple(new_coords) != pt[1:]:
+                    changed = True
+                out.append((feat, *new_coords))
+            if not changed:
+                return None
+            out.sort()
+            return tuple(out)
+
+        def _min_d_nd(pts: tuple[tuple[int, ...], ...]) -> float:
+            if not goal_target_positions:
+                return float("inf")
+            return float(
+                min(
+                    sum(abs(pt[d + 1] - int(gp[d])) for d in range(min(dims, len(gp))))
+                    for pt in pts
+                    for gp in goal_target_positions
+                )
+            )
+
+        base_d = _min_d_nd(start_nd)
+        queue_nd: deque[tuple[tuple[tuple[int, ...], ...], list[str | int]]] = deque(
+            [(start_nd, [])]
+        )
+        seen_nd: set[tuple[tuple[int, ...], ...]] = {start_nd}
+        expansions = 0
+        best_red: tuple[float, int, list[str | int]] | None = None
+        while queue_nd and expansions < _MAX_BFS_EXPANSIONS:
+            cur_pts, path = queue_nd.popleft()
+            expansions += 1
+            if cur_pts != start_nd and path and goal_target_positions:
+                dc = _min_d_nd(cur_pts)
+                if dc <= 1e-6:
+                    return [(a, None, "global_set_dynamics") for a in path]
+                if dc < base_d - 1e-6 and (
+                    best_red is None or (dc, len(path)) < (best_red[0], best_red[1])
+                ):
+                    best_red = (dc, len(path), path)
+            if len(path) >= _MAX_BFS_DEPTH:
+                continue
+            for aid in modeled_acts:
+                if not path and is_blocked_fn(aid):
+                    continue
+                nxt = _pred_nd(cur_pts, aid)
+                if nxt is None or nxt in seen_nd:
+                    continue
+                seen_nd.add(nxt)
+                queue_nd.append((nxt, [*path, aid]))
+        if best_red is not None:
+            return [(a, None, "global_set_dynamics") for a in best_red[2]]
         return None

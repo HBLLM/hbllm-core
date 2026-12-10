@@ -248,3 +248,49 @@ async def test_track5_sparse_wta_associative_index_and_vm_call() -> None:
     res = await interp.execute(call_stream)
     assert res.success is True
     assert (id(ws), ws.current_version) in interp._skill_assoc_index
+
+
+def test_spiking_reflex_arc_context_lifted_hazard_generalization() -> None:
+    """Context-conditioned No-Go weights transfer across unseen states and clear when safe."""
+    from hbllm.hcir.snn.reflex import SpikingReflexArc
+
+    arc = SpikingReflexArc()
+    hazard_ctx = frozenset({9})
+    # Two repeated failures adjacent to feature 9 lift hazard onto context_features
+    arc.observe_outcome(
+        b"room_a",
+        "step_north",
+        context_features=hazard_ctx,
+        is_failure=True,
+    )
+    arc.observe_outcome(
+        b"room_b",
+        "step_north",
+        context_features=hazard_ctx,
+        is_failure=True,
+    )
+    # In unseen room_c with superset adjacent features {3, 9}, step_north is lifted-vetoed
+    decision = arc.evaluate(
+        b"room_c",
+        ["step_north", "step_east"],
+        context_features=frozenset({3, 9}),
+    )
+    assert "step_north" in decision.vetoed_actions
+    assert "step_east" not in decision.vetoed_actions
+    assert "lifted_nogo:step_north" in (decision.firing_potentials or {})
+
+    # Safe state-changing transitions decay and clear lifted hazard cleanly
+    for _ in range(2):
+        arc.observe_outcome(
+            b"room_c",
+            "step_north",
+            context_features=hazard_ctx,
+            is_failure=False,
+            is_surprising=False,
+        )
+    decision_after = arc.evaluate(
+        b"room_d",
+        ["step_north", "step_east"],
+        context_features=hazard_ctx,
+    )
+    assert "step_north" not in decision_after.vetoed_actions

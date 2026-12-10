@@ -1797,3 +1797,253 @@ def test_nd_affordance_map_epistemic_curiosity_mediation_and_kernel_sync() -> No
         EpisodeBoundary(kind=EpisodeBoundaryKind.CONTEXT_RESET, retain_dynamics=False)
     )
     assert len(sys.engine._causal_obs_window) == 0
+
+
+def test_six_pillar_planning_upgrades_and_nd_generalization() -> None:
+    """Verify deep Rust descent, VOI BeliefTree, lifted noop suppression, stalled subgoals, & N-D."""
+    from hbllm.hcir.graph import BeliefNode
+    from hbllm.hcir.planning.abstract_transform_planner import AbstractTransformPlanner
+    from hbllm.hcir.planning.belief_tree import BeliefTreePlanner
+    from hbllm.hcir.planning.dynamics_synergies import (
+        extract_belief_action_priors,
+        extract_local_context_features,
+        find_stalled_state_transform_hop,
+    )
+    from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
+    from hbllm.hcir.planning.plan_composer import (
+        CompositionalPlanEngine,
+        extract_planning_predicates,
+    )
+    from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
+    from hbllm.hcir.planning.universal_types import (
+        ActionSchema,
+        GoalSpec,
+        SymbolicObservation,
+        TransitionEdge,
+        canonical_param_key,
+    )
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    # 1. Rust goal_descent_bfs finds 9-hop plateau recovery path (beyond old Python 5-hop cap)
+    atp = AbstractTransformPlanner()
+    sigs = [f"s{i}".encode() for i in range(10)]
+    edges: dict[bytes, dict[tuple[str | int, str], TransitionEdge]] = {}
+    for i in range(9):
+        edges[sigs[i]] = {
+            ("adv", ""): TransitionEdge(
+                next_sig=sigs[i + 1], changed_count=1, is_failure=False, is_success=False
+            )
+        }
+        atp.record_transition(
+            prev_sig=sigs[i],
+            action_id="adv",
+            param_key="",
+            curr_sig=sigs[i + 1],
+            prev_gdist=9.0,
+            curr_gdist=0.0 if i == 8 else 9.0,
+        )
+    rust_hops = atp.plan_goal_descent(
+        start_sig=sigs[0],
+        curr_gdist=9.0,
+        transition_graph=edges,
+        state_visit_counts={},
+        param_registry={},
+        is_blocked_fn=lambda _s, _a, _p: False,
+        is_oscillating_fn=lambda _s, _a, _p: False,
+        use_native=True,
+    )
+    py_hops = atp.plan_goal_descent(
+        start_sig=sigs[0],
+        curr_gdist=9.0,
+        transition_graph=edges,
+        state_visit_counts={},
+        param_registry={},
+        is_blocked_fn=lambda _s, _a, _p: False,
+        is_oscillating_fn=lambda _s, _a, _p: False,
+        use_native=False,
+    )
+    assert rust_hops is not None and len(rust_hops) == 9
+    assert py_hops is not None and len(py_hops) == 9
+
+    # 2. BeliefTree VOI priors favor verified mediators & avoid lethal world predictions
+    priors = extract_belief_action_priors(
+        {
+            "world_model_context": {
+                "action_predictions": {
+                    "risky": {"lethal_prob": 0.9, "confidence": 0.9, "effects": []},
+                    "safe_probe": {"lethal_prob": 0.0, "confidence": 0.8, "effects": ["toggle"]},
+                },
+                "verified_mediators": {"safe_probe": {"identified": True, "total_effect": 0.85}},
+            }
+        },
+        [("risky", None, ""), ("safe_probe", None, "")],
+    )
+    assert priors[("risky", "")] < 0.0 and priors[("safe_probe", "")] > 0.3
+    bt = BeliefTreePlanner()
+    bt_pick = bt.plan(
+        state_sig=b"root",
+        candidates=[("risky", None, ""), ("safe_probe", None, "")],
+        action_priors=priors,
+        num_simulations=48,
+    )
+    assert bt_pick is not None and bt_pick[0] == "safe_probe"
+
+    # 3. Lifted context features (N-D) & lifted noop suppression
+    ctx_3d = extract_local_context_features(
+        {"nbr_n": 2},
+        {
+            "perceptual_graph": {
+                "ego": (5, 5, 5),
+                "entities": [
+                    {"feat": 7, "pos": (5, 6, 4)},
+                    {"feat": 11, "pos": (9, 9, 9)},
+                ],
+            }
+        },
+    )
+    assert ctx_3d == frozenset({2, 7})
+
+    planner = UniversalSymbolicPlanner()
+    inert_meta = {
+        "binding_attributes": {
+            f"click:{canonical_param_key({'i': 0})}": {"shape": 4},
+            f"click:{canonical_param_key({'i': 1})}": {"shape": 4},
+            f"click:{canonical_param_key({'i': 2})}": {"shape": 9},
+        }
+    }
+    cands_p0: tuple[tuple[str | int, dict[str, Any] | None], ...] = (
+        ("click", {"i": 0}),
+        ("click", {"i": 1}),
+        ("click", {"i": 2}),
+    )
+    obs_p0 = SymbolicObservation(
+        facts={"x": 0},
+        available_actions=(ActionSchema(action_id="click"),),
+        candidate_bindings=cands_p0,
+        metadata=inert_meta,
+    )
+    for i in range(2):
+        planner.record_transition(
+            prev_facts={"x": 0},
+            action_id="click",
+            params={"i": i},
+            curr_facts={"x": 0},
+            prev_metadata=inert_meta,
+            curr_metadata=inert_meta,
+        )
+    s_inert = planner._score_candidate_exploration(obs_p0, "click", {"i": 1})
+    s_fresh = planner._score_candidate_exploration(obs_p0, "click", {"i": 2})
+    assert s_fresh > s_inert + 0.8
+
+    # 4. Stalled subgoal synthesis & find_stalled_state_transform_hop
+    preds = extract_planning_predicates(
+        has_perceptual_graph=True,
+        has_ego=True,
+        has_explicit_goals=True,
+        has_induced_goal=False,
+        has_goal_distance=True,
+        has_state_vars=False,
+        has_target_vars=False,
+        has_rules=False,
+        has_consolidated_skills=False,
+        has_actuator_bounds=False,
+        has_causal_precondition=True,
+        has_non_ego_active=False,
+        has_stalled_precondition=True,
+    )
+    composer = CompositionalPlanEngine()
+    chain = composer.backward_chain_plan(preds)
+    assert any(p in chain for p in ("perceptual_topology", "causal_precondition_act"))
+    assert "goal_descent_search" in chain
+
+    st_hop = find_stalled_state_transform_hop(
+        start_sig=b"a",
+        candidates=[("move", None), ("interact", None)],
+        edges_map={
+            b"a": {
+                ("move", ""): TransitionEdge(
+                    next_sig=b"b", changed_count=1, is_failure=False, is_success=False
+                ),
+                ("interact", ""): TransitionEdge(
+                    next_sig=b"a", changed_count=0, is_failure=False, is_success=False
+                ),
+            },
+            b"b": {},
+        },
+        motion_vectors={("move", ""): (0, 1)},
+        param_registry={},
+        param_key_fn=lambda _p: "",
+        is_blocked_fn=lambda _s, _a, _p: False,
+        is_oscillating_fn=lambda _s, _a, _p: False,
+        is_inert_fn=lambda _a, _p: False,
+    )
+    assert st_hop is not None and st_hop[-1][0] == "interact"
+
+    # 5. GlobalSetDynamicsModel supports 1D and 3D non-ego entities
+    gdm_1d = GlobalSetDynamicsModel()
+    gdm_1d.observe_transition(
+        {"shape": (12,), "entities": [{"feat": 2, "pos": (3,)}]},
+        "slide_r",
+        {"shape": (12,), "entities": [{"feat": 2, "pos": (4,)}]},
+    )
+    gdm_1d.observe_transition(
+        {"shape": (12,), "entities": [{"feat": 2, "pos": (4,)}]},
+        "slide_l",
+        {"shape": (12,), "entities": [{"feat": 2, "pos": (3,)}]},
+    )
+    plan_1d = gdm_1d.plan_non_ego_action(
+        pg={"shape": (12,), "entities": [{"feat": 2, "pos": (4,)}]},
+        avail_ids=["slide_r", "slide_l"],
+        is_blocked_fn=lambda _a: False,
+        goal_target_positions=[(7, 0)],
+    )
+    assert plan_1d is not None and all(s[0] == "slide_r" for s in plan_1d)
+
+    gdm_3d = GlobalSetDynamicsModel()
+    gdm_3d.observe_transition(
+        {"shape": (8, 8, 8), "entities": [{"feat": 5, "pos": (1, 1, 1)}]},
+        "step_z",
+        {"shape": (8, 8, 8), "entities": [{"feat": 5, "pos": (1, 1, 2)}]},
+    )
+    gdm_3d.observe_transition(
+        {"shape": (8, 8, 8), "entities": [{"feat": 5, "pos": (1, 1, 2)}]},
+        "step_x",
+        {"shape": (8, 8, 8), "entities": [{"feat": 5, "pos": (2, 1, 2)}]},
+    )
+    plan_3d = gdm_3d.plan_non_ego_action(
+        pg={"shape": (8, 8, 8), "entities": [{"feat": 5, "pos": (1, 1, 2)}]},
+        avail_ids=["step_z", "step_x"],
+        is_blocked_fn=lambda _a: False,
+        goal_target_positions=[(1, 1, 5)],
+    )
+    assert plan_3d is not None and all(s[0] == "step_z" for s in plan_3d)
+
+    # 6. Mid-episode hydrate_from_workspace propagates committed BeliefNodes to planner
+    sys = build_cognitive_system(
+        CognitiveSystemConfig(world_id="refresh_world", enable_logging=False)
+    )
+    ws = sys.services.workspace
+    assert ws is not None
+    bn = BeliefNode(
+        id="belief_warning_hazard",
+        belief_type="warning",
+        claim="avoid hazardous action act_x",
+        properties={"action_id": "act_x", "bias": -0.9},
+    )
+    ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE, node_id=bn.id, node_data=bn.model_dump()
+            )
+        ],
+        author="test",
+    )
+    sys.engine.planner.hydrate_from_workspace(ws)
+    assert "belief_warning_hazard" in sys.engine.planner.memory_beliefs
+    obs_g = SymbolicObservation(
+        facts={},
+        available_actions=(ActionSchema(action_id="act_x"),),
+        goals=(GoalSpec(goal_id="g", target_facts={"done": True}),),
+    )
+    assert sys.engine.planner._score_memory_prior(obs_g, "act_x", None) < -0.2

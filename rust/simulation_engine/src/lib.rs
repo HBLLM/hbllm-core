@@ -22,7 +22,8 @@ use crate::entity_set_search::{rust_search_entity_set_dynamics, EntityActionMode
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
     run_betti_invariants as rust_betti_invariants, run_frontier_bfs as rust_frontier_bfs,
-    run_geodesic_reach as rust_geodesic_reach, run_multi_step_rules as rust_multi_step_rules,
+    run_geodesic_reach as rust_geodesic_reach, run_goal_descent_bfs as rust_goal_descent_bfs,
+    run_multi_step_rules as rust_multi_step_rules,
     run_stochastic_shortest_path as rust_stochastic_shortest_path,
     run_weighted_cut_set as rust_weighted_cut_set, run_weighted_min_cut as rust_weighted_min_cut,
     BettiInvariantsOutput, FactVal, GoalInput, PrecondVal, RuleInput, TransitionGraphEngine,
@@ -621,6 +622,39 @@ fn search_frontier_bfs(
     }))
 }
 
+/// Deep shortest-path BFS over compacted transition graphs to recover lower goal distance with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_goal_descent_bfs(
+    py: Python<'_>,
+    adj: Vec<Vec<(usize, i32, bool)>>,
+    goal_dists: Vec<f64>,
+    visit_counts: Vec<usize>,
+    start_node: usize,
+    curr_gdist: f64,
+    best_goal_node: usize,
+    has_regression: bool,
+    max_depth: usize,
+    max_expansions: usize,
+    max_visit_count: usize,
+) -> PyResult<Option<Vec<i32>>> {
+    py.allow_threads(move || {
+        rust_goal_descent_bfs(
+            &adj,
+            &goal_dists,
+            &visit_counts,
+            start_node,
+            curr_gdist,
+            best_goal_node,
+            has_regression,
+            max_depth,
+            max_expansions,
+            max_visit_count,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 /// Weighted grid geodesic Dijkstra with obstacle/corner penalties and GIL released.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -931,6 +965,7 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(evaluate_parallel_rollouts, m)?)?;
     m.add_function(wrap_pyfunction!(search_turn_based_grid, m)?)?;
     m.add_function(wrap_pyfunction!(search_frontier_bfs, m)?)?;
+    m.add_function(wrap_pyfunction!(search_goal_descent_bfs, m)?)?;
     m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
     m.add_function(wrap_pyfunction!(search_multi_step_rules, m)?)?;
     m.add_function(wrap_pyfunction!(solve_stochastic_shortest_path, m)?)?;

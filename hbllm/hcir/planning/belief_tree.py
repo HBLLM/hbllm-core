@@ -171,6 +171,7 @@ class BeliefTreePlanner:
         max_depth: int = 8,
         gamma: float = 0.92,
         uct_c: float = 1.4,
+        action_priors: Mapping[tuple[str | int, str], float] | None = None,
     ) -> tuple[str | int, dict[str, Any] | None, float] | None:
         """Run UCB1 belief-tree rollouts and return `(action_id, params, confidence)`."""
         if not candidates:
@@ -190,11 +191,17 @@ class BeliefTreePlanner:
                 node = _TreeStats()
                 tree[sig] = node
 
-            # Pick untried action at this tree node first, else UCB1
+            # Pick untried action at this tree node first (biased by VOI priors if supplied), else UCB1
             untried = [k for k in cand_keys if node.action_visits.get(k, 0) == 0]
             if untried:
-                pick_idx = min(len(untried) - 1, int(self._rng.random() * len(untried)))
-                chosen_k = untried[pick_idx]
+                if action_priors:
+                    chosen_k = max(
+                        untried,
+                        key=lambda k: (float(action_priors.get(k, 0.0)), self._rng.random()),
+                    )
+                else:
+                    pick_idx = min(len(untried) - 1, int(self._rng.random() * len(untried)))
+                    chosen_k = untried[pick_idx]
             else:
                 log_n = math.log(max(1, node.visits))
                 best_score = -float("inf")
@@ -202,7 +209,10 @@ class BeliefTreePlanner:
                 for k in cand_keys:
                     nv = node.action_visits.get(k, 0)
                     q = node.action_values.get(k, 0.0)
-                    ucb = q + uct_c * math.sqrt(log_n / max(1, nv))
+                    prior_term = (
+                        float(action_priors.get(k, 0.0)) if action_priors is not None else 0.0
+                    ) / float(1 + nv)
+                    ucb = q + prior_term + uct_c * math.sqrt(log_n / max(1, nv))
                     if ucb > best_score:
                         best_score = ucb
                         chosen_k = k
@@ -210,9 +220,18 @@ class BeliefTreePlanner:
             aid, pk = chosen_k
             sample = self.model.sample_outcome(sig, aid, pk, self._rng)
             if sample is None:
-                # Leaf prior evaluation from aggregate action statistics
-                ret = self.model.prior_value(aid, pk) + (
-                    0.35 if sig == state_sig and node.action_visits.get(chosen_k, 0) == 0 else 0.0
+                # Leaf prior evaluation from aggregate action statistics + world-model VOI priors
+                ap_val = (
+                    float(action_priors.get((aid, pk), 0.0)) if action_priors is not None else 0.0
+                )
+                ret = (
+                    self.model.prior_value(aid, pk)
+                    + ap_val
+                    + (
+                        0.35
+                        if sig == state_sig and node.action_visits.get(chosen_k, 0) == 0
+                        else 0.0
+                    )
                 )
             else:
                 imm = sample.mean_value

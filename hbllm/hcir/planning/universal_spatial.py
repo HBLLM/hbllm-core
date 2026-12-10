@@ -16,6 +16,11 @@ from hbllm.hcir.planning.control_synergies import (
     should_use_general_mpc,
     verify_or_evade_trajectory,
 )
+from hbllm.hcir.planning.dynamics_synergies import (
+    extract_belief_action_priors,
+    find_stalled_state_transform_hop,
+)
+from hbllm.hcir.planning.plan_composer import is_proven_inert_candidate
 from hbllm.hcir.planning.spacetime_alu import plan_spacetime_reach
 from hbllm.hcir.planning.spatiotemporal import extract_continuous_pose
 from hbllm.hcir.planning.stabilization_ilqr import prefers_ilqr_stabilization
@@ -1379,11 +1384,12 @@ class UniversalSpatialPlanMixin:
         avail_ids: Sequence[str | int],
         avail_set: set[str | int],
         *,
+        allow_voi_lookahead: bool = False,
         workspace: Any | None = None,
         services: Any | None = None,
         execute_in_vm: bool = True,
     ) -> PlannedExecution | None:
-        """Run stochastic POMCP / MCTS belief-tree search only when belief particles or branching exist."""
+        """Run POMCP / MCTS belief-tree lookahead for stochastic branching or VOI ambiguity."""
         raw_parts = (
             observation.metadata.get("belief_particles")
             if isinstance(observation.metadata, Mapping)
@@ -1393,11 +1399,25 @@ class UniversalSpatialPlanMixin:
         local_branching = any(
             k[0] == state_sig and len(b) >= 2 for k, b in self._belief_tree.model.outcomes.items()
         )
-        if not (
-            self._belief_tree.model.is_stochastic
-            and (bool(particles) or local_branching)
-            and not self._actuator_bounds
-        ):
+        wm = (
+            observation.metadata.get("world_model_context")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        has_wm_context = isinstance(wm, Mapping) and bool(
+            wm.get("action_predictions")
+            or wm.get("verified_mediators")
+            or wm.get("epistemic_targets")
+        )
+        is_stochastic_mode = self._belief_tree.model.is_stochastic and (
+            bool(particles) or local_branching
+        )
+        is_voi_mode = (
+            allow_voi_lookahead
+            and self._plan_composer.no_progress_streak >= 6
+            and (has_wm_context or bool(self._belief_tree.model.outcomes))
+        )
+        if not ((is_stochastic_mode or is_voi_mode) and not self._actuator_bounds):
             return None
         mcts_cands = filter_stochastic_mcts_candidates(
             state_sig=state_sig,
@@ -1431,11 +1451,24 @@ class UniversalSpatialPlanMixin:
                 4 if (g_list and has_param_mcts) else (12 if g_list else 8)
             ):
                 return None
+        meta_map = observation.metadata if isinstance(observation.metadata, Mapping) else None
+        action_priors = extract_belief_action_priors(meta_map, mcts_cands)
+        for aid, prm, pk in mcts_cands:
+            attr_sig = self._extract_binding_attr_sig(aid, prm, meta_map)
+            if is_proven_inert_candidate(
+                aid, meta_map, attr_sig, self._lifted_class_stats, self._causal_affordance, pk
+            ):
+                action_priors[(aid, pk)] = -1.5
+            elif attr_sig is not None:
+                lstats = self._lifted_class_stats.get((aid, attr_sig))
+                if lstats is not None and lstats[1] > 0:
+                    action_priors[(aid, pk)] = min(1.2, action_priors.get((aid, pk), 0.0) + 0.45)
         mcts_res = self._belief_tree.plan(
             state_sig=state_sig,
             candidates=mcts_cands,
             belief_particles=particles,
             goal_evaluator=g_eval,
+            action_priors=action_priors or None,
         )
         if mcts_res is None:
             return None
@@ -1452,4 +1485,38 @@ class UniversalSpatialPlanMixin:
             workspace=workspace,
             services=services,
             execute_in_vm=execute_in_vm,
+        )
+
+    def _find_stalled_transform_hops(
+        self: UniversalSymbolicPlanner,
+        *,
+        state_sig: bytes,
+        candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
+        metadata: Mapping[str, Any] | None,
+        is_blocked_fn: Any,
+        is_oscillating_fn: Any,
+    ) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
+        if self._plan_composer.no_progress_streak < 3:
+            return None
+
+        def _is_inert(a: str | int, p: dict[str, Any] | None) -> bool:
+            return is_proven_inert_candidate(
+                a,
+                metadata,
+                self._extract_binding_attr_sig(a, p, metadata),
+                self._lifted_class_stats,
+                self._causal_affordance,
+                canonical_param_key(p),
+            )
+
+        return find_stalled_state_transform_hop(
+            start_sig=state_sig,
+            candidates=candidates,
+            edges_map=self.transition_graph,
+            motion_vectors=self._motion_vectors,
+            param_registry=self._param_registry,
+            param_key_fn=canonical_param_key,
+            is_blocked_fn=is_blocked_fn,
+            is_oscillating_fn=is_oscillating_fn,
+            is_inert_fn=_is_inert,
         )

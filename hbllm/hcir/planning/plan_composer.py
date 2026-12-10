@@ -184,6 +184,7 @@ def extract_planning_predicates(
     has_low_resource: bool = False,
     has_state_transform_dependency: bool = False,
     has_separated_target: bool = False,
+    has_stalled_precondition: bool = False,
 ) -> dict[str, bool]:
     """Compute O(1) symbolic context predicates governing micro-plan applicability."""
     return {
@@ -202,6 +203,7 @@ def extract_planning_predicates(
         "has_low_resource": has_low_resource,
         "has_state_transform_dependency": has_state_transform_dependency,
         "has_separated_target": has_separated_target,
+        "has_stalled_precondition": has_stalled_precondition,
     }
 
 
@@ -417,6 +419,7 @@ class CompositionalPlanEngine:
         self._active_composite_id: str | None = None
         self._active_stage_idx: int = 0
         self._active_stage_stalls: int = 0
+        self.no_progress_streak: int = 0
         self._completed_traces: list[tuple[str, dict[str, bool], tuple[str, ...]]] = []
         self._pending_streams: list[InstructionStream] = []
 
@@ -629,6 +632,11 @@ class CompositionalPlanEngine:
             req_effects.append("state_transformed")
         if predicates.get("has_separated_target", False):
             req_effects.append("unlocked_region")
+        if predicates.get("has_stalled_precondition", False):
+            if "state_transformed" not in req_effects:
+                req_effects.append("state_transformed")
+            if "unlocked_region" not in req_effects:
+                req_effects.append("unlocked_region")
         if not req_effects:
             return ()
 
@@ -843,6 +851,7 @@ class CompositionalPlanEngine:
         was_noop: bool,
     ) -> None:
         """Update empirical context-scoped Beta posteriors and capture winning chains."""
+        self.no_progress_streak = 0 if (progressed or is_success) else self.no_progress_streak + 1
         prim = self._last_selected_primitive
         if prim is None:
             return
@@ -1052,6 +1061,7 @@ class CompositionalPlanEngine:
         self._active_composite_id = None
         self._active_stage_idx = 0
         self._active_stage_stalls = 0
+        self.no_progress_streak = 0
         if not retain_knowledge:
             self.composite_skills.clear()
             self.subgoal_skills.clear()

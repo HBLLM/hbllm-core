@@ -41,6 +41,8 @@ from hbllm.hcir.planning.dynamics_synergies import (
     compute_non_ego_signature,
     discover_coupled_entity_features,
     extract_binding_attr_sig,
+    extract_local_context_features,
+    extract_mediator_action_boosts,
     invalidate_unlocked_obstacles,
     record_kb_outcomes,
     record_turn_based_outcome,
@@ -978,11 +980,13 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         if is_success:
             self._plan_composer.consolidate_composite_plans(workspace=workspace)
         goal_sig = "|".join(sorted(g.goal_id for g in goals)) if goals else ""
+        ctx_feats = extract_local_context_features(prev_facts, prev_metadata)
         self.reflex_arc.observe_outcome(
             p_sig,
             action_id,
             params=params,
             goal_sig=goal_sig,
+            context_features=ctx_feats,
             is_success=is_success,
             is_failure=is_failure,
             is_surprising=(c_sig == p_sig and not is_success),
@@ -1628,6 +1632,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             delta_stats=dstats,
             episode_trajectory=self.episode_trajectory,
         )
+        lifted_inert_penalty = 0.0
+        if lstats is not None and lstats[0] >= 2 and lstats[1] == 0:
+            first_try_bonus = 0.0
+            lifted_inert_penalty = 1.25
         if suppress_first:
             first_try_bonus = 0.0
         region_bonus, suppress_wm_first = score_world_and_external_priors(
@@ -1678,6 +1686,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             + lifted_bonus
             + region_bonus
             - inert_penalty
+            - lifted_inert_penalty
             - aid_inert_penalty
             - recency_penalty
             - spatial_loop_penalty
@@ -1918,7 +1927,11 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             )
             best_aid_st = aid_stats.get(best_aid, (0, 0))
             best_aid_inert = best_aid_st[0] >= 6 and best_aid_st[1] == 0
-            if multi_action and best_prm is not None and (recent_noop_param or best_aid_inert):
+            if (
+                multi_action
+                and best_prm is not None
+                and (recent_noop_param or best_aid_inert or not active_untried)
+            ):
                 stalled_param_aid = best_aid
                 fallback_untried = cand_exec
             else:
@@ -2126,6 +2139,10 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             state_sig,
             avail_ids,
             goal_sig=goal_sig,
+            context_features=extract_local_context_features(
+                observation.facts,
+                observation.metadata if isinstance(observation.metadata, Mapping) else None,
+            ),
             neuromodulation=neuromod,
         )
         if (
@@ -2256,6 +2273,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 is_blocked_fn=lambda aid: _blk(state_sig, aid, None),
                 goal_target_positions=goal_positions,
                 recent_actions=[t[1] for t in self.episode_trajectory[-6:]],
+                action_boosts=extract_mediator_action_boosts(meta, avail_ids),
             )
             return _hops_exec(hops, "global_set_dynamics", "global_set_dynamics", 0.76)
 
@@ -2304,7 +2322,18 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 is_blocked_fn=_blk,
                 is_oscillating_fn=_osc,
             )
-            return _hops_exec(hops, eff_goals[0].goal_id, hops[0][2], 0.78) if hops else None
+            if hops:
+                return _hops_exec(hops, eff_goals[0].goal_id, hops[0][2], 0.78)
+            st_hops = self._find_stalled_transform_hops(
+                state_sig=state_sig,
+                candidates=_get_candidates(),
+                metadata=meta,
+                is_blocked_fn=_blk,
+                is_oscillating_fn=lambda sg, a, p: _osc(sg, a, p),
+            )
+            return (
+                _hops_exec(st_hops, eff_goals[0].goal_id, st_hops[0][2], 0.68) if st_hops else None
+            )
 
         def _run_safe_fallback() -> PlannedExecution | None:
             safe_hop = rank_safe_fallback(
@@ -2385,6 +2414,14 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 self._causal_affordance.get_dependency_target_features(observation.facts)
             ),
             has_separated_target=bool(self._separated_features),
+            has_stalled_precondition=(
+                self._plan_composer.no_progress_streak >= 6
+                or (
+                    eff_gdist is not None
+                    and 0.0 < float(eff_gdist) <= 2.5
+                    and self._plan_composer.no_progress_streak >= 3
+                )
+            ),
         )
 
         def _vm(fn: Any, *args: Any) -> PlannedExecution | None:
@@ -2393,8 +2430,17 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             )
             return res
 
-        def _mcts() -> PlannedExecution | None:
-            return _vm(self._plan_belief_mcts_step, observation, state_sig, avail_ids, avail_set)
+        def _mcts(*, allow_voi: bool = False) -> PlannedExecution | None:
+            return self._plan_belief_mcts_step(
+                observation,
+                state_sig,
+                avail_ids,
+                avail_set,
+                allow_voi_lookahead=allow_voi,
+                workspace=workspace,
+                services=services,
+                execute_in_vm=execute_in_vm,
+            )
 
         handlers: dict[str, Callable[[], PlannedExecution | None]] = {
             "belief_mcts_goal": _mcts,
@@ -2412,7 +2458,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             "non_ego_global_dynamics": _run_non_ego_dynamics,
             "counterfactual_var_align": _run_cf_var_align,
             "goal_descent_search": _run_goal_descent,
-            "belief_mcts_explore": lambda: None if observation.goals else _mcts(),
+            "belief_mcts_explore": lambda: _mcts(allow_voi=True),
             "frontier_discovery": lambda: self._plan_frontier_discovery(
                 observation, _get_candidates(), neuromod_explore=explore_factor
             ),

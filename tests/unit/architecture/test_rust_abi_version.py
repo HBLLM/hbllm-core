@@ -137,6 +137,7 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "evaluate_parallel_rollouts",
         "evaluate_support_stability",
         "search_frontier_bfs",
+        "search_goal_descent_bfs",
         "search_geodesic_reach",
         "analyze_weighted_cut_set",
         "compute_weighted_min_cut",
@@ -185,6 +186,22 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         512,
     )
     assert es_res == [1, 0]
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_goal_descent_bfs([], [], [], 0, 5.0, 99, False, 10, 1024, 4)
+    gd_res = hbllm_simulation_engine.search_goal_descent_bfs(
+        [[(1, 0, True)], [(2, 1, True)], []],
+        [4.0, 4.0, 1.0],
+        [0, 0, 0],
+        0,
+        4.0,
+        2,
+        False,
+        10,
+        1024,
+        4,
+    )
+    assert gd_res == [0, 1]
 
     with pytest.raises(ValueError):
         hbllm_simulation_engine.compute_betti_invariants(0, 0, [])

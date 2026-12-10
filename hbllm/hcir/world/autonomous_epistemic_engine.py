@@ -840,6 +840,7 @@ class AutonomousEpistemicEngine:
                         r_trace.proposed_transaction.operations,
                         author="reasoning_runtime",
                     )
+                    self.planner.hydrate_from_workspace(ws_for_vm)
             except Exception as exc:
                 logger.debug("reasoning_runtime stall consultation error: %s", exc)
         plan_exec = self.planner.plan(

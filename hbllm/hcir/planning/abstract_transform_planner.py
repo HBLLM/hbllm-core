@@ -16,7 +16,8 @@ from typing import Any
 from hbllm.hcir.planning.relational_operators import RelationalOperatorInducer
 
 _MAX_TRACKED_STATES = 2048
-_MAX_RECOVERY_DEPTH = 5
+_MAX_RECOVERY_DEPTH = 10
+_MAX_RECOVERY_EXPANSIONS = 1024
 _MAX_MODEL_VARS = 64
 _MAX_MODELED_ACTIONS = 64
 _MAX_SEARCH_CACHE = 256
@@ -120,6 +121,7 @@ class AbstractTransformPlanner:
         param_registry: Mapping[str, dict[str, Any] | None],
         is_blocked_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
         is_oscillating_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
+        use_native: bool = True,
     ) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
         """Find a strict goal-reducing path or shortest recovery path to ``best_goal_sig``."""
         if curr_gdist >= float("inf"):
@@ -148,13 +150,76 @@ class AbstractTransformPlanner:
             _, _, _, best_aid, best_prm = direct_cands[0]
             return [(best_aid, best_prm, "abstract_goal_descent")]
 
-        # B. Multi-hop BFS (<= 5 steps) across transition_graph toward best_goal_sig or any strictly closer state
+        # B. Multi-hop BFS (up to depth 10 / 1024 expansions, Rust-accelerated) toward best_goal_sig or lower gdist
         has_regression = (
             self.best_goal_sig is not None
             and self.best_goal_sig != start_sig
             and curr_gdist > self.best_goal_dist + 1e-6
             and state_visit_counts.get(self.best_goal_sig, 0) < 4
         )
+        rule_lbl = "abstract_recovery_hop" if has_regression else "abstract_transform_hop"
+
+        if (
+            use_native
+            and _sim_rs is not None
+            and hasattr(_sim_rs, "search_goal_descent_bfs")
+            and len(transition_graph) <= _MAX_TRACKED_STATES
+        ):
+            sig_to_id: dict[bytes, int] = {start_sig: 0}
+            for s_sig, out_edges in transition_graph.items():
+                if s_sig not in sig_to_id:
+                    sig_to_id[s_sig] = len(sig_to_id)
+                for edge in out_edges.values():
+                    if edge.next_sig not in sig_to_id:
+                        sig_to_id[edge.next_sig] = len(sig_to_id)
+            num_nodes = len(sig_to_id)
+            adj: list[list[tuple[int, int, bool]]] = [[] for _ in range(num_nodes)]
+            goal_dists = [float("inf")] * num_nodes
+            visit_counts_vec = [0] * num_nodes
+            edge_lookup: list[tuple[str | int, dict[str, Any] | None]] = []
+
+            for s_sig, u_id in sig_to_id.items():
+                gd = self.goal_dist_by_sig.get(s_sig)
+                if gd is not None:
+                    goal_dists[u_id] = float(gd)
+                visit_counts_vec[u_id] = int(state_visit_counts.get(s_sig, 0))
+                for (aid, pkey), edge in transition_graph.get(s_sig, {}).items():
+                    if edge.is_failure or edge.changed_count == 0:
+                        continue
+                    v_id = sig_to_id.get(edge.next_sig)
+                    if v_id is None or v_id == u_id:
+                        continue
+                    prm = param_registry.get(pkey)
+                    if is_blocked_fn(s_sig, aid, prm):
+                        continue
+                    first_ok = True
+                    if s_sig == start_sig and is_oscillating_fn(s_sig, aid, prm):
+                        first_ok = False
+                    eid = len(edge_lookup)
+                    edge_lookup.append((aid, prm))
+                    adj[u_id].append((v_id, eid, first_ok))
+
+            best_node = (
+                sig_to_id[self.best_goal_sig]
+                if self.best_goal_sig is not None and self.best_goal_sig in sig_to_id
+                else num_nodes
+            )
+            edge_path = _sim_rs.search_goal_descent_bfs(
+                adj,
+                goal_dists,
+                visit_counts_vec,
+                0,
+                float(curr_gdist),
+                best_node,
+                bool(has_regression),
+                _MAX_RECOVERY_DEPTH,
+                _MAX_RECOVERY_EXPANSIONS,
+                4,
+            )
+            if edge_path:
+                return [(edge_lookup[eid][0], edge_lookup[eid][1], rule_lbl) for eid in edge_path]
+            return None
+
         queue: deque[tuple[bytes, list[tuple[str | int, dict[str, Any] | None, str]]]] = deque(
             [(start_sig, [])]
         )
@@ -164,7 +229,7 @@ class AbstractTransformPlanner:
             tuple[float, int, list[tuple[str | int, dict[str, Any] | None, str]]] | None
         ) = None
 
-        while queue and pops < 128:
+        while queue and pops < _MAX_RECOVERY_EXPANSIONS:
             cur_s, path = queue.popleft()
             pops += 1
             if cur_s != start_sig:
@@ -459,8 +524,8 @@ class AbstractTransformPlanner:
             ]
             ops_indexed.append(op_entries)
 
-        depth_lim = 8 if len(ops) <= 12 else 6
-        exp_lim = 1000 if len(ops) <= 12 else 500
+        depth_lim = 12 if len(ops) <= 12 else 9
+        exp_lim = 2500 if len(ops) <= 12 else 1000
         cache_key = (
             start_vals,
             goal_vals,
