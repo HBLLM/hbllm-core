@@ -35,6 +35,7 @@ class RelationalOperatorInducer:
     def __init__(self) -> None:
         self._sample_counts: dict[tuple[str | int, str], int] = {}
         self._stencil_counts: dict[tuple[str | int, str], dict[tuple[int, ...], int]] = {}
+        self._applicable_counts: dict[tuple[str | int, str], dict[tuple[int, ...], int]] = {}
         self._value_cycle: dict[
             tuple[str | int, str], dict[tuple[int, ...], dict[int, Counter[int]]]
         ] = {}
@@ -45,6 +46,7 @@ class RelationalOperatorInducer:
         if not retain_knowledge or not is_same_context:
             self._sample_counts.clear()
             self._stencil_counts.clear()
+            self._applicable_counts.clear()
             self._value_cycle.clear()
             self._global_value_map.clear()
 
@@ -83,12 +85,14 @@ class RelationalOperatorInducer:
             old_k = next(iter(self._sample_counts))
             self._sample_counts.pop(old_k, None)
             self._stencil_counts.pop(old_k, None)
+            self._applicable_counts.pop(old_k, None)
             self._value_cycle.pop(old_k, None)
             self._global_value_map.pop(old_k, None)
 
         dims = len(anchor_idx)
         updated = False
         sc = self._stencil_counts.setdefault(grp_key, {})
+        ac = self._applicable_counts.setdefault(grp_key, {})
         vc = self._value_cycle.setdefault(grp_key, {})
         gvm = self._global_value_map.setdefault(grp_key, {})
 
@@ -106,6 +110,14 @@ class RelationalOperatorInducer:
 
         if updated:
             self._sample_counts[grp_key] = self._sample_counts.get(grp_key, 0) + 1
+            for k in prev_vars:
+                if k not in curr_vars:
+                    continue
+                k_idx = parse_var_index(k)
+                if k_idx is None or len(k_idx) != dims:
+                    continue
+                off = tuple(c - a for c, a in zip(k_idx, anchor_idx, strict=True))
+                ac[off] = ac.get(off, 0) + 1
         return updated
 
     def predict_operator_for_anchor(
@@ -137,13 +149,15 @@ class RelationalOperatorInducer:
             if idx is not None and len(idx) == dims:
                 index_to_key[idx] = k
 
+        ac = self._applicable_counts.get(grp_key, {})
         vc = self._value_cycle.get(grp_key, {})
         gvm = self._global_value_map.get(grp_key, {})
         g_flat: dict[int, int] = {ov: cnts.most_common(1)[0][0] for ov, cnts in gvm.items() if cnts}
 
         synthesized: dict[str, dict[int, int]] = {}
         for off, cnt in sc.items():
-            if len(off) != dims or (float(cnt) / float(samples)) < 0.65:
+            denom = max(cnt, ac.get(off, samples))
+            if len(off) != dims or (float(cnt) / float(max(1, denom))) < 0.65:
                 continue
             target_idx = tuple(a + o for a, o in zip(anchor_idx, off, strict=True))
             target_key = index_to_key.get(target_idx)

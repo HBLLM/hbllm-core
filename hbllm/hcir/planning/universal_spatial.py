@@ -312,6 +312,24 @@ class UniversalSpatialPlanMixin:
             and not self._is_memory_blocked(observation.facts, aid)
             and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
         ]
+        if len(move_acts) >= 2:
+            known_nm_aids = {aid for aid, _ in non_motion}
+            param_only_aids = {
+                aid for aid, prm in observation.candidate_bindings if prm is not None
+            } | set(self._actuator_bounds.keys())
+            for aid in sorted(avail_set, key=str):
+                if (
+                    aid in known_nm_aids
+                    or aid in param_only_aids
+                    or (aid, "") in self._motion_vectors
+                    or (aid, "") in self._metric_vectors
+                    or (aid, "") in self._se2_model.effects
+                    or self._is_memory_blocked(observation.facts, aid)
+                    or self.is_prefix_failed(observation.resolved_signature(), aid, None)
+                ):
+                    continue
+                if (aid, "") not in self._motion_vectors:
+                    non_motion.append((aid, None))
         step_stride = compute_motion_stride(move_acts)
         sep_count = int(observation.facts.get("sep_count", 0) or 0)
 
@@ -512,28 +530,72 @@ class UniversalSpatialPlanMixin:
                     fatal_cells.update(extract_entity_footprint(ent))
 
         frontiers = list(pg.get("frontiers") or ()) or self._affordance_map.frontier_cells((mr, mc))
+        has_param_opts = any(prm is not None for _, prm in observation.candidate_bindings)
+        td_raw = observation.facts.get("template_diff")
+        has_unmet_td = isinstance(td_raw, (int, float)) and td_raw > 0
+        if (
+            move_acts
+            and all(v[0] == 0 for _, _, v in move_acts)
+            and not (sep_count > 0 and has_param_opts and has_unmet_td)
+        ):
+            recent_cols = {
+                t[6].get("ego_c")
+                for t in self.episode_trajectory[-16:]
+                if len(t) > 6 and isinstance(t[6], Mapping) and t[6].get("ego_r") == mr
+            }
+            row_f: list[tuple[int, int]] = []
+            seen_f = {tuple(pt) for pt in frontiers}
+            cand_cols = [int(ent["pos"][1]) for ent in entities]
+            if not has_unmet_td:
+                cand_cols.extend([0, W - 1])
+            for col in cand_cols:
+                pt = (mr, col)
+                if (
+                    pt != (mr, mc)
+                    and 0 <= pt[1] < W
+                    and pt[1] not in recent_cols
+                    and pt not in obstacles
+                    and pt not in fatal_cells
+                    and pt not in seen_f
+                ):
+                    seen_f.add(pt)
+                    row_f.append(pt)
+            if row_f:
+                frontiers = [*frontiers, *row_f]
         if not candidates and not frontiers:
             return None
 
         start_sig = observation.resolved_signature()
+        walkable_entity_cells: set[tuple[int, int]] = set()
         all_entity_cells: set[tuple[int, int]] = set()
         moving_entity_cells: set[tuple[int, int]] = set()
         multi_entity_cells: set[tuple[int, int]] = set()
         cell_risk_map: dict[tuple[int, int], float] = {}
         for e in entities:
             footprint = extract_entity_footprint(e)
-            all_entity_cells.update(footprint)
+            epos_e = (int(e["pos"][0]), int(e["pos"][1]))
             ef_e = int(e.get("feat", -1))
+            is_walked = (
+                self._affordance_map.repeatable_entity_visits.get((epos_e, ef_e), 0) >= 1
+                and (epos_e, ef_e) not in self._step_blocked_targets
+                and ef_e not in self._fatal_features
+                and ef_e not in hard_fatal
+            )
+            if is_walked:
+                walkable_entity_cells.update(footprint)
+            all_entity_cells.update(footprint)
             if ef_e in moving_features:
                 moving_entity_cells.update(footprint)
-            if ef_e not in self._terminal_success_features and (
-                int(e.get("count", 0)) >= 2 or int(e.get("size", 1)) >= 2
+            if (
+                not is_walked
+                and ef_e not in self._terminal_success_features
+                and (int(e.get("count", 0)) >= 2 or int(e.get("size", 1)) >= 2)
             ):
                 multi_entity_cells.update(footprint)
                 for pt in footprint:
                     cell_risk_map[pt] = max(cell_risk_map.get(pt, 0.0), 1000.0)
             risk_val = self.feature_expected_risk(ef_e)
-            if risk_val > 0.0:
+            if risk_val > 0.0 and not is_walked:
                 for pt in footprint:
                     cell_risk_map[pt] = max(cell_risk_map.get(pt, 0.0), risk_val)
 
@@ -635,7 +697,7 @@ class UniversalSpatialPlanMixin:
                 is_axial_adjacent((mr, mc), pt, step_stride) for pt in target_cells
             ):
                 continue
-            other_entities = all_entity_cells - target_cells
+            other_entities = all_entity_cells - target_cells - walkable_entity_cells
 
             reach_hops: list[tuple[str | int, dict[str, Any] | None, str]] | None = None
             used_spacetime = False
@@ -808,10 +870,11 @@ class UniversalSpatialPlanMixin:
                         start_sig, found[0], reaches_top_goal=is_goal_feat
                     )
                 ) or (
-                    used_spacetime
+                    (used_spacetime or has_param_opts)
                     and not is_goal_feat
-                    and len(self.episode_trajectory) >= 6
-                    and len({t[0] for t in self.episode_trajectory[-6:]}) <= 3
+                    and len(self.episode_trajectory) >= 8
+                    and len({t[0] for t in self.episode_trajectory[-8:]})
+                    <= (3 if used_spacetime else 4)
                 )
                 if is_looping_pursuit:
                     continue
@@ -1192,6 +1255,15 @@ class UniversalSpatialPlanMixin:
             execute_in_vm=execute_in_vm,
         )
         if pursuit_exec is not None:
+            if has_point_bindings:
+                if self._best_goal_dist < self._pursuit_last_best_dist - 1e-6:
+                    self._pursuit_last_best_dist = self._best_goal_dist
+                    self._pursuit_stagnation = 0
+                else:
+                    self._pursuit_stagnation += 1
+                    if self._pursuit_stagnation >= 10:
+                        self._pursuit_stagnation = 0
+                        return None
             return pursuit_exec
 
         # Allow untried point-bindings (e.g., parameterized actuation) if entity pursuit exhausted
@@ -1349,6 +1421,16 @@ class UniversalSpatialPlanMixin:
             return None
         g_list = list(observation.goals) or list(self.goals.values())
         g_eval = g_list[0].evaluate_distance if g_list else None
+        has_param_mcts = any(prm is not None for _, prm in observation.candidate_bindings)
+        if self._best_goal_dist < self._mcts_ref_best_dist - 1e-6:
+            self._mcts_ref_best_dist = self._best_goal_dist
+            self._mcts_calls_no_gain = 0
+        else:
+            self._mcts_calls_no_gain += 1
+            if self._mcts_calls_no_gain >= (
+                4 if (g_list and has_param_mcts) else (12 if g_list else 8)
+            ):
+                return None
         mcts_res = self._belief_tree.plan(
             state_sig=state_sig,
             candidates=mcts_cands,

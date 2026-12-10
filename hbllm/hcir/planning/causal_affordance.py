@@ -82,6 +82,7 @@ class CausalAffordanceModel:
         self._actions_with_noops: set[str | int] = set()
         self.precondition_features: dict[str | int, set[int]] = {}
         self.active_precondition_contexts: dict[str | int, set[tuple[tuple[str, Any], ...]]] = {}
+        self._precond_fire_counts: dict[tuple[str | int, tuple[tuple[str, Any], ...]], int] = {}
         # Induced terminal predicate counts across episodes: (key, target_val) -> freq
         self._win_predicate_counts: dict[tuple[str, int | bool], int] = {}
         self._induced_target_facts: dict[str, int | bool] = {}
@@ -101,6 +102,7 @@ class CausalAffordanceModel:
         self._group_stats.clear()
         self._initial_mode_sig = None
         self._mode_transformed_this_ep = False
+        self._precond_fire_counts.clear()
         if not retain_knowledge or not is_same_context:
             self._drift_sign.clear()
             self.exogenous_keys.clear()
@@ -345,9 +347,18 @@ class CausalAffordanceModel:
         for aid in sorted(self.active_precondition_contexts, key=str):
             if aid not in avail_set or (aid, "") in tried_edges:
                 continue
+            if self._precond_fire_counts.get((aid, ctx), 0) >= 2:
+                continue
             if ctx in self.active_precondition_contexts[aid]:
                 return aid
         return None
+
+    def mark_precondition_fired(self, action_id: str | int, curr_facts: Mapping[str, Any]) -> None:
+        """Bound repeated firing of a context-conditioned trigger in identical local context."""
+        ctx = self.extract_local_context(curr_facts)
+        if ctx is not None:
+            key = (action_id, ctx)
+            self._precond_fire_counts[key] = self._precond_fire_counts.get(key, 0) + 1
 
     def get_precondition_target_features(self, avail_set: set[str | int]) -> set[int]:
         """Return union of neighbor features known to enable available conditioned actions."""

@@ -11,6 +11,7 @@ Follows the two-tier control model used across `hbllm.hcir.planning`:
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
@@ -72,41 +73,71 @@ def calibrate_grid_displacement(
     if motion_histograms is not None:
         hist = motion_histograms.setdefault(b_key, {})
         hist[vec] = hist.get(vec, 0) + 1
-        weighted_cands: list[tuple[int, int, float, str, Vector2I, BindingKey]] = []
-        unparam_keys: list[BindingKey] = []
-        for k, k_hist in motion_histograms.items():
-            if k[1] != "" or not k_hist:
-                continue
-            unparam_keys.append(k)
+        unparam_keys: list[BindingKey] = [
+            k for k, k_hist in motion_histograms.items() if k[1] == "" and k_hist
+        ]
+        # Track minimal unit/axial displacement observed across unparameterized actions
+        axial_strides = [
+            abs(kv[0]) + abs(kv[1])
+            for k in unparam_keys
+            for kv in motion_histograms[k]
+            if (kv[0] == 0) != (kv[1] == 0)
+        ]
+        min_axial = min(axial_strides) if axial_strides else 1
+        weighted_cands: list[tuple[int, int, float, int, str, Vector2I, BindingKey]] = []
+        for k in unparam_keys:
+            k_hist = motion_histograms[k]
             k_total = max(1, sum(k_hist.values()))
             for kv, kcnt in k_hist.items():
-                stride = abs(kv[0]) + abs(kv[1])
                 if kcnt <= 0:
                     continue
-                is_compact = 0 if stride <= 4 else (1 if stride <= 6 else 2)
+                is_axial = (kv[0] == 0) != (kv[1] == 0)
+                stride = abs(kv[0]) + abs(kv[1])
+                if not is_axial and kcnt < 2:
+                    # Do not lock onto single-shot diagonal jumps/teleports
+                    continue
+                if is_axial and stride <= max(2, min_axial):
+                    tier = 0
+                elif is_axial:
+                    if stride > min_axial and kcnt < 2 and axial_strides:
+                        # Defer larger non-unit jumps until repeatedly confirmed
+                        continue
+                    tier = 1
+                else:
+                    tier = 2
                 weighted_cands.append(
-                    (is_compact, -int(kcnt), -float(kcnt) / float(k_total), str(k), kv, k)
+                    (
+                        tier,
+                        -int(kcnt),
+                        -float(kcnt) / float(k_total),
+                        stride,
+                        str(k),
+                        kv,
+                        k,
+                    )
                 )
-        # Assign unparameterized motion vectors via compact stride & descending support without collisions first
-        weighted_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        # Assign non-colliding axial vectors by reliability and compact stride first
+        weighted_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5]))
         claimed_keys: set[BindingKey] = set()
         claimed_vecs: set[Vector2I] = set()
-        for _, _, _, _, cand_vec, cand_key in weighted_cands:
+        for _, _, _, _, _, cand_vec, cand_key in weighted_cands:
             if cand_key in claimed_keys or cand_vec in claimed_vecs:
                 continue
             motion_vectors[cand_key] = cand_vec
             claimed_keys.add(cand_key)
             claimed_vecs.add(cand_vec)
         for cand_key in unparam_keys:
-            if cand_key not in claimed_keys:
-                k_hist = motion_histograms[cand_key]
-                compact = {
-                    kv: cnt
-                    for kv, cnt in k_hist.items()
-                    if abs(kv[0]) + abs(kv[1]) <= 6 or cnt >= 2
-                }
-                src_hist = compact or k_hist
-                motion_vectors[cand_key] = max(src_hist.items(), key=lambda kv: kv[1])[0]
+            if cand_key in claimed_keys:
+                continue
+            k_hist = motion_histograms[cand_key]
+            best_kv, best_cnt = max(k_hist.items(), key=lambda kv: kv[1])
+            is_best_axial = (best_kv[0] == 0) != (best_kv[1] == 0)
+            if best_kv not in claimed_vecs and (is_best_axial or best_cnt >= 2 or len(k_hist) == 1):
+                motion_vectors[cand_key] = best_kv
+            elif is_best_axial and best_cnt >= 3 and best_cnt >= max(1, sum(k_hist.values())) * 0.8:
+                motion_vectors[cand_key] = best_kv
+            else:
+                motion_vectors.pop(cand_key, None)
     else:
         motion_vectors[b_key] = vec
     non_motion_actions.discard(b_key)
@@ -178,16 +209,16 @@ def classify_unparameterized_non_motion(
         or action_id in actuator_bounds
     ):
         return
-    adjacent_wall = any(prev_facts.get(f"nbr_{d}") == -1 for d in ("u", "d", "l", "r"))
-    if adjacent_wall:
+    adjacent_obstacle = any(prev_facts.get(f"nbr_{d}", 0) != 0 for d in ("u", "d", "l", "r"))
+    if adjacent_obstacle:
         return
+    trials = zero_motion_trials.get(b_key, 0) + 1
+    zero_motion_trials[b_key] = trials
     if changed_count > 0:
-        non_motion_actions.add(b_key)
-    else:
-        trials = zero_motion_trials.get(b_key, 0) + 1
-        zero_motion_trials[b_key] = trials
-        if trials >= 1:
+        if trials >= 2:
             non_motion_actions.add(b_key)
+    elif trials >= 3:
+        non_motion_actions.add(b_key)
 
 
 def discover_coupled_entity_features(
@@ -316,8 +347,14 @@ def update_entity_probe_state(
                 p_ec + motion_vec[1],
             ) in ent_cells:
                 probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
-        elif (non_motion_actions is None or b_key in non_motion_actions) and any(
-            abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells
+        elif (
+            not is_motion_act
+            and (
+                non_motion_actions is None
+                or b_key in non_motion_actions
+                or (not moved_grid and non_ego_mutated)
+            )
+            and any(abs(cr - p_er) + abs(cc - p_ec) <= 1 for cr, cc in ent_cells)
         ):
             probed_entity_actions.setdefault((epos, ef), set()).add(b_key)
             if ef >= 0:
@@ -522,3 +559,509 @@ def invalidate_unlocked_obstacles(
                 probed_entity_actions.pop(k, None)
         on_unlock_fn()
     return c_sep if isinstance(c_sep, int) else last_sep_count
+
+
+class MilestonePrefixTracker:
+    """Compress partial progress trajectories into reusable replay prefixes across failures."""
+
+    def __init__(self, *, max_replays_per_digest: int = 2) -> None:
+        self.baseline_score: tuple[float, float] | None = None
+        self.best_score: tuple[float, float] | None = None
+        self.best_steps: list[tuple[str | int, str]] = []
+        self.best_digest: bytes = b""
+        self.replay_counts: dict[bytes, int] = {}
+        self.retired_digests: set[bytes] = set()
+        self.max_replays_per_digest = int(max_replays_per_digest)
+
+    def clear(self) -> None:
+        self.baseline_score = None
+        self.best_score = None
+        self.best_steps.clear()
+        self.best_digest = b""
+        self.replay_counts.clear()
+        self.retired_digests.clear()
+
+    def retire_current(self) -> None:
+        if self.best_digest:
+            self.retired_digests.add(self.best_digest)
+
+    @staticmethod
+    def _score_facts(facts: Mapping[str, Any], g_dist: float) -> tuple[float, float]:
+        td_raw = facts.get("template_diff")
+        err_metric = (
+            float(td_raw)
+            if isinstance(td_raw, (int, float))
+            else (float(g_dist) if g_dist < 1e9 else 9999.0)
+        )
+        sep_raw = facts.get("sep_count")
+        sep_val = float(sep_raw) if isinstance(sep_raw, (int, float)) else 0.0
+        return (-err_metric, -sep_val)
+
+    def observe_progress(
+        self,
+        *,
+        prev_facts: Mapping[str, Any],
+        curr_facts: Mapping[str, Any],
+        g_dist: float,
+        is_failure: bool,
+        is_success: bool,
+        episode_trajectory: Sequence[tuple[Any, ...]],
+        motion_vectors: Mapping[BindingKey, Vector2I],
+    ) -> None:
+        if is_success:
+            self.clear()
+            return
+        if is_failure:
+            return
+        if self.baseline_score is None:
+            self.baseline_score = self._score_facts(curr_facts, g_dist)
+            return
+        score = self._score_facts(curr_facts, g_dist)
+        if score <= self.baseline_score:
+            return
+        if self.best_score is not None and score <= self.best_score:
+            return
+
+        compressed: list[tuple[str | int, str]] = []
+        compressed_snaps: list[Mapping[str, Any]] = []
+        for t in episode_trajectory:
+            changed = int(t[4]) if len(t) > 4 else 0
+            if changed <= 0:
+                continue
+            step_key = (t[1], str(t[2]))
+            snap = t[6] if (len(t) > 6 and isinstance(t[6], Mapping)) else {}
+            if compressed:
+                v_prev = motion_vectors.get(compressed[-1])
+                v_cur = motion_vectors.get(step_key)
+                p_snap = compressed_snaps[-1]
+                if (
+                    v_prev is not None
+                    and v_cur is not None
+                    and v_prev[0] + v_cur[0] == 0
+                    and v_prev[1] + v_cur[1] == 0
+                    and snap.get("sep_count") == p_snap.get("sep_count")
+                    and snap.get("template_diff") == p_snap.get("template_diff")
+                ):
+                    compressed.pop()
+                    compressed_snaps.pop()
+                    continue
+            compressed.append(step_key)
+            compressed_snaps.append(snap)
+        if not compressed or len(compressed) > 20:
+            return
+        digest = "|".join(f"{aid}:{pk}" for aid, pk in compressed).encode("utf-8")
+        self.best_score = score
+        self.best_steps = compressed
+        self.best_digest = digest
+
+    def pop_replay_actions(
+        self, param_registry: Mapping[str, dict[str, Any] | None]
+    ) -> list[tuple[str | int, dict[str, Any] | None]]:
+        if (
+            not self.best_steps
+            or self.best_digest in self.retired_digests
+            or self.replay_counts.get(self.best_digest, 0) >= self.max_replays_per_digest
+        ):
+            return []
+        self.replay_counts[self.best_digest] = self.replay_counts.get(self.best_digest, 0) + 1
+        out: list[tuple[str | int, dict[str, Any] | None]] = []
+        for aid, pk in self.best_steps:
+            prm = param_registry.get(pk) if pk else None
+            if pk and prm is None:
+                return []
+            out.append((aid, dict(prm) if prm is not None else None))
+        return out
+
+
+class ParamDiversityAndUndoTracker:
+    """Track spatially stratified parameter probes, mode-shift resets, and empirical undo actions."""
+
+    def __init__(self) -> None:
+        self.inert_vecs: dict[str | int, deque[dict[str, float]]] = {}
+        self.tried_vecs: dict[str | int, deque[dict[str, float]]] = {}
+        self.last_sv_schema: tuple[str, ...] = ()
+        self.unlocked_triggers: set[BindingKey] = set()
+        self.undo_sources: dict[BindingKey, set[BindingKey]] = {}
+        self.revert_counts: dict[BindingKey, int] = {}
+        self.cf_ref_best_dist: float = float("inf")
+        self.cf_calls_no_gain: int = 0
+        self.cf_cooldown: int = 0
+        self.subgoal_best_dist: float = float("inf")
+        self.subgoal_sig_hits: dict[tuple[str, bytes], int] = {}
+        self.subgoal_id_hits: dict[str, int] = {}
+        self.sym_ref_best_dist: float = float("inf")
+        self.sym_calls_no_gain: int = 0
+        self.sym_cooldown: int = 0
+
+    def clear(self, *, full: bool = True) -> None:
+        self.inert_vecs.clear()
+        self.tried_vecs.clear()
+        self.last_sv_schema = ()
+        self.unlocked_triggers.clear()
+        self.cf_ref_best_dist = float("inf")
+        self.cf_calls_no_gain = 0
+        self.cf_cooldown = 0
+        self.subgoal_best_dist = float("inf")
+        self.subgoal_sig_hits.clear()
+        self.subgoal_id_hits.clear()
+        self.sym_ref_best_dist = float("inf")
+        self.sym_calls_no_gain = 0
+        self.sym_cooldown = 0
+        if full:
+            self.undo_sources.clear()
+            self.revert_counts.clear()
+
+    def allow_sym_call(self, best_dist: float) -> bool:
+        if best_dist < self.sym_ref_best_dist - 1e-6:
+            self.sym_ref_best_dist = best_dist
+            self.sym_calls_no_gain = 0
+            self.sym_cooldown = 0
+            return True
+        if self.sym_cooldown > 0:
+            self.sym_cooldown -= 1
+            if self.sym_cooldown == 0:
+                self.sym_calls_no_gain = 0
+            return False
+        if self.sym_calls_no_gain >= 3:
+            self.sym_cooldown = 12
+            return False
+        self.sym_calls_no_gain += 1
+        return True
+
+    def allow_subgoal_step(self, sg_id: str, state_sig: bytes, best_dist: float) -> bool:
+        if best_dist < self.subgoal_best_dist - 1e-6:
+            self.subgoal_best_dist = best_dist
+            self.subgoal_sig_hits.clear()
+            self.subgoal_id_hits.clear()
+        sig_c = self.subgoal_sig_hits.get((sg_id, state_sig), 0) + 1
+        id_c = self.subgoal_id_hits.get(sg_id, 0) + 1
+        self.subgoal_sig_hits[(sg_id, state_sig)] = sig_c
+        self.subgoal_id_hits[sg_id] = id_c
+        return sig_c <= 1 and id_c <= 3
+
+    def allow_cf_call(self, best_dist: float) -> bool:
+        if best_dist < self.cf_ref_best_dist - 1e-6:
+            self.cf_ref_best_dist = best_dist
+            self.cf_calls_no_gain = 0
+            self.cf_cooldown = 0
+            return True
+        if self.cf_cooldown > 0:
+            self.cf_cooldown -= 1
+            if self.cf_cooldown == 0:
+                self.cf_calls_no_gain = 0
+            return False
+        if self.cf_calls_no_gain >= 24:
+            self.cf_cooldown = 12
+            return False
+        return True
+
+    def check_cf_loop_and_note(
+        self,
+        hops: Sequence[tuple[str | int, dict[str, Any] | None, str]] | None,
+        episode_trajectory: Sequence[tuple[Any, ...]],
+        param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    ) -> bool:
+        if not hops:
+            return False
+        h_bk = (hops[0][0], param_key_fn(hops[0][1]))
+        if sum(1 for t in episode_trajectory[-8:] if (t[1], str(t[2])) == h_bk) >= 3:
+            self.cf_calls_no_gain += 1
+            return False
+        self.cf_calls_no_gain += 1
+        return True
+
+    @staticmethod
+    def _num_vec(params: Mapping[str, Any] | None) -> dict[str, float]:
+        if not isinstance(params, Mapping):
+            return {}
+        return {
+            str(k): float(v)
+            for k, v in params.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+
+    @staticmethod
+    def _min_euclid(num_here: Mapping[str, float], vecs: deque[dict[str, float]]) -> float | None:
+        if not num_here or not vecs:
+            return None
+        best = float("inf")
+        for r_prm in vecs:
+            d2 = 0.0
+            shared = 0
+            for k, v in num_here.items():
+                if k in r_prm:
+                    shared += 1
+                    diff = v - float(r_prm[k])
+                    d2 += diff * diff
+            if shared > 0:
+                best = min(best, math.sqrt(d2))
+        return best if best < float("inf") else None
+
+    def observe_transition(
+        self,
+        *,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        pkey: str,
+        curr_sig: bytes | None,
+        curr_facts: Mapping[str, Any],
+        changed_count: int,
+        is_failure: bool,
+        is_success: bool,
+        is_motion: bool,
+        episode_trajectory: Sequence[tuple[Any, ...]],
+        motion_vectors: dict[BindingKey, Vector2I],
+        motion_histograms: dict[BindingKey, dict[Vector2I, int]],
+        lifted_class_stats: dict[Any, Any] | None = None,
+    ) -> bool:
+        """Record parameter attempt/inertness, invalidate inert on mode unlock, and detect undo."""
+        b_key: BindingKey = (action_id, pkey)
+        num_p = self._num_vec(params) if pkey else {}
+        if num_p:
+            tq = self.tried_vecs.get(action_id)
+            if tq is None:
+                tq = deque(maxlen=128)
+                self.tried_vecs[action_id] = tq
+            tq.append(num_p)
+            if changed_count == 0 and not is_success:
+                iq = self.inert_vecs.get(action_id)
+                if iq is None:
+                    iq = deque(maxlen=512)
+                    self.inert_vecs[action_id] = iq
+                iq.append(num_p)
+
+        sv = curr_facts.get("state_vars")
+        sv_schema = tuple(sorted(str(k) for k in sv)) if isinstance(sv, Mapping) and sv else ()
+        schema_shifted = bool(sv_schema and sv_schema != self.last_sv_schema and not is_motion)
+        if sv_schema:
+            self.last_sv_schema = sv_schema
+        if schema_shifted:
+            self.inert_vecs.clear()
+            if lifted_class_stats is not None:
+                lifted_class_stats.clear()
+
+        reverted = False
+        if not pkey and not is_motion and not is_failure and not is_success and episode_trajectory:
+            last = episode_trajectory[-1]
+            p_p_sig, p_aid, p_pk, p_c_sig, p_chg = (
+                last[0],
+                last[1],
+                str(last[2]),
+                last[3],
+                int(last[4]),
+            )
+            p_snap = last[6] if len(last) > 6 and isinstance(last[6], Mapping) else {}
+            prev_bkey: BindingKey = (p_aid, p_pk)
+            if b_key != prev_bkey:
+                exact_revert = curr_sig is not None and curr_sig == p_p_sig and p_p_sig != p_c_sig
+                same_ego = (
+                    p_snap.get("ego_r") is not None
+                    and curr_facts.get("ego_r") == p_snap.get("ego_r")
+                    and curr_facts.get("ego_c") == p_snap.get("ego_c")
+                )
+                perceptual_revert = (
+                    changed_count >= 12
+                    and p_chg >= 12
+                    and abs(changed_count - p_chg) <= 4
+                    and same_ego
+                    and p_snap.get("template_diff") == curr_facts.get("template_diff")
+                )
+                if exact_revert or perceptual_revert:
+                    self.undo_sources.setdefault(b_key, set()).add(prev_bkey)
+                    self.revert_counts[b_key] = self.revert_counts.get(b_key, 0) + 1
+                    reverted = True
+                    if self.is_empirical_undo(b_key):
+                        motion_vectors.pop(b_key, None)
+                        motion_histograms.pop(b_key, None)
+        return reverted
+
+    def is_empirical_undo(self, b_key: BindingKey) -> bool:
+        srcs = self.undo_sources.get(b_key)
+        return bool(srcs and len(srcs) >= 2)
+
+    def undo_exploration_penalty(
+        self, b_key: BindingKey, episode_trajectory: Sequence[tuple[Any, ...]]
+    ) -> float:
+        srcs = self.undo_sources.get(b_key)
+        if not srcs:
+            return 0.0
+        if len(srcs) >= 2:
+            return 3.0
+        if episode_trajectory and int(episode_trajectory[-1][4]) >= 12:
+            last_bk = (episode_trajectory[-1][1], str(episode_trajectory[-1][2]))
+            if last_bk in srcs:
+                return 0.85
+        return 0.0
+
+    def score_param_diversity(
+        self,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        *,
+        multi_actions: bool = True,
+        global_attempts: int = 0,
+    ) -> float:
+        num_here = self._num_vec(params)
+        if not num_here:
+            return 0.0
+        score = 0.0
+        d_inert = self._min_euclid(num_here, self.inert_vecs.get(action_id, deque()))
+        if not multi_actions:
+            if global_attempts == 0:
+                return 0.20 + (min(0.25, 0.01 * d_inert) if d_inert is not None else 0.0)
+            return 0.0
+        if d_inert is not None:
+            if d_inert < 2.5:
+                score -= 2.0
+            elif d_inert < 5.0:
+                score -= 1.25 * (1.0 - d_inert / 5.0)
+        d_tried = self._min_euclid(num_here, self.tried_vecs.get(action_id, deque()))
+        if d_tried is not None:
+            if d_tried < 3.0:
+                score -= 2.0
+            elif d_tried < 6.0:
+                score -= 1.5
+            else:
+                score += 0.20 + min(0.65, 0.018 * d_tried)
+        elif d_inert is None:
+            score += 0.25
+        return score
+
+    def fallback_extra(
+        self,
+        action_id: str | int,
+        params: Mapping[str, Any] | None,
+        experience_ledger: Mapping[tuple[Any, str | int, str], Any],
+    ) -> float:
+        if not params:
+            return 0.0
+        a_att = sum(r.attempts for (_, r_a, _), r in experience_ledger.items() if r_a == action_id)
+        a_mut = sum(
+            r.mutation_count + r.success_count
+            for (_, r_a, _), r in experience_ledger.items()
+            if r_a == action_id
+        )
+        pen = -2.0 if (a_att >= 6 and a_mut == 0) else 0.0
+        return pen + self.fallback_penalty(action_id, params)
+
+    def fallback_penalty(self, action_id: str | int, params: Mapping[str, Any] | None) -> float:
+        num_here = self._num_vec(params)
+        if not num_here:
+            return 0.0
+        pen = 0.0
+        d_inert = self._min_euclid(num_here, self.inert_vecs.get(action_id, deque()))
+        if d_inert is not None and d_inert < 5.0:
+            pen -= 1.5
+        d_tried = self._min_euclid(num_here, self.tried_vecs.get(action_id, deque()))
+        if d_tried is not None and d_tried < 3.0:
+            pen -= 0.75
+        return pen
+
+
+def synthesize_entity_point_bindings(
+    cands: list[tuple[str | int, dict[str, Any] | None]],
+    perceptual_graph: Any,
+    facts: Mapping[str, Any],
+    param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    *,
+    max_added: int = 24,
+) -> list[tuple[str | int, dict[str, Any] | None]]:
+    """Augment spatial coordinate candidates with proportional entity centroids from `perceptual_graph`."""
+    if not isinstance(perceptual_graph, Mapping) or not cands:
+        return cands
+    coord_aid: str | int | None = None
+    for aid, prm in cands:
+        if isinstance(prm, Mapping) and "x" in prm and "y" in prm:
+            coord_aid = aid
+            break
+    if coord_aid is None:
+        return cands
+    shape_str = facts.get("shape")
+    pg_shape = perceptual_graph.get("shape")
+    if not (
+        isinstance(shape_str, str)
+        and "x" in shape_str
+        and isinstance(pg_shape, (tuple, list))
+        and len(pg_shape) == 2
+    ):
+        return cands
+    try:
+        h_raw_s, w_raw_s = shape_str.split("x", 1)
+        h_raw, w_raw = int(h_raw_s), int(w_raw_s)
+        h_cell, w_cell = int(pg_shape[0]), int(pg_shape[1])
+    except (TypeError, ValueError):
+        return cands
+    if h_raw <= 0 or w_raw <= 0 or h_cell <= 0 or w_cell <= 0:
+        return cands
+    entities = list(perceptual_graph.get("entities") or ())
+    if not entities:
+        return cands
+    seen = {(aid, param_key_fn(prm)) for aid, prm in cands}
+    ranked_ents = sorted(
+        entities,
+        key=lambda e: (int(e.get("count", 99)), int(e.get("size", 99))),
+    )
+    out = list(cands)
+    added = 0
+    for ent in ranked_ents:
+        if added >= max_added:
+            break
+        raw_pos = ent.get("pos")
+        if not isinstance(raw_pos, (tuple, list)) or len(raw_pos) != 2:
+            continue
+        er, ec = float(raw_pos[0]), float(raw_pos[1])
+        px = max(0, min(w_raw - 1, int((ec + 0.5) * w_raw / w_cell)))
+        py = max(0, min(h_raw - 1, int((er + 0.5) * h_raw / h_cell)))
+        cand_prm = {"x": px, "y": py}
+        ck = (coord_aid, param_key_fn(cand_prm))
+        if ck not in seen:
+            seen.add(ck)
+            out.append((coord_aid, cand_prm))
+            added += 1
+    return out
+
+
+def record_turn_based_outcome(
+    *,
+    prev_metadata: Any,
+    curr_metadata: Any,
+    params: Any,
+    p_sig: bytes,
+    is_failure: bool,
+    is_success: bool,
+    turn_history_hashes: set[bytes],
+    turn_blocked_moves: dict[bytes, set[tuple[int, int, int, int]]],
+    turn_kinematics: Any,
+) -> None:
+    """Record mid-lattice history hashes, rejections, and kinematic trials for turn-based grids."""
+    if not (
+        isinstance(prev_metadata, Mapping)
+        and prev_metadata.get("turn_based_grid")
+        and "turn_grid" in prev_metadata
+        and isinstance(curr_metadata, Mapping)
+        and "turn_grid" in curr_metadata
+        and isinstance(params, Mapping)
+    ):
+        return
+    import numpy as _np
+
+    p_g = _np.asarray(prev_metadata["turn_grid"], dtype=_np.int16)
+    c_g = _np.asarray(curr_metadata["turn_grid"], dtype=_np.int16)
+    mid_raw = curr_metadata.get("mid_lattice")
+    m_g = _np.asarray(mid_raw, dtype=_np.int16) if mid_raw is not None else None
+    if m_g is not None:
+        turn_history_hashes.add(bytes(int(x) + 8 for x in m_g.ravel().tolist()))
+    rej = bool(curr_metadata.get("actuation_rejected")) or _np.array_equal(p_g, c_g)
+    if rej and all(k in params for k in ("fr", "fc", "tr", "tc")):
+        turn_blocked_moves.setdefault(p_sig, set()).add(
+            (int(params["fr"]), int(params["fc"]), int(params["tr"]), int(params["tc"]))
+        )
+    term_out = "win" if is_success else ("loss" if is_failure else None)
+    turn_kinematics.observe_trial(
+        prev_grid=p_g,
+        action_params=params,
+        curr_grid=c_g,
+        rejected=rej,
+        mid_grid=m_g,
+        terminal_outcome=term_out,
+    )

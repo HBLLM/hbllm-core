@@ -47,6 +47,8 @@ The following audit waves and architectural upgrades are implemented, verified, 
    - Lift remaining zero-shot tails (`widened_dev` `long_horizon_dev=0.45`, `novelty` `decoy_hazard=0.40`, `dev` `grid_nav_dev=0.75`, `independent` `gym_frozenlake=0.70`) and cut a fresh sealed `eval-*` Held-Out v2 tag to refresh `reports/heldout/LEDGER.md`.
 2. **External Baselines:**
    - Add automated Stockfish Elo benchmarking for `plugins/chess_adapter` and expand mathematical theory-discovery evaluation beyond smoke tests.
+3. **Generalize Cell-Centric Spatial Planning Abstractions (Post-Phase 1 CRASP Follow-up):**
+   - Refactor 2D cell/grid-indexed spatial helpers in `hbllm/hcir/planning/` (coordinate probes, patch/frontier selection, and planar displacement/proximity tracking hardened during Phase 1 continuous/discrete spatial testbeds) into modality-agnostic spatial entity and topological manifold abstractions (`PerceptualEntity` relations, arbitrary-dimension metric spaces, and generalized affordance contact regions) so Desktop, Vision, Audio, and Robotics share one domain-independent planning substrate without 2D-pixel bias.
 
 ---
 

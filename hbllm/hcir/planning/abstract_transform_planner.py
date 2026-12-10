@@ -229,9 +229,12 @@ class AbstractTransformPlanner:
         for val in curr_vars.values():
             self._observed_var_palette.add(int(val))
 
+        changed_keys = [
+            k for k in prev_vars if k in curr_vars and int(prev_vars[k]) != int(curr_vars[k])
+        ]
         act_key = (action_id, param_key)
         existing = self.var_transitions.get(act_key)
-        if existing:
+        if existing and changed_keys:
             all_ok = True
             tested = 0
             for var_k, val_map in existing.items():
@@ -252,9 +255,6 @@ class AbstractTransformPlanner:
                 if all_ok:
                     acc[1] += 1.0
 
-        changed_keys = [
-            k for k in prev_vars if k in curr_vars and int(prev_vars[k]) != int(curr_vars[k])
-        ]
         if control_group or var_anchor:
             self._last_anchor_by_action[act_key] = (control_group, var_anchor)
         elif act_key in self._last_anchor_by_action:

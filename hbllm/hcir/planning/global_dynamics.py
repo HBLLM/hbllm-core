@@ -11,7 +11,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-_MAX_ENTITIES = 32
+_MAX_ENTITIES = 64
 _MAX_MATCH_DIST = 12
 _MAX_VISITED_SIGS = 1024
 _MAX_BFS_EXPANSIONS = 256
@@ -74,12 +74,14 @@ class GlobalSetDynamicsModel:
         self._visited_set_sigs: dict[tuple[tuple[int, int, int], ...], None] = {}
         self._last_visited_count: int = 0
         self._stagnant_plan_calls: int = 0
+        self._cycle_cooldown: int = 0
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Reset visited set configurations while keeping learned non-ego physics if same context."""
         self._visited_set_sigs.clear()
         self._last_visited_count = 0
         self._stagnant_plan_calls = 0
+        self._cycle_cooldown = 0
         if not retain_knowledge or not is_same_context:
             self._feat_deltas.clear()
             self._global_deltas.clear()
@@ -274,6 +276,10 @@ class GlobalSetDynamicsModel:
         if not start_pts:
             return None
         self._visited_set_sigs[start_pts] = None
+        if self._cycle_cooldown > 0:
+            self._cycle_cooldown -= 1
+            if not goal_target_positions:
+                return None
         curr_vis_n = len(self._visited_set_sigs)
         if curr_vis_n > self._last_visited_count:
             self._last_visited_count = curr_vis_n
@@ -290,7 +296,7 @@ class GlobalSetDynamicsModel:
             if samples < 1:
                 continue
             acc = self._accuracy.get(aid)
-            if acc is not None and acc[0] >= 2.0 and (acc[1] / acc[0]) < 0.45:
+            if acc is not None and acc[0] >= 4.0 and (acc[1] / acc[0]) < 0.25:
                 continue
             modeled_acts.append(aid)
             for feat in self._feat_moved_counts.get(aid, {}):
@@ -333,14 +339,9 @@ class GlobalSetDynamicsModel:
                 ]
                 if non_cycle:
                     streak_blocked.update(cycle_pair)
-                elif self._stagnant_plan_calls >= 3:
-                    return None
                 else:
-                    non_streak = [
-                        aid for aid in modeled_acts if aid != streak_aid and not is_blocked_fn(aid)
-                    ]
-                    if non_streak:
-                        streak_blocked.add(streak_aid)
+                    self._cycle_cooldown = 4
+                    return None
             elif is_streak:
                 non_streak = [
                     aid for aid in modeled_acts if aid != streak_aid and not is_blocked_fn(aid)

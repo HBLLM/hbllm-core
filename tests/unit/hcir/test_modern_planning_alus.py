@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
@@ -791,7 +793,6 @@ def test_build_empirical_action_kernels_dirichlet_smoothing() -> None:
 def test_slip_probe_and_dead_end_attribution_guards() -> None:
     """Slips do not false-probe intended targets or false-block on a single no-op."""
     from collections.abc import Mapping
-    from typing import Any
 
     from hbllm.hcir.planning.dynamics_synergies import update_entity_probe_state
     from hbllm.hcir.planning.universal import ExperienceRecord, UniversalSymbolicPlanner
@@ -962,7 +963,6 @@ def test_engine_active_plan_queue_retained_when_expected_effects_match() -> None
 def test_uncalibrated_wall_bump_does_not_probe_adjacent_entity() -> None:
     """Uncalibrated actions not yet in `non_motion_actions` must not mark entities as probed."""
     from collections.abc import Mapping
-    from typing import Any
 
     from hbllm.hcir.planning.dynamics_synergies import update_entity_probe_state
 
@@ -1045,7 +1045,6 @@ def test_safe_calibration_multistep_escape_around_hazard_strip() -> None:
 
 def test_kinematic_detour_continuous_subcell_and_occluded_permanence() -> None:
     """Continuous detour converges within < 0.6 goal radius and retains occluded targets."""
-    from typing import Any
 
     from hbllm.hcir.planning.universal import SymbolicObservation, UniversalSymbolicPlanner
 
@@ -1103,7 +1102,6 @@ def test_kinematic_detour_continuous_subcell_and_occluded_permanence() -> None:
 def test_repeatable_entity_pursuit_and_empirical_cell_blocks() -> None:
     """Repeatable state transformers re-enter pursuit (<4 visits) and non-entity bumps record blocked cells."""
     from collections.abc import Mapping
-    from typing import Any
 
     from hbllm.hcir.planning.affordance_map import CoreSpatialAffordanceMap
     from hbllm.hcir.planning.dynamics_synergies import update_entity_probe_state
@@ -1236,3 +1234,206 @@ def test_repeatable_entity_pursuit_and_empirical_cell_blocks() -> None:
         repeatable_visits=amap.repeatable_entity_visits,
     )
     assert len(cands_capped) == 0
+
+
+def test_param_diversity_schema_shift_and_non_motion_undo() -> None:
+    """ParamDiversityAndUndoTracker preserves motion vectors, resets inert coords on schema shift, and separates single-action grids."""
+    from hbllm.hcir.planning.dynamics_synergies import ParamDiversityAndUndoTracker
+
+    tracker = ParamDiversityAndUndoTracker()
+    mv: dict[tuple[str | int, str], tuple[int, int]] = {(3, ""): (0, -1), (4, ""): (0, 1)}
+    hist: dict[tuple[str | int, str], dict[tuple[int, int], int]] = {}
+    lifted = {"group_a": [5, 0]}
+
+    # 1. Seed schema first, then record inert action so inert_vecs[6] populates
+    tracker.observe_transition(
+        action_id=6,
+        params={"x": 5, "y": 5},
+        pkey='{"x":5,"y":5}',
+        curr_sig=b"init",
+        curr_facts={"state_vars": {"tool": 0}},
+        changed_count=1,
+        is_failure=False,
+        is_success=False,
+        is_motion=False,
+        episode_trajectory=[],
+        motion_vectors=mv,
+        motion_histograms=hist,
+        lifted_class_stats=lifted,
+    )
+    tracker.observe_transition(
+        action_id=6,
+        params={"x": 10, "y": 10},
+        pkey='{"x":10,"y":10}',
+        curr_sig=b"s0",
+        curr_facts={"state_vars": {"tool": 0}},
+        changed_count=0,
+        is_failure=False,
+        is_success=False,
+        is_motion=False,
+        episode_trajectory=[],
+        motion_vectors=mv,
+        motion_histograms=hist,
+        lifted_class_stats=lifted,
+    )
+    assert (
+        tracker.score_param_diversity(6, {"x": 10, "y": 10}, multi_actions=False, global_attempts=0)
+        >= 0.20
+    )
+    assert (
+        tracker.score_param_diversity(6, {"x": 10, "y": 10}, multi_actions=False, global_attempts=1)
+        == 0.0
+    )
+
+    # 2. Multi-action: inert proximity penalized, novel coords rewarded
+    assert tracker.score_param_diversity(6, {"x": 10, "y": 10}, multi_actions=True) <= -1.9
+    assert tracker.score_param_diversity(6, {"x": 45, "y": 45}, multi_actions=True) > 0.2
+
+    # 3. state_vars schema shift invalidates inert_vecs & lifted_class_stats
+    assert tracker.inert_vecs.get(6)
+    lifted["group_b"] = [1, 0]
+    tracker.observe_transition(
+        action_id=6,
+        params={"x": 25, "y": 25},
+        pkey='{"x":25,"y":25}',
+        curr_sig=b"s1",
+        curr_facts={"state_vars": {"tool": 1, "brush": 2}},
+        changed_count=1,
+        is_failure=False,
+        is_success=False,
+        is_motion=False,
+        episode_trajectory=[],
+        motion_vectors=mv,
+        motion_histograms=hist,
+        lifted_class_stats=lifted,
+    )
+    assert not tracker.inert_vecs.get(6)
+    assert lifted == {}
+
+    # 4. Calibrated motion actions never trigger empirical undo eviction
+    traj_rev = [(b"a", 3, "", b"b")]
+    tracker.observe_transition(
+        action_id=4,
+        params=None,
+        pkey="",
+        curr_sig=b"a",
+        curr_facts={"state_vars": {"tool": 1, "brush": 2}},
+        changed_count=1,
+        is_failure=False,
+        is_success=False,
+        is_motion=True,
+        episode_trajectory=traj_rev,
+        motion_vectors=mv,
+        motion_histograms=hist,
+    )
+    assert not tracker.is_empirical_undo((4, ""))
+    assert (4, "") in mv
+
+    # Backoff helpers enforce bounded retries when no goal distance gain occurs
+    assert [tracker.allow_sym_call(5.0) for _ in range(6)] == [True, True, True, True, False, False]
+    assert [tracker.allow_subgoal_step("sg0", b"s1", 5.0) for _ in range(3)] == [True, False, False]
+    assert tracker.allow_cf_call(5.0) is True
+
+
+def test_synthesize_entity_point_bindings_and_milestone_tracker() -> None:
+    """Entity centroid synthesis scales proportions cleanly; MilestonePrefixTracker baselines first transition."""
+    from hbllm.hcir.planning.dynamics_synergies import (
+        MilestonePrefixTracker,
+        synthesize_entity_point_bindings,
+    )
+
+    cands: list[tuple[str | int, dict[str, Any] | None]] = [(6, {"x": 8, "y": 8}), (1, None)]
+    pg = {
+        "shape": (32, 32),
+        "entities": [
+            {"feat": 9, "pos": (15, 7), "count": 1, "size": 1},
+            {"feat": 5, "pos": (3, 15), "count": 2, "size": 2},
+        ],
+    }
+    augmented = synthesize_entity_point_bindings(
+        cands,
+        pg,
+        {"shape": "64x64"},
+        canonical_param_key,
+        max_added=8,
+    )
+    pts = [(p["x"], p["y"]) for aid, p in augmented if aid == 6 and isinstance(p, dict)]
+    assert (8, 8) in pts
+    assert (15, 31) in pts
+    assert (31, 7) in pts
+
+    mpt = MilestonePrefixTracker(max_replays_per_digest=2)
+    mpt.observe_progress(
+        prev_facts={"td": 1},
+        curr_facts={"td": 1},
+        g_dist=3.0,
+        is_failure=False,
+        is_success=False,
+        episode_trajectory=[],
+        motion_vectors={},
+    )
+    assert mpt.baseline_score is not None
+    # Non-improving first observation after seeding baseline must not store a best prefix for replay
+    mpt.observe_progress(
+        prev_facts={"td": 1},
+        curr_facts={"td": 1},
+        g_dist=3.0,
+        is_failure=True,
+        is_success=False,
+        episode_trajectory=[(1, "")],
+        motion_vectors={},
+    )
+    assert mpt.pop_replay_actions({}) == []
+
+
+def test_global_dynamics_cooldown_and_oscillation_guard() -> None:
+    """GlobalSetDynamicsModel cycles trigger cooldown; detect_oscillating_partial_step catches counter-motion cycles."""
+    from types import SimpleNamespace
+
+    from hbllm.hcir.planning.global_dynamics import GlobalSetDynamicsModel
+    from hbllm.hcir.planning.synergies import detect_oscillating_partial_step
+
+    gd = GlobalSetDynamicsModel()
+    pg_a = {
+        "shape": (8, 8),
+        "ego": None,
+        "barriers": (),
+        "entities": [{"feat": 5, "pos": (2, 2), "cells": [(2, 2)], "count": 1, "size": 1}],
+    }
+    pg_b = {
+        "shape": (8, 8),
+        "ego": None,
+        "barriers": (),
+        "entities": [{"feat": 5, "pos": (2, 3), "cells": [(2, 3)], "count": 1, "size": 1}],
+    }
+    for _ in range(2):
+        gd.observe_transition(pg_a, 1, pg_b)
+        gd.observe_transition(pg_b, 2, pg_a)
+    plan = gd.plan_non_ego_action(
+        pg=pg_a,
+        avail_ids=[1, 2],
+        is_blocked_fn=lambda _: False,
+        goal_target_positions=None,
+        recent_actions=[1, 2, 1, 2],
+        use_native=False,
+    )
+    # 2-cycle suppression activates cooldown cleanly
+    assert plan is None
+    assert gd._cycle_cooldown == 4
+
+    s0, s1 = b"s0", b"s1"
+    osc = detect_oscillating_partial_step(
+        transition_graph={s0: {(4, ""): SimpleNamespace(next_sig=s1, changed_count=1)}},
+        episode_trajectory=[
+            (s0, 3, "", s1, 0, False, {"ego_r": 2, "ego_c": 2}),
+            (s1, 4, "", s0, 0, False, {"ego_r": 2, "ego_c": 3}),
+            (s0, 3, "", s1, 0, False, {"ego_r": 2, "ego_c": 2}),
+        ],
+        state_visit_counts={s0: 1, s1: 2},
+        start_sig=s0,
+        action_id=4,
+        param_key="",
+        reaches_top_goal=False,
+        motion_vectors={(3, ""): (0, -1), (4, ""): (0, 1)},
+    )
+    assert osc is True
