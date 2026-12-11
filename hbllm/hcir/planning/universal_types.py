@@ -10,6 +10,7 @@ import json
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
@@ -68,6 +69,34 @@ def _run_coro_on_worker(coro_fn: Any) -> Any:
     return loop.run_until_complete(coro_fn())
 
 
+def _run_vm_stream_raw_sync(
+    stream: InstructionStream,
+    *,
+    workspace: Any | None = None,
+    services: Any | None = None,
+    initial_registers: Mapping[str, Any] | None = None,
+) -> Any:
+    """Execute an `InstructionStream` on the Layer-0 `HCIRInterpreter` VM and return raw result."""
+    if workspace is None or services is None:
+        return None
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    is_tiered = isinstance(workspace, TieredWorkspace)
+    ws = workspace.working_state if is_tiered else workspace
+    interp_services = services
+    if is_tiered and getattr(services, "tiered_workspace", None) is None:
+        try:
+            interp_services = dc_replace(services, tiered_workspace=workspace)
+        except Exception:
+            interp_services = services
+    interp = HCIRInterpreter(workspace=ws, services=interp_services)
+
+    async def _run() -> Any:
+        return await interp.execute(stream, initial_registers=initial_registers)
+
+    return _get_worker_executor().submit(_run_coro_on_worker, _run).result(timeout=5.0)
+
+
 def execute_instruction_stream_sync(
     stream: InstructionStream,
     *,
@@ -76,18 +105,11 @@ def execute_instruction_stream_sync(
     initial_registers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Execute an `InstructionStream` on the Layer-0 `HCIRInterpreter` VM synchronously."""
-    if workspace is None or services is None:
+    res = _run_vm_stream_raw_sync(
+        stream, workspace=workspace, services=services, initial_registers=initial_registers
+    )
+    if res is None:
         return None
-    from hbllm.hcir.workspace_tiers import TieredWorkspace
-
-    ws = workspace.working_state if isinstance(workspace, TieredWorkspace) else workspace
-    interp = HCIRInterpreter(workspace=ws, services=services)
-
-    async def _run() -> Any:
-        return await interp.execute(stream, initial_registers=initial_registers)
-
-    res = _get_worker_executor().submit(_run_coro_on_worker, _run).result(timeout=5.0)
-
     events = getattr(res, "events", None) or ()
     for evt in events:
         if isinstance(evt, Mapping):
@@ -97,6 +119,48 @@ def execute_instruction_stream_sync(
             if isinstance(ret, Mapping):
                 return dict(ret)
     return None
+
+
+def execute_skill_stream_dispatches_sync(
+    stream: InstructionStream,
+    *,
+    workspace: Any | None = None,
+    services: Any | None = None,
+    initial_registers: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Run a hierarchical `InstructionStream` in VM and collect ordered motor dispatches."""
+    res = _run_vm_stream_raw_sync(
+        stream, workspace=workspace, services=services, initial_registers=initial_registers
+    )
+    if res is None or not getattr(res, "success", True):
+        return [], None
+    dispatches: list[dict[str, Any]] = []
+    ret_val: dict[str, Any] | None = None
+    for evt in getattr(res, "events", None) or ():
+        if not isinstance(evt, Mapping):
+            continue
+        raw_ret = evt.get("return_value")
+        if isinstance(raw_ret, list) and raw_ret and isinstance(raw_ret[0], Mapping):
+            ret_val = dict(raw_ret[0])
+        elif isinstance(raw_ret, Mapping):
+            ret_val = dict(raw_ret)
+        for item in evt.get("results") or ():
+            if not isinstance(item, Mapping):
+                continue
+            cap = str(item.get("capability") or "")
+            inner = item.get("result")
+            if cap.startswith("motor.") and isinstance(inner, Mapping) and "action_id" in inner:
+                raw_p = inner.get("action_params")
+                if not isinstance(raw_p, Mapping):
+                    raw_p = inner.get("params")
+                dispatches.append(
+                    {
+                        "action_id": inner["action_id"],
+                        "params": dict(raw_p) if isinstance(raw_p, Mapping) and raw_p else None,
+                        "capability": cap,
+                    }
+                )
+    return dispatches, ret_val
 
 
 _MAX_EXPERIENCE_RECORDS = 4096
@@ -454,6 +518,7 @@ def compile_symbolic_plan_to_stream(
     *,
     goal_id: str,
     author: str = "universal_symbolic_planner",
+    atomic_skill_ids: Sequence[str | None] | None = None,
 ) -> InstructionStream:
     """Compile a multi-step symbolic plan into an executable ISA v2 `InstructionStream`."""
     instructions: list[Instruction] = []
@@ -466,21 +531,44 @@ def compile_symbolic_plan_to_stream(
             )
         )
     for idx, step in enumerate(steps):
-        instructions.append(
-            Instruction(
-                opcode=Opcode.EXECUTE,
-                params={
-                    "capability": "motor.interact",
-                    "params": {
-                        "step_index": idx,
-                        "action_id": step.action_id,
-                        "action_params": dict(step.params) if step.params else {},
-                    },
-                    "bind": "$r1",
-                },
-                cost_estimate=max(1, len(steps) - idx),
-            )
+        atom_id = (
+            atomic_skill_ids[idx]
+            if atomic_skill_ids is not None and idx < len(atomic_skill_ids)
+            else None
         )
+        step_params = dict(step.params) if step.params else {}
+        if atom_id is not None:
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.CALL,
+                    params={
+                        "skill_id": atom_id,
+                        "args": {
+                            "action_id": step.action_id,
+                            "action_params": step_params,
+                            **step_params,
+                        },
+                        "bind": "$r1",
+                    },
+                    cost_estimate=max(1, len(steps) - idx),
+                )
+            )
+        else:
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.EXECUTE,
+                    params={
+                        "capability": "motor.interact",
+                        "params": {
+                            "step_index": idx,
+                            "action_id": step.action_id,
+                            "action_params": step_params,
+                        },
+                        "bind": "$r1",
+                    },
+                    cost_estimate=max(1, len(steps) - idx),
+                )
+            )
     instructions.append(
         Instruction(
             opcode=Opcode.ASSERT,

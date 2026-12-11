@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from hbllm.hcir.bytecode import InstructionStream
 from hbllm.hcir.graph import (
     ActionNode,
     BeliefNode,
@@ -16,6 +18,7 @@ from hbllm.hcir.graph import (
     NodeLifecycle,
     SkillNode,
 )
+from hbllm.hcir.planning.plan_composer import structural_context_key
 from hbllm.hcir.planning.universal_types import (
     _MAX_FAILED_PREFIXES,
     _MAX_RULES,
@@ -23,13 +26,17 @@ from hbllm.hcir.planning.universal_types import (
     ActionSchema,
     ExperienceRecord,
     GoalSpec,
+    PlannedExecution,
     PlannedStep,
+    SymbolicObservation,
     SymbolicTransitionRule,
     TransitionEdge,
     compile_symbolic_plan_to_stream,
+    execute_instruction_stream_sync,
+    execute_skill_stream_dispatches_sync,
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.types import Provenance, SecurityLevel
+from hbllm.hcir.types import EpistemicModality, Provenance, SecurityLevel
 
 if TYPE_CHECKING:
     from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
@@ -473,6 +480,52 @@ class UniversalWorkspaceMixin:
         if workspace is not None:
             self.sync_to_workspace(workspace, skill=target)
 
+    def _resolve_atomic_skill_id(
+        self: UniversalSymbolicPlanner, action_id: str | int
+    ) -> str | None:
+        """Find matching seeded atomic `SkillNode` ID for *action_id* to compose via CALL."""
+        generic_atom: str | None = None
+        for sk in self.consolidated_skills.values():
+            if "atomic_action_seed" not in (sk.tags or ()):
+                continue
+            pre = sk.precondition_pattern if isinstance(sk.precondition_pattern, Mapping) else {}
+            props = sk.properties if isinstance(sk.properties, Mapping) else {}
+            sk_aid = pre.get("action_id", props.get("action_id"))
+            if sk_aid == action_id:
+                return sk.id
+            if sk_aid is None and generic_atom is None:
+                generic_atom = sk.id
+        return generic_atom
+
+    def _skill_context_beta_mean(
+        self: UniversalSymbolicPlanner, ctx_key: str, skill: SkillNode
+    ) -> float:
+        """Return scenario-scoped empirical Beta mean combining context stats with global prior."""
+        stats = getattr(self, "_skill_context_stats", {})
+        c_alpha, c_beta = stats.get(ctx_key, {}).get(skill.id, (0.0, 0.0))
+        a = max(0.0, float(skill.alpha_success)) + c_alpha
+        b = max(0.0, float(skill.beta_failure)) + c_beta
+        return a / max(1e-6, a + b)
+
+    def _record_skill_context_outcome(
+        self: UniversalSymbolicPlanner,
+        ctx_key: str,
+        skill_id: str,
+        *,
+        progressed: bool,
+    ) -> None:
+        if not ctx_key:
+            return
+        stats = getattr(self, "_skill_context_stats", None)
+        if stats is None:
+            stats = {}
+            self._skill_context_stats = stats
+        if ctx_key not in stats and len(stats) >= 64:
+            stats.pop(next(iter(stats)), None)
+        ctx_map = stats.setdefault(ctx_key, {})
+        a, b = ctx_map.get(skill_id, (0.0, 0.0))
+        ctx_map[skill_id] = (a + 1.0, b) if progressed else (a, b + 1.0)
+
     def _compile_sequence_skill(
         self: UniversalSymbolicPlanner,
         *,
@@ -493,10 +546,34 @@ class UniversalWorkspaceMixin:
             )
             for idx, (aid, prm, eff) in enumerate(seq)
         ]
+        atom_ids = [self._resolve_atomic_skill_id(aid) for aid, _, _ in seq]
         stream = compile_symbolic_plan_to_stream(
-            steps, goal_id=goal_id, author="bottom_up_induction"
+            steps,
+            goal_id=goal_id,
+            author="bottom_up_induction",
+            atomic_skill_ids=atom_ids,
         )
         first_pre = dict(seq[0][2]) if seq else {}
+        composed_from = [aid_s for aid_s in atom_ids if aid_s is not None]
+        merged_tags = list(
+            dict.fromkeys([*tags, *(["compositional_skill"] if composed_from else [])])
+        )
+        props: dict[str, Any] = {
+            "sequence": [
+                {
+                    "action_id": aid,
+                    "params": dict(prm) if prm else None,
+                    "preconditions": dict(pre),
+                }
+                for aid, prm, pre in seq
+            ],
+            "goal_id": goal_id,
+        }
+        if composed_from:
+            props["composed_from"] = composed_from
+        active_ctx = getattr(self, "_last_plan_ctx_key", "")
+        if active_ctx:
+            props["discovered_context"] = active_ctx
         return SkillNode(
             id=skill_id,
             skill_name=skill_name,
@@ -515,19 +592,245 @@ class UniversalWorkspaceMixin:
             invocation_count=1,
             lifecycle=NodeLifecycle.ACTIVE,
             provenance=Provenance(created_by="bottom_up_induction"),
-            properties={
-                "sequence": [
-                    {
-                        "action_id": aid,
-                        "params": dict(prm) if prm else None,
-                        "preconditions": dict(pre),
-                    }
-                    for aid, prm, pre in seq
-                ],
-                "goal_id": goal_id,
-            },
-            tags=list(tags),
+            properties=props,
+            tags=merged_tags,
         )
+
+    def _consolidate_library_motifs(
+        self: UniversalSymbolicPlanner,
+        skill: SkillNode,
+        *,
+        is_success: bool,
+        workspace: Any | None = None,
+    ) -> None:
+        """Feed consolidated skill streams into `LibraryLearner` to extract reusable CALL motifs."""
+        if not is_success or not skill.bytecode_stream:
+            return
+        learner = getattr(self, "_library_learner", None)
+        if learner is None:
+            from hbllm.hcir.skills.library_learner import LibraryLearner
+
+            learner = LibraryLearner(min_mdl_gain=0.05)
+            self._library_learner = learner
+        try:
+            stream = InstructionStream.model_validate(skill.bytecode_stream)
+        except Exception:
+            return
+        if len(learner.wake_traces) >= 16:
+            learner.wake_traces.pop(0)
+        learner.record_stream(
+            stream,
+            success=True,
+            domain="planning",
+            epistemic_modality=EpistemicModality.OBSERVED,
+        )
+        if len(learner.wake_traces) < 2:
+            return
+        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+        tw = workspace if isinstance(workspace, TieredWorkspace) else None
+        learner.sleep_consolidation(tw)
+        for promoted in learner.promoted_skills.values():
+            node = promoted.model_copy(
+                update={
+                    "tags": list(
+                        dict.fromkeys(
+                            [*(promoted.tags or ()), "library_learned_skill", "compositional_skill"]
+                        )
+                    )
+                }
+            )
+            self._register_skill_node(node, workspace=workspace)
+
+    def _matches_skill_scenario(
+        self: UniversalSymbolicPlanner,
+        skill: SkillNode,
+        observation: SymbolicObservation,
+        predicates: Mapping[str, bool],
+    ) -> bool:
+        """Check `skill.precondition_pattern` strictly against scenario predicates and facts."""
+        pre = skill.precondition_pattern
+        if not isinstance(pre, Mapping) or not pre:
+            return True
+        is_win_macro = "win_macro" in (skill.tags or ())
+        goal_ids = {g.goal_id for g in observation.goals}
+        for key, expected in pre.items():
+            if key in ("goal_id", "action_id", "step_count", "symbolic_expr", "capabilities"):
+                if key == "goal_id" and not is_win_macro and expected not in goal_ids:
+                    return False
+                continue
+            if key in predicates:
+                if bool(predicates[key]) != bool(expected):
+                    return False
+            elif key == "modality":
+                if expected == "displacement" and not predicates.get("has_ego", False):
+                    return False
+                if expected == "spatial_effector" and 6 not in observation.resolved_action_ids():
+                    return False
+            elif key == "goal_kind":
+                if expected not in goal_ids and observation.facts.get("goal_kind") != expected:
+                    return False
+            elif key in observation.facts:
+                if observation.facts[key] != expected:
+                    return False
+            elif isinstance(expected, bool) and expected:
+                return False
+        return True
+
+    def _plan_from_skills_impl(
+        self: UniversalSymbolicPlanner,
+        observation: SymbolicObservation,
+        avail_set: set[str | int],
+        *,
+        predicates: Mapping[str, bool] | None = None,
+        workspace: Any | None = None,
+        services: Any | None = None,
+        execute_in_vm: bool = True,
+    ) -> PlannedExecution | None:
+        if not self.consolidated_skills:
+            return None
+        preds = predicates or {}
+        ctx_key = structural_context_key(preds) if preds else ""
+        if ctx_key:
+            self._last_plan_ctx_key = ctx_key
+        state_sig = observation.resolved_signature()
+        has_pg = (
+            isinstance(observation.metadata, Mapping) and "perceptual_graph" in observation.metadata
+        )
+        ranked = sorted(
+            self.consolidated_skills.values(),
+            key=lambda s: (
+                self._skill_context_beta_mean(ctx_key, s),
+                s.alpha_success / max(1.0, s.alpha_success + s.beta_failure),
+                len((s.properties or {}).get("composed_from") or ()),
+                s.invocation_count,
+            ),
+            reverse=True,
+        )
+        for skill in ranked:
+            tags = set(skill.tags or ())
+            if (
+                "atomic_action_seed" in tags
+                or "plan_composite_skill" in tags
+                or "plan_subgoal_skill" in tags
+            ):
+                continue
+            ctx_mean = self._skill_context_beta_mean(ctx_key, skill)
+            if skill.alpha_success <= skill.beta_failure or ctx_mean < 0.50:
+                continue
+            if not self._matches_skill_scenario(skill, observation, preds):
+                continue
+
+            props = skill.properties if isinstance(skill.properties, Mapping) else {}
+            seq = props.get("sequence")
+            is_literal_seq = isinstance(seq, list) and len(seq) > 0
+            if is_literal_seq:
+                if has_pg and "win_macro" not in tags:
+                    continue
+                assert isinstance(seq, list)
+                step0 = seq[0]
+                if not isinstance(step0, dict) or "action_id" not in step0:
+                    continue
+                aid0 = step0["action_id"]
+                if aid0 not in avail_set:
+                    continue
+                pre0 = step0.get("preconditions")
+                if isinstance(pre0, dict) and pre0:
+                    if any(
+                        k in observation.facts and observation.facts[k] != v
+                        for k, v in pre0.items()
+                    ):
+                        continue
+                prm0 = step0.get("params")
+                nxt_pair = None
+                if len(seq) >= 2 and isinstance(seq[1], dict) and "action_id" in seq[1]:
+                    nxt_pair = (seq[1]["action_id"], seq[1].get("params"))
+                if self.is_prefix_failed(
+                    state_sig, aid0, prm0, next_step=nxt_pair
+                ) or self._is_fatal_step(observation, aid0, prm0):
+                    continue
+                steps = [
+                    PlannedStep(
+                        action_id=s["action_id"],
+                        params=dict(s["params"]) if isinstance(s.get("params"), dict) else None,
+                        rule_id=str(skill.id),
+                    )
+                    for s in seq
+                    if isinstance(s, dict) and s.get("action_id") in avail_set
+                ]
+                if not steps:
+                    continue
+                goal_label = str(props.get("goal_id") or skill.skill_name)
+                atom_ids = [self._resolve_atomic_skill_id(st.action_id) for st in steps]
+                stream = compile_symbolic_plan_to_stream(
+                    steps, goal_id=goal_label, atomic_skill_ids=atom_ids
+                )
+                if execute_in_vm:
+                    vm_out = execute_instruction_stream_sync(
+                        stream, workspace=workspace, services=services
+                    )
+                    if vm_out is not None and "action_id" in vm_out:
+                        steps[0].action_id = vm_out["action_id"]
+            elif skill.bytecode_stream and execute_in_vm:
+                # Only run bytecode skills with empirical in-context evidence (or learned motifs);
+                # untried seeds are explored by the model-based planners, not fired blindly.
+                has_ctx_evidence = ctx_key in self._skill_context_stats and (
+                    skill.id in self._skill_context_stats[ctx_key]
+                )
+                if not has_ctx_evidence and "library_learned_skill" not in tags:
+                    continue
+                # Parameterized skills with unbound `?var` inputs cannot be dispatched safely
+                if any(
+                    isinstance(p, Mapping) and p.get("required") and p.get("default") is None
+                    for p in (skill.parameters or [])
+                ):
+                    continue
+                try:
+                    stream = InstructionStream.model_validate(skill.bytecode_stream)
+                except Exception:
+                    continue
+                dispatches, _ = execute_skill_stream_dispatches_sync(
+                    stream,
+                    workspace=workspace,
+                    services=services,
+                    initial_registers={"$r0": dict(observation.facts)},
+                )
+                steps = [
+                    PlannedStep(
+                        action_id=d["action_id"],
+                        params=d["params"],
+                        rule_id=str(skill.id),
+                    )
+                    for d in dispatches
+                    if d.get("action_id") in avail_set
+                    and not any(
+                        isinstance(v, str) and v.startswith("?")
+                        for v in (d["params"] or {}).values()
+                    )
+                ]
+                if not steps:
+                    continue
+                nxt_pair = (steps[1].action_id, steps[1].params) if len(steps) >= 2 else None
+                if self.is_prefix_failed(
+                    state_sig, steps[0].action_id, steps[0].params, next_step=nxt_pair
+                ) or self._is_fatal_step(observation, steps[0].action_id, steps[0].params):
+                    continue
+                goal_label = str(props.get("goal_id") or skill.skill_name)
+            else:
+                continue
+
+            self.active_skill_id = skill.id
+            self._active_skill_ctx_key = ctx_key
+            self.active_plan_queue = deque(steps[1:])
+            return PlannedExecution(
+                steps=steps,
+                goal_id=goal_label,
+                instruction_stream=stream,
+                branch="consolidated_skill",
+                source_skill_id=skill.id,
+                confidence=float(ctx_mean),
+            )
+        return None
 
     def _induce_leaf_rule(
         self: UniversalSymbolicPlanner,
@@ -597,7 +900,13 @@ class UniversalWorkspaceMixin:
         new_alpha = skill.alpha_success
         new_beta = skill.beta_failure
         revisit_loop = self._state_visit_counts.get(curr_sig, 0) >= 2
-        if is_success or (goal_improved and not is_failure):
+        progressed = bool(is_success or (goal_improved and not is_failure))
+        ctx_key = getattr(self, "_active_skill_ctx_key", "")
+        if ctx_key:
+            self._record_skill_context_outcome(ctx_key, skill.id, progressed=progressed)
+            if not self.active_skill_id:
+                self._active_skill_ctx_key = ""
+        if progressed:
             new_alpha += 1.0
         elif is_failure or revisit_loop or changed_count == 0:
             new_beta += 1.0
@@ -701,6 +1010,7 @@ class UniversalWorkspaceMixin:
             tags=("discovered_chain", "multi_step_skill"),
         )
         self._register_skill_node(skill, workspace=workspace)
+        self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
         return skill
 
     def _consolidate_trajectory_skill(
@@ -747,4 +1057,5 @@ class UniversalWorkspaceMixin:
             tags=("discovered_multi_step", tag),
         )
         self._register_skill_node(skill, workspace=workspace)
+        self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
         return skill

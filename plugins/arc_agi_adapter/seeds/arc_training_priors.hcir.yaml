@@ -51,15 +51,235 @@ rules:
     confidence: 0.88
 
 skills:
+  - id: arc_atom_move_up
+    skill_name: arc_atom_move_up
+    description: Minimal atomic displacement one cell up / negative row step (action_id=1).
+    tags: [atomic_action_seed]
+    precondition_pattern:
+      action_id: 1
+      modality: displacement
+    postcondition_pattern:
+      intent: step_up
+      modality: displacement
+      axis: vertical
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 1
+      direction: up
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute minimal upward cell move (action_id=1)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.navigate
+            params:
+              action_id: 1
+              direction: up
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_atom_move_down
+    skill_name: arc_atom_move_down
+    description: Minimal atomic displacement one cell down / positive row step (action_id=2).
+    tags: [atomic_action_seed]
+    precondition_pattern:
+      action_id: 2
+      modality: displacement
+    postcondition_pattern:
+      intent: step_down
+      modality: displacement
+      axis: vertical
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 2
+      direction: down
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute minimal downward cell move (action_id=2)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.navigate
+            params:
+              action_id: 2
+              direction: down
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_atom_move_left
+    skill_name: arc_atom_move_left
+    description: Minimal atomic displacement one cell left / negative column step (action_id=3).
+    tags: [atomic_action_seed]
+    precondition_pattern:
+      action_id: 3
+      modality: displacement
+    postcondition_pattern:
+      intent: step_left
+      modality: displacement
+      axis: horizontal
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 3
+      direction: left
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute minimal leftward cell move (action_id=3)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.navigate
+            params:
+              action_id: 3
+              direction: left
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_atom_move_right
+    skill_name: arc_atom_move_right
+    description: Minimal atomic displacement one cell right / positive column step (action_id=4).
+    tags: [atomic_action_seed]
+    precondition_pattern:
+      action_id: 4
+      modality: displacement
+    postcondition_pattern:
+      intent: step_right
+      modality: displacement
+      axis: horizontal
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 4
+      direction: right
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute minimal rightward cell move (action_id=4)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.navigate
+            params:
+              action_id: 4
+              direction: right
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_atom_interact
+    skill_name: arc_atom_interact
+    description: Minimal atomic local interaction / state toggle at current locus (action_id=5).
+    tags: [atomic_action_seed]
+    precondition_pattern:
+      action_id: 5
+      modality: state_toggle
+    postcondition_pattern:
+      intent: local_interact
+      modality: state_toggle
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 5
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute minimal local interact / toggle (action_id=5)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.interact
+            params:
+              action_id: 5
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_atom_click_cell
+    skill_name: arc_atom_click_cell
+    description: Minimal atomic point/cell interaction at parameterized (?x, ?y) coordinates (action_id=6).
+    tags: [atomic_action_seed]
+    parameters:
+      - name: x
+        required: false
+        default: 0
+      - name: y
+        required: false
+        default: 0
+    precondition_pattern:
+      action_id: 6
+      modality: spatial_effector
+    postcondition_pattern:
+      intent: point_interact
+      modality: spatial_effector
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 6
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute parameterized coordinate click (action_id=6)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.interact
+            params:
+              action_id: 6
+              action_params:
+                x: "?x"
+                y: "?y"
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
+  - id: arc_atom_undo
+    skill_name: arc_atom_undo
+    description: Minimal atomic state revert / undo step (action_id=7).
+    tags: [atomic_action_seed]
+    precondition_pattern:
+      action_id: 7
+      modality: recovery
+    postcondition_pattern:
+      intent: revert_step
+      modality: recovery
+    alpha_success: 3.0
+    beta_failure: 1.0
+    properties:
+      action_id: 7
+    bytecode_stream:
+      author: arc_plugin_seed
+      description: Execute minimal undo / revert step (action_id=7)
+      instructions:
+        - opcode: EXECUTE
+          params:
+            capability: motor.interact
+            params:
+              action_id: 7
+            bind: "$r4"
+        - opcode: RETURN
+          params:
+            yield: ["$r4"]
+
   - id: arc_seed_skill_symmetry_probe
     skill_name: arc_symmetry_repair_probe
-    description: Analyze spatial symmetry defects via Layer-0 ALU and dispatch a repair probe.
+    description: Compose symmetry prior inspection with atomic point-cell interaction via CALL.
+    tags: [arc_seed_composite, compositional_skill]
     parameters:
-      - name: grid
-        required: true
-      - name: target_locus
+      - name: x
         required: false
-        default: null
+        default: 0
+      - name: y
+        required: false
+        default: 0
     precondition_pattern:
       goal_kind: symmetry_completion
       modality: spatial_effector
@@ -71,21 +291,22 @@ skills:
     properties:
       preferred_modality: spatial_effector
       target_goal_types: [symmetry_completion, target_zone]
+      composed_from: [arc_atom_click_cell]
     bytecode_stream:
       author: arc_plugin_seed
-      description: Inspect bilateral symmetry and execute target interaction
+      description: Inspect bilateral symmetry and compose atomic click cell
       instructions:
         - opcode: UNIFY
           params:
             pattern:
               id: arc_concept_symmetry_repair
             bind: "$r0"
-        - opcode: EXECUTE
+        - opcode: CALL
           params:
-            capability: motor.interact
-            params:
-              skill_id: arc_seed_skill_symmetry_probe
-              intent: repair_symmetry
+            skill_id: arc_atom_click_cell
+            args:
+              x: "?x"
+              y: "?y"
             bind: "$r4"
         - opcode: RETURN
           params:
@@ -93,10 +314,12 @@ skills:
 
   - id: arc_seed_skill_topology_detour
     skill_name: arc_topology_cut_detour
-    description: Analyze component cuts when direct navigation is blocked and navigate toward unlocked frontier.
+    description: Compose cut-set inspection with atomic navigation step via CALL when blocked.
+    tags: [arc_seed_composite, compositional_skill]
     parameters:
       - name: grid
-        required: true
+        required: false
+        default: null
     precondition_pattern:
       modality: displacement
       blocked_frontier: true
@@ -107,21 +330,19 @@ skills:
     beta_failure: 1.0
     properties:
       preferred_modality: displacement
+      composed_from: [arc_atom_move_right]
     bytecode_stream:
       author: arc_plugin_seed
-      description: Inspect cut-set topology prior and navigate
+      description: Inspect cut-set topology prior and invoke atomic displacement skill
       instructions:
         - opcode: UNIFY
           params:
             pattern:
               id: prior_concept_separated
             bind: "$r0"
-        - opcode: EXECUTE
+        - opcode: CALL
           params:
-            capability: motor.navigate
-            params:
-              skill_id: arc_seed_skill_topology_detour
-              intent: traverse_cut_set
+            skill_id: arc_atom_move_right
             bind: "$r4"
         - opcode: RETURN
           params:
@@ -129,12 +350,12 @@ skills:
 
   - id: arc_seed_skill_causal_chain_discovery
     skill_name: arc_causal_prerequisite_chain
-    description: Seeded template for multi-step causal chains where action A unlocks downstream effect B.
+    description: Compose prerequisite concept inspection with atomic interaction via CALL.
+    tags: [arc_seed_composite, compositional_skill]
     parameters:
       - name: trigger_action
-        required: true
-      - name: follow_action
-        required: true
+        required: false
+        default: 5
     precondition_pattern:
       requires_prerequisite: true
     postcondition_pattern:
@@ -144,21 +365,19 @@ skills:
     beta_failure: 1.0
     properties:
       template_chain: true
+      composed_from: [arc_atom_interact]
     bytecode_stream:
       author: arc_plugin_seed
-      description: Query prerequisite concept and emit causal chain exploration intent
+      description: Query prerequisite concept and compose atomic interact skill
       instructions:
         - opcode: UNIFY
           params:
             pattern:
               id: arc_concept_prerequisite_chain
             bind: "$r0"
-        - opcode: EXECUTE
+        - opcode: CALL
           params:
-            capability: motor.interact
-            params:
-              skill_id: arc_seed_skill_causal_chain_discovery
-              intent: multi_step_unlock
+            skill_id: arc_atom_interact
             bind: "$r4"
         - opcode: RETURN
           params:

@@ -148,6 +148,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         ] = []
         self.failed_prefixes: set[tuple[bytes, tuple[tuple[str | int, str], ...]]] = set()
         self.active_skill_id: str | None = None
+        self._active_skill_ctx_key: str = ""
+        self._last_plan_ctx_key: str = ""
+        self._skill_context_stats: dict[str, dict[str, tuple[float, float]]] = {}
         self.active_plan_queue: deque[PlannedStep] = deque()
         self.subgoal_stack: list[GoalSpec] = []
         self._best_goal_dist: float = float("inf")
@@ -1166,84 +1169,19 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         observation: SymbolicObservation,
         avail_set: set[str | int],
         *,
+        predicates: Mapping[str, bool] | None = None,
         workspace: Any | None = None,
         services: Any | None = None,
         execute_in_vm: bool = True,
     ) -> PlannedExecution | None:
-        if not self.consolidated_skills:
-            return None
-        state_sig = observation.resolved_signature()
-        ranked = sorted(
-            self.consolidated_skills.values(),
-            key=lambda s: (
-                s.alpha_success / max(1.0, s.alpha_success + s.beta_failure),
-                s.invocation_count,
-            ),
-            reverse=True,
+        return self._plan_from_skills_impl(
+            observation,
+            avail_set,
+            predicates=predicates,
+            workspace=workspace,
+            services=services,
+            execute_in_vm=execute_in_vm,
         )
-        has_pg = (
-            isinstance(observation.metadata, Mapping) and "perceptual_graph" in observation.metadata
-        )
-        for skill in ranked:
-            if skill.alpha_success <= skill.beta_failure:
-                continue
-            if has_pg and "win_macro" not in (skill.tags or ()):
-                continue
-            seq = (skill.properties or {}).get("sequence")
-            if not isinstance(seq, list) or not seq:
-                continue
-            step0 = seq[0]
-            if not isinstance(step0, dict) or "action_id" not in step0:
-                continue
-            aid0 = step0["action_id"]
-            if aid0 not in avail_set:
-                continue
-            pre0 = step0.get("preconditions")
-            if isinstance(pre0, dict) and pre0:
-                # Match scalar preconditions present in observation.facts
-                mismatch = any(
-                    k in observation.facts and observation.facts[k] != v for k, v in pre0.items()
-                )
-                if mismatch:
-                    continue
-            prm0 = step0.get("params")
-            nxt_pair = None
-            if len(seq) >= 2 and isinstance(seq[1], dict) and "action_id" in seq[1]:
-                nxt_pair = (seq[1]["action_id"], seq[1].get("params"))
-            if self.is_prefix_failed(
-                state_sig, aid0, prm0, next_step=nxt_pair
-            ) or self._is_fatal_step(observation, aid0, prm0):
-                continue
-            steps = [
-                PlannedStep(
-                    action_id=s["action_id"],
-                    params=dict(s["params"]) if isinstance(s.get("params"), dict) else None,
-                    rule_id=str(skill.id),
-                )
-                for s in seq
-                if isinstance(s, dict) and s.get("action_id") in avail_set
-            ]
-            if not steps:
-                continue
-            goal_label = str((skill.properties or {}).get("goal_id") or skill.skill_name)
-            stream = compile_symbolic_plan_to_stream(steps, goal_id=goal_label)
-            if execute_in_vm:
-                vm_out = execute_instruction_stream_sync(
-                    stream, workspace=workspace, services=services
-                )
-                if vm_out is not None and "action_id" in vm_out:
-                    steps[0].action_id = vm_out["action_id"]
-            self.active_skill_id = skill.id
-            self.active_plan_queue = deque(steps[1:])
-            return PlannedExecution(
-                steps=steps,
-                goal_id=goal_label,
-                instruction_stream=stream,
-                branch="consolidated_skill",
-                source_skill_id=skill.id,
-                confidence=float(skill.success_rate),
-            )
-        return None
 
     def _is_oscillating_partial_step(
         self,
@@ -2169,9 +2107,19 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             )
 
         # 1. Rank & execute consolidated SkillNodes via Layer-0 ISA v2 VM
+        skill_preds = {
+            "always": True,
+            "has_perceptual_graph": isinstance(pg_here, Mapping),
+            "has_ego": isinstance(pg_here, Mapping) and pg_here.get("ego") is not None,
+            "has_explicit_goals": bool(observation.goals),
+            "has_rules": bool(self.rules or self.goals),
+            "has_actuator_bounds": bool(self._actuator_bounds),
+            "has_non_ego_active": isinstance(pg_here, Mapping) and pg_here.get("ego") is None,
+        }
         skill_exec = self._plan_from_skills(
             observation,
             avail_set,
+            predicates=skill_preds,
             workspace=workspace,
             services=services,
             execute_in_vm=execute_in_vm,
@@ -2488,6 +2436,7 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         """Reset transient episode buffers while keeping learned rules/skills/failures."""
         self.episode_trajectory.clear()
         self.active_skill_id = None
+        self._active_skill_ctx_key = ""
         self.active_plan_queue.clear()
         if retain_knowledge and is_same_context:
             replay = self._milestone_tracker.pop_replay_actions(self._param_registry)
@@ -2589,3 +2538,5 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             self._actuator_bounds.clear()
             self._explore_tracker.clear(full=True)
             self._lifted_class_stats.clear()
+            self._skill_context_stats.clear()
+            self._last_plan_ctx_key = ""
