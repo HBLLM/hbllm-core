@@ -121,8 +121,8 @@ def test_lifted_attribute_generalization_guides_unseen_bindings() -> None:
     assert meta["params"] == {"x": 14, "y": 14}
 
 
-def test_arc_perception_infers_template_goal_and_binding_attributes() -> None:
-    """ARCPerceptionAdapter emits template_diff GoalSpec and binding_attributes cleanly."""
+def test_arc_perception_emits_binding_attributes_cleanly() -> None:
+    """ARCPerceptionAdapter emits domain-blind binding_attributes and composite groups cleanly."""
     adapter = ARCPerceptionAdapter()
     grid = np.zeros((20, 20), dtype=int)
     grid[4:8, 2:6] = 2
@@ -130,7 +130,9 @@ def test_arc_perception_infers_template_goal_and_binding_attributes() -> None:
     grid[5, 13] = 0
     grid[6, 14] = 0
     sym = adapter.lift_to_symbolic_observation(grid, available_actions=[6], context_id="tpl")
-    assert sym.goals and sym.goals[0].goal_id == "visual_patch_alignment"
-    assert sym.facts.get("template_diff") == 2
-    assert isinstance(sym.metadata.get("binding_attributes"), dict)
-    assert len(sym.metadata["binding_attributes"]) >= 2
+    assert sym.goals == ()
+    assert "template_diff" not in sym.facts
+    attrs = sym.metadata.get("binding_attributes")
+    assert isinstance(attrs, dict)
+    assert len(attrs) >= 2
+    assert all("feat" in meta and "control_group" in meta for meta in attrs.values())
