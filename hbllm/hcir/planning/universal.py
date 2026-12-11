@@ -804,9 +804,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
                 self._action_progress_bias[b_key] = min(old_b, -0.25)
         elif g_dist < float("inf") and self._prev_goal_dist < float("inf"):
             delta = self._prev_goal_dist - g_dist
-            old_b = self._action_progress_bias.get(b_key)
+            prev_b = self._action_progress_bias.get(b_key)
             self._action_progress_bias[b_key] = (
-                delta if old_b is None else (0.5 * old_b + 0.5 * delta)
+                delta if prev_b is None else (0.5 * prev_b + 0.5 * delta)
             )
         if not self._actuator_bounds:
             step_rew = (

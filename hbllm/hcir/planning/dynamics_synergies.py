@@ -1384,7 +1384,9 @@ def extract_binding_attr_sig(
     pkey = param_key_fn(params)
     raw = b_attrs.get(f"{action_id}:{pkey}") or b_attrs.get(pkey)
     if isinstance(raw, Mapping) and raw:
-        filtered = {k: v for k, v in raw.items() if k != "affordance_prior"}
+        filtered = {k: v for k, v in raw.items() if k not in ("affordance_prior", "control_group")}
+        if not filtered and "control_group" in raw:
+            filtered = {"control_group": raw["control_group"]}
         if filtered:
             return state_sig_fn(filtered)
     return None
@@ -1499,7 +1501,6 @@ def find_stalled_state_transform_hop(
     max_expansions: int = 128,
 ) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
     """BFS over observed transitions for an unprobed non-positional transform when stalled."""
-    edges_here = edges_map.get(start_sig, {})
     non_motion_cands: list[tuple[str | int, dict[str, Any] | None, str]] = []
     for aid, prm in candidates:
         pk = param_key_fn(prm)
@@ -1509,15 +1510,7 @@ def find_stalled_state_transform_hop(
             continue
         non_motion_cands.append((aid, prm, pk))
 
-    for aid, prm, pk in non_motion_cands:
-        if (
-            (aid, pk) not in edges_here
-            and not is_blocked_fn(start_sig, aid, prm)
-            and not is_oscillating_fn(start_sig, aid, prm)
-        ):
-            return [(aid, prm, "stalled_transform_probe")]
-
-    if not non_motion_cands and not edges_map:
+    if not non_motion_cands or not edges_map:
         return None
 
     queue: deque[tuple[bytes, list[tuple[str | int, dict[str, Any] | None, str]]]] = deque(

@@ -2047,3 +2047,181 @@ def test_six_pillar_planning_upgrades_and_nd_generalization() -> None:
         goals=(GoalSpec(goal_id="g", target_facts={"done": True}),),
     )
     assert sys.engine.planner._score_memory_prior(obs_g, "act_x", None) < -0.2
+
+
+def test_lifted_control_group_exclusion_and_uncalibrated_pursuit_guards() -> None:
+    """Verify attr_sig lifts across control groups, multi-hop pursuit backtracks, and 3-axis guard."""
+    from hbllm.hcir.planning.dynamics_synergies import (
+        extract_binding_attr_sig,
+        find_stalled_state_transform_hop,
+    )
+    from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
+    from hbllm.hcir.planning.universal_types import (
+        ActionSchema,
+        SymbolicObservation,
+        TransitionEdge,
+        canonical_param_key,
+        canonical_state_signature,
+    )
+
+    # 1. Structurally identical bindings across distinct control groups share lifted signature
+    meta_cg = {
+        "binding_attributes": {
+            f"click:{canonical_param_key({'x': 1, 'y': 1})}": {
+                "feat": 9,
+                "interior": False,
+                "control_group": "sec_0_0_f9",
+            },
+            f"click:{canonical_param_key({'x': 9, 'y': 1})}": {
+                "feat": 9,
+                "interior": False,
+                "control_group": "sec_1_0_f9",
+            },
+            f"click:{canonical_param_key({'x': 5, 'y': 5})}": {
+                "control_group": "only_group",
+            },
+        }
+    }
+    sig_a = extract_binding_attr_sig(
+        "click",
+        {"x": 1, "y": 1},
+        meta_cg,
+        param_key_fn=canonical_param_key,
+        state_sig_fn=canonical_state_signature,
+    )
+    sig_b = extract_binding_attr_sig(
+        "click",
+        {"x": 9, "y": 1},
+        meta_cg,
+        param_key_fn=canonical_param_key,
+        state_sig_fn=canonical_state_signature,
+    )
+    sig_only = extract_binding_attr_sig(
+        "click",
+        {"x": 5, "y": 5},
+        meta_cg,
+        param_key_fn=canonical_param_key,
+        state_sig_fn=canonical_state_signature,
+    )
+    assert sig_a is not None and sig_a == sig_b
+    assert sig_only is not None and sig_only != sig_a
+
+    # 2. find_stalled_state_transform_hop skips start_sig parameterized click and uses multi-hop BFS
+    cands_st: tuple[tuple[str | int, dict[str, Any] | None], ...] = (
+        ("move", None),
+        ("click", {"i": 0}),
+    )
+    st_bfs = find_stalled_state_transform_hop(
+        start_sig=b"s0",
+        candidates=cands_st,
+        edges_map={
+            b"s0": {
+                ("move", ""): TransitionEdge(
+                    next_sig=b"s1", changed_count=1, is_failure=False, is_success=False
+                )
+            },
+            b"s1": {},
+        },
+        motion_vectors={("move", ""): (0, 1)},
+        param_registry={},
+        param_key_fn=canonical_param_key,
+        is_blocked_fn=lambda _s, _a, _p: False,
+        is_oscillating_fn=lambda _s, _a, _p: False,
+        is_inert_fn=lambda _a, _p: False,
+    )
+    assert st_bfs is not None
+    assert len(st_bfs) == 2 and st_bfs[0][0] == "move" and st_bfs[1][0] == "click"
+    assert st_bfs[1][2] == "stalled_transform_bfs"
+
+    # 3. Uncalibrated 4th motion action is not misclassified into non_motion during adjacent probe
+    planner = UniversalSymbolicPlanner()
+    planner._motion_vectors[(1, "")] = (-1, 0)
+    planner._motion_vectors[(2, "")] = (1, 0)
+    planner._motion_vectors[(4, "")] = (0, 1)
+    planner.episode_trajectory.extend([(b"init", 1, "", b"init2", 1, 5.0, {})] * 10)
+    obs_probe = SymbolicObservation(
+        facts={"ego_r": 1, "ego_c": 2},
+        available_actions=(
+            ActionSchema(action_id=1),
+            ActionSchema(action_id=2),
+            ActionSchema(action_id=3),
+            ActionSchema(action_id=4),
+        ),
+        metadata={
+            "perceptual_graph": {
+                "ego": (1, 2),
+                "shape": (5, 5),
+                "barriers": [],
+                "entities": [
+                    {
+                        "feat": 70,
+                        "pos": (2, 2),
+                        "size": 1,
+                        "count": 1,
+                        "cells": [(2, 2)],
+                        "reachable": True,
+                    }
+                ],
+            }
+        },
+    )
+    res_probe = planner._plan_perceptual_topology(
+        obs_probe,
+        {1, 2, 3, 4},
+        execute_in_vm=False,
+    )
+    assert res_probe is None or res_probe.branch != "epistemic_entity_probe"
+
+    # 4. Multi-hop pursuit backtracks onto a prior tile to reach an unprobed singleton goal
+    planner._motion_vectors[(3, "")] = (0, -1)
+    planner.record_transition(
+        prev_facts={"ego_r": 3, "ego_c": 4},
+        action_id=3,
+        params=None,
+        curr_facts={"ego_r": 3, "ego_c": 3},
+        prev_sig=b"r34",
+        curr_sig=b"r33",
+    )
+    obs_back = SymbolicObservation(
+        facts={"ego_r": 3, "ego_c": 3},
+        available_actions=(
+            ActionSchema(action_id=1),
+            ActionSchema(action_id=2),
+            ActionSchema(action_id=3),
+            ActionSchema(action_id=4),
+        ),
+        metadata={
+            "perceptual_graph": {
+                "ego": (3, 3),
+                "shape": (6, 6),
+                "barriers": [(0, c) for c in range(6)],
+                "entities": [
+                    {
+                        "feat": 67,
+                        "pos": (4, 2),
+                        "size": 2,
+                        "count": 2,
+                        "cells": [(3, 2), (4, 2)],
+                        "reachable": True,
+                        "geo_dist": 1,
+                    },
+                    {
+                        "feat": 70,
+                        "pos": (4, 4),
+                        "size": 1,
+                        "count": 1,
+                        "cells": [(4, 4)],
+                        "reachable": True,
+                        "geo_dist": 2,
+                    },
+                ],
+            }
+        },
+    )
+    res_back = planner._plan_perceptual_topology(
+        obs_back,
+        {1, 2, 3, 4},
+        execute_in_vm=False,
+    )
+    assert res_back is not None and res_back.branch == "topological_pursuit"
+    assert res_back.goal_id == "target_feat_70"

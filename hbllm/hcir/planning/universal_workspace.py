@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 class UniversalWorkspaceMixin:
     """Mixin supplying workspace hydration, transactional sync, and skill induction."""
 
+    active_skill_id: str | None
+
     @staticmethod
     def _resolve_graph_workspace(workspace: Any | None) -> Any | None:
         if workspace is None:

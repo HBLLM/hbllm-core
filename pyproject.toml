@@ -210,6 +210,9 @@ enable_error_code = ["attr-defined", "call-arg"]
 module = [
     "hbllm.hcir.stores.*",
     "hbllm.hcir.kernel.*",
+    "hbllm.hcir.planning.*",
+    "hbllm.hcir.language.*",
+    "hbllm.hcir.snn.*",
     "hbllm.runtime.bootstrap",
     "hbllm.runtime.store_wiring",
     "hbllm.serving.cognitive_registry",

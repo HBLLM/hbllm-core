@@ -317,7 +317,8 @@ class UniversalSpatialPlanMixin:
             and not self._is_memory_blocked(observation.facts, aid)
             and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
         ]
-        if len(move_acts) >= 2:
+        distinct_vecs = {vec for _, _, vec in move_acts}
+        if len(distinct_vecs) >= 4:
             known_nm_aids = {aid for aid, _ in non_motion}
             param_only_aids = {
                 aid for aid, prm in observation.candidate_bindings if prm is not None
@@ -450,10 +451,10 @@ class UniversalSpatialPlanMixin:
         non_motion_avail = {aid for aid, _ in non_motion}
         for pre_f in self._causal_affordance.get_precondition_target_features(non_motion_avail):
             if pre_f not in hard_fatal:
-                causal_boosts[pre_f] = max(causal_boosts.get(pre_f, 0.0), 3.0)
+                causal_boosts[pre_f] = max(causal_boosts.get(pre_f, 0), 3)
         for dep_f in self._causal_affordance.get_dependency_target_features(observation.facts):
             if dep_f not in hard_fatal:
-                causal_boosts[dep_f] = max(causal_boosts.get(dep_f, 0.0), 4.0)
+                causal_boosts[dep_f] = max(causal_boosts.get(dep_f, 0), 4)
         cut_set_cells: set[tuple[int, int]] | None = None
         if sep_count > 0 and H * W <= 4096:
             unreachable_goals: list[tuple[int, int]] = []
@@ -870,7 +871,16 @@ class UniversalSpatialPlanMixin:
                 )
                 is_looping_pursuit = (
                     False
-                    if allow_ssp_retry
+                    if (
+                        allow_ssp_retry
+                        or (
+                            not used_spacetime
+                            and len(found) >= 2
+                            and (tpos, ef) not in self._probed_entity_actions
+                            and (tpos, ef) not in self._step_blocked_targets
+                            and not self._affordance_map.repeatable_entity_visits.get((tpos, ef))
+                        )
+                    )
                     else self._is_oscillating_partial_step(
                         start_sig, found[0], reaches_top_goal=is_goal_feat
                     )
@@ -1412,10 +1422,24 @@ class UniversalSpatialPlanMixin:
         is_stochastic_mode = self._belief_tree.model.is_stochastic and (
             bool(particles) or local_branching
         )
+        has_uncalibrated_zero = any(
+            (
+                not observation.candidate_bindings
+                or any(a == aid and p is None for a, p in observation.candidate_bindings)
+            )
+            and (aid, "") not in self._motion_vectors
+            and (aid, "") not in self._metric_vectors
+            and (aid, "") not in self._non_motion_actions
+            and (aid, "") not in self._se2_model.effects
+            and not self.is_prefix_failed(state_sig, aid, None)
+            for aid in avail_set
+        )
         is_voi_mode = (
             allow_voi_lookahead
-            and self._plan_composer.no_progress_streak >= 6
-            and (has_wm_context or bool(self._belief_tree.model.outcomes))
+            and not has_uncalibrated_zero
+            and len(self.episode_trajectory) >= 12
+            and self._plan_composer.no_progress_streak >= 8
+            and (has_wm_context and bool(self._belief_tree.model.outcomes))
         )
         if not ((is_stochastic_mode or is_voi_mode) and not self._actuator_bounds):
             return None

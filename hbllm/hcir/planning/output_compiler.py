@@ -1297,12 +1297,12 @@ def stream_serialize(
         u = result.units[uid]
         if u.status != UnitStatus.VERIFIED:
             continue
-        body = result.get_unit_content(uid, span_store=span_store)
-        if body is None:
+        body_txt = result.get_unit_content(uid, span_store=span_store)
+        if body_txt is None:
             continue
         if idx > 0 and separator:
             yield separator
-        yield body
+        yield body_txt
 
 
 def serialize_files(

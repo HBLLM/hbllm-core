@@ -514,12 +514,12 @@ class AbstractTransformPlanner:
 
         blocked_first: list[int] = []
         ops_indexed: list[list[tuple[int, list[tuple[int, int]]]]] = []
-        for idx_op, (aid, prm, _, tmap) in enumerate(ops):
+        for idx_op, (aid, prm, _, op_tmap) in enumerate(ops):
             if is_blocked_fn(start_sig, aid, prm) or is_oscillating_fn(start_sig, aid, prm):
                 blocked_first.append(idx_op)
             op_entries = [
                 (idx_by_key[k], sorted((int(ov), int(nv)) for ov, nv in v_map.items()))
-                for k, v_map in sorted(tmap.items())
+                for k, v_map in sorted(op_tmap.items())
                 if k in idx_by_key
             ]
             ops_indexed.append(op_entries)
