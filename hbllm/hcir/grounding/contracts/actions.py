@@ -63,6 +63,12 @@ class ActionValidationResult:
     validated_at: float = field(default_factory=time.time)
     intent_id: str = ""
     payload_digest: str = ""
+    validation_id: str = ""
+    tenant_id: str = ""
+    principal_id: str = ""
+    policy_version: int = 1
+    expires_at: float = 0.0
+    approval_ticket_id: str = ""
 
 
 @dataclass(frozen=True)

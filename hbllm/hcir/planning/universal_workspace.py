@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -37,6 +38,8 @@ from hbllm.hcir.planning.universal_types import (
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import EpistemicModality, Provenance, SecurityLevel
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
@@ -233,21 +236,23 @@ class UniversalWorkspaceMixin:
                 )
         return ops
 
-    def sync_to_workspace(
+    def _sync_to_workspace_checked(
         self: UniversalSymbolicPlanner,
         workspace: Any | None,
         *,
         rule: SymbolicTransitionRule | None = None,
         skill: SkillNode | None = None,
         constraint: ConstraintNode | None = None,
-    ) -> int:
-        """Persist induced rules, skills, and failure/transition memory atomically into HCIR."""
+    ) -> tuple[bool, int]:
+        """Persist state into HCIR and return ``(committed_or_clean, synced_count)``."""
+        if workspace is None:
+            return True, 0
         from hbllm.hcir.workspace import HCIRWorkspaceState
         from hbllm.hcir.workspace_tiers import TieredWorkspace
 
         target_ws = self._resolve_graph_workspace(workspace)
         if not isinstance(target_ws, HCIRWorkspaceState):
-            return 0
+            return False, 0
         ops: list[TransactionOperation] = []
         if skill is not None:
             ops.append(
@@ -273,7 +278,7 @@ class UniversalWorkspaceMixin:
         else:
             ops.extend(self.to_transaction_operations())
         if not ops:
-            return 0
+            return True, 0
         ws_key = id(target_ws)
         dirty_ops: list[TransactionOperation] = []
         pending_versions: dict[str, str] = {}
@@ -290,7 +295,7 @@ class UniversalWorkspaceMixin:
             dirty_ops.append(op)
             pending_versions[nid] = ver_sig
         if not dirty_ops:
-            return 0
+            return True, 0
         ops = dirty_ops
         eff_tenant = (
             getattr(workspace, "tenant_id", None)
@@ -315,13 +320,31 @@ class UniversalWorkspaceMixin:
             grant=grant,
             tenant_id=eff_tenant,
         )
-        if res.is_committed:
+        if getattr(res, "is_committed", False):
             for nid, ver_sig in pending_versions.items():
                 self._synced_op_versions[(ws_key, nid)] = ver_sig
             if len(self._synced_op_versions) > 4096:
                 self._synced_op_versions.clear()
-            return len(ops)
-        return 0
+            return True, len(ops)
+        logger.warning(
+            "UniversalSymbolicPlanner workspace commit rejected (status=%s)",
+            getattr(res, "status", "rejected"),
+        )
+        return False, 0
+
+    def sync_to_workspace(
+        self: UniversalSymbolicPlanner,
+        workspace: Any | None,
+        *,
+        rule: SymbolicTransitionRule | None = None,
+        skill: SkillNode | None = None,
+        constraint: ConstraintNode | None = None,
+    ) -> int:
+        """Persist induced rules, skills, and failure/transition memory atomically into HCIR."""
+        _, synced_count = self._sync_to_workspace_checked(
+            workspace, rule=rule, skill=skill, constraint=constraint
+        )
+        return synced_count
 
     def hydrate_from_workspace(self: UniversalSymbolicPlanner, workspace: Any | None) -> int:
         """Load seeded actions, rules, skills, goals, and episodic/belief memory from workspace."""
@@ -490,6 +513,7 @@ class UniversalWorkspaceMixin:
         self: UniversalSymbolicPlanner, skill: SkillNode, workspace: Any | None = None
     ) -> None:
         existing = self.consolidated_skills.get(skill.id)
+        evicted_id: str | None = None
         if existing is not None:
             new_alpha = existing.alpha_success + 1.0
             total = max(1e-6, new_alpha + existing.beta_failure)
@@ -500,19 +524,41 @@ class UniversalWorkspaceMixin:
                     "success_rate": max(0.0, min(1.0, new_alpha / total)),
                 }
             )
-            self.consolidated_skills[skill.id] = target
         else:
             if len(self.consolidated_skills) >= _MAX_SKILLS:
-                weakest = min(
-                    self.consolidated_skills.values(),
-                    key=lambda s: (s.success_rate, s.invocation_count),
-                )
-                if not any(t in weakest.tags for t in ("core_prior", "plugin_seed")):
-                    self.consolidated_skills.pop(weakest.id, None)
-            self.consolidated_skills[skill.id] = skill
+                evictable = [
+                    s
+                    for s in self.consolidated_skills.values()
+                    if not any(t in (s.tags or ()) for t in ("core_prior", "plugin_seed"))
+                ]
+                if not evictable:
+                    logger.warning(
+                        "Cannot register skill %s: _MAX_SKILLS (%d) saturated with protected skills",
+                        skill.id,
+                        _MAX_SKILLS,
+                    )
+                    return
+                weakest = min(evictable, key=lambda s: (s.success_rate, s.invocation_count))
+                evicted_id = weakest.id
             target = skill
+
         if workspace is not None:
-            self.sync_to_workspace(workspace, skill=target)
+            ok, _ = self._sync_to_workspace_checked(workspace, skill=target)
+            if not ok:
+                return
+
+        if evicted_id is not None:
+            self.consolidated_skills.pop(evicted_id, None)
+            stats = getattr(self, "_skill_context_stats", None)
+            if isinstance(stats, dict):
+                empty_contexts: list[str] = []
+                for ctx_k, ctx_map in stats.items():
+                    ctx_map.pop(evicted_id, None)
+                    if not ctx_map:
+                        empty_contexts.append(ctx_k)
+                for ctx_k in empty_contexts:
+                    stats.pop(ctx_k, None)
+        self.consolidated_skills[skill.id] = target
 
     def _resolve_atomic_skill_id(
         self: UniversalSymbolicPlanner, action_id: str | int
@@ -554,9 +600,12 @@ class UniversalWorkspaceMixin:
         if stats is None:
             stats = {}
             self._skill_context_stats = stats
-        if ctx_key not in stats and len(stats) >= 64:
+        if ctx_key not in stats and len(stats) >= 512:
             stats.pop(next(iter(stats)), None)
         ctx_map = stats.setdefault(ctx_key, {})
+        if skill_id not in ctx_map and len(ctx_map) >= _MAX_SKILLS:
+            weakest_sid = min(ctx_map, key=lambda k: ctx_map[k][0] + ctx_map[k][1])
+            ctx_map.pop(weakest_sid, None)
         a, b = ctx_map.get(skill_id, (0.0, 0.0))
         ctx_map[skill_id] = (a + 1.0, b) if progressed else (a, b + 1.0)
 

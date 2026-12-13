@@ -371,12 +371,10 @@ class ConstitutionalVerifier:
                         rejection_reason = (
                             f"Replacement node '{repl_id}' for {op.node_id} is not a SkillNode"
                         )
-                    elif str(repl_data.get("lifecycle", NodeLifecycle.ACTIVE.value)) in (
-                        NodeLifecycle.ARCHIVED.value,
-                        "retired",
-                    ):
+                    elif str(repl_data.get("lifecycle", "")) != NodeLifecycle.ACTIVE.value:
                         rejection_reason = (
-                            f"Replacement skill '{repl_id}' for {op.node_id} is archived/retired"
+                            f"Replacement skill '{repl_id}' for {op.node_id} must be ACTIVE "
+                            f"(got '{repl_data.get('lifecycle', '')}')"
                         )
                     else:
                         old_tenant = node.scope.tenant_id

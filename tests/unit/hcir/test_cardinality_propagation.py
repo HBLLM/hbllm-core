@@ -112,8 +112,8 @@ class TestCardinalityPropagateViaInterpreter:
                                 {"cells": ["a", "b"], "count": 2},
                             ]
                         },
+                        "bind": "$r0",
                     },
-                    bind="$r0",
                 ),
                 Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
             ],

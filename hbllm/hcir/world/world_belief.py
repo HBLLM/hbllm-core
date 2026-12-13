@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,7 @@ class WorldBeliefNode:
     last_updated: float = field(default_factory=time.time)
     is_latent: bool = False
     distribution: dict[str, float] = field(default_factory=dict)
+    contradicted: bool = False
 
     def update_distribution(self, likelihoods: dict[str, float]) -> dict[str, float]:
         """Perform normalized Bayesian posterior update on discrete state distribution."""
@@ -48,17 +50,19 @@ class WorldBeliefNode:
                 )
             validated[str(k)] = lh
 
-        if not self.distribution:
+        if not self.distribution or self.contradicted or sum(self.distribution.values()) <= 0.0:
             total = sum(validated.values())
             if total > 0.0:
                 self.distribution = {k: v / total for k, v in validated.items()}
                 map_state = max(self.distribution.items(), key=lambda x: x[1])
                 self.value = map_state[0]
                 self.confidence = map_state[1]
+                self.contradicted = False
             else:
                 self.distribution = {k: 0.0 for k in validated}
                 self.value = None
                 self.confidence = 0.0
+                self.contradicted = True
             self.last_updated = time.time()
             return self.distribution
 
@@ -71,11 +75,13 @@ class WorldBeliefNode:
             map_state = max(self.distribution.items(), key=lambda x: x[1])
             self.value = map_state[0]
             self.confidence = map_state[1]
+            self.contradicted = False
         else:
             # Zero total likelihood indicates unresolved contradiction rather than valid MAP.
             self.distribution = {k: 0.0 for k in unnormalized}
             self.value = None
             self.confidence = 0.0
+            self.contradicted = True
         self.last_updated = time.time()
         return self.distribution
 
@@ -91,6 +97,7 @@ class WorldBeliefNode:
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
         """Propose atomic HCIR transaction updating cognitive belief node."""
+        dist_copy = dict(self.distribution)
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
@@ -98,17 +105,30 @@ class WorldBeliefNode:
                 node_data={
                     "id": self.belief_id,
                     "node_type": "belief",
-                    "category": "belief",
+                    "category": "reasoning",
                     "claim": f"{self.subject} {self.predicate} {self.value}",
                     "belief_id": self.belief_id,
                     "subject": self.subject,
                     "predicate": self.predicate,
                     "value": self.value,
                     "confidence": self.confidence,
-                    "distribution": dict(self.distribution),
+                    "epistemic_confidence": self.confidence,
+                    "distribution": dist_copy,
+                    "contradicted": self.contradicted,
                     "evidence_sources": list(self.evidence_sources),
                     "is_latent": self.is_latent,
                     "last_updated": self.last_updated,
+                    "properties": {
+                        "belief_id": self.belief_id,
+                        "subject": self.subject,
+                        "predicate": self.predicate,
+                        "value": self.value,
+                        "confidence": self.confidence,
+                        "distribution": dist_copy,
+                        "contradicted": self.contradicted,
+                        "is_latent": self.is_latent,
+                        "last_updated": self.last_updated,
+                    },
                 },
             )
         ]
@@ -116,18 +136,33 @@ class WorldBeliefNode:
     @classmethod
     def from_node_data(cls, node_data: dict[str, Any]) -> WorldBeliefNode:
         """Rehydrate a WorldBeliefNode (including full posterior distribution) from HCIR payload."""
+        raw_props = node_data.get("properties")
+        props = raw_props if isinstance(raw_props, dict) else {}
         raw_dist = node_data.get("distribution")
+        if not isinstance(raw_dist, dict):
+            raw_dist = props.get("distribution")
         dist = {str(k): float(v) for k, v in raw_dist.items()} if isinstance(raw_dist, dict) else {}
+        raw_conf = node_data.get("confidence")
+        if raw_conf is None:
+            raw_conf = node_data.get("epistemic_confidence")
+        if raw_conf is None:
+            raw_conf = props.get("confidence", 0.9)
+        raw_val = node_data["value"] if "value" in node_data else props.get("value")
         return cls(
-            belief_id=str(node_data.get("belief_id") or node_data.get("id") or ""),
-            subject=str(node_data.get("subject", "")),
-            predicate=str(node_data.get("predicate", "has_state")),
-            value=node_data.get("value"),
-            confidence=float(node_data.get("confidence", 0.9)),
+            belief_id=str(
+                node_data.get("belief_id") or props.get("belief_id") or node_data.get("id") or ""
+            ),
+            subject=str(node_data.get("subject") or props.get("subject") or ""),
+            predicate=str(node_data.get("predicate") or props.get("predicate") or "has_state"),
+            value=raw_val,
+            confidence=float(raw_conf),
             evidence_sources=list(node_data.get("evidence_sources") or []),
-            last_updated=float(node_data.get("last_updated", time.time())),
-            is_latent=bool(node_data.get("is_latent", False)),
+            last_updated=float(
+                node_data.get("last_updated") or props.get("last_updated") or time.time()
+            ),
+            is_latent=bool(node_data.get("is_latent", props.get("is_latent", False))),
             distribution=dist,
+            contradicted=bool(node_data.get("contradicted", props.get("contradicted", False))),
         )
 
 
@@ -143,6 +178,9 @@ class WorldBeliefGraph:
     def __init__(self, world_id: str = "default_world") -> None:
         self.world_id = world_id
         self._beliefs: dict[str, WorldBeliefNode] = {}
+        self._seen_hypotheses: deque[tuple[str, str, str]] = deque()
+        self._seen_hypothesis_set: set[tuple[str, str, str]] = set()
+        self._max_seen_hypotheses: int = 4096
 
     def add_belief(self, belief: WorldBeliefNode) -> None:
         """Add or update a cognitive belief. Does NOT mutate DigitalTwinRegistry."""
@@ -160,6 +198,15 @@ class WorldBeliefGraph:
         """Incorporate interpreted hypotheses into belief graph without dropping provenance."""
         for hyp in hypotheses:
             belief_id = f"b_{hyp.subject}_{hyp.predicate}"
+            if hyp.evidence_source:
+                dedup_sig = (belief_id, hyp.evidence_source, repr(hyp.value))
+                if dedup_sig in self._seen_hypothesis_set:
+                    continue
+                if len(self._seen_hypotheses) >= self._max_seen_hypotheses:
+                    evicted = self._seen_hypotheses.popleft()
+                    self._seen_hypothesis_set.discard(evicted)
+                self._seen_hypotheses.append(dedup_sig)
+                self._seen_hypothesis_set.add(dedup_sig)
             existing = self._beliefs.get(belief_id)
             sources = list(existing.evidence_sources) if existing is not None else []
             if hyp.evidence_source and hyp.evidence_source not in sources:

@@ -7,7 +7,7 @@ from hbllm.hcir.kernel.commit_authority import CommitAuthorityRegistry
 from hbllm.hcir.kernel.event_bus import KernelEventBus
 from hbllm.hcir.kernel.governance.constitutional_verifier import ConstitutionalVerifier
 from hbllm.hcir.kernel.verification import create_default_pipeline
-from hbllm.hcir.nodes import GoalNode
+from hbllm.hcir.nodes import GoalNode, NodeLifecycle
 from hbllm.hcir.tier_types import WorkspaceTier
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.workspace_tiers import TieredWorkspace
@@ -132,7 +132,7 @@ def test_persistent_skillnode_removal_requires_supersedes() -> None:
     assert not result_missing.is_committed
     assert tw.persistent.get_node("skill_1") is not None
     # With valid replacement SkillNode in the same atomic tx -> allowed
-    replacement = SkillNode(id="skill_2")
+    replacement = SkillNode(id="skill_2", lifecycle=NodeLifecycle.ACTIVE)
     result2 = tw.persistent.commit_operations(
         [
             TransactionOperation(

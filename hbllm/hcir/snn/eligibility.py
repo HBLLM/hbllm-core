@@ -18,6 +18,9 @@ except ImportError:
     _RUST_ELIGIBILITY_STEP = None
 
 
+_MAX_WITNESSES_PER_PAIR = 64
+
+
 @dataclass(frozen=True)
 class DelayedCausalCandidate:
     """Scored action-to-effect attribution across a variable temporal delay."""
@@ -77,6 +80,7 @@ class SpikingEligibilityTracker:
         self._seen_events: deque[tuple[str, str]] = deque(maxlen=max(64, self._max_coincidences))
         self._seen_event_set: set[tuple[str, str]] = set()
         self._pair_witnesses: dict[tuple[str, str], set[Any]] = {}
+        self._pair_witness_order: dict[tuple[str, str], deque[Any]] = {}
         self._episode_epoch: int = 0
         self._last_step: int | None = None
         self._last_timestamp: float | None = None
@@ -187,19 +191,28 @@ class SpikingEligibilityTracker:
                 continue
             pair = (entry.action_key, effect_signature)
             witnesses = self._pair_witnesses.get(pair)
-            if witnesses is None:
+            w_order = self._pair_witness_order.get(pair)
+            if witnesses is None or w_order is None:
                 if len(self._coincidences) >= self._max_coincidences:
                     oldest_pair = next(iter(self._coincidences))
                     self._coincidences.pop(oldest_pair, None)
                     self._pair_witnesses.pop(oldest_pair, None)
+                    self._pair_witness_order.pop(oldest_pair, None)
                 witnesses = set()
+                w_order = deque()
                 self._pair_witnesses[pair] = witnesses
-            if witness_key in witnesses:
+                self._pair_witness_order[pair] = w_order
+            is_new_witness = witness_key not in witnesses
+            if not is_new_witness:
                 # Duplicate call for the same episode/step witness does not inflate support.
                 prev_n, prev_mean = self._coincidences.get(pair, (len(witnesses), entry.strength))
                 new_n, new_mean = prev_n, prev_mean
             else:
+                if len(w_order) >= _MAX_WITNESSES_PER_PAIR:
+                    evicted_w = w_order.popleft()
+                    witnesses.discard(evicted_w)
                 witnesses.add(witness_key)
+                w_order.append(witness_key)
                 prev_n, prev_mean = self._coincidences.get(pair, (0, 0.0))
                 new_n = prev_n + 1
                 new_mean = ((prev_mean * prev_n) + entry.strength) / new_n
@@ -220,7 +233,8 @@ class SpikingEligibilityTracker:
             candidates.append(cand)
             distinct_episodes = len({str(w).split(":step:", 1)[0] for w in witnesses})
             if (
-                new_n >= promote_coincidences
+                is_new_witness
+                and new_n >= promote_coincidences
                 and distinct_episodes >= promote_coincidences
                 and transition_kb is not None
             ):
@@ -247,5 +261,6 @@ class SpikingEligibilityTracker:
         if not retain_coincidences:
             self._coincidences.clear()
             self._pair_witnesses.clear()
+            self._pair_witness_order.clear()
             self._seen_events.clear()
             self._seen_event_set.clear()

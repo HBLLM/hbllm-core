@@ -13,13 +13,14 @@ Features:
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from hbllm.hcir.bytecode import Instruction, InstructionStream
+from hbllm.hcir.bytecode import Instruction, InstructionStream, _strict_json_dumps
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.services import KernelServices
@@ -43,14 +44,19 @@ class ReplayStatus(StrEnum):
 
 
 class _ReplayCapabilityResolver:
-    """Isolated capability resolver serving recorded outcomes or pure ``math.*`` ALUs."""
+    """Isolated capability resolver serving strictly recorded call outcomes (or opted-in math ALUs)."""
 
     def __init__(
         self,
         delegate: Any = None,
         recorded_outcomes: Mapping[str, Sequence[Any] | Any] | None = None,
+        *,
+        recorded_calls: Sequence[Mapping[str, Any]] | None = None,
+        allow_live_math_alu: bool = False,
     ) -> None:
         self._delegate = delegate
+        self._allow_live_math_alu = allow_live_math_alu
+        self._recorded_calls: list[dict[str, Any]] = [dict(c) for c in (recorded_calls or [])]
         self._recorded: dict[str, list[Any]] = {}
         if recorded_outcomes:
             for cap, val in recorded_outcomes.items():
@@ -64,22 +70,50 @@ class _ReplayCapabilityResolver:
         return capability.startswith("math.")
 
     async def resolve(self, capability: str) -> Any:
+        if any(str(c.get("capability")) == capability for c in self._recorded_calls):
+            return self
         if capability in self._recorded and self._recorded[capability]:
             return self
-        if self._is_pure_math_alu(capability) and self._delegate is not None:
+        if (
+            self._allow_live_math_alu
+            and self._is_pure_math_alu(capability)
+            and self._delegate is not None
+        ):
             return await self._delegate.resolve(capability)
         return None
 
     async def resolve_and_execute(
         self, capability: str, params: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    ) -> Any:
+        if self._recorded_calls:
+            expected = self._recorded_calls[0]
+            exp_cap = str(expected.get("capability", ""))
+            try:
+                exp_args = _strict_json_dumps(expected.get("params") or {})
+                got_args = _strict_json_dumps(params or {})
+            except (TypeError, ValueError):
+                exp_args = ""
+                got_args = "__invalid__"
+            if exp_cap != capability or exp_args != got_args:
+                return {
+                    "error": (
+                        f"Replay capability call mismatch: expected {exp_cap} with canonical "
+                        f"args {exp_args}, got {capability} with {got_args}"
+                    )
+                }
+            self._recorded_calls.pop(0)
+            return copy.deepcopy(expected.get("outcome"))
         queue = self._recorded.get(capability)
         if queue:
             outcome = queue.pop(0)
             if isinstance(outcome, dict):
                 return dict(outcome)
             return {"result": outcome}
-        if self._is_pure_math_alu(capability) and self._delegate is not None:
+        if (
+            self._allow_live_math_alu
+            and self._is_pure_math_alu(capability)
+            and self._delegate is not None
+        ):
             return await self._delegate.resolve_and_execute(capability, params)
         return {"error": f"Replay mode blocks unrecorded live capability '{capability}'"}
 
@@ -198,8 +232,22 @@ class ReplayDebugger:
                 f"replay started at v{initial_ver}"
             )
             return ReplayStatus.UNVERIFIABLE, mismatches
+        if expected.input_state_hash and actual.input_state_hash != expected.input_state_hash:
+            mismatches.append(
+                f"Input state hash mismatch: expected {expected.input_state_hash}, "
+                f"got {actual.input_state_hash}"
+            )
+            return ReplayStatus.UNVERIFIABLE, mismatches
 
         if (
+            expected.instruction_stream_full_hash
+            and actual.instruction_stream_full_hash != expected.instruction_stream_full_hash
+        ):
+            mismatches.append(
+                f"Full stream hash mismatch: expected {expected.instruction_stream_full_hash}, "
+                f"got {actual.instruction_stream_full_hash}"
+            )
+        elif (
             expected.instruction_stream_hash
             and actual.instruction_stream_hash != expected.instruction_stream_hash
         ):
@@ -211,22 +259,33 @@ class ReplayDebugger:
             mismatches.append(
                 f"Success mismatch: expected {expected.success}, got {actual.success}"
             )
-        if expected.capabilities_used and actual.capabilities_used != expected.capabilities_used:
+        if expected.final_state_hash and actual.final_state_hash != expected.final_state_hash:
+            mismatches.append(
+                f"Final state hash mismatch: expected {expected.final_state_hash}, "
+                f"got {actual.final_state_hash}"
+            )
+        if actual.capabilities_used != expected.capabilities_used:
             mismatches.append(
                 f"Capabilities used mismatch: expected {expected.capabilities_used}, "
                 f"got {actual.capabilities_used}"
             )
-        if expected.transactions_committed and len(actual.transactions_committed) != len(
-            expected.transactions_committed
-        ):
+        if actual.capabilities_attempted != expected.capabilities_attempted:
+            mismatches.append(
+                f"Capabilities attempted mismatch: expected {expected.capabilities_attempted}, "
+                f"got {actual.capabilities_attempted}"
+            )
+        if actual.capabilities_failed != expected.capabilities_failed:
+            mismatches.append(
+                f"Capabilities failed mismatch: expected {expected.capabilities_failed}, "
+                f"got {actual.capabilities_failed}"
+            )
+        if len(actual.transactions_committed) != len(expected.transactions_committed):
             mismatches.append(
                 f"Committed transaction count mismatch: expected "
                 f"{len(expected.transactions_committed)}, got {len(actual.transactions_committed)}"
             )
-        if expected.outputs:
-            for key, exp_val in expected.outputs.items():
-                if actual.outputs.get(key) != exp_val:
-                    mismatches.append(f"Output '{key}' diverged from expected receipt")
+        if actual.outputs != expected.outputs:
+            mismatches.append("Outputs diverged from expected receipt")
         if mismatches:
             return ReplayStatus.DIVERGED, mismatches
         return ReplayStatus.MATCHED, []
@@ -239,17 +298,32 @@ class ReplayDebugger:
         stop_on_breakpoint: bool = False,
         recorded_outcomes: Mapping[str, Sequence[Any] | Any] | None = None,
         initial_workspace: HCIRWorkspaceState | None = None,
+        *,
+        allow_live_math_alu: bool = False,
     ) -> ReplayStepSequence:
         """Replay an instruction stream step-by-step in an isolated REPLAY branch."""
         base_ws = initial_workspace or self._services.workspace
         initial_ver = base_ws.snapshot_manager.current_version
+        input_state_hash = base_ws.graph.content_hash()
         replay_ws = base_ws.fork(branch_name, mode=BranchMode.REPLAY)
         replay_tx_mgr = self._build_replay_transaction_manager(replay_ws)
+        recorded_calls = (
+            list(expected_receipt.capability_calls)
+            if (
+                recorded_outcomes is None
+                and expected_receipt is not None
+                and expected_receipt.capability_calls
+            )
+            else None
+        )
         replay_services = KernelServices(
             workspace=replay_ws,
             transaction_manager=replay_tx_mgr,
             capability_resolver=_ReplayCapabilityResolver(
-                self._services.capability_resolver, recorded_outcomes
+                self._services.capability_resolver,
+                recorded_outcomes,
+                recorded_calls=recorded_calls,
+                allow_live_math_alu=allow_live_math_alu,
             ),  # type: ignore[arg-type]
             scheduler=KernelInstructionScheduler(),
             tiered_workspace=None,
@@ -302,14 +376,20 @@ class ReplayDebugger:
             actual_receipt = ExecutionReceipt(
                 author=stream.author,
                 instruction_stream_hash=stream.compute_hash(),
+                instruction_stream_full_hash=stream.compute_full_hash(),
+                semantic_stream_hash=stream.compute_semantic_full_hash(),
                 input_snapshot_version=initial_ver,
                 final_snapshot_version=replay_ws.snapshot_manager.current_version,
+                input_state_hash=input_state_hash,
+                final_state_hash=replay_ws.graph.content_hash(),
                 transactions_committed=list(evt0.get("committed_tx_ids", []))
                 or [tx.id for tx in replay_tx_mgr.committed_log],
                 transactions_rejected=list(evt0.get("rejected_txs", [])),
+                compensated_transactions=list(evt0.get("compensated_tx_ids", [])),
                 capabilities_used=list(evt0.get("capabilities_used", [])),
                 capabilities_attempted=list(evt0.get("capabilities_attempted", [])),
                 capabilities_failed=list(evt0.get("capabilities_failed", [])),
+                capability_calls=list(evt0.get("capability_calls", [])),
                 metrics=res.metrics,
                 outputs={
                     "results": evt0.get("results", []),
@@ -324,7 +404,7 @@ class ReplayDebugger:
         finally:
             base_ws.drop_branch(branch_name)
 
-        status = ReplayStatus.MATCHED
+        status = ReplayStatus.UNVERIFIABLE
         mismatches: list[str] = []
         if paused_on_bp:
             status = ReplayStatus.PAUSED

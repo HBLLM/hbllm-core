@@ -29,10 +29,20 @@ class TrustInterceptor:
         trusted_local_sources: frozenset[str] = frozenset(),
         local_bus_secret: str | None = None,
         allow_unsigned_registered: bool = False,
+        unsafe_allow_unauthenticated_local: bool = False,
     ):
         self.registry = registry
         self.bus = bus
         self._trusted_local_sources = frozenset(trusted_local_sources)
+        if (
+            self._trusted_local_sources
+            and local_bus_secret is None
+            and not unsafe_allow_unauthenticated_local
+        ):
+            raise ValueError(
+                "trusted_local_sources requires local_bus_secret unless "
+                "unsafe_allow_unauthenticated_local=True"
+            )
         self._local_bus_secret = local_bus_secret
         self._allow_unsigned_registered = allow_unsigned_registered
         self._seen_messages: OrderedDict[str, float] = OrderedDict()

@@ -549,6 +549,8 @@ class BeliefNode(HCIRNode):
     epistemic_confidence: float | None = None
     belief_type: str = "factual"  # factual, causal, procedural, strategic
     evidence_sources: list[str] = Field(default_factory=list)
+    distribution: dict[str, float] = Field(default_factory=dict)
+    contradicted: bool = False
 
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)

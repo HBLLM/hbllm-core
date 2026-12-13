@@ -8,6 +8,7 @@ by the verification pipeline instead of failing at execution time.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ MAX_STREAM_INSTRUCTIONS = 1024
 MAX_CFG_VISITS = 8192
 
 _REG_BIT: dict[str, int] = {f"$r{i}": 1 << i for i in range(8)}
+_REG_REF_PATTERN = re.compile(r"\$r[0-7]\b")
+_WRITE_AND_LABEL_KEYS = frozenset({"bind", "bind_all", "label", "target_label"})
 _BINDING_OPCODES = frozenset(
     {
         Opcode.UNIFY,
@@ -52,15 +55,34 @@ def _instruction_bind_mask(ins: Instruction) -> int:
     if ins.opcode not in _BINDING_OPCODES:
         return 0
     mask = 0
-    for key in ("bind", "bind_all"):
-        spec = ins.params.get(key)
-        if isinstance(spec, str) and spec in _REG_BIT:
-            mask |= _REG_BIT[spec]
-        elif isinstance(spec, dict) and key == "bind":
-            for target_reg in spec.values():
-                if isinstance(target_reg, str) and target_reg in _REG_BIT:
-                    mask |= _REG_BIT[target_reg]
+    spec = ins.params.get("bind")
+    if isinstance(spec, str) and spec in _REG_BIT:
+        mask |= _REG_BIT[spec]
+    elif isinstance(spec, dict):
+        for target_reg in spec.values():
+            if isinstance(target_reg, str) and target_reg in _REG_BIT:
+                mask |= _REG_BIT[target_reg]
+    if ins.opcode == Opcode.UNIFY:
+        spec_all = ins.params.get("bind_all")
+        if isinstance(spec_all, str) and spec_all in _REG_BIT:
+            mask |= _REG_BIT[spec_all]
     return mask
+
+
+def _collect_register_reads(obj: Any, *, exclude_keys: frozenset[str] = frozenset()) -> set[str]:
+    """Return register identifiers ($r0..$r7) referenced in *obj* outside write/label keys."""
+    reads: set[str] = set()
+    if isinstance(obj, str):
+        reads.update(_REG_REF_PATTERN.findall(obj))
+    elif isinstance(obj, dict):
+        for key, val in obj.items():
+            if isinstance(key, str) and key in exclude_keys:
+                continue
+            reads.update(_collect_register_reads(val))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            reads.update(_collect_register_reads(item))
+    return reads
 
 
 def _resolve_branch_target(
@@ -119,6 +141,14 @@ def verify_stream(
     succs: list[list[int]] = [[] for _ in range(n)]
     for idx, ins in enumerate(stream.instructions):
         params: dict[str, Any] = ins.params
+        if "bind_all" in params and ins.opcode != Opcode.UNIFY:
+            issues.append(
+                StreamIssue(
+                    "error",
+                    f"'bind_all' is only supported on UNIFY, not {ins.opcode}",
+                    idx,
+                )
+            )
         match ins.opcode:
             case Opcode.RETURN:
                 succs[idx] = []
@@ -224,21 +254,36 @@ def verify_stream(
                         in_queue.add(nxt)
 
         for idx, ins in enumerate(stream.instructions):
-            if ins.opcode != Opcode.RETURN:
-                continue
             reach_mask = in_masks[idx]
             if reach_mask is None:
                 continue
-            for reg in ins.params.get("yield", []) or []:
-                if (
-                    isinstance(reg, str)
-                    and is_register_ref(reg)
-                    and (reach_mask & _REG_BIT.get(reg, 0)) == 0
-                ):
+            if ins.opcode == Opcode.RETURN:
+                raw_yield = ins.params.get("yield", ins.params.get("value"))
+                yield_items = raw_yield if isinstance(raw_yield, (list, tuple)) else [raw_yield]
+                for reg in yield_items:
+                    if (
+                        isinstance(reg, str)
+                        and is_register_ref(reg)
+                        and (reach_mask & _REG_BIT.get(reg, 0)) == 0
+                    ):
+                        issues.append(
+                            StreamIssue(
+                                "error",
+                                f"RETURN yields register '{reg}' not definitely bound on all "
+                                "reachable paths",
+                                idx,
+                            )
+                        )
+                continue
+            if ins.opcode not in (Opcode.BRANCH, Opcode.EXECUTE, Opcode.CALL):
+                continue
+            read_regs = _collect_register_reads(ins.params, exclude_keys=_WRITE_AND_LABEL_KEYS)
+            for reg in sorted(read_regs):
+                if (reach_mask & _REG_BIT.get(reg, 0)) == 0:
                     issues.append(
                         StreamIssue(
                             "error",
-                            f"RETURN yields register '{reg}' not definitely bound on all "
+                            f"{ins.opcode} reads register '{reg}' not definitely bound on all "
                             "reachable paths",
                             idx,
                         )

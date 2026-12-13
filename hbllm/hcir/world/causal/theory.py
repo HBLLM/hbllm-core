@@ -145,10 +145,8 @@ class HCIRSymbolicWorldTheory:
             else ([workspace.graph] if isinstance(workspace, HCIRWorkspaceState) else [])
         )
         count = 0
-        filtered_nodes: list[Any] = []
-        seen_rules: set[str] = set()
-        seen_concepts: set[str] = set()
-        for g in graphs:
+        winning_nodes: dict[str, tuple[tuple[float, int], Any]] = {}
+        for tier_rank, g in enumerate(graphs):
             for node in g.nodes.values():
                 if ws_tenant:
                     scope = node.scope
@@ -157,19 +155,28 @@ class HCIRSymbolicWorldTheory:
                     node_tenant = scope.tenant_id
                     if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
                         continue
-                if node.lifecycle in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN):
-                    continue
-                filtered_nodes.append(node)
-                if isinstance(node, LearnedRuleNode):
-                    seen_rules.add(node.id)
-                    if self.learned_rules.get(node.id) != node:
-                        self.learned_rules[node.id] = node
-                        count += 1
-                elif isinstance(node, ConceptNode):
-                    seen_concepts.add(node.id)
-                    if self.learned_concepts.get(node.id) != node:
-                        self.learned_concepts[node.id] = node
-                        count += 1
+                precedence = (float(node.provenance.timestamp), tier_rank)
+                prev = winning_nodes.get(node.id)
+                if prev is None or precedence >= prev[0]:
+                    winning_nodes[node.id] = (precedence, node)
+
+        filtered_nodes: list[Any] = []
+        seen_rules: set[str] = set()
+        seen_concepts: set[str] = set()
+        for _, node in winning_nodes.values():
+            if node.lifecycle in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN):
+                continue
+            filtered_nodes.append(node)
+            if isinstance(node, LearnedRuleNode):
+                seen_rules.add(node.id)
+                if self.learned_rules.get(node.id) != node:
+                    self.learned_rules[node.id] = node
+                    count += 1
+            elif isinstance(node, ConceptNode):
+                seen_concepts.add(node.id)
+                if self.learned_concepts.get(node.id) != node:
+                    self.learned_concepts[node.id] = node
+                    count += 1
         for stale_rid in self._hydrated_rule_ids - seen_rules:
             self.learned_rules.pop(stale_rid, None)
         for stale_cid in self._hydrated_concept_ids - seen_concepts:

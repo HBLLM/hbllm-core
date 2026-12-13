@@ -178,6 +178,7 @@ class TransactionManager:
         event_bus: KernelEventBus | None = None,
         max_log_size: int = 10_000,
         unsafe_allow_unverified: bool = False,
+        require_context: bool = False,
     ) -> None:
         self._workspace = workspace
         self._verification_stages: list[IVerificationStage]
@@ -219,6 +220,7 @@ class TransactionManager:
         self._event_queue: list[KernelEvent] = []
         self._quarantined: bool = False
         self._quarantine_reason: str | None = None
+        self._require_context: bool = require_context
         attach = getattr(workspace, "attach_transaction_manager", None)
         if callable(attach):
             attach(self)
@@ -246,6 +248,7 @@ class TransactionManager:
         *,
         verification_stages: list[IVerificationStage] | None = None,
         suppress_events: bool = False,
+        require_context: bool | None = None,
     ) -> TransactionManager:
         """Create a sibling commit authority for a related workspace
         (simulation branch, replay, or tier workspace) sharing this
@@ -260,6 +263,7 @@ class TransactionManager:
             validator=self._validator,
             event_bus=None if suppress_events else self._event_bus,
             unsafe_allow_unverified=self.unverified,
+            require_context=self._require_context if require_context is None else require_context,
         )
 
     @property
@@ -568,6 +572,15 @@ class TransactionManager:
     def _validate_context(self, transaction: HCIRTransaction, context: Any) -> bool:
         """Enforce tenant, branch, and authority-chain consistency when context is supplied."""
         if context is None:
+            if self._require_context:
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion="Explicit transaction context is required by policy",
+                        severity="error",
+                    )
+                )
+                return False
             return True
         from hbllm.hcir.context import HCIRExecutionContext
         from hbllm.hcir.kernel.transaction_envelope import KernelTransactionEnvelope
@@ -610,6 +623,15 @@ class TransactionManager:
                 return False
         elif isinstance(context, HCIRExecutionContext):
             exec_ctx = context
+        else:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="IdentityBridge",
+                    assertion=f"Unsupported transaction context type: {type(context).__name__}",
+                    severity="error",
+                )
+            )
+            return False
 
         if exec_ctx is not None:
             ctx_tenant = exec_ctx.tenant_scope.tenant_id

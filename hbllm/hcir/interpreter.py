@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import logging
 import time
@@ -21,6 +23,7 @@ from hbllm.hcir.registers import (
     CallStack,
     RegisterFile,
     VMRuntimeError,
+    is_register_ref,
     is_symbolic_var,
     normalize_var_name,
     resolve_operands,
@@ -916,14 +919,17 @@ class HCIRInterpreter:
             ),
         )
 
-    def _rollback_own_commits(self, tx_ids: list[str]) -> None:
+    def _rollback_own_commits(self, tx_ids: list[str]) -> list[str]:
         """Atomic-stream cleanup: revert this execution's main-manager commits newest-first."""
         tm = self._services.transaction_manager
+        compensated: list[str] = []
         for tx_id in reversed(tx_ids):
             try:
                 tm.rollback(tx_id, reason="stream_atomic_rollback")
-            except Exception:
-                logger.warning("atomic rollback of tx %s failed", tx_id)
+                compensated.append(tx_id)
+            except Exception as exc:
+                logger.warning("atomic rollback of tx %s failed: %s", tx_id, exc)
+        return compensated
 
     async def execute(
         self,
@@ -933,6 +939,7 @@ class HCIRInterpreter:
         initial_bindings: Mapping[str, Any] | None = None,
         step_hook: StepHook | None = None,
         atomic: bool = True,
+        deadline_monotonic: float | None = None,
     ) -> ExecutionResult:
         """Execute an entire ISA v2 instruction stream cleanly within fuel and depth bounds.
 
@@ -944,6 +951,7 @@ class HCIRInterpreter:
         results, annotations, executed_capabilities = [], [], []
         attempted_capabilities: list[str] = []
         failed_capabilities: list[str] = []
+        capability_calls: list[dict[str, Any]] = []
         own_committed_tx_ids: list[str] = []
         own_rejected_txs: list[dict[str, Any]] = []
         stack = CallStack(max_depth=self._max_call_depth, max_fuel=self._max_fuel)
@@ -956,9 +964,27 @@ class HCIRInterpreter:
         stack.push(root_frame)
         last_result: Any = None
         return_value: Any = None
+        compensated_tx_ids: list[str] = []
+
+        def _terminal_event(event_type: str) -> dict[str, Any]:
+            return {
+                "type": event_type,
+                "results": results,
+                "return_value": return_value,
+                "registers": root_frame.registers.snapshot(),
+                "capabilities_used": list(executed_capabilities),
+                "capabilities_attempted": list(attempted_capabilities),
+                "capabilities_failed": list(failed_capabilities),
+                "capability_calls": copy.deepcopy(capability_calls),
+                "committed_tx_ids": list(own_committed_tx_ids),
+                "rejected_txs": list(own_rejected_txs),
+                "compensated_tx_ids": list(compensated_tx_ids),
+            }
 
         try:
             while not stack.is_empty:
+                if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+                    raise VMRuntimeError("VM execution deadline exceeded")
                 frame = stack.current
                 if frame.pc >= len(frame.stream.instructions):
                     stack.pop()
@@ -1111,6 +1137,19 @@ class HCIRInterpreter:
                             "depth": stack.depth,
                         }
                 elif eff_ins.opcode == Opcode.RETURN:
+                    orig_yield = raw_ins.params.get("yield", raw_ins.params.get("value"))
+                    yield_items = (
+                        orig_yield if isinstance(orig_yield, (list, tuple)) else [orig_yield]
+                    )
+                    for item in yield_items:
+                        if (
+                            isinstance(item, str)
+                            and is_register_ref(item)
+                            and not frame.registers.is_bound(item)
+                        ):
+                            raise VMRuntimeError(
+                                f"RETURN yields unbound register reference: {item}"
+                            )
                     raw_yield = eff_ins.params.get("yield", eff_ins.params.get("value"))
                     yield_val = (
                         raw_yield[0]
@@ -1184,13 +1223,15 @@ class HCIRInterpreter:
                             )
                             results.append(result)
                             if atomic:
-                                self._rollback_own_commits(own_committed_tx_ids)
+                                compensated_tx_ids = self._rollback_own_commits(
+                                    own_committed_tx_ids
+                                )
                                 return self._fail_result(
                                     err_msg,
                                     start_time,
                                     total_tokens,
                                     annotations,
-                                    [{"type": "stream_aborted", "results": results}],
+                                    [_terminal_event("stream_aborted")],
                                 )
                     if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
                         cap_name = str(eff_ins.params["capability"])
@@ -1199,6 +1240,17 @@ class HCIRInterpreter:
                             failed_capabilities.append(cap_name)
                         else:
                             executed_capabilities.append(cap_name)
+                        capability_calls.append(
+                            {
+                                "capability": cap_name,
+                                "params": copy.deepcopy(eff_ins.params.get("params") or {}),
+                                "outcome": (
+                                    {"error": result["error"]}
+                                    if "error" in result
+                                    else copy.deepcopy(result.get("result"))
+                                ),
+                            }
+                        )
                     if "error" not in result and "bind" in eff_ins.params:
                         bind_val = (
                             result.get("matches")
@@ -1236,13 +1288,13 @@ class HCIRInterpreter:
                     and result.get("state_matches_snapshot") is False
                 ):
                     if atomic:
-                        self._rollback_own_commits(own_committed_tx_ids)
+                        compensated_tx_ids = self._rollback_own_commits(own_committed_tx_ids)
                     return self._fail_result(
                         str(result.get("error", "Rollback hash mismatch")),
                         start_time,
                         total_tokens,
                         annotations,
-                        [{"type": "stream_aborted", "results": results}],
+                        [_terminal_event("stream_aborted")],
                     )
                 if (
                     step_hook is not None
@@ -1250,6 +1302,10 @@ class HCIRInterpreter:
                 ):
                     break
                 step_counter += 1
+        except asyncio.CancelledError:
+            if atomic:
+                self._rollback_own_commits(own_committed_tx_ids)
+            raise
         except (VMRuntimeError, Exception) as exc:
             logger.error("VM step %d failed: %s", step_counter, exc)
             annotations.append(
@@ -1260,30 +1316,24 @@ class HCIRInterpreter:
                 )
             )
             if atomic:
-                self._rollback_own_commits(own_committed_tx_ids)
-            return self._fail_result(str(exc), start_time, total_tokens, annotations)
+                compensated_tx_ids = self._rollback_own_commits(own_committed_tx_ids)
+            return self._fail_result(
+                str(exc),
+                start_time,
+                total_tokens,
+                annotations,
+                [_terminal_event("stream_aborted")],
+            )
 
         errors = [a.assertion for a in annotations if a.severity == "error"]
         if errors and atomic:
-            self._rollback_own_commits(own_committed_tx_ids)
+            compensated_tx_ids = self._rollback_own_commits(own_committed_tx_ids)
         return ExecutionResult(
             success=not errors,
             error=errors[0] if errors else None,
             errors=errors,
             annotations=annotations,
-            events=[
-                {
-                    "type": "stream_completed",
-                    "results": results,
-                    "return_value": return_value,
-                    "registers": root_frame.registers.snapshot(),
-                    "capabilities_used": executed_capabilities,
-                    "capabilities_attempted": attempted_capabilities,
-                    "capabilities_failed": failed_capabilities,
-                    "committed_tx_ids": list(own_committed_tx_ids),
-                    "rejected_txs": list(own_rejected_txs),
-                }
-            ],
+            events=[_terminal_event("stream_completed")],
             metrics=ExecutionMetrics(
                 elapsed_ms=int((time.monotonic() - start_time) * 1000), tokens_consumed=total_tokens
             ),
@@ -1296,25 +1346,34 @@ class HCIRInterpreter:
         from hbllm.hcir.receipt import ExecutionReceipt
 
         input_ver = self._workspace.snapshot_manager.current_version
+        input_state_hash = self._workspace.graph.content_hash()
         res = await self.execute(stream)
         evt0 = res.events[0] if res.events else {}
         tx_committed_ids = list(evt0.get("committed_tx_ids", []))
         rejected_txs = list(evt0.get("rejected_txs", []))
+        compensated_tx_ids = list(evt0.get("compensated_tx_ids", []))
         caps = list(evt0.get("capabilities_used", []))
         caps_attempted = list(evt0.get("capabilities_attempted", []))
         caps_failed = list(evt0.get("capabilities_failed", []))
+        cap_calls = list(evt0.get("capability_calls", []))
         receipt = ExecutionReceipt(
             process_id=process_id,
             thread_id=thread_id,
             author=stream.author,
             instruction_stream_hash=stream.compute_hash(),
+            instruction_stream_full_hash=stream.compute_full_hash(),
+            semantic_stream_hash=stream.compute_semantic_full_hash(),
             input_snapshot_version=input_ver,
             final_snapshot_version=self._workspace.snapshot_manager.current_version,
+            input_state_hash=input_state_hash,
+            final_state_hash=self._workspace.graph.content_hash(),
             transactions_committed=tx_committed_ids,
             transactions_rejected=rejected_txs,
+            compensated_transactions=compensated_tx_ids,
             capabilities_used=caps,
             capabilities_attempted=caps_attempted,
             capabilities_failed=caps_failed,
+            capability_calls=cap_calls,
             metrics=res.metrics,
             outputs={
                 "results": evt0.get("results", []),

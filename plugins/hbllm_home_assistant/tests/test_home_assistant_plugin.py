@@ -301,6 +301,8 @@ async def test_home_assistant_plugin_message_bus_subscriptions() -> None:
             type=MessageType.COMMAND,
             source_node_id="flutter_app",
             tenant_id=tenant,
+            user_id="guest_eva",
+            is_security_cleared=True,
             topic="home.command",
             payload={
                 "domain": "light",

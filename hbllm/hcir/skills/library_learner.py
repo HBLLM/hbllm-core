@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -575,6 +576,8 @@ class LibraryLearner:
         self.promoted_skills: dict[str, SkillNode] = {}
         self.consolidation_runs: int = 0
         self._seen_receipt_ids: set[str] = set()
+        self._seen_receipt_order: deque[str] = deque()
+        self._max_seen_receipts: int = 4096
         self._consolidated_trace_ids_by_skill: dict[str, set[str]] = {}
 
     def attach_workspace(self, workspace: Any, tenant_id: str | None = None) -> None:
@@ -653,7 +656,11 @@ class LibraryLearner:
         if receipt.execution_id in self._seen_receipt_ids:
             return
         if receipt.success and source_stream is not None:
+            if len(self._seen_receipt_order) >= self._max_seen_receipts:
+                evicted = self._seen_receipt_order.popleft()
+                self._seen_receipt_ids.discard(evicted)
             self._seen_receipt_ids.add(receipt.execution_id)
+            self._seen_receipt_order.append(receipt.execution_id)
             self.record_stream(
                 source_stream,
                 success=True,
@@ -877,6 +884,7 @@ class LibraryLearner:
 
         ops = list(ops_by_id.values())
         commit_ok = True
+        committed_tiers: list[tuple[Any, str]] = []
         if ops and tiered_workspace is not None:
             effective_grant = (
                 grant if grant is not None else getattr(tiered_workspace, "system_grant", None)
@@ -890,16 +898,43 @@ class LibraryLearner:
             )
             for ws in targets:
                 if hasattr(ws, "commit_operations"):
-                    res = ws.commit_operations(
-                        ops, author="library_learner", grant=effective_grant, tenant_id=eff_tenant
-                    )
-                    if not getattr(res, "is_committed", True):
+                    try:
+                        res = ws.commit_operations(
+                            ops,
+                            author="library_learner",
+                            grant=effective_grant,
+                            tenant_id=eff_tenant,
+                        )
+                        if getattr(res, "is_committed", False) is True:
+                            committed_tiers.append((ws, str(getattr(res, "id", ""))))
+                            continue
                         commit_ok = False
                         logger.warning(
-                            "LibraryLearner tier commit rejected on %s; keeping staged skills inactive",
+                            "LibraryLearner tier commit rejected on %s; rolling back prior tiers",
                             getattr(ws, "tier", "workspace"),
                         )
-                        break
+                    except Exception as exc:
+                        commit_ok = False
+                        logger.warning(
+                            "LibraryLearner tier commit raised on %s (%s); rolling back prior tiers",
+                            getattr(ws, "tier", "workspace"),
+                            exc,
+                        )
+                    for prev_ws, prev_tx_id in reversed(committed_tiers):
+                        tm_prev = getattr(prev_ws, "transaction_manager", None)
+                        if prev_tx_id and tm_prev is not None:
+                            try:
+                                tm_prev.rollback(
+                                    prev_tx_id,
+                                    reason="library_learner_multitier_rollback",
+                                )
+                            except Exception as rb_exc:
+                                logger.warning(
+                                    "LibraryLearner rollback of tx %s failed: %s",
+                                    prev_tx_id,
+                                    rb_exc,
+                                )
+                    break
             if (
                 commit_ok
                 and brain is not None
@@ -911,9 +946,10 @@ class LibraryLearner:
         if commit_ok:
             for sid, node in staged_nodes.items():
                 self.promoted_skills[sid] = node
-                self._consolidated_trace_ids_by_skill.setdefault(sid, set()).update(
-                    staged_trace_ids.get(sid, set())
-                )
+                tids = self._consolidated_trace_ids_by_skill.setdefault(sid, set())
+                tids.update(staged_trace_ids.get(sid, set()))
+                if len(tids) > 512:
+                    self._consolidated_trace_ids_by_skill[sid] = set(sorted(tids)[-512:])
         else:
             newly_promoted = []
             total_mdl_gain = 0.0

@@ -28,13 +28,17 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import secrets
 import time
+from collections import OrderedDict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
+from hbllm.hcir.bytecode import _strict_json_dumps
 from hbllm.hcir.delta_transport import (
     _check_timestamp,
     _NonceCache,
@@ -42,12 +46,15 @@ from hbllm.hcir.delta_transport import (
     _sign_payload,
 )
 from hbllm.hcir.identity import HCIRObjectID
+from hbllm.hcir.nodes import EvidenceNode
 from hbllm.hcir.transactions import (
     HCIRTransaction,
     TransactionAnnotation,
+    TransactionOp,
     TransactionOperation,
+    TransactionStatus,
 )
-from hbllm.hcir.types import Provenance
+from hbllm.hcir.types import Provenance, Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
 logger = logging.getLogger(__name__)
@@ -212,10 +219,19 @@ class TransactionSyncProtocol:
         self,
         device_id: str = "local",
         secret_key: str | bytes | None = None,
+        *,
+        allowed_peers: Collection[str] | None = None,
+        allow_broadcast: bool = True,
+        max_synced_cache: int = 4096,
     ) -> None:
         self._device_id = device_id
         self._secret = _require_secret(secret_key)
-        self._synced_tx_ids: set[str] = set()
+        self._allowed_peers: frozenset[str] | None = (
+            frozenset(allowed_peers) if allowed_peers is not None else None
+        )
+        self._allow_broadcast: bool = allow_broadcast
+        self._max_synced_cache: int = max(1, max_synced_cache)
+        self._synced_tx_digests: OrderedDict[tuple[str, str, str], str] = OrderedDict()
         self._nonces = _NonceCache()
         self._conflict_count: int = 0
 
@@ -225,7 +241,7 @@ class TransactionSyncProtocol:
 
     @property
     def synced_count(self) -> int:
-        return len(self._synced_tx_ids)
+        return len(self._synced_tx_digests)
 
     @property
     def conflict_count(self) -> int:
@@ -239,8 +255,13 @@ class TransactionSyncProtocol:
     ) -> TransactionEnvelope:
         """Export a committed transaction as a signed envelope.
 
-        Only committed transactions should be exported.
+        Uncommitted transactions are rejected fail-closed.
         """
+        if transaction.status != TransactionStatus.COMMITTED:
+            raise ValueError(
+                f"Cannot export uncommitted transaction {transaction.id} "
+                f"(status={transaction.status})"
+            )
         envelope = TransactionEnvelope(
             source_device_id=self._device_id,
             target_device_id=target_device_id,
@@ -261,14 +282,40 @@ class TransactionSyncProtocol:
     ) -> bool:
         """Import and apply a remote transaction envelope.
 
-        Verifies HMAC signature, timestamp freshness, nonce replay, tenant
-        match, deduplicates, and commits through the target workspace's own
-        ``transaction_manager``.
+        Verifies HMAC signature, recipient/peer authorization, timestamp freshness,
+        nonce replay, tenant match, durable payload-digest deduplication, and
+        commits atomically with a durable sync-receipt marker.
         """
         # Verify signature (constant-time comparison)
         expected_sig = envelope.compute_signature(self._secret)
         if not hmac.compare_digest(envelope.signature, expected_sig):
             logger.warning("Envelope %s signature mismatch", envelope.envelope_id)
+            return False
+
+        # Recipient and peer authorization boundary
+        if envelope.target_device_id == "broadcast":
+            if not self._allow_broadcast:
+                logger.warning(
+                    "Envelope %s rejected: broadcast disallowed on device %s",
+                    envelope.envelope_id,
+                    self._device_id,
+                )
+                return False
+        elif envelope.target_device_id != self._device_id:
+            logger.warning(
+                "Envelope %s rejected: target %s != local device %s",
+                envelope.envelope_id,
+                envelope.target_device_id,
+                self._device_id,
+            )
+            return False
+
+        if self._allowed_peers is not None and envelope.source_device_id not in self._allowed_peers:
+            logger.warning(
+                "Envelope %s rejected: peer %s not in allowlist",
+                envelope.envelope_id,
+                envelope.source_device_id,
+            )
             return False
 
         # Freshness: bounded clock skew + replayed-nonce rejection
@@ -290,15 +337,73 @@ class TransactionSyncProtocol:
             )
             return False
 
-        # Deduplicate
-        if envelope.transaction_id in self._synced_tx_ids:
+        payload_digest = hashlib.sha256(
+            _strict_json_dumps(
+                {
+                    "transaction_author": envelope.transaction_author,
+                    "operations": envelope.operations,
+                    "annotations": envelope.annotations,
+                    "provenance": envelope.provenance,
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+
+        dedup_key = (envelope.tenant_id, envelope.source_device_id, envelope.transaction_id)
+        receipt_node_id = (
+            "sync_tx_"
+            + hashlib.sha256(
+                f"{envelope.tenant_id}:{envelope.source_device_id}:{envelope.transaction_id}".encode()
+            ).hexdigest()[:24]
+        )
+
+        existing_digest = self._synced_tx_digests.get(dedup_key)
+        if existing_digest is None:
+            existing_marker = target_workspace.get_node(receipt_node_id)
+            if existing_marker is not None and isinstance(existing_marker.properties, dict):
+                raw_digest = existing_marker.properties.get("payload_digest")
+                if isinstance(raw_digest, str) and raw_digest:
+                    existing_digest = raw_digest
+
+        if existing_digest is not None:
+            if existing_digest != payload_digest:
+                self._conflict_count += 1
+                logger.warning(
+                    "Conflicting payload digest for transaction %s from %s",
+                    envelope.transaction_id,
+                    envelope.source_device_id,
+                )
+                return False
             logger.debug("Transaction %s already synced", envelope.transaction_id)
             return True
 
-        # Reconstruct operations
+        # Reconstruct operations plus durable atomic sync marker
         ops = []
         for op_data in envelope.operations:
             ops.append(TransactionOperation.model_validate(op_data))
+        marker = EvidenceNode(
+            id=receipt_node_id,
+            claim_id=envelope.transaction_id,
+            source_uri=f"federation://{envelope.source_device_id}/{envelope.transaction_id}",
+            scope=Scope(tenant_id=envelope.tenant_id),
+            provenance=Provenance(
+                created_by=f"federation:{envelope.source_device_id}",
+                reason=f"Durable sync marker for {envelope.transaction_id}",
+            ),
+            tags=["federation_sync_receipt"],
+            properties={
+                "sync_source_device": envelope.source_device_id,
+                "sync_transaction_id": envelope.transaction_id,
+                "sync_tenant_id": envelope.tenant_id,
+                "payload_digest": payload_digest,
+            },
+        )
+        ops.append(
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id=marker.id,
+                node_data=marker.model_dump(),
+            )
+        )
 
         # Commit through the target workspace's own commit authority
         tx_mgr = target_workspace.transaction_manager
@@ -321,7 +426,9 @@ class TransactionSyncProtocol:
         result = tx_mgr.commit(tx)
 
         if result.is_committed:
-            self._synced_tx_ids.add(envelope.transaction_id)
+            self._synced_tx_digests[dedup_key] = payload_digest
+            if len(self._synced_tx_digests) > self._max_synced_cache:
+                self._synced_tx_digests.popitem(last=False)
             logger.info(
                 "Synced transaction %s from %s",
                 envelope.transaction_id,

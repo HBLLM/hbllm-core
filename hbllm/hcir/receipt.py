@@ -49,10 +49,14 @@ def _canonicalize_receipt_value(val: Any) -> Any:
     if isinstance(val, (list, tuple)):
         return [_canonicalize_receipt_value(v) for v in val]
     if isinstance(val, dict):
-        return {
-            str(k): _canonicalize_receipt_value(v)
-            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
-        }
+        out: dict[str, Any] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"Non-string dict key {k!r} is forbidden in canonical receipt payload"
+                )
+            out[k] = _canonicalize_receipt_value(v)
+        return out
     if hasattr(val, "model_dump"):
         return _canonicalize_receipt_value(val.model_dump())
     raise TypeError(f"Unsupported type {type(val).__name__} in canonical receipt payload")
@@ -76,13 +80,19 @@ class ExecutionReceipt:
     thread_id: str = ""
     author: str = ""
     instruction_stream_hash: str = ""
+    instruction_stream_full_hash: str = ""
+    semantic_stream_hash: str = ""
     input_snapshot_version: int = 0
     final_snapshot_version: int = 0
+    input_state_hash: str = ""
+    final_state_hash: str = ""
     transactions_committed: list[str] = field(default_factory=list)
     transactions_rejected: list[dict[str, str]] = field(default_factory=list)
+    compensated_transactions: list[str] = field(default_factory=list)
     capabilities_used: list[str] = field(default_factory=list)
     capabilities_attempted: list[str] = field(default_factory=list)
     capabilities_failed: list[str] = field(default_factory=list)
+    capability_calls: list[dict[str, Any]] = field(default_factory=list)
     metrics: ExecutionMetrics = field(default_factory=ExecutionMetrics)
     verification_results: list[VerificationStageSummary] = field(default_factory=list)
     outputs: dict[str, Any] = field(default_factory=dict)
@@ -100,13 +110,19 @@ class ExecutionReceipt:
             "thread_id": self.thread_id,
             "author": self.author,
             "stream_hash": self.instruction_stream_hash,
+            "stream_full_hash": self.instruction_stream_full_hash,
+            "semantic_stream_hash": self.semantic_stream_hash,
             "input_ver": self.input_snapshot_version,
             "final_ver": self.final_snapshot_version,
+            "input_state_hash": self.input_state_hash,
+            "final_state_hash": self.final_state_hash,
             "tx_committed": list(self.transactions_committed),
             "tx_rejected": _canonicalize_receipt_value(self.transactions_rejected),
+            "compensated_txs": list(self.compensated_transactions),
             "capabilities_used": list(self.capabilities_used),
             "capabilities_attempted": list(self.capabilities_attempted),
             "capabilities_failed": list(self.capabilities_failed),
+            "capability_calls": _canonicalize_receipt_value(self.capability_calls),
             "metrics": {
                 "elapsed_ms": self.metrics.elapsed_ms,
                 "tokens_consumed": self.metrics.tokens_consumed,
@@ -180,13 +196,19 @@ class ExecutionReceipt:
             "thread_id": self.thread_id,
             "author": self.author,
             "instruction_stream_hash": self.instruction_stream_hash,
+            "instruction_stream_full_hash": self.instruction_stream_full_hash,
+            "semantic_stream_hash": self.semantic_stream_hash,
             "input_snapshot_version": self.input_snapshot_version,
             "final_snapshot_version": self.final_snapshot_version,
+            "input_state_hash": self.input_state_hash,
+            "final_state_hash": self.final_state_hash,
             "transactions_committed": list(self.transactions_committed),
             "transactions_rejected": copy.deepcopy(self.transactions_rejected),
+            "compensated_transactions": list(self.compensated_transactions),
             "capabilities_used": list(self.capabilities_used),
             "capabilities_attempted": list(self.capabilities_attempted),
             "capabilities_failed": list(self.capabilities_failed),
+            "capability_calls": copy.deepcopy(self.capability_calls),
             "metrics": {
                 "elapsed_ms": self.metrics.elapsed_ms,
                 "tokens_consumed": self.metrics.tokens_consumed,
