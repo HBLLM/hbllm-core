@@ -232,7 +232,7 @@ cargo test --workspace && cargo clippy --all-targets -- -D warnings
 ```
 
 - **Pure-Rust First & Crate Split:** Keep pure-Rust core logic in GIL-free `rlib` modules and PyO3 glue in thin `cdylib` shims so crates also compile cleanly into standalone binaries and C/UniFFI mobile targets (Flutter/Android/iOS).
-- **Parity & Fork/Diff:** `NativeGraphAdapter` must match pure-Python semantics during transition (`SubstrateDivergenceError` on divergence); `CognitiveGraph.native_health()` reports substrate status and `graph.fork()` is copy-on-write with `O(dirty)` `workspace.diff_branch()`. See `docs/architecture/graph_substrate.md`.
+- **Parity & Fork/Diff:** `NativeGraphAdapter` must match pure-Python semantics during transition (`SubstrateDivergenceError` on divergence); `CognitiveGraph.native_health()` reports substrate status and `graph.fork()` is copy-on-write with `O(dirty)` `workspace.diff_branch()`. See `docs/architecture/graph-substrate.md`.
 
 ---
 

@@ -17,6 +17,13 @@ This directory contains records of key architectural decisions made for the **HB
 | [0009](0009-epistemic-usage-normative-governance-and-principal-authority.md) | Epistemic Usage Boundaries, Normative Law Hierarchy & Principal Authority | **Implemented (`G0`–`G3`)** | 2026-12-03 |
 | [0010](0010-human-in-the-loop-interventions-and-closed-loop-feedback.md) | Human-in-the-Loop Interventions & Closed-Loop Feedback | **Implemented (`H0`–`H3`)** | 2026-12-05 |
 | [0011](0011-capability-refinement-and-architectural-stability-policy.md) | Capability Refinement & Architectural Stability Policy (CRASP) | **Active (`Phase 1 — Planning Excellence`)** | 2026-12-09 |
+| [0012](0012-verified-state-and-execution-evidence.md) | Verified State and Execution Evidence | **Proposed** | 2026-12-11 |
+| [0013](0013-verified-executable-knowledge-lifecycle.md) | Verified Executable Knowledge Lifecycle | **Proposed** | 2026-12-11 |
+| [0014](0014-unified-belief-evidence-and-causal-semantics.md) | Unified Belief, Evidence and Causal Semantics | **Proposed** | 2026-12-11 |
+| [0015](0015-resource-bounded-reflective-cognition.md) | Resource-Bounded Reflective Cognition | **Proposed** | 2026-12-11 |
+| [0016](0016-open-world-semantic-and-multimodal-generalization.md) | Open-World Semantic and Multimodal Generalization | **Proposed** | 2026-12-11 |
+| [0017](0017-concurrent-and-federated-trust-boundaries.md) | Concurrent and Federated Trust Boundaries | **Proposed** | 2026-12-11 |
+| [0018](0018-autonomous-micro-action-discovery-and-developmental-skill-hierarchy.md) | Autonomous Micro-Action Discovery and Developmental Skill Hierarchy | **Proposed** | 2026-12-11 |
 
 ## ADR Guidelines
 
