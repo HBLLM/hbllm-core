@@ -206,9 +206,15 @@ class CallFrame:
 
     def __post_init__(self) -> None:
         if not self.label_index:
-            self.label_index = {
-                ins.label: idx for idx, ins in enumerate(self.stream.instructions) if ins.label
-            }
+            index: dict[str, int] = {}
+            for idx, ins in enumerate(self.stream.instructions):
+                if ins.label:
+                    if ins.label in index:
+                        raise ValueError(
+                            f"Duplicate branch label '{ins.label}' in InstructionStream"
+                        )
+                    index[ins.label] = idx
+            self.label_index = index
 
 
 class CallStack:

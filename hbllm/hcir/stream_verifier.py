@@ -8,14 +8,34 @@ by the verification pipeline instead of failing at execution time.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from hbllm.hcir.bytecode import InstructionStream, Opcode
+from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.interpreter import SyscallAllowlist
 from hbllm.hcir.nodes import HCIRNodeType
 from hbllm.hcir.registers import is_register_ref
+
+MAX_STREAM_INSTRUCTIONS = 1024
+MAX_CFG_VISITS = 8192
+
+_REG_BIT: dict[str, int] = {f"$r{i}": 1 << i for i in range(8)}
+_BINDING_OPCODES = frozenset(
+    {
+        Opcode.UNIFY,
+        Opcode.CALL,
+        Opcode.QUERY,
+        Opcode.EXECUTE,
+        Opcode.ASSERT,
+        Opcode.RETRACT,
+        Opcode.WAIT,
+        Opcode.FORK,
+        Opcode.MERGE,
+        Opcode.ROLLBACK,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -27,14 +47,41 @@ class StreamIssue:
     instruction_index: int
 
 
-def _bound_registers(stream: InstructionStream, upto: int) -> set[str]:
-    bound: set[str] = set()
-    for ins in stream.instructions[:upto]:
-        for key in ("bind", "bind_all"):
-            reg = ins.params.get(key)
-            if isinstance(reg, str):
-                bound.add(reg)
-    return bound
+def _instruction_bind_mask(ins: Instruction) -> int:
+    """Return bitmask of registers potentially bound by *ins*."""
+    if ins.opcode not in _BINDING_OPCODES:
+        return 0
+    mask = 0
+    for key in ("bind", "bind_all"):
+        spec = ins.params.get(key)
+        if isinstance(spec, str) and spec in _REG_BIT:
+            mask |= _REG_BIT[spec]
+        elif isinstance(spec, dict) and key == "bind":
+            for target_reg in spec.values():
+                if isinstance(target_reg, str) and target_reg in _REG_BIT:
+                    mask |= _REG_BIT[target_reg]
+    return mask
+
+
+def _resolve_branch_target(
+    ins: Instruction,
+    label_map: dict[str, int],
+    n: int,
+) -> tuple[int | None, str | None]:
+    """Resolve a BRANCH target PC or label without silent bool/float coercion."""
+    tlabel = ins.params.get("target_label")
+    tpc = ins.params.get("target_pc")
+    if tlabel is not None:
+        if not isinstance(tlabel, str) or tlabel not in label_map:
+            return None, f"BRANCH target_label '{tlabel}' not found"
+        return label_map[tlabel], None
+    if tpc is not None:
+        if isinstance(tpc, bool) or not isinstance(tpc, int):
+            return None, f"BRANCH target_pc {tpc!r} out of range"
+        if not (0 <= tpc <= n):
+            return None, f"BRANCH target_pc {tpc!r} out of range"
+        return tpc, None
+    return None, "BRANCH missing 'target_label' and 'target_pc'"
 
 
 def verify_stream(
@@ -45,52 +92,52 @@ def verify_stream(
     """Statically verify an ``InstructionStream``; returns issues (errors reject)."""
     allowlist = allowlist or SyscallAllowlist(strict=True)
     issues: list[StreamIssue] = []
-    labels = {ins.label for ins in stream.instructions if ins.label}
     n = len(stream.instructions)
-    # Declared parameters occupy the first parameter registers in the callee frame.
-    param_regs = {f"$r{i}" for i in range(min(8, len(list(parameters or []))))}
+    if n > MAX_STREAM_INSTRUCTIONS:
+        return [
+            StreamIssue(
+                "error",
+                f"Stream length {n} exceeds static verification bound {MAX_STREAM_INSTRUCTIONS}",
+                -1,
+            )
+        ]
 
+    # Build label map while rejecting duplicates (HB-009).
+    label_map: dict[str, int] = {}
+    for idx, ins in enumerate(stream.instructions):
+        if ins.label:
+            if ins.label in label_map:
+                issues.append(StreamIssue("error", f"Duplicate label '{ins.label}'", idx))
+            else:
+                label_map[ins.label] = idx
+
+    # Declared parameters occupy the first parameter registers in the callee frame.
+    param_mask = 0
+    for i in range(min(8, len(list(parameters or [])))):
+        param_mask |= 1 << i
+
+    succs: list[list[int]] = [[] for _ in range(n)]
     for idx, ins in enumerate(stream.instructions):
         params: dict[str, Any] = ins.params
         match ins.opcode:
             case Opcode.RETURN:
-                bound = _bound_registers(stream, idx)
-                for reg in params.get("yield", []) or []:
-                    if (
-                        isinstance(reg, str)
-                        and is_register_ref(reg)
-                        and reg not in bound
-                        and reg not in param_regs
-                    ):
-                        issues.append(
-                            StreamIssue(
-                                "error",
-                                f"RETURN yields register '{reg}' never bound by a prior "
-                                "instruction's bind/bind_all",
-                                idx,
-                            )
-                        )
+                succs[idx] = []
             case Opcode.BRANCH:
-                tlabel, tpc = params.get("target_label"), params.get("target_pc")
-                if tlabel is not None:
-                    if tlabel not in labels:
-                        issues.append(
-                            StreamIssue("error", f"BRANCH target_label '{tlabel}' not found", idx)
-                        )
-                elif tpc is not None:
-                    try:
-                        pc = int(tpc)
-                    except (TypeError, ValueError):
-                        pc = -1
-                    if not (0 <= pc <= n):
-                        issues.append(
-                            StreamIssue("error", f"BRANCH target_pc {tpc!r} out of range", idx)
-                        )
+                target_pc, err = _resolve_branch_target(ins, label_map, n)
+                if err is not None:
+                    issues.append(StreamIssue("error", err, idx))
                 else:
-                    issues.append(
-                        StreamIssue("error", "BRANCH missing 'target_label' and 'target_pc'", idx)
-                    )
+                    assert target_pc is not None
+                    cond = str(params.get("condition", "unconditional"))
+                    next_list: list[int] = []
+                    if cond != "unconditional" and idx + 1 < n:
+                        next_list.append(idx + 1)
+                    if target_pc < n and target_pc not in next_list:
+                        next_list.append(target_pc)
+                    succs[idx] = next_list
             case Opcode.EXECUTE:
+                if idx + 1 < n:
+                    succs[idx] = [idx + 1]
                 capability = str(params.get("capability") or "")
                 if allowlist.classify(capability) != "allowed":
                     issues.append(
@@ -102,6 +149,8 @@ def verify_stream(
                         )
                     )
             case Opcode.ASSERT | Opcode.RETRACT | Opcode.MERGE:
+                if idx + 1 < n:
+                    succs[idx] = [idx + 1]
                 if "author" in params:
                     issues.append(
                         StreamIssue(
@@ -111,6 +160,8 @@ def verify_stream(
                         )
                     )
             case Opcode.QUERY:
+                if idx + 1 < n:
+                    succs[idx] = [idx + 1]
                 if "scope_tenant" in params:
                     issues.append(
                         StreamIssue(
@@ -120,6 +171,8 @@ def verify_stream(
                         )
                     )
             case Opcode.WAIT:
+                if idx + 1 < n:
+                    succs[idx] = [idx + 1]
                 has_event = bool(params.get("event_type") or params.get("event"))
                 has_pattern = params.get("pattern") is not None
                 condition = params.get("condition")
@@ -139,7 +192,57 @@ def verify_stream(
                         )
                     )
             case _:
-                pass
+                if idx + 1 < n:
+                    succs[idx] = [idx + 1]
+
+    # Forward definite-assignment dataflow over the CFG (HB-001, HB-015).
+    if n > 0:
+        in_masks: list[int | None] = [None] * n
+        in_masks[0] = param_mask
+        queue: deque[int] = deque([0])
+        in_queue: set[int] = {0}
+        visits = 0
+
+        while queue:
+            visits += 1
+            if visits > MAX_CFG_VISITS:
+                issues.append(StreamIssue("error", "CFG verification work budget exceeded", -1))
+                return issues
+            cur = queue.popleft()
+            in_queue.discard(cur)
+            cur_in = in_masks[cur]
+            if cur_in is None:
+                continue
+            out_mask = cur_in | _instruction_bind_mask(stream.instructions[cur])
+            for nxt in succs[cur]:
+                prev = in_masks[nxt]
+                merged = out_mask if prev is None else (prev & out_mask)
+                if prev is None or merged != prev:
+                    in_masks[nxt] = merged
+                    if nxt not in in_queue:
+                        queue.append(nxt)
+                        in_queue.add(nxt)
+
+        for idx, ins in enumerate(stream.instructions):
+            if ins.opcode != Opcode.RETURN:
+                continue
+            reach_mask = in_masks[idx]
+            if reach_mask is None:
+                continue
+            for reg in ins.params.get("yield", []) or []:
+                if (
+                    isinstance(reg, str)
+                    and is_register_ref(reg)
+                    and (reach_mask & _REG_BIT.get(reg, 0)) == 0
+                ):
+                    issues.append(
+                        StreamIssue(
+                            "error",
+                            f"RETURN yields register '{reg}' not definitely bound on all "
+                            "reachable paths",
+                            idx,
+                        )
+                    )
     return issues
 
 

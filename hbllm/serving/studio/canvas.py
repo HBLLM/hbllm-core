@@ -161,6 +161,7 @@ class CanvasSessionHub:
         )
         self._ws_rate_windows: dict[int, deque[float]] = defaultdict(deque)
         self._materialized: dict[tuple[str, str], dict[str, ScenePatchOp]] = defaultdict(dict)
+        self._resnapshot_required: set[tuple[str, str]] = set()
         self._flush_task: asyncio.Task[None] | None = None
         self._attached_buses: set[int] = set()
         self._kernel_bus: KernelEventBus | None = None
@@ -312,8 +313,11 @@ class CanvasSessionHub:
 
         self._viewports[key] = patch.viewport
         self._branches[key] = patch.sim_branch
+        if is_full_reset:
+            self._resnapshot_required.discard(key)
         coalesced = _coalesce_ops(self._pending.get(key, []), patch.ops)
         if len(coalesced) > self._max_pending_ops:
+            self._resnapshot_required.add(key)
             if coalesced and coalesced[0].op == ScenePatchOpType.CLEAR:
                 coalesced = [coalesced[0], *coalesced[-(self._max_pending_ops - 1) :]]
             else:
@@ -378,8 +382,16 @@ class CanvasSessionHub:
         emitted: list[ScenePatch] = []
         for key in keys:
             ops = self._pending.pop(key, [])
-            if not ops:
+            resnapshot = key in self._resnapshot_required
+            self._resnapshot_required.discard(key)
+            if not ops and not resnapshot:
                 continue
+            if resnapshot:
+                mat = self._materialized.get(key, {})
+                ops = [
+                    ScenePatchOp(op=ScenePatchOpType.CLEAR),
+                    *sorted(mat.values(), key=lambda o: (o.z, o.id)),
+                ]
             origin, corr_id = self._pending_meta.pop(key, (CanvasEventOrigin.HCIR_PROJECTION, ""))
             self._seq[key] += 1
             base_rev = self._flushed_revisions.get(key, 0)
@@ -430,6 +442,7 @@ class CanvasSessionHub:
         self._seen_correlations.clear()
         self._ws_rate_windows.clear()
         self._materialized.clear()
+        self._resnapshot_required.clear()
 
 
 _canvas_hub = CanvasSessionHub()

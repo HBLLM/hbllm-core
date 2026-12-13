@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from hbllm.hcir.graph import ConceptNode, LearnedRuleNode
+from hbllm.hcir.nodes import NodeLifecycle
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import SecurityLevel
 from hbllm.hcir.workspace import HCIRWorkspaceState
@@ -47,6 +48,8 @@ class HCIRSymbolicWorldTheory:
     barrier_features: set[Any] = field(default_factory=set)
     tool_barrier_affinities: dict[Any, Any] = field(default_factory=dict)
     action_effects: dict[Any, dict[str, Any]] = field(default_factory=dict)
+    _hydrated_rule_ids: set[str] = field(default_factory=set, repr=False)
+    _hydrated_concept_ids: set[str] = field(default_factory=set, repr=False)
 
     def induce_goal(self, feature_id: Any, evidence: str = "") -> None:
         self.goal_features.add(feature_id)
@@ -143,6 +146,8 @@ class HCIRSymbolicWorldTheory:
         )
         count = 0
         filtered_nodes: list[Any] = []
+        seen_rules: set[str] = set()
+        seen_concepts: set[str] = set()
         for g in graphs:
             for node in g.nodes.values():
                 if ws_tenant:
@@ -152,13 +157,25 @@ class HCIRSymbolicWorldTheory:
                     node_tenant = scope.tenant_id
                     if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
                         continue
+                if node.lifecycle in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN):
+                    continue
                 filtered_nodes.append(node)
-                if isinstance(node, LearnedRuleNode) and node.id not in self.learned_rules:
-                    self.learned_rules[node.id] = node
-                    count += 1
-                elif isinstance(node, ConceptNode) and node.id not in self.learned_concepts:
-                    self.learned_concepts[node.id] = node
-                    count += 1
+                if isinstance(node, LearnedRuleNode):
+                    seen_rules.add(node.id)
+                    if self.learned_rules.get(node.id) != node:
+                        self.learned_rules[node.id] = node
+                        count += 1
+                elif isinstance(node, ConceptNode):
+                    seen_concepts.add(node.id)
+                    if self.learned_concepts.get(node.id) != node:
+                        self.learned_concepts[node.id] = node
+                        count += 1
+        for stale_rid in self._hydrated_rule_ids - seen_rules:
+            self.learned_rules.pop(stale_rid, None)
+        for stale_cid in self._hydrated_concept_ids - seen_concepts:
+            self.learned_concepts.pop(stale_cid, None)
+        self._hydrated_rule_ids = seen_rules
+        self._hydrated_concept_ids = seen_concepts
         if filtered_nodes:
             count += self.transition_kb.hydrate_from_nodes(filtered_nodes)
         return count

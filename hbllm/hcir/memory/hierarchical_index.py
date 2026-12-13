@@ -1030,27 +1030,49 @@ class HierarchicalCorpusIndex:
         pending_graph_edges: list[EdgeBatchItem] = []
 
         def _flush_tx() -> None:
-            if pending_graph_edges:
-                self._graph.link_edges_batch(tenant_id, pending_graph_edges)
-                pending_graph_edges.clear()
             if target_ws is None:
+                if pending_graph_edges:
+                    self._graph.link_edges_batch(tenant_id, pending_graph_edges)
+                    pending_graph_edges.clear()
                 pending_nodes.clear()
                 pending_edges.clear()
                 return
             if pending_nodes:
-                target_ws.commit_operations(
-                    list(pending_nodes),
-                    author="hierarchical_index",
-                    tenant_id=tenant_id,
-                )
+                try:
+                    res_nodes = target_ws.commit_operations(
+                        list(pending_nodes),
+                        author="hierarchical_index",
+                        tenant_id=tenant_id,
+                    )
+                    if not getattr(res_nodes, "is_committed", True):
+                        raise RuntimeError(
+                            f"HierarchicalCorpusIndex node commit rejected: {getattr(res_nodes, 'status', 'rejected')}"
+                        )
+                except BaseException:
+                    for op in pending_nodes:
+                        if op.node_id:
+                            committed_node_ids.discard(op.node_id)
+                    self.remove_document(tenant_id, doc_id)
+                    raise
                 pending_nodes.clear()
             if pending_edges:
-                target_ws.commit_operations(
-                    list(pending_edges),
-                    author="hierarchical_index",
-                    tenant_id=tenant_id,
-                )
+                try:
+                    res_edges = target_ws.commit_operations(
+                        list(pending_edges),
+                        author="hierarchical_index",
+                        tenant_id=tenant_id,
+                    )
+                    if not getattr(res_edges, "is_committed", True):
+                        raise RuntimeError(
+                            f"HierarchicalCorpusIndex edge commit rejected: {getattr(res_edges, 'status', 'rejected')}"
+                        )
+                except BaseException:
+                    self.remove_document(tenant_id, doc_id)
+                    raise
                 pending_edges.clear()
+            if pending_graph_edges:
+                self._graph.link_edges_batch(tenant_id, pending_graph_edges)
+                pending_graph_edges.clear()
 
         def _queue_node(node: Any) -> None:
             if node.id in committed_node_ids:
@@ -1471,8 +1493,6 @@ class HierarchicalCorpusIndex:
             claim_count=total_claims,
             contradiction_pairs=tuple(contradictions),
         )
-        self._maps[(tenant_id, doc_id)] = corpus_map
-
         # Update Level-2 map ConceptNode with final summary counts
         committed_node_ids.discard(map_id)
         pending_nodes.append(
@@ -1483,6 +1503,7 @@ class HierarchicalCorpusIndex:
             )
         )
         _flush_tx()
+        self._maps[(tenant_id, doc_id)] = corpus_map
         return corpus_map
 
     # ── Structural & Graph Navigation Helpers ──────────────────────────────────
@@ -1737,14 +1758,18 @@ class HierarchicalCorpusIndex:
                     doc_rel = HCIREdgeType.DEPENDS_ON if is_dep else HCIREdgeType.REFERENCES
                     batch_edges.append((doc_nid, doc_rel.value, other_nid, m.doc_id, sp.span_id))
 
-        if batch_edges:
-            self._graph.link_edges_batch(tenant_id, batch_edges)
         if target_ws is not None and tx_ops:
-            target_ws.commit_operations(
+            res_coll = target_ws.commit_operations(
                 tx_ops,
                 author="hierarchical_index",
                 tenant_id=tenant_id,
             )
+            if not getattr(res_coll, "is_committed", True):
+                raise RuntimeError(
+                    f"HierarchicalCorpusIndex collection commit rejected: {getattr(res_coll, 'status', 'rejected')}"
+                )
+        if batch_edges:
+            self._graph.link_edges_batch(tenant_id, batch_edges)
         return maps
 
     def locate_collection_sections(

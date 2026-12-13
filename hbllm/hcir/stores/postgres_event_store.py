@@ -211,22 +211,48 @@ class PostgresEventStore(IEventStore):
             finally:
                 self._batch_depth -= 1
 
+    def _sync_tail_locked(self, cur: Any, incoming_sequence: int) -> str:
+        """Read and lock the database tail row before hashing a new event."""
+        is_pg = "psycopg" in type(self._conn).__module__
+        if is_pg:
+            cur.execute("SELECT pg_advisory_xact_lock(74291042)")
+            cur.execute(
+                "SELECT sequence, content_hash FROM hcir_events ORDER BY id DESC LIMIT 1 FOR UPDATE"
+            )
+        else:
+            cur.execute("SELECT sequence, content_hash FROM hcir_events ORDER BY id DESC LIMIT 1")
+        row = cur.fetchone()
+        if row is not None:
+            db_seq = int(row[0])
+            db_hash = str(row[1])
+            if db_seq != self._sequence or db_hash != self._last_hash:
+                if incoming_sequence <= db_seq:
+                    raise ValueError(
+                        f"Concurrent event store write conflict: sequence {incoming_sequence} "
+                        f"<= database head {db_seq}"
+                    )
+                self._sequence = db_seq
+                self._last_hash = db_hash
+            return db_hash
+        return self._last_hash
+
     def append(self, event: GraphEvent) -> None:
         """Append an event with full-envelope hash chaining."""
         data_json = json.dumps(event.data, default=str)
         tenant_id = str(event.data.get("tenant_id") or self._tenant_id or "default")
         with self._lock:
-            content_hash = self._hash_event(
-                event.sequence,
-                str(event.event_type),
-                data_json,
-                self._last_hash,
-                author=event.author,
-                tenant_id=tenant_id,
-                timestamp=event.timestamp,
-            )
             cur = self._conn.cursor()
             try:
+                prev_hash = self._sync_tail_locked(cur, event.sequence)
+                content_hash = self._hash_event(
+                    event.sequence,
+                    str(event.event_type),
+                    data_json,
+                    prev_hash,
+                    author=event.author,
+                    tenant_id=tenant_id,
+                    timestamp=event.timestamp,
+                )
                 cur.execute(
                     """
                     INSERT INTO hcir_events
@@ -242,7 +268,7 @@ class PostgresEventStore(IEventStore):
                         float(event.timestamp),
                         data_json,
                         content_hash,
-                        self._last_hash,
+                        prev_hash,
                     ),
                 )
                 if self._batch_depth == 0:

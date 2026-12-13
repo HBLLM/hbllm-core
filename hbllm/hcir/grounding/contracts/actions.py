@@ -61,6 +61,8 @@ class ActionValidationResult:
     requires_human_confirmation: bool = False
     reversibility_verified: bool = True
     validated_at: float = field(default_factory=time.time)
+    intent_id: str = ""
+    payload_digest: str = ""
 
 
 @dataclass(frozen=True)

@@ -45,8 +45,22 @@ class OutcomeBucket:
 class StochasticTransitionModel:
     """Tracks empirical transition outcome distributions across stochastic/POMDP runs."""
 
-    def __init__(self, *, max_states: int = 2048) -> None:
+    def __init__(
+        self,
+        *,
+        max_states: int = 2048,
+        max_outcomes_per_state: int = 32,
+        max_action_priors: int = 512,
+    ) -> None:
+        if isinstance(max_states, bool) or int(max_states) < 1:
+            raise ValueError(f"max_states must be >= 1, got {max_states!r}")
+        if isinstance(max_outcomes_per_state, bool) or int(max_outcomes_per_state) < 1:
+            raise ValueError(f"max_outcomes_per_state must be >= 1, got {max_outcomes_per_state!r}")
+        if isinstance(max_action_priors, bool) or int(max_action_priors) < 1:
+            raise ValueError(f"max_action_priors must be >= 1, got {max_action_priors!r}")
         self.max_states = int(max_states)
+        self.max_outcomes_per_state = int(max_outcomes_per_state)
+        self.max_action_priors = int(max_action_priors)
         self.outcomes: dict[tuple[bytes, str | int, str], dict[bytes, OutcomeBucket]] = {}
         self.action_priors: dict[tuple[str | int, str], dict[str, float]] = {}
         self.non_deterministic_count: int = 0
@@ -84,6 +98,9 @@ class StochasticTransitionModel:
         is_new_branch = curr_sig not in buckets and len(buckets) >= 1
         b = buckets.get(curr_sig)
         if b is None:
+            if len(buckets) >= self.max_outcomes_per_state:
+                lowest_sig = min(buckets, key=lambda sig: buckets[sig].count)
+                buckets.pop(lowest_sig, None)
             b = OutcomeBucket(
                 next_sig=curr_sig,
                 next_facts={
@@ -102,7 +119,13 @@ class StochasticTransitionModel:
             self.non_deterministic_count += 1
 
         ak = (action_id, pkey)
-        ap = self.action_priors.setdefault(ak, {"count": 0.0, "val": 0.0, "fail": 0.0, "win": 0.0})
+        ap = self.action_priors.get(ak)
+        if ap is None:
+            if len(self.action_priors) >= self.max_action_priors:
+                oldest_ak = next(iter(self.action_priors))
+                self.action_priors.pop(oldest_ak, None)
+            ap = {"count": 0.0, "val": 0.0, "fail": 0.0, "win": 0.0}
+            self.action_priors[ak] = ap
         ap["count"] += 1.0
         ap["val"] += float(step_reward)
         if is_failure:

@@ -1813,54 +1813,50 @@ class NativeGraphAdapter:
         if self._native is not None:
             return str(self._native.canonical_hash())
 
-        # Exact Python fallback matching HCIR_STATE_V1 canonical specification
+        # Exact Python fallback matching HCIR_STATE_V2 length-framed canonical specification
+        def _write_len_bytes(raw: bytes) -> None:
+            buf.extend(struct.pack("<Q", len(raw)))
+            buf.extend(raw)
+
         buf = bytearray()
-        buf.extend(b"HCIR_STATE_V1\n")
+        buf.extend(b"HCIR_STATE_V2\n")
 
         node_keys = sorted(self._py_nodes.keys())
         buf.extend(struct.pack("<Q", len(node_keys)))
-        buf.extend(b"\n")
 
         for nk in node_keys:
             node = self._py_nodes[nk]
-            buf.extend(b"NODE:")
-            buf.extend(node["id"].encode("utf-8"))
-            buf.extend(b"|")
-            buf.extend(node["node_type"].encode("utf-8"))
-            buf.extend(b"|")
-            buf.extend(node["lifecycle"].encode("utf-8"))
-            buf.extend(b"|")
+            buf.extend(b"N")
+            _write_len_bytes(node["id"].encode("utf-8"))
+            _write_len_bytes(node["node_type"].encode("utf-8"))
+            _write_len_bytes(node["lifecycle"].encode("utf-8"))
 
             props = node.get("properties", {})
-            for pk in sorted(props.keys()):
-                buf.extend(pk.encode("utf-8"))
-                buf.extend(b"=")
-                buf.extend(str(props[pk]).encode("utf-8"))
-                buf.extend(b";")
-            buf.extend(b"\n")
+            prop_keys = sorted(props.keys())
+            buf.extend(struct.pack("<Q", len(prop_keys)))
+            for pk in prop_keys:
+                _write_len_bytes(str(pk).encode("utf-8"))
+                buf.extend(b"\x01")
+                _write_len_bytes(str(props[pk]).encode("utf-8"))
 
         edge_keys = sorted(self._py_edges.keys())
         buf.extend(struct.pack("<Q", len(edge_keys)))
-        buf.extend(b"\n")
 
         for ek in edge_keys:
             edge = self._py_edges[ek]
-            buf.extend(b"EDGE:")
-            buf.extend(edge["id"].encode("utf-8"))
-            buf.extend(b"|")
-            buf.extend(edge["edge_type"].encode("utf-8"))
-            buf.extend(b"|SRC:")
-            for s in sorted(edge.get("sources", [])):
-                buf.extend(s.encode("utf-8"))
-                buf.extend(b",")
-            buf.extend(b"|TGT:")
-            for t in sorted(edge.get("targets", [])):
-                buf.extend(t.encode("utf-8"))
-                buf.extend(b",")
-            buf.extend(b"|W:")
+            buf.extend(b"E")
+            _write_len_bytes(edge["id"].encode("utf-8"))
+            _write_len_bytes(edge["edge_type"].encode("utf-8"))
+            sources = sorted(edge.get("sources", []))
+            buf.extend(struct.pack("<Q", len(sources)))
+            for s in sources:
+                _write_len_bytes(s.encode("utf-8"))
+            targets = sorted(edge.get("targets", []))
+            buf.extend(struct.pack("<Q", len(targets)))
+            for t in targets:
+                _write_len_bytes(t.encode("utf-8"))
             weight = float(edge.get("weight", 1.0))
             buf.extend(struct.pack("<d", weight))
-            buf.extend(b"\n")
 
         payload = bytes(buf)
         if _native_blake3_hash is not None:

@@ -57,7 +57,7 @@ def test_my_agent_arc_plugin_enforces_constitutional_governance():
         stage for stage in tm._verification_stages if isinstance(stage, ConstitutionalVerifier)
     )
     # Configure a forbidden node type constraint
-    verifier.forbidden_node_types.add("ForbiddenHazardNode")
+    verifier.add_forbidden_node_type("ForbiddenHazardNode")
 
     # Propose a policy-violating transaction
     invalid_tx = HCIRTransaction(

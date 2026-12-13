@@ -189,6 +189,7 @@ class AutonomousEpistemicEngine:
         if workspace is None:
             return 0
         from hbllm.hcir.graph import ConstraintNode, GoalNode
+        from hbllm.hcir.nodes import NodeLifecycle
         from hbllm.hcir.workspace_tiers import TieredWorkspace
 
         count = self.planner.hydrate_from_workspace(workspace)
@@ -198,18 +199,34 @@ class AutonomousEpistemicEngine:
             if isinstance(workspace, TieredWorkspace)
             else ([workspace.graph] if isinstance(workspace, HCIRWorkspaceState) else [])
         )
+        seen_constraints: set[str] = set()
+        seen_goals: set[str] = set()
         for g in graphs:
             for node in g.nodes.values():
-                if isinstance(node, ConstraintNode) and node.id not in self.hydrated_constraints:
-                    self.hydrated_constraints[node.id] = dict(node.properties or {})
-                    count += 1
-                elif isinstance(node, GoalNode) and node.id not in self.planner.goals:
-                    self.planner.goals[node.id] = GoalSpec(
+                if node.lifecycle in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN):
+                    continue
+                if isinstance(node, ConstraintNode):
+                    seen_constraints.add(node.id)
+                    new_props = dict(node.properties or {})
+                    if self.hydrated_constraints.get(node.id) != new_props:
+                        self.hydrated_constraints[node.id] = new_props
+                        count += 1
+                elif isinstance(node, GoalNode):
+                    seen_goals.add(node.id)
+                    new_spec = GoalSpec(
                         goal_id=node.id,
                         target_facts=dict((node.properties or {}).get("target_facts") or {}),
                         description=node.description,
                     )
-                    count += 1
+                    if self.planner.goals.get(node.id) != new_spec:
+                        self.planner.goals[node.id] = new_spec
+                        count += 1
+        for stale_cid in [cid for cid in self.hydrated_constraints if cid not in seen_constraints]:
+            self.hydrated_constraints.pop(stale_cid, None)
+        if graphs:
+            for gid in list(self.planner.goals):
+                if gid not in seen_goals:
+                    self.planner.goals.pop(gid, None)
         return count
 
     def to_transaction_operations(self) -> list[Any]:

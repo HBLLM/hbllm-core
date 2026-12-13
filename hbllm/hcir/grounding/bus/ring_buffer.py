@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import threading
+import time
 from typing import Generic, TypeVar
 
 from hbllm.hcir.grounding.contracts.enums import OverflowPolicy
@@ -68,6 +69,7 @@ class BoundedRingBuffer(Generic[T]):
             or timeout in BLOCK_PRODUCER.
         """
         with self._lock:
+            deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
             # Check if buffer is full
             while len(self._buffer) >= self._capacity:
                 if self._overflow_policy == OverflowPolicy.DROP_OLDEST:
@@ -81,10 +83,17 @@ class BoundedRingBuffer(Generic[T]):
                     self._dropped_count += 1
                     raise BufferOverflowError(f"BoundedRingBuffer full (capacity={self._capacity})")
                 elif self._overflow_policy == OverflowPolicy.BLOCK_PRODUCER:
-                    got_space = self._not_full.wait(timeout=timeout)
-                    if not got_space:
-                        self._dropped_count += 1
-                        return False
+                    remaining: float | None = None
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._dropped_count += 1
+                            return False
+                    got_space = self._not_full.wait(timeout=remaining)
+                    if not got_space and len(self._buffer) >= self._capacity:
+                        if deadline is None or time.monotonic() >= deadline:
+                            self._dropped_count += 1
+                            return False
                 else:
                     self._buffer.popleft()
                     self._dropped_count += 1
@@ -98,12 +107,17 @@ class BoundedRingBuffer(Generic[T]):
     def pop(self, timeout: float | None = None) -> T | None:
         """Pop the oldest item from the buffer, blocking up to timeout seconds."""
         with self._lock:
+            deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
             while len(self._buffer) == 0:
-                if timeout is not None and timeout <= 0:
-                    return None
-                got_item = self._not_empty.wait(timeout=timeout)
+                remaining: float | None = None
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                got_item = self._not_empty.wait(timeout=remaining)
                 if not got_item and len(self._buffer) == 0:
-                    return None
+                    if deadline is None or time.monotonic() >= deadline:
+                        return None
 
             item = self._buffer.popleft()
             self._total_dequeued += 1

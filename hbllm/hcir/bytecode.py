@@ -65,12 +65,16 @@ class Instruction(BaseModel):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def _canonical_instructions(instructions: list[Instruction]) -> list[dict[str, Any]]:
+def _canonical_instructions(
+    instructions: list[Instruction], *, include_cost: bool = False
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for ins in instructions:
         entry: dict[str, Any] = {"opcode": ins.opcode.value, "params": ins.params}
         if ins.label is not None:
             entry["label"] = ins.label
+        if include_cost:
+            entry["cost_estimate"] = ins.cost_estimate
         items.append(entry)
     return items
 
@@ -95,12 +99,13 @@ class InstructionStream(BaseModel):
         self.instructions.append(instruction)
 
     def compute_hash(self) -> str:
-        """Compute canonical deterministic SHA256 checksum (independent of random UUIDs)."""
+        """Compute canonical deterministic SHA256 checksum including cost estimates."""
         payload = json.dumps(
             {
+                "version": "v2",
                 "author": self.author,
                 "description": self.description,
-                "instructions": _canonical_instructions(self.instructions),
+                "instructions": _canonical_instructions(self.instructions, include_cost=True),
             },
             sort_keys=True,
             default=str,

@@ -445,8 +445,9 @@ class SchemaVerifier:
         transaction: HCIRTransaction,
         workspace: HCIRWorkspaceState,
     ) -> bool:
+        effective_nodes: dict[str, dict[str, Any]] = {}
         for op in transaction.operations:
-            if not self._verify_op(op, workspace, transaction):
+            if not self._verify_op(op, workspace, transaction, effective_nodes):
                 return False
         return True
 
@@ -455,6 +456,7 @@ class SchemaVerifier:
         op: TransactionOperation,
         workspace: HCIRWorkspaceState,
         transaction: HCIRTransaction,
+        effective_nodes: dict[str, dict[str, Any]],
     ) -> bool:
         if op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE):
             if op.node_data is None:
@@ -489,6 +491,9 @@ class SchemaVerifier:
                             f"{issue.message}",
                         )
                         return False
+            nid = op.node_id or op.node_data.get("id")
+            if nid:
+                effective_nodes[str(nid)] = dict(op.node_data)
 
         elif op.op == TransactionOp.MODIFY_NODE:
             if not op.node_id:
@@ -503,30 +508,35 @@ class SchemaVerifier:
                     "MODIFY_NODE: changes may not alter 'id' or 'node_type'",
                 )
                 return False
-            bytecode_stream = op.changes.get("bytecode_stream")
-            if bytecode_stream is not None:
-                from hbllm.hcir.stream_verifier import verify_stream_data
-
+            base_state = effective_nodes.get(op.node_id)
+            if base_state is None:
                 existing_node = workspace.get_node(op.node_id)
-                params = op.changes.get(
-                    "parameters",
-                    getattr(existing_node, "parameters", None)
-                    if existing_node is not None
-                    else None,
-                )
-                for issue in verify_stream_data(bytecode_stream, parameters=params):
-                    if issue.severity == "error":
-                        self._reject(
-                            transaction,
-                            f"MODIFY_NODE: bytecode_stream instruction {issue.instruction_index}: "
-                            f"{issue.message}",
-                        )
-                        return False
+                if existing_node is not None:
+                    base_state = existing_node.model_dump()
+            merged_state = dict(base_state) if base_state is not None else {}
+            merged_state.update(op.changes)
+            effective_nodes[op.node_id] = merged_state
+            if "bytecode_stream" in op.changes or "parameters" in op.changes:
+                bytecode_stream = merged_state.get("bytecode_stream")
+                if bytecode_stream is not None:
+                    from hbllm.hcir.stream_verifier import verify_stream_data
+
+                    for issue in verify_stream_data(
+                        bytecode_stream, parameters=merged_state.get("parameters")
+                    ):
+                        if issue.severity == "error":
+                            self._reject(
+                                transaction,
+                                f"MODIFY_NODE: bytecode_stream instruction {issue.instruction_index}: "
+                                f"{issue.message}",
+                            )
+                            return False
 
         elif op.op == TransactionOp.REMOVE_NODE:
             if not op.node_id:
                 self._reject(transaction, "REMOVE_NODE: missing node_id")
                 return False
+            effective_nodes.pop(op.node_id, None)
 
         elif op.op in (TransactionOp.ADD_EDGE, TransactionOp.UPSERT_EDGE):
             if op.edge_data is None:
@@ -667,6 +677,9 @@ class PolicyVerifier:
 class BranchModeVerifier:
     """Enforces BranchMode mutation rules (LIVE, SIMULATION, REPLAY, TRAINING)."""
 
+    def __init__(self, *, allow_isolated_replay: bool = False) -> None:
+        self._allow_isolated_replay = allow_isolated_replay
+
     def verify(
         self,
         transaction: HCIRTransaction,
@@ -676,7 +689,9 @@ class BranchModeVerifier:
 
         mode = workspace.branch_mode
 
-        if mode == BranchMode.REPLAY:
+        if mode == BranchMode.REPLAY and not (
+            self._allow_isolated_replay and workspace.branch_name != "main"
+        ):
             # Replay mode is strictly read-only for persistent workspace state
             transaction.annotations.append(
                 TransactionAnnotation(

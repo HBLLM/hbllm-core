@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 from collections import OrderedDict
@@ -20,9 +21,20 @@ class TrustInterceptor:
     and forwards malicious/invalid messages to the DLQ.
     """
 
-    def __init__(self, registry: ServiceRegistry, bus: MessageBus | None = None):
+    def __init__(
+        self,
+        registry: ServiceRegistry,
+        bus: MessageBus | None = None,
+        *,
+        trusted_local_sources: frozenset[str] = frozenset(),
+        local_bus_secret: str | None = None,
+        allow_unsigned_registered: bool = False,
+    ):
         self.registry = registry
         self.bus = bus
+        self._trusted_local_sources = frozenset(trusted_local_sources)
+        self._local_bus_secret = local_bus_secret
+        self._allow_unsigned_registered = allow_unsigned_registered
         self._seen_messages: OrderedDict[str, float] = OrderedDict()
         self._max_seen = 10000
 
@@ -33,30 +45,7 @@ class TrustInterceptor:
         """
         source = message.source_node_id
 
-        # Well-known system sources bypass all checks
-        if source in (
-            "system",
-            "api_server",
-            "pipeline",
-            "studio",
-            "audio_ws",
-            "registry",
-            "autonomy",
-            "autonomy_core",
-            "proactive_processor",
-            "synapse_gateway",
-            "hcir_bus_bridge",
-            "notification_gateway",
-            "perception_fuser",
-            "temporal_fuser",
-            "ambient_audio_classifier",
-            "epistemic_loop",
-            "executive_cortex",
-            "reality_graph",
-        ):
-            return message
-
-        # 1. Replay Protection
+        # 1. Replay Protection applies to ALL messages (no source bypass)
         if message.id in self._seen_messages:
             logger.warning(
                 "[TrustInterceptor] Replay attack detected! Dropping message %s", message.id
@@ -68,7 +57,7 @@ class TrustInterceptor:
         if len(self._seen_messages) > self._max_seen:
             self._seen_messages.popitem(last=False)
 
-        # 2. Revocation Check
+        # 2. Revocation Check applies to ALL messages
         if await self.registry.is_revoked(source):
             logger.warning(
                 "[TrustInterceptor] Message from revoked node! Dropping message %s", message.id
@@ -76,15 +65,35 @@ class TrustInterceptor:
             await self._send_to_dlq(message, "node_revoked")
             return None
 
-        # 3. Registered internal nodes are trusted when they send unsigned messages
-        #    (they are part of the brain). If a signature IS present, we still
-        #    verify it to catch forged payloads.
-        base_node = source.split(".")[0]  # e.g. "memory_system.sleep" → "memory_system"
-        is_registered = source in self.registry._nodes or base_node in self.registry._nodes
-        if is_registered and not message.signature:
+        # 3. Explicitly authorized local-process system sources (must match pinned
+        # allowlist and local bus secret when configured; never bare source strings).
+        if source in self._trusted_local_sources:
+            if self._local_bus_secret is not None:
+                provided = (
+                    str(message.headers.get("x-hbllm-local-secret", ""))
+                    if getattr(message, "headers", None)
+                    else ""
+                )
+                if provided and hmac.compare_digest(provided, self._local_bus_secret):
+                    return message
+                logger.warning(
+                    "[TrustInterceptor] Local source '%s' missing valid bus secret; dropping %s",
+                    source,
+                    message.id,
+                )
+                await self._send_to_dlq(message, "invalid_local_secret")
+                return None
             return message
 
-        # 4. Signature Verification (only for external/unknown nodes)
+        # 4. Exact registered node without signature (only if explicitly permitted for internal bus)
+        if (
+            self._allow_unsigned_registered
+            and source in self.registry._nodes
+            and not message.signature
+        ):
+            return message
+
+        # 5. Cryptographic Signature Verification (fail-closed)
         is_valid = await self.registry.verify_message(message)
         if not is_valid:
             logger.warning(

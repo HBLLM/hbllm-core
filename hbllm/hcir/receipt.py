@@ -23,14 +23,39 @@ Receipt Anatomy::
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 from hbllm.hcir.abi import ExecutionMetrics
+
+
+def _canonicalize_receipt_value(val: Any) -> Any:
+    """Validate and canonicalize receipt values without lossy ``default=str`` fallback."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite float {val!r} is forbidden in canonical receipt digest")
+        return val
+    if isinstance(val, Enum):
+        return _canonicalize_receipt_value(val.value)
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_receipt_value(v) for v in val]
+    if isinstance(val, dict):
+        return {
+            str(k): _canonicalize_receipt_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if hasattr(val, "model_dump"):
+        return _canonicalize_receipt_value(val.model_dump())
+    raise TypeError(f"Unsupported type {type(val).__name__} in canonical receipt payload")
 
 
 @dataclass
@@ -44,7 +69,7 @@ class VerificationStageSummary:
 
 @dataclass
 class ExecutionReceipt:
-    """An immutable certificate of cognitive execution."""
+    """Certificate of cognitive execution with canonical full-coverage SHA-256 digest."""
 
     execution_id: str = field(default_factory=lambda: f"rcpt_{uuid.uuid4().hex[:12]}")
     process_id: str = ""
@@ -56,15 +81,65 @@ class ExecutionReceipt:
     transactions_committed: list[str] = field(default_factory=list)
     transactions_rejected: list[dict[str, str]] = field(default_factory=list)
     capabilities_used: list[str] = field(default_factory=list)
+    capabilities_attempted: list[str] = field(default_factory=list)
+    capabilities_failed: list[str] = field(default_factory=list)
     metrics: ExecutionMetrics = field(default_factory=ExecutionMetrics)
     verification_results: list[VerificationStageSummary] = field(default_factory=list)
     outputs: dict[str, Any] = field(default_factory=dict)
     success: bool = True
     error: str | None = None
     timestamp: float = field(default_factory=time.time)
+    receipt_version: str = "2"
+    _sealed_hash: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _canonical_payload_dict(self) -> dict[str, Any]:
+        return {
+            "receipt_version": self.receipt_version,
+            "execution_id": self.execution_id,
+            "process_id": self.process_id,
+            "thread_id": self.thread_id,
+            "author": self.author,
+            "stream_hash": self.instruction_stream_hash,
+            "input_ver": self.input_snapshot_version,
+            "final_ver": self.final_snapshot_version,
+            "tx_committed": list(self.transactions_committed),
+            "tx_rejected": _canonicalize_receipt_value(self.transactions_rejected),
+            "capabilities_used": list(self.capabilities_used),
+            "capabilities_attempted": list(self.capabilities_attempted),
+            "capabilities_failed": list(self.capabilities_failed),
+            "metrics": {
+                "elapsed_ms": self.metrics.elapsed_ms,
+                "tokens_consumed": self.metrics.tokens_consumed,
+                "api_calls": self.metrics.api_calls,
+                "memory_bytes": self.metrics.memory_bytes,
+            },
+            "verification_results": [
+                {
+                    "stage": v.stage_name,
+                    "passed": bool(v.passed),
+                    "annotations": list(v.annotations),
+                }
+                for v in self.verification_results
+            ],
+            "outputs": _canonicalize_receipt_value(self.outputs),
+            "success": bool(self.success),
+            "error": self.error,
+            "timestamp": _canonicalize_receipt_value(self.timestamp),
+        }
 
     def compute_certificate_hash(self) -> str:
-        """Compute SHA256 checksum of the receipt fields for audit verification."""
+        """Compute full 256-bit (64-hex) canonical SHA-256 digest of the receipt."""
+        payload = json.dumps(
+            self._canonical_payload_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def compute_legacy_v1_hash(self) -> str:
+        """Legacy v1 16-hex digest helper retained solely for v1 migration verification."""
         payload = json.dumps(
             {
                 "execution_id": self.execution_id,
@@ -81,9 +156,25 @@ class ExecutionReceipt:
         )
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
+    def seal(self) -> str:
+        """Freeze the expected canonical digest on the receipt."""
+        digest = self.compute_certificate_hash()
+        self._sealed_hash = digest
+        return digest
+
+    def verify_certificate_hash(self, expected_hash: str | None = None) -> bool:
+        """Verify receipt contents match *expected_hash* (or sealed hash)."""
+        target = expected_hash if expected_hash is not None else self._sealed_hash
+        if not target:
+            return False
+        if self.receipt_version == "1" and len(target) == 16:
+            return self.compute_legacy_v1_hash() == target
+        return self.compute_certificate_hash() == target
+
     def to_dict(self) -> dict[str, Any]:
-        """Serialize receipt to a dictionary."""
+        """Serialize receipt to an independent deep-copied dictionary."""
         return {
+            "receipt_version": self.receipt_version,
             "execution_id": self.execution_id,
             "process_id": self.process_id,
             "thread_id": self.thread_id,
@@ -91,9 +182,11 @@ class ExecutionReceipt:
             "instruction_stream_hash": self.instruction_stream_hash,
             "input_snapshot_version": self.input_snapshot_version,
             "final_snapshot_version": self.final_snapshot_version,
-            "transactions_committed": self.transactions_committed,
-            "transactions_rejected": self.transactions_rejected,
-            "capabilities_used": self.capabilities_used,
+            "transactions_committed": list(self.transactions_committed),
+            "transactions_rejected": copy.deepcopy(self.transactions_rejected),
+            "capabilities_used": list(self.capabilities_used),
+            "capabilities_attempted": list(self.capabilities_attempted),
+            "capabilities_failed": list(self.capabilities_failed),
             "metrics": {
                 "elapsed_ms": self.metrics.elapsed_ms,
                 "tokens_consumed": self.metrics.tokens_consumed,
@@ -104,11 +197,11 @@ class ExecutionReceipt:
                 {
                     "stage": v.stage_name,
                     "passed": v.passed,
-                    "annotations": v.annotations,
+                    "annotations": list(v.annotations),
                 }
                 for v in self.verification_results
             ],
-            "outputs": self.outputs,
+            "outputs": copy.deepcopy(self.outputs),
             "success": self.success,
             "error": self.error,
             "timestamp": self.timestamp,
@@ -117,26 +210,34 @@ class ExecutionReceipt:
 
 
 class ReceiptStore:
-    """In-memory or persistent store for ExecutionReceipt certificates."""
+    """Store for ExecutionReceipt certificates isolating stored copies via sealing."""
 
     def __init__(self) -> None:
         self._receipts: dict[str, ExecutionReceipt] = {}
 
     def store(self, receipt: ExecutionReceipt) -> None:
-        """Store an execution receipt."""
-        self._receipts[receipt.execution_id] = receipt
+        """Seal and store an independent snapshot of *receipt*."""
+        snapshot = copy.deepcopy(receipt)
+        digest = snapshot.seal()
+        existing = self._receipts.get(snapshot.execution_id)
+        if existing is not None and existing.compute_certificate_hash() != digest:
+            raise ValueError(
+                f"Receipt ID collision for '{snapshot.execution_id}' with differing digest"
+            )
+        self._receipts[snapshot.execution_id] = snapshot
 
     def get(self, execution_id: str) -> ExecutionReceipt | None:
-        """Retrieve a receipt by ID."""
-        return self._receipts.get(execution_id)
+        """Retrieve an independent copy of a stored receipt by ID."""
+        stored = self._receipts.get(execution_id)
+        return copy.deepcopy(stored) if stored is not None else None
 
     def list_by_author(self, author: str) -> list[ExecutionReceipt]:
-        """List all receipts generated by a specific author."""
-        return [r for r in self._receipts.values() if r.author == author]
+        """List independent copies of receipts generated by *author*."""
+        return [copy.deepcopy(r) for r in self._receipts.values() if r.author == author]
 
     def list_by_process(self, process_id: str) -> list[ExecutionReceipt]:
-        """List receipts bound to a cognitive process."""
-        return [r for r in self._receipts.values() if r.process_id == process_id]
+        """List independent copies of receipts bound to *process_id*."""
+        return [copy.deepcopy(r) for r in self._receipts.values() if r.process_id == process_id]
 
     @property
     def count(self) -> int:

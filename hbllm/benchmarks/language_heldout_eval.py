@@ -176,6 +176,59 @@ def _seed_heldout_graph_chains(system: Any) -> None:
     )
 
 
+_ABSTENTION_MARKERS = (
+    "do not have sufficient",
+    "do not have enough",
+    "not have enough evidence",
+    "i do not know",
+    "i don't know",
+    "unable to verify",
+)
+
+
+def _evaluate_case_response(case: dict[str, Any], res: Any) -> tuple[bool, str]:
+    """Verify semantic, epistemic, and polarity correctness beyond loose substrings."""
+    resp = (getattr(res, "response_text", "") or "").strip()
+    if not bool(getattr(res, "is_success", False)) or not resp:
+        return False, "unsuccessful_or_empty_response"
+
+    low = resp.lower()
+    expect_subs = [str(s) for s in (case.get("expect_substrings") or ())]
+    expect_all = [str(s) for s in (case.get("expect_all_substrings") or ())]
+    forbid_subs = [str(s) for s in (case.get("forbid_substrings") or ())]
+    expect_known = case.get("expect_known")
+    expect_contradiction = case.get("expect_contradiction")
+
+    for forbidden in forbid_subs:
+        if forbidden.lower() in low:
+            return False, f"forbidden_substring:{forbidden}"
+
+    for required in expect_all:
+        if required.lower() not in low:
+            return False, f"missing_required_substring:{required}"
+
+    if expect_subs and not any(sub.lower() in low for sub in expect_subs):
+        return False, "missing_expected_substring"
+
+    expects_abstention = expect_known is False or any(
+        marker in s.lower()
+        for s in (*expect_subs, *expect_all)
+        for marker in ("do not", "don't", "not have", "insufficient", "unknown")
+    )
+    if not expects_abstention and any(marker in low for marker in _ABSTENTION_MARKERS):
+        return False, "unexpected_abstention"
+
+    if expect_contradiction is True and "contradict" not in low:
+        return False, "missing_contradiction_signal"
+
+    if expect_known is not None:
+        ep = getattr(res, "epistemic_state", None)
+        if ep is None or bool(getattr(ep, "is_known", None)) != bool(expect_known):
+            return False, "epistemic_known_mismatch"
+
+    return True, ""
+
+
 def run_language_heldout_eval(
     manifest_path: Path | str = _DEFAULT_MANIFEST,
     *,
@@ -192,50 +245,53 @@ def run_language_heldout_eval(
     cat_ok: dict[str, int] = defaultdict(int)
     failures: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="hbllm_lang_heldout_") as tmp_dir:
-        ont_path = Path(tmp_dir) / "heldout_ontology.db"
-        _seed_heldout_ontology(ont_path)
-        system = build_cognitive_system(
-            CognitiveSystemConfig(
-                world_id="language_heldout_eval",
-                memory_dir=None,
-                seed_ontology_path=ont_path,
-                enable_grounding=False,
-                enable_brain_llm=enable_brain_llm,
-                enable_autonomous_curiosity=False,
+    def _run_session(session_cases: list[dict[str, Any]]) -> None:
+        with tempfile.TemporaryDirectory(prefix="hbllm_lang_heldout_") as tmp_dir:
+            ont_path = Path(tmp_dir) / "heldout_ontology.db"
+            _seed_heldout_ontology(ont_path)
+            system = build_cognitive_system(
+                CognitiveSystemConfig(
+                    world_id="language_heldout_eval",
+                    memory_dir=None,
+                    seed_ontology_path=ont_path,
+                    enable_grounding=False,
+                    enable_brain_llm=enable_brain_llm,
+                    enable_autonomous_curiosity=False,
+                )
             )
-        )
-        try:
-            _seed_heldout_graph_chains(system)
-            for case in cases:
-                cid = str(case.get("id", "unknown"))
-                cat = str(case.get("category", "uncategorized"))
-                utt = str(case.get("utterance", ""))
-                expect_subs = [str(s) for s in (case.get("expect_substrings") or ())]
-                expect_known = case.get("expect_known")
+            try:
+                _seed_heldout_graph_chains(system)
+                for case in session_cases:
+                    cid = str(case.get("id", "unknown"))
+                    cat = str(case.get("category", "uncategorized"))
+                    utt = str(case.get("utterance", ""))
+                    cat_tot[cat] += 1
+                    res = system.process_dialogue(utt)
+                    ok, reason = _evaluate_case_response(case, res)
+                    resp = getattr(res, "response_text", "") or ""
+                    if ok:
+                        cat_ok[cat] += 1
+                    else:
+                        failures.append(
+                            {
+                                "id": cid,
+                                "category": cat,
+                                "utterance": utt,
+                                "reason": reason,
+                                "response": resp[:160],
+                            }
+                        )
+            finally:
+                ont_store = system.services.extensions.get("ontology_store")
+                if ont_store is not None and hasattr(ont_store, "close"):
+                    ont_store.close()
 
-                cat_tot[cat] += 1
-                res = system.process_dialogue(utt)
-                resp = getattr(res, "response_text", "") or ""
-                ok = bool(getattr(res, "is_success", False)) and bool(resp.strip())
-                if ok and expect_subs:
-                    low = resp.lower()
-                    ok = any(sub.lower() in low for sub in expect_subs)
-                if ok and expect_known is not None:
-                    ep = getattr(res, "epistemic_state", None)
-                    if ep is None or bool(getattr(ep, "is_known", None)) != bool(expect_known):
-                        ok = False
-
-                if ok:
-                    cat_ok[cat] += 1
-                else:
-                    failures.append(
-                        {"id": cid, "category": cat, "utterance": utt, "response": resp[:160]}
-                    )
-        finally:
-            ont_store = system.services.extensions.get("ontology_store")
-            if ont_store is not None and hasattr(ont_store, "close"):
-                ont_store.close()
+    shared_cases = [c for c in cases if not bool(c.get("isolated", False))]
+    isolated_cases = [c for c in cases if bool(c.get("isolated", False))]
+    if shared_cases:
+        _run_session(shared_cases)
+    for iso_case in isolated_cases:
+        _run_session([iso_case])
 
     total = len(cases)
     passed = sum(cat_ok.values())

@@ -8,6 +8,7 @@ repeated delayed coincidences into ``TransitionKnowledgeBase`` causal rules.
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,16 +62,22 @@ class SpikingEligibilityTracker:
         self,
         *,
         max_traces: int = 64,
+        max_coincidences: int = 1024,
         tau_steps: float = 3.0,
         tau_sec: float = 3.0,
         prune_floor: float = 0.05,
     ) -> None:
         self._max_traces = max(1, int(max_traces))
+        self._max_coincidences = max(1, int(max_coincidences))
         self._tau_steps = max(0.1, float(tau_steps))
         self._tau_sec = max(0.1, float(tau_sec))
         self._prune_floor = max(0.0, float(prune_floor))
         self._traces: dict[str, _TraceEntry] = {}
         self._coincidences: dict[tuple[str, str], tuple[int, float]] = {}
+        self._seen_events: deque[tuple[str, str]] = deque(maxlen=max(64, self._max_coincidences))
+        self._seen_event_set: set[tuple[str, str]] = set()
+        self._pair_witnesses: dict[tuple[str, str], set[Any]] = {}
+        self._episode_epoch: int = 0
         self._last_step: int | None = None
         self._last_timestamp: float | None = None
 
@@ -154,18 +161,49 @@ class SpikingEligibilityTracker:
         min_trace: float = 0.25,
         promote_coincidences: int = 2,
         transition_kb: Any | None = None,
+        event_id: str | None = None,
+        episode_id: str | None = None,
     ) -> list[DelayedCausalCandidate]:
         """Attribute an observed effect across currently active eligibility traces."""
         cur_step, cur_ts = self._advance_all(step=step, timestamp=timestamp)
+        if event_id is not None:
+            ev_key = (str(event_id), str(effect_signature))
+            if ev_key in self._seen_event_set:
+                return []
+            if len(self._seen_events) == self._seen_events.maxlen:
+                evicted = self._seen_events.popleft()
+                self._seen_event_set.discard(evicted)
+            self._seen_events.append(ev_key)
+            self._seen_event_set.add(ev_key)
+
+        witness_key = (
+            f"ep:{episode_id}"
+            if episode_id is not None
+            else f"epoch:{self._episode_epoch}:step:{cur_step}"
+        )
         candidates: list[DelayedCausalCandidate] = []
         for entry in self._traces.values():
             if entry.strength < min_trace:
                 continue
             pair = (entry.action_key, effect_signature)
-            prev_n, prev_mean = self._coincidences.get(pair, (0, 0.0))
-            new_n = prev_n + 1
-            new_mean = ((prev_mean * prev_n) + entry.strength) / new_n
-            self._coincidences[pair] = (new_n, new_mean)
+            witnesses = self._pair_witnesses.get(pair)
+            if witnesses is None:
+                if len(self._coincidences) >= self._max_coincidences:
+                    oldest_pair = next(iter(self._coincidences))
+                    self._coincidences.pop(oldest_pair, None)
+                    self._pair_witnesses.pop(oldest_pair, None)
+                witnesses = set()
+                self._pair_witnesses[pair] = witnesses
+            if witness_key in witnesses:
+                # Duplicate call for the same episode/step witness does not inflate support.
+                prev_n, prev_mean = self._coincidences.get(pair, (len(witnesses), entry.strength))
+                new_n, new_mean = prev_n, prev_mean
+            else:
+                witnesses.add(witness_key)
+                prev_n, prev_mean = self._coincidences.get(pair, (0, 0.0))
+                new_n = prev_n + 1
+                new_mean = ((prev_mean * prev_n) + entry.strength) / new_n
+                self._coincidences[pair] = (new_n, new_mean)
 
             conf = max(0.05, min(0.98, 1.0 - math.exp(-0.75 * new_mean * min(new_n, 4))))
             lag_steps = max(0, cur_step - entry.last_step)
@@ -180,7 +218,12 @@ class SpikingEligibilityTracker:
                 confidence=round(conf, 4),
             )
             candidates.append(cand)
-            if new_n >= promote_coincidences and transition_kb is not None:
+            distinct_episodes = len({str(w).split(":step:", 1)[0] for w in witnesses})
+            if (
+                new_n >= promote_coincidences
+                and distinct_episodes >= promote_coincidences
+                and transition_kb is not None
+            ):
                 transition_kb.record_causal_rule(
                     entry.action_key,
                     effect_signature,
@@ -200,5 +243,9 @@ class SpikingEligibilityTracker:
         self._traces.clear()
         self._last_step = None
         self._last_timestamp = None
+        self._episode_epoch += 1
         if not retain_coincidences:
             self._coincidences.clear()
+            self._pair_witnesses.clear()
+            self._seen_events.clear()
+            self._seen_event_set.clear()

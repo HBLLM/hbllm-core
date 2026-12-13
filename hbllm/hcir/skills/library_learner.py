@@ -349,6 +349,19 @@ def anti_unify_streams(
         }
         body.insert(0, _make_instruction(Opcode.UNIFY, 5, pattern=unify_pattern, bind="$r0"))
 
+    bound_regs = [
+        str(ins.params[key])
+        for ins in body
+        for key in ("bind", "bind_all")
+        if isinstance(ins.params.get(key), str) and str(ins.params.get(key)).startswith("$r")
+    ]
+    if parameters or "$r0" in bound_regs:
+        yield_regs = ["$r0"]
+    elif bound_regs:
+        yield_regs = [bound_regs[-1]]
+    else:
+        yield_regs = []
+
     if skill_name:
         macro_name = skill_name
     elif capabilities:
@@ -361,9 +374,9 @@ def anti_unify_streams(
     stream = InstructionStream(
         author="library_learner",
         description=f"Anti-unified macro {macro_name}",
-        instructions=[*body, _make_instruction(Opcode.RETURN, 0, **{"yield": ["$r0"]})],
+        instructions=[*body, _make_instruction(Opcode.RETURN, 0, **{"yield": yield_regs})],
     )
-    candidate_id = stream.compute_hash()[:12]
+    candidate_id = stream.semantic_hash()[:12]
     precondition: dict[str, Any] = {
         "capabilities": list(dict.fromkeys(capabilities)),
         "roles": [p["role"] for p in parameters if p["role"]],
@@ -561,6 +574,8 @@ class LibraryLearner:
         self.wake_traces: list[WakeTraceRecord] = []
         self.promoted_skills: dict[str, SkillNode] = {}
         self.consolidation_runs: int = 0
+        self._seen_receipt_ids: set[str] = set()
+        self._consolidated_trace_ids_by_skill: dict[str, set[str]] = {}
 
     def attach_workspace(self, workspace: Any, tenant_id: str | None = None) -> None:
         self._tiered_workspace = workspace
@@ -635,7 +650,10 @@ class LibraryLearner:
         human_reward: float | None = None,
     ) -> None:
         """Buffer a successful ExecutionReceipt + its InstructionStream from wake phase."""
+        if receipt.execution_id in self._seen_receipt_ids:
+            return
         if receipt.success and source_stream is not None:
+            self._seen_receipt_ids.add(receipt.execution_id)
             self.record_stream(
                 source_stream,
                 success=True,
@@ -751,6 +769,8 @@ class LibraryLearner:
         known_skills.update(self.promoted_skills)
 
         newly_promoted: list[SkillNode] = []
+        staged_nodes: dict[str, SkillNode] = {}
+        staged_trace_ids: dict[str, set[str]] = {}
         total_mdl_gain = 0.0
         ops_by_id: dict[str, TransactionOperation] = {}
         touched_in_call: set[str] = set()
@@ -768,57 +788,71 @@ class LibraryLearner:
                 for rec in traces
             ]
             candidates: dict[str, AntiUnifiedCandidate] = {}
+            matched_trace_ids: dict[str, set[str]] = {}
 
             for idx, stream_a in enumerate(working_streams):
-                rew_a = (
-                    1
-                    if (traces[idx].human_reward is not None and traces[idx].human_reward >= 0.5)
-                    else 0
-                )
+                trace_a_id = traces[idx].trace_id
                 for j_offset, stream_b in enumerate(working_streams[idx + 1 :]):
-                    rec_b = traces[idx + 1 + j_offset]
-                    rew_b = (
-                        1 if (rec_b.human_reward is not None and rec_b.human_reward >= 0.5) else 0
-                    )
+                    trace_b_id = traces[idx + 1 + j_offset].trace_id
                     cand = anti_unify_streams(
                         stream_a,
                         stream_b,
                         strip_surface_ids=True,
-                        support_count=max(2, len(working_streams)) + rew_a + rew_b,
+                        support_count=2,
                         skill_levels=skill_levels,
                     )
                     if cand is None:
                         continue
-                    if cand.candidate_id in candidates:
-                        prev = candidates[cand.candidate_id]
-                        prev.support_count += 1 + rew_b
-                        prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
-                            prev.stream.instructions, len(prev.parameters), prev.support_count
-                        )
+                    cid = cand.candidate_id
+                    if cid not in matched_trace_ids:
+                        matched_trace_ids[cid] = {trace_a_id, trace_b_id}
+                        candidates[cid] = cand
                     else:
-                        candidates[cand.candidate_id] = cand
+                        matched_trace_ids[cid].add(trace_a_id)
+                        matched_trace_ids[cid].add(trace_b_id)
+                        prev = candidates[cid]
+                        unique_sup = len(matched_trace_ids[cid])
+                        if unique_sup != prev.support_count:
+                            prev.support_count = unique_sup
+                            prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
+                                prev.stream.instructions, len(prev.parameters), prev.support_count
+                            )
 
             pass_promoted = False
+            from hbllm.hcir.stream_verifier import verify_stream
+
             for cid, cand in candidates.items():
                 if cand.mdl_gain < self.min_mdl_gain:
+                    continue
+                if any(
+                    iss.severity == "error"
+                    for iss in verify_stream(cand.stream, parameters=cand.parameters)
+                ):
                     continue
                 skill_id = f"skill_ws_{cid}"
                 if skill_id in touched_in_call:
                     continue
+                cand_traces = matched_trace_ids.get(cid, set())
+                prior_traces = self._consolidated_trace_ids_by_skill.get(skill_id, set())
+                new_traces = cand_traces - prior_traces
                 if skill_id in self.promoted_skills:
+                    if not new_traces:
+                        continue
                     existing = self.promoted_skills[skill_id]
                     node = existing.model_copy(
                         update={
-                            "alpha_success": existing.alpha_success + 1.0,
-                            "invocation_count": existing.invocation_count + 1,
+                            "alpha_success": existing.alpha_success + float(len(new_traces)),
+                            "invocation_count": existing.invocation_count + len(new_traces),
                         }
                     )
                 elif skill_id in known_skills:
+                    if not new_traces:
+                        continue
                     existing = known_skills[skill_id]
                     node = existing.model_copy(
                         update={
-                            "alpha_success": existing.alpha_success + 1.0,
-                            "invocation_count": existing.invocation_count + 1,
+                            "alpha_success": existing.alpha_success + float(len(new_traces)),
+                            "invocation_count": existing.invocation_count + len(new_traces),
                         }
                     )
                     pass_promoted = True
@@ -830,7 +864,8 @@ class LibraryLearner:
 
                 touched_in_call.add(node.id)
                 known_skills[node.id] = node
-                self.promoted_skills[node.id] = node
+                staged_nodes[node.id] = node
+                staged_trace_ids[node.id] = set(cand_traces)
                 ops_by_id[node.id] = TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
                     node_id=node.id,
@@ -841,6 +876,7 @@ class LibraryLearner:
                 break
 
         ops = list(ops_by_id.values())
+        commit_ok = True
         if ops and tiered_workspace is not None:
             effective_grant = (
                 grant if grant is not None else getattr(tiered_workspace, "system_grant", None)
@@ -854,15 +890,33 @@ class LibraryLearner:
             )
             for ws in targets:
                 if hasattr(ws, "commit_operations"):
-                    ws.commit_operations(
+                    res = ws.commit_operations(
                         ops, author="library_learner", grant=effective_grant, tenant_id=eff_tenant
                     )
+                    if not getattr(res, "is_committed", True):
+                        commit_ok = False
+                        logger.warning(
+                            "LibraryLearner tier commit rejected on %s; keeping staged skills inactive",
+                            getattr(ws, "tier", "workspace"),
+                        )
+                        break
             if (
-                brain is not None
+                commit_ok
+                and brain is not None
                 and persistent is not None
                 and hasattr(tiered_workspace, "notify_commit")
             ):
                 tiered_workspace.notify_commit()
+
+        if commit_ok:
+            for sid, node in staged_nodes.items():
+                self.promoted_skills[sid] = node
+                self._consolidated_trace_ids_by_skill.setdefault(sid, set()).update(
+                    staged_trace_ids.get(sid, set())
+                )
+        else:
+            newly_promoted = []
+            total_mdl_gain = 0.0
 
         self.consolidation_runs += 1
         max_level = max(
@@ -877,6 +931,7 @@ class LibraryLearner:
             "traces_processed": len(traces),
             "max_hierarchy_level": max_level,
             "hierarchy_passes": passes_run,
+            "commit_rejected": not commit_ok,
         }
 
 

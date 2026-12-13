@@ -249,7 +249,8 @@
           (unify (pattern-map ("node_type" "unknown")) :bind $r0)
           (branch :when (empty? $r0) :goto "inquiry_done")
           (execute world.assess_metacognitive_agency :params (("target" $r0)) :bind $r1)
-          (label inquiry_done (return $r1))))
+          (return $r1)
+          (label inquiry_done (return $r0))))
       (skill "innate_geodesic_field"
         :id "prior_skill_geodesic_field"
         :description "Compute multi-source geodesic distance field over a spatial manifold via Layer-0 ALU."
