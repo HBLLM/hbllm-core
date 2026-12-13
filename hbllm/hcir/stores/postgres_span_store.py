@@ -13,7 +13,13 @@ import threading
 from collections.abc import Sequence
 from typing import Any
 
-from hbllm.hcir.stores.postgres_event_store import _open_pg_connection
+from hbllm.hcir.stores.postgres_event_store import (
+    _open_pg_connection,
+    _pg_existing_columns,
+    _pg_existing_indexes,
+    _pg_existing_tables,
+    _pg_finish_read,
+)
 from hbllm.hcir.stores.span_store import (
     _DOCUMENT_SELECT_COLS,
     ApprovalStatus,
@@ -122,41 +128,76 @@ class PostgresSpanStore(ISpanStore):
         self._compression_threshold = max(64, int(compression_threshold))
 
         with self._lock:
-            cur = self._conn.cursor()
-            try:
-                for stmt in _PG_SPAN_SCHEMA:
-                    cur.execute(stmt)
-                self._conn.commit()
-            finally:
-                cur.close()
+            existing_tables = _pg_existing_tables(self._conn)
+            existing_span_idx = _pg_existing_indexes(self._conn, "hcir_spans")
+            needs_schema = (
+                existing_tables is None
+                or "hcir_documents" not in existing_tables
+                or "hcir_spans" not in existing_tables
+                or existing_span_idx is None
+                or "idx_hcir_spans_doc_ord" not in existing_span_idx
+            )
+            if needs_schema:
+                cur = self._conn.cursor()
+                try:
+                    for stmt in _PG_SPAN_SCHEMA:
+                        cur.execute(stmt)
+                    self._conn.commit()
+                finally:
+                    cur.close()
             self._migrate_schema()
 
     def _migrate_schema(self) -> None:
-        """Idempotently add Phase 2A/2B Document Registry columns and indexes."""
+        """Idempotently add Phase 2A/2B Document Registry columns and indexes without lock contention."""
+        existing_cols = _pg_existing_columns(self._conn, "hcir_documents")
+        added_cols = False
         for col_name, col_def in _PG_DOC_MIGRATION_COLUMNS:
+            if existing_cols is not None and col_name.lower() in existing_cols:
+                continue
             cur = self._conn.cursor()
             try:
                 cur.execute(
                     f"ALTER TABLE hcir_documents ADD COLUMN {col_name} {col_def}"  # nosec B608
                 )
                 self._conn.commit()
+                added_cols = True
             except Exception:
                 self._conn.rollback()
             finally:
                 cur.close()
+
+        existing_idx = _pg_existing_indexes(self._conn, "hcir_documents")
+        needs_backfill = added_cols
+        if not needs_backfill:
+            chk_cur = self._conn.cursor()
+            try:
+                chk_cur.execute("SELECT 1 FROM hcir_documents WHERE ingested_at = 0.0 LIMIT 1")
+                needs_backfill = chk_cur.fetchone() is not None
+            finally:
+                chk_cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
+
+        need_scope_idx = existing_idx is None or "idx_hcir_docs_scope" not in existing_idx
+        need_lineage_idx = existing_idx is None or "idx_hcir_docs_lineage" not in existing_idx
+        if not (needs_backfill or need_scope_idx or need_lineage_idx):
+            return
+
         cur = self._conn.cursor()
         try:
-            cur.execute(
-                "UPDATE hcir_documents SET ingested_at = created_at WHERE ingested_at = 0.0"
-            )
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_hcir_docs_scope "
-                "ON hcir_documents(tenant_id, project_id, collection_id)"
-            )
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_hcir_docs_lineage "
-                "ON hcir_documents(tenant_id, doc_lineage_id)"
-            )
+            if needs_backfill:
+                cur.execute(
+                    "UPDATE hcir_documents SET ingested_at = created_at WHERE ingested_at = 0.0"
+                )
+            if need_scope_idx:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_hcir_docs_scope "
+                    "ON hcir_documents(tenant_id, project_id, collection_id)"
+                )
+            if need_lineage_idx:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_hcir_docs_lineage "
+                    "ON hcir_documents(tenant_id, doc_lineage_id)"
+                )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
@@ -347,6 +388,7 @@ class PostgresSpanStore(ISpanStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return self._row_to_span(row) if row is not None else None
 
     def read_span_bytes(
@@ -363,6 +405,7 @@ class PostgresSpanStore(ISpanStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         if row is None:
             return None
         raw = bytes(row[0])
@@ -396,6 +439,7 @@ class PostgresSpanStore(ISpanStore):
                         out[str(r[0])] = _decompress_blob(raw) if self._compress_blobs else raw
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return out
 
     def list_document_spans(self, tenant_id: str, doc_id: str) -> list[VerbatimSpan]:
@@ -416,6 +460,7 @@ class PostgresSpanStore(ISpanStore):
                 rows = cur.fetchall()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return [self._row_to_span(r) for r in rows]
 
     def get_document_manifest(self, tenant_id: str, doc_id: str) -> DocumentManifest | None:
@@ -433,6 +478,7 @@ class PostgresSpanStore(ISpanStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return _row_to_manifest(row) if row is not None else None
 
     def list_documents(
@@ -461,6 +507,7 @@ class PostgresSpanStore(ISpanStore):
                 rows = cur.fetchall()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         manifests = [_row_to_manifest(r) for r in rows]
         return _filter_manifests_for_query(
             manifests,

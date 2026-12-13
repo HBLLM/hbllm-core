@@ -486,14 +486,27 @@ class PostgresClaimStore(IClaimStore):
             raise ValueError("PostgresClaimStore requires either 'dsn' or an existing 'connection'")
 
         self._lock = threading.RLock()
+        from hbllm.hcir.stores.postgres_event_store import _pg_existing_indexes, _pg_existing_tables
+
         with self._lock:
-            cur = self._conn.cursor()
-            try:
-                for stmt in _PG_CLAIM_SCHEMA:
-                    cur.execute(stmt)
-                self._conn.commit()
-            finally:
-                cur.close()
+            existing_tables = _pg_existing_tables(self._conn)
+            existing_idx = _pg_existing_indexes(self._conn, "hcir_claims")
+            needs_schema = (
+                existing_tables is None
+                or "hcir_claims" not in existing_tables
+                or "hcir_claim_doc_state" not in existing_tables
+                or existing_idx is None
+                or "idx_hcir_claims_doc" not in existing_idx
+                or "idx_hcir_claims_unit" not in existing_idx
+            )
+            if needs_schema:
+                cur = self._conn.cursor()
+                try:
+                    for stmt in _PG_CLAIM_SCHEMA:
+                        cur.execute(stmt)
+                    self._conn.commit()
+                finally:
+                    cur.close()
 
     def close(self) -> None:
         with self._lock:
@@ -600,6 +613,9 @@ class PostgresClaimStore(IClaimStore):
                     out.extend(_row_to_claim(r) for r in cur.fetchall())
             finally:
                 cur.close()
+                from hbllm.hcir.stores.postgres_event_store import _pg_finish_read
+
+                _pg_finish_read(self._conn, self._owns_connection)
         return out
 
     def get_indexed_doc_hashes(
@@ -627,6 +643,9 @@ class PostgresClaimStore(IClaimStore):
                         out[str(did)] = str(dhash)
             finally:
                 cur.close()
+                from hbllm.hcir.stores.postgres_event_store import _pg_finish_read
+
+                _pg_finish_read(self._conn, self._owns_connection)
         return out
 
 

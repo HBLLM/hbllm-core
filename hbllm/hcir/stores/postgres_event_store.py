@@ -60,6 +60,67 @@ _PG_CREATE_TABLES: tuple[str, ...] = (
 )
 
 
+def _pg_finish_read(conn: Any, owns_conn: bool, batch_depth: int = 0) -> None:
+    """Commit read-only transactions on owned PG connections so locks do not linger."""
+    if owns_conn and batch_depth == 0:
+        conn.commit()
+
+
+def _pg_existing_tables(conn: Any) -> set[str] | None:
+    """Return lowercase table names in current schema, or None if catalog is unavailable."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+        )
+        rows = cur.fetchall()
+        conn.commit()
+        return {str(r[0]).lower() for r in rows}
+    except Exception:
+        conn.rollback()
+        return None
+    finally:
+        cur.close()
+
+
+def _pg_existing_columns(conn: Any, table_name: str) -> set[str] | None:
+    """Return lowercase column names for *table_name*, or None if catalog is unavailable."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s",
+            (table_name,),
+        )
+        rows = cur.fetchall()
+        conn.commit()
+        return {str(r[0]).lower() for r in rows}
+    except Exception:
+        conn.rollback()
+        return None
+    finally:
+        cur.close()
+
+
+def _pg_existing_indexes(conn: Any, table_name: str) -> set[str] | None:
+    """Return lowercase index names for *table_name*, or None if catalog is unavailable."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = current_schema() AND tablename = %s",
+            (table_name,),
+        )
+        rows = cur.fetchall()
+        conn.commit()
+        return {str(r[0]).lower() for r in rows}
+    except Exception:
+        conn.rollback()
+        return None
+    finally:
+        cur.close()
+
+
 def _open_pg_connection(dsn: str) -> Any:
     """Open a DB-API 2.0 PostgreSQL connection via ``psycopg`` or ``psycopg2``."""
     for mod_name in ("psycopg", "psycopg2"):
@@ -136,6 +197,7 @@ class PostgresEventStore(IEventStore):
                 meta = cur.fetchone()
                 if meta is not None:
                     self._chain_scheme = str(meta[0])
+                    _pg_finish_read(self._conn, self._owns_connection, self._batch_depth)
                 else:
                     key = os.environ.get("HBLLM_EVENT_CHAIN_KEY", "")
                     self._chain_scheme = (
@@ -446,6 +508,7 @@ class PostgresEventStore(IEventStore):
                 rows = cur.fetchall()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection, self._batch_depth)
         return [
             GraphEvent(
                 sequence=int(row[0]),
@@ -486,6 +549,7 @@ class PostgresEventStore(IEventStore):
                 rows = cur.fetchall()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection, self._batch_depth)
 
         prev_hash: str | None = None
         for idx, row in enumerate(rows):
@@ -546,4 +610,11 @@ class PostgresEventStore(IEventStore):
             self._conn.close()
 
 
-__all__ = ["PostgresEventStore"]
+__all__ = [
+    "PostgresEventStore",
+    "_open_pg_connection",
+    "_pg_existing_columns",
+    "_pg_existing_indexes",
+    "_pg_existing_tables",
+    "_pg_finish_read",
+]

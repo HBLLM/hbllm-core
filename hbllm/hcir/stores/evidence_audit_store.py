@@ -552,7 +552,16 @@ class PostgresEvidenceAuditStore(IEvidenceAuditStore):
         self._init_schema()
 
     def _init_schema(self) -> None:
+        from hbllm.hcir.stores.postgres_event_store import _pg_existing_tables
+
         with self._lock:
+            existing_tables = _pg_existing_tables(self._conn)
+            if existing_tables is not None and {
+                "hcir_evidence_collections",
+                "hcir_evidence_executions",
+                "hcir_evidence_conflicts",
+            }.issubset(existing_tables):
+                return
             cur = self._conn.cursor()
             try:
                 for stmt in _POSTGRES_DDL:
@@ -643,6 +652,9 @@ class PostgresEvidenceAuditStore(IEvidenceAuditStore):
                 rows = cur.fetchall()
             finally:
                 cur.close()
+                from hbllm.hcir.stores.postgres_event_store import _pg_finish_read
+
+                _pg_finish_read(self._conn, self._owns_conn)
         out: list[dict[str, Any]] = []
         for p_id, c_id, name, meta_json, c_at, u_at in rows:
             if allowed is not None and str(p_id) not in allowed:
@@ -720,6 +732,9 @@ class PostgresEvidenceAuditStore(IEvidenceAuditStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                from hbllm.hcir.stores.postgres_event_store import _pg_finish_read
+
+                _pg_finish_read(self._conn, self._owns_conn)
         if row is None:
             return None
         return dict(json.loads(str(row[0])))
@@ -776,6 +791,9 @@ class PostgresEvidenceAuditStore(IEvidenceAuditStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                from hbllm.hcir.stores.postgres_event_store import _pg_finish_read
+
+                _pg_finish_read(self._conn, self._owns_conn)
         if row is None:
             return None
         data = dict(json.loads(str(row[0])))
@@ -799,6 +817,8 @@ class PostgresEvidenceAuditStore(IEvidenceAuditStore):
                 )
                 row = cur.fetchone()
                 if row is None:
+                    if self._owns_conn:
+                        self._conn.commit()
                     return False
                 data = dict(json.loads(str(row[0])))
                 data["intervention_id"] = str(intervention_id)
