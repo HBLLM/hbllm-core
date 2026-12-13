@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -37,6 +38,11 @@ from hbllm.plugin.sdk import HBLLMPlugin, subscribe
 from plugins.hbllm_home_assistant.home_pack import capability_for_ha_service
 
 HAHttpTransport = Callable[[str, str, dict[str, Any] | None, dict[str, str], float], Any]
+
+_WORKSPACE_LOCKS_GUARD = threading.Lock()
+_WORKSPACE_ACTION_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _default_http_transport(
@@ -174,6 +180,79 @@ class HomeAssistantBridge:
             return tw.persistent, getattr(tw, "system_grant", None)
         return self.system.workspace, None
 
+    def _lock_for_audit_workspace(self, audit_ws: Any) -> threading.RLock:
+        with _WORKSPACE_LOCKS_GUARD:
+            try:
+                lock = _WORKSPACE_ACTION_LOCKS.get(audit_ws)
+                if lock is None:
+                    lock = threading.RLock()
+                    _WORKSPACE_ACTION_LOCKS[audit_ws] = lock
+                return lock
+            except TypeError:
+                return self._action_lock
+
+    @staticmethod
+    def _outcome_from_existing_record(
+        *,
+        existing_record: Any,
+        action_node_id: str,
+        intent_digest: str,
+        eff_idem_key: str,
+        capability: str,
+        entity_id: str,
+        service: str,
+        default_decision: str,
+        default_reason: str,
+    ) -> HomeActionOutcome | None:
+        if existing_record is None or not isinstance(existing_record.properties, Mapping):
+            return None
+        rec_props = existing_record.properties
+        if str(rec_props.get("payload_digest", "")) != intent_digest:
+            return HomeActionOutcome(
+                allowed=False,
+                decision="deny",
+                capability=capability,
+                entity_id=entity_id,
+                service=service,
+                reason="Conflicting request parameters for existing idempotency_key",
+                audit_node_id=action_node_id,
+                ha_response=None,
+                action_status="idempotency_conflict",
+                idempotency_key=eff_idem_key,
+            )
+        prev_status = str(rec_props.get("action_status", ""))
+        if prev_status == "dispatched":
+            return HomeActionOutcome(
+                allowed=True,
+                decision=str(rec_props.get("decision", default_decision)),
+                capability=capability,
+                entity_id=entity_id,
+                service=service,
+                reason=str(rec_props.get("reason", default_reason)),
+                audit_node_id=action_node_id,
+                ha_response=copy.deepcopy(rec_props.get("ha_response")),
+                action_status="dispatched",
+                idempotency_key=eff_idem_key,
+            )
+        if prev_status in ("intent_authorized", "reconciliation_required"):
+            return HomeActionOutcome(
+                allowed=True,
+                decision=str(rec_props.get("decision", default_decision)),
+                capability=capability,
+                entity_id=entity_id,
+                service=service,
+                reason=(
+                    "Previous execution attempt is in-flight or requires reconciliation; "
+                    "refusing duplicate dispatch"
+                ),
+                audit_node_id=action_node_id,
+                ha_response=None,
+                action_status="reconciliation_required",
+                reconciliation_required=True,
+                idempotency_key=eff_idem_key,
+            )
+        return None
+
     def _commit_audit(
         self,
         *,
@@ -189,6 +268,7 @@ class HomeAssistantBridge:
         action_status: str = "",
         canonical_request: Mapping[str, Any] | None = None,
         ha_response: Any = None,
+        create_only: bool = False,
     ) -> str:
         eff_node_id = node_id or f"ha_audit_{uuid.uuid4().hex[:12]}"
         props: dict[str, Any] = {
@@ -220,7 +300,7 @@ class HomeAssistantBridge:
             properties=props,
         )
         op = TransactionOperation(
-            op=TransactionOp.UPSERT_NODE,
+            op=TransactionOp.ADD_NODE if create_only else TransactionOp.UPSERT_NODE,
             node_id=node.id,
             node_data=node.model_dump(),
         )
@@ -367,8 +447,7 @@ class HomeAssistantBridge:
                 action_status="denied",
             )
 
-        raw_idem_key = str(idempotency_key or "").strip()
-        eff_idem_key = raw_idem_key or uuid.uuid4().hex
+        eff_idem_key = str(idempotency_key or "").strip() or uuid.uuid4().hex
         intent_digest = hashlib.sha256(
             json.dumps(
                 {
@@ -391,64 +470,29 @@ class HomeAssistantBridge:
             "ha_action_"
             + hashlib.sha256(
                 json.dumps(
-                    [self.config.tenant_id, principal.principal_id, raw_idem_key],
+                    [self.config.tenant_id, principal.principal_id, eff_idem_key],
                     separators=(",", ":"),
                 ).encode("utf-8")
             ).hexdigest()[:24]
-            if raw_idem_key
-            else None
         )
 
-        with self._action_lock:
-            if raw_idem_key and action_node_id is not None:
-                audit_ws, _ = self._resolve_audit_workspace()
-                existing_record = audit_ws.get_node(action_node_id)
-                if existing_record is not None and isinstance(existing_record.properties, Mapping):
-                    rec_props = existing_record.properties
-                    if str(rec_props.get("payload_digest", "")) != intent_digest:
-                        return HomeActionOutcome(
-                            allowed=False,
-                            decision="deny",
-                            capability=capability,
-                            entity_id=eid,
-                            service=svc,
-                            reason="Conflicting request parameters for existing idempotency_key",
-                            audit_node_id=action_node_id,
-                            ha_response=None,
-                            action_status="idempotency_conflict",
-                            idempotency_key=eff_idem_key,
-                        )
-                    prev_status = str(rec_props.get("action_status", ""))
-                    if prev_status == "dispatched":
-                        return HomeActionOutcome(
-                            allowed=True,
-                            decision=str(rec_props.get("decision", verdict.decision.value)),
-                            capability=capability,
-                            entity_id=eid,
-                            service=svc,
-                            reason=str(rec_props.get("reason", verdict.reason)),
-                            audit_node_id=action_node_id,
-                            ha_response=copy.deepcopy(rec_props.get("ha_response")),
-                            action_status="dispatched",
-                            idempotency_key=eff_idem_key,
-                        )
-                    if prev_status in ("intent_authorized", "reconciliation_required"):
-                        return HomeActionOutcome(
-                            allowed=True,
-                            decision=str(rec_props.get("decision", verdict.decision.value)),
-                            capability=capability,
-                            entity_id=eid,
-                            service=svc,
-                            reason=(
-                                "Previous execution attempt is in-flight or requires reconciliation; "
-                                "refusing duplicate dispatch"
-                            ),
-                            audit_node_id=action_node_id,
-                            ha_response=None,
-                            action_status="reconciliation_required",
-                            reconciliation_required=True,
-                            idempotency_key=eff_idem_key,
-                        )
+        audit_ws, _ = self._resolve_audit_workspace()
+        ws_lock = self._lock_for_audit_workspace(audit_ws)
+        with ws_lock:
+            existing_record = audit_ws.get_node(action_node_id)
+            prior_outcome = self._outcome_from_existing_record(
+                existing_record=existing_record,
+                action_node_id=action_node_id,
+                intent_digest=intent_digest,
+                eff_idem_key=eff_idem_key,
+                capability=capability,
+                entity_id=eid,
+                service=svc,
+                default_decision=verdict.decision.value,
+                default_reason=verdict.reason,
+            )
+            if prior_outcome is not None:
+                return prior_outcome
 
             try:
                 intent_audit_id = self._commit_audit(
@@ -463,8 +507,22 @@ class HomeAssistantBridge:
                     node_id=action_node_id,
                     action_status="intent_authorized",
                     canonical_request=frozen_request,
+                    create_only=True,
                 )
             except Exception as exc:
+                raced_outcome = self._outcome_from_existing_record(
+                    existing_record=audit_ws.get_node(action_node_id),
+                    action_node_id=action_node_id,
+                    intent_digest=intent_digest,
+                    eff_idem_key=eff_idem_key,
+                    capability=capability,
+                    entity_id=eid,
+                    service=svc,
+                    default_decision=verdict.decision.value,
+                    default_reason=verdict.reason,
+                )
+                if raced_outcome is not None:
+                    return raced_outcome
                 return HomeActionOutcome(
                     allowed=False,
                     decision="deny",
@@ -894,6 +952,11 @@ class HomeAssistantPlugin(HBLLMPlugin):
             return
 
         principal = self._resolve_command_principal(message)
+        idem_key = (
+            str(p.get("idempotency_key", "") or "").strip()
+            or (f"msg:{message.id}" if message.id else "")
+            or (f"corr:{message.correlation_id}" if message.correlation_id else "")
+        )
         outcome = self.bridge.execute_device_action(
             domain=str(p.get("domain", "")),
             service=str(p.get("service", "")),
@@ -906,7 +969,7 @@ class HomeAssistantPlugin(HBLLMPlugin):
             if isinstance(p.get("runtime_context"), Mapping)
             else None,
             loud=bool(p.get("loud", False)),
-            idempotency_key=str(p.get("idempotency_key", "") or ""),
+            idempotency_key=idem_key,
         )
         resp = Message(
             type=MessageType.RESPONSE,
@@ -919,6 +982,7 @@ class HomeAssistantPlugin(HBLLMPlugin):
                 "decision": outcome.decision,
                 "action_status": outcome.action_status,
                 "reconciliation_required": outcome.reconciliation_required,
+                "idempotency_key": outcome.idempotency_key,
                 "capability": outcome.capability,
                 "entity_id": outcome.entity_id,
                 "service": outcome.service,

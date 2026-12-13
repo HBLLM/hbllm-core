@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from dataclasses import replace as dc_replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from hbllm.hcir.abi import ExecutionMetrics, ExecutionResult
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
@@ -355,7 +355,7 @@ async def sys_merge(
     if workspace.get_branch(branch_name) is None:
         return {"error": f"Branch '{branch_name}' not found"}
     ops = workspace.diff_branch(branch_name)
-    merged = workspace.merge_branch(
+    merged, tx_id = workspace.merge_branch_with_result(
         branch_name,
         transaction_manager=services.transaction_manager,
         author=ins.params.get("author", "merge"),
@@ -365,11 +365,19 @@ async def sys_merge(
             "error": f"Merge of branch '{branch_name}' rejected by transaction pipeline",
             "branch": branch_name,
             "merged_count": 0,
+            "committed": False,
+            "tx_id": tx_id,
         }
     workspace.snapshot_manager.record_kernel_event(
         EventType.SIMULATION_FINISHED, {"branch": branch_name, "merged_count": len(ops)}
     )
-    return {"merged": True, "branch": branch_name, "merged_count": len(ops)}
+    return {
+        "merged": True,
+        "branch": branch_name,
+        "merged_count": len(ops),
+        "committed": True,
+        "tx_id": tx_id,
+    }
 
 
 async def sys_rollback(
@@ -628,6 +636,31 @@ def _bind_output(frame: CallFrame, bind_spec: Any, value: Any) -> None:
         for src_key, dst_slot in bind_spec.items():
             if src_key in value and isinstance(dst_slot, str) and dst_slot in REGISTER_NAMES:
                 frame.registers.set(dst_slot, value[src_key])
+
+
+class _ExecutionCommitFence:
+    """Commit-authority fence that cancels before commit and records own TX IDs at commit boundary."""
+
+    def __init__(
+        self,
+        delegate: TransactionManager,
+        own_committed_tx_ids: list[str],
+        cancel_event: threading.Event | None,
+    ) -> None:
+        self._delegate = delegate
+        self._own_committed_tx_ids = own_committed_tx_ids
+        self._cancel_event = cancel_event
+
+    def commit(self, transaction: HCIRTransaction) -> HCIRTransaction:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise VMRuntimeError("VM execution fenced by cancellation token before commit")
+        res = self._delegate.commit(transaction)
+        if getattr(res, "is_committed", False) and res.id not in self._own_committed_tx_ids:
+            self._own_committed_tx_ids.append(res.id)
+        return res
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
 
 
 class HCIRInterpreter:
@@ -979,6 +1012,17 @@ class HCIRInterpreter:
         capability_calls: list[dict[str, Any]] = []
         own_committed_tx_ids: list[str] = []
         own_rejected_txs: list[dict[str, Any]] = []
+        fenced_main_services = dc_replace(
+            self._services,
+            transaction_manager=cast(
+                Any,
+                _ExecutionCommitFence(
+                    self._services.transaction_manager,
+                    own_committed_tx_ids,
+                    cancel_event,
+                ),
+            ),
+        )
         stack = CallStack(max_depth=self._max_call_depth, max_fuel=self._max_fuel)
         root_frame = CallFrame(
             callee_id=stream.id,
@@ -1023,6 +1067,7 @@ class HCIRInterpreter:
                 "compensated_tx_ids": list(compensated_tx_ids),
                 "compensation_records": copy.deepcopy(compensation_records),
                 "failed_compensations": copy.deepcopy(failed_compensations),
+                "reconciliation_required": bool(failed_compensations),
             }
 
         try:
@@ -1212,25 +1257,37 @@ class HCIRInterpreter:
                 else:
                     if cancel_event is not None and cancel_event.is_set():
                         raise VMRuntimeError("VM execution fenced by cancellation token")
-                    last_tx_before = (
-                        self._services.transaction_manager.committed_log[-1].id
-                        if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
-                        and active_services.transaction_manager
-                        is self._services.transaction_manager
-                        and self._services.transaction_manager.committed_log
-                        else None
+                    is_main_target = (
+                        active_services.transaction_manager is self._services.transaction_manager
+                    )
+                    dispatch_services = (
+                        fenced_main_services
+                        if (is_main_target or eff_ins.opcode == Opcode.MERGE)
+                        else active_services
                     )
                     if (
                         eff_ins.opcode == Opcode.EXECUTE
                         and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
                     ):
                         result = await sys_execute(
-                            eff_ins, active_ws, active_services, allowlist=self._allowlist
+                            eff_ins, active_ws, dispatch_services, allowlist=self._allowlist
                         )
                     else:
                         result = await self._dispatcher.dispatch(
-                            eff_ins, active_ws, active_services
+                            eff_ins, active_ws, dispatch_services
                         )
+                    # Record commit ownership directly from the result / commit boundary
+                    # BEFORE raising on cancellation so atomic cleanup never misses an
+                    # in-flight committed transaction.
+                    if is_main_target or eff_ins.opcode == Opcode.MERGE:
+                        res_tx_id = result.get("tx_id")
+                        if (
+                            isinstance(res_tx_id, str)
+                            and res_tx_id
+                            and result.get("committed") is True
+                            and res_tx_id not in own_committed_tx_ids
+                        ):
+                            own_committed_tx_ids.append(res_tx_id)
                     if cancel_event is not None and cancel_event.is_set():
                         raise VMRuntimeError("VM execution fenced by cancellation token")
                     if eff_ins.opcode in (Opcode.MERGE, Opcode.ROLLBACK) and (
@@ -1241,46 +1298,38 @@ class HCIRInterpreter:
                         )
                     if (
                         eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
-                        and active_services.transaction_manager
-                        is self._services.transaction_manager
+                        and is_main_target
+                        and result.get("committed") is False
                     ):
-                        tm_main = self._services.transaction_manager
-                        new_ids: list[str] = []
-                        for tx in reversed(tm_main.committed_log):
-                            if tx.id == last_tx_before:
-                                break
-                            new_ids.append(tx.id)
-                        own_committed_tx_ids.extend(reversed(new_ids))
-                        if result.get("committed") is False:
-                            err_msg = str(
-                                result.get(
-                                    "error",
-                                    f"Instruction {step_counter} ({raw_ins.opcode}) transaction rejected by pipeline",
-                                )
+                        err_msg = str(
+                            result.get(
+                                "error",
+                                f"Instruction {step_counter} ({raw_ins.opcode}) transaction rejected by pipeline",
                             )
-                            own_rejected_txs.append(
-                                {
-                                    "id": result.get("tx_id"),
-                                    "reason": err_msg,
-                                }
+                        )
+                        own_rejected_txs.append(
+                            {
+                                "id": result.get("tx_id"),
+                                "reason": err_msg,
+                            }
+                        )
+                        annotations.append(
+                            TransactionAnnotation(
+                                author="interpreter",
+                                assertion=err_msg,
+                                severity="error",
                             )
-                            annotations.append(
-                                TransactionAnnotation(
-                                    author="interpreter",
-                                    assertion=err_msg,
-                                    severity="error",
-                                )
+                        )
+                        results.append(result)
+                        if atomic:
+                            _apply_rollback()
+                            return self._fail_result(
+                                err_msg,
+                                start_time,
+                                total_tokens,
+                                annotations,
+                                [_terminal_event("stream_aborted")],
                             )
-                            results.append(result)
-                            if atomic:
-                                _apply_rollback()
-                                return self._fail_result(
-                                    err_msg,
-                                    start_time,
-                                    total_tokens,
-                                    annotations,
-                                    [_terminal_event("stream_aborted")],
-                                )
                     if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
                         cap_name = str(eff_ins.params["capability"])
                         attempted_capabilities.append(cap_name)

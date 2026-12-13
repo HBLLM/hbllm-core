@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+from hbllm.hcir.graph import GoalNode as GraphGoalNode
 from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
 from hbllm.hcir.grounding.contracts.actions import RenderedActionPayload, SymbolicActionIntent
 from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
@@ -33,9 +34,11 @@ from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.kernel.verification import create_default_pipeline
 from hbllm.hcir.memory.hierarchical_index import HierarchicalCorpusIndex
 from hbllm.hcir.nodes import GoalNode, NodeLifecycle, SkillNode
+from hbllm.hcir.planning.plan_composer import build_composite_plan_skill
 from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
 from hbllm.hcir.planning.universal_types import (
     _MAX_SKILLS,
+    SymbolicObservation,
     SymbolicTransitionRule,
     _run_vm_stream_raw_sync,
 )
@@ -106,12 +109,40 @@ def test_hb050_budget_settlement_conserves_other_reservations() -> None:
     assert budget.can_afford(1) is False
     assert scheduler.enqueue("p_over", "t3", estimated_cost=0) is False
 
-    # Settling t2 under budget clears overrun_debt? 80 + 10 = 90 <= 100 -> debt cleared
-    e2 = scheduler.dispatch()
-    assert e2 is not None and e2.thread_id == "t2"
-    assert scheduler.complete("p_over", "t2", actual_cost=10, generation=e2.generation) is True
+    # While overrun_debt > 0, already-queued tasks stay paused instead of dispatching
+    assert scheduler.dispatch() is None
+    assert scheduler.queue_size == 1
+
+    # Cancelling queued t2 releases its reservation and clears overrun_debt (80 <= 100)
+    assert scheduler.cancel("p_over", "t2") is True
+    assert budget.reserved_tokens == 0
     assert budget.overrun_debt == 0
+    assert budget.remaining == 20
+    assert scheduler.enqueue("p_over", "t3", estimated_cost=10) is True
+    e3 = scheduler.dispatch()
+    assert e3 is not None and e3.thread_id == "t3"
+    assert scheduler.complete("p_over", "t3", actual_cost=10, generation=e3.generation) is True
+    assert budget.consumed_tokens == 90
     assert budget.remaining == 10
+
+    # Concurrent already-running task settling under budget also clears overrun_debt
+    b2 = CognitiveBudget(total_tokens=100)
+    s2 = KernelInstructionScheduler(max_concurrent=4, budget=b2)
+    p2 = CognitiveProcess(process_id="p_conc")
+    ta = CognitiveThread(thread_id="ta", state=ProcessState.READY)
+    tb = CognitiveThread(thread_id="tb", state=ProcessState.READY)
+    p2.threads.extend([ta, tb])
+    s2.register_process(p2)
+    assert s2.enqueue("p_conc", "ta", estimated_cost=60) is True
+    assert s2.enqueue("p_conc", "tb", estimated_cost=30) is True
+    ea = s2.dispatch()
+    eb = s2.dispatch()
+    assert ea is not None and eb is not None
+    assert s2.complete("p_conc", "ta", actual_cost=80, generation=ea.generation) is True
+    assert b2.overrun_debt == 10
+    assert s2.complete("p_conc", "tb", actual_cost=10, generation=eb.generation) is True
+    assert b2.overrun_debt == 0
+    assert b2.remaining == 10
 
 
 # ── HB-051: Cancellation Quiescence, Generation Leases & Heap Order ──────────
@@ -845,6 +876,32 @@ async def test_hb058_hb019_receipt_version_migration_strict_replay_and_observati
     assert len(v2_seal) == 64
     assert legacy_v2.verify_certificate_hash(v2_seal) is True
 
+    # Pinned historical golden digest generated directly from pre-branch commit 7a97966b v2 receipt.py
+    pinned_historical_v2_digest = "e73905f7b283a10798fa7efc615910b09a5d80ec798e1dda3f8f39f34d67dd47"
+    golden_v2 = ExecutionReceipt(
+        execution_id="rcpt_v2_golden_7a97966b",
+        process_id="proc_hist",
+        thread_id="th_hist",
+        author="old_worker",
+        instruction_stream_hash="abcd1234abcd1234",
+        input_snapshot_version=1,
+        final_snapshot_version=2,
+        transactions_committed=["tx_1"],
+        transactions_rejected=[],
+        capabilities_used=["math.eval"],
+        capabilities_attempted=["math.eval"],
+        capabilities_failed=[],
+        outputs={"return_value": 42},
+        success=True,
+        error=None,
+        timestamp=1700000000.0,
+        receipt_version="2",
+    )
+    assert golden_v2.verify_certificate_hash(pinned_historical_v2_digest) is True
+    tampered_golden_v2 = copy.deepcopy(golden_v2)
+    tampered_golden_v2.outputs["return_value"] = 43
+    assert tampered_golden_v2.verify_certificate_hash(pinned_historical_v2_digest) is False
+
     default_v3 = ExecutionReceipt(execution_id="rcpt_v3_new", outputs={"return_value": 42})
     assert default_v3.receipt_version == "3"
 
@@ -914,3 +971,548 @@ async def test_hb058_hb019_receipt_version_migration_strict_replay_and_observati
     assert b is not None
     assert b.distribution["open"] == pytest.approx(0.8 / 1.8)
     assert b.distribution["closed"] == pytest.approx(1.0 / 1.8)
+
+
+# ── R1–R4 Verification & Fault-Injection Acceptance Tests ──────────────────
+
+
+def test_r1_hb051_strict_cancel_ack_generation_and_overrun_dispatch() -> None:
+    """R1: cancel ack requires active request + exact generation; complete/fail reject missing/stale gens."""
+    budget = CognitiveBudget(total_tokens=100)
+    sched = KernelInstructionScheduler(max_concurrent=1, budget=budget)
+
+    proc = CognitiveProcess(process_id="p_r1")
+    t1 = CognitiveThread(thread_id="t1", state=ProcessState.READY)
+    t2 = CognitiveThread(thread_id="t2", state=ProcessState.READY)
+    proc.threads.extend([t1, t2])
+    sched.register_process(proc)
+
+    assert sched.enqueue("p_r1", "t1", salience=0.9, estimated_cost=30) is True
+    assert sched.enqueue("p_r1", "t2", salience=0.4, estimated_cost=20) is True
+    e1 = sched.dispatch()
+    assert e1 is not None
+    gen1 = e1.generation
+
+    # Unsolicited acknowledge_cancel on a running (not cancel-requested) thread must fail
+    assert sched.acknowledge_cancel("p_r1", "t1", actual_cost=5, generation=gen1) is False
+    assert sched.running_count == 1
+    assert t1.state == ProcessState.RUNNING
+
+    # Missing or wrong generation on complete / fail must fail
+    assert sched.complete("p_r1", "t1", actual_cost=10, generation=None) is False
+    assert sched.complete("p_r1", "t1", actual_cost=10, generation=gen1 + 1) is False
+    assert sched.fail("p_r1", "t1", generation=None) is False
+    assert sched.fail("p_r1", "t1", generation=gen1 + 1) is False
+    assert sched.running_count == 1
+
+    # Valid completion frees slot and repeated completion is rejected
+    assert sched.complete("p_r1", "t1", actual_cost=40, generation=gen1) is True
+    assert sched.complete("p_r1", "t1", actual_cost=40, generation=gen1) is False
+    assert budget.consumed_tokens == 40
+    assert budget.reserved_tokens == 20
+
+    # ID reuse: re-register process/thread ID after completion, dispatch gen2
+    assert sched.cancel("p_r1", "t2") is True
+    e2 = sched.dispatch()
+    assert e2 is None  # t2 was cancelled before dispatch
+    proc_reused = CognitiveProcess(process_id="p_r1")
+    t1_new = CognitiveThread(thread_id="t1", state=ProcessState.READY)
+    t_queued = CognitiveThread(thread_id="t_q", state=ProcessState.READY)
+    proc_reused.threads.extend([t1_new, t_queued])
+    sched.register_process(proc_reused)
+    assert sched.enqueue("p_r1", "t1", salience=0.9, estimated_cost=50) is True
+    e_new = sched.dispatch()
+    assert e_new is not None
+    gen2 = e_new.generation
+    assert gen2 > gen1
+
+    # Request cancel on gen2; stale gen1 or None ack/complete/fail cannot touch gen2
+    assert sched.cancel("p_r1", "t1") is True
+    assert sched.acknowledge_cancel("p_r1", "t1", generation=None) is False
+    assert sched.acknowledge_cancel("p_r1", "t1", generation=gen1) is False
+    assert sched.complete("p_r1", "t1", generation=gen1) is False
+    assert sched.fail("p_r1", "t1", generation=gen1) is False
+    assert sched.running_count == 1
+    assert t1_new.state == ProcessState.CANCEL_REQUESTED
+
+    # Valid ack on gen2 settles overrun (40 + 70 = 110 > 100 -> debt = 10), then repeated ack fails
+    assert sched.enqueue("p_r1", "t_q", salience=0.5, estimated_cost=0) is True
+    assert sched.acknowledge_cancel("p_r1", "t1", actual_cost=70, generation=gen2) is True
+    assert sched.acknowledge_cancel("p_r1", "t1", actual_cost=70, generation=gen2) is False
+    assert budget.overrun_debt == 10
+    assert sched.dispatch() is None  # Blocked while overrun_debt > 0
+
+
+def test_r2_hb054_effective_key_multi_instance_and_restart_claim() -> None:
+    """R2: generated keys deduplicate on retry, dual bridges claim atomically, and restart refuses dup dispatch."""
+    sys_obj = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_r2",
+            tenant_id="home_r2",
+            memory_dir=None,
+            enable_grounding=False,
+            enable_brain_llm=False,
+            load_core_priors=False,
+        )
+    )
+    try:
+        bootstrap_home_assistant(sys_obj, tenant_id="home_r2", owner_id="alice", jurisdiction="LK")
+        dispatched: list[tuple[str, dict[str, Any] | None]] = []
+        dispatch_lock = threading.Lock()
+
+        def _mock_transport(
+            method: str,
+            url: str,
+            body: dict[str, Any] | None,
+            headers: dict[str, str],
+            timeout: float,
+        ) -> dict[str, Any]:
+            with dispatch_lock:
+                dispatched.append((url, copy.deepcopy(body)))
+            return {"ok": True, "url": url}
+
+        cfg = HomeAssistantConfig(
+            base_url="http://mock.ha", token="tok", tenant_id="home_r2", owner_id="alice"
+        )
+        bridge1 = HomeAssistantBridge(cfg, sys_obj, transport=_mock_transport)
+        bridge2 = HomeAssistantBridge(cfg, sys_obj, transport=_mock_transport)
+        principal = PrincipalContext(
+            principal_id="alice",
+            role_tag="owner",
+            trust_tier=TrustTier.ADMIN,
+            auth_method="signed",
+            auth_confidence=1.0,
+        )
+
+        # 1. No idempotency_key provided -> generated key persisted deterministically and deduplicates retry
+        first = bridge1.execute_device_action(
+            domain="light",
+            service="turn_on",
+            entity_id="light.porch",
+            principal=principal,
+            service_data={"brightness": 180},
+        )
+        assert first.allowed is True
+        assert first.action_status == "dispatched"
+        assert first.idempotency_key
+        assert len(dispatched) == 1
+
+        retry = bridge1.execute_device_action(
+            domain="light",
+            service="turn_on",
+            entity_id="light.porch",
+            principal=principal,
+            service_data={"brightness": 180},
+            idempotency_key=first.idempotency_key,
+        )
+        assert retry.action_status == "dispatched"
+        assert retry.ha_response == first.ha_response
+        assert len(dispatched) == 1
+
+        conflict = bridge1.execute_device_action(
+            domain="light",
+            service="turn_on",
+            entity_id="light.porch",
+            principal=principal,
+            service_data={"brightness": 99},
+            idempotency_key=first.idempotency_key,
+        )
+        assert conflict.allowed is False
+        assert conflict.action_status == "idempotency_conflict"
+        assert len(dispatched) == 1
+
+        # 2. Two independent bridge instances racing on same workspace + same key -> at most 1 dispatch
+        dispatched.clear()
+        barrier = threading.Barrier(2)
+
+        def _call_b(br: HomeAssistantBridge) -> Any:
+            barrier.wait()
+            return br.execute_device_action(
+                domain="light",
+                service="turn_on",
+                entity_id="light.kitchen",
+                principal=principal,
+                idempotency_key="shared-concurrent-key",
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_call_b, bridge1)
+            f2 = pool.submit(_call_b, bridge2)
+            out1, out2 = f1.result(), f2.result()
+        assert len(dispatched) == 1
+        statuses = {out1.action_status, out2.action_status}
+        assert statuses <= {"dispatched", "reconciliation_required"}
+
+        # 3. Simulated process restart after pre-dispatch intent persistence -> reconciliation_required
+        dispatched.clear()
+        failing_transport_calls = 0
+
+        def _crash_transport(*_a: Any, **_kw: Any) -> Any:
+            nonlocal failing_transport_calls
+            failing_transport_calls += 1
+            raise RuntimeError("simulated network partition")
+
+        crash_bridge = HomeAssistantBridge(cfg, sys_obj, transport=_crash_transport)
+        crashed = crash_bridge.execute_device_action(
+            domain="light",
+            service="turn_on",
+            entity_id="light.garage",
+            principal=principal,
+            idempotency_key="restart-key-2",
+        )
+        assert crashed.action_status == "reconciliation_required"
+        assert failing_transport_calls == 1
+
+        restarted_bridge = HomeAssistantBridge(cfg, sys_obj, transport=_mock_transport)
+        after_restart = restarted_bridge.execute_device_action(
+            domain="light",
+            service="turn_on",
+            entity_id="light.garage",
+            principal=principal,
+            idempotency_key="restart-key-2",
+        )
+        assert after_restart.action_status == "reconciliation_required"
+        assert after_restart.reconciliation_required is True
+        assert len(dispatched) == 0
+    finally:
+        sys_obj.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_hb054_plugin_on_home_command_stable_message_idempotency() -> None:
+    """R2: HomeAssistantPlugin derives stable fallback idempotency key from authenticated message ID."""
+    sys_obj = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_r2_bus",
+            tenant_id="home_r2b",
+            memory_dir=None,
+            enable_grounding=False,
+            enable_brain_llm=False,
+            load_core_priors=False,
+        )
+    )
+    bootstrap_home_assistant(sys_obj, tenant_id="home_r2b", owner_id="alice", jurisdiction="LK")
+    dispatched: list[str] = []
+
+    def _record_transport(
+        _m: str,
+        url: str,
+        _b: dict[str, Any] | None,
+        _h: dict[str, str],
+        _t: float,
+    ) -> dict[str, Any]:
+        dispatched.append(url)
+        return {"ok": True}
+
+    bridge = HomeAssistantBridge(
+        HomeAssistantConfig(
+            base_url="http://mock.ha", token="tok", tenant_id="home_r2b", owner_id="alice"
+        ),
+        sys_obj,
+        transport=_record_transport,
+    )
+    plugin = HomeAssistantPlugin(
+        bridge,
+        trusted_command_sources=frozenset({"flutter_app"}),
+        principal_resolver=lambda _m: PrincipalContext(
+            principal_id="alice",
+            role_tag="owner",
+            trust_tier=TrustTier.ADMIN,
+            auth_method="signed",
+            auth_confidence=1.0,
+        ),
+    )
+    bus = InProcessBus()
+    await bus.start()
+    await plugin.start(bus)
+    try:
+        cmd = Message(
+            id="cmd-unique-001",
+            type=MessageType.COMMAND,
+            source_node_id="flutter_app",
+            tenant_id="home_r2b",
+            topic="home.command",
+            payload={"domain": "light", "service": "turn_on", "entity_id": "light.hall"},
+        )
+        await plugin.on_home_command(cmd)
+        await plugin.on_home_command(cmd)
+        assert len(dispatched) == 1
+    finally:
+        await plugin.stop()
+        await bus.stop()
+        sys_obj.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_hb055_hb056_commit_boundary_cancel_fence_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3: cancel arriving during committing ASSERT/EXECUTE still compensates committed TX; pre-commit cancel fences."""
+    # Case 1: handler commits, then cancellation triggers BEFORE returning -> rollback compensates exact commit
+    ws = HCIRWorkspaceState()
+    services = KernelServices.create_default(ws, verification_pipeline=create_default_pipeline())
+    interp = HCIRInterpreter(ws, services)
+    cancel_ev = threading.Event()
+    committed_by_handler: list[str] = []
+
+    orig_assert = interp._dispatcher._handlers[Opcode.ASSERT]
+
+    async def _barrier_assert(
+        ins: Instruction, w: HCIRWorkspaceState, s: KernelServices
+    ) -> dict[str, Any]:
+        out = await orig_assert(ins, w, s)
+        if isinstance(out.get("tx_id"), str):
+            committed_by_handler.append(out["tx_id"])
+        cancel_ev.set()
+        return out
+
+    interp._dispatcher.register(Opcode.ASSERT, _barrier_assert)
+
+    # Also commit an unrelated external TX on raw services.transaction_manager to ensure isolation
+    ext_tx = HCIRTransaction(
+        author="external_worker",
+        operations=[
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id="g_external_keep",
+                node_data=GraphGoalNode(id="g_external_keep", description="keep").model_dump(),
+            )
+        ],
+    )
+    assert services.transaction_manager.commit(ext_tx).is_committed is True
+
+    stream = InstructionStream(
+        author="r3_barrier",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": GraphGoalNode(id="g_r3_commit", description="race").model_dump()
+                },
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["done"]}),
+        ],
+    )
+    res = await interp.execute(stream, atomic=True, cancel_event=cancel_ev)
+    assert res.success is False
+    assert committed_by_handler
+    assert ws.get_node("g_r3_commit") is None
+    assert ws.get_node("g_external_keep") is not None
+    assert committed_by_handler[0] in res.events[-1]["compensated_tx_ids"]
+
+    # Case 2: cancellation set BEFORE commit() executes inside handler -> fenced before commit
+    cancel_pre = threading.Event()
+
+    async def _pre_cancel_assert(
+        ins: Instruction, w: HCIRWorkspaceState, s: KernelServices
+    ) -> dict[str, Any]:
+        cancel_pre.set()
+        return await orig_assert(ins, w, s)
+
+    interp._dispatcher.register(Opcode.ASSERT, _pre_cancel_assert)
+    pre_stream = InstructionStream(
+        author="r3_fence",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": GraphGoalNode(id="g_r3_fenced", description="blocked").model_dump()
+                },
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["done"]}),
+        ],
+    )
+    pre_res = await interp.execute(pre_stream, atomic=True, cancel_event=cancel_pre)
+    assert pre_res.success is False
+    assert ws.get_node("g_r3_fenced") is None
+
+    # Case 3: rollback failure after cancelled commit surfaces reconciliation_required & quarantines TM
+    cancel_rb = threading.Event()
+
+    async def _barrier_assert_rb(
+        ins: Instruction, w: HCIRWorkspaceState, s: KernelServices
+    ) -> dict[str, Any]:
+        out = await orig_assert(ins, w, s)
+        cancel_rb.set()
+        return out
+
+    interp._dispatcher.register(Opcode.ASSERT, _barrier_assert_rb)
+    monkeypatch.setattr(
+        services.transaction_manager,
+        "rollback",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected rollback failure")),
+    )
+    rb_res = await interp.execute(stream, atomic=True, cancel_event=cancel_rb)
+    assert rb_res.success is False
+    assert rb_res.events[-1]["reconciliation_required"] is True
+    assert rb_res.events[-1]["failed_compensations"]
+    assert services.transaction_manager.is_quarantined is True
+
+
+def test_r4_hb057_projection_reconciliation_lifecycle_revision_and_composer() -> None:
+    """R4: non-ACTIVE candidates stay non-executable; deletions/revisions/deps reconcile composer & capacity."""
+    tw = TieredWorkspace()
+    planner = UniversalSymbolicPlanner()
+
+    base_active = SkillNode(
+        id="sk_base",
+        skill_name="base",
+        lifecycle=NodeLifecycle.ACTIVE,
+        invocation_count=50,
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={"revision": 1},
+    )
+    obs_candidate = SkillNode(
+        id="sk_obs",
+        skill_name="obs",
+        lifecycle=NodeLifecycle.OBSERVED,
+        invocation_count=20,
+        provenance=Provenance(created_by="test", timestamp=100.0),
+    )
+    created_candidate = SkillNode(
+        id="sk_created",
+        skill_name="created",
+        lifecycle=NodeLifecycle.CREATED,
+        invocation_count=15,
+        provenance=Provenance(created_by="test", timestamp=100.0),
+    )
+    comp_skill = build_composite_plan_skill(
+        ("belief_mcts_goal", "symbolic_rule_search"),
+        context_key="minimal",
+        context_predicates={},
+    )
+    comp_with_dep = comp_skill.model_copy(
+        update={
+            "lifecycle": NodeLifecycle.ACTIVE,
+            "provenance": Provenance(created_by="test", timestamp=100.0),
+            "properties": {
+                **(comp_skill.properties or {}),
+                "composed_from": ["sk_base"],
+                "revision": 1,
+            },
+        }
+    )
+
+    assert (
+        tw.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=n.id,
+                    node_data=n.model_dump(),
+                )
+                for n in (base_active, obs_candidate, created_candidate, comp_with_dep)
+            ],
+            author="test",
+        ).is_committed
+        is True
+    )
+
+    planner.hydrate_from_workspace(tw)
+    assert "sk_base" in planner.consolidated_skills
+    assert comp_with_dep.id in planner.consolidated_skills
+    assert comp_with_dep.id in planner._plan_composer.composite_skills
+    assert "sk_obs" not in planner.consolidated_skills
+    assert "sk_created" not in planner.consolidated_skills
+    assert "sk_obs" in planner.candidate_skills
+    assert "sk_created" in planner.candidate_skills
+
+    # Candidate-only planner cannot select/execute OBSERVED or CREATED skills even with sequence/bytecode
+    cand_ws = HCIRWorkspaceState()
+    cand_exec = SkillNode(
+        id="sk_cand_exec",
+        skill_name="cand_exec",
+        lifecycle=NodeLifecycle.OBSERVED,
+        alpha_success=5.0,
+        beta_failure=1.0,
+        properties={"sequence": [{"action_id": 1}]},
+    )
+    cand_created = SkillNode(
+        id="sk_cand_created",
+        skill_name="cand_created",
+        lifecycle=NodeLifecycle.CREATED,
+        alpha_success=5.0,
+        beta_failure=1.0,
+        properties={"sequence": [{"action_id": 1}]},
+    )
+    cand_ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id=n.id,
+                node_data=n.model_dump(),
+            )
+            for n in (cand_exec, cand_created)
+        ],
+        author="test",
+    )
+    cand_planner = UniversalSymbolicPlanner()
+    cand_planner.hydrate_from_workspace(cand_ws)
+    assert cand_planner.consolidated_skills == {}
+    assert set(cand_planner.candidate_skills) == {"sk_cand_exec", "sk_cand_created"}
+    assert (
+        cand_planner._plan_from_skills_impl(SymbolicObservation(facts={}), {1}, execute_in_vm=False)
+        is None
+    )
+
+    # Preserve an explicitly local uncommitted skill across workspace deletion pruning
+    local_only = SkillNode(
+        id="sk_local_ephemeral", skill_name="local", lifecycle=NodeLifecycle.ACTIVE
+    )
+    planner._register_skill_node(local_only, workspace=None)
+
+    # Higher authoritative revision + timestamp replaces local copy even with lower invocation_count
+    revised_base = base_active.model_copy(
+        update={
+            "description": "revised contract v2",
+            "invocation_count": 1,
+            "provenance": Provenance(created_by="test", timestamp=200.0),
+            "properties": {"revision": 2},
+        }
+    )
+    assert (
+        tw.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=revised_base.id,
+                    node_data=revised_base.model_dump(),
+                )
+            ],
+            author="test",
+        ).is_committed
+        is True
+    )
+    planner.hydrate_from_workspace(tw)
+    assert planner.consolidated_skills["sk_base"].description == "revised contract v2"
+    assert planner.consolidated_skills["sk_base"].invocation_count == 1
+    assert "sk_local_ephemeral" in planner.consolidated_skills
+
+    # Deleting sk_base from workspace removes it AND retires dependent comp_with_dep from planner & composer
+    assert (
+        tw.brain.commit_operations(
+            [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="sk_base")],
+            author="test",
+        ).is_committed
+        is True
+    )
+    planner.hydrate_from_workspace(tw)
+    assert "sk_base" not in planner.consolidated_skills
+    assert comp_with_dep.id not in planner.consolidated_skills
+    assert comp_with_dep.id not in planner._plan_composer.composite_skills
+    assert "sk_local_ephemeral" in planner.consolidated_skills
+
+    # No-candidate path still enforces _MAX_SKILLS capacity bound
+    empty_ws = HCIRWorkspaceState()
+    overflow_planner = UniversalSymbolicPlanner()
+    for i in range(_MAX_SKILLS + 10):
+        sk_i = SkillNode(
+            id=f"sk_nocand_{i}",
+            skill_name=f"nc_{i}",
+            lifecycle=NodeLifecycle.ACTIVE,
+            alpha_success=2.0 + i,
+            beta_failure=1.0,
+        )
+        overflow_planner.consolidated_skills[sk_i.id] = sk_i
+    overflow_planner.hydrate_from_workspace(empty_ws)
+    assert len(overflow_planner.consolidated_skills) == _MAX_SKILLS

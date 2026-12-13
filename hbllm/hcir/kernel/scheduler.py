@@ -174,6 +174,8 @@ class CognitiveBudget:
         validated = self._validate_cost(cost)
         with self._lock:
             self.reserved_tokens = max(0, self.reserved_tokens - validated)
+            projected_total = self.consumed_tokens + self.reserved_tokens
+            self.overrun_debt = max(0, projected_total - self.total_tokens)
 
     def settle(self, reserved_cost: int, actual_cost: int | None = None) -> bool:
         """Convert reserved tokens to consumed tokens while conserving outstanding reservations.
@@ -395,9 +397,15 @@ class KernelInstructionScheduler:
             return True
 
     def dispatch(self) -> SchedulerEntry | None:
-        """Dispatch the highest-priority valid READY entry if concurrency allows."""
+        """Dispatch the highest-priority valid READY entry if concurrency and budget allow.
+
+        Refuses to dispatch already-queued work while ``budget.overrun_debt > 0``;
+        queued items stay parked until debt is resolved or cancelled/unregistered.
+        """
         with self._lock:
             if len(self._running_costs) >= self._max_concurrent:
+                return None
+            if self._budget is not None and self._budget.overrun_debt > 0:
                 return None
 
             while self._queue:
@@ -498,14 +506,18 @@ class KernelInstructionScheduler:
         actual_cost: int = 0,
         generation: int | None = None,
     ) -> bool:
-        """Confirm a cancelled running worker has reached quiescence and settle/free its slot."""
+        """Confirm a cancelled running worker has reached quiescence and settle/free its slot.
+
+        Requires an active cancellation request on ``(process_id, thread_id)``
+        and an exact matching dispatch ``generation`` token.
+        """
         act_v = CognitiveBudget._validate_cost(actual_cost)
         with self._lock:
             task_key = (process_id, thread_id)
-            if task_key not in self._running_costs:
+            if task_key not in self._running_costs or task_key not in self._cancel_requested:
                 return False
             cur_gen = self._running_generations.get(task_key)
-            if generation is not None and cur_gen != generation:
+            if generation is None or cur_gen != generation:
                 return False
             reserved_cost = self._running_costs.pop(task_key)
             self._running_generations.pop(task_key, None)
@@ -535,7 +547,10 @@ class KernelInstructionScheduler:
         actual_cost: int | None = None,
         generation: int | None = None,
     ) -> bool:
-        """Idempotently mark a running thread completed and settle its budget reservation."""
+        """Idempotently mark a running thread completed and settle its budget reservation.
+
+        Requires an exact matching dispatch ``generation`` token.
+        """
         if actual_cost is not None:
             CognitiveBudget._validate_cost(actual_cost)
         with self._lock:
@@ -543,7 +558,7 @@ class KernelInstructionScheduler:
             if task_key not in self._running_costs:
                 return False
             cur_gen = self._running_generations.get(task_key)
-            if generation is not None and cur_gen != generation:
+            if generation is None or cur_gen != generation:
                 return False
             reserved_cost = self._running_costs.pop(task_key)
             self._running_generations.pop(task_key, None)
@@ -566,7 +581,10 @@ class KernelInstructionScheduler:
         actual_cost: int | None = None,
         generation: int | None = None,
     ) -> bool:
-        """Idempotently mark a running thread failed and settle/refund its budget reservation."""
+        """Idempotently mark a running thread failed and settle/refund its budget reservation.
+
+        Requires an exact matching dispatch ``generation`` token.
+        """
         if actual_cost is not None:
             CognitiveBudget._validate_cost(actual_cost)
         with self._lock:
@@ -574,7 +592,7 @@ class KernelInstructionScheduler:
             if task_key not in self._running_costs:
                 return False
             cur_gen = self._running_generations.get(task_key)
-            if generation is not None and cur_gen != generation:
+            if generation is None or cur_gen != generation:
                 return False
             reserved_cost = self._running_costs.pop(task_key)
             self._running_generations.pop(task_key, None)

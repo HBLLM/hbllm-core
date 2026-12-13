@@ -718,6 +718,41 @@ class HCIRWorkspaceState:
                 )
         return ops
 
+    def merge_branch_with_result(
+        self,
+        branch_name: str,
+        transaction_manager: Any | None = None,
+        author: str = "merge",
+    ) -> tuple[bool, str | None]:
+        """Merge a forked branch into this workspace and return ``(merged, tx_id)``."""
+        branch_ws = self._branches.get(branch_name)
+        if branch_ws is None:
+            return False, None
+        if branch_ws.branch_mode == BranchMode.REPLAY:
+            logger.warning(
+                "merge_branch('%s') rejected: REPLAY branches cannot merge into live state",
+                branch_name,
+            )
+            return False, None
+        ops = self.diff_branch(branch_name)
+        transaction_manager = transaction_manager or self.transaction_manager
+        tx_id: str | None = None
+
+        if ops:
+            tx = HCIRTransaction(
+                author=author,
+                tenant_id=self._tenant_id,
+                operations=ops,
+                metadata={"merge_branch": branch_name},
+            )
+            result = transaction_manager.commit(tx)
+            tx_id = str(getattr(result, "id", "") or "") or None
+            if not result.is_committed:
+                logger.warning("merge_branch('%s') rejected: %s", branch_name, result.annotations)
+                return False, tx_id
+        self._branches.pop(branch_name, None)
+        return True, tx_id
+
     def merge_branch(
         self,
         branch_name: str,
@@ -733,31 +768,10 @@ class HCIRWorkspaceState:
         Returns True only if the merge transaction was committed; the branch is
         dropped only on success.
         """
-        branch_ws = self._branches.get(branch_name)
-        if branch_ws is None:
-            return False
-        if branch_ws.branch_mode == BranchMode.REPLAY:
-            logger.warning(
-                "merge_branch('%s') rejected: REPLAY branches cannot merge into live state",
-                branch_name,
-            )
-            return False
-        ops = self.diff_branch(branch_name)
-        transaction_manager = transaction_manager or self.transaction_manager
-
-        if ops:
-            tx = HCIRTransaction(
-                author=author,
-                tenant_id=self._tenant_id,
-                operations=ops,
-                metadata={"merge_branch": branch_name},
-            )
-            result = transaction_manager.commit(tx)
-            if not result.is_committed:
-                logger.warning("merge_branch('%s') rejected: %s", branch_name, result.annotations)
-                return False
-        self._branches.pop(branch_name, None)
-        return True
+        merged, _ = self.merge_branch_with_result(
+            branch_name, transaction_manager=transaction_manager, author=author
+        )
+        return merged
 
     def drop_branch(self, branch_name: str) -> bool:
         """Discard a simulation branch without merging."""

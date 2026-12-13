@@ -115,8 +115,10 @@ def test_hb039_hb040_budget_and_scheduler_invariants() -> None:
     entry = scheduler.dispatch()
     assert entry is not None and entry.thread_id == "t1"
     assert scheduler.running_count == 1
-    assert scheduler.complete("p_main", "t2") is False  # t2 is queued, not running
-    assert scheduler.complete("p_main", "t1", actual_cost=25) is True
+    assert (
+        scheduler.complete("p_main", "t2", generation=entry.generation) is False
+    )  # t2 is queued, not running
+    assert scheduler.complete("p_main", "t1", actual_cost=25, generation=entry.generation) is True
     assert scheduler.running_count == 0
     assert budget.consumed_tokens == 25
     assert budget.reserved_tokens == 30  # t2 still queued
