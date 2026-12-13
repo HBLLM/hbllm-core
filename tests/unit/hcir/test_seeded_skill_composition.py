@@ -298,3 +298,83 @@ def test_close_auto_flushes_skills_and_context_stats_across_restart(tmp_path: Pa
     assert "atom_flush_1" in p2.consolidated_skills
     assert p2._skill_context_stats.get("has_ego", {}).get("atom_flush_1") == (2.0, 0.0)
     sys2.close()
+
+
+def test_loop_erased_win_macro_replays_from_initial_state() -> None:
+    """Winning trajectory macro strips cycles/no-ops and replays cleanly from S0 on restart."""
+    sys = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="loop_erase_win", seed=0, enable_logging=False, memory_dir=None
+        )
+    )
+    planner = sys.engine.working_memory.symbolic_rule_planner
+    goal = GoalSpec(goal_id="reach_exit", target_facts={"at_exit": True})
+
+    # S0 -> S1 -> (noop) -> S2 -> S1 (cycle) -> S3 -> S4 (win)
+    s0 = {"state_hex": "s0", "x": 0}
+    s1 = {"state_hex": "s1", "x": 1}
+    s2 = {"state_hex": "s2", "x": 2}
+    s3 = {"state_hex": "s3", "x": 3}
+    s4 = {"state_hex": "s4", "x": 4, "at_exit": True}
+    transitions = [
+        (s0, 4, s1, False),
+        (s1, 5, s1, False),  # noop (same facts)
+        (s1, 4, s2, False),
+        (s2, 3, s1, False),  # cycle back to S1
+        (s1, 2, s3, False),
+        (s3, 4, s4, True),  # win
+    ]
+    for pf, aid, cf, win in transitions:
+        planner.record_transition(
+            prev_facts=pf,
+            action_id=aid,
+            params=None,
+            curr_facts=cf,
+            goals=(goal,),
+            is_success=win,
+            workspace=sys.tiered_workspace,
+        )
+
+    win_skills = [
+        sk for sk in planner.consolidated_skills.values() if "win_macro" in (sk.tags or ())
+    ]
+    assert len(win_skills) == 1
+    sk = win_skills[0]
+    seq_aids = [step["action_id"] for step in (sk.properties or {}).get("sequence", [])]
+    # Clean acyclic path from S0: 4 (S0->S1), 2 (S1->S3), 4 (S3->S4)
+    assert seq_aids == [4, 2, 4]
+
+    # Reset episode and replay from S0 — _plan_from_skills matches Step 0 and queues tail
+    planner.reset_episode(retain_knowledge=True, is_same_context=False)
+    obs0 = SymbolicObservation(
+        facts=s0,
+        available_actions=(1, 2, 3, 4, 5),
+        goals=(goal,),
+        metadata={"perceptual_graph": {"ego": (0, 0)}},
+    )
+    plan = planner._plan_from_skills(
+        obs0,
+        {1, 2, 3, 4, 5},
+        predicates={"has_ego": True, "has_perceptual_graph": True},
+        workspace=sys.tiered_workspace,
+        services=sys.services,
+    )
+    assert plan is not None
+    assert [st.action_id for st in plan.steps] == [4, 2, 4]
+    # Simulate running all 3 steps in sequence: intermediate steps must NOT add false beta penalties
+    planner.record_transition(
+        prev_facts=s0, action_id=4, params=None, curr_facts=s1, goals=(goal,), is_success=False
+    )
+    planner.active_plan_queue.popleft()
+    planner.record_transition(
+        prev_facts=s1, action_id=2, params=None, curr_facts=s3, goals=(goal,), is_success=False
+    )
+    planner.active_plan_queue.popleft()
+    planner.record_transition(
+        prev_facts=s3, action_id=4, params=None, curr_facts=s4, goals=(goal,), is_success=True
+    )
+    replayed = planner.consolidated_skills[sk.id]
+    assert replayed.beta_failure == sk.beta_failure
+    assert replayed.alpha_success >= sk.alpha_success + 1.0
+    assert planner._skill_context_stats
+    sys.close()

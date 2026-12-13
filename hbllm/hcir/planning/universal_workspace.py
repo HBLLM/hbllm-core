@@ -570,6 +570,7 @@ class UniversalWorkspaceMixin:
         goal_id: str,
         alpha_init: float = 2.0,
         tags: Sequence[str] = ("discovered_multi_step",),
+        entry_sig: str | None = None,
     ) -> SkillNode:
         steps = [
             PlannedStep(
@@ -608,6 +609,8 @@ class UniversalWorkspaceMixin:
         active_ctx = getattr(self, "_last_plan_ctx_key", "")
         if active_ctx:
             props["discovered_context"] = active_ctx
+        if entry_sig:
+            props["entry_sig"] = entry_sig
         return SkillNode(
             id=skill_id,
             skill_name=skill_name,
@@ -646,6 +649,37 @@ class UniversalWorkspaceMixin:
 
             learner = LibraryLearner(min_mdl_gain=0.05)
             self._library_learner = learner
+            for existing_sk in list(self.consolidated_skills.values()):
+                if len(learner.wake_traces) >= 8:
+                    break
+                ex_tags = set(existing_sk.tags or ())
+                if (
+                    existing_sk.id == skill.id
+                    or not existing_sk.bytecode_stream
+                    or "atomic_action_seed" in ex_tags
+                    or "library_learned_skill" in ex_tags
+                ):
+                    continue
+                if not (
+                    ex_tags
+                    & {
+                        "win_macro",
+                        "discovered_chain",
+                        "discovered_multi_step",
+                        "compositional_skill",
+                    }
+                ):
+                    continue
+                try:
+                    ex_stream = InstructionStream.model_validate(existing_sk.bytecode_stream)
+                except Exception:
+                    continue
+                learner.record_stream(
+                    ex_stream,
+                    success=True,
+                    domain="planning",
+                    epistemic_modality=EpistemicModality.OBSERVED,
+                )
         try:
             stream = InstructionStream.model_validate(skill.bytecode_stream)
         except Exception:
@@ -761,6 +795,9 @@ class UniversalWorkspaceMixin:
             if is_literal_seq:
                 if has_pg and "win_macro" not in tags:
                     continue
+                entry_sig = props.get("entry_sig")
+                if has_pg and isinstance(entry_sig, str) and entry_sig != state_sig.hex():
+                    continue
                 assert isinstance(seq, list)
                 step0 = seq[0]
                 if not isinstance(step0, dict) or "action_id" not in step0:
@@ -842,7 +879,7 @@ class UniversalWorkspaceMixin:
                         for v in (d["params"] or {}).values()
                     )
                 ]
-                if not steps:
+                if not steps or len(steps) != len(dispatches):
                     continue
                 nxt_pair = (steps[1].action_id, steps[1].params) if len(steps) >= 2 else None
                 if self.is_prefix_failed(
@@ -927,9 +964,10 @@ class UniversalWorkspaceMixin:
         if not self.active_skill_id:
             return
         skill = self.consolidated_skills.get(self.active_skill_id)
-        if not self.active_plan_queue or is_failure or is_success:
+        skill_finished = (not self.active_plan_queue) or is_failure or is_success
+        if skill_finished:
             self.active_skill_id = None
-        if skill is None:
+        if skill is None or not skill_finished:
             return
         new_alpha = skill.alpha_success
         new_beta = skill.beta_failure
@@ -938,8 +976,7 @@ class UniversalWorkspaceMixin:
         ctx_key = getattr(self, "_active_skill_ctx_key", "")
         if ctx_key:
             self._record_skill_context_outcome(ctx_key, skill.id, progressed=progressed)
-            if not self.active_skill_id:
-                self._active_skill_ctx_key = ""
+            self._active_skill_ctx_key = ""
         if progressed:
             new_alpha += 1.0
         elif is_failure or revisit_loop or changed_count == 0:
@@ -1047,6 +1084,31 @@ class UniversalWorkspaceMixin:
         self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
         return skill
 
+    def _loop_erased_episode_trace(
+        self: UniversalSymbolicPlanner, *, is_success: bool
+    ) -> list[tuple[bytes, str | int, str, bytes, int, float, dict[str, Any]]]:
+        """Extract an acyclic transition sequence anchored cleanly from start to win."""
+        if not is_success:
+            return [s for s in self.episode_trajectory[-8:] if s[4] > 0][-6:]
+        clean: list[tuple[bytes, str | int, str, bytes, int, float, dict[str, Any]]] = []
+        sig_to_pos: dict[bytes, int] = {}
+        n_total = len(self.episode_trajectory)
+        for idx, entry in enumerate(self.episode_trajectory):
+            p_sig, _, _, c_sig, chg, _, _ = entry
+            is_last = idx == n_total - 1
+            if p_sig == c_sig and chg <= 0 and not is_last:
+                continue
+            if not is_last and c_sig in sig_to_pos:
+                clean = clean[: sig_to_pos[c_sig]]
+                sig_to_pos = {e[0]: i for i, e in enumerate(clean)}
+                continue
+            if p_sig in sig_to_pos:
+                clean = clean[: sig_to_pos[p_sig]]
+                sig_to_pos = {e[0]: i for i, e in enumerate(clean)}
+            sig_to_pos[p_sig] = len(clean)
+            clean.append(entry)
+        return clean[-128:] if len(clean) > 128 else clean
+
     def _consolidate_trajectory_skill(
         self: UniversalSymbolicPlanner,
         *,
@@ -1060,7 +1122,7 @@ class UniversalWorkspaceMixin:
             s[1] in self._actuator_bounds for s in self.episode_trajectory[-4:]
         ):
             return None
-        effective = [s for s in self.episode_trajectory[-8:] if s[4] > 0 or is_success]
+        effective = self._loop_erased_episode_trace(is_success=is_success)
         if len(effective) < 2:
             return None
         # Reject loop trajectories whose start and end state signatures collide unless terminal win
@@ -1071,13 +1133,14 @@ class UniversalWorkspaceMixin:
             g_start, g_end = effective[0][5], effective[-1][5]
             if not (g_end < g_start - 1e-6):
                 return None
+        entry_sig = effective[0][0].hex() if is_success else None
         seq = [
             (
                 s_act,
                 self._param_registry.get(s_pkey),
                 {k: v for k, v in s_facts.items() if isinstance(v, (bool, int, str))},
             )
-            for _, s_act, s_pkey, _, _, _, s_facts in effective[-6:]
+            for _, s_act, s_pkey, _, _, _, s_facts in effective
         ]
         digest = hashlib.blake2b(repr(seq).encode("utf-8"), digest_size=6).hexdigest()
         tag = "win_macro" if is_success else "progress_macro"
@@ -1089,6 +1152,7 @@ class UniversalWorkspaceMixin:
             goal_id=tag,
             alpha_init=3.0 if is_success else 2.0,
             tags=("discovered_multi_step", tag),
+            entry_sig=entry_sig,
         )
         self._register_skill_node(skill, workspace=workspace)
         self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)

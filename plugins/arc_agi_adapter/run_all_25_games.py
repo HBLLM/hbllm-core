@@ -491,8 +491,10 @@ def run_all_25_games(
             agent.game_id = base_gid
             agent.current_game_id = base_gid
             driver.set_frame(frame)
+            tw = getattr(getattr(agent, "system", None), "tiered_workspace", None)
+            has_persisted = bool(tw is not None and tw.persistent.graph.node_count > 0)
             cognitive_engine.reset_episode(
-                retain_dynamics=(attempt > 0), is_new_level=False, level=0
+                retain_dynamics=(attempt > 0 or has_persisted), is_new_level=False, level=0
             )
 
             # Evaluate ALL levels (no capping)
