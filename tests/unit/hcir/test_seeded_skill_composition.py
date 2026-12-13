@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.planning.universal_types import (
@@ -275,3 +277,24 @@ def test_context_keyed_skill_selection_and_library_learner_promotion() -> None:
     assert any(
         "library_learned_skill" in (sk.tags or ()) for sk in planner.consolidated_skills.values()
     )
+
+
+def test_close_auto_flushes_skills_and_context_stats_across_restart(tmp_path: Path) -> None:
+    """`CognitiveSystem.close()` promotes brain skills & context Beta stats to SQLite across restarts."""
+    mem_dir = tmp_path / "persisted_world"
+    cfg = CognitiveSystemConfig(
+        world_id="auto_flush_world", seed=0, enable_logging=False, memory_dir=mem_dir
+    )
+    sys1 = build_cognitive_system(cfg)
+    p1 = sys1.engine.working_memory.symbolic_rule_planner
+    atom = _make_atomic_skill("atom_flush_1", 1, "motor.navigate")
+    p1._register_skill_node(atom, workspace=sys1.tiered_workspace)
+    p1._record_skill_context_outcome("has_ego", "atom_flush_1", progressed=True)
+    p1._record_skill_context_outcome("has_ego", "atom_flush_1", progressed=True)
+    sys1.close()
+
+    sys2 = build_cognitive_system(cfg)
+    p2 = sys2.engine.working_memory.symbolic_rule_planner
+    assert "atom_flush_1" in p2.consolidated_skills
+    assert p2._skill_context_stats.get("has_ego", {}).get("atom_flush_1") == (2.0, 0.0)
+    sys2.close()

@@ -176,6 +176,17 @@ except ImportError:
         ]
 
 
+def _resolve_memory_dir(world_id: str, override: Any = None) -> Any:
+    """Optional persistent per-world memory directory (opt-in via kwarg or env)."""
+    import os
+    from pathlib import Path as _P
+
+    root = override if override is not None else os.environ.get("HBLLM_ARC_MEMORY_DIR")
+    if not root:
+        return None
+    return _P(str(root)) / str(world_id).split("-")[0].strip()
+
+
 class MyAgent(Agent):
     """The competitive ARC-AGI-3 Agent for Kaggle powered by HBLLM Core Cognitive Architecture."""
 
@@ -261,7 +272,7 @@ class MyAgent(Agent):
                 enable_fuzzy_grounding=self.enable_fuzzy_grounding,
                 enable_fuzzy_reasoning=self.enable_fuzzy_reasoning,
                 plugin_seed_paths=self.plugin_seed_paths,
-                memory_dir=None,
+                memory_dir=_resolve_memory_dir(game_id or "default", kwargs.get("memory_dir")),
             )
         )
         self.internal_engine = self.system.engine
@@ -407,6 +418,13 @@ class MyAgent(Agent):
                     )
                 except TypeError:
                     self.internal_agent.reset_episode(retain_dynamics=retain_dynamics)
+
+    def close(self) -> None:
+        """Flush persistent cognitive memory and close backing stores."""
+        try:
+            self.system.close()
+        except Exception:
+            pass
 
     def is_done(self, frames: list[FrameData], latest_frame: FrameData) -> bool:
         if getattr(self, "_is_marked_done", False):
@@ -676,13 +694,17 @@ class MyAgent(Agent):
                         enable_fuzzy_grounding=self.enable_fuzzy_grounding,
                         enable_fuzzy_reasoning=self.enable_fuzzy_reasoning,
                         plugin_seed_paths=self.plugin_seed_paths,
-                        memory_dir=None,
+                        memory_dir=_resolve_memory_dir(f"arc_{base_gid}"),
                     )
                 )
                 try:
                     from plugins.arc_agi_adapter.arc_perception import ARCPerceptionAdapter
                 except ImportError:
                     from arc_perception import ARCPerceptionAdapter  # type: ignore[no-redef]
+                try:
+                    self.system.close()
+                except Exception:
+                    pass
                 self.system = cog_sys
                 self.services = cog_sys.services
                 self.internal_engine = cog_sys.engine
@@ -716,6 +738,10 @@ class MyAgent(Agent):
                         self.internal_engine.assimilate_feedback(sym_win, is_success=True)
                     else:
                         self.internal_engine.assimilate_feedback(pre_grid, is_success=True)
+                try:
+                    self.system.flush_persistent()
+                except Exception:
+                    pass
             else:
                 print(
                     f"[ARC] Game reset to level: {self.current_levels_completed} -> {lvl_completed} (game={self.current_game_id})",

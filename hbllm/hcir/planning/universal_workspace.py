@@ -209,6 +209,28 @@ class UniversalWorkspaceMixin:
                     node_data=turn_node.model_dump(),
                 )
             )
+        if getattr(self, "_skill_context_stats", None):
+            stats_payload = {
+                ck: {sid: [float(ab[0]), float(ab[1])] for sid, ab in cmap.items()}
+                for ck, cmap in self._skill_context_stats.items()
+                if cmap
+            }
+            if stats_payload:
+                ctx_node = BeliefNode(
+                    id="mem_skill_context_stats",
+                    claim="Empirical context-scoped skill Beta posteriors",
+                    belief_type="skill_context_stats",
+                    epistemic_confidence=0.95,
+                    properties={"stats": stats_payload},
+                    tags=["universal_memory", "skill_context_stats"],
+                )
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=ctx_node.id,
+                        node_data=ctx_node.model_dump(),
+                    )
+                )
         return ops
 
     def sync_to_workspace(
@@ -412,6 +434,18 @@ class UniversalWorkspaceMixin:
                         raw_model = props.get("model")
                         if isinstance(raw_model, Mapping):
                             self._turn_kinematics.merge_from_dict(raw_model)
+                            hydrated += 1
+                    elif node.belief_type == "skill_context_stats":
+                        props = node.properties or {}
+                        raw_stats = props.get("stats")
+                        if isinstance(raw_stats, Mapping):
+                            for ck, cmap in raw_stats.items():
+                                if not isinstance(cmap, Mapping):
+                                    continue
+                                dst = self._skill_context_stats.setdefault(str(ck), {})
+                                for sid, ab in cmap.items():
+                                    if isinstance(ab, (list, tuple)) and len(ab) == 2:
+                                        dst[str(sid)] = (float(ab[0]), float(ab[1]))
                             hydrated += 1
                     else:
                         if node.claim:

@@ -454,6 +454,7 @@ def run_all_25_games(
 
         # Instantiate fresh agent & Cognitive USB Driver for clean inter-game isolation
         agent = MyAgent(
+            game_id=gid,
             instructions=instructions,
             seed=seed,
             trace_dir=str(game_trace_dir) if game_trace_dir is not None else None,
@@ -742,6 +743,11 @@ def run_all_25_games(
         try:
             if getattr(agent, "_trace", None) is not None:
                 agent._trace.close()
+        except Exception:
+            pass
+        try:
+            if hasattr(agent, "close"):
+                agent.close()
         except Exception:
             pass
 
