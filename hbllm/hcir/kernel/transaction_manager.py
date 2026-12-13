@@ -275,6 +275,11 @@ class TransactionManager:
     def quarantine_reason(self) -> str | None:
         return self._quarantine_reason
 
+    def mark_quarantined(self, reason: str) -> None:
+        """Mark manager quarantined because compensation/rollback failed or state is ambiguous."""
+        self._quarantined = True
+        self._quarantine_reason = reason
+
     def clear_quarantine(self) -> None:
         """Clear quarantine after durable state reconciliation."""
         self._quarantined = False

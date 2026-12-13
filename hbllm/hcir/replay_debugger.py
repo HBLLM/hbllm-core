@@ -224,8 +224,25 @@ class ReplayDebugger:
         expected: ExecutionReceipt,
         actual: ExecutionReceipt,
         initial_ver: int,
+        *,
+        strict: bool = True,
     ) -> tuple[ReplayStatus, list[str]]:
         mismatches: list[str] = []
+        if expected._sealed_hash and not expected.verify_certificate_hash():
+            return ReplayStatus.DIVERGED, [
+                "Expected receipt failed sealed certificate integrity check"
+            ]
+
+        if strict and (
+            expected.receipt_version in ("1", "2")
+            or not expected.instruction_stream_full_hash
+            or not expected.input_state_hash
+            or not expected.final_state_hash
+        ):
+            return ReplayStatus.UNVERIFIABLE, [
+                "Incomplete or legacy receipt cannot satisfy strict v3 replay verification"
+            ]
+
         if expected.input_snapshot_version != 0 and initial_ver != expected.input_snapshot_version:
             mismatches.append(
                 f"Input snapshot mismatch: expected v{expected.input_snapshot_version}, "
@@ -279,11 +296,26 @@ class ReplayDebugger:
                 f"Capabilities failed mismatch: expected {expected.capabilities_failed}, "
                 f"got {actual.capabilities_failed}"
             )
+        if _strict_json_dumps(actual.capability_calls) != _strict_json_dumps(
+            expected.capability_calls
+        ):
+            mismatches.append("Capability call trace diverged from expected receipt")
         if len(actual.transactions_committed) != len(expected.transactions_committed):
             mismatches.append(
                 f"Committed transaction count mismatch: expected "
                 f"{len(expected.transactions_committed)}, got {len(actual.transactions_committed)}"
             )
+        if _strict_json_dumps(actual.transactions_rejected) != _strict_json_dumps(
+            expected.transactions_rejected
+        ):
+            mismatches.append("Rejected transaction semantics diverged from expected receipt")
+        if len(actual.compensated_transactions) != len(expected.compensated_transactions):
+            mismatches.append(
+                f"Compensated transaction count mismatch: expected "
+                f"{len(expected.compensated_transactions)}, got {len(actual.compensated_transactions)}"
+            )
+        if len(actual.failed_compensations) != len(expected.failed_compensations):
+            mismatches.append("Failed compensation count diverged from expected receipt")
         if actual.outputs != expected.outputs:
             mismatches.append("Outputs diverged from expected receipt")
         if mismatches:
@@ -386,6 +418,8 @@ class ReplayDebugger:
                 or [tx.id for tx in replay_tx_mgr.committed_log],
                 transactions_rejected=list(evt0.get("rejected_txs", [])),
                 compensated_transactions=list(evt0.get("compensated_tx_ids", [])),
+                compensation_records=list(evt0.get("compensation_records", [])),
+                failed_compensations=list(evt0.get("failed_compensations", [])),
                 capabilities_used=list(evt0.get("capabilities_used", [])),
                 capabilities_attempted=list(evt0.get("capabilities_attempted", [])),
                 capabilities_failed=list(evt0.get("capabilities_failed", [])),

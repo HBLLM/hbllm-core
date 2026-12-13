@@ -69,6 +69,7 @@ class ActionValidationResult:
     policy_version: int = 1
     expires_at: float = 0.0
     approval_ticket_id: str = ""
+    validation_mac: str = ""
 
 
 @dataclass(frozen=True)

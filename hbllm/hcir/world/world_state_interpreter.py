@@ -26,6 +26,7 @@ class InterpretedBeliefHypothesis:
     value: Any
     confidence: float
     evidence_source: str = "sensor_telemetry"
+    observation_id: str | None = None
 
     def to_causal_predicate(self) -> CausalPredicate:
         """Export belief hypothesis as a formal declarative HCIR CausalPredicate."""

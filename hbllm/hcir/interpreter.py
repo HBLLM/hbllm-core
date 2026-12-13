@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from dataclasses import replace as dc_replace
@@ -919,17 +920,40 @@ class HCIRInterpreter:
             ),
         )
 
-    def _rollback_own_commits(self, tx_ids: list[str]) -> list[str]:
-        """Atomic-stream cleanup: revert this execution's main-manager commits newest-first."""
+    def _rollback_own_commits(
+        self, tx_ids: list[str]
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        """Atomic-stream cleanup: revert this execution's main-manager commits newest-first.
+
+        Returns ``(compensation_records, failed_compensations)`` recording only
+        verified committed compensations as successful.
+        """
         tm = self._services.transaction_manager
-        compensated: list[str] = []
+        compensation_records: list[dict[str, str]] = []
+        failed_compensations: list[dict[str, str]] = []
         for tx_id in reversed(tx_ids):
             try:
-                tm.rollback(tx_id, reason="stream_atomic_rollback")
-                compensated.append(tx_id)
+                rb_res = tm.rollback(tx_id, reason="stream_atomic_rollback")
+                if rb_res is not None and getattr(rb_res, "is_committed", False) is True:
+                    compensation_records.append(
+                        {"original_tx_id": tx_id, "compensation_tx_id": str(rb_res.id)}
+                    )
+                else:
+                    status_str = str(getattr(rb_res, "status", "none"))
+                    reason_msg = f"rollback of tx {tx_id} did not commit (status={status_str})"
+                    failed_compensations.append({"original_tx_id": tx_id, "reason": reason_msg})
+                    logger.error("atomic %s", reason_msg)
+                    mark_q = getattr(tm, "mark_quarantined", None)
+                    if callable(mark_q):
+                        mark_q(reason_msg)
             except Exception as exc:
+                reason_msg = f"atomic rollback of tx {tx_id} raised: {exc}"
+                failed_compensations.append({"original_tx_id": tx_id, "reason": reason_msg})
                 logger.warning("atomic rollback of tx %s failed: %s", tx_id, exc)
-        return compensated
+                mark_q = getattr(tm, "mark_quarantined", None)
+                if callable(mark_q):
+                    mark_q(reason_msg)
+        return compensation_records, failed_compensations
 
     async def execute(
         self,
@@ -940,6 +964,7 @@ class HCIRInterpreter:
         step_hook: StepHook | None = None,
         atomic: bool = True,
         deadline_monotonic: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ExecutionResult:
         """Execute an entire ISA v2 instruction stream cleanly within fuel and depth bounds.
 
@@ -965,6 +990,23 @@ class HCIRInterpreter:
         last_result: Any = None
         return_value: Any = None
         compensated_tx_ids: list[str] = []
+        compensation_records: list[dict[str, str]] = []
+        failed_compensations: list[dict[str, str]] = []
+
+        def _apply_rollback() -> None:
+            nonlocal compensated_tx_ids, compensation_records, failed_compensations
+            comp_recs, failed_recs = self._rollback_own_commits(own_committed_tx_ids)
+            compensation_records = comp_recs
+            compensated_tx_ids = [r["original_tx_id"] for r in comp_recs]
+            failed_compensations = failed_recs
+            for fc in failed_recs:
+                annotations.append(
+                    TransactionAnnotation(
+                        author="interpreter",
+                        assertion=f"Compensation failure: {fc['reason']}",
+                        severity="error",
+                    )
+                )
 
         def _terminal_event(event_type: str) -> dict[str, Any]:
             return {
@@ -979,10 +1021,14 @@ class HCIRInterpreter:
                 "committed_tx_ids": list(own_committed_tx_ids),
                 "rejected_txs": list(own_rejected_txs),
                 "compensated_tx_ids": list(compensated_tx_ids),
+                "compensation_records": copy.deepcopy(compensation_records),
+                "failed_compensations": copy.deepcopy(failed_compensations),
             }
 
         try:
             while not stack.is_empty:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise VMRuntimeError("VM execution fenced by cancellation token")
                 if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
                     raise VMRuntimeError("VM execution deadline exceeded")
                 frame = stack.current
@@ -1164,6 +1210,8 @@ class HCIRInterpreter:
                         _bind_output(stack.current, popped.return_bind, yield_val)
                     result = {"returned": True, "yield": raw_yield, "value": yield_val}
                 else:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise VMRuntimeError("VM execution fenced by cancellation token")
                     last_tx_before = (
                         self._services.transaction_manager.committed_log[-1].id
                         if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
@@ -1183,6 +1231,8 @@ class HCIRInterpreter:
                         result = await self._dispatcher.dispatch(
                             eff_ins, active_ws, active_services
                         )
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise VMRuntimeError("VM execution fenced by cancellation token")
                     if eff_ins.opcode in (Opcode.MERGE, Opcode.ROLLBACK) and (
                         result.get("merged") or result.get("branch_dropped")
                     ):
@@ -1223,9 +1273,7 @@ class HCIRInterpreter:
                             )
                             results.append(result)
                             if atomic:
-                                compensated_tx_ids = self._rollback_own_commits(
-                                    own_committed_tx_ids
-                                )
+                                _apply_rollback()
                                 return self._fail_result(
                                     err_msg,
                                     start_time,
@@ -1288,7 +1336,7 @@ class HCIRInterpreter:
                     and result.get("state_matches_snapshot") is False
                 ):
                     if atomic:
-                        compensated_tx_ids = self._rollback_own_commits(own_committed_tx_ids)
+                        _apply_rollback()
                     return self._fail_result(
                         str(result.get("error", "Rollback hash mismatch")),
                         start_time,
@@ -1304,7 +1352,7 @@ class HCIRInterpreter:
                 step_counter += 1
         except asyncio.CancelledError:
             if atomic:
-                self._rollback_own_commits(own_committed_tx_ids)
+                _apply_rollback()
             raise
         except (VMRuntimeError, Exception) as exc:
             logger.error("VM step %d failed: %s", step_counter, exc)
@@ -1316,7 +1364,7 @@ class HCIRInterpreter:
                 )
             )
             if atomic:
-                compensated_tx_ids = self._rollback_own_commits(own_committed_tx_ids)
+                _apply_rollback()
             return self._fail_result(
                 str(exc),
                 start_time,
@@ -1327,7 +1375,8 @@ class HCIRInterpreter:
 
         errors = [a.assertion for a in annotations if a.severity == "error"]
         if errors and atomic:
-            compensated_tx_ids = self._rollback_own_commits(own_committed_tx_ids)
+            _apply_rollback()
+            errors = [a.assertion for a in annotations if a.severity == "error"]
         return ExecutionResult(
             success=not errors,
             error=errors[0] if errors else None,
@@ -1352,6 +1401,8 @@ class HCIRInterpreter:
         tx_committed_ids = list(evt0.get("committed_tx_ids", []))
         rejected_txs = list(evt0.get("rejected_txs", []))
         compensated_tx_ids = list(evt0.get("compensated_tx_ids", []))
+        comp_records = list(evt0.get("compensation_records", []))
+        failed_comp = list(evt0.get("failed_compensations", []))
         caps = list(evt0.get("capabilities_used", []))
         caps_attempted = list(evt0.get("capabilities_attempted", []))
         caps_failed = list(evt0.get("capabilities_failed", []))
@@ -1370,6 +1421,8 @@ class HCIRInterpreter:
             transactions_committed=tx_committed_ids,
             transactions_rejected=rejected_txs,
             compensated_transactions=compensated_tx_ids,
+            compensation_records=comp_records,
+            failed_compensations=failed_comp,
             capabilities_used=caps,
             capabilities_attempted=caps_attempted,
             capabilities_failed=caps_failed,

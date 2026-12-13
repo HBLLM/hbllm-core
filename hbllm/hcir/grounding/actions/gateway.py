@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import secrets
 import time
 import uuid
 from collections import deque
@@ -37,14 +39,38 @@ class ActionValidationGateway:
         validation_ttl_s: float = 300.0,
         policy_version: int = 1,
         intervention_verifier: Callable[[str, str], bool] | None = None,
+        hmac_secret: bytes | None = None,
+        consumed_store: set[str] | None = None,
     ) -> None:
         self._min_visibility_conf = min_visibility_confidence
         self._max_velocity = max_velocity
         self._validation_ttl_s = max(1.0, float(validation_ttl_s))
         self._policy_version = int(policy_version)
         self._intervention_verifier = intervention_verifier
+        self._hmac_secret: bytes = (
+            hmac_secret if hmac_secret is not None else secrets.token_bytes(32)
+        )
         self._consumed_validations: deque[str] = deque(maxlen=4096)
-        self._consumed_validation_set: set[str] = set()
+        self._consumed_validation_set: set[str] = (
+            consumed_store if consumed_store is not None else set()
+        )
+        self._external_consumed_store = consumed_store is not None
+
+    def _compute_validation_mac(self, val: ActionValidationResult) -> str:
+        body = {
+            "validation_id": val.validation_id,
+            "intent_id": val.intent_id,
+            "payload_id": val.payload_id,
+            "payload_digest": val.payload_digest,
+            "tenant_id": val.tenant_id,
+            "principal_id": val.principal_id,
+            "policy_version": val.policy_version,
+            "expires_at": val.expires_at,
+            "requires_human_confirmation": val.requires_human_confirmation,
+            "is_authorized": val.is_authorized,
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(self._hmac_secret, canonical, hashlib.sha256).hexdigest()
 
     @staticmethod
     def _payload_digest(payload: RenderedActionPayload) -> str:
@@ -122,7 +148,7 @@ class ActionValidationGateway:
         is_authorized = len(rejection_reasons) == 0
 
         now = time.time()
-        return ActionValidationResult(
+        val_res = ActionValidationResult(
             payload_id=payload.payload_id,
             is_authorized=is_authorized,
             rejection_reasons=tuple(rejection_reasons),
@@ -139,11 +165,32 @@ class ActionValidationGateway:
             expires_at=now + self._validation_ttl_s,
             approval_ticket_id=approval_ticket_id,
         )
+        return ActionValidationResult(
+            payload_id=val_res.payload_id,
+            is_authorized=val_res.is_authorized,
+            rejection_reasons=val_res.rejection_reasons,
+            safety_margin=val_res.safety_margin,
+            requires_human_confirmation=val_res.requires_human_confirmation,
+            reversibility_verified=val_res.reversibility_verified,
+            validated_at=val_res.validated_at,
+            intent_id=val_res.intent_id,
+            payload_digest=val_res.payload_digest,
+            validation_id=val_res.validation_id,
+            tenant_id=val_res.tenant_id,
+            principal_id=val_res.principal_id,
+            policy_version=val_res.policy_version,
+            expires_at=val_res.expires_at,
+            approval_ticket_id=val_res.approval_ticket_id,
+            validation_mac=self._compute_validation_mac(val_res),
+        )
 
     def _record_consumed_validation(self, validation_id: str) -> None:
         if not validation_id:
             return
-        if len(self._consumed_validations) == self._consumed_validations.maxlen:
+        if (
+            not self._external_consumed_store
+            and len(self._consumed_validations) == self._consumed_validations.maxlen
+        ):
             evicted = self._consumed_validations.popleft()
             self._consumed_validation_set.discard(evicted)
         self._consumed_validations.append(validation_id)
@@ -158,6 +205,7 @@ class ActionValidationGateway:
         human_confirmed: bool = False,
         approval_ticket_id: str = "",
         tenant_id: str = "",
+        principal_id: str = "",
     ) -> ActionExecutionRecord:
         """Transitions action to DISPATCHED state if bound, unexpired, unused, and authorized."""
         now = time.time()
@@ -178,6 +226,11 @@ class ActionValidationGateway:
             binding_errors.append(
                 f"Validation '{validation.validation_id}' already consumed (single-use)"
             )
+        expected_mac = self._compute_validation_mac(validation)
+        if not validation.validation_mac or not hmac.compare_digest(
+            validation.validation_mac, expected_mac
+        ):
+            binding_errors.append("Validation token provenance MAC invalid or missing")
         if validation.expires_at > 0.0 and now > validation.expires_at:
             binding_errors.append("Validation token expired prior to dispatch")
         if payload.intent_id != intent.intent_id:
@@ -196,9 +249,21 @@ class ActionValidationGateway:
             payload
         ):
             binding_errors.append("Rendered payload digest missing or mutated after validation")
-        if tenant_id and validation.tenant_id and tenant_id != validation.tenant_id:
+        if validation.tenant_id not in ("", "default") and tenant_id != validation.tenant_id:
             binding_errors.append(
                 f"validation tenant '{validation.tenant_id}' mismatches dispatch tenant '{tenant_id}'"
+            )
+        elif tenant_id and validation.tenant_id and tenant_id != validation.tenant_id:
+            binding_errors.append(
+                f"validation tenant '{validation.tenant_id}' mismatches dispatch tenant '{tenant_id}'"
+            )
+        if validation.principal_id and principal_id != validation.principal_id:
+            binding_errors.append(
+                f"validation principal '{validation.principal_id}' mismatches dispatch principal '{principal_id}'"
+            )
+        elif principal_id and validation.principal_id and principal_id != validation.principal_id:
+            binding_errors.append(
+                f"validation principal '{validation.principal_id}' mismatches dispatch principal '{principal_id}'"
             )
         if validation.policy_version != self._policy_version:
             binding_errors.append(
@@ -212,10 +277,11 @@ class ActionValidationGateway:
                 and self._intervention_verifier is not None
                 and self._intervention_verifier(eff_ticket, intent.intent_id)
             )
-            if not (human_confirmed or ticket_valid):
-                binding_errors.append(
-                    "Irreversible action requires explicit confirmation or ticket"
-                )
+            confirmed = ticket_valid or (
+                self._intervention_verifier is None and bool(human_confirmed)
+            )
+            if not confirmed:
+                binding_errors.append("Irreversible action requires verified approval")
 
         if binding_errors:
             return ActionExecutionRecord(

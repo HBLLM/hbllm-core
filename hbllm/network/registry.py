@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from hbllm.network.messages import Message, MessageType
@@ -259,13 +260,48 @@ class ServiceRegistry:
         # 'admin' scope grants all permissions
         return "admin" in info.scopes or scope in info.scopes or scope == "public"
 
-    async def verify_message(self, message: Message) -> bool:
-        """Verify the cryptographic signature and causal ordering of a message."""
+    async def verify_message(
+        self,
+        message: Message,
+        *,
+        allow_legacy_v1: bool = False,
+    ) -> bool:
+        """Verify cryptographic signature, TTL freshness, and causal ordering of a message."""
         source_id = message.source_node_id
         parent_id = source_id.split(".")[0]
 
         if source_id in self._revoked_nodes or parent_id in self._revoked_nodes:
             logger.warning("[Registry] verify_message failed: Node '%s' is REVOKED", source_id)
+            return False
+
+        if message.ttl_seconds is not None:
+            age_s = (datetime.now(timezone.utc) - message.timestamp).total_seconds()
+            if age_s > message.ttl_seconds or age_s < -300.0:
+                logger.warning(
+                    "[Registry] verify_message failed: Message '%s' expired/stale (age=%.2fs, ttl=%ss)",
+                    message.id,
+                    age_s,
+                    message.ttl_seconds,
+                )
+                return False
+
+        sig_ver = getattr(message, "signature_version", "2")
+        if sig_ver == "2":
+            sign_bytes = message.signable_data
+        elif sig_ver == "1":
+            if not allow_legacy_v1 or message.type == MessageType.COMMAND:
+                logger.warning(
+                    "[Registry] verify_message rejected legacy v1 signature on message '%s' (type=%s)",
+                    message.id,
+                    message.type,
+                )
+                return False
+            sign_bytes = message.legacy_signable_data_v1
+        else:
+            logger.warning(
+                "[Registry] verify_message rejected unsupported signature_version=%r",
+                sig_ver,
+            )
             return False
 
         info = self._nodes.get(parent_id)
@@ -292,7 +328,7 @@ class ServiceRegistry:
 
         is_valid = NodeIdentity.verify(
             public_key_b64=info.public_key,
-            data=message.signable_data,
+            data=sign_bytes,
             signature_b64=message.signature,
         )
         if not is_valid:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import json
 import math
 import os
+import threading
 import time
 import urllib.parse
 import uuid
@@ -164,12 +166,13 @@ class HomeAssistantBridge:
         self._evaluator = NormativeEvaluator()
         self._sensory_derender = SensoryToSymbolicDeRenderer()
         self._knowledge_bridge = MultimodalKnowledgeBridge()
+        self._action_lock = threading.RLock()
 
-    def _auth_headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.config.token}",
-            "Content-Type": "application/json",
-        }
+    def _resolve_audit_workspace(self) -> tuple[Any, Any]:
+        tw = getattr(self.system, "tiered_workspace", None)
+        if tw is not None and getattr(tw, "persistent", None) is not None:
+            return tw.persistent, getattr(tw, "system_grant", None)
+        return self.system.workspace, None
 
     def _commit_audit(
         self,
@@ -182,11 +185,30 @@ class HomeAssistantBridge:
         phase: str = "decision",
         idempotency_key: str = "",
         payload_digest: str = "",
+        node_id: str | None = None,
+        action_status: str = "",
+        canonical_request: Mapping[str, Any] | None = None,
+        ha_response: Any = None,
     ) -> str:
-        tw = getattr(self.system, "tiered_workspace", None)
-        node_id = f"ha_audit_{uuid.uuid4().hex[:12]}"
+        eff_node_id = node_id or f"ha_audit_{uuid.uuid4().hex[:12]}"
+        props: dict[str, Any] = {
+            "capability": capability,
+            "entity_id": entity_id,
+            "principal_id": principal.principal_id,
+            "trust_tier": int(principal.effective_trust_tier()),
+            "decision": decision,
+            "reason": reason,
+            "phase": phase,
+            "idempotency_key": idempotency_key,
+            "payload_digest": payload_digest,
+            "action_status": action_status or phase,
+        }
+        if canonical_request is not None:
+            props["canonical_request"] = copy.deepcopy(dict(canonical_request))
+        if ha_response is not None:
+            props["ha_response"] = copy.deepcopy(ha_response)
         node = EvidenceNode(
-            id=node_id,
+            id=eff_node_id,
             claim_id=f"{capability}:{entity_id}",
             source_uri=f"homeassistant://{entity_id}",
             scope=Scope(tenant_id=self.config.tenant_id),
@@ -195,37 +217,37 @@ class HomeAssistantBridge:
                 source_node="home_assistant_bridge",
             ),
             lifecycle=NodeLifecycle.OBSERVED,
-            properties={
-                "capability": capability,
-                "entity_id": entity_id,
-                "principal_id": principal.principal_id,
-                "trust_tier": int(principal.effective_trust_tier()),
-                "decision": decision,
-                "reason": reason,
-                "phase": phase,
-                "idempotency_key": idempotency_key,
-                "payload_digest": payload_digest,
-            },
+            properties=props,
         )
         op = TransactionOperation(
             op=TransactionOp.UPSERT_NODE,
             node_id=node.id,
             node_data=node.model_dump(),
         )
-        if tw is not None and getattr(tw, "persistent", None) is not None:
-            res = tw.persistent.commit_operations(
+        audit_ws, grant = self._resolve_audit_workspace()
+        res = (
+            audit_ws.commit_operations(
                 [op],
                 author="plugin_home_assistant",
-                grant=tw.system_grant,
+                grant=grant,
                 tenant_id=self.config.tenant_id,
             )
-        else:
-            res = self.system.workspace.commit_operations(
-                [op], author="plugin_home_assistant", tenant_id=self.config.tenant_id
+            if grant is not None
+            else audit_ws.commit_operations(
+                [op],
+                author="plugin_home_assistant",
+                tenant_id=self.config.tenant_id,
             )
+        )
         if not getattr(res, "is_committed", False):
             raise RuntimeError(f"HA audit commit rejected: {getattr(res, 'error', '')}")
-        return node_id
+        return eff_node_id
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.config.token}",
+            "Content-Type": "application/json",
+        }
 
     @staticmethod
     def _canonicalize_action_request(
@@ -345,48 +367,160 @@ class HomeAssistantBridge:
                 action_status="denied",
             )
 
-        eff_idem_key = str(idempotency_key or uuid.uuid4().hex)
-        try:
-            intent_audit_id = self._commit_audit(
-                capability=capability,
-                entity_id=eid,
-                principal=principal,
-                decision=verdict.decision.value,
-                reason=verdict.reason,
-                phase="intent_authorized",
-                idempotency_key=eff_idem_key,
-                payload_digest=payload_digest,
-            )
-        except Exception as exc:
-            return HomeActionOutcome(
-                allowed=False,
-                decision="deny",
-                capability=capability,
-                entity_id=eid,
-                service=svc,
-                reason=f"Pre-dispatch durable audit failed: {exc}",
-                audit_node_id=None,
-                ha_response=None,
-                action_status="rejected_pre_dispatch",
-                idempotency_key=eff_idem_key,
-            )
+        raw_idem_key = str(idempotency_key or "").strip()
+        eff_idem_key = raw_idem_key or uuid.uuid4().hex
+        intent_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "domain": dom,
+                    "service": svc,
+                    "entity_id": eid,
+                    "payload": canonical_payload,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        frozen_request = {
+            "domain": dom,
+            "service": svc,
+            "entity_id": eid,
+            "payload": copy.deepcopy(canonical_payload),
+        }
+        action_node_id = (
+            "ha_action_"
+            + hashlib.sha256(
+                json.dumps(
+                    [self.config.tenant_id, principal.principal_id, raw_idem_key],
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()[:24]
+            if raw_idem_key
+            else None
+        )
+
+        with self._action_lock:
+            if raw_idem_key and action_node_id is not None:
+                audit_ws, _ = self._resolve_audit_workspace()
+                existing_record = audit_ws.get_node(action_node_id)
+                if existing_record is not None and isinstance(existing_record.properties, Mapping):
+                    rec_props = existing_record.properties
+                    if str(rec_props.get("payload_digest", "")) != intent_digest:
+                        return HomeActionOutcome(
+                            allowed=False,
+                            decision="deny",
+                            capability=capability,
+                            entity_id=eid,
+                            service=svc,
+                            reason="Conflicting request parameters for existing idempotency_key",
+                            audit_node_id=action_node_id,
+                            ha_response=None,
+                            action_status="idempotency_conflict",
+                            idempotency_key=eff_idem_key,
+                        )
+                    prev_status = str(rec_props.get("action_status", ""))
+                    if prev_status == "dispatched":
+                        return HomeActionOutcome(
+                            allowed=True,
+                            decision=str(rec_props.get("decision", verdict.decision.value)),
+                            capability=capability,
+                            entity_id=eid,
+                            service=svc,
+                            reason=str(rec_props.get("reason", verdict.reason)),
+                            audit_node_id=action_node_id,
+                            ha_response=copy.deepcopy(rec_props.get("ha_response")),
+                            action_status="dispatched",
+                            idempotency_key=eff_idem_key,
+                        )
+                    if prev_status in ("intent_authorized", "reconciliation_required"):
+                        return HomeActionOutcome(
+                            allowed=True,
+                            decision=str(rec_props.get("decision", verdict.decision.value)),
+                            capability=capability,
+                            entity_id=eid,
+                            service=svc,
+                            reason=(
+                                "Previous execution attempt is in-flight or requires reconciliation; "
+                                "refusing duplicate dispatch"
+                            ),
+                            audit_node_id=action_node_id,
+                            ha_response=None,
+                            action_status="reconciliation_required",
+                            reconciliation_required=True,
+                            idempotency_key=eff_idem_key,
+                        )
+
+            try:
+                intent_audit_id = self._commit_audit(
+                    capability=capability,
+                    entity_id=eid,
+                    principal=principal,
+                    decision=verdict.decision.value,
+                    reason=verdict.reason,
+                    phase="intent_authorized",
+                    idempotency_key=eff_idem_key,
+                    payload_digest=intent_digest,
+                    node_id=action_node_id,
+                    action_status="intent_authorized",
+                    canonical_request=frozen_request,
+                )
+            except Exception as exc:
+                return HomeActionOutcome(
+                    allowed=False,
+                    decision="deny",
+                    capability=capability,
+                    entity_id=eid,
+                    service=svc,
+                    reason=f"Pre-dispatch durable audit failed: {exc}",
+                    audit_node_id=None,
+                    ha_response=None,
+                    action_status="rejected_pre_dispatch",
+                    idempotency_key=eff_idem_key,
+                )
 
         url = f"{self.config.base_url.rstrip('/')}/api/services/{dom}/{svc}"
         try:
             resp = self._transport(
-                "POST", url, canonical_payload, self._auth_headers(), self.config.timeout_s
+                "POST",
+                url,
+                copy.deepcopy(canonical_payload),
+                self._auth_headers(),
+                self.config.timeout_s,
             )
         except Exception as exc:
-            recon_audit_id = self._commit_audit(
-                capability=capability,
-                entity_id=eid,
-                principal=principal,
-                decision=verdict.decision.value,
-                reason=f"Transport indeterminate/failed: {exc}",
-                phase="reconciliation_required",
-                idempotency_key=eff_idem_key,
-                payload_digest=payload_digest,
-            )
+            recon_audit_id: str | None = intent_audit_id
+            try:
+                recon_audit_id = self._commit_audit(
+                    capability=capability,
+                    entity_id=eid,
+                    principal=principal,
+                    decision=verdict.decision.value,
+                    reason=f"Transport indeterminate/failed: {exc}",
+                    phase="reconciliation_required",
+                    idempotency_key=eff_idem_key,
+                    payload_digest=intent_digest,
+                    node_id=action_node_id,
+                    action_status="reconciliation_required",
+                    canonical_request=frozen_request,
+                )
+            except Exception as audit_exc:
+                recon_audit_id = action_node_id or intent_audit_id
+                return HomeActionOutcome(
+                    allowed=True,
+                    decision=verdict.decision.value,
+                    capability=capability,
+                    entity_id=eid,
+                    service=svc,
+                    reason=(
+                        f"Transport failed ({exc}) and reconciliation audit commit failed "
+                        f"({audit_exc})"
+                    ),
+                    audit_node_id=recon_audit_id,
+                    ha_response=None,
+                    action_status="reconciliation_required",
+                    reconciliation_required=True,
+                    idempotency_key=eff_idem_key,
+                )
             return HomeActionOutcome(
                 allowed=True,
                 decision=verdict.decision.value,
@@ -410,7 +544,11 @@ class HomeAssistantBridge:
                 reason=verdict.reason,
                 phase="dispatched",
                 idempotency_key=eff_idem_key,
-                payload_digest=payload_digest,
+                payload_digest=intent_digest,
+                node_id=action_node_id,
+                action_status="dispatched",
+                canonical_request=frozen_request,
+                ha_response=resp,
             )
         except Exception as exc:
             return HomeActionOutcome(
@@ -664,6 +802,7 @@ class HomeAssistantPlugin(HBLLMPlugin):
         trusted_command_sources: frozenset[str] = frozenset(),
         trusted_sensor_sources: frozenset[str] = frozenset(),
         principal_resolver: Callable[[Message], PrincipalContext] | None = None,
+        allow_unverified_payload_principal: bool = False,
     ) -> None:
         super().__init__(
             node_id=node_id,
@@ -673,18 +812,39 @@ class HomeAssistantPlugin(HBLLMPlugin):
         self._trusted_command_sources = frozenset(trusted_command_sources)
         self._trusted_sensor_sources = frozenset(trusted_sensor_sources)
         self._principal_resolver = principal_resolver
+        self._allow_unverified_payload_principal = allow_unverified_payload_principal
 
     def _resolve_command_principal(self, message: Message) -> PrincipalContext:
+        bound_uid = str(getattr(message, "user_id", "") or "").strip()
         if self._principal_resolver is not None:
-            return self._principal_resolver(message)
+            resolved = self._principal_resolver(message)
+            if bound_uid and bound_uid != "default" and resolved.principal_id != bound_uid:
+                return PrincipalContext(
+                    principal_id=bound_uid,
+                    role_tag="unverified",
+                    trust_tier=TrustTier.UNTRUSTED,
+                    auth_method="principal_mismatch",
+                    auth_confidence=0.0,
+                )
+            return resolved
+
+        if not self._allow_unverified_payload_principal:
+            return PrincipalContext(
+                principal_id=bound_uid or "anonymous",
+                role_tag="unverified",
+                trust_tier=TrustTier.UNTRUSTED,
+                auth_method="missing_principal_resolver",
+                auth_confidence=0.0,
+            )
 
         p = message.payload or {}
-        is_verified_channel = bool(getattr(message, "is_security_cleared", False)) or (
-            message.source_node_id in self._trusted_command_sources
+        is_verified_channel = bool(getattr(message, "is_security_cleared", False)) and (
+            not self._trusted_command_sources
+            or message.source_node_id in self._trusted_command_sources
         )
         if not is_verified_channel:
             return PrincipalContext(
-                principal_id=str(getattr(message, "user_id", "") or "anonymous"),
+                principal_id=bound_uid or "anonymous",
                 role_tag="unverified",
                 trust_tier=TrustTier.UNTRUSTED,
                 auth_method="unverified_bus_payload",
@@ -692,7 +852,6 @@ class HomeAssistantPlugin(HBLLMPlugin):
             )
 
         base = _principal_from_payload(p)
-        bound_uid = str(getattr(message, "user_id", "") or "").strip()
         if bound_uid:
             if base.principal_id not in ("anonymous", bound_uid):
                 return PrincipalContext(
@@ -774,8 +933,8 @@ class HomeAssistantPlugin(HBLLMPlugin):
         if not message.tenant_id or message.tenant_id != self.bridge.config.tenant_id:
             return
         if (
-            self._trusted_sensor_sources
-            and message.source_node_id not in self._trusted_sensor_sources
+            not self._trusted_sensor_sources
+            or message.source_node_id not in self._trusted_sensor_sources
         ):
             return
         p = message.payload or {}
@@ -809,8 +968,8 @@ class HomeAssistantPlugin(HBLLMPlugin):
         if not message.tenant_id or message.tenant_id != self.bridge.config.tenant_id:
             return
         if (
-            self._trusted_sensor_sources
-            and message.source_node_id not in self._trusted_sensor_sources
+            not self._trusted_sensor_sources
+            or message.source_node_id not in self._trusted_sensor_sources
         ):
             return
         p = message.payload or {}

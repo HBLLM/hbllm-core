@@ -97,10 +97,13 @@ def _run_vm_stream_raw_sync(
     interp = HCIRInterpreter(workspace=ws, services=interp_services)
     eff_timeout = max(0.01, float(timeout_s))
     deadline = time.monotonic() + eff_timeout
+    cancel_event = threading.Event()
     state_lock = threading.Lock()
     active_task: dict[str, Any] = {"loop": None, "task": None}
 
     async def _run() -> Any:
+        if cancel_event.is_set():
+            return None
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
         with state_lock:
@@ -111,6 +114,7 @@ def _run_vm_stream_raw_sync(
                 stream,
                 initial_registers=initial_registers,
                 deadline_monotonic=deadline,
+                cancel_event=cancel_event,
             ),
             timeout=max(0.01, deadline - time.monotonic()),
         )
@@ -119,6 +123,8 @@ def _run_vm_stream_raw_sync(
     try:
         return future.result(timeout=eff_timeout + 0.1)
     except (TimeoutError, concurrent.futures.TimeoutError):
+        cancel_event.set()
+        future.cancel()
         with state_lock:
             loop = active_task.get("loop")
             task = active_task.get("task")
@@ -127,10 +133,21 @@ def _run_vm_stream_raw_sync(
                 loop.call_soon_threadsafe(task.cancel)
             except RuntimeError as cancel_exc:
                 logger.debug("Worker loop already stopped during cancellation: %s", cancel_exc)
+        quiescent = False
         try:
             future.result(timeout=0.5)
+            quiescent = True
+        except concurrent.futures.CancelledError:
+            quiescent = True
         except BaseException as wait_exc:
+            if future.done():
+                quiescent = True
             logger.debug("Timed-out VM worker task exited with: %s", type(wait_exc).__name__)
+        if not quiescent:
+            raise TimeoutError(
+                f"VM synchronous stream timed out after {eff_timeout:.2f}s "
+                "(indeterminate: worker not quiescent, late commits fenced)"
+            ) from None
         raise TimeoutError(f"VM synchronous stream timed out after {eff_timeout:.2f}s") from None
 
 

@@ -1041,13 +1041,26 @@ class HierarchicalCorpusIndex:
             if tm is None:
                 committed_tx_ids.clear()
                 return
+            failed_txs: list[str] = []
             for tx_id in reversed(committed_tx_ids):
                 try:
-                    tm.rollback(tx_id, reason="hierarchical_index_rollback")
+                    rb_res = tm.rollback(tx_id, reason="hierarchical_index_rollback")
+                    if rb_res is None or getattr(rb_res, "is_committed", False) is not True:
+                        failed_txs.append(tx_id)
+                        logger.error(
+                            "HierarchicalCorpusIndex rollback of tx %s did not commit (status=%s)",
+                            tx_id,
+                            getattr(rb_res, "status", "none"),
+                        )
                 except Exception as rb_exc:
+                    failed_txs.append(tx_id)
                     logger.warning(
                         "HierarchicalCorpusIndex rollback of tx %s failed: %s", tx_id, rb_exc
                     )
+            if failed_txs:
+                mark_q = getattr(tm, "mark_quarantined", None)
+                if callable(mark_q):
+                    mark_q(f"HierarchicalCorpusIndex incomplete rollback for tx(s): {failed_txs}")
             committed_tx_ids.clear()
 
         def _flush_tx() -> None:

@@ -198,8 +198,17 @@ class WorldBeliefGraph:
         """Incorporate interpreted hypotheses into belief graph without dropping provenance."""
         for hyp in hypotheses:
             belief_id = f"b_{hyp.subject}_{hyp.predicate}"
-            if hyp.evidence_source:
+            if hyp.observation_id:
+                dedup_sig: tuple[str, str, str] | None = (
+                    belief_id,
+                    f"obs:{hyp.observation_id}",
+                    "",
+                )
+            elif hyp.evidence_source:
                 dedup_sig = (belief_id, hyp.evidence_source, repr(hyp.value))
+            else:
+                dedup_sig = None
+            if dedup_sig is not None:
                 if dedup_sig in self._seen_hypothesis_set:
                     continue
                 if len(self._seen_hypotheses) >= self._max_seen_hypotheses:

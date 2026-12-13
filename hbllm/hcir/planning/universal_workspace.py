@@ -279,24 +279,6 @@ class UniversalWorkspaceMixin:
             ops.extend(self.to_transaction_operations())
         if not ops:
             return True, 0
-        ws_key = id(target_ws)
-        dirty_ops: list[TransactionOperation] = []
-        pending_versions: dict[str, str] = {}
-        for op in ops:
-            nid = str(op.node_id or "")
-            ver_sig = hashlib.blake2b(
-                json.dumps(op.node_data, sort_keys=True, separators=(",", ":"), default=str).encode(
-                    "utf-8"
-                ),
-                digest_size=8,
-            ).hexdigest()
-            if self._synced_op_versions.get((ws_key, nid)) == ver_sig:
-                continue
-            dirty_ops.append(op)
-            pending_versions[nid] = ver_sig
-        if not dirty_ops:
-            return True, 0
-        ops = dirty_ops
         eff_tenant = (
             getattr(workspace, "tenant_id", None)
             or getattr(target_ws, "tenant_id", None)
@@ -309,6 +291,38 @@ class UniversalWorkspaceMixin:
                     scope_d = {}
                     op.node_data["scope"] = scope_d
                 scope_d["tenant_id"] = eff_tenant
+        ws_key = id(target_ws)
+        dirty_ops: list[TransactionOperation] = []
+        pending_versions: dict[str, str] = {}
+        for op in ops:
+            nid = str(op.node_id or "")
+            ver_sig = hashlib.blake2b(
+                json.dumps(op.node_data, sort_keys=True, separators=(",", ":"), default=str).encode(
+                    "utf-8"
+                ),
+                digest_size=8,
+            ).hexdigest()
+            cached_sig = self._synced_op_versions.get((ws_key, nid))
+            if cached_sig == ver_sig:
+                cur_node = target_ws.get_node(nid) if nid else None
+                if cur_node is not None:
+                    cur_sig = hashlib.blake2b(
+                        json.dumps(
+                            cur_node.model_dump(),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            default=str,
+                        ).encode("utf-8"),
+                        digest_size=8,
+                    ).hexdigest()
+                    if cur_sig == ver_sig:
+                        continue
+                self._synced_op_versions.pop((ws_key, nid), None)
+            dirty_ops.append(op)
+            pending_versions[nid] = ver_sig
+        if not dirty_ops:
+            return True, 0
+        ops = dirty_ops
         grant = (
             getattr(workspace, "system_grant", None)
             if isinstance(workspace, TieredWorkspace)
@@ -354,17 +368,17 @@ class UniversalWorkspaceMixin:
 
         graphs: list[Any] = []
         if isinstance(workspace, TieredWorkspace):
+            graphs.append(workspace.persistent.graph)
+            graphs.append(workspace.brain.graph)
+            graphs.append(workspace.working_state.graph)
             for fr in workspace.active_task_frames:
                 graphs.append(fr.workspace.graph)
-            graphs.append(workspace.working_state.graph)
-            graphs.append(workspace.brain.graph)
-            graphs.append(workspace.persistent.graph)
         elif getattr(workspace, "graph", None) is not None:
             graphs.append(workspace.graph)
 
         ws_tenant = getattr(workspace, "tenant_id", None)
-        hydrated = 0
-        for g in graphs:
+        winning_nodes: dict[str, tuple[tuple[float, int], Any]] = {}
+        for tier_rank, g in enumerate(graphs):
             for node in g.nodes.values():
                 if ws_tenant:
                     scope = getattr(node, "scope", None)
@@ -377,105 +391,163 @@ class UniversalWorkspaceMixin:
                         node_tenant = getattr(scope, "tenant_id", None)
                         if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
                             continue
-                if isinstance(node, ActionNode):
-                    schema = ActionSchema.from_action_node(node)
-                    if schema.action_id not in self.action_schemas:
-                        self.action_schemas[schema.action_id] = schema
-                        hydrated += 1
-                elif isinstance(node, LearnedRuleNode):
-                    restored = SymbolicTransitionRule.from_learned_rule_node(node)
-                    if restored is not None and restored.rule_id not in self.rules:
-                        self.rules[restored.rule_id] = restored
-                        hydrated += 1
-                elif isinstance(node, SkillNode):
-                    existing = self.consolidated_skills.get(node.id)
-                    if existing is None or node.invocation_count > existing.invocation_count:
-                        self.consolidated_skills[node.id] = node
-                        hydrated += 1
-                    if "plan_composite_skill" in (node.tags or ()):
-                        self._plan_composer.hydrate_composite_skill(node)
-                    if "plan_subgoal_skill" in (node.tags or ()):
-                        self._plan_composer.hydrate_subgoal_skill(node)
+                prec = (float(node.provenance.timestamp), tier_rank)
+                prev = winning_nodes.get(node.id)
+                if prev is None or prec >= prev[0]:
+                    winning_nodes[node.id] = (prec, node)
+
+        hydrated = 0
+        candidate_skills: dict[str, SkillNode] = {}
+        for _, node in winning_nodes.values():
+            if node.lifecycle in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN):
+                self.consolidated_skills.pop(node.id, None)
+                if isinstance(node, LearnedRuleNode):
+                    restored_arch = SymbolicTransitionRule.from_learned_rule_node(node)
+                    if restored_arch is not None:
+                        self.rules.pop(restored_arch.rule_id, None)
+                    self.rules.pop(node.id, None)
                 elif isinstance(node, GoalNode):
-                    gs = GoalSpec.from_goal_node(node)
-                    if gs is not None and gs.goal_id not in self.goals:
-                        self.goals[gs.goal_id] = gs
-                        hydrated += 1
+                    gs_arch = GoalSpec.from_goal_node(node)
+                    if gs_arch is not None:
+                        self.goals.pop(gs_arch.goal_id, None)
+                    self.goals.pop(node.id, None)
                 elif isinstance(node, ConstraintNode):
-                    if node.constraint_type == "failed_prefix":
-                        props = node.properties or {}
-                        s_hex = str(props.get("state_hex") or "")
-                        raw_seq = props.get("seq") or ()
-                        if s_hex and raw_seq:
-                            seq = tuple(
-                                (item[0], str(item[1])) for item in raw_seq if len(item) == 2
-                            )
-                            if seq:
-                                self.failed_prefixes.add((bytes.fromhex(s_hex), seq))
-                                hydrated += 1
-                    elif node.constraint_type == "fatal_feature":
-                        props = node.properties or {}
-                        if "feature" in props:
-                            self._fatal_features.add(int(props["feature"]))
-                            hydrated += 1
-                    elif node.id not in self.memory_constraints:
-                        self.memory_constraints[node.id] = node
-                        hydrated += 1
+                    self.memory_constraints.pop(node.id, None)
                 elif isinstance(node, BeliefNode):
-                    if node.belief_type == "episodic_transition":
-                        hydrated += self._hydrate_episodic_belief(node)
-                    elif node.belief_type == "kinematic_priors":
-                        props = node.properties or {}
-                        for row in props.get("motion_vectors") or ():
-                            if len(row) == 4:
-                                self._motion_vectors[(row[0], str(row[1]))] = (
-                                    int(row[2]),
-                                    int(row[3]),
-                                )
-                        for row in props.get("metric_vectors") or ():
-                            if len(row) == 4:
-                                self._metric_vectors[(row[0], str(row[1]))] = (
-                                    float(row[2]),
-                                    float(row[3]),
-                                )
-                        for row in props.get("non_motion_actions") or ():
-                            if len(row) == 2:
-                                self._non_motion_actions.add((row[0], str(row[1])))
-                        for f in props.get("coupled_features") or ():
-                            self._coupled_features.add(int(f))
-                        for f in props.get("terminal_success_features") or ():
-                            self._terminal_success_features.add(int(f))
-                        for row in props.get("fatal_shapes") or ():
-                            if len(row) == 2:
-                                self._fatal_shapes.add((int(row[0]), int(row[1])))
-                        for row in props.get("terminal_success_shapes") or ():
-                            if len(row) == 2:
-                                self._terminal_success_shapes.add((int(row[0]), int(row[1])))
+                    self.memory_beliefs.pop(node.id, None)
+                continue
+            if isinstance(node, ActionNode):
+                schema = ActionSchema.from_action_node(node)
+                if schema.action_id not in self.action_schemas:
+                    self.action_schemas[schema.action_id] = schema
+                    hydrated += 1
+            elif isinstance(node, LearnedRuleNode):
+                restored = SymbolicTransitionRule.from_learned_rule_node(node)
+                if restored is not None and restored.rule_id not in self.rules:
+                    self.rules[restored.rule_id] = restored
+                    hydrated += 1
+            elif isinstance(node, SkillNode):
+                prev_c = candidate_skills.get(node.id)
+                if prev_c is None or node.invocation_count >= prev_c.invocation_count:
+                    candidate_skills[node.id] = node
+            elif isinstance(node, GoalNode):
+                gs = GoalSpec.from_goal_node(node)
+                if gs is not None and gs.goal_id not in self.goals:
+                    self.goals[gs.goal_id] = gs
+                    hydrated += 1
+            elif isinstance(node, ConstraintNode):
+                if node.constraint_type == "failed_prefix":
+                    props = node.properties or {}
+                    s_hex = str(props.get("state_hex") or "")
+                    raw_seq = props.get("seq") or ()
+                    if s_hex and raw_seq:
+                        seq = tuple((item[0], str(item[1])) for item in raw_seq if len(item) == 2)
+                        if seq:
+                            self.failed_prefixes.add((bytes.fromhex(s_hex), seq))
+                            hydrated += 1
+                elif node.constraint_type == "fatal_feature":
+                    props = node.properties or {}
+                    if "feature" in props:
+                        self._fatal_features.add(int(props["feature"]))
                         hydrated += 1
-                    elif node.belief_type == "turn_kinematic_model":
-                        props = node.properties or {}
-                        raw_model = props.get("model")
-                        if isinstance(raw_model, Mapping):
-                            self._turn_kinematics.merge_from_dict(raw_model)
-                            hydrated += 1
-                    elif node.belief_type == "skill_context_stats":
-                        props = node.properties or {}
-                        raw_stats = props.get("stats")
-                        if isinstance(raw_stats, Mapping):
-                            for ck, cmap in raw_stats.items():
-                                if not isinstance(cmap, Mapping):
-                                    continue
-                                dst = self._skill_context_stats.setdefault(str(ck), {})
-                                for sid, ab in cmap.items():
-                                    if isinstance(ab, (list, tuple)) and len(ab) == 2:
-                                        dst[str(sid)] = (float(ab[0]), float(ab[1]))
-                            hydrated += 1
-                    else:
-                        if node.claim:
-                            self.seeded_memories[node.id] = node.claim
-                        if node.id not in self.memory_beliefs:
-                            self.memory_beliefs[node.id] = node
-                            hydrated += 1
+                elif node.id not in self.memory_constraints:
+                    self.memory_constraints[node.id] = node
+                    hydrated += 1
+            elif isinstance(node, BeliefNode):
+                if node.belief_type == "episodic_transition":
+                    hydrated += self._hydrate_episodic_belief(node)
+                elif node.belief_type == "kinematic_priors":
+                    props = node.properties or {}
+                    for row in props.get("motion_vectors") or ():
+                        if len(row) == 4:
+                            self._motion_vectors[(row[0], str(row[1]))] = (
+                                int(row[2]),
+                                int(row[3]),
+                            )
+                    for row in props.get("metric_vectors") or ():
+                        if len(row) == 4:
+                            self._metric_vectors[(row[0], str(row[1]))] = (
+                                float(row[2]),
+                                float(row[3]),
+                            )
+                    for row in props.get("non_motion_actions") or ():
+                        if len(row) == 2:
+                            self._non_motion_actions.add((row[0], str(row[1])))
+                    for f in props.get("coupled_features") or ():
+                        self._coupled_features.add(int(f))
+                    for f in props.get("terminal_success_features") or ():
+                        self._terminal_success_features.add(int(f))
+                    for row in props.get("fatal_shapes") or ():
+                        if len(row) == 2:
+                            self._fatal_shapes.add((int(row[0]), int(row[1])))
+                    for row in props.get("terminal_success_shapes") or ():
+                        if len(row) == 2:
+                            self._terminal_success_shapes.add((int(row[0]), int(row[1])))
+                    hydrated += 1
+                elif node.belief_type == "turn_kinematic_model":
+                    props = node.properties or {}
+                    raw_model = props.get("model")
+                    if isinstance(raw_model, Mapping):
+                        self._turn_kinematics.merge_from_dict(raw_model)
+                        hydrated += 1
+                elif node.belief_type == "skill_context_stats":
+                    props = node.properties or {}
+                    raw_stats = props.get("stats")
+                    if isinstance(raw_stats, Mapping):
+                        for ck, cmap in raw_stats.items():
+                            if not isinstance(cmap, Mapping):
+                                continue
+                            dst = self._skill_context_stats.setdefault(str(ck), {})
+                            for sid, ab in cmap.items():
+                                if isinstance(ab, (list, tuple)) and len(ab) == 2:
+                                    dst[str(sid)] = (float(ab[0]), float(ab[1]))
+                        hydrated += 1
+                else:
+                    if node.claim:
+                        self.seeded_memories[node.id] = node.claim
+                    if node.id not in self.memory_beliefs:
+                        self.memory_beliefs[node.id] = node
+                        hydrated += 1
+
+        if candidate_skills:
+            merged_skills: dict[str, SkillNode] = dict(self.consolidated_skills)
+            for sid, sk in candidate_skills.items():
+                existing = merged_skills.get(sid)
+                if existing is None or sk.invocation_count >= existing.invocation_count:
+                    merged_skills[sid] = sk
+                    if existing is None or sk.invocation_count > existing.invocation_count:
+                        hydrated += 1
+            if len(merged_skills) > _MAX_SKILLS:
+                protected = [
+                    s
+                    for s in merged_skills.values()
+                    if any(t in (s.tags or ()) for t in ("core_prior", "plugin_seed"))
+                ]
+                protected.sort(key=lambda s: (-s.success_rate, -s.invocation_count, s.id))
+                unprotected = [
+                    s
+                    for s in merged_skills.values()
+                    if not any(t in (s.tags or ()) for t in ("core_prior", "plugin_seed"))
+                ]
+                unprotected.sort(key=lambda s: (-s.success_rate, -s.invocation_count, s.id))
+                kept = (protected + unprotected)[:_MAX_SKILLS]
+                kept_ids = {s.id for s in kept}
+                merged_skills = {s.id: s for s in kept}
+                stats = getattr(self, "_skill_context_stats", None)
+                if isinstance(stats, dict):
+                    for ck in list(stats):
+                        for sid in list(stats[ck]):
+                            if sid not in kept_ids:
+                                stats[ck].pop(sid, None)
+                        if not stats[ck]:
+                            stats.pop(ck, None)
+            self.consolidated_skills = merged_skills
+            for sk in self.consolidated_skills.values():
+                if "plan_composite_skill" in (sk.tags or ()):
+                    self._plan_composer.hydrate_composite_skill(sk)
+                if "plan_subgoal_skill" in (sk.tags or ()):
+                    self._plan_composer.hydrate_subgoal_skill(sk)
+
         return hydrated
 
     def _hydrate_episodic_belief(self: UniversalSymbolicPlanner, node: BeliefNode) -> int:
@@ -511,7 +583,7 @@ class UniversalWorkspaceMixin:
 
     def _register_skill_node(
         self: UniversalSymbolicPlanner, skill: SkillNode, workspace: Any | None = None
-    ) -> None:
+    ) -> bool:
         existing = self.consolidated_skills.get(skill.id)
         evicted_id: str | None = None
         if existing is not None:
@@ -537,7 +609,7 @@ class UniversalWorkspaceMixin:
                         skill.id,
                         _MAX_SKILLS,
                     )
-                    return
+                    return False
                 weakest = min(evictable, key=lambda s: (s.success_rate, s.invocation_count))
                 evicted_id = weakest.id
             target = skill
@@ -545,7 +617,7 @@ class UniversalWorkspaceMixin:
         if workspace is not None:
             ok, _ = self._sync_to_workspace_checked(workspace, skill=target)
             if not ok:
-                return
+                return False
 
         if evicted_id is not None:
             self.consolidated_skills.pop(evicted_id, None)
@@ -559,6 +631,7 @@ class UniversalWorkspaceMixin:
                 for ctx_k in empty_contexts:
                     stats.pop(ctx_k, None)
         self.consolidated_skills[skill.id] = target
+        return True
 
     def _resolve_atomic_skill_id(
         self: UniversalSymbolicPlanner, action_id: str | int
@@ -1129,9 +1202,10 @@ class UniversalWorkspaceMixin:
             alpha_init=2.5,
             tags=("discovered_chain", "multi_step_skill"),
         )
-        self._register_skill_node(skill, workspace=workspace)
-        self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
-        return skill
+        if self._register_skill_node(skill, workspace=workspace):
+            self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
+            return skill
+        return None
 
     def _loop_erased_episode_trace(
         self: UniversalSymbolicPlanner, *, is_success: bool
@@ -1203,6 +1277,7 @@ class UniversalWorkspaceMixin:
             tags=("discovered_multi_step", tag),
             entry_sig=entry_sig,
         )
-        self._register_skill_node(skill, workspace=workspace)
-        self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
-        return skill
+        if self._register_skill_node(skill, workspace=workspace):
+            self._consolidate_library_motifs(skill, is_success=is_success, workspace=workspace)
+            return skill
+        return None

@@ -19,7 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 
 from hbllm.hcir.kernel.scheduler_policy import CognitiveScoreCalculator
 
@@ -37,6 +37,8 @@ class ProcessState(StrEnum):
     READY = "ready"
     RUNNING = "running"
     BLOCKED = "blocked"
+    CANCEL_REQUESTED = "cancel_requested"
+    CANCELLED = "cancelled"
     COMPLETED = "completed"
     FAILED = "failed"
 
@@ -75,7 +77,11 @@ class CognitiveProcess:
 
     @property
     def active_threads(self) -> list[CognitiveThread]:
-        return [t for t in self.threads if t.state in (ProcessState.READY, ProcessState.RUNNING)]
+        return [
+            t
+            for t in self.threads
+            if t.state in (ProcessState.READY, ProcessState.RUNNING, ProcessState.CANCEL_REQUESTED)
+        ]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -94,6 +100,7 @@ class SchedulerEntry:
     process_id: str = field(compare=False)
     thread_id: str = field(compare=False)
     enqueued_at: float = field(compare=False, default_factory=time.time)
+    generation: int = field(compare=False, default=0)
 
 
 ScheduledTask = SchedulerEntry
@@ -121,6 +128,7 @@ class CognitiveBudget:
         self.total_tokens = total_tokens
         self.consumed_tokens: int = 0
         self.reserved_tokens: int = 0
+        self.overrun_debt: int = 0
         self._lock = threading.RLock()
 
     @staticmethod
@@ -146,12 +154,16 @@ class CognitiveBudget:
     def can_afford(self, cost: int) -> bool:
         validated = self._validate_cost(cost)
         with self._lock:
+            if self.overrun_debt > 0:
+                return False
             return (self.consumed_tokens + self.reserved_tokens + validated) <= self.total_tokens
 
     def reserve(self, cost: int) -> bool:
         """Atomically reserve tokens for queued/running work."""
         validated = self._validate_cost(cost)
         with self._lock:
+            if self.overrun_debt > 0:
+                return False
             if (self.consumed_tokens + self.reserved_tokens + validated) > self.total_tokens:
                 return False
             self.reserved_tokens += validated
@@ -164,31 +176,46 @@ class CognitiveBudget:
             self.reserved_tokens = max(0, self.reserved_tokens - validated)
 
     def settle(self, reserved_cost: int, actual_cost: int | None = None) -> bool:
-        """Convert reserved tokens to consumed tokens on completion, refunding surplus."""
+        """Convert reserved tokens to consumed tokens while conserving outstanding reservations.
+
+        Preserves true consumption and all other active reservations. When ``actual_cost``
+        pushes ``consumed_tokens + remaining_reserved > total_tokens``, records explicit
+        ``overrun_debt`` (halting further admission) and returns ``False``.
+        """
         res_v = self._validate_cost(reserved_cost)
         act_v = res_v if actual_cost is None else self._validate_cost(actual_cost)
         with self._lock:
-            self.reserved_tokens = max(0, self.reserved_tokens - res_v)
-            if self.consumed_tokens + act_v > self.total_tokens:
-                # Consume up to remaining ceiling cleanly without overflowing total_tokens
-                self.consumed_tokens = self.total_tokens - self.reserved_tokens
+            new_reserved = max(0, self.reserved_tokens - res_v)
+            new_consumed = self.consumed_tokens + act_v
+            projected_total = new_consumed + new_reserved
+            self.reserved_tokens = new_reserved
+            self.consumed_tokens = new_consumed
+            if projected_total > self.total_tokens:
+                self.overrun_debt = max(self.overrun_debt, projected_total - self.total_tokens)
                 return False
-            self.consumed_tokens += act_v
+            self.overrun_debt = 0
             return True
 
     def consume(self, cost: int) -> bool:
-        """Consume tokens immediately. Returns False if budget exceeded."""
+        """Consume tokens immediately. Returns False if budget exceeded or overdrawn."""
         validated = self._validate_cost(cost)
         with self._lock:
+            if self.overrun_debt > 0:
+                return False
             if (self.consumed_tokens + self.reserved_tokens + validated) > self.total_tokens:
                 return False
             self.consumed_tokens += validated
             return True
 
-    def reset(self) -> None:
+    def reset(self, *, force: bool = False) -> None:
         with self._lock:
+            if self.reserved_tokens > 0 and not force:
+                raise RuntimeError(
+                    f"Cannot reset CognitiveBudget while {self.reserved_tokens} tokens remain reserved"
+                )
             self.consumed_tokens = 0
             self.reserved_tokens = 0
+            self.overrun_debt = 0
 
 
 class KernelInstructionScheduler:
@@ -215,28 +242,62 @@ class KernelInstructionScheduler:
         self._queue: list[SchedulerEntry] = []  # Min-heap
         self._queued_costs: dict[tuple[str, str], int] = {}
         self._running_costs: dict[tuple[str, str], int] = {}
+        self._running_generations: dict[tuple[str, str], int] = {}
+        self._cancel_requested: set[tuple[str, str]] = set()
+        self._unregistered_pending: set[str] = set()
+        self._generation_counter: int = 0
         self._max_concurrent = max_concurrent
         self._budget = budget
 
     def register_process(self, process: CognitiveProcess) -> None:
-        """Register a cognitive process."""
+        """Register a cognitive process, refusing replacement of live processes."""
         with self._lock:
+            existing = self._processes.get(process.process_id)
+            if existing is not None:
+                has_live_work = any(k[0] == process.process_id for k in self._queued_costs) or any(
+                    k[0] == process.process_id for k in self._running_costs
+                )
+                if has_live_work or existing.state not in (
+                    ProcessState.COMPLETED,
+                    ProcessState.FAILED,
+                    ProcessState.CANCELLED,
+                ):
+                    raise ValueError(
+                        f"Process '{process.process_id}' already registered and still active "
+                        f"(state={existing.state})"
+                    )
+            self._unregistered_pending.discard(process.process_id)
             self._processes[process.process_id] = process
 
     def unregister_process(self, process_id: str) -> CognitiveProcess | None:
-        """Remove a process, cancel its queued/running tasks, and refund reservations."""
+        """Remove queued work immediately and request cancellation for still-running threads.
+
+        Running slots and budget reservations remain held until ``acknowledge_cancel``
+        confirms worker quiescence.
+        """
         with self._lock:
-            proc = self._processes.pop(process_id, None)
+            proc = self._processes.get(process_id)
             for key in [k for k in self._queued_costs if k[0] == process_id]:
                 cost = self._queued_costs.pop(key, 0)
                 if self._budget is not None and cost > 0:
                     self._budget.release(cost)
-            for key in [k for k in self._running_costs if k[0] == process_id]:
-                cost = self._running_costs.pop(key, 0)
-                if self._budget is not None and cost > 0:
-                    self._budget.release(cost)
+                _, th = self._find_thread(key[0], key[1])
+                if th is not None and th.state == ProcessState.READY:
+                    th.state = ProcessState.CANCELLED
             self._queue = [e for e in self._queue if e.process_id != process_id]
-            return proc
+            heapify(self._queue)
+            running_keys = [k for k in self._running_costs if k[0] == process_id]
+            if running_keys:
+                self._unregistered_pending.add(process_id)
+                for key in running_keys:
+                    self._cancel_requested.add(key)
+                    _, th = self._find_thread(key[0], key[1])
+                    if th is not None and th.state == ProcessState.RUNNING:
+                        th.state = ProcessState.CANCEL_REQUESTED
+                if proc is not None:
+                    proc.state = ProcessState.CANCEL_REQUESTED
+                return proc
+            return self._processes.pop(process_id, None)
 
     def get_process(self, process_id: str) -> CognitiveProcess | None:
         with self._lock:
@@ -290,15 +351,20 @@ class KernelInstructionScheduler:
             proc, thread = self._find_thread(process_id, thread_id)
             if proc is None or thread is None:
                 return False
-            if proc.state in (ProcessState.COMPLETED, ProcessState.FAILED):
+            if proc.state in (
+                ProcessState.COMPLETED,
+                ProcessState.FAILED,
+                ProcessState.CANCEL_REQUESTED,
+                ProcessState.CANCELLED,
+            ):
                 return False
             if thread.state != ProcessState.READY:
                 return False
 
             if self._budget is not None:
-                if self._budget.remaining <= 0:
+                if self._budget.overrun_debt > 0 or self._budget.remaining <= 0:
                     logger.warning(
-                        "Budget exhausted: refusing enqueue for %s:%s",
+                        "Budget exhausted/overdrawn: refusing enqueue for %s:%s",
                         process_id,
                         thread_id,
                     )
@@ -344,7 +410,13 @@ class KernelInstructionScheduler:
                 if (
                     proc is None
                     or thread is None
-                    or proc.state in (ProcessState.COMPLETED, ProcessState.FAILED)
+                    or proc.state
+                    in (
+                        ProcessState.COMPLETED,
+                        ProcessState.FAILED,
+                        ProcessState.CANCEL_REQUESTED,
+                        ProcessState.CANCELLED,
+                    )
                     or thread.state != ProcessState.READY
                     or task_key in self._running_costs
                 ):
@@ -352,17 +424,36 @@ class KernelInstructionScheduler:
                         self._budget.release(reserved_cost)
                     continue
 
+                self._generation_counter += 1
+                gen = self._generation_counter
                 self._running_costs[task_key] = reserved_cost
+                self._running_generations[task_key] = gen
                 proc.state = ProcessState.RUNNING
                 thread.state = ProcessState.RUNNING
-                return entry
+                return SchedulerEntry(
+                    sort_key=entry.sort_key,
+                    process_id=entry.process_id,
+                    thread_id=entry.thread_id,
+                    enqueued_at=entry.enqueued_at,
+                    generation=gen,
+                )
             return None
 
+    def _cleanup_unregistered_if_quiescent(self, process_id: str) -> None:
+        if process_id in self._unregistered_pending and not any(
+            k[0] == process_id for k in self._running_costs
+        ):
+            self._unregistered_pending.discard(process_id)
+            self._processes.pop(process_id, None)
+
     def cancel(self, process_id: str, thread_id: str) -> bool:
-        """Cancel queued or running work and release any unconsumed budget reservation."""
+        """Cancel queued work immediately or request cancellation of running work.
+
+        Running tasks move to ``CANCEL_REQUESTED`` and retain their concurrency slot
+        and budget reservation until ``acknowledge_cancel`` confirms worker exit.
+        """
         with self._lock:
             task_key = (process_id, thread_id)
-            removed = False
             if task_key in self._queued_costs:
                 cost = self._queued_costs.pop(task_key)
                 if self._budget is not None and cost > 0:
@@ -372,34 +463,91 @@ class KernelInstructionScheduler:
                     for e in self._queue
                     if not (e.process_id == process_id and e.thread_id == thread_id)
                 ]
-                removed = True
-            elif task_key in self._running_costs:
-                cost = self._running_costs.pop(task_key)
-                if self._budget is not None and cost > 0:
-                    self._budget.release(cost)
-                removed = True
-            if removed:
+                heapify(self._queue)
                 proc, thread = self._find_thread(process_id, thread_id)
-                if thread is not None and thread.state in (
-                    ProcessState.READY,
-                    ProcessState.RUNNING,
-                ):
-                    thread.state = ProcessState.FAILED
+                if thread is not None and thread.state == ProcessState.READY:
+                    thread.state = ProcessState.CANCELLED
                 if (
                     proc is not None
                     and not proc.active_threads
                     and proc.state == ProcessState.RUNNING
                 ):
-                    proc.state = ProcessState.FAILED
-            return removed
+                    proc.state = ProcessState.CANCELLED
+                return True
+            if task_key in self._running_costs:
+                self._cancel_requested.add(task_key)
+                proc, thread = self._find_thread(process_id, thread_id)
+                if thread is not None and thread.state == ProcessState.RUNNING:
+                    thread.state = ProcessState.CANCEL_REQUESTED
+                if (
+                    proc is not None
+                    and proc.state == ProcessState.RUNNING
+                    and not any(
+                        t.state in (ProcessState.READY, ProcessState.RUNNING) for t in proc.threads
+                    )
+                ):
+                    proc.state = ProcessState.CANCEL_REQUESTED
+                return True
+            return False
 
-    def complete(self, process_id: str, thread_id: str, *, actual_cost: int | None = None) -> bool:
-        """Idempotently mark a running thread completed and settle its budget reservation."""
+    def acknowledge_cancel(
+        self,
+        process_id: str,
+        thread_id: str,
+        *,
+        actual_cost: int = 0,
+        generation: int | None = None,
+    ) -> bool:
+        """Confirm a cancelled running worker has reached quiescence and settle/free its slot."""
+        act_v = CognitiveBudget._validate_cost(actual_cost)
         with self._lock:
             task_key = (process_id, thread_id)
             if task_key not in self._running_costs:
                 return False
+            cur_gen = self._running_generations.get(task_key)
+            if generation is not None and cur_gen != generation:
+                return False
             reserved_cost = self._running_costs.pop(task_key)
+            self._running_generations.pop(task_key, None)
+            self._cancel_requested.discard(task_key)
+            if self._budget is not None and (reserved_cost > 0 or act_v > 0):
+                self._budget.settle(reserved_cost, actual_cost=act_v)
+            proc, thread = self._find_thread(process_id, thread_id)
+            if thread is not None:
+                thread.state = ProcessState.CANCELLED
+            if proc is not None:
+                if not proc.active_threads:
+                    proc.state = ProcessState.CANCELLED
+                elif (
+                    process_id not in self._unregistered_pending
+                    and any(t.state == ProcessState.READY for t in proc.threads)
+                    and not any(t.state == ProcessState.RUNNING for t in proc.threads)
+                ):
+                    proc.state = ProcessState.READY
+            self._cleanup_unregistered_if_quiescent(process_id)
+            return True
+
+    def complete(
+        self,
+        process_id: str,
+        thread_id: str,
+        *,
+        actual_cost: int | None = None,
+        generation: int | None = None,
+    ) -> bool:
+        """Idempotently mark a running thread completed and settle its budget reservation."""
+        if actual_cost is not None:
+            CognitiveBudget._validate_cost(actual_cost)
+        with self._lock:
+            task_key = (process_id, thread_id)
+            if task_key not in self._running_costs:
+                return False
+            cur_gen = self._running_generations.get(task_key)
+            if generation is not None and cur_gen != generation:
+                return False
+            reserved_cost = self._running_costs.pop(task_key)
+            self._running_generations.pop(task_key, None)
+            self._cancel_requested.discard(task_key)
             if self._budget is not None and (reserved_cost > 0 or actual_cost is not None):
                 self._budget.settle(reserved_cost, actual_cost=actual_cost)
             proc, thread = self._find_thread(process_id, thread_id)
@@ -407,15 +555,30 @@ class KernelInstructionScheduler:
                 thread.state = ProcessState.COMPLETED
             if proc is not None and not proc.active_threads:
                 proc.state = ProcessState.COMPLETED
+            self._cleanup_unregistered_if_quiescent(process_id)
             return True
 
-    def fail(self, process_id: str, thread_id: str, *, actual_cost: int | None = None) -> bool:
+    def fail(
+        self,
+        process_id: str,
+        thread_id: str,
+        *,
+        actual_cost: int | None = None,
+        generation: int | None = None,
+    ) -> bool:
         """Idempotently mark a running thread failed and settle/refund its budget reservation."""
+        if actual_cost is not None:
+            CognitiveBudget._validate_cost(actual_cost)
         with self._lock:
             task_key = (process_id, thread_id)
             if task_key not in self._running_costs:
                 return False
+            cur_gen = self._running_generations.get(task_key)
+            if generation is not None and cur_gen != generation:
+                return False
             reserved_cost = self._running_costs.pop(task_key)
+            self._running_generations.pop(task_key, None)
+            self._cancel_requested.discard(task_key)
             if self._budget is not None:
                 if actual_cost is not None:
                     self._budget.settle(reserved_cost, actual_cost=actual_cost)
@@ -424,6 +587,7 @@ class KernelInstructionScheduler:
             proc, thread = self._find_thread(process_id, thread_id)
             if thread is not None:
                 thread.state = ProcessState.FAILED
+            self._cleanup_unregistered_if_quiescent(process_id)
             return True
 
     @property

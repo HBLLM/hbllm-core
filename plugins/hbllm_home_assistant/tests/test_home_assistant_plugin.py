@@ -289,7 +289,18 @@ async def test_home_assistant_plugin_message_bus_subscriptions() -> None:
             sys_obj,
             transport=fake_http,
         )
-        plugin = HomeAssistantPlugin(bridge)
+        plugin = HomeAssistantPlugin(
+            bridge,
+            trusted_command_sources=frozenset({"flutter_app"}),
+            trusted_sensor_sources=frozenset({"mqtt_bridge"}),
+            principal_resolver=lambda m: PrincipalContext(
+                principal_id=str(m.user_id),
+                role_tag="visitor",
+                trust_tier=TrustTier.GUEST,
+                auth_method="jwt",
+                auth_confidence=0.92,
+            ),
+        )
         await plugin.start(bus)
 
         cmd_results: list[Message] = []

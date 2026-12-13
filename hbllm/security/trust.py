@@ -51,8 +51,9 @@ class TrustInterceptor:
     async def __call__(self, message: Message) -> Message | None:
         """
         Intercepts message and verifies trust.
-        Returns message if valid, None if invalid/untrusted.
+        Always strips caller-supplied clearance first and only stamps it after verification.
         """
+        message.is_security_cleared = False
         source = message.source_node_id
 
         # 1. Replay Protection applies to ALL messages (no source bypass)
@@ -85,6 +86,7 @@ class TrustInterceptor:
                     else ""
                 )
                 if provided and hmac.compare_digest(provided, self._local_bus_secret):
+                    message.is_security_cleared = True
                     return message
                 logger.warning(
                     "[TrustInterceptor] Local source '%s' missing valid bus secret; dropping %s",
@@ -93,6 +95,7 @@ class TrustInterceptor:
                 )
                 await self._send_to_dlq(message, "invalid_local_secret")
                 return None
+            message.is_security_cleared = True
             return message
 
         # 4. Exact registered node without signature (only if explicitly permitted for internal bus)
@@ -101,6 +104,7 @@ class TrustInterceptor:
             and source in self.registry._nodes
             and not message.signature
         ):
+            message.is_security_cleared = True
             return message
 
         # 5. Cryptographic Signature Verification (fail-closed)
@@ -114,6 +118,7 @@ class TrustInterceptor:
             await self._send_to_dlq(message, "invalid_signature")
             return None
 
+        message.is_security_cleared = True
         return message
 
     async def _send_to_dlq(self, message: Message, reason: str) -> None:

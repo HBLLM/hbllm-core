@@ -32,7 +32,9 @@ import hashlib
 import hmac
 import logging
 import secrets
+import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -58,6 +60,22 @@ from hbllm.hcir.types import Provenance, Scope
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
 logger = logging.getLogger(__name__)
+
+_WS_SYNC_LOCK_GUARD = threading.Lock()
+_WS_SYNC_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
+_FALLBACK_SYNC_LOCK = threading.RLock()
+
+
+def _get_ws_sync_lock(workspace: Any) -> threading.RLock:
+    with _WS_SYNC_LOCK_GUARD:
+        try:
+            lock = _WS_SYNC_LOCKS.get(workspace)
+            if lock is None:
+                lock = threading.RLock()
+                _WS_SYNC_LOCKS[workspace] = lock
+            return lock
+        except TypeError:
+            return _FALLBACK_SYNC_LOCK
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -231,7 +249,7 @@ class TransactionSyncProtocol:
         )
         self._allow_broadcast: bool = allow_broadcast
         self._max_synced_cache: int = max(1, max_synced_cache)
-        self._synced_tx_digests: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+        self._synced_tx_digests: OrderedDict[tuple[int, str, str, str], str] = OrderedDict()
         self._nonces = _NonceCache()
         self._conflict_count: int = 0
 
@@ -255,12 +273,17 @@ class TransactionSyncProtocol:
     ) -> TransactionEnvelope:
         """Export a committed transaction as a signed envelope.
 
-        Uncommitted transactions are rejected fail-closed.
+        Uncommitted transactions and conflicting tenant overrides are rejected fail-closed.
         """
         if transaction.status != TransactionStatus.COMMITTED:
             raise ValueError(
                 f"Cannot export uncommitted transaction {transaction.id} "
                 f"(status={transaction.status})"
+            )
+        if tenant_id is not None and transaction.tenant_id and tenant_id != transaction.tenant_id:
+            raise ValueError(
+                f"Export tenant_id override '{tenant_id}' conflicts with transaction "
+                f"tenant '{transaction.tenant_id}'"
             )
         envelope = TransactionEnvelope(
             source_device_id=self._device_id,
@@ -348,98 +371,111 @@ class TransactionSyncProtocol:
             ).encode("utf-8")
         ).hexdigest()
 
-        dedup_key = (envelope.tenant_id, envelope.source_device_id, envelope.transaction_id)
+        dedup_key = (
+            id(target_workspace),
+            envelope.tenant_id,
+            envelope.source_device_id,
+            envelope.transaction_id,
+        )
         receipt_node_id = (
             "sync_tx_"
             + hashlib.sha256(
-                f"{envelope.tenant_id}:{envelope.source_device_id}:{envelope.transaction_id}".encode()
+                _strict_json_dumps(
+                    [envelope.tenant_id, envelope.source_device_id, envelope.transaction_id]
+                ).encode("utf-8")
             ).hexdigest()[:24]
         )
 
-        existing_digest = self._synced_tx_digests.get(dedup_key)
-        if existing_digest is None:
+        # Serialize check + commit per destination workspace so concurrent importers
+        # cannot both pass the pre-commit marker check, and never trust memory cache
+        # if the durable marker is absent/rolled back in target_workspace.
+        with _get_ws_sync_lock(target_workspace):
             existing_marker = target_workspace.get_node(receipt_node_id)
-            if existing_marker is not None and isinstance(existing_marker.properties, dict):
-                raw_digest = existing_marker.properties.get("payload_digest")
-                if isinstance(raw_digest, str) and raw_digest:
-                    existing_digest = raw_digest
+            if existing_marker is None:
+                self._synced_tx_digests.pop(dedup_key, None)
+            else:
+                existing_digest: str | None = None
+                if isinstance(existing_marker.properties, dict):
+                    raw_digest = existing_marker.properties.get("payload_digest")
+                    if isinstance(raw_digest, str) and raw_digest:
+                        existing_digest = raw_digest
+                if existing_digest is not None:
+                    if existing_digest != payload_digest:
+                        self._conflict_count += 1
+                        logger.warning(
+                            "Conflicting payload digest for transaction %s from %s",
+                            envelope.transaction_id,
+                            envelope.source_device_id,
+                        )
+                        return False
+                    self._synced_tx_digests[dedup_key] = existing_digest
+                    logger.debug("Transaction %s already synced", envelope.transaction_id)
+                    return True
 
-        if existing_digest is not None:
-            if existing_digest != payload_digest:
+            # Reconstruct operations plus durable atomic sync marker
+            ops = []
+            for op_data in envelope.operations:
+                ops.append(TransactionOperation.model_validate(op_data))
+            marker = EvidenceNode(
+                id=receipt_node_id,
+                claim_id=envelope.transaction_id,
+                source_uri=f"federation://{envelope.source_device_id}/{envelope.transaction_id}",
+                scope=Scope(tenant_id=envelope.tenant_id),
+                provenance=Provenance(
+                    created_by=f"federation:{envelope.source_device_id}",
+                    reason=f"Durable sync marker for {envelope.transaction_id}",
+                ),
+                tags=["federation_sync_receipt"],
+                properties={
+                    "sync_source_device": envelope.source_device_id,
+                    "sync_transaction_id": envelope.transaction_id,
+                    "sync_tenant_id": envelope.tenant_id,
+                    "payload_digest": payload_digest,
+                },
+            )
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=marker.id,
+                    node_data=marker.model_dump(),
+                )
+            )
+
+            # Commit through the target workspace's own commit authority
+            tx_mgr = target_workspace.transaction_manager
+            tx = HCIRTransaction(
+                author=f"sync:{envelope.source_device_id}:{envelope.transaction_author}",
+                tenant_id=envelope.tenant_id,
+                operations=ops,
+                provenance=Provenance(
+                    created_by=f"federation:{envelope.source_device_id}",
+                    reason=f"Synced from {envelope.source_device_id}",
+                ),
+                annotations=[
+                    TransactionAnnotation(
+                        author="TransactionSyncProtocol",
+                        assertion=f"Imported from {envelope.source_device_id}",
+                        severity="info",
+                    )
+                ],
+            )
+            result = tx_mgr.commit(tx)
+
+            if result.is_committed:
+                self._synced_tx_digests[dedup_key] = payload_digest
+                if len(self._synced_tx_digests) > self._max_synced_cache:
+                    self._synced_tx_digests.popitem(last=False)
+                logger.info(
+                    "Synced transaction %s from %s",
+                    envelope.transaction_id,
+                    envelope.source_device_id,
+                )
+                return True
+            else:
                 self._conflict_count += 1
                 logger.warning(
-                    "Conflicting payload digest for transaction %s from %s",
+                    "Failed to sync transaction %s from %s",
                     envelope.transaction_id,
                     envelope.source_device_id,
                 )
                 return False
-            logger.debug("Transaction %s already synced", envelope.transaction_id)
-            return True
-
-        # Reconstruct operations plus durable atomic sync marker
-        ops = []
-        for op_data in envelope.operations:
-            ops.append(TransactionOperation.model_validate(op_data))
-        marker = EvidenceNode(
-            id=receipt_node_id,
-            claim_id=envelope.transaction_id,
-            source_uri=f"federation://{envelope.source_device_id}/{envelope.transaction_id}",
-            scope=Scope(tenant_id=envelope.tenant_id),
-            provenance=Provenance(
-                created_by=f"federation:{envelope.source_device_id}",
-                reason=f"Durable sync marker for {envelope.transaction_id}",
-            ),
-            tags=["federation_sync_receipt"],
-            properties={
-                "sync_source_device": envelope.source_device_id,
-                "sync_transaction_id": envelope.transaction_id,
-                "sync_tenant_id": envelope.tenant_id,
-                "payload_digest": payload_digest,
-            },
-        )
-        ops.append(
-            TransactionOperation(
-                op=TransactionOp.UPSERT_NODE,
-                node_id=marker.id,
-                node_data=marker.model_dump(),
-            )
-        )
-
-        # Commit through the target workspace's own commit authority
-        tx_mgr = target_workspace.transaction_manager
-        tx = HCIRTransaction(
-            author=f"sync:{envelope.source_device_id}:{envelope.transaction_author}",
-            tenant_id=envelope.tenant_id,
-            operations=ops,
-            provenance=Provenance(
-                created_by=f"federation:{envelope.source_device_id}",
-                reason=f"Synced from {envelope.source_device_id}",
-            ),
-            annotations=[
-                TransactionAnnotation(
-                    author="TransactionSyncProtocol",
-                    assertion=f"Imported from {envelope.source_device_id}",
-                    severity="info",
-                )
-            ],
-        )
-        result = tx_mgr.commit(tx)
-
-        if result.is_committed:
-            self._synced_tx_digests[dedup_key] = payload_digest
-            if len(self._synced_tx_digests) > self._max_synced_cache:
-                self._synced_tx_digests.popitem(last=False)
-            logger.info(
-                "Synced transaction %s from %s",
-                envelope.transaction_id,
-                envelope.source_device_id,
-            )
-            return True
-        else:
-            self._conflict_count += 1
-            logger.warning(
-                "Failed to sync transaction %s from %s",
-                envelope.transaction_id,
-                envelope.source_device_id,
-            )
-            return False

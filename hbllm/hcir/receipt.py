@@ -89,6 +89,8 @@ class ExecutionReceipt:
     transactions_committed: list[str] = field(default_factory=list)
     transactions_rejected: list[dict[str, str]] = field(default_factory=list)
     compensated_transactions: list[str] = field(default_factory=list)
+    compensation_records: list[dict[str, str]] = field(default_factory=list)
+    failed_compensations: list[dict[str, str]] = field(default_factory=list)
     capabilities_used: list[str] = field(default_factory=list)
     capabilities_attempted: list[str] = field(default_factory=list)
     capabilities_failed: list[str] = field(default_factory=list)
@@ -99,30 +101,24 @@ class ExecutionReceipt:
     success: bool = True
     error: str | None = None
     timestamp: float = field(default_factory=time.time)
-    receipt_version: str = "2"
+    receipt_version: str = "3"
     _sealed_hash: str | None = field(default=None, init=False, repr=False, compare=False)
 
-    def _canonical_payload_dict(self) -> dict[str, Any]:
+    def _canonical_v2_payload_dict(self) -> dict[str, Any]:
         return {
-            "receipt_version": self.receipt_version,
+            "receipt_version": "2",
             "execution_id": self.execution_id,
             "process_id": self.process_id,
             "thread_id": self.thread_id,
             "author": self.author,
             "stream_hash": self.instruction_stream_hash,
-            "stream_full_hash": self.instruction_stream_full_hash,
-            "semantic_stream_hash": self.semantic_stream_hash,
             "input_ver": self.input_snapshot_version,
             "final_ver": self.final_snapshot_version,
-            "input_state_hash": self.input_state_hash,
-            "final_state_hash": self.final_state_hash,
             "tx_committed": list(self.transactions_committed),
             "tx_rejected": _canonicalize_receipt_value(self.transactions_rejected),
-            "compensated_txs": list(self.compensated_transactions),
             "capabilities_used": list(self.capabilities_used),
             "capabilities_attempted": list(self.capabilities_attempted),
             "capabilities_failed": list(self.capabilities_failed),
-            "capability_calls": _canonicalize_receipt_value(self.capability_calls),
             "metrics": {
                 "elapsed_ms": self.metrics.elapsed_ms,
                 "tokens_consumed": self.metrics.tokens_consumed,
@@ -143,8 +139,34 @@ class ExecutionReceipt:
             "timestamp": _canonicalize_receipt_value(self.timestamp),
         }
 
+    def _canonical_v3_payload_dict(self) -> dict[str, Any]:
+        base = self._canonical_v2_payload_dict()
+        base.update(
+            {
+                "receipt_version": "3",
+                "stream_full_hash": self.instruction_stream_full_hash,
+                "semantic_stream_hash": self.semantic_stream_hash,
+                "input_state_hash": self.input_state_hash,
+                "final_state_hash": self.final_state_hash,
+                "compensated_txs": list(self.compensated_transactions),
+                "compensation_records": _canonicalize_receipt_value(self.compensation_records),
+                "failed_compensations": _canonicalize_receipt_value(self.failed_compensations),
+                "capability_calls": _canonicalize_receipt_value(self.capability_calls),
+            }
+        )
+        return base
+
+    def _canonical_payload_dict(self) -> dict[str, Any]:
+        if self.receipt_version == "2":
+            return self._canonical_v2_payload_dict()
+        if self.receipt_version == "3":
+            return self._canonical_v3_payload_dict()
+        raise ValueError(f"Unsupported receipt_version {self.receipt_version!r}")
+
     def compute_certificate_hash(self) -> str:
-        """Compute full 256-bit (64-hex) canonical SHA-256 digest of the receipt."""
+        """Compute canonical digest of the receipt under its declared ``receipt_version``."""
+        if self.receipt_version == "1":
+            return self.compute_legacy_v1_hash()
         payload = json.dumps(
             self._canonical_payload_dict(),
             sort_keys=True,
@@ -183,9 +205,11 @@ class ExecutionReceipt:
         target = expected_hash if expected_hash is not None else self._sealed_hash
         if not target:
             return False
-        if self.receipt_version == "1" and len(target) == 16:
-            return self.compute_legacy_v1_hash() == target
-        return self.compute_certificate_hash() == target
+        if self.receipt_version == "1":
+            return len(target) == 16 and self.compute_legacy_v1_hash() == target
+        if self.receipt_version in ("2", "3"):
+            return len(target) == 64 and self.compute_certificate_hash() == target
+        return False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to an independent deep-copied dictionary."""
@@ -205,6 +229,8 @@ class ExecutionReceipt:
             "transactions_committed": list(self.transactions_committed),
             "transactions_rejected": copy.deepcopy(self.transactions_rejected),
             "compensated_transactions": list(self.compensated_transactions),
+            "compensation_records": copy.deepcopy(self.compensation_records),
+            "failed_compensations": copy.deepcopy(self.failed_compensations),
             "capabilities_used": list(self.capabilities_used),
             "capabilities_attempted": list(self.capabilities_attempted),
             "capabilities_failed": list(self.capabilities_failed),

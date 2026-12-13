@@ -885,6 +885,7 @@ class LibraryLearner:
         ops = list(ops_by_id.values())
         commit_ok = True
         committed_tiers: list[tuple[Any, str]] = []
+        failed_rollbacks: list[dict[str, str]] = []
         if ops and tiered_workspace is not None:
             effective_grant = (
                 grant if grant is not None else getattr(tiered_workspace, "system_grant", None)
@@ -921,19 +922,42 @@ class LibraryLearner:
                             exc,
                         )
                     for prev_ws, prev_tx_id in reversed(committed_tiers):
+                        tier_label = str(getattr(prev_ws, "tier", "workspace"))
                         tm_prev = getattr(prev_ws, "transaction_manager", None)
-                        if prev_tx_id and tm_prev is not None:
-                            try:
-                                tm_prev.rollback(
-                                    prev_tx_id,
-                                    reason="library_learner_multitier_rollback",
+                        if not prev_tx_id or tm_prev is None:
+                            reason = f"missing transaction_manager or tx_id on tier {tier_label}"
+                            failed_rollbacks.append(
+                                {"tx_id": prev_tx_id, "tier": tier_label, "reason": reason}
+                            )
+                            continue
+                        try:
+                            rb_res = tm_prev.rollback(
+                                prev_tx_id,
+                                reason="library_learner_multitier_rollback",
+                            )
+                            if rb_res is None or getattr(rb_res, "is_committed", False) is not True:
+                                status_str = str(getattr(rb_res, "status", "none"))
+                                reason = f"rollback of tx {prev_tx_id} on {tier_label} did not commit (status={status_str})"
+                                failed_rollbacks.append(
+                                    {"tx_id": prev_tx_id, "tier": tier_label, "reason": reason}
                                 )
-                            except Exception as rb_exc:
-                                logger.warning(
-                                    "LibraryLearner rollback of tx %s failed: %s",
-                                    prev_tx_id,
-                                    rb_exc,
-                                )
+                                logger.error("LibraryLearner %s", reason)
+                                mark_q = getattr(tm_prev, "mark_quarantined", None)
+                                if callable(mark_q):
+                                    mark_q(reason)
+                        except Exception as rb_exc:
+                            reason = f"rollback of tx {prev_tx_id} on {tier_label} raised: {rb_exc}"
+                            failed_rollbacks.append(
+                                {"tx_id": prev_tx_id, "tier": tier_label, "reason": reason}
+                            )
+                            logger.warning(
+                                "LibraryLearner rollback of tx %s failed: %s",
+                                prev_tx_id,
+                                rb_exc,
+                            )
+                            mark_q = getattr(tm_prev, "mark_quarantined", None)
+                            if callable(mark_q):
+                                mark_q(reason)
                     break
             if (
                 commit_ok
@@ -968,6 +992,8 @@ class LibraryLearner:
             "max_hierarchy_level": max_level,
             "hierarchy_passes": passes_run,
             "commit_rejected": not commit_ok,
+            "rollback_failed": bool(failed_rollbacks),
+            "failed_rollbacks": failed_rollbacks,
         }
 
 
