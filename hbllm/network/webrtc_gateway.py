@@ -6,9 +6,9 @@ for ultra-low latency streaming (e.g., live video frames for VisionNode).
 """
 
 import asyncio
+import json
 import logging
 
-import orjson
 from aiortc import RTCDataChannel, RTCPeerConnection, RTCSessionDescription
 
 from hbllm.network.bus import MessageBus
@@ -60,10 +60,10 @@ class WebRTCGateway:
 
                 try:
                     # We expect JSON messages over the data channel for perception frames
-                    if isinstance(message, bytes):
-                        data = orjson.loads(message)
-                    else:
-                        data = orjson.loads(message.encode("utf-8"))
+                    raw_text = message if isinstance(message, str) else message.decode("utf-8")
+                    data = json.loads(raw_text)
+                    if not isinstance(data, dict):
+                        raise ValueError("WebRTC payload must decode to a JSON object")
 
                     topic = data.get("topic", f"perception.{channel.label}")
 
