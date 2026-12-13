@@ -123,5 +123,81 @@
           ("default_action" "evaluate_prompt")
           ("description_template" "Query(si): {subject}"))
         (compiled-template
-          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))))))
-
+          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10)))
+      (construction "si_converse_open_channel"
+        :id "cxn_si_converse_open"
+        :language "si"
+        :intent-type "converse"
+        :template ""
+        (triggers "ආයුබෝවන්" "හෙලෝ" "සුභ උදෑසනක්" "සුභ සන්ධ්‍යාවක්")
+        (semantic-mapping
+          ("pragmatic_act" "open_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "ආයුබෝවන් {speaker?}! ඔබට කොහොමද?"
+              "ආයුබෝවන්! අද ඔබ සමඟ කතා කිරීම සතුටක්.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "si_converse_check_in"
+        :id "cxn_si_converse_checkin"
+        :language "si"
+        :intent-type "converse"
+        :template ""
+        (triggers "කොහොමද" "සැප සනීප කොහොමද")
+        (semantic-mapping
+          ("pragmatic_act" "check_in")
+          ("priority" "high")
+          ("response_templates"
+            (list "මම හොඳින් ඉන්නවා! ඔබට කොහොමද?"
+              "සියල්ල හොඳින් සිදුවෙනවා. අද අපි මොනවා ගැන කතා කරමුද?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "si_converse_introduce_self"
+        :id "cxn_si_converse_intro"
+        :language "si"
+        :intent-type "converse"
+        :template "මගේ නම {speaker_name}"
+        (triggers "මගේ නම")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_name"))
+          ("pragmatic_act" "introduce_self")
+          ("priority" "high")
+          ("response_templates" (list "හමුවීම සතුටක්, {speaker_name}! ඔබට කොහොමද?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "si_converse_gratitude"
+        :id "cxn_si_converse_gratitude"
+        :language "si"
+        :intent-type "converse"
+        :template ""
+        (triggers "ස්තූතියි" "බොහොම ස්තූතියි")
+        (semantic-mapping
+          ("pragmatic_act" "gratitude")
+          ("priority" "high")
+          ("response_templates" (list "සතුටින් උදව් කළා!" "ඕනෑම වෙලාවක අසන්න!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "si_converse_close_channel"
+        :id "cxn_si_converse_close"
+        :language "si"
+        :intent-type "converse"
+        :template ""
+        (triggers "ගිහින් එන්නම්" "සුභ රාත්‍රියක්" "පසුව හමුවෙමු")
+        (semantic-mapping
+          ("pragmatic_act" "close_channel")
+          ("priority" "high")
+          ("response_templates" (list "සුභ ගමන්! පසුව හමුවෙමු." "පරිස්සමින් ඉන්න!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "si_converse_curiosity_probe"
+        :id "cxn_si_converse_curiosity"
+        :language "si"
+        :intent-type "converse"
+        :template "{utterance}"
+        (semantic-mapping
+          ("is_fallback" true)
+          ("pragmatic_act" "curiosity_probe")
+          ("response_templates"
+            (list "මට \"{utterance}\" ගැන තව ටිකක් පැහැදිලි කරන්න පුළුවන්ද?")))
+        (compiled-template
+          (return :value "{response}" :cost 1))))))

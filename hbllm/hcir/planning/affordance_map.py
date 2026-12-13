@@ -8,6 +8,8 @@ viewport shifts, and maintains a core-owned persistent allocentric grid.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable, Sequence
+from itertools import zip_longest
 from typing import Any
 
 import numpy as np
@@ -24,6 +26,10 @@ class CoreSpatialAffordanceMap:
         self.prev_raw_grid: np.ndarray | None = None
         self.visible_bounds: tuple[int, int, int, int] | None = None
         self.visited_cells: set[tuple[int, int]] = set()
+        self.blocked_cells: set[tuple[int, int]] = set()
+        self.visited_coords: set[tuple[int, ...]] = set()
+        self.blocked_coords: set[tuple[int, ...]] = set()
+        self.repeatable_entity_visits: dict[tuple[tuple[int, int], int], int] = {}
         self.traversable_features: set[int] = set()
         self.impassable_features: set[int] = set()
 
@@ -38,6 +44,79 @@ class CoreSpatialAffordanceMap:
         self.prev_raw_grid = None
         self.visible_bounds = None
         self.visited_cells.clear()
+        self.blocked_cells.clear()
+        self.visited_coords.clear()
+        self.blocked_coords.clear()
+        self.repeatable_entity_visits.clear()
+
+    def observe_nd_transition(
+        self,
+        *,
+        coord: Sequence[int] | None = None,
+        prev_coord: Sequence[int] | None = None,
+        intended_delta: Sequence[int] | None = None,
+        moved: bool = False,
+        target_feature: int | None = None,
+        transition_kb: TransitionKnowledgeBase | None = None,
+    ) -> None:
+        """Record N-D manifold traversability and blockage outcomes into `TransitionKnowledgeBase`."""
+        if coord is not None:
+            tup = tuple(int(v) for v in coord)
+            self.visited_coords.add(tup)
+            self.blocked_coords.discard(tup)
+            if len(tup) == 2:
+                self.visited_cells.add((tup[0], tup[1]))
+                self.blocked_cells.discard((tup[0], tup[1]))
+            if moved and target_feature is not None:
+                self.traversable_features.add(target_feature)
+                self.impassable_features.discard(target_feature)
+                if transition_kb is not None:
+                    transition_kb.record_outcome(
+                        target_feature, TransitionOutcome.TRAVERSED, scope="feature", weight=1.0
+                    )
+        if not moved and prev_coord is not None and intended_delta is not None:
+            blocked = tuple(
+                int(p) + int(d) for p, d in zip_longest(prev_coord, intended_delta, fillvalue=0)
+            )
+            self.blocked_coords.add(blocked)
+            if len(blocked) == 2:
+                self.blocked_cells.add((blocked[0], blocked[1]))
+            if target_feature is not None:
+                if transition_kb is not None:
+                    bel = transition_kb.record_outcome(
+                        target_feature,
+                        TransitionOutcome.BLOCKED,
+                        scope="feature",
+                        weight=0.75,
+                    )
+                    if (
+                        bel.dirichlet_posterior().p_block >= 0.6
+                        and target_feature not in self.traversable_features
+                    ):
+                        self.impassable_features.add(target_feature)
+                elif target_feature not in self.traversable_features:
+                    self.impassable_features.add(target_feature)
+
+    def nd_frontier_coords(
+        self,
+        origin: Sequence[int] | None,
+        candidates: Iterable[Sequence[int]],
+        *,
+        limit: int = 16,
+    ) -> list[tuple[int, ...]]:
+        """Rank unvisited/non-blocked N-D coordinates nearest to `origin` by Manhattan distance."""
+        if origin is None:
+            return []
+        orig = tuple(int(v) for v in origin)
+        ranked: list[tuple[int, tuple[int, ...]]] = []
+        for cand in candidates:
+            tup = tuple(int(v) for v in cand)
+            if tup == orig or tup in self.visited_coords or tup in self.blocked_coords:
+                continue
+            dist = sum(abs(a - b) for a, b in zip_longest(orig, tup, fillvalue=0))
+            ranked.append((dist, tup))
+        ranked.sort(key=lambda item: item[0])
+        return [tup for _, tup in ranked[:limit]]
 
     def observe_lattice(
         self,
@@ -99,44 +178,32 @@ class CoreSpatialAffordanceMap:
             self.allocentric_grid = arr.copy()
             self.visible_bounds = None
 
-        # 3. Classify tile affordances strictly from observed movement outcomes
-        if ego_pos is not None:
-            self.visited_cells.add((int(ego_pos[0]), int(ego_pos[1])))
-
+        # 3. Classify tile affordances strictly from observed movement outcomes via N-D transition ALU
+        target_feat: int | None = None
         if (
             self.prev_raw_grid is not None
             and self.prev_raw_grid.shape == arr.shape
             and prev_ego_pos is not None
         ):
             if moved and ego_pos is not None and 0 <= ego_pos[0] < H and 0 <= ego_pos[1] < W:
-                entered_val = int(self.prev_raw_grid[ego_pos[0], ego_pos[1]])
-                if self.shroud_val is None or entered_val != self.shroud_val:
-                    self.traversable_features.add(entered_val)
-                    self.impassable_features.discard(entered_val)
-                    if transition_kb is not None:
-                        transition_kb.record_outcome(
-                            entered_val, TransitionOutcome.TRAVERSED, scope="feature", weight=1.0
-                        )
+                cand_feat = int(self.prev_raw_grid[ego_pos[0], ego_pos[1]])
+                if self.shroud_val is None or cand_feat != self.shroud_val:
+                    target_feat = cand_feat
             elif (not moved) and intended_vec is not None:
                 nr = int(prev_ego_pos[0]) + int(intended_vec[0])
                 nc = int(prev_ego_pos[1]) + int(intended_vec[1])
                 if 0 <= nr < H and 0 <= nc < W:
-                    blocked_val = int(self.prev_raw_grid[nr, nc])
-                    if self.shroud_val is None or blocked_val != self.shroud_val:
-                        if transition_kb is not None:
-                            bel = transition_kb.record_outcome(
-                                blocked_val,
-                                TransitionOutcome.BLOCKED,
-                                scope="feature",
-                                weight=0.75,
-                            )
-                            if (
-                                bel.dirichlet_posterior().p_block >= 0.6
-                                and blocked_val not in self.traversable_features
-                            ):
-                                self.impassable_features.add(blocked_val)
-                        elif blocked_val not in self.traversable_features:
-                            self.impassable_features.add(blocked_val)
+                    cand_feat = int(self.prev_raw_grid[nr, nc])
+                    if self.shroud_val is None or cand_feat != self.shroud_val:
+                        target_feat = cand_feat
+        self.observe_nd_transition(
+            coord=ego_pos,
+            prev_coord=prev_ego_pos,
+            intended_delta=intended_vec,
+            moved=moved,
+            target_feature=target_feat,
+            transition_kb=transition_kb,
+        )
 
         self.prev_raw_grid = arr.copy()
 

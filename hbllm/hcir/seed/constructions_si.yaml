@@ -149,3 +149,110 @@ constructions:
           text_contains: "{subject?}"
           node_type: "{slot.node_type?}"
 
+  - id: cxn_si_converse_open
+    construction_name: si_converse_open_channel
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["ආයුබෝවන්", "හෙලෝ", "සුභ උදෑසනක්", "සුභ සන්ධ්‍යාවක්"]
+    semantic_mapping:
+      pragmatic_act: open_channel
+      priority: high
+      response_templates:
+        - "ආයුබෝවන් {speaker?}! ඔබට කොහොමද?"
+        - "ආයුබෝවන්! අද ඔබ සමඟ කතා කිරීම සතුටක්."
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_checkin
+    construction_name: si_converse_check_in
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["කොහොමද", "සැප සනීප කොහොමද"]
+    semantic_mapping:
+      pragmatic_act: check_in
+      priority: high
+      response_templates:
+        - "මම හොඳින් ඉන්නවා! ඔබට කොහොමද?"
+        - "සියල්ල හොඳින් සිදුවෙනවා. අද අපි මොනවා ගැන කතා කරමුද?"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_intro
+    construction_name: si_converse_introduce_self
+    language: si
+    intent_type: converse
+    syntactic_template: "මගේ නම {speaker_name}"
+    trigger_tokens: ["මගේ නම"]
+    semantic_mapping:
+      pragmatic_act: introduce_self
+      priority: high
+      persist_slots: ["speaker_name"]
+      response_templates:
+        - "හමුවීම සතුටක්, {speaker_name}! ඔබට කොහොමද?"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_gratitude
+    construction_name: si_converse_gratitude
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["ස්තූතියි", "බොහොම ස්තූතියි"]
+    semantic_mapping:
+      pragmatic_act: gratitude
+      priority: high
+      response_templates:
+        - "සතුටින් උදව් කළා!"
+        - "ඕනෑම වෙලාවක අසන්න!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_close
+    construction_name: si_converse_close_channel
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["ගිහින් එන්නම්", "සුභ රාත්‍රියක්", "පසුව හමුවෙමු"]
+    semantic_mapping:
+      pragmatic_act: close_channel
+      priority: high
+      response_templates:
+        - "සුභ ගමන්! පසුව හමුවෙමු."
+        - "පරිස්සමින් ඉන්න!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_curiosity
+    construction_name: si_converse_curiosity_probe
+    language: si
+    intent_type: converse
+    syntactic_template: "{utterance}"
+    trigger_tokens: []
+    semantic_mapping:
+      pragmatic_act: curiosity_probe
+      is_fallback: true
+      response_templates:
+        - 'මට "{utterance}" ගැන තව ටිකක් පැහැදිලි කරන්න පුළුවන්ද?'
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+

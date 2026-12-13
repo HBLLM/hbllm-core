@@ -6,25 +6,17 @@ and execute tools remotely on behalf of the central Hub's cognition engine.
 """
 
 import asyncio
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-try:
-    import orjson
 
-    def _json_dumps(obj: Any) -> str:
-        return orjson.dumps(obj).decode("utf-8")
+def _json_dumps(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"))
 
-    _json_loads = orjson.loads
-    _JSONDecodeError = orjson.JSONDecodeError
-except ImportError:
-    import json as _json_stdlib
 
-    def _json_dumps(obj: Any) -> str:  # type: ignore[misc]
-        return _json_stdlib.dumps(obj)
-
-    _json_loads = _json_stdlib.loads
-    _JSONDecodeError = _json_stdlib.JSONDecodeError  # type: ignore[assignment]
+_json_loads = json.loads
+_JSONDecodeError = json.JSONDecodeError
 from fastapi import WebSocket
 
 from hbllm.network.bus import MessageBus, Subscription

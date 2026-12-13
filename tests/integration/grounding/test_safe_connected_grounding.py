@@ -18,7 +18,7 @@ from hbllm.hcir.grounding.features.feature_extractor import (
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.nodes import GroundedConceptNode
 from hbllm.hcir.workspace import HCIRWorkspaceState
-from hbllm.hcir.world.cortical_grounding_bridge import CorticalGroundingBridge
+from hbllm.hcir.world.grounding import CorticalGroundingBridge
 from hbllm.hcir.world.surprise_engine import SurpriseEngine
 
 

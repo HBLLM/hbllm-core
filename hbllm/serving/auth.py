@@ -72,6 +72,27 @@ def require_authenticated_tenant(request: Request) -> str:
     return tenant_id
 
 
+def extract_authorized_project_ids(request: Request) -> tuple[str, ...] | None:
+    """Return optional project-scope tuple from verified JWT claims, or ``None`` if unscoped."""
+    raw = getattr(getattr(request, "state", None), "authorized_project_ids", None)
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return tuple(str(p).strip() for p in raw if str(p).strip())
+    raise HTTPException(status_code=401, detail="Invalid project authorization context")
+
+
+def enforce_project_access(request: Request, project_id: str) -> tuple[str, ...] | None:
+    """Fail closed with HTTP 403 when token specifies ``project_ids`` excluding *project_id*."""
+    allowed = extract_authorized_project_ids(request)
+    if allowed is not None and project_id not in allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Project '{project_id}' is not authorized for this token",
+        )
+    return allowed
+
+
 class JWTAuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app: Any, secret_key: str | None = None) -> None:
         super().__init__(app)
@@ -104,6 +125,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             "/health",
             "/health/live",
             "/health/ready",
+            "/evidence",
         ]
         # Only expose /docs and /openapi.json in non-production environments
         if os.environ.get("HBLLM_ENV", "").lower() != "production":
@@ -202,6 +224,27 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             request.state.device_id = payload.get("device_id", "default")
             role_tag = str(payload.get("role", "member") or "member")
             request.state.role = role_tag
+
+            has_proj_claim = "authorized_project_ids" in payload or "project_ids" in payload
+            raw_proj_claim = (
+                payload["authorized_project_ids"]
+                if "authorized_project_ids" in payload
+                else payload.get("project_ids")
+            )
+            if has_proj_claim and raw_proj_claim is not None:
+                if not isinstance(raw_proj_claim, list) or not all(
+                    isinstance(item, str) and item.strip() for item in raw_proj_claim
+                ):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Invalid 'project_ids' claim in token"},
+                    )
+                request.state.authorized_project_ids = tuple(
+                    item.strip() for item in raw_proj_claim
+                )
+            else:
+                request.state.authorized_project_ids = None
+
             raw_exp = payload.get("exp")
             expires_at: float | None = None
             if raw_exp is not None:

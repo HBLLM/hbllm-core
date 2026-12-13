@@ -988,3 +988,194 @@ constructions:
     params:
       text_contains: '{subject?}'
       node_type: '{slot.node_type?}'
+- id: cxn_en_converse_open
+  construction_name: en_converse_open_channel
+  language: en
+  intent_type: converse
+  syntactic_template: ''
+  trigger_tokens:
+  - hello
+  - hi
+  - hey
+  - good morning
+  - good afternoon
+  - good evening
+  semantic_mapping:
+    pragmatic_act: open_channel
+    priority: high
+    response_templates:
+    - 'Hello {speaker?}! How is your day going?'
+    - 'Hi {speaker?}, nice to talk with you. What is on your mind?'
+    - 'Hey there! Good to hear from you.'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_checkin
+  construction_name: en_converse_check_in
+  language: en
+  intent_type: converse
+  syntactic_template: ''
+  trigger_tokens:
+  - how are you
+  - how are you doing
+  - how is it going
+  - whats up
+  - what is up
+  semantic_mapping:
+    pragmatic_act: check_in
+    priority: high
+    response_templates:
+    - 'Doing well and ready to chat! How are things on your side?'
+    - 'Everything is running smoothly. How are you feeling today?'
+    - 'Pretty good! Anything interesting you want to explore or talk about?'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_intro
+  construction_name: en_converse_introduce_self
+  language: en
+  intent_type: converse
+  syntactic_template: my name is {speaker_name}
+  trigger_tokens:
+  - my name is
+  semantic_mapping:
+    pragmatic_act: introduce_self
+    priority: high
+    persist_slots:
+    - speaker_name
+    response_templates:
+    - 'Nice to meet you, {speaker_name}! How is your day going?'
+    - 'Glad to meet you, {speaker_name}. What would you like to chat about?'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_callme
+  construction_name: en_converse_call_me
+  language: en
+  intent_type: converse
+  syntactic_template: call me {speaker_name}
+  trigger_tokens:
+  - call me
+  semantic_mapping:
+    pragmatic_act: introduce_self
+    priority: high
+    persist_slots:
+    - speaker_name
+    response_templates:
+    - 'Got it, I will call you {speaker_name}. Good to talk with you!'
+    - 'Nice to meet you, {speaker_name}.'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_feeling
+  construction_name: en_converse_share_experience
+  language: en
+  intent_type: converse
+  syntactic_template: i am feeling {speaker_mood}
+  trigger_tokens:
+  - i am feeling
+  semantic_mapping:
+    pragmatic_act: share_experience
+    priority: high
+    persist_slots:
+    - speaker_mood
+    response_templates:
+    - 'Thanks for sharing that you are feeling {speaker_mood}. Want to talk more about it?'
+    - 'I hear that you feel {speaker_mood}. What has been on your mind?'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_gratitude
+  construction_name: en_converse_gratitude
+  language: en
+  intent_type: converse
+  syntactic_template: ''
+  trigger_tokens:
+  - thanks
+  - thank you
+  - appreciate it
+  semantic_mapping:
+    pragmatic_act: gratitude
+    priority: high
+    response_templates:
+    - 'You are very welcome!'
+    - 'Happy to help anytime, {speaker?}.'
+    - 'Anytime! Let me know if there is anything else.'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_ack
+  construction_name: en_converse_acknowledge
+  language: en
+  intent_type: converse
+  syntactic_template: ''
+  trigger_tokens:
+  - okay
+  - ok
+  - got it
+  - sounds good
+  - nice
+  - cool
+  semantic_mapping:
+    pragmatic_act: acknowledge
+    priority: high
+    response_templates:
+    - 'Sounds good! What should we look at next?'
+    - 'Got it — feel free to keep going whenever you are ready.'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_close
+  construction_name: en_converse_close_channel
+  language: en
+  intent_type: converse
+  syntactic_template: ''
+  trigger_tokens:
+  - bye
+  - goodbye
+  - see you
+  - see you later
+  - good night
+  semantic_mapping:
+    pragmatic_act: close_channel
+    priority: high
+    response_templates:
+    - 'Goodbye {speaker?}! Talk soon.'
+    - 'See you later! Take care.'
+    - 'Bye for now!'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'
+- id: cxn_en_converse_curiosity
+  construction_name: en_converse_curiosity_probe
+  language: en
+  intent_type: converse
+  syntactic_template: '{utterance}'
+  trigger_tokens: []
+  semantic_mapping:
+    pragmatic_act: curiosity_probe
+    is_fallback: true
+    response_templates:
+    - 'I am still learning about that — could you share a little more about what you mean by "{utterance}"?'
+    - 'That sounds new to me! Tell me a bit more about "{utterance}" so I can understand better.'
+  compiled_hcir_template:
+  - opcode: RETURN
+    cost_estimate: 1
+    params:
+      value: '{response}'

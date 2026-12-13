@@ -429,6 +429,8 @@ async def get_prometheus_metrics() -> Any:
 
 # ─── Router Registration ──────────────────────────────────────────────────────
 from hbllm.serving.routes import (
+    evidence_router,
+    evidence_ui_router,
     health_router,
     interventions_router,
     memory_router,
@@ -438,6 +440,8 @@ from hbllm.serving.routes import (
 from hbllm.serving.studio import router as studio_router
 
 app.include_router(studio_router)
+app.include_router(evidence_router)
+app.include_router(evidence_ui_router)
 app.include_router(health_router)
 app.include_router(interventions_router)
 app.include_router(memory_router)

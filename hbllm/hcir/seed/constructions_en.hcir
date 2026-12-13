@@ -102,8 +102,7 @@
           (list " causes " "causes")
           (list " enable " "enables")
           (list " enables " "enables")))
-      ("clause_starters_extra"
-        (list "there"))
+      ("clause_starters_extra" (list "there"))
       ("comprehension_stopwords"
         (list "a"
           "an"
@@ -695,5 +694,140 @@
           ("default_action" "evaluate_prompt")
           ("description_template" "Query: {subject}"))
         (compiled-template
-          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10))))))
-
+          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10)))
+      (construction "en_converse_open_channel"
+        :id "cxn_en_converse_open"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "hello" "hi" "hey" "good morning" "good afternoon" "good evening")
+        (semantic-mapping
+          ("pragmatic_act" "open_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "Hello {speaker?}! How is your day going?"
+              "Hi {speaker?}, nice to talk with you. What is on your mind?"
+              "Hey there! Good to hear from you.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_check_in"
+        :id "cxn_en_converse_checkin"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "how are you"
+          "how are you doing"
+          "how is it going"
+          "whats up"
+          "what is up")
+        (semantic-mapping
+          ("pragmatic_act" "check_in")
+          ("priority" "high")
+          ("response_templates"
+            (list "Doing well and ready to chat! How are things on your side?"
+              "Everything is running smoothly. How are you feeling today?"
+              "Pretty good! Anything interesting you want to explore or talk about?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_introduce_self"
+        :id "cxn_en_converse_intro"
+        :language "en"
+        :intent-type "converse"
+        :template "my name is {speaker_name}"
+        (triggers "my name is")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_name"))
+          ("pragmatic_act" "introduce_self")
+          ("priority" "high")
+          ("response_templates"
+            (list "Nice to meet you, {speaker_name}! How is your day going?"
+              "Glad to meet you, {speaker_name}. What would you like to chat about?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_call_me"
+        :id "cxn_en_converse_callme"
+        :language "en"
+        :intent-type "converse"
+        :template "call me {speaker_name}"
+        (triggers "call me")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_name"))
+          ("pragmatic_act" "introduce_self")
+          ("priority" "high")
+          ("response_templates"
+            (list "Got it, I will call you {speaker_name}. Good to talk with you!"
+              "Nice to meet you, {speaker_name}.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_share_experience"
+        :id "cxn_en_converse_feeling"
+        :language "en"
+        :intent-type "converse"
+        :template "i am feeling {speaker_mood}"
+        (triggers "i am feeling")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_mood"))
+          ("pragmatic_act" "share_experience")
+          ("priority" "high")
+          ("response_templates"
+            (list "Thanks for sharing that you are feeling {speaker_mood}. Want to talk more about it?"
+              "I hear that you feel {speaker_mood}. What has been on your mind?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_gratitude"
+        :id "cxn_en_converse_gratitude"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "thanks" "thank you" "appreciate it")
+        (semantic-mapping
+          ("pragmatic_act" "gratitude")
+          ("priority" "high")
+          ("response_templates"
+            (list "You are very welcome!"
+              "Happy to help anytime, {speaker?}."
+              "Anytime! Let me know if there is anything else.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_acknowledge"
+        :id "cxn_en_converse_ack"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "okay" "ok" "got it" "sounds good" "nice" "cool")
+        (semantic-mapping
+          ("pragmatic_act" "acknowledge")
+          ("priority" "high")
+          ("response_templates"
+            (list "Sounds good! What should we look at next?"
+              "Got it — feel free to keep going whenever you are ready.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_close_channel"
+        :id "cxn_en_converse_close"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "bye" "goodbye" "see you" "see you later" "good night")
+        (semantic-mapping
+          ("pragmatic_act" "close_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "Goodbye {speaker?}! Talk soon."
+              "See you later! Take care."
+              "Bye for now!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_curiosity_probe"
+        :id "cxn_en_converse_curiosity"
+        :language "en"
+        :intent-type "converse"
+        :template "{utterance}"
+        (semantic-mapping
+          ("is_fallback" true)
+          ("pragmatic_act" "curiosity_probe")
+          ("response_templates"
+            (list "I am still learning about that — could you share a little more about what you mean by \"{utterance}\"?"
+              "That sounds new to me! Tell me a bit more about \"{utterance}\" so I can understand better.")))
+        (compiled-template
+          (return :value "{response}" :cost 1))))))

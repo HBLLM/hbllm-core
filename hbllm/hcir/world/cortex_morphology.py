@@ -20,6 +20,7 @@ Biologically modeled on mammalian visual cortex (V1-V4, LOC) intermediate shape 
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -310,8 +311,9 @@ class MorphologicalSaliencyEngine:
         """Export morphological saliency engine capability and lineage state as a declarative causal predicate."""
         val = "ACTIVE"
         rel = "loc_ventral_morphology"
-        if view is not None:
-            lin = len(getattr(view, "entity_lineage_graph", {}) or {})
+        if isinstance(view, Mapping):
+            raw_lin = view.get("entity_lineage_graph")
+            lin = len(raw_lin) if isinstance(raw_lin, (Mapping, list, tuple, set)) else 0
             rel = f"loc_ventral_morphology:lineages:{lin}"
         return CausalPredicate(
             variable="morphological_saliency_engine",

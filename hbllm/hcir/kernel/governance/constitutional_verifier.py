@@ -75,6 +75,7 @@ class ConstitutionalVerifier:
         self._forbidden_types = set(forbidden_node_types or [])
         self._require_provenance = require_provenance
         self.authority_registry = authority_registry
+        self._policy_version: int = 1
         self._evaluations: int = 0
         self._approvals: int = 0
         self._rejections: int = 0
@@ -98,8 +99,27 @@ class ConstitutionalVerifier:
         return self._approvals / self._evaluations
 
     @property
-    def forbidden_node_types(self) -> set[str]:
-        return self._forbidden_types
+    def policy_version(self) -> int:
+        return self._policy_version
+
+    @property
+    def forbidden_node_types(self) -> frozenset[str]:
+        return frozenset(self._forbidden_types)
+
+    def add_forbidden_node_type(self, node_type: str) -> None:
+        """Explicitly forbid a node type and bump policy version."""
+        clean = str(node_type).strip()
+        if not clean:
+            raise ValueError("node_type must be non-empty")
+        if clean not in self._forbidden_types:
+            self._forbidden_types.add(clean)
+            self._policy_version += 1
+
+    def remove_forbidden_node_type(self, node_type: str) -> None:
+        """Explicitly remove a forbidden node type and bump policy version."""
+        if node_type in self._forbidden_types:
+            self._forbidden_types.discard(node_type)
+            self._policy_version += 1
 
     def verify(
         self,
@@ -280,27 +300,105 @@ class ConstitutionalVerifier:
         transaction: HCIRTransaction,
         workspace: HCIRWorkspaceState,
     ) -> bool:
-        """PERSISTENT: removing a SkillNode requires metadata['supersedes']."""
+        """PERSISTENT: removing a SkillNode requires a valid replacement SkillNode."""
         if getattr(workspace, "tier", None) != WorkspaceTier.PERSISTENT:
             return True
         from hbllm.hcir.graph import SkillNode
+        from hbllm.hcir.nodes import HCIRNodeType, NodeLifecycle
 
         supersedes = (
             transaction.metadata.get("supersedes")
             if isinstance(transaction.metadata, dict)
             else None
         )
+        # Build post-transaction effective node view so atomic replace+remove works.
+        effective_nodes: dict[str, dict[str, Any]] = {}
+        removed_ids: set[str] = set()
+        for tx_op in transaction.operations:
+            if tx_op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE) and tx_op.node_data:
+                nid = tx_op.node_id or tx_op.node_data.get("id")
+                if nid:
+                    effective_nodes[str(nid)] = dict(tx_op.node_data)
+                    removed_ids.discard(str(nid))
+            elif tx_op.op == TransactionOp.MODIFY_NODE and tx_op.node_id and tx_op.changes:
+                base = effective_nodes.get(tx_op.node_id)
+                if base is None:
+                    cur = workspace.get_node(tx_op.node_id)
+                    if cur is not None:
+                        base = cur.model_dump()
+                if base is not None:
+                    base = dict(base)
+                    base.update(tx_op.changes)
+                    effective_nodes[tx_op.node_id] = base
+            elif tx_op.op == TransactionOp.REMOVE_NODE and tx_op.node_id:
+                removed_ids.add(tx_op.node_id)
+                effective_nodes.pop(tx_op.node_id, None)
+
         for op in transaction.operations:
             if op.op == TransactionOp.REMOVE_NODE and op.node_id:
                 node = workspace.get_node(op.node_id)
-                if isinstance(node, SkillNode) and not supersedes:
+                if not isinstance(node, SkillNode):
+                    continue
+                repl_id: str | None = None
+                if isinstance(supersedes, str) and supersedes.strip():
+                    repl_id = supersedes.strip()
+                elif isinstance(supersedes, dict):
+                    raw_repl = supersedes.get(op.node_id)
+                    if isinstance(raw_repl, str) and raw_repl.strip():
+                        repl_id = raw_repl.strip()
+
+                rejection_reason: str | None = None
+                if not repl_id:
+                    rejection_reason = (
+                        f"Persistent skill {op.node_id} may only be removed "
+                        "via supersedes (replacement SkillNode id in metadata)"
+                    )
+                elif repl_id == op.node_id:
+                    rejection_reason = f"Persistent skill {op.node_id} cannot supersede itself"
+                elif repl_id in removed_ids:
+                    rejection_reason = f"Replacement skill '{repl_id}' for {op.node_id} was removed in the same transaction"
+                else:
+                    repl_data = effective_nodes.get(repl_id)
+                    if repl_data is None:
+                        existing_repl = workspace.get_node(repl_id)
+                        if existing_repl is not None:
+                            repl_data = existing_repl.model_dump()
+                    if repl_data is None:
+                        rejection_reason = (
+                            f"Replacement skill '{repl_id}' for {op.node_id} does not exist"
+                        )
+                    elif str(repl_data.get("node_type", "")) != HCIRNodeType.SKILL.value:
+                        rejection_reason = (
+                            f"Replacement node '{repl_id}' for {op.node_id} is not a SkillNode"
+                        )
+                    elif str(repl_data.get("lifecycle", NodeLifecycle.ACTIVE.value)) in (
+                        NodeLifecycle.ARCHIVED.value,
+                        "retired",
+                    ):
+                        rejection_reason = (
+                            f"Replacement skill '{repl_id}' for {op.node_id} is archived/retired"
+                        )
+                    else:
+                        old_tenant = node.scope.tenant_id
+                        repl_scope = repl_data.get("scope") or {}
+                        repl_tenant = (
+                            repl_scope.get("tenant_id")
+                            if isinstance(repl_scope, dict)
+                            else getattr(repl_scope, "tenant_id", None)
+                        )
+                        if old_tenant not in (None, "default", "system") and repl_tenant not in (
+                            None,
+                            "default",
+                            "system",
+                            old_tenant,
+                        ):
+                            rejection_reason = f"Replacement skill '{repl_id}' tenant '{repl_tenant}' does not match '{old_tenant}'"
+
+                if rejection_reason is not None:
                     transaction.annotations.append(
                         TransactionAnnotation(
                             author="ConstitutionalVerifier",
-                            assertion=(
-                                f"Persistent skill {op.node_id} may only be removed "
-                                "via supersedes (replacement node id in metadata)"
-                            ),
+                            assertion=rejection_reason,
                             severity="critical",
                         )
                     )

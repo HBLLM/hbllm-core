@@ -259,3 +259,227 @@ def test_cognitive_registry_uses_hbllm_database_url(monkeypatch: pytest.MonkeyPa
         assert isinstance(system.services.span_store, PostgresSpanStore)
     finally:
         registry.close_all()
+
+
+class _CatalogAwarePgCursor:
+    """Cursor wrapper that answers PostgreSQL catalog queries from SQLite metadata."""
+
+    def __init__(self, inner: sqlite3.Cursor, conn_wrapper: _CatalogAwarePgConn) -> None:
+        self._inner = inner
+        self._wrapper = conn_wrapper
+        self._override_rows: list[tuple[Any, ...]] | None = None
+        self._override_idx = 0
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        self._wrapper.executed_sql.append(" ".join(sql.split()))
+        self._wrapper.in_pg_transaction = True
+        sql_lower = sql.lower()
+        if "information_schema.tables" in sql_lower:
+            rows = self._inner.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            self._override_rows = [(r[0],) for r in rows]
+            self._override_idx = 0
+            return self
+        if "information_schema.columns" in sql_lower and params:
+            table_name = str(params[-1])
+            if not table_name.isidentifier():
+                raise ValueError(f"unsafe table name: {table_name!r}")
+            rows = self._inner.execute(f"PRAGMA table_info({table_name})").fetchall()
+            self._override_rows = [(r[1],) for r in rows]
+            self._override_idx = 0
+            return self
+        if "pg_indexes" in sql_lower and params:
+            table_name = str(params[-1])
+            rows = self._inner.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name = ?",
+                (table_name,),
+            ).fetchall()
+            self._override_rows = [(r[0],) for r in rows]
+            self._override_idx = 0
+            return self
+        self._override_rows = None
+        return self._inner.execute(_translate_pg_sql(sql), params)
+
+    def executemany(self, sql: str, seq_of_params: Iterable[tuple[Any, ...]]) -> Any:
+        self._wrapper.executed_sql.append(" ".join(sql.split()))
+        self._wrapper.in_pg_transaction = True
+        self._override_rows = None
+        return self._inner.executemany(_translate_pg_sql(sql), seq_of_params)
+
+    def fetchone(self) -> Any:
+        if self._override_rows is not None:
+            if self._override_idx >= len(self._override_rows):
+                return None
+            row = self._override_rows[self._override_idx]
+            self._override_idx += 1
+            return row
+        return self._inner.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        if self._override_rows is not None:
+            rest = self._override_rows[self._override_idx :]
+            self._override_idx = len(self._override_rows)
+            return rest
+        return self._inner.fetchall()
+
+    @property
+    def rowcount(self) -> int:
+        return self._inner.rowcount
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _CatalogAwarePgConn:
+    """SQLite-backed fake psycopg connection tracking open read transactions and DDL."""
+
+    def __init__(self, inner: sqlite3.Connection) -> None:
+        self._inner = inner
+        self.executed_sql: list[str] = []
+        self.in_pg_transaction = False
+        self.commit_count = 0
+        self.rollback_count = 0
+        self.closed = False
+
+    def cursor(self) -> _CatalogAwarePgCursor:
+        return _CatalogAwarePgCursor(self._inner.cursor(), self)
+
+    def commit(self) -> None:
+        self._inner.commit()
+        self.in_pg_transaction = False
+        self.commit_count += 1
+
+    def rollback(self) -> None:
+        self._inner.rollback()
+        self.in_pg_transaction = False
+        self.rollback_count += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_postgres_stores_commit_reads_and_skip_redundant_ddl_on_reopen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Owned reads commit (no IDLE IN TRANSACTION) and reopen avoids AccessExclusiveLock DDL."""
+    import hbllm.hcir.stores.evidence_audit_store as audit_mod
+    import hbllm.hcir.stores.postgres_event_store as event_mod
+    import hbllm.hcir.stores.postgres_span_store as span_mod
+    from hbllm.hcir.stores.claim_store import PostgresClaimStore
+    from hbllm.hcir.stores.evidence_audit_store import PostgresEvidenceAuditStore
+
+    db_file = tmp_path / "shared_pg_sim.sqlite"
+
+    def _open_conn(_dsn: str) -> _CatalogAwarePgConn:
+        inner = sqlite3.connect(str(db_file), check_same_thread=False)
+        return _CatalogAwarePgConn(inner)
+
+    conns: list[_CatalogAwarePgConn] = []
+
+    def _tracked_open(dsn: str) -> _CatalogAwarePgConn:
+        c = _open_conn(dsn)
+        conns.append(c)
+        return c
+
+    monkeypatch.setattr(event_mod, "_open_pg_connection", _tracked_open)
+    monkeypatch.setattr(span_mod, "_open_pg_connection", _tracked_open)
+    monkeypatch.setattr(audit_mod, "_open_pg_connection", _tracked_open)
+
+    dsn = "postgresql://hbllm:secret@localhost:5432/hbllm"
+
+    # 1. EventStore: init + reads leave no open read transaction
+    ev = PostgresEventStore(dsn=dsn, tenant_id="t-reopen")
+    ev.append(
+        GraphEvent(
+            sequence=1,
+            event_type=EventType.NODE_ADDED,
+            timestamp=10.0,
+            author="test",
+            data={"node_id": "n1", "tenant_id": "t-reopen"},
+        )
+    )
+    ev_conn = conns[-1]
+    assert ev_conn.in_pg_transaction is False
+    assert len(ev.get_events()) == 1
+    assert ev_conn.in_pg_transaction is False
+    assert ev.verify_chain_integrity() is True
+    assert ev_conn.in_pg_transaction is False
+
+    # 2. SpanStore: init + ingest + reads leave no open read transaction
+    sp1 = PostgresSpanStore(dsn=dsn)
+    sp1_conn = conns[-1]
+    doc = ingest_text(sp1, "alpha beta gamma", tenant_id="t-reopen", doc_id="doc-reopen")
+    assert sp1_conn.in_pg_transaction is False
+    spans = sp1.list_document_spans(tenant_id="t-reopen", doc_id=doc.doc_id)
+    assert len(spans) >= 1
+    assert sp1_conn.in_pg_transaction is False
+    assert sp1.get_document_manifest(tenant_id="t-reopen", doc_id=doc.doc_id) is not None
+    assert sp1_conn.in_pg_transaction is False
+    assert sp1.get_span(tenant_id="t-reopen", span_id=spans[0].span_id) is not None
+    assert sp1_conn.in_pg_transaction is False
+    assert sp1.read_span_bytes(tenant_id="t-reopen", span_id=spans[0].span_id)
+    assert sp1_conn.in_pg_transaction is False
+    assert sp1.read_spans_bytes_batch(tenant_id="t-reopen", span_ids=[spans[0].span_id])
+    assert sp1_conn.in_pg_transaction is False
+    assert len(sp1.list_documents(tenant_id="t-reopen")) == 1
+    assert sp1_conn.in_pg_transaction is False
+
+    # Reopening SpanStore with catalog populated must emit ZERO CREATE/ALTER/INDEX/UPDATE DDL
+    sp2 = PostgresSpanStore(dsn=dsn)
+    sp2_conn = conns[-1]
+    assert sp2_conn.in_pg_transaction is False
+    ddl_or_update = [
+        sql
+        for sql in sp2_conn.executed_sql
+        if any(
+            kw in sql.upper() for kw in ("CREATE TABLE", "ALTER TABLE", "CREATE INDEX", "UPDATE ")
+        )
+    ]
+    assert ddl_or_update == []
+    sp2.close()
+    sp1.close()
+
+    # 3. ClaimStore: init + reads commit, and reopen emits ZERO DDL
+    cs1 = PostgresClaimStore(dsn=dsn)
+    cs1_conn = conns[-1]
+    assert cs1_conn.in_pg_transaction is False
+    assert cs1.list_claims_for_docs(tenant_id="t-reopen", doc_ids=[doc.doc_id]) == []
+    assert cs1_conn.in_pg_transaction is False
+    assert cs1.get_indexed_doc_hashes(tenant_id="t-reopen", doc_ids=[doc.doc_id]) == {}
+    assert cs1_conn.in_pg_transaction is False
+
+    cs2 = PostgresClaimStore(dsn=dsn)
+    cs2_conn = conns[-1]
+    assert cs2_conn.in_pg_transaction is False
+    assert [
+        sql
+        for sql in cs2_conn.executed_sql
+        if any(kw in sql.upper() for kw in ("CREATE TABLE", "ALTER TABLE", "CREATE INDEX"))
+    ] == []
+    cs2.close()
+    cs1.close()
+
+    # 4. EvidenceAuditStore: init + reads commit, and reopen emits ZERO DDL
+    es1 = PostgresEvidenceAuditStore(dsn=dsn)
+    es1_conn = conns[-1]
+    assert es1_conn.in_pg_transaction is False
+    assert es1.list_collections(tenant_id="t-reopen") == []
+    assert es1_conn.in_pg_transaction is False
+    assert es1.get_execution(tenant_id="t-reopen", execution_id="missing") is None
+    assert es1_conn.in_pg_transaction is False
+    assert es1.get_conflict(tenant_id="t-reopen", conflict_id="missing") is None
+    assert es1_conn.in_pg_transaction is False
+
+    es2 = PostgresEvidenceAuditStore(dsn=dsn)
+    es2_conn = conns[-1]
+    assert es2_conn.in_pg_transaction is False
+    assert [
+        sql
+        for sql in es2_conn.executed_sql
+        if any(kw in sql.upper() for kw in ("CREATE TABLE", "ALTER TABLE", "CREATE INDEX"))
+    ] == []
+    es2.close()
+    es1.close()
+    ev.close()

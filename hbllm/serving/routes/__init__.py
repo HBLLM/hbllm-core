@@ -11,6 +11,8 @@ Modules:
   - completions:     /v1/chat/completions (OpenAI compat, remains in api.py)
 """
 
+from hbllm.serving.routes.evidence import router as evidence_router
+from hbllm.serving.routes.evidence_ui import router as evidence_ui_router
 from hbllm.serving.routes.health import router as health_router
 from hbllm.serving.routes.interventions import router as interventions_router
 from hbllm.serving.routes.memory import router as memory_router
@@ -18,6 +20,8 @@ from hbllm.serving.routes.notifications import router as notification_router
 from hbllm.serving.routes.personalization import router as personalization_router
 
 __all__ = [
+    "evidence_router",
+    "evidence_ui_router",
     "health_router",
     "interventions_router",
     "memory_router",

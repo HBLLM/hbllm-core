@@ -21,7 +21,12 @@ import httpx
 
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 from hbllm.training.out_of_core_training import OutOfCoreTrainingCorpus
+from plugins.hbllm_hf_trainer.dialogue_inducer import (
+    DialogueConstructionInducer,
+    DialogueInductionStats,
+)
 from plugins.hbllm_hf_trainer.presets import (
+    CONVERSATIONAL_CURRICULUM_PRESETS,
     DEFAULT_CURRICULUM_PRESETS,
     HF_DATASET_PRESETS,
     adapt_hf_row,
@@ -463,11 +468,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--curriculum",
-        choices=("best", "full"),
+        choices=("best", "full", "conversational"),
         default=None,
         help=(
             "Run a multi-dataset curriculum (best = 7-dataset slice; "
-            "full = parallel resumable training across all textbooks, QA, math, wiki, and FineWeb-Edu)"
+            "full = parallel resumable training across all textbooks, QA, math, wiki, and FineWeb-Edu; "
+            "conversational = offline bottom-up conversational construction induction)"
         ),
     )
     parser.add_argument(
@@ -540,6 +546,37 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_conversational_induction(
+    config: HFDatasetConfig,
+    *,
+    system: Any | None = None,
+    row_iter: Iterable[dict[str, Any]] | None = None,
+    min_support: int = 2,
+    language: str = "en",
+) -> DialogueInductionStats:
+    """Run offline bottom-up conversational construction induction on a dialogue dataset."""
+    trainer = HFHCIRTrainer()
+    owns_system = system is None
+    active_sys = trainer._boot_system(config) if owns_system else system
+    try:
+        rows = trainer.iter_raw_rows(config, record_source=row_iter)
+        inducer = DialogueConstructionInducer(
+            graph=active_sys.workspace.graph,
+            workspace=active_sys.workspace,
+            tiered_workspace=getattr(active_sys, "tiered_workspace", None),
+        )
+        return inducer.induce_from_rows(
+            rows,
+            adapter=config.record_adapter or "dialogue_turns",
+            language=language,
+            tenant_id=config.tenant_id,
+            min_support=min_support,
+        )
+    finally:
+        if owns_system and hasattr(active_sys, "close"):
+            active_sys.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for ``python -m plugins.hbllm_hf_trainer``."""
     args = _build_parser().parse_args(argv)
@@ -610,6 +647,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"HF curriculum complete: datasets={len(report.per_dataset)} docs={report.total_docs_ingested} "
             f"spans={report.total_spans_indexed} props={report.total_propositions_committed} "
             f"nodes={report.total_concepts_created} elapsed_ms={report.elapsed_ms}"
+        )
+        return 0
+    if args.curriculum == "conversational":
+        total_pairs = 0
+        total_induced = 0
+        for preset_name in CONVERSATIONAL_CURRICULUM_PRESETS:
+            cfg = config_from_preset(
+                preset_name,
+                max_docs=args.max_docs,
+                world_id=args.world_id,
+                tenant_id=args.tenant_id,
+                memory_dir=args.memory_dir,
+                postgres_dsn=args.postgres_dsn,
+                streaming_backend=args.streaming_backend,
+            )
+            st = run_conversational_induction(cfg)
+            total_pairs += st.turn_pairs_extracted
+            total_induced += st.constructions_induced
+            print(
+                f"  [hf-conv] {preset_name:24s} dialogues={st.dialogues_scanned} "
+                f"pairs={st.turn_pairs_extracted} induced={st.constructions_induced}",
+                flush=True,
+            )
+        print(
+            f"HF conversational induction complete: pairs={total_pairs} induced={total_induced}",
+            flush=True,
         )
         return 0
     if args.preset:

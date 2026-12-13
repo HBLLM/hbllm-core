@@ -198,7 +198,12 @@ class LocalGame:
             self.grid[br][bc] = BLOCK if bcell != TARGET else TARGET | 0x10
         else:
             pass
-        self.grid[r][c] = EMPTY
+        target_cells = {
+            tuple(rc)
+            for rc in (self._levels[self._level_idx].get("target") or [])
+            if isinstance(rc, (tuple, list)) and len(rc) == 2
+        }
+        self.grid[r][c] = TARGET if (r, c) in target_cells else EMPTY
         self.grid[nr][nc] = AVATAR
         self.avatar = (nr, nc)
         if cell == KEY:

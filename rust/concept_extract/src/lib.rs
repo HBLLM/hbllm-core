@@ -150,6 +150,7 @@ fn extract_query_rules(queries: Vec<String>) -> Vec<String> {
     extract_rules(&queries)
 }
 
+pub mod constructions;
 pub mod propositions;
 
 type PropTuple = (
@@ -234,6 +235,34 @@ fn extract_propositions_batch(
     })
 }
 
+type TemplateMatchTuple = (String, f64, bool, Vec<(String, String)>);
+
+/// Match an utterance against word-blind construction templates without holding the GIL.
+#[pyfunction]
+#[pyo3(signature = (utterance, templates, min_score=0.55))]
+fn match_construction_templates(
+    py: Python<'_>,
+    utterance: &str,
+    templates: Vec<(String, String, Vec<String>, f64)>,
+    min_score: f64,
+) -> Vec<TemplateMatchTuple> {
+    let utt = utterance.to_string();
+    py.allow_threads(move || {
+        constructions::match_construction_templates(&utt, &templates, min_score)
+    })
+}
+
+/// Induce literal and `{slot}` construction pairs from raw `(input, reply)` turns without the GIL.
+#[pyfunction]
+#[pyo3(signature = (pairs, min_support=2))]
+fn anti_unify_surface_pairs(
+    py: Python<'_>,
+    pairs: Vec<(String, String)>,
+    min_support: usize,
+) -> Vec<(String, Vec<String>, usize)> {
+    py.allow_threads(move || constructions::anti_unify_surface_pairs(&pairs, min_support))
+}
+
 #[pymodule]
 fn hbllm_concept_extract(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(batch_keyword_count, m)?)?;
@@ -242,6 +271,8 @@ fn hbllm_concept_extract(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_text_keywords, m)?)?;
     m.add_function(wrap_pyfunction!(extract_propositions_text, m)?)?;
     m.add_function(wrap_pyfunction!(extract_propositions_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(match_construction_templates, m)?)?;
+    m.add_function(wrap_pyfunction!(anti_unify_surface_pairs, m)?)?;
     Ok(())
 }
 

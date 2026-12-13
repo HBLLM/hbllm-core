@@ -4,7 +4,7 @@
 > This file is the authoritative reference for working on the HBLLM codebase. Read and uphold all architectural invariants, neuro-symbolic design rules, directory conventions, and engineering standards defined herein.
 
 > [!NOTE]
-> **Active Architectural Baseline (ADRs 005–009, `M0`–`M6`, `F0`–`F3`, `P0`–`P4`, `G0`–`G3`):** *"Code = CPU/ALU & Constitutional Kernel; Graph = Symbolic Mind."* Layer-0 executes `math.fuzzy.*` / Rust (`10` crates) / SNN ALUs without `FuzzyNode`/`scikit-fuzzy` ([Fuzzy Plan](docs/architecture/fuzzy-cognition-migration-plan.md)).
+> **Active Architectural Baseline (ADRs 005–011, `M0`–`M6`, `F0`–`F3`, `P0`–`P4`, `G0`–`G3`, CRASP Phase 1):** *"Code = CPU/ALU & Constitutional Kernel; Graph = Symbolic Mind."* New subsystems/memory/reasoning architectures are **frozen** under [CRASP (ADR 011)](docs/adr/0011-capability-refinement-and-architectural-stability-policy.md); refine existing capabilities sequentially (**Planning → Vision → Audio → Sensory → Integrated**). Layer-0 executes `math.fuzzy.*` / Rust (`10` crates) / SNN ALUs without `FuzzyNode`/`scikit-fuzzy` ([Fuzzy Plan](docs/architecture/fuzzy-cognition-migration-plan.md)).
 > - **Sealed Phase 3 Baseline (`eval-phase3-final`, `072b4cb1`, `n=120`, `reports/heldout/LEDGER.md`):** `zero_shot=0.9417` (`113/120`, `2` deaths), `cross_seed=0.9035` (`28,330` skills), `replay=0.8979` (`6/6` `5/5`, `0` LLM tokens).
 > - **Latest Verification (`e22ab96f`, `2026-12-05`, `reports/dev/LEDGER.md` & `reports/profile/profile_e22ab96f.json`, `0` exploration deaths):** `dev=0.9375` (`75/80`, XS `1.0000`, `100%` `snn` parity), `widened_dev=0.8917` (`107/120`, XS `0.9912`), `independent=0.9250` (`37/40`, XS `0.9722`), `novelty=0.8500` (`68/80`, XS `0.9167`); language held-out `24/24` + `8/8`; `10/10` Rust crates (`Decisional p95=0.333 ms`, `32×32` `CPU p95=3.95 ms`).
 
@@ -232,7 +232,7 @@ cargo test --workspace && cargo clippy --all-targets -- -D warnings
 ```
 
 - **Pure-Rust First & Crate Split:** Keep pure-Rust core logic in GIL-free `rlib` modules and PyO3 glue in thin `cdylib` shims so crates also compile cleanly into standalone binaries and C/UniFFI mobile targets (Flutter/Android/iOS).
-- **Parity & Fork/Diff:** `NativeGraphAdapter` must match pure-Python semantics during transition (`SubstrateDivergenceError` on divergence); `CognitiveGraph.native_health()` reports substrate status and `graph.fork()` is copy-on-write with `O(dirty)` `workspace.diff_branch()`. See `docs/architecture/graph_substrate.md`.
+- **Parity & Fork/Diff:** `NativeGraphAdapter` must match pure-Python semantics during transition (`SubstrateDivergenceError` on divergence); `CognitiveGraph.native_health()` reports substrate status and `graph.fork()` is copy-on-write with `O(dirty)` `workspace.diff_branch()`. See `docs/architecture/graph-substrate.md`.
 
 ---
 

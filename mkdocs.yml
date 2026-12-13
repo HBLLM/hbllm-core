@@ -132,8 +132,18 @@ nav:
       - ADR 008 (Large-Scale Out-of-Core I/O): adr/0008-large-scale-out-of-core-io-and-verified-cognition.md
       - ADR 009 (Epistemic Usage, Normative Laws & Principal Authority): adr/0009-epistemic-usage-normative-governance-and-principal-authority.md
       - ADR 010 (Human-in-the-Loop Interventions & Closed-Loop Feedback): adr/0010-human-in-the-loop-interventions-and-closed-loop-feedback.md
+      - ADR 011 (Capability Refinement & Architectural Stability Policy — CRASP): adr/0011-capability-refinement-and-architectural-stability-policy.md
+      - ADR 012 (Verified State & Execution Evidence — Proposed): adr/0012-verified-state-and-execution-evidence.md
+      - ADR 013 (Verified Executable Knowledge Lifecycle — Proposed): adr/0013-verified-executable-knowledge-lifecycle.md
+      - ADR 014 (Unified Belief, Evidence & Causal Semantics — Proposed): adr/0014-unified-belief-evidence-and-causal-semantics.md
+      - ADR 015 (Resource-Bounded Reflective Cognition — Proposed): adr/0015-resource-bounded-reflective-cognition.md
+      - ADR 016 (Open-World Semantic & Multimodal Generalization — Proposed): adr/0016-open-world-semantic-and-multimodal-generalization.md
+      - ADR 017 (Concurrent & Federated Trust Boundaries — Proposed): adr/0017-concurrent-and-federated-trust-boundaries.md
+      - ADR 018 (Autonomous Micro-Action Discovery & Developmental Skill Hierarchy — Proposed): adr/0018-autonomous-micro-action-discovery-and-developmental-skill-hierarchy.md
+      - Capability Excellence Roadmap (CRASP): architecture/capability-excellence-roadmap.md
       - HCIR Cognitive OS Kernel: architecture/hcir-kernel-os.md
       - Large-Scale Out-of-Core I/O: architecture/large-scale-io.md
+      - HBLLM Evidence Foundation: architecture/hbllm-evidence-foundation.md
       - Canonical .hcir Format Spec: architecture/hcir-canonical-format.md
       - Homoiconic VM Migration Plan: architecture/homoiconic-vm-migration-plan.md
       - Fuzzy Cognition Migration Plan: architecture/fuzzy-cognition-migration-plan.md
@@ -146,7 +156,7 @@ nav:
       - Cognitive Execution Runtime: architecture/cognitive-execution-runtime.md
       - SNN Cognitive Engine: architecture/snn-cognitive-engine.md
       - Memory Systems: architecture/memory-systems.md
-      - Graph Substrate (Rust): architecture/graph_substrate.md
+      - Graph Substrate (Rust): architecture/graph-substrate.md
       - Sandboxing & Isolation: architecture/sandboxing.md
       - Innate Priors: architecture/priors.md
       - Packaging & Boundaries: architecture/packaging-and-boundaries.md
@@ -169,6 +179,7 @@ nav:
       - Packages & Skills (.hbpkg): guides/hbpkg-and-skills.md
       - Persistence & Backups: guides/persistence-backup.md
       - Robotics & IoT: guides/robotics-iot.md
+      - Flutter Mobile App: guides/flutter-app.md
       - Security Architecture: security.md
   - API Reference:
       - HCIR Cognitive Kernel: api/hcir.md

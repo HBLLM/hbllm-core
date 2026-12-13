@@ -942,6 +942,8 @@ class HCIRInterpreter:
         """
         start_time, total_tokens, step_counter = time.monotonic(), 0, 0
         results, annotations, executed_capabilities = [], [], []
+        attempted_capabilities: list[str] = []
+        failed_capabilities: list[str] = []
         own_committed_tx_ids: list[str] = []
         own_rejected_txs: list[dict[str, Any]] = []
         stack = CallStack(max_depth=self._max_call_depth, max_fuel=self._max_fuel)
@@ -1191,7 +1193,12 @@ class HCIRInterpreter:
                                     [{"type": "stream_aborted", "results": results}],
                                 )
                     if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
-                        executed_capabilities.append(str(eff_ins.params["capability"]))
+                        cap_name = str(eff_ins.params["capability"])
+                        attempted_capabilities.append(cap_name)
+                        if "error" in result:
+                            failed_capabilities.append(cap_name)
+                        else:
+                            executed_capabilities.append(cap_name)
                     if "error" not in result and "bind" in eff_ins.params:
                         bind_val = (
                             result.get("matches")
@@ -1271,6 +1278,8 @@ class HCIRInterpreter:
                     "return_value": return_value,
                     "registers": root_frame.registers.snapshot(),
                     "capabilities_used": executed_capabilities,
+                    "capabilities_attempted": attempted_capabilities,
+                    "capabilities_failed": failed_capabilities,
                     "committed_tx_ids": list(own_committed_tx_ids),
                     "rejected_txs": list(own_rejected_txs),
                 }
@@ -1291,11 +1300,9 @@ class HCIRInterpreter:
         evt0 = res.events[0] if res.events else {}
         tx_committed_ids = list(evt0.get("committed_tx_ids", []))
         rejected_txs = list(evt0.get("rejected_txs", []))
-        caps = list(evt0.get("capabilities_used", [])) or [
-            str(ins.params["capability"])
-            for ins in stream.instructions
-            if ins.opcode == Opcode.EXECUTE and "capability" in ins.params
-        ]
+        caps = list(evt0.get("capabilities_used", []))
+        caps_attempted = list(evt0.get("capabilities_attempted", []))
+        caps_failed = list(evt0.get("capabilities_failed", []))
         receipt = ExecutionReceipt(
             process_id=process_id,
             thread_id=thread_id,
@@ -1306,6 +1313,8 @@ class HCIRInterpreter:
             transactions_committed=tx_committed_ids,
             transactions_rejected=rejected_txs,
             capabilities_used=caps,
+            capabilities_attempted=caps_attempted,
+            capabilities_failed=caps_failed,
             metrics=res.metrics,
             outputs={
                 "results": evt0.get("results", []),

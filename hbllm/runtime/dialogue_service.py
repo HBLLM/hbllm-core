@@ -537,8 +537,10 @@ class DialogueService:
                 ontology_store=ont_store,
             )
             if self.tiered_workspace is not None:
-                lang_rt._gateway._tiered_workspace = self.tiered_workspace
+                lang_rt._sync_tiered_workspace(self.tiered_workspace)
             self.services.language_runtime = lang_rt
+        elif self.tiered_workspace is not None and hasattr(lang_rt, "_sync_tiered_workspace"):
+            lang_rt._sync_tiered_workspace(self.tiered_workspace)
 
         active_parser = (
             lang_rt._parsers[language] if language in lang_rt._parsers else lang_rt._parsers["en"]
@@ -611,7 +613,45 @@ class DialogueService:
                         is_success=True,
                     )
             if turn.is_success:
-                turn = self.execute_language_turn(turn, lang_rt, speaker, principal=principal)
+                if turn.semantic_frame.frame_type != FrameType.SOCIAL:
+                    turn = self.execute_language_turn(turn, lang_rt, speaker, principal=principal)
+                else:
+                    pers_svc = getattr(self.services, "personalization_service", None)
+                    if pers_svc is not None and principal is not None and bool(turn.response_text):
+                        eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+                        profile = pers_svc.resolve_profile(
+                            tenant_id=eff_tenant, principal=principal
+                        )
+                        turn.response_text = pers_svc.apply_response_style(
+                            turn.response_text, profile
+                        )
+            elif turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE:
+                pragmatic_eng = getattr(lang_rt, "_pragmatic_dialogue", None)
+                if pragmatic_eng is not None:
+                    eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+                    curiosity = pragmatic_eng.handle_turn(
+                        text,
+                        language=language,
+                        speaker_id=speaker,
+                        tenant_id=eff_tenant,
+                        allow_fallback=True,
+                    )
+                    if curiosity is not None:
+                        turn = lang_rt._build_social_turn_result(
+                            raw_input=text, language=language, pragmatic=curiosity
+                        )
+                        pers_svc = getattr(self.services, "personalization_service", None)
+                        if (
+                            pers_svc is not None
+                            and principal is not None
+                            and bool(turn.response_text)
+                        ):
+                            profile = pers_svc.resolve_profile(
+                                tenant_id=eff_tenant, principal=principal
+                            )
+                            turn.response_text = pers_svc.apply_response_style(
+                                turn.response_text, profile
+                            )
         else:
             lang_rt._ref_resolver.next_turn()
             sub_turns: list[LanguageTurnResult] = []
@@ -791,3 +831,82 @@ class DialogueService:
         if self.bridge is not None:
             return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
         return turn
+
+    def _ensure_language_runtime(self) -> Any:
+        from hbllm.hcir.language.runtime import MultilingualLanguageRuntime
+
+        lang_rt = self.services.language_runtime or self.services.extensions.get("language_runtime")
+        if lang_rt is None:
+            ont_store = self.services.ontology_store or self.services.extensions.get(
+                "ontology_store"
+            )
+            if ont_store is None and self.config.memory_dir is None:
+                from hbllm.hcir.language.ontology_store import LexicalOntologyStore
+
+                ont_store = LexicalOntologyStore(":memory:")
+                self.services.ontology_store = ont_store
+            lang_rt = MultilingualLanguageRuntime(
+                self.workspace.graph,
+                workspace=self.workspace,
+                ontology_store=ont_store,
+            )
+            self.services.language_runtime = lang_rt
+        if self.tiered_workspace is not None and hasattr(lang_rt, "_sync_tiered_workspace"):
+            lang_rt._sync_tiered_workspace(self.tiered_workspace)
+        return lang_rt
+
+    def observe_conversation_pair(
+        self,
+        input_text: str,
+        response_text: str,
+        *,
+        language: str = "en",
+        pragmatic_act: str = "learned_exchange",
+        trigger_tokens: Any | None = None,
+        syntactic_template: str | None = None,
+        response_templates: Any | None = None,
+        persist_slots: tuple[str, ...] = (),
+    ) -> Any:
+        """Teach a conversational pair bottom-up (ConstructionNode + executable SkillNode)."""
+        lang_rt = self._ensure_language_runtime()
+        eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+        return lang_rt.observe_conversation_pair(
+            input_text,
+            response_text,
+            language=language,
+            pragmatic_act=pragmatic_act,
+            tenant_id=eff_tenant,
+            trigger_tokens=trigger_tokens,
+            syntactic_template=syntactic_template,
+            response_templates=response_templates,
+            persist_slots=persist_slots,
+        )
+
+    def observe_conversation_examples(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        language: str = "en",
+        pragmatic_act: str = "induced_exchange",
+        min_support: int = 2,
+    ) -> Any:
+        """Induce generalized conversational ConstructionNodes from raw turn pairs."""
+        lang_rt = self._ensure_language_runtime()
+        eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+        return lang_rt.observe_conversation_examples(
+            pairs,
+            language=language,
+            pragmatic_act=pragmatic_act,
+            tenant_id=eff_tenant,
+            min_support=min_support,
+        )
+
+    def record_conversation_feedback(self, construction_id: str, *, positive: bool) -> bool:
+        """Record positive or negative feedback on a learned/seeded conversational node."""
+        lang_rt = self._ensure_language_runtime()
+        eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+        return bool(
+            lang_rt.record_conversation_feedback(
+                construction_id, positive=positive, tenant_id=eff_tenant
+            )
+        )

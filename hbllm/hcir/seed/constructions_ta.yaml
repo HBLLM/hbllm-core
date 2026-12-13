@@ -148,3 +148,110 @@ constructions:
           text_contains: "{subject?}"
           node_type: "{slot.node_type?}"
 
+  - id: cxn_ta_converse_open
+    construction_name: ta_converse_open_channel
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["வணக்கம்", "ஹலோ", "காலை வணக்கம்", "மாலை வணக்கம்"]
+    semantic_mapping:
+      pragmatic_act: open_channel
+      priority: high
+      response_templates:
+        - "வணக்கம் {speaker?}! எப்படி இருக்கிறீர்கள்?"
+        - "வணக்கம்! இன்று உங்களுடன் பேசுவதில் மகிழ்ச்சி."
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_checkin
+    construction_name: ta_converse_check_in
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["எப்படி இருக்கிறீர்கள்", "எப்படி இருக்கீங்க"]
+    semantic_mapping:
+      pragmatic_act: check_in
+      priority: high
+      response_templates:
+        - "நான் நலமாக இருக்கிறேன்! நீங்கள் எப்படி இருக்கிறீர்கள்?"
+        - "எல்லாம் நன்றாக உள்ளது. இன்று எதைப் பற்றி பேசலாம்?"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_intro
+    construction_name: ta_converse_introduce_self
+    language: ta
+    intent_type: converse
+    syntactic_template: "என் பெயர் {speaker_name}"
+    trigger_tokens: ["என் பெயர்"]
+    semantic_mapping:
+      pragmatic_act: introduce_self
+      priority: high
+      persist_slots: ["speaker_name"]
+      response_templates:
+        - "உங்களைச் சந்தித்ததில் மகிழ்ச்சி, {speaker_name}!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_gratitude
+    construction_name: ta_converse_gratitude
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["நன்றி", "மிக்க நன்றி"]
+    semantic_mapping:
+      pragmatic_act: gratitude
+      priority: high
+      response_templates:
+        - "மகிழ்ச்சி! எப்போது வேண்டுமானாலும் கேளுங்கள்."
+        - "நல்வரவு!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_close
+    construction_name: ta_converse_close_channel
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["போய் வருகிறேன்", "பிறகு சந்திப்போம்", "இனிய இரவு"]
+    semantic_mapping:
+      pragmatic_act: close_channel
+      priority: high
+      response_templates:
+        - "போய் வாருங்கள்! பிறகு சந்திப்போம்."
+        - "நலமுடன் இருங்கள்!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_curiosity
+    construction_name: ta_converse_curiosity_probe
+    language: ta
+    intent_type: converse
+    syntactic_template: "{utterance}"
+    trigger_tokens: []
+    semantic_mapping:
+      pragmatic_act: curiosity_probe
+      is_fallback: true
+      response_templates:
+        - '"{utterance}" பற்றி இன்னும் கொஞ்சம் விளக்க முடியுமா?'
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+

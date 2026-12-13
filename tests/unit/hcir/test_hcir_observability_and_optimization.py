@@ -46,7 +46,7 @@ class TestExecutionReceipt:
         )
         assert receipt.execution_id.startswith("rcpt_")
         checksum = receipt.compute_certificate_hash()
-        assert len(checksum) == 16
+        assert len(checksum) == 64
 
     def test_receipt_store(self):
         store = ReceiptStore()
@@ -54,7 +54,9 @@ class TestExecutionReceipt:
         store.store(receipt)
 
         assert store.count == 1
-        assert store.get(receipt.execution_id) is receipt
+        fetched = store.get(receipt.execution_id)
+        assert fetched == receipt
+        assert fetched is not receipt
         assert len(store.list_by_author("author_1")) == 1
         assert len(store.list_by_process("proc_123")) == 1
 

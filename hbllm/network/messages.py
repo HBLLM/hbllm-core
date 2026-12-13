@@ -7,6 +7,7 @@ This ensures consistency whether the bus is in-process or distributed.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
@@ -142,14 +143,7 @@ class Message(BaseModel):
         Deterministic string for signing/verification.
         Combines ID, Type, Source, and sorted Payload JSON.
         """
-        try:
-            import orjson
-
-            payload_str = orjson.dumps(self.payload, option=orjson.OPT_SORT_KEYS).decode("utf-8")
-        except ImportError:
-            import json
-
-            payload_str = json.dumps(self.payload, sort_keys=True)
+        payload_str = json.dumps(self.payload, sort_keys=True, separators=(",", ":"))
 
         data = f"{self.id}|{self.type}|{self.source_node_id}|{payload_str}"
         return data.encode("utf-8")

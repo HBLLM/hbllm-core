@@ -356,13 +356,15 @@ mod tests {
         };
 
         // Pass 1: Cold cache evaluation of branch_a
-        let (results_1, stats_1) = runtime.evaluate_rollouts(&[branch_a.clone()], "SEED_1");
+        let (results_1, stats_1) =
+            runtime.evaluate_rollouts(std::slice::from_ref(&branch_a), "SEED_1");
         assert_eq!(results_1.len(), 1);
         assert_eq!(stats_1.cache_misses, 2); // Action 1 + Action 2A
         assert_eq!(stats_1.cache_hits, 0);
 
         // Pass 2: Branch B shares prefix Action 1 (MOVE) with branch_a
-        let (results_2, stats_2) = runtime.evaluate_rollouts(&[branch_b.clone()], "SEED_1");
+        let (results_2, stats_2) =
+            runtime.evaluate_rollouts(std::slice::from_ref(&branch_b), "SEED_1");
         assert_eq!(results_2.len(), 1);
         assert_eq!(stats_2.cache_hits, 1); // Action 1 (MOVE) hits cache!
         assert_eq!(stats_2.cache_misses, 1); // Action 2B (PROBE) is a miss

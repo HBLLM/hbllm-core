@@ -47,6 +47,7 @@ class SpikingReflexArc:
         self._habit_threshold = max(2, int(habit_threshold))
         self._max_entries = max(16, int(max_entries))
         self._nogo_neurons: dict[tuple[bytes, Any], tuple[float, LIFNeuron]] = {}
+        self._lifted_nogo: dict[tuple[frozenset[int], Any], float] = {}
         self._go_synapses: dict[tuple[bytes, str], _GoSynapse] = {}
         self._go_neurons: dict[tuple[bytes, str], LIFNeuron] = {}
         self._clock: float = time.monotonic()
@@ -62,6 +63,7 @@ class SpikingReflexArc:
         *,
         params: Mapping[str, Any] | None = None,
         goal_sig: str = "",
+        context_features: frozenset[int] | None = None,
         is_success: bool = False,
         is_failure: bool = False,
         is_surprising: bool = False,
@@ -69,6 +71,7 @@ class SpikingReflexArc:
         """Update Go/No-Go synaptic weights from an observed transition outcome."""
         nogo_key = (state_sig, action_id)
         go_key = (state_sig, goal_sig)
+        l_key = (context_features, action_id) if context_features else None
 
         if is_failure:
             if len(self._nogo_neurons) >= self._max_entries and nogo_key not in self._nogo_neurons:
@@ -84,9 +87,20 @@ class SpikingReflexArc:
                 ),
             )
             self._nogo_neurons[nogo_key] = (min(2.0, max(1.05, prev_w + 1.05)), neuron)
+            if l_key is not None:
+                if len(self._lifted_nogo) >= self._max_entries and l_key not in self._lifted_nogo:
+                    self._lifted_nogo.pop(next(iter(self._lifted_nogo)))
+                self._lifted_nogo[l_key] = min(2.0, self._lifted_nogo.get(l_key, 0.0) + 0.65)
             self._go_synapses.pop(go_key, None)
             self._go_neurons.pop(go_key, None)
             return
+
+        if l_key is not None and l_key in self._lifted_nogo and not is_surprising:
+            decayed = self._lifted_nogo[l_key] - 0.70
+            if decayed <= 0.0:
+                self._lifted_nogo.pop(l_key, None)
+            else:
+                self._lifted_nogo[l_key] = decayed
 
         if is_surprising:
             syn = self._go_synapses.get(go_key)
@@ -125,6 +139,7 @@ class SpikingReflexArc:
         available_actions: Sequence[Any],
         *,
         goal_sig: str = "",
+        context_features: frozenset[int] | None = None,
         neuromodulation: Any | None = None,
     ) -> ReflexDecision:
         """Step No-Go veto neurons and Go habit neurons for the current state."""
@@ -137,15 +152,28 @@ class SpikingReflexArc:
 
         for act in available_actions:
             entry = self._nogo_neurons.get((state_sig, act))
-            if entry is None:
-                continue
-            weight, neuron = entry
-            neuron.reset_state()
-            drive = weight * max(0.8, caution_factor)
-            spike = neuron.step(drive, ts)
-            potentials[f"nogo:{act}"] = round(spike.strength if spike.fired else neuron.v, 4)
-            if spike.fired:
-                vetoed.add(act)
+            if entry is not None:
+                weight, neuron = entry
+                neuron.reset_state()
+                drive = weight * max(0.8, caution_factor)
+                spike = neuron.step(drive, ts)
+                potentials[f"nogo:{act}"] = round(spike.strength if spike.fired else neuron.v, 4)
+                if spike.fired:
+                    vetoed.add(act)
+                    continue
+            if context_features and self._lifted_nogo:
+                lifted_w = max(
+                    (
+                        w
+                        for (ctx_f, a_id), w in self._lifted_nogo.items()
+                        if a_id == act and ctx_f and ctx_f.issubset(context_features)
+                    ),
+                    default=0.0,
+                )
+                lifted_drive = lifted_w * max(0.8, caution_factor)
+                if lifted_drive >= 0.85:
+                    potentials[f"lifted_nogo:{act}"] = round(min(2.0, lifted_drive), 4)
+                    vetoed.add(act)
 
         habit_action: Any | None = None
         habit_params: dict[str, Any] | None = None
@@ -187,6 +215,7 @@ class SpikingReflexArc:
         """Reset transient neuron potentials; optionally wipe learned Go/No-Go weights."""
         if not retain_knowledge:
             self._nogo_neurons.clear()
+            self._lifted_nogo.clear()
             self._go_synapses.clear()
             self._go_neurons.clear()
             return

@@ -349,6 +349,19 @@ class InMemoryGraphStore(IGraphStore):
         self._stored_edges.pop(edge_id, None)
 
 
+from hbllm.hcir.stores.claim_store import (
+    IClaimStore,
+    IndexedClaimRecord,
+    InMemoryClaimStore,
+    PostgresClaimStore,
+    SQLiteClaimStore,
+)
+from hbllm.hcir.stores.evidence_audit_store import (
+    IEvidenceAuditStore,
+    InMemoryEvidenceAuditStore,
+    PostgresEvidenceAuditStore,
+    SQLiteEvidenceAuditStore,
+)
 from hbllm.hcir.stores.hybrid_span_index import (
     DenseVectorIndex,
     HybridSpanIndex,
@@ -359,40 +372,55 @@ from hbllm.hcir.stores.json_graph_store import JsonFileGraphStore
 from hbllm.hcir.stores.postgres_event_store import PostgresEventStore
 from hbllm.hcir.stores.postgres_span_store import PostgresSpanStore
 from hbllm.hcir.stores.span_store import (
+    ApprovalStatus,
     DocumentManifest,
     InMemorySpanStore,
     ISpanStore,
+    RevisionImmutabilityError,
     SQLiteSpanStore,
     VerbatimSpan,
     has_native_span_ops,
     ingest_stream,
     ingest_text,
+    is_manifest_effective_at,
     parallel_filter_matching_indices,
     parallel_scan_terms_lines,
 )
 
 __all__ = [
+    "ApprovalStatus",
     "DenseVectorIndex",
     "DocumentManifest",
     "EventType",
     "GraphEvent",
     "HybridSpanIndex",
+    "IClaimStore",
+    "IEvidenceAuditStore",
     "IEventStore",
     "IGraphStore",
     "ISpanStore",
+    "InMemoryClaimStore",
+    "InMemoryEvidenceAuditStore",
     "InMemoryEventStore",
     "InMemoryGraphStore",
     "InMemorySpanStore",
+    "IndexedClaimRecord",
     "JsonFileGraphStore",
+    "PostgresClaimStore",
+    "PostgresEvidenceAuditStore",
     "PostgresEventStore",
     "PostgresSpanStore",
     "PythonHybridSpanIndex",
+    "RevisionImmutabilityError",
+    "SQLiteClaimStore",
+    "SQLiteEvidenceAuditStore",
     "SQLiteSpanStore",
     "SpanSearchHit",
     "VerbatimSpan",
     "has_native_span_ops",
     "ingest_stream",
     "ingest_text",
+    "is_manifest_effective_at",
     "parallel_filter_matching_indices",
     "parallel_scan_terms_lines",
 ]

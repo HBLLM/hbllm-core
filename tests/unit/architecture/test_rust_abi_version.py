@@ -110,6 +110,8 @@ def test_native_semantic_search_abi_and_ffi_bounds() -> None:
         assert hasattr(idx, method_name), f"Missing NativeHybridSpanIndex method: {method_name}"
     idx.upsert_span("t1", "s1", "d1", 0, "hello rust world", ["hello_rust"], [1.0, 0.0])
     assert idx.span_count("t1") == 1
+    assert len(idx.query("t1", "hello", 5, None, None, ["d1"])) == 1
+    assert idx.query("t1", "hello", 5, None, None, []) == []
     assert idx.remove_span("t1", "s1") is True
     assert idx.span_count("t1") == 0
 
@@ -135,12 +137,71 @@ def test_native_simulation_engine_abi_and_ffi_bounds() -> None:
         "evaluate_parallel_rollouts",
         "evaluate_support_stability",
         "search_frontier_bfs",
+        "search_goal_descent_bfs",
         "search_geodesic_reach",
         "analyze_weighted_cut_set",
         "compute_weighted_min_cut",
         "compute_betti_invariants",
+        "search_counterfactual_vars",
+        "search_entity_set_dynamics",
     ):
         assert hasattr(hbllm_simulation_engine, sym), f"Missing required Rust symbol: {sym}"
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_counterfactual_vars([], [], [], [], [], 6, 500)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_counterfactual_vars([0, 1], [1], [], [], [], 6, 500)
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_counterfactual_vars(
+            [0, 1], [1, 1], [[(5, [(0, 1)])]], [], [], 6, 500
+        )
+    cf_res = hbllm_simulation_engine.search_counterfactual_vars(
+        [0, 1, 0],
+        [1, 1, 1],
+        [
+            [(0, [(0, 1), (1, 0)]), (1, [(0, 1), (1, 0)])],
+            [(1, [(0, 1), (1, 0)]), (2, [(0, 1), (1, 0)])],
+        ],
+        [],
+        [0, 1],
+        6,
+        500,
+    )
+    assert cf_res == [0, 1]
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_entity_set_dynamics(
+            [(1, 0, 0)], 0, 5, [], [], [], [], [], 6, 100
+        )
+    es_res = hbllm_simulation_engine.search_entity_set_dynamics(
+        [(3, 1, 1)],
+        6,
+        6,
+        [(1, 2)],
+        [([(3, 0, 1)], (0, 1), [], [3]), ([(3, 1, 0)], (1, 0), [], [3])],
+        [],
+        [],
+        [(2, 2)],
+        8,
+        512,
+    )
+    assert es_res == [1, 0]
+
+    with pytest.raises(ValueError):
+        hbllm_simulation_engine.search_goal_descent_bfs([], [], [], 0, 5.0, 99, False, 10, 1024, 4)
+    gd_res = hbllm_simulation_engine.search_goal_descent_bfs(
+        [[(1, 0, True)], [(2, 1, True)], []],
+        [4.0, 4.0, 1.0],
+        [0, 0, 0],
+        0,
+        4.0,
+        2,
+        False,
+        10,
+        1024,
+        4,
+    )
+    assert gd_res == [0, 1]
 
     with pytest.raises(ValueError):
         hbllm_simulation_engine.compute_betti_invariants(0, 0, [])
@@ -194,9 +255,19 @@ def test_all_other_native_crates_abi() -> None:
             "extract_query_rules",
             "extract_propositions_text",
             "extract_propositions_batch",
+            "match_construction_templates",
+            "anti_unify_surface_pairs",
         ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
-        hbllm_knowledge_graph: ("NativeCrossSpanGraph", "shortest_path", "entity_similarity"),
+        hbllm_knowledge_graph: (
+            "NativeCrossSpanGraph",
+            "shortest_path",
+            "entity_similarity",
+            "normalize_quantity",
+            "dimensions_compatible",
+            "intervals_compatible",
+            "find_incompatible_claim_pairs",
+        ),
         hbllm_perception_rs: (
             "VisionEngine",
             "ChangeDetector",
@@ -304,3 +375,15 @@ def test_all_other_native_crates_abi() -> None:
         hbllm_perception_rs.synthesize_motion_track([], [0.0])
     with pytest.raises(ValueError):
         hbllm_perception_rs.compute_trajectory_residual([], [])
+
+    matched = hbllm_concept_extract.match_construction_templates(
+        "blim koro?",
+        [("c1", "blim {slot_0}", ["blim"], 0.9)],
+        0.55,
+    )
+    assert matched and matched[0][0] == "c1"
+    induced = hbllm_concept_extract.anti_unify_surface_pairs(
+        [("blim koro?", "floo koro!"), ("blim tara?", "floo tara!")],
+        2,
+    )
+    assert induced and induced[0][0] == "blim {slot_0}"

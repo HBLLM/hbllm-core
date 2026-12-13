@@ -248,7 +248,46 @@ HF_DATASET_PRESETS: dict[str, HFDatasetPreset] = {
         record_adapter="markdown_prose",
         epistemic_modality="procedural",
     ),
+    "daily_dialog": HFDatasetPreset(
+        name="daily_dialog",
+        family="conversation",
+        description="Multi-turn daily conversational dialogues for bottom-up pragmatic induction.",
+        dataset_name="li2017dailydialog/daily_dialog",
+        subset=None,
+        split="train",
+        text_field="dialog",
+        record_adapter="daily_dialog",
+        epistemic_modality="observed",
+    ),
+    "empathetic_dialogues": HFDatasetPreset(
+        name="empathetic_dialogues",
+        family="conversation",
+        description="Empathetic grounded multi-turn conversational exchanges.",
+        dataset_name="facebook/empathetic_dialogues",
+        subset=None,
+        split="train",
+        text_field="utterance",
+        record_adapter="empathetic_dialogues",
+        epistemic_modality="observed",
+    ),
+    "blended_skill_talk": HFDatasetPreset(
+        name="blended_skill_talk",
+        family="conversation",
+        description="Multi-turn blended chit-chat, persona, and empathetic dialogue.",
+        dataset_name="ParlAI/blended_skill_talk",
+        subset=None,
+        split="train",
+        text_field="free_messages",
+        record_adapter="blended_skill_talk",
+        epistemic_modality="observed",
+    ),
 }
+
+CONVERSATIONAL_CURRICULUM_PRESETS: tuple[str, ...] = (
+    "daily_dialog",
+    "empathetic_dialogues",
+    "blended_skill_talk",
+)
 
 DEFAULT_CURRICULUM_PRESETS: tuple[str, ...] = (
     "openstax_books",
@@ -460,6 +499,20 @@ def adapt_hf_row(
         ]
         if parts:
             yield base_id, "\n\n".join(parts)
+        return
+
+    if record_adapter in (
+        "daily_dialog",
+        "empathetic_dialogues",
+        "blended_skill_talk",
+        "dialogue_turns",
+    ):
+        from plugins.hbllm_hf_trainer.dialogue_inducer import extract_turn_pairs
+
+        pairs = extract_turn_pairs(row, adapter=record_adapter)
+        if pairs:
+            lines = [f"{inp}\n{rep}" for inp, rep in pairs]
+            yield base_id, "\n\n".join(lines)
         return
 
     text = ""

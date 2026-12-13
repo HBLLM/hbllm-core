@@ -122,14 +122,33 @@ def test_persistent_skillnode_removal_requires_supersedes() -> None:
     )
     assert not result.is_committed
     assert tw.persistent.get_node("skill_1") is not None
-    # With supersedes -> allowed
-    result2 = tw.persistent.commit_operations(
+    # With nonexistent replacement -> rejected (HB-007)
+    result_missing = tw.persistent.commit_operations(
         [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="skill_1")],
+        author="test",
+        metadata={"supersedes": "skill_nonexistent"},
+        grant=tw._system_grant,
+    )
+    assert not result_missing.is_committed
+    assert tw.persistent.get_node("skill_1") is not None
+    # With valid replacement SkillNode in the same atomic tx -> allowed
+    replacement = SkillNode(id="skill_2")
+    result2 = tw.persistent.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_id="skill_2",
+                node_data=replacement.model_dump(),
+            ),
+            TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="skill_1"),
+        ],
         author="test",
         metadata={"supersedes": "skill_2"},
         grant=tw._system_grant,
     )
     assert result2.is_committed
+    assert tw.persistent.get_node("skill_1") is None
+    assert tw.persistent.get_node("skill_2") is not None
 
 
 def test_each_tier_and_frame_has_own_tm_sharing_bus() -> None:

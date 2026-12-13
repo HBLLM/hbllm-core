@@ -733,7 +733,14 @@ class HCIRWorkspaceState:
         Returns True only if the merge transaction was committed; the branch is
         dropped only on success.
         """
-        if branch_name not in self._branches:
+        branch_ws = self._branches.get(branch_name)
+        if branch_ws is None:
+            return False
+        if branch_ws.branch_mode == BranchMode.REPLAY:
+            logger.warning(
+                "merge_branch('%s') rejected: REPLAY branches cannot merge into live state",
+                branch_name,
+            )
             return False
         ops = self.diff_branch(branch_name)
         transaction_manager = transaction_manager or self.transaction_manager

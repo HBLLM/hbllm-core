@@ -45,8 +45,22 @@ class OutcomeBucket:
 class StochasticTransitionModel:
     """Tracks empirical transition outcome distributions across stochastic/POMDP runs."""
 
-    def __init__(self, *, max_states: int = 2048) -> None:
+    def __init__(
+        self,
+        *,
+        max_states: int = 2048,
+        max_outcomes_per_state: int = 32,
+        max_action_priors: int = 512,
+    ) -> None:
+        if isinstance(max_states, bool) or int(max_states) < 1:
+            raise ValueError(f"max_states must be >= 1, got {max_states!r}")
+        if isinstance(max_outcomes_per_state, bool) or int(max_outcomes_per_state) < 1:
+            raise ValueError(f"max_outcomes_per_state must be >= 1, got {max_outcomes_per_state!r}")
+        if isinstance(max_action_priors, bool) or int(max_action_priors) < 1:
+            raise ValueError(f"max_action_priors must be >= 1, got {max_action_priors!r}")
         self.max_states = int(max_states)
+        self.max_outcomes_per_state = int(max_outcomes_per_state)
+        self.max_action_priors = int(max_action_priors)
         self.outcomes: dict[tuple[bytes, str | int, str], dict[bytes, OutcomeBucket]] = {}
         self.action_priors: dict[tuple[str | int, str], dict[str, float]] = {}
         self.non_deterministic_count: int = 0
@@ -84,6 +98,9 @@ class StochasticTransitionModel:
         is_new_branch = curr_sig not in buckets and len(buckets) >= 1
         b = buckets.get(curr_sig)
         if b is None:
+            if len(buckets) >= self.max_outcomes_per_state:
+                lowest_sig = min(buckets, key=lambda sig: buckets[sig].count)
+                buckets.pop(lowest_sig, None)
             b = OutcomeBucket(
                 next_sig=curr_sig,
                 next_facts={
@@ -102,7 +119,13 @@ class StochasticTransitionModel:
             self.non_deterministic_count += 1
 
         ak = (action_id, pkey)
-        ap = self.action_priors.setdefault(ak, {"count": 0.0, "val": 0.0, "fail": 0.0, "win": 0.0})
+        ap = self.action_priors.get(ak)
+        if ap is None:
+            if len(self.action_priors) >= self.max_action_priors:
+                oldest_ak = next(iter(self.action_priors))
+                self.action_priors.pop(oldest_ak, None)
+            ap = {"count": 0.0, "val": 0.0, "fail": 0.0, "win": 0.0}
+            self.action_priors[ak] = ap
         ap["count"] += 1.0
         ap["val"] += float(step_reward)
         if is_failure:
@@ -171,6 +194,7 @@ class BeliefTreePlanner:
         max_depth: int = 8,
         gamma: float = 0.92,
         uct_c: float = 1.4,
+        action_priors: Mapping[tuple[str | int, str], float] | None = None,
     ) -> tuple[str | int, dict[str, Any] | None, float] | None:
         """Run UCB1 belief-tree rollouts and return `(action_id, params, confidence)`."""
         if not candidates:
@@ -190,11 +214,17 @@ class BeliefTreePlanner:
                 node = _TreeStats()
                 tree[sig] = node
 
-            # Pick untried action at this tree node first, else UCB1
+            # Pick untried action at this tree node first (biased by VOI priors if supplied), else UCB1
             untried = [k for k in cand_keys if node.action_visits.get(k, 0) == 0]
             if untried:
-                pick_idx = min(len(untried) - 1, int(self._rng.random() * len(untried)))
-                chosen_k = untried[pick_idx]
+                if action_priors:
+                    chosen_k = max(
+                        untried,
+                        key=lambda k: (float(action_priors.get(k, 0.0)), self._rng.random()),
+                    )
+                else:
+                    pick_idx = min(len(untried) - 1, int(self._rng.random() * len(untried)))
+                    chosen_k = untried[pick_idx]
             else:
                 log_n = math.log(max(1, node.visits))
                 best_score = -float("inf")
@@ -202,7 +232,10 @@ class BeliefTreePlanner:
                 for k in cand_keys:
                     nv = node.action_visits.get(k, 0)
                     q = node.action_values.get(k, 0.0)
-                    ucb = q + uct_c * math.sqrt(log_n / max(1, nv))
+                    prior_term = (
+                        float(action_priors.get(k, 0.0)) if action_priors is not None else 0.0
+                    ) / float(1 + nv)
+                    ucb = q + prior_term + uct_c * math.sqrt(log_n / max(1, nv))
                     if ucb > best_score:
                         best_score = ucb
                         chosen_k = k
@@ -210,9 +243,18 @@ class BeliefTreePlanner:
             aid, pk = chosen_k
             sample = self.model.sample_outcome(sig, aid, pk, self._rng)
             if sample is None:
-                # Leaf prior evaluation from aggregate action statistics
-                ret = self.model.prior_value(aid, pk) + (
-                    0.35 if sig == state_sig and node.action_visits.get(chosen_k, 0) == 0 else 0.0
+                # Leaf prior evaluation from aggregate action statistics + world-model VOI priors
+                ap_val = (
+                    float(action_priors.get((aid, pk), 0.0)) if action_priors is not None else 0.0
+                )
+                ret = (
+                    self.model.prior_value(aid, pk)
+                    + ap_val
+                    + (
+                        0.35
+                        if sig == state_sig and node.action_visits.get(chosen_k, 0) == 0
+                        else 0.0
+                    )
                 )
             else:
                 imm = sample.mean_value

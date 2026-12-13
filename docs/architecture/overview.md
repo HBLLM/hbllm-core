@@ -102,7 +102,7 @@ graph TB
 | **Neuromorphic SNN** | `hbllm.hcir.snn` | [SNN Cognitive Engine](snn-cognitive-engine.md) | [SNN API](../api/snn.md) |
 | **Capabilities & Curiosity** | `hbllm.hcir.capabilities` | [Capabilities & Curiosity](capabilities-and-curiosity.md) | [Capabilities API](../api/capabilities.md) |
 | **Memory & Span / Event Stores** | `hbllm.hcir.workspace_tiers`, `hbllm.hcir.stores` | [Memory Systems](memory-systems.md), [Large-Scale I/O](large-scale-io.md) | [Memory API](../api/memory.md) |
-| **Graph Substrate (Rust)** | `rust/hcir_graph`, `hbllm.native` | [Graph Substrate](graph_substrate.md) | [Rust Kernels](../api/rust-kernels.md) |
+| **Graph Substrate (Rust)** | `rust/hcir_graph`, `hbllm.native` | [Graph Substrate](graph-substrate.md) | [Rust Kernels](../api/rust-kernels.md) |
 | **Sandboxing & Security** | `hbllm.hcir.kernel.capability_sandboxing`, `hbllm.security` | [Sandboxing](sandboxing.md) | [Security](../security.md), [Governance API](../api/governance.md) |
 | **Developmental Learning** | `plugins/developmental_adapter` | [Developmental Learning](developmental-learning.md) | [Benchmarks](../api/benchmarks.md) |
 | **Boundaries & Telemetry** | `hbllm.observability`, `hbllm.hcir.kernel.telemetry` | [Packaging & Boundaries](packaging-and-boundaries.md), [Telemetry](telemetry-observability.md) | [Telemetry API](../api/telemetry.md) |

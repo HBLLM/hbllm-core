@@ -160,9 +160,9 @@ class MultiAgentCoordinator:
             if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
                 for item in raw:
                     if isinstance(item, Mapping):
-                        st = PeerIntentState.from_mapping(item)
-                        if st is not None and st.agent_id != ego_id:
-                            merged[st.agent_id] = st
+                        st_meta = PeerIntentState.from_mapping(item)
+                        if st_meta is not None and st_meta.agent_id != ego_id:
+                            merged[st_meta.agent_id] = st_meta
         return sorted(merged.values(), key=lambda p: p.agent_id)
 
     def assign_roles_and_filter_ops(

@@ -16,6 +16,11 @@ from hbllm.hcir.planning.control_synergies import (
     should_use_general_mpc,
     verify_or_evade_trajectory,
 )
+from hbllm.hcir.planning.dynamics_synergies import (
+    extract_belief_action_priors,
+    find_stalled_state_transform_hop,
+)
+from hbllm.hcir.planning.plan_composer import is_proven_inert_candidate
 from hbllm.hcir.planning.spacetime_alu import plan_spacetime_reach
 from hbllm.hcir.planning.spatiotemporal import extract_continuous_pose
 from hbllm.hcir.planning.stabilization_ilqr import prefers_ilqr_stabilization
@@ -162,7 +167,9 @@ class UniversalSpatialPlanMixin:
             return None
         H, W = int(shape[0]), int(shape[1])
         er0, ec0 = int(ego[0]), int(ego[1])
-        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        obstacles = {
+            tuple(pt) for pt in (pg.get("barriers") or ())
+        } | self._affordance_map.blocked_cells
         entities = list(pg.get("entities") or ())
         occ_entities = self._entity_tracker.occluded_entities()
         if occ_entities:
@@ -280,7 +287,22 @@ class UniversalSpatialPlanMixin:
             return None
         H, W = int(shape[0]), int(shape[1])
         mr, mc = int(ego[0]), int(ego[1])
-        obstacles = {tuple(pt) for pt in (pg.get("barriers") or ())}
+        if isinstance(observation.metadata, Mapping) and observation.metadata.get(
+            "sensor_recalibrated"
+        ):
+            self._entity_tracker.reset_episode()
+            self._entity_tracker.observe(
+                pg,
+                ego_pos=(float(mr), float(mc)),
+                fatal_features=self._fatal_features,
+                fatal_shapes=self._fatal_shapes,
+                goal_features=self._terminal_success_features,
+                goal_shapes=self._terminal_success_shapes,
+            )
+
+        obstacles = {
+            tuple(pt) for pt in (pg.get("barriers") or ())
+        } | self._affordance_map.blocked_cells
         entities = list(pg.get("entities") or ())
         occ_entities = self._entity_tracker.occluded_entities()
         if occ_entities:
@@ -295,6 +317,25 @@ class UniversalSpatialPlanMixin:
             and not self._is_memory_blocked(observation.facts, aid)
             and not self.is_prefix_failed(observation.resolved_signature(), aid, None)
         ]
+        distinct_vecs = {vec for _, _, vec in move_acts}
+        if len(distinct_vecs) >= 4:
+            known_nm_aids = {aid for aid, _ in non_motion}
+            param_only_aids = {
+                aid for aid, prm in observation.candidate_bindings if prm is not None
+            } | set(self._actuator_bounds.keys())
+            for aid in sorted(avail_set, key=str):
+                if (
+                    aid in known_nm_aids
+                    or aid in param_only_aids
+                    or (aid, "") in self._motion_vectors
+                    or (aid, "") in self._metric_vectors
+                    or (aid, "") in self._se2_model.effects
+                    or self._is_memory_blocked(observation.facts, aid)
+                    or self.is_prefix_failed(observation.resolved_signature(), aid, None)
+                ):
+                    continue
+                if (aid, "") not in self._motion_vectors:
+                    non_motion.append((aid, None))
         step_stride = compute_motion_stride(move_acts)
         sep_count = int(observation.facts.get("sep_count", 0) or 0)
 
@@ -407,6 +448,13 @@ class UniversalSpatialPlanMixin:
             step_blocked_targets=self._step_blocked_targets,
             goal_features=self._terminal_success_features,
         )
+        non_motion_avail = {aid for aid, _ in non_motion}
+        for pre_f in self._causal_affordance.get_precondition_target_features(non_motion_avail):
+            if pre_f not in hard_fatal:
+                causal_boosts[pre_f] = max(causal_boosts.get(pre_f, 0), 3)
+        for dep_f in self._causal_affordance.get_dependency_target_features(observation.facts):
+            if dep_f not in hard_fatal:
+                causal_boosts[dep_f] = max(causal_boosts.get(dep_f, 0), 4)
         cut_set_cells: set[tuple[int, int]] | None = None
         if sep_count > 0 and H * W <= 4096:
             unreachable_goals: list[tuple[int, int]] = []
@@ -476,6 +524,8 @@ class UniversalSpatialPlanMixin:
             obstacles=obstacles,
             newly_unlocked_features=self._newly_unlocked_features,
             cut_set_cells=cut_set_cells,
+            ego_pos=(mr, mc),
+            repeatable_visits=self._affordance_map.repeatable_entity_visits,
         )
         # Prevent soft cross-seed suspects from self-poisoning Dijkstra when we chose to explore them
         candidate_feats = {int(ent.get("feat", -1)) for _, ent in candidates}
@@ -486,28 +536,72 @@ class UniversalSpatialPlanMixin:
                     fatal_cells.update(extract_entity_footprint(ent))
 
         frontiers = list(pg.get("frontiers") or ()) or self._affordance_map.frontier_cells((mr, mc))
+        has_param_opts = any(prm is not None for _, prm in observation.candidate_bindings)
+        td_raw = observation.facts.get("template_diff")
+        has_unmet_td = isinstance(td_raw, (int, float)) and td_raw > 0
+        if (
+            move_acts
+            and all(v[0] == 0 for _, _, v in move_acts)
+            and not (sep_count > 0 and has_param_opts and has_unmet_td)
+        ):
+            recent_cols = {
+                t[6].get("ego_c")
+                for t in self.episode_trajectory[-16:]
+                if len(t) > 6 and isinstance(t[6], Mapping) and t[6].get("ego_r") == mr
+            }
+            row_f: list[tuple[int, int]] = []
+            seen_f = {tuple(pt) for pt in frontiers}
+            cand_cols = [int(ent["pos"][1]) for ent in entities]
+            if not has_unmet_td:
+                cand_cols.extend([0, W - 1])
+            for col in cand_cols:
+                pt = (mr, col)
+                if (
+                    pt != (mr, mc)
+                    and 0 <= pt[1] < W
+                    and pt[1] not in recent_cols
+                    and pt not in obstacles
+                    and pt not in fatal_cells
+                    and pt not in seen_f
+                ):
+                    seen_f.add(pt)
+                    row_f.append(pt)
+            if row_f:
+                frontiers = [*frontiers, *row_f]
         if not candidates and not frontiers:
             return None
 
         start_sig = observation.resolved_signature()
+        walkable_entity_cells: set[tuple[int, int]] = set()
         all_entity_cells: set[tuple[int, int]] = set()
         moving_entity_cells: set[tuple[int, int]] = set()
         multi_entity_cells: set[tuple[int, int]] = set()
         cell_risk_map: dict[tuple[int, int], float] = {}
         for e in entities:
             footprint = extract_entity_footprint(e)
-            all_entity_cells.update(footprint)
+            epos_e = (int(e["pos"][0]), int(e["pos"][1]))
             ef_e = int(e.get("feat", -1))
+            is_walked = (
+                self._affordance_map.repeatable_entity_visits.get((epos_e, ef_e), 0) >= 1
+                and (epos_e, ef_e) not in self._step_blocked_targets
+                and ef_e not in self._fatal_features
+                and ef_e not in hard_fatal
+            )
+            if is_walked:
+                walkable_entity_cells.update(footprint)
+            all_entity_cells.update(footprint)
             if ef_e in moving_features:
                 moving_entity_cells.update(footprint)
-            if ef_e not in self._terminal_success_features and (
-                int(e.get("count", 0)) >= 2 or int(e.get("size", 1)) >= 2
+            if (
+                not is_walked
+                and ef_e not in self._terminal_success_features
+                and (int(e.get("count", 0)) >= 2 or int(e.get("size", 1)) >= 2)
             ):
                 multi_entity_cells.update(footprint)
                 for pt in footprint:
                     cell_risk_map[pt] = max(cell_risk_map.get(pt, 0.0), 1000.0)
             risk_val = self.feature_expected_risk(ef_e)
-            if risk_val > 0.0:
+            if risk_val > 0.0 and not is_walked:
                 for pt in footprint:
                     cell_risk_map[pt] = max(cell_risk_map.get(pt, 0.0), risk_val)
 
@@ -552,6 +646,54 @@ class UniversalSpatialPlanMixin:
                 observation, aid, prm
             )
 
+        seek_rep, rep_feats, rep_pos = self._causal_affordance.should_seek_replenish(
+            observation.facts
+        )
+        if seek_rep:
+            rep_targets: list[tuple[tuple[int, int], int, set[tuple[int, int]]]] = []
+            for ent in entities:
+                ef_r = int(ent.get("feat", -1))
+                pos_r = (int(ent["pos"][0]), int(ent["pos"][1]))
+                if (ef_r in rep_feats or pos_r in rep_pos) and ef_r not in hard_fatal:
+                    rep_targets.append((pos_r, ef_r, extract_entity_footprint(ent) or {pos_r}))
+            if not rep_targets:
+                for pos_r in sorted(rep_pos):
+                    rep_targets.append((pos_r, -3, {pos_r}))
+            for r_pos, r_feat, r_cells in rep_targets:
+                if r_pos == (mr, mc):
+                    continue
+                rep_hops = plan_geodesic_reach(
+                    start=(mr, mc),
+                    target_pos=r_pos,
+                    target_feat=r_feat,
+                    target_cells=r_cells,
+                    shape=(H, W),
+                    move_acts=move_acts,
+                    obstacles=obstacles,
+                    fatal_cells=fatal_cells,
+                    other_entities=all_entity_cells - r_cells,
+                    dir_blocked_targets=self._dir_blocked_targets,
+                    first_step_blocked_fn=_first_step_blocked,
+                    adj_only=False,
+                    step_stride=step_stride,
+                )
+                if rep_hops:
+                    rep_found = _attach_pursuit_expected(
+                        [PlannedStep(action_id=a, params=p, rule_id=r) for a, p, r in rep_hops]
+                    )
+                    if not self._is_oscillating_partial_step(
+                        start_sig, rep_found[0], reaches_top_goal=True
+                    ):
+                        return self._build_stream_execution(
+                            rep_found,
+                            goal_id="resource_replenish",
+                            branch="resource_replenish_subgoal",
+                            confidence=0.84,
+                            workspace=workspace,
+                            services=services,
+                            execute_in_vm=execute_in_vm,
+                        )
+
         for _, ent in candidates:
             tpos = (int(ent["pos"][0]), int(ent["pos"][1]))
             target_cells = extract_entity_footprint(ent) or {tpos}
@@ -561,7 +703,7 @@ class UniversalSpatialPlanMixin:
                 is_axial_adjacent((mr, mc), pt, step_stride) for pt in target_cells
             ):
                 continue
-            other_entities = all_entity_cells - target_cells
+            other_entities = all_entity_cells - target_cells - walkable_entity_cells
 
             reach_hops: list[tuple[str | int, dict[str, Any] | None, str]] | None = None
             used_spacetime = False
@@ -587,6 +729,7 @@ class UniversalSpatialPlanMixin:
                 )
                 used_spacetime = reach_hops is not None
 
+            used_ssp = False
             if reach_hops is None and slip_rate > 0.03:
                 reach_hops = plan_stochastic_shortest_path(
                     start=(mr, mc),
@@ -604,6 +747,7 @@ class UniversalSpatialPlanMixin:
                     adj_only=adj_only,
                     step_stride=step_stride,
                 )
+                used_ssp = reach_hops is not None
 
             if reach_hops is None:
                 risk_sources = fatal_cells | (multi_entity_cells - target_cells)
@@ -706,6 +850,49 @@ class UniversalSpatialPlanMixin:
                         for aid, prm, rid in bound_hops
                     ]
                 found = _attach_pursuit_expected(found)
+                is_goal_feat = ef in self._terminal_success_features
+                is_uniform_stride_slip = (
+                    slip_rate > 0.03
+                    and bool(self._motion_histograms)
+                    and all(
+                        (abs(dr) + abs(dc)) == step_stride
+                        for hist in self._motion_histograms.values()
+                        for dr, dc in hist
+                    )
+                )
+                first_rec = self.experience_ledger.get(
+                    (start_sig, found[0].action_id, canonical_param_key(found[0].params))
+                )
+                allow_ssp_retry = used_ssp and (
+                    self._nondeterministic_transitions > 0
+                    or is_uniform_stride_slip
+                    or first_rec is None
+                    or first_rec.attempts < 2
+                )
+                is_looping_pursuit = (
+                    False
+                    if (
+                        allow_ssp_retry
+                        or (
+                            not used_spacetime
+                            and len(found) >= 2
+                            and (tpos, ef) not in self._probed_entity_actions
+                            and (tpos, ef) not in self._step_blocked_targets
+                            and not self._affordance_map.repeatable_entity_visits.get((tpos, ef))
+                        )
+                    )
+                    else self._is_oscillating_partial_step(
+                        start_sig, found[0], reaches_top_goal=is_goal_feat
+                    )
+                ) or (
+                    (used_spacetime or has_param_opts)
+                    and not is_goal_feat
+                    and len(self.episode_trajectory) >= 8
+                    and len({t[0] for t in self.episode_trajectory[-8:]})
+                    <= (3 if used_spacetime else 4)
+                )
+                if is_looping_pursuit:
+                    continue
                 return self._build_stream_execution(
                     found,
                     goal_id=f"target_feat_{ef}",
@@ -1083,6 +1270,15 @@ class UniversalSpatialPlanMixin:
             execute_in_vm=execute_in_vm,
         )
         if pursuit_exec is not None:
+            if has_point_bindings:
+                if self._best_goal_dist < self._pursuit_last_best_dist - 1e-6:
+                    self._pursuit_last_best_dist = self._best_goal_dist
+                    self._pursuit_stagnation = 0
+                else:
+                    self._pursuit_stagnation += 1
+                    if self._pursuit_stagnation >= 10:
+                        self._pursuit_stagnation = 0
+                        return None
             return pursuit_exec
 
         # Allow untried point-bindings (e.g., parameterized actuation) if entity pursuit exhausted
@@ -1198,11 +1394,12 @@ class UniversalSpatialPlanMixin:
         avail_ids: Sequence[str | int],
         avail_set: set[str | int],
         *,
+        allow_voi_lookahead: bool = False,
         workspace: Any | None = None,
         services: Any | None = None,
         execute_in_vm: bool = True,
     ) -> PlannedExecution | None:
-        """Run stochastic POMCP / MCTS belief-tree search only when belief particles or branching exist."""
+        """Run POMCP / MCTS belief-tree lookahead for stochastic branching or VOI ambiguity."""
         raw_parts = (
             observation.metadata.get("belief_particles")
             if isinstance(observation.metadata, Mapping)
@@ -1212,11 +1409,39 @@ class UniversalSpatialPlanMixin:
         local_branching = any(
             k[0] == state_sig and len(b) >= 2 for k, b in self._belief_tree.model.outcomes.items()
         )
-        if not (
-            self._belief_tree.model.is_stochastic
-            and (bool(particles) or local_branching)
-            and not self._actuator_bounds
-        ):
+        wm = (
+            observation.metadata.get("world_model_context")
+            if isinstance(observation.metadata, Mapping)
+            else None
+        )
+        has_wm_context = isinstance(wm, Mapping) and bool(
+            wm.get("action_predictions")
+            or wm.get("verified_mediators")
+            or wm.get("epistemic_targets")
+        )
+        is_stochastic_mode = self._belief_tree.model.is_stochastic and (
+            bool(particles) or local_branching
+        )
+        has_uncalibrated_zero = any(
+            (
+                not observation.candidate_bindings
+                or any(a == aid and p is None for a, p in observation.candidate_bindings)
+            )
+            and (aid, "") not in self._motion_vectors
+            and (aid, "") not in self._metric_vectors
+            and (aid, "") not in self._non_motion_actions
+            and (aid, "") not in self._se2_model.effects
+            and not self.is_prefix_failed(state_sig, aid, None)
+            for aid in avail_set
+        )
+        is_voi_mode = (
+            allow_voi_lookahead
+            and not has_uncalibrated_zero
+            and len(self.episode_trajectory) >= 12
+            and self._plan_composer.no_progress_streak >= 8
+            and (has_wm_context and bool(self._belief_tree.model.outcomes))
+        )
+        if not ((is_stochastic_mode or is_voi_mode) and not self._actuator_bounds):
             return None
         mcts_cands = filter_stochastic_mcts_candidates(
             state_sig=state_sig,
@@ -1230,6 +1455,9 @@ class UniversalSpatialPlanMixin:
                 or self.is_prefix_failed(sg, aid, prm)
                 or self._is_memory_blocked(observation.facts, aid)
                 or self._is_fatal_step(observation, aid, prm)
+                or self._is_oscillating_partial_step(
+                    sg, PlannedStep(action_id=aid, params=prm), reaches_top_goal=False
+                )
             ),
             param_key_fn=canonical_param_key,
         )
@@ -1237,15 +1465,42 @@ class UniversalSpatialPlanMixin:
             return None
         g_list = list(observation.goals) or list(self.goals.values())
         g_eval = g_list[0].evaluate_distance if g_list else None
+        has_param_mcts = any(prm is not None for _, prm in observation.candidate_bindings)
+        if self._best_goal_dist < self._mcts_ref_best_dist - 1e-6:
+            self._mcts_ref_best_dist = self._best_goal_dist
+            self._mcts_calls_no_gain = 0
+        else:
+            self._mcts_calls_no_gain += 1
+            if self._mcts_calls_no_gain >= (
+                4 if (g_list and has_param_mcts) else (12 if g_list else 8)
+            ):
+                return None
+        meta_map = observation.metadata if isinstance(observation.metadata, Mapping) else None
+        action_priors = extract_belief_action_priors(meta_map, mcts_cands)
+        for aid, prm, pk in mcts_cands:
+            attr_sig = self._extract_binding_attr_sig(aid, prm, meta_map)
+            if is_proven_inert_candidate(
+                aid, meta_map, attr_sig, self._lifted_class_stats, self._causal_affordance, pk
+            ):
+                action_priors[(aid, pk)] = -1.5
+            elif attr_sig is not None:
+                lstats = self._lifted_class_stats.get((aid, attr_sig))
+                if lstats is not None and lstats[1] > 0:
+                    action_priors[(aid, pk)] = min(1.2, action_priors.get((aid, pk), 0.0) + 0.45)
         mcts_res = self._belief_tree.plan(
             state_sig=state_sig,
             candidates=mcts_cands,
             belief_particles=particles,
             goal_evaluator=g_eval,
+            action_priors=action_priors or None,
         )
         if mcts_res is None:
             return None
         m_aid, m_prm, m_conf = mcts_res
+        if self._is_oscillating_partial_step(
+            state_sig, PlannedStep(action_id=m_aid, params=m_prm), reaches_top_goal=False
+        ):
+            return None
         return self._build_stream_execution(
             [PlannedStep(action_id=m_aid, params=m_prm, rule_id="belief_mcts_pomcp")],
             goal_id="belief_mcts_pomcp",
@@ -1254,4 +1509,38 @@ class UniversalSpatialPlanMixin:
             workspace=workspace,
             services=services,
             execute_in_vm=execute_in_vm,
+        )
+
+    def _find_stalled_transform_hops(
+        self: UniversalSymbolicPlanner,
+        *,
+        state_sig: bytes,
+        candidates: Sequence[tuple[str | int, dict[str, Any] | None]],
+        metadata: Mapping[str, Any] | None,
+        is_blocked_fn: Any,
+        is_oscillating_fn: Any,
+    ) -> list[tuple[str | int, dict[str, Any] | None, str]] | None:
+        if self._plan_composer.no_progress_streak < 3:
+            return None
+
+        def _is_inert(a: str | int, p: dict[str, Any] | None) -> bool:
+            return is_proven_inert_candidate(
+                a,
+                metadata,
+                self._extract_binding_attr_sig(a, p, metadata),
+                self._lifted_class_stats,
+                self._causal_affordance,
+                canonical_param_key(p),
+            )
+
+        return find_stalled_state_transform_hop(
+            start_sig=state_sig,
+            candidates=candidates,
+            edges_map=self.transition_graph,
+            motion_vectors=self._motion_vectors,
+            param_registry=self._param_registry,
+            param_key_fn=canonical_param_key,
+            is_blocked_fn=is_blocked_fn,
+            is_oscillating_fn=is_oscillating_fn,
+            is_inert_fn=_is_inert,
         )

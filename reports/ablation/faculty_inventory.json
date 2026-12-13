@@ -1,16 +1,8 @@
 {
   "faculties": {
-    "subgoal_stack": "FrontopolarSubgoalStack",
-    "body_schema": "ExtendedBodySchema",
-    "habenular_ior": "HabenularEpisodicIOR",
-    "remote_causal": "RemoteCausalAttributor",
-    "hazard_tracker": "SpatiotemporalHazardTracker",
-    "acc_conflict_monitor": "AnteriorCingulateConflictMonitor",
-    "object_planner": "ObjectStateGraphPlanner",
-    "prediction_budget": "PredictionBudget",
-    "option_discovery": "OptionDiscoveryEngine",
-    "budget_governor": "ActionBudgetGovernor",
-    "grounding_bridge": "CorticalGroundingBridge"
+    "grounding_bridge": "CorticalGroundingBridge",
+    "surprise_engine": "SurpriseEngine",
+    "phase": "EpistemicPhase"
   },
-  "count": 11
+  "count": 3
 }

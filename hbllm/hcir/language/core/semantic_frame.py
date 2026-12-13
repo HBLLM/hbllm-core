@@ -25,6 +25,7 @@ class FrameType(StrEnum):
     QUERY = "query"  # Inquiring about state ("Where is the ball?", "Is the cup red?")
     COMMAND = "command"  # Action directive ("Move the box to the table")
     RESPONSE = "response"  # Cognitive answer to a query
+    SOCIAL = "social"  # Conversational / pragmatic turn ("Hello", "Thanks", "Bye")
     ERROR = "error"  # Unresolvable/ambiguous language state
 
 
@@ -74,6 +75,8 @@ class LanguageMetadata:
     polarity: bool = True  # True = positive, False = negated ("not on the table")
     politeness: str = "neutral"  # "informal", "neutral", "formal", "honorific"
     evidentiality: str = "direct"  # "direct", "reported", "inferred"
+    pragmatic_act: str = ""
+    conversational_wrappers: list[str] = field(default_factory=list)
     utterance_id: str = field(default_factory=lambda: f"utt_{uuid.uuid4().hex[:8]}")
 
 

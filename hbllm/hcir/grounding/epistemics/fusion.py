@@ -35,9 +35,12 @@ class DependencyGroupEvidenceFusion:
         evidence_records: list[EvidenceRecord],
         prior_probability: float | None = None,
     ) -> FusionResult:
-        """Executes dependency-group clustered Bayesian updating."""
+        """Executes dependency-group clustered Bayesian updating in log-odds space."""
+        prior = prior_probability if prior_probability is not None else self._default_prior
+        if not math.isfinite(prior) or not (0.0 < prior < 1.0):
+            raise ValueError(f"prior_probability must be finite and in (0.0, 1.0), got {prior!r}")
+
         if not evidence_records:
-            prior = prior_probability if prior_probability is not None else self._default_prior
             return FusionResult(
                 posterior_probability=prior,
                 effective_evidence_strength=0.0,
@@ -45,9 +48,8 @@ class DependencyGroupEvidenceFusion:
                 total_evidence_count=0,
             )
 
-        prior = prior_probability if prior_probability is not None else self._default_prior
         prior_clamped = max(0.001, min(0.999, prior))
-        odds = prior_clamped / (1.0 - prior_clamped)
+        log_odds = math.log(prior_clamped / (1.0 - prior_clamped))
 
         # 1. Cluster by dependency group
         groups: dict[str, list[EvidenceRecord]] = {}
@@ -57,11 +59,10 @@ class DependencyGroupEvidenceFusion:
         group_summaries: dict[str, dict[str, float]] = {}
         one_minus_strength_product = 1.0
 
-        # 2. Intra-group aggregation & inter-group Bayesian multiplication
+        # 2. Intra-group aggregation & inter-group log-odds Bayesian updating
         for group_id, records in groups.items():
             total_weight = sum(r.evidence_strength for r in records)
             if total_weight > 0.0:
-                # Precision-weighted log-likelihood-ratio average
                 weighted_log_lr = (
                     sum(
                         math.log(
@@ -84,11 +85,12 @@ class DependencyGroupEvidenceFusion:
                     / total_weight
                 )
                 group_lr = math.exp(weighted_log_lr)
-                group_likelihood = group_lr / (1.0 + group_lr)
+                group_likelihood = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, weighted_log_lr))))
             else:
                 group_likelihood = sum(r.calibrated_likelihood for r in records) / len(records)
                 p_clamped = max(0.001, min(0.999, group_likelihood))
-                group_lr = p_clamped / (1.0 - p_clamped)
+                weighted_log_lr = math.log(p_clamped / (1.0 - p_clamped))
+                group_lr = math.exp(weighted_log_lr)
 
             group_strength = max(r.evidence_strength for r in records)
             one_minus_strength_product *= 1.0 - group_strength
@@ -100,13 +102,12 @@ class DependencyGroupEvidenceFusion:
                 "group_likelihood_ratio": group_lr,
             }
 
-            # 3. Inter-group Bayesian update (with likelihood damping by sensor strength)
-            # Dampen likelihood ratio by sensor strength SNR: LR^S
-            damped_ratio = math.pow(group_lr, group_strength)
-            odds *= damped_ratio
+            # 3. Inter-group Bayesian update in log-odds space: log(LR^S) = S * log(LR)
+            log_odds += group_strength * weighted_log_lr
 
-        # Convert odds back to posterior probability
-        posterior = odds / (1.0 + odds)
+        # Convert clamped log-odds back to posterior probability without overflow/NaN
+        log_odds_clamped = max(-30.0, min(30.0, log_odds))
+        posterior = 1.0 / (1.0 + math.exp(-log_odds_clamped))
         posterior = max(0.001, min(0.999, posterior))
         effective_strength = 1.0 - one_minus_strength_product
 

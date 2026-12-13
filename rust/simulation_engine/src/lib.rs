@@ -1,6 +1,8 @@
 //! Native Mental Simulation Engine & Resident Cognitive Runtime — PyO3 Bindings.
 
 pub mod adversarial_search;
+pub mod counterfactual_search;
+pub mod entity_set_search;
 pub mod geometry;
 pub mod graph_search;
 pub mod rollout;
@@ -15,10 +17,13 @@ use crate::adversarial_search::{
     run_adversarial_search_cached as rust_adversarial_search_cached, AdversarialSearchCache,
     MoveSpec, RootMoveInput, UnitClassMeta,
 };
+use crate::counterfactual_search::{rust_search_counterfactual_vars, OpTransitions};
+use crate::entity_set_search::{rust_search_entity_set_dynamics, EntityActionModel, EntityTriplet};
 use crate::geometry::{evaluate_support_stability as rust_eval_support, FastAABB};
 use crate::graph_search::{
     run_betti_invariants as rust_betti_invariants, run_frontier_bfs as rust_frontier_bfs,
-    run_geodesic_reach as rust_geodesic_reach, run_multi_step_rules as rust_multi_step_rules,
+    run_geodesic_reach as rust_geodesic_reach, run_goal_descent_bfs as rust_goal_descent_bfs,
+    run_multi_step_rules as rust_multi_step_rules,
     run_stochastic_shortest_path as rust_stochastic_shortest_path,
     run_weighted_cut_set as rust_weighted_cut_set, run_weighted_min_cut as rust_weighted_min_cut,
     BettiInvariantsOutput, FactVal, GoalInput, PrecondVal, RuleInput, TransitionGraphEngine,
@@ -617,6 +622,39 @@ fn search_frontier_bfs(
     }))
 }
 
+/// Deep shortest-path BFS over compacted transition graphs to recover lower goal distance with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_goal_descent_bfs(
+    py: Python<'_>,
+    adj: Vec<Vec<(usize, i32, bool)>>,
+    goal_dists: Vec<f64>,
+    visit_counts: Vec<usize>,
+    start_node: usize,
+    curr_gdist: f64,
+    best_goal_node: usize,
+    has_regression: bool,
+    max_depth: usize,
+    max_expansions: usize,
+    max_visit_count: usize,
+) -> PyResult<Option<Vec<i32>>> {
+    py.allow_threads(move || {
+        rust_goal_descent_bfs(
+            &adj,
+            &goal_dists,
+            &visit_counts,
+            start_node,
+            curr_gdist,
+            best_goal_node,
+            has_regression,
+            max_depth,
+            max_expansions,
+            max_visit_count,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 /// Weighted grid geodesic Dijkstra with obstacle/corner penalties and GIL released.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -840,6 +878,84 @@ fn compute_betti_invariants(
         .map_err(PyValueError::new_err)
 }
 
+/// Bounded A* counterfactual search over discrete variable transition rules with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_counterfactual_vars(
+    py: Python<'_>,
+    start_vals: Vec<i32>,
+    goal_vals: Vec<i32>,
+    ops: Vec<OpTransitions>,
+    blocked_first_ops: Vec<usize>,
+    palette: Vec<i32>,
+    max_depth: usize,
+    max_expansions: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    py.allow_threads(move || {
+        rust_search_counterfactual_vars(
+            &start_vals,
+            &goal_vals,
+            &ops,
+            &blocked_first_ops,
+            &palette,
+            max_depth,
+            max_expansions,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
+type RawEntityActionTuple = (
+    Vec<(i32, i32, i32)>,
+    Option<(i32, i32)>,
+    Vec<(i32, i32)>,
+    Vec<i32>,
+);
+
+/// Bounded multi-step search over factored active entity-set dynamics with GIL released.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn search_entity_set_dynamics(
+    py: Python<'_>,
+    start_entities: Vec<EntityTriplet>,
+    height: i32,
+    width: i32,
+    barriers: Vec<(i32, i32)>,
+    actions: Vec<RawEntityActionTuple>,
+    blocked_first_actions: Vec<usize>,
+    visited_projections: Vec<Vec<EntityTriplet>>,
+    goal_targets: Vec<(i32, i32)>,
+    max_depth: usize,
+    max_expansions: usize,
+) -> PyResult<Option<Vec<usize>>> {
+    let models: Vec<EntityActionModel> = actions
+        .into_iter()
+        .map(
+            |(feat_deltas, global_delta, inplace_flips, active_feats)| EntityActionModel {
+                feat_deltas,
+                global_delta,
+                inplace_flips,
+                active_feats,
+            },
+        )
+        .collect();
+    py.allow_threads(move || {
+        rust_search_entity_set_dynamics(
+            &start_entities,
+            height,
+            width,
+            &barriers,
+            &models,
+            &blocked_first_actions,
+            &visited_projections,
+            &goal_targets,
+            max_depth,
+            max_expansions,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCognitiveRuntime>()?;
@@ -849,11 +965,14 @@ fn hbllm_simulation_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(evaluate_parallel_rollouts, m)?)?;
     m.add_function(wrap_pyfunction!(search_turn_based_grid, m)?)?;
     m.add_function(wrap_pyfunction!(search_frontier_bfs, m)?)?;
+    m.add_function(wrap_pyfunction!(search_goal_descent_bfs, m)?)?;
     m.add_function(wrap_pyfunction!(search_geodesic_reach, m)?)?;
     m.add_function(wrap_pyfunction!(search_multi_step_rules, m)?)?;
     m.add_function(wrap_pyfunction!(solve_stochastic_shortest_path, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_weighted_cut_set, m)?)?;
     m.add_function(wrap_pyfunction!(compute_weighted_min_cut, m)?)?;
     m.add_function(wrap_pyfunction!(compute_betti_invariants, m)?)?;
+    m.add_function(wrap_pyfunction!(search_counterfactual_vars, m)?)?;
+    m.add_function(wrap_pyfunction!(search_entity_set_dynamics, m)?)?;
     Ok(())
 }

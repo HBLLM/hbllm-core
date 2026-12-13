@@ -28,6 +28,7 @@ class CorticalGroundingState:
         "last_surprise_alerts": RetentionPolicy.EPISODE_LOCAL,
         "pending_epistemic_goals": RetentionPolicy.EPISODE_LOCAL,
         "grounded_mission_text": RetentionPolicy.EPISODE_LOCAL,
+        "last_entity_states": RetentionPolicy.EPISODE_LOCAL,
     }
 
     step_counter: int = 0
@@ -54,3 +55,4 @@ class CorticalGroundingState:
     committed_fuzzy_assertions: dict[str, tuple[float, int]] = field(default_factory=dict)
     verified_outcomes_count: int = 0
     rejected_actions_count: int = 0
+    last_entity_states: dict[str, dict[str, Any]] = field(default_factory=dict)

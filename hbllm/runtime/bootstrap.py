@@ -20,7 +20,11 @@ from hbllm.hcir.kernel.verification import create_default_pipeline
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
 from hbllm.runtime.dialogue_service import DialogueService, _format_capability_result
-from hbllm.runtime.store_wiring import open_runtime_stores
+from hbllm.runtime.store_wiring import (
+    close_runtime_stores,
+    flush_persistent_stores,
+    open_runtime_stores,
+)
 
 logger = logging.getLogger("hbllm.runtime.bootstrap")
 
@@ -151,33 +155,16 @@ class CognitiveSystem:
         """Return total distinct consolidated skills stored across TieredWorkspace and engine."""
         return count_consolidated_skills(self)
 
-    def close(self) -> None:
-        """Release OS resources held by this system (idempotent).
+    def flush_persistent(self) -> int:
+        """Promote durable brain-tier knowledge to persistent storage when disk/DB-backed."""
+        return flush_persistent_stores(self.tiered_workspace, self.engine)
 
-        Closes the persistent event store (SQLite or PostgreSQL), the
-        per-system ``LexicalOntologyStore``, and the span store connection.
-        A fresh system built on the same ``memory_dir`` or DSN afterwards
-        reopens cleanly.
-        """
+    def close(self) -> None:
+        """Flush persistent memory and release backing store connections (idempotent)."""
         if self._closed:
             return
         self._closed = True
-        svc = self.services
-        p_ws = getattr(self.tiered_workspace, "persistent", None)
-        ont = getattr(svc, "ontology_store", None) or svc.extensions.get("ontology_store")
-        stores = (
-            ("persistent store", getattr(p_ws, "event_store", None)),
-            ("ontology store", ont),
-            ("span store", getattr(svc, "span_store", None)),
-            ("hybrid span index", getattr(svc, "hybrid_span_index", None)),
-        )
-        for label, store_obj in stores:
-            close_fn = getattr(store_obj, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception as exc:
-                    logger.warning("CognitiveSystem.close: %s close failed: %s", label, exc)
+        close_runtime_stores(self.tiered_workspace, self.engine, self.services, log=logger)
 
 
 def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> CognitiveSystem:
@@ -289,7 +276,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
     # 5. Wire Grounding Bridge with the exact same KernelServices only when enabled
     bridge: Any | None = None
     if cfg.enable_grounding:
-        from hbllm.hcir.world.cortical_grounding_bridge import CorticalGroundingBridge
+        from hbllm.hcir.world.grounding import CorticalGroundingBridge
 
         bridge = CorticalGroundingBridge(
             workspace=workspace,

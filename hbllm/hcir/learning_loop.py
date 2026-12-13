@@ -42,41 +42,50 @@ class SkillCompiler:
         """Compile a receipt into a parameterized `SkillNode` with executable `bytecode_stream`."""
         from hbllm.hcir.interpreter import SyscallAllowlist
         from hbllm.hcir.skills.library_learner import sanitize_stream_for_cross_seed
+        from hbllm.hcir.stream_verifier import verify_stream
 
         allowlist = SyscallAllowlist(strict=True)
         body: list[Instruction] = []
         extracted_params: list[dict[str, Any]] = []
+        verified_from_source = False
+
         if source_stream is not None and source_stream.instructions:
             sanitized_stream, extracted_params = sanitize_stream_for_cross_seed(source_stream)
-            body = [
-                ins.model_copy(deep=True)
-                for ins in sanitized_stream.instructions
-                if ins.opcode != Opcode.RETURN
-                and (
-                    ins.opcode != Opcode.EXECUTE
-                    or allowlist.classify(str(ins.params.get("capability", ""))) == "allowed"
+            for ins in sanitized_stream.instructions:
+                if ins.opcode == Opcode.EXECUTE:
+                    cap = str(ins.params.get("capability", ""))
+                    if allowlist.classify(cap) != "allowed":
+                        raise ValueError(
+                            f"Cannot compile disallowed EXECUTE capability '{cap}' into SkillNode"
+                        )
+            # Preserve control flow (early RETURNs and BRANCH targets) verbatim.
+            body = [ins.model_copy(deep=True) for ins in sanitized_stream.instructions]
+            if not any(i.opcode == Opcode.UNIFY for i in body):
+                for ins in body:
+                    if ins.opcode == Opcode.BRANCH and isinstance(ins.params.get("target_pc"), int):
+                        ins.params = dict(ins.params)
+                        ins.params["target_pc"] = int(ins.params["target_pc"]) + 1
+                body.insert(
+                    0,
+                    Instruction(
+                        opcode=Opcode.UNIFY,
+                        params={"pattern": {"id": "?target"}, "bind": "$r0"},
+                        cost_estimate=10,
+                    ),
                 )
-            ]
+            if not body or body[-1].opcode != Opcode.RETURN:
+                body.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
+            verified_from_source = True
         else:
+            # Missing source_stream: retain an observational candidate without inventing EXECUTE ops.
             body = [
-                Instruction(
-                    opcode=Opcode.EXECUTE,
-                    params={"capability": cap, "params": {"target": "$r0"}},
-                    cost_estimate=20,
-                )
-                for cap in receipt.capabilities_used
-                if allowlist.classify(cap) == "allowed"
-            ]
-        if not any(i.opcode == Opcode.UNIFY for i in body):
-            body.insert(
-                0,
                 Instruction(
                     opcode=Opcode.UNIFY,
                     params={"pattern": {"id": "?target"}, "bind": "$r0"},
                     cost_estimate=10,
                 ),
-            )
-        body.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
+                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+            ]
 
         compiled_stream = InstructionStream(
             author="skill_compiler",
@@ -84,24 +93,49 @@ class SkillCompiler:
             or f"Homoiconic skill compiled from receipt {receipt.execution_id}",
             instructions=body,
         )
+        effective_params = extracted_params or [
+            {"name": "target", "required": False, "default": None}
+        ]
+        stream_issues = [
+            iss
+            for iss in verify_stream(
+                compiled_stream, allowlist=allowlist, parameters=effective_params
+            )
+            if iss.severity == "error"
+        ]
+        if stream_issues:
+            raise ValueError(
+                f"Compiled skill stream failed static verification: {stream_issues[0].message}"
+            )
+
+        lifecycle = NodeLifecycle.ACTIVE if verified_from_source else NodeLifecycle.OBSERVED
+        tags = (
+            ["compiled_skill", "surface_sanitized", skill_name]
+            if verified_from_source
+            else ["compiled_skill", "observational_candidate", skill_name]
+        )
         return SkillNode(
             id=f"skill_{uuid.uuid4().hex[:8]}",
             skill_name=skill_name,
             description=description or f"Auto-compiled skill from receipt {receipt.execution_id}",
-            parameters=extracted_params or [{"name": "target", "required": False, "default": None}],
+            parameters=effective_params,
             precondition_pattern={"capabilities": list(receipt.capabilities_used)},
             postcondition_pattern={"skill_name": skill_name, "target": "?target"},
             bytecode_stream=compiled_stream.model_dump(),
-            alpha_success=2.0 if receipt.success else 1.0,
+            alpha_success=2.0 if (receipt.success and verified_from_source) else 1.0,
             beta_failure=1.0 if receipt.success else 2.0,
-            success_rate=1.0 if receipt.success else 0.0,
-            invocation_count=1,
-            lifecycle=NodeLifecycle.ACTIVE,
+            success_rate=1.0 if (receipt.success and verified_from_source) else 0.0,
+            invocation_count=1 if verified_from_source else 0,
+            lifecycle=lifecycle,
             provenance=Provenance(
                 created_by="skill_compiler", reasoning_step=receipt.final_snapshot_version
             ),
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
-            tags=["compiled_skill", "surface_sanitized", skill_name],
+            properties={
+                "verified_from_source": verified_from_source,
+                "observed_capabilities": list(receipt.capabilities_used),
+            },
+            tags=tags,
         )
 
 

@@ -66,6 +66,7 @@ class CapabilityResourceLimits:
     max_memory_mb: int = 512
     max_api_calls: int = 10
     timeout_seconds: float = 10.0
+    strict_resource_limits: bool = False
 
 
 _FS_TERMS = {
@@ -460,8 +461,10 @@ def _sandboxed_child_main(
 ) -> None:
     """Spawn-child entry: install isolation, run the executor, reply on the pipe."""
     import asyncio
+    import json
     import os
     import resource
+    import shutil
     import sys
     import tempfile
 
@@ -477,111 +480,124 @@ def _sandboxed_child_main(
             os.environ.pop(env_name, None)
 
     try:
-        cpu = max(1, int(resource_limits.max_cpu_seconds))
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-    except (ValueError, OSError, AttributeError):
-        pass
-    try:
-        target = _compute_rlimit_as_bytes(
-            resource_limits.max_memory_mb,
-            virtual_bytes=_current_process_virtual_bytes(),
-            cur_hard=resource.getrlimit(resource.RLIMIT_AS)[1],
-            rlim_infinity=resource.RLIM_INFINITY,
-        )
-        resource.setrlimit(resource.RLIMIT_AS, (target, target))
-    except (ValueError, OSError, AttributeError):
-        pass  # RLIMIT_AS unsupported on some platforms (e.g. macOS)
-
-    allow_net = permissions.allow_network
-    allow_sub = permissions.allow_subprocess
-    allow_fs = permissions.allow_filesystem
-
-    def _allowed_read_prefixes() -> tuple[str, ...]:
-        import site
-
-        roots = {
-            workdir,
-            "/dev",
-            os.path.realpath(sys.prefix),
-            os.path.realpath(sys.base_prefix),
-        }
         try:
-            for p in site.getsitepackages():
-                roots.add(os.path.realpath(p))
-        except (AttributeError, OSError):
-            pass
+            cpu = max(1, int(resource_limits.max_cpu_seconds))
+            _, cur_cpu_hard = resource.getrlimit(resource.RLIMIT_CPU)
+            if cur_cpu_hard != resource.RLIM_INFINITY:
+                cpu_target = min(cpu, cur_cpu_hard)
+                cpu_hard = cur_cpu_hard
+            else:
+                cpu_target = cpu
+                cpu_hard = cpu
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_target, cpu_hard))
+        except (ValueError, OSError, AttributeError) as exc:
+            if resource_limits.strict_resource_limits or sys.platform != "win32":
+                raise PermissionError(f"sandbox failed to enforce RLIMIT_CPU: {exc}") from exc
+            logger.warning("Sandbox RLIMIT_CPU unavailable on %s: %s", sys.platform, exc)
+
         try:
-            import hbllm
+            target = _compute_rlimit_as_bytes(
+                resource_limits.max_memory_mb,
+                virtual_bytes=_current_process_virtual_bytes(),
+                cur_hard=resource.getrlimit(resource.RLIMIT_AS)[1],
+                rlim_infinity=resource.RLIM_INFINITY,
+            )
+            resource.setrlimit(resource.RLIMIT_AS, (target, target))
+        except (ValueError, OSError, AttributeError) as exc:
+            # macOS kernels reject RLIMIT_AS updates below inherited dyld mappings;
+            # fail closed in strict mode or on Linux where RLIMIT_AS is mandatory.
+            if resource_limits.strict_resource_limits or sys.platform.startswith("linux"):
+                raise PermissionError(f"sandbox failed to enforce RLIMIT_AS: {exc}") from exc
+            logger.warning("Sandbox RLIMIT_AS unavailable on %s: %s", sys.platform, exc)
 
-            roots.add(os.path.realpath(os.path.dirname(hbllm.__file__)))
-        except (ImportError, AttributeError, OSError):
-            pass
-        return tuple(roots)
+        allow_net = permissions.allow_network
+        allow_sub = permissions.allow_subprocess
+        allow_fs = permissions.allow_filesystem
 
-    read_roots = _allowed_read_prefixes() if not allow_fs else ()
+        def _allowed_read_prefixes() -> tuple[str, ...]:
+            import site
 
-    def _within_prefix(path_str: str, prefix: str) -> bool:
-        return path_str == prefix or path_str.startswith(prefix.rstrip(os.sep) + os.sep)
+            roots = {
+                workdir,
+                "/dev",
+                os.path.realpath(sys.prefix),
+                os.path.realpath(sys.base_prefix),
+            }
+            try:
+                for p in site.getsitepackages():
+                    roots.add(os.path.realpath(p))
+            except (AttributeError, OSError):
+                pass
+            try:
+                import hbllm
 
-    def _audit(event: str, args: tuple) -> None:
-        if event == "import":
-            module_name = str(args[0]).split(".", 1)[0] if args else ""
-            if module_name in {"ctypes", "_ctypes", "cffi"}:
-                raise PermissionError(f"sandbox denied FFI import: {module_name}")
-        if not allow_net and event in {
-            "socket.connect",
-            "socket.connect_ex",
-            "socket.bind",
-            "socket.getaddrinfo",
-            "socket.sendto",
-            "socket.sendmsg",
-        }:
-            raise PermissionError(f"sandbox denied network operation: {event}")
-        if not allow_sub and event.split("(", 1)[0] in {
-            "subprocess.Popen",
-            "os.system",
-            "os.exec",
-            "os.posix_spawn",
-            "os.fork",
-        }:
-            raise PermissionError(f"sandbox denied subprocess operation: {event}")
-        if not allow_fs:
-            if event == "open":
-                path = args[0]
-                mode = args[1] if len(args) > 1 else "r"
-                flags = args[2] if len(args) > 2 else 0
-                resolved = os.path.realpath(str(path))
-                write_flags = (
-                    getattr(os, "O_WRONLY", 1)
-                    | getattr(os, "O_RDWR", 2)
-                    | getattr(os, "O_CREAT", 64)
-                    | getattr(os, "O_TRUNC", 512)
-                    | getattr(os, "O_APPEND", 1024)
-                )
-                is_write = (
-                    isinstance(mode, str) and any(m in mode for m in ("w", "a", "x", "+"))
-                ) or (mode is None and isinstance(flags, int) and bool(flags & write_flags))
-                if is_write:
+                roots.add(os.path.realpath(os.path.dirname(hbllm.__file__)))
+            except (ImportError, AttributeError, OSError):
+                pass
+            return tuple(roots)
+
+        read_roots = _allowed_read_prefixes() if not allow_fs else ()
+
+        def _within_prefix(path_str: str, prefix: str) -> bool:
+            return path_str == prefix or path_str.startswith(prefix.rstrip(os.sep) + os.sep)
+
+        def _audit(event: str, args: tuple) -> None:
+            if event == "import":
+                module_name = str(args[0]).split(".", 1)[0] if args else ""
+                if module_name in {"ctypes", "_ctypes", "cffi"}:
+                    raise PermissionError(f"sandbox denied FFI import: {module_name}")
+            if not allow_net and event in {
+                "socket.connect",
+                "socket.connect_ex",
+                "socket.bind",
+                "socket.getaddrinfo",
+                "socket.sendto",
+                "socket.sendmsg",
+            }:
+                raise PermissionError(f"sandbox denied network operation: {event}")
+            if not allow_sub and event.split("(", 1)[0] in {
+                "subprocess.Popen",
+                "os.system",
+                "os.exec",
+                "os.posix_spawn",
+                "os.fork",
+            }:
+                raise PermissionError(f"sandbox denied subprocess operation: {event}")
+            if not allow_fs:
+                if event == "open":
+                    path = args[0]
+                    mode = args[1] if len(args) > 1 else "r"
+                    flags = args[2] if len(args) > 2 else 0
+                    resolved = os.path.realpath(str(path))
+                    write_flags = (
+                        getattr(os, "O_WRONLY", 1)
+                        | getattr(os, "O_RDWR", 2)
+                        | getattr(os, "O_CREAT", 64)
+                        | getattr(os, "O_TRUNC", 512)
+                        | getattr(os, "O_APPEND", 1024)
+                    )
+                    is_write = (
+                        isinstance(mode, str) and any(m in mode for m in ("w", "a", "x", "+"))
+                    ) or (mode is None and isinstance(flags, int) and bool(flags & write_flags))
+                    if is_write:
+                        if not _within_prefix(resolved, workdir):
+                            raise PermissionError(f"sandbox denied filesystem write: {path}")
+                    elif not any(_within_prefix(resolved, r) for r in read_roots):
+                        raise PermissionError(f"sandbox denied filesystem read: {path}")
+                elif event in {"os.unlink", "os.remove", "os.rmdir", "os.mkdir", "os.chmod"}:
+                    resolved = os.path.realpath(str(args[0])) if args else ""
                     if not _within_prefix(resolved, workdir):
-                        raise PermissionError(f"sandbox denied filesystem write: {path}")
-                elif not any(_within_prefix(resolved, r) for r in read_roots):
-                    raise PermissionError(f"sandbox denied filesystem read: {path}")
-            elif event in {"os.unlink", "os.remove", "os.rmdir", "os.mkdir", "os.chmod"}:
-                resolved = os.path.realpath(str(args[0])) if args else ""
-                if not _within_prefix(resolved, workdir):
-                    raise PermissionError(f"sandbox denied filesystem mutation ({event}): {args}")
-            elif event == "os.rename":
-                for p in args[:2]:
-                    resolved = os.path.realpath(str(p))
-                    if not _within_prefix(resolved, workdir):
-                        raise PermissionError(f"sandbox denied filesystem rename: {p}")
+                        raise PermissionError(
+                            f"sandbox denied filesystem mutation ({event}): {args}"
+                        )
+                elif event == "os.rename":
+                    for p in args[:2]:
+                        resolved = os.path.realpath(str(p))
+                        if not _within_prefix(resolved, workdir):
+                            raise PermissionError(f"sandbox denied filesystem rename: {p}")
 
-    sys.addaudithook(_audit)
+        sys.addaudithook(_audit)
 
-    import json
-    import shutil
-
-    try:
         executor, params = pickle.loads(payload)  # noqa: S301 # nosec B301
         result = asyncio.run(executor.execute(params))
         conn.send_bytes(json.dumps(["ok", result], default=str).encode("utf-8"))

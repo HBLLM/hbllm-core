@@ -10,7 +10,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from collections.abc import Iterable, Iterator, Sequence
+import threading
+import time
+import uuid
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +32,30 @@ from hbllm.hcir.planning.output_compiler import (
 from hbllm.hcir.reasoning.evidence_bundle import NavigatorTaskMode
 from hbllm.hcir.reasoning.mathematical_corpus_bridge import MathematicalCorpusEngine
 from hbllm.hcir.reasoning.operators.context_navigator import ContextNavigatorOperator
+from hbllm.hcir.reasoning.quantitative_conflicts import (
+    AcceptanceTolerancePolicy,
+    CollectionConflictAnalyzer,
+    ConflictClassification,
+    index_collection_claims,
+    index_document_claims,
+)
+from hbllm.hcir.stores.claim_store import (
+    IClaimStore,
+    InMemoryClaimStore,
+    PostgresClaimStore,
+    SQLiteClaimStore,
+)
+from hbllm.hcir.stores.evidence_audit_store import (
+    IEvidenceAuditStore,
+    InMemoryEvidenceAuditStore,
+    PostgresEvidenceAuditStore,
+    SQLiteEvidenceAuditStore,
+)
 from hbllm.hcir.stores.hybrid_span_index import DenseVectorIndex, HybridSpanIndex
 from hbllm.hcir.stores.postgres_span_store import PostgresSpanStore
 from hbllm.hcir.stores.span_store import (
+    ApprovalStatus,
+    DocumentManifest,
     InMemorySpanStore,
     ISpanStore,
     SQLiteSpanStore,
@@ -60,6 +84,8 @@ class LargeIOService:
         *,
         db_path: str | Path | None = None,
         span_store: ISpanStore | None = None,
+        claim_store: IClaimStore | None = None,
+        audit_store: IEvidenceAuditStore | None = None,
         hybrid_index: HybridSpanIndex | None = None,
         hierarchical_index: HierarchicalCorpusIndex | None = None,
         workspace: Any | None = None,
@@ -73,6 +99,8 @@ class LargeIOService:
     ) -> None:
         self._db_path = os.fspath(db_path) if db_path is not None else None
         self._owns_span_store = span_store is None
+        self._owns_claim_store = claim_store is None
+        self._owns_audit_store = audit_store is None
         if span_store is not None:
             self.span_store = span_store
         elif self._db_path is not None:
@@ -82,6 +110,24 @@ class LargeIOService:
                 self.span_store = SQLiteSpanStore(self._db_path)
         else:
             self.span_store = InMemorySpanStore()
+        if claim_store is not None:
+            self.claim_store: IClaimStore = claim_store
+        elif self._db_path is not None:
+            if _is_postgres_dsn(self._db_path):
+                self.claim_store = PostgresClaimStore(dsn=self._db_path)
+            else:
+                self.claim_store = SQLiteClaimStore(self._db_path)
+        else:
+            self.claim_store = InMemoryClaimStore()
+        if audit_store is not None:
+            self.audit_store: IEvidenceAuditStore = audit_store
+        elif self._db_path is not None:
+            if _is_postgres_dsn(self._db_path):
+                self.audit_store = PostgresEvidenceAuditStore(dsn=self._db_path)
+            else:
+                self.audit_store = SQLiteEvidenceAuditStore(self._db_path)
+        else:
+            self.audit_store = InMemoryEvidenceAuditStore()
         self.hybrid_index = hybrid_index or HybridSpanIndex(
             use_native=True, dense_encoder=dense_encoder
         )
@@ -91,6 +137,7 @@ class LargeIOService:
             use_native_graph=True
         )
         self._workspace = workspace
+        self._lock = threading.RLock()
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
@@ -163,8 +210,9 @@ class LargeIOService:
         )
 
     def rehydrate_from_store(self) -> int:
-        """Rebuild in-memory hybrid & hierarchy indexes from persisted span stores."""
+        """Rebuild hybrid, hierarchy, claim, and collection state from persisted span stores."""
         reloaded = 0
+        seen_collections: set[tuple[str, str, str]] = set()
         for tenant_id, doc_id in self.span_store.list_all_documents():
             spans = self.span_store.list_document_spans(tenant_id, doc_id)
             for sp in spans:
@@ -188,7 +236,40 @@ class LargeIOService:
                 candidate_extractor=self._candidate_extractor,
                 use_discourse_propositions=len(spans) <= 200,
             )
+            manifest = self.span_store.get_document_manifest(tenant_id, doc_id)
+            if manifest is not None:
+                seen_collections.add((tenant_id, manifest.project_id, manifest.collection_id))
             reloaded += 1
+
+        for tenant_id, project_id, collection_id in sorted(seen_collections):
+            existing_cols = {
+                (c["project_id"], c["collection_id"])
+                for c in self.audit_store.list_collections(tenant_id, project_id=project_id)
+            }
+            if (project_id, collection_id) not in existing_cols:
+                now_ts = time.time()
+                self.audit_store.upsert_collection(
+                    tenant_id,
+                    project_id,
+                    collection_id,
+                    collection_id,
+                    {},
+                    now_ts,
+                    now_ts,
+                )
+            self.hierarchical_index.build_collection_from_span_store(
+                self.span_store,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+            )
+            index_collection_claims(
+                self.span_store,
+                self.claim_store,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+            )
         return reloaded
 
     def attach_verifiers(self, verifiers: Sequence[UnitVerifier]) -> None:
@@ -228,6 +309,14 @@ class LargeIOService:
             self.span_store, (SQLiteSpanStore, PostgresSpanStore)
         ):
             self.span_store.close()
+        if self._owns_claim_store and isinstance(
+            self.claim_store, (SQLiteClaimStore, PostgresClaimStore)
+        ):
+            self.claim_store.close()
+        if self._owns_audit_store and isinstance(
+            self.audit_store, (SQLiteEvidenceAuditStore, PostgresEvidenceAuditStore)
+        ):
+            self.audit_store.close()
 
     @property
     def cognition_provider(self) -> CognitionProvider | None:
@@ -529,6 +618,612 @@ class LargeIOService:
             out["report_passed"] = res.report_result.passed
             out["report_text"] = "".join(self.stream_compiled(res.report_result))
         return out
+
+    # ─── Multi-Document Evidence Collections & Replay (Phase 3B) ──────────────
+
+    @staticmethod
+    def _check_project_auth(
+        project_id: str,
+        authorized_project_ids: Sequence[str] | None,
+    ) -> None:
+        if authorized_project_ids is not None and project_id not in authorized_project_ids:
+            raise PermissionError(f"Project '{project_id}' is not authorized for caller")
+
+    @staticmethod
+    def _resolve_page_number(doc_metadata: Mapping[str, Any], byte_start: int) -> int | None:
+        raw_bounds = doc_metadata.get("page_boundaries")
+        if not isinstance(raw_bounds, Sequence) or isinstance(raw_bounds, (str, bytes)):
+            return None
+        for entry in raw_bounds:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                p_num = int(entry["page"])
+                b0 = int(entry["byte_start"])
+                b1 = int(entry["byte_end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if b0 <= byte_start <= b1:
+                return p_num
+        return None
+
+    def register_collection(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str,
+        name: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Register or update metadata for a tenant/project evidence collection."""
+        self._check_project_auth(project_id, authorized_project_ids)
+        clean_cid = str(collection_id).strip()
+        if not clean_cid:
+            raise ValueError("collection_id must be a non-empty string")
+        clean_pid = str(project_id or "default").strip() or "default"
+        now_ts = time.time()
+        existing_map = {
+            (c["project_id"], c["collection_id"]): c
+            for c in self.audit_store.list_collections(tenant_id, project_id=clean_pid)
+        }
+        existing = existing_map.get((clean_pid, clean_cid))
+        record = self.audit_store.upsert_collection(
+            tenant_id,
+            clean_pid,
+            clean_cid,
+            str(name or (existing["name"] if existing else clean_cid)),
+            dict(metadata)
+            if metadata is not None
+            else dict(existing["metadata"] if existing else {}),
+            float(existing["created_at"]) if existing else now_ts,
+            now_ts,
+        )
+        docs = self.span_store.list_documents(
+            tenant_id,
+            project_id=clean_pid,
+            collection_id=clean_cid,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        return {**record, "document_count": len(docs)}
+
+    def list_collections(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List authorized evidence collections for *tenant_id* (optionally filtered by *project_id*)."""
+        if project_id is not None:
+            self._check_project_auth(project_id, authorized_project_ids)
+        manifests = self.span_store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        counts: dict[tuple[str, str], int] = {}
+        for m in manifests:
+            pk = (m.project_id, m.collection_id)
+            counts[pk] = counts.get(pk, 0) + 1
+
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for rec in self.audit_store.list_collections(
+            tenant_id,
+            project_id=project_id,
+            authorized_project_ids=authorized_project_ids,
+        ):
+            pk = (rec["project_id"], rec["collection_id"])
+            merged[pk] = {**rec, "document_count": counts.get(pk, 0)}
+        for (p_id, c_id), cnt in counts.items():
+            if (p_id, c_id) not in merged:
+                merged[(p_id, c_id)] = {
+                    "tenant_id": tenant_id,
+                    "project_id": p_id,
+                    "collection_id": c_id,
+                    "name": c_id,
+                    "metadata": {},
+                    "document_count": cnt,
+                }
+        return [merged[k] for k in sorted(merged)]
+
+    @staticmethod
+    def _manifest_to_dict(m: DocumentManifest) -> dict[str, Any]:
+        return {
+            "tenant_id": m.tenant_id,
+            "doc_id": m.doc_id,
+            "project_id": m.project_id,
+            "collection_id": m.collection_id,
+            "revision_id": m.revision_id,
+            "doc_lineage_id": m.effective_lineage_id,
+            "effective_from": m.effective_from,
+            "effective_until": m.effective_until,
+            "approval_status": m.approval_status.value,
+            "approved_at": m.approved_at,
+            "supersedes_doc_id": m.supersedes_doc_id,
+            "amends_doc_id": m.amends_doc_id,
+            "amended_clauses": list(m.amended_clauses),
+            "span_count": m.span_count,
+            "total_bytes": m.total_bytes,
+            "total_chars": m.total_chars,
+            "total_tokens_est": m.total_tokens_est,
+            "content_hash": m.content_hash,
+            "ingested_at": m.ingested_at,
+            "doc_metadata": dict(m.doc_metadata),
+        }
+
+    def list_collection_documents(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str = "default",
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return authoritative ``DocumentManifest`` summaries for a collection."""
+        self._check_project_auth(project_id, authorized_project_ids)
+        manifests = self.span_store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
+        return [self._manifest_to_dict(m) for m in manifests]
+
+    def ingest_collection_document(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str = "default",
+        doc_id: str,
+        content: str | bytes,
+        revision_id: str = "rev-1",
+        doc_lineage_id: str = "",
+        effective_from: str | None = None,
+        effective_until: str | None = None,
+        approval_status: ApprovalStatus | str = ApprovalStatus.APPROVED,
+        approved_at: str | None = None,
+        supersedes_doc_id: str | None = None,
+        amends_doc_id: str | None = None,
+        amended_clauses: Sequence[str] = (),
+        doc_metadata: Mapping[str, Any] | None = None,
+        target_span_bytes: int = 6144,
+        min_span_bytes: int = 2048,
+        overlap_bytes: int = 256,
+        authorized_project_ids: Sequence[str] | None = None,
+        rebuild_collection_graph: bool = True,
+    ) -> dict[str, Any]:
+        """Ingest an enterprise document into an authorized collection with immutability enforcement."""
+        self._check_project_auth(project_id, authorized_project_ids)
+        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
+        if existing is not None and existing.is_immutable:
+            raise ValueError(
+                f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
+                f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
+            )
+        if existing is not None:
+            self.hybrid_index.remove_document(tenant_id, doc_id)
+            self.hierarchical_index.remove_document(tenant_id, doc_id)
+            self.span_store.delete_document(tenant_id, doc_id)
+            self.claim_store.delete_document_claims(tenant_id, doc_id)
+
+        resolved_status = (
+            approval_status
+            if isinstance(approval_status, ApprovalStatus)
+            else ApprovalStatus(str(approval_status).strip().lower())
+        )
+        manifest: DocumentManifest = ingest_text(
+            self.span_store,
+            content,
+            tenant_id=tenant_id,
+            doc_id=doc_id,
+            target_span_bytes=target_span_bytes,
+            min_span_bytes=min_span_bytes,
+            overlap_bytes=overlap_bytes,
+            workspace=self._workspace,
+            hybrid_index=self.hybrid_index,
+            claim_store=self.claim_store,
+            project_id=project_id,
+            collection_id=collection_id,
+            revision_id=revision_id,
+            doc_lineage_id=doc_lineage_id or doc_id,
+            effective_from=effective_from,
+            effective_until=effective_until,
+            approval_status=resolved_status,
+            approved_at=approved_at,
+            supersedes_doc_id=supersedes_doc_id,
+            amends_doc_id=amends_doc_id,
+            amended_clauses=tuple(amended_clauses),
+            doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
+        )
+
+        col_manifests = self.span_store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        indexed_claims = index_document_claims(
+            self.span_store,
+            self.claim_store,
+            tenant_id=tenant_id,
+            doc_id=doc_id,
+            doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+        )
+        if rebuild_collection_graph:
+            self.hierarchical_index.build_collection_from_span_store(
+                self.span_store,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                candidate_extractor=self._candidate_extractor,
+            )
+
+        existing_cols = {
+            (c["project_id"], c["collection_id"])
+            for c in self.audit_store.list_collections(tenant_id, project_id=project_id)
+        }
+        if (project_id, collection_id) not in existing_cols:
+            now_ts = time.time()
+            self.audit_store.upsert_collection(
+                tenant_id,
+                project_id,
+                collection_id,
+                collection_id,
+                {},
+                now_ts,
+                now_ts,
+            )
+
+        return {
+            **self._manifest_to_dict(manifest),
+            "indexed_claim_count": len(indexed_claims),
+        }
+
+    def _serialize_classified_conflict(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        collection_id: str,
+        cf_dict: Mapping[str, Any],
+        execution_id: str | None = None,
+    ) -> dict[str, Any]:
+        conflict_id = str(cf_dict["conflict_id"])
+        record: dict[str, Any] = {
+            "conflict_id": conflict_id,
+            "conflict_class": str(cf_dict["conflict_class"]),
+            "doc_a": str(cf_dict["doc_a"]),
+            "doc_b": str(cf_dict["doc_b"]),
+            "span_a": str(cf_dict["span_a"]),
+            "span_b": str(cf_dict["span_b"]),
+            "claim_a_text": str(cf_dict["claim_a_text"]),
+            "claim_b_text": str(cf_dict["claim_b_text"]),
+            "canonical_unit": str(cf_dict["canonical_unit"]),
+            "value_a_canonical": list(cf_dict.get("value_a_canonical", ())),
+            "value_b_canonical": list(cf_dict.get("value_b_canonical", ())),
+            "lineage_explanation": str(cf_dict["lineage_explanation"]),
+            "reasoning_path": [list(e) for e in cf_dict.get("reasoning_path", ())],
+            "requires_human_review": bool(cf_dict["requires_human_review"]),
+            "project_id": project_id,
+            "collection_id": collection_id,
+            "execution_id": execution_id,
+        }
+        self.audit_store.upsert_conflict(tenant_id, record)
+        stored = self.audit_store.get_conflict(tenant_id, conflict_id)
+        return stored if stored is not None else record
+
+    async def query_collection(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str = "default",
+        query: str,
+        mode: NavigatorTaskMode | str = NavigatorTaskMode.LOCAL,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+        top_k: int = 8,
+        max_hops: int = 3,
+        max_items: int = 16,
+        max_bundle_tokens: int = 4096,
+        enum_pattern: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        tolerance_policy: AcceptanceTolerancePolicy | None = None,
+        use_transducer: bool = False,
+    ) -> dict[str, Any]:
+        """Run a multi-document hydrated evidence query with deterministic replay tracking."""
+        self._check_project_auth(project_id, authorized_project_ids)
+        nav_mode = (
+            mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
+        )
+        t0 = time.perf_counter()
+        execution_id = f"exec_{uuid.uuid4().hex[:12]}"
+
+        bundle, budget_exhausted = self.navigator.navigate_collection(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            query=query,
+            mode=nav_mode,
+            authorized_project_ids=authorized_project_ids,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+            top_k=top_k,
+            max_hops=max_hops,
+            max_bundle_tokens=max_bundle_tokens,
+            max_items=max_items,
+            enum_pattern=enum_pattern,
+            claim_store=self.claim_store,
+            tolerance_policy=tolerance_policy,
+        )
+
+        manifests = self.span_store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        manifest_by_id = {m.doc_id: m for m in manifests}
+
+        hydrated_items: list[dict[str, Any]] = []
+        for it in bundle.items:
+            m = manifest_by_id.get(it.doc_id)
+            meta = m.doc_metadata if m is not None else {}
+            probe_byte = (
+                it.localized_byte_start
+                if (it.localized_excerpt and it.localized_byte_start is not None)
+                else it.byte_start
+            )
+            page_no = self._resolve_page_number(meta, probe_byte)
+            hydrated_items.append(
+                {
+                    "span_id": it.span_id,
+                    "doc_id": it.doc_id,
+                    "revision_id": m.revision_id if m is not None else "",
+                    "doc_lineage_id": m.effective_lineage_id if m is not None else "",
+                    "approval_status": m.approval_status.value if m is not None else "",
+                    "effective_from": m.effective_from if m is not None else None,
+                    "page_number": page_no,
+                    "clause_ref": it.clause_ref,
+                    "section_path": list(it.section_path),
+                    "byte_start": it.byte_start,
+                    "byte_end": it.byte_end,
+                    "localized_byte_start": it.localized_byte_start,
+                    "localized_byte_end": it.localized_byte_end,
+                    "content_hash": it.content_hash,
+                    "excerpt": it.localized_excerpt or it.text_excerpt,
+                    "localized_excerpt": it.localized_excerpt,
+                    "full_span_excerpt": it.text_excerpt,
+                    "score": round(float(it.score), 4),
+                    "reasons": list(it.reasons),
+                }
+            )
+
+        raw_classified = bundle.provenance_summary.get("classified_conflicts", ())
+        conflicts = [
+            self._serialize_classified_conflict(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                cf_dict=cf,
+                execution_id=execution_id,
+            )
+            for cf in raw_classified
+        ]
+        reasoning_paths = [
+            [[str(src), str(rel), str(dst)] for src, rel, dst in path]
+            for path in bundle.graph_paths
+        ]
+
+        tokens_used = 0
+        provider_id = "pure-hcir"
+        confidence = float(bundle.confidence)
+        if bundle.abstained:
+            answer_text = f"[ABSTAINED] {bundle.abstention_reason}"
+        else:
+            brief_lines = [
+                f"[{item['doc_id']}@{item['revision_id']}] {item['excerpt'].strip()}"
+                for item in hydrated_items
+            ]
+            for cf in conflicts:
+                brief_lines.append(
+                    f"[{cf['conflict_class']}] {cf['doc_a']} vs {cf['doc_b']}: {cf['lineage_explanation']}"
+                )
+            if not brief_lines and bundle.enumerated_records:
+                brief_lines = [
+                    f"[ENUM {rec['doc_id']}] {rec['line']}" for rec in bundle.enumerated_records
+                ]
+            answer_text = "\n".join(brief_lines) or bundle.render_compact_brief(max_chars=4000)
+
+            if use_transducer and self._cognition_provider is not None:
+                req = CognitionRequest(
+                    intent="realize_collection_evidence",
+                    cognitive_state_summary={
+                        "query": query,
+                        "project_id": project_id,
+                        "collection_id": collection_id,
+                        "task_mode": nav_mode.value,
+                        "coverage_score": bundle.coverage_score,
+                        "conflicts": [cf["lineage_explanation"] for cf in conflicts[:8]],
+                        "brief": answer_text[:4000],
+                    },
+                    evidence_refs=[item["span_id"] for item in hydrated_items],
+                    constraints=[
+                        "Stay strictly grounded in cited spans and conflict classifications."
+                    ],
+                    reasoning_budget_tokens=min(8192, max_bundle_tokens + 2048),
+                )
+                thought = await self._cognition_provider.reason(req)
+                if thought.conclusion:
+                    answer_text = thought.conclusion
+                tokens_used = int(thought.tokens_used)
+                provider_id = thought.provider_id or "bounded-transducer"
+                if thought.confidence > 0:
+                    confidence = float(thought.confidence)
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        response = {
+            "execution_id": execution_id,
+            "tenant_id": tenant_id,
+            "project_id": project_id,
+            "collection_id": collection_id,
+            "as_of_date": as_of_date,
+            "mode": nav_mode.value,
+            "answer": answer_text,
+            "abstained": bundle.abstained,
+            "abstention_reason": bundle.abstention_reason,
+            "confidence": round(confidence, 4),
+            "provider_used": provider_id,
+            "evidence": hydrated_items,
+            "reasoning_paths": reasoning_paths,
+            "conflicts": conflicts,
+            "enumerated_records": list(bundle.enumerated_records),
+            "metrics": {
+                "latency_ms": latency_ms,
+                "partitions_scanned": bundle.partitions_scanned,
+                "total_partitions": bundle.total_partitions,
+                "coverage_score": bundle.coverage_score,
+                "completeness_satisfied": bundle.completeness_satisfied,
+                "budget_exhausted": budget_exhausted,
+                "llm_tokens_used": tokens_used,
+            },
+        }
+        self.audit_store.save_execution(
+            tenant_id,
+            execution_id,
+            project_id,
+            collection_id,
+            query,
+            nav_mode.value,
+            time.time(),
+            {**response, "include_superseded": include_superseded},
+        )
+        return response
+
+    def list_collection_conflicts(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str = "default",
+        collection_id: str = "default",
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+        conflict_class: ConflictClassification | str | None = None,
+        doc_id: str | None = None,
+        requires_human_review: bool | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        tolerance_policy: AcceptanceTolerancePolicy | None = None,
+    ) -> list[dict[str, Any]]:
+        """Analyze and return classified conflicts across an authorized project collection."""
+        self._check_project_auth(project_id, authorized_project_ids)
+        target_cls = (
+            conflict_class.value
+            if isinstance(conflict_class, ConflictClassification)
+            else (str(conflict_class).strip().lower() if conflict_class else None)
+        )
+        analyzer = CollectionConflictAnalyzer()
+        _claims, classified = analyzer.analyze_collection(
+            self.span_store,
+            tenant_id=tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+            hierarchical_index=self.hierarchical_index,
+            claim_store=self.claim_store,
+            tolerance_policy=tolerance_policy,
+        )
+        out: list[dict[str, Any]] = []
+        for cf in classified:
+            rec = self._serialize_classified_conflict(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                cf_dict={
+                    "conflict_id": cf.conflict_id,
+                    "conflict_class": cf.conflict_class.value,
+                    "doc_a": cf.doc_a,
+                    "doc_b": cf.doc_b,
+                    "span_a": cf.span_a,
+                    "span_b": cf.span_b,
+                    "claim_a_text": cf.claim_a_text,
+                    "claim_b_text": cf.claim_b_text,
+                    "canonical_unit": cf.canonical_unit,
+                    "value_a_canonical": cf.value_a_canonical,
+                    "value_b_canonical": cf.value_b_canonical,
+                    "lineage_explanation": cf.lineage_explanation,
+                    "reasoning_path": cf.reasoning_path,
+                    "requires_human_review": cf.requires_human_review,
+                },
+            )
+            if target_cls is not None and rec["conflict_class"] != target_cls:
+                continue
+            if doc_id is not None and doc_id not in (rec["doc_a"], rec["doc_b"]):
+                continue
+            if requires_human_review is not None and bool(rec["requires_human_review"]) != bool(
+                requires_human_review
+            ):
+                continue
+            out.append(rec)
+        return out
+
+    def get_known_conflict(
+        self,
+        *,
+        tenant_id: str,
+        conflict_id: str,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a persisted classified conflict owned by *tenant_id*."""
+        rec = self.audit_store.get_conflict(tenant_id, conflict_id)
+        if rec is None:
+            return None
+        self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        return rec
+
+    def attach_conflict_intervention(
+        self,
+        *,
+        tenant_id: str,
+        conflict_id: str,
+        intervention_id: str,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> bool:
+        """Persist the ADR 010 ``intervention_id`` linked to an escalated conflict."""
+        rec = self.audit_store.get_conflict(tenant_id, conflict_id)
+        if rec is None:
+            return False
+        self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        return self.audit_store.attach_conflict_intervention(
+            tenant_id, conflict_id, intervention_id
+        )
+
+    def get_execution_record(
+        self,
+        *,
+        tenant_id: str,
+        execution_id: str,
+        authorized_project_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a persisted evidence execution audit & replay record owned by *tenant_id*."""
+        rec = self.audit_store.get_execution(tenant_id, execution_id)
+        if rec is None:
+            return None
+        self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        return rec
 
 
 def build_artifact_blueprint_from_dicts(

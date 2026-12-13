@@ -111,9 +111,37 @@ def detect_oscillating_partial_step(
     action_id: str | int,
     param_key: str,
     reaches_top_goal: bool,
+    motion_vectors: Mapping[tuple[str | int, str], tuple[int, int]] | None = None,
 ) -> bool:
     """Reject non-terminal partial/subgoal transitions that ping-pong over visited states."""
-    if reaches_top_goal or not transition_graph:
+    if reaches_top_goal:
+        return False
+    if motion_vectors is not None and episode_trajectory:
+        vec = motion_vectors.get((action_id, param_key))
+        last_t = episode_trajectory[-1]
+        prev_vec = motion_vectors.get((last_t[1], last_t[2]))
+        if (
+            vec is not None
+            and prev_vec is not None
+            and (vec[0] + prev_vec[0] == 0 and vec[1] + prev_vec[1] == 0)
+        ):
+            recent_xy = [
+                (t[6].get("ego_r"), t[6].get("ego_c"))
+                for t in episode_trajectory[-6:]
+                if len(t) > 6 and isinstance(t[6], Mapping) and "ego_r" in t[6]
+            ]
+            if len(recent_xy) >= 3 and len(set(recent_xy)) <= 2:
+                return True
+            last_snap = last_t[6] if len(last_t) > 6 and isinstance(last_t[6], Mapping) else {}
+            if last_snap.get("sep_count") is not None:
+                recent_no_unlock = all(
+                    (t[6].get("sep_count") == last_snap.get("sep_count"))
+                    for t in episode_trajectory[-3:]
+                    if len(t) > 6 and isinstance(t[6], Mapping)
+                )
+                if recent_no_unlock and len(recent_xy) >= 4 and len(set(recent_xy[-4:])) <= 3:
+                    return True
+    if not transition_graph:
         return False
     edge = transition_graph.get(start_sig, {}).get((action_id, param_key))
     if edge is None:
@@ -226,6 +254,9 @@ def rank_pursuit_targets(
     obstacles: set[tuple[int, int]] | None = None,
     newly_unlocked_features: set[int] | None = None,
     cut_set_cells: set[tuple[int, int]] | None = None,
+    ego_pos: tuple[int, int] | None = None,
+    repeatable_visits: Mapping[tuple[tuple[int, int], int], int] | None = None,
+    max_repeatable_visits: int = 4,
 ) -> tuple[list[tuple[tuple[int, ...], Mapping[str, Any]]], set[tuple[int, int]]]:
     """Rank reachable candidate target entities by Spelke priors, Dirichlet risk, and novelty."""
     hard_fatal = hard_fatal_features if hard_fatal_features is not None else fatal_features
@@ -260,9 +291,18 @@ def rank_pursuit_targets(
             )
             already_stepped = any((aid, param_key_fn(prm)) in probed for aid, prm, _ in move_acts)
             is_goal = is_entity_of_kind(ent, terminal_success_features, terminal_success_shapes)
+            rep_cnt = (
+                int(repeatable_visits.get((epos, ef), 0)) if repeatable_visits is not None else 0
+            )
+            can_repeat = (
+                repeatable_visits is not None
+                and (epos, ef) in repeatable_visits
+                and rep_cnt < max_repeatable_visits
+                and (ego_pos is None or epos != ego_pos)
+            )
             if step_blocked and not unprobed_nm:
                 continue
-            if already_stepped and not unprobed_nm and not is_goal:
+            if already_stepped and not unprobed_nm and not is_goal and not can_repeat:
                 continue
             if ef in coupled_features and any(
                 int(o.get("feat", -1)) != ef and int(o.get("count", 0)) == 1 and o.get("reachable")
@@ -309,6 +349,7 @@ def rank_pursuit_targets(
                 0 if (is_wall_gate and not step_blocked) else 1,
                 0 if (newly_unlocked_features and ef in newly_unlocked_features) else 1,
                 0 if not step_blocked else 1,
+                1 if (already_stepped and can_repeat) else 0,
                 int(raw_gd if raw_gd is not None else 999),
             )
             out.append((pri, ent))
@@ -565,6 +606,7 @@ def rank_safe_fallback(
     memory_prior_fn: Callable[[str | int, dict[str, Any] | None], float],
     unsafe_fn: Callable[[bytes, str | int, dict[str, Any] | None], bool],
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
+    extra_score_fn: Callable[[str | int, dict[str, Any] | None], float] | None = None,
 ) -> PlanHop | None:
     """Rank safe fallback candidates by mutation, non-reversal, novelty, and progress bias."""
     progress_w = max(0.0, 1.0 - conflict_level)
@@ -579,7 +621,12 @@ def rank_safe_fallback(
         dest_visits = (
             -state_visit_counts.get(known_edge.next_sig, 0) if known_edge is not None else 0
         )
-        bias = progress_w * action_progress_bias.get((aid, pkey), 0.0) + memory_prior_fn(aid, prm)
+        extra_s = extra_score_fn(aid, prm) if extra_score_fn is not None else 0.0
+        bias = (
+            progress_w * action_progress_bias.get((aid, pkey), 0.0)
+            + memory_prior_fn(aid, prm)
+            + extra_s
+        )
         ranked.append((mutates, not_reversal, dest_visits, bias, -idx, aid, prm))
     if not ranked:
         return None
@@ -891,3 +938,107 @@ def plan_multi_step_rules(
     if not best_path:
         return None
     return best_path, best_dist
+
+
+def find_safe_calibration_move(
+    *,
+    mr: int,
+    mc: int,
+    shape: tuple[int, int],
+    motion_vectors: Mapping[tuple[str | int, str], tuple[int, int]],
+    unparam_avail: set[str | int],
+    barriers: set[tuple[int, int]],
+    all_entity_cells: set[tuple[int, int]],
+    fatal_positions: set[tuple[int, int]],
+    caution_cells: set[tuple[int, int]],
+    adj_caution_here: int,
+    edges0: Mapping[tuple[str | int, str], EdgeLike],
+    state_visit_counts: Mapping[bytes, int],
+    first_step_blocked_fn: Callable[[str | int], bool],
+) -> str | int | None:
+    """Find a 1-step or short BFS step reducing adjacency to unprobed caution entities."""
+    H, W = shape
+    safe_moves: list[tuple[int, int, int, str, str | int]] = []
+    for (m_aid, m_pk), (dr, dc) in motion_vectors.items():
+        if m_pk != "" or m_aid not in unparam_avail or first_step_blocked_fn(m_aid):
+            continue
+        nr, nc = mr + int(dr), mc + int(dc)
+        if not (0 <= nr < H and 0 <= nc < W):
+            continue
+        if (nr, nc) in barriers or (nr, nc) in all_entity_cells or (nr, nc) in fatal_positions:
+            continue
+        edge_m = edges0.get((m_aid, ""))
+        visits = state_visit_counts.get(edge_m.next_sig, 0) if edge_m is not None else 0
+        if visits >= 3:
+            continue
+        ortho_slip_risk = sum(
+            1
+            for sdr, sdc in ((int(dc), int(dr)), (-int(dc), -int(dr)))
+            if (mr + sdr, mc + sdc) in caution_cells
+        )
+        adj_caution_next = sum(
+            1
+            for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1))
+            if (nr + d2r, nc + d2c) in caution_cells
+        )
+        if adj_caution_next < adj_caution_here:
+            safe_moves.append((ortho_slip_risk, adj_caution_next, visits, str(m_aid), m_aid))
+    if safe_moves:
+        safe_moves.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return safe_moves[0][4]
+
+    bfs_cands: list[tuple[int, int, int, int, str, str | int]] = []
+    q_esc: deque[tuple[int, int, int, str | int | None, int, int]] = deque(
+        [(mr, mc, 0, None, 0, 0)]
+    )
+    seen_esc: set[tuple[int, int]] = {(mr, mc)}
+    popped_esc = 0
+    min_goal_depth: int | None = None
+    while q_esc and popped_esc < 48:
+        cr, cc, depth, first_aid, first_ortho, first_vis = q_esc.popleft()
+        popped_esc += 1
+        if min_goal_depth is not None and depth > min_goal_depth:
+            break
+        if depth > 0 and first_aid is not None:
+            adj_here = sum(
+                1
+                for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                if (cr + d2r, cc + d2c) in caution_cells
+            )
+            if adj_here < adj_caution_here:
+                min_goal_depth = depth
+                bfs_cands.append(
+                    (first_ortho, adj_here, first_vis, depth, str(first_aid), first_aid)
+                )
+                continue
+        if depth >= 6:
+            continue
+        for (m_aid, m_pk), (dr, dc) in motion_vectors.items():
+            if m_pk != "" or m_aid not in unparam_avail:
+                continue
+            nr, nc = cr + int(dr), cc + int(dc)
+            if not (0 <= nr < H and 0 <= nc < W) or (nr, nc) in seen_esc:
+                continue
+            if (nr, nc) in barriers or (nr, nc) in all_entity_cells or (nr, nc) in fatal_positions:
+                continue
+            f_aid, f_ortho, f_vis = first_aid, first_ortho, first_vis
+            if depth == 0:
+                if first_step_blocked_fn(m_aid):
+                    continue
+                edge_m = edges0.get((m_aid, ""))
+                vis0 = state_visit_counts.get(edge_m.next_sig, 0) if edge_m is not None else 0
+                if vis0 >= 2:
+                    continue
+                f_aid = m_aid
+                f_ortho = sum(
+                    1
+                    for sdr, sdc in ((int(dc), int(dr)), (-int(dc), -int(dr)))
+                    if (mr + sdr, mc + sdc) in caution_cells
+                )
+                f_vis = vis0
+            seen_esc.add((nr, nc))
+            q_esc.append((nr, nc, depth + 1, f_aid, f_ortho, f_vis))
+    if bfs_cands:
+        bfs_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        return bfs_cands[0][5]
+    return None

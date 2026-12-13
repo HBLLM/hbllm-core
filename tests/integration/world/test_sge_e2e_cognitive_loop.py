@@ -29,7 +29,7 @@ from hbllm.hcir.world.autonomous_epistemic_engine import (
     AutonomousEpistemicEngine,
     EmbodiedObservation,
 )
-from hbllm.hcir.world.cortical_grounding_bridge import CorticalGroundingBridge
+from hbllm.hcir.world.grounding import CorticalGroundingBridge
 
 
 class TestSGEEndToEndCognitiveLoop:

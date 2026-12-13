@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -32,6 +34,19 @@ class ActionValidationGateway:
         self._min_visibility_conf = min_visibility_confidence
         self._max_velocity = max_velocity
 
+    @staticmethod
+    def _payload_digest(payload: RenderedActionPayload) -> str:
+        body = {
+            "payload_id": payload.payload_id,
+            "intent_id": payload.intent_id,
+            "renderer_name": payload.renderer_name,
+            "execution_channel": payload.execution_channel,
+            "payload_data": payload.payload_data,
+            "target_entity_version": payload.target_entity_version,
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=repr)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
     def validate_action(
         self,
         intent: SymbolicActionIntent,
@@ -42,6 +57,11 @@ class ActionValidationGateway:
         rejection_reasons: list[str] = []
         requires_human_confirmation = False
         reversibility_verified = True
+
+        if payload.intent_id != intent.intent_id:
+            rejection_reasons.append(
+                f"Payload intent_id mismatch: expected {intent.intent_id}, got {payload.intent_id}"
+            )
 
         # Check 1: Target Identity & Visibility Check
         tracked_entities = world_state.get("tracked_entities", {})
@@ -93,6 +113,8 @@ class ActionValidationGateway:
             requires_human_confirmation=requires_human_confirmation,
             reversibility_verified=reversibility_verified,
             validated_at=time.time(),
+            intent_id=intent.intent_id,
+            payload_digest=self._payload_digest(payload),
         )
 
     def dispatch_action(
@@ -100,16 +122,48 @@ class ActionValidationGateway:
         intent: SymbolicActionIntent,
         payload: RenderedActionPayload,
         validation: ActionValidationResult,
+        *,
+        human_confirmed: bool = False,
     ) -> ActionExecutionRecord:
         """Transitions action to DISPATCHED state if authorized."""
         now = time.time()
+        rejection_reasons = list(validation.rejection_reasons)
         if not validation.is_authorized:
             return ActionExecutionRecord(
                 intent_id=intent.intent_id,
                 payload_id=payload.payload_id,
                 state=ActionLifecycleState.FAILED,
                 dispatched_at=now,
-                error_message=f"Validation rejected: {'; '.join(validation.rejection_reasons)}",
+                error_message=f"Validation rejected: {'; '.join(rejection_reasons)}",
+            )
+
+        binding_errors: list[str] = []
+        if payload.intent_id != intent.intent_id:
+            binding_errors.append(
+                f"payload.intent_id {payload.intent_id} != intent.intent_id {intent.intent_id}"
+            )
+        if validation.payload_id != payload.payload_id:
+            binding_errors.append(
+                f"validation.payload_id {validation.payload_id} != payload.payload_id {payload.payload_id}"
+            )
+        if validation.intent_id and validation.intent_id != intent.intent_id:
+            binding_errors.append(
+                f"validation.intent_id {validation.intent_id} != intent.intent_id {intent.intent_id}"
+            )
+        if validation.payload_digest and validation.payload_digest != self._payload_digest(payload):
+            binding_errors.append("Rendered payload mutated after validation")
+        if validation.requires_human_confirmation and not (
+            human_confirmed or bool(intent.context.get("human_confirmed", False))
+        ):
+            binding_errors.append("Irreversible action requires explicit human confirmation")
+
+        if binding_errors:
+            return ActionExecutionRecord(
+                intent_id=intent.intent_id,
+                payload_id=payload.payload_id,
+                state=ActionLifecycleState.FAILED,
+                dispatched_at=now,
+                error_message=f"Validation rejected: {'; '.join(binding_errors)}",
             )
 
         return ActionExecutionRecord(
@@ -161,13 +215,37 @@ class ActionValidationGateway:
             raise ValueError(f"Cannot verify outcome from non-reported state {record.state.value}")
 
         now = time.time()
+        if record.intent_id != intent.intent_id:
+            return ActionExecutionRecord(
+                intent_id=record.intent_id,
+                payload_id=record.payload_id,
+                state=ActionLifecycleState.FAILED,
+                dispatched_at=record.dispatched_at,
+                reported_at=record.reported_at,
+                verified_at=now,
+                outcome_verified=False,
+                surprise_detected=True,
+                error_message=(
+                    f"Outcome verification failed: record.intent_id {record.intent_id} "
+                    f"!= intent.intent_id {intent.intent_id}"
+                ),
+            )
+
         target_id = intent.target_ref.id
         target_obs = post_observation.get(target_id, {})
 
         mismatches: list[str] = []
-        for expected in intent.expected_outcomes:
-            if not self._check_expected_outcome(expected, target_obs, post_observation):
-                mismatches.append(f"Outcome not verified: {expected}")
+        if intent.expected_outcomes:
+            for expected in intent.expected_outcomes:
+                if not self._check_expected_outcome(expected, target_obs, post_observation):
+                    mismatches.append(f"Outcome not verified: {expected}")
+        else:
+            has_target_evidence = isinstance(target_obs, dict) and bool(target_obs)
+            explicit_success = post_observation.get("success")
+            if explicit_success is False or (
+                not has_target_evidence and explicit_success is not True
+            ):
+                mismatches.append("No verifiable post-observation evidence for action outcome")
 
         if not mismatches:
             return ActionExecutionRecord(
@@ -211,7 +289,7 @@ class ActionValidationGateway:
             return bool(target_info[precondition])
         elif precondition in world_state:
             return bool(world_state[precondition])
-        return True
+        return False
 
     @staticmethod
     def _check_expected_outcome(

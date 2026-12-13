@@ -8,6 +8,7 @@ Beliefs and state mutations are proposed as transactional operations or lifted t
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -38,25 +39,43 @@ class WorldBeliefNode:
 
     def update_distribution(self, likelihoods: dict[str, float]) -> dict[str, float]:
         """Perform normalized Bayesian posterior update on discrete state distribution."""
+        validated: dict[str, float] = {}
+        for k, raw_lh in likelihoods.items():
+            lh = float(raw_lh)
+            if not math.isfinite(lh) or lh < 0.0:
+                raise ValueError(
+                    f"Likelihood for state {k!r} must be finite and non-negative, got {raw_lh!r}"
+                )
+            validated[str(k)] = lh
+
         if not self.distribution:
-            self.distribution = {str(k): float(v) for k, v in likelihoods.items()}
-            total = sum(self.distribution.values())
+            total = sum(validated.values())
             if total > 0.0:
-                self.distribution = {k: v / total for k, v in self.distribution.items()}
+                self.distribution = {k: v / total for k, v in validated.items()}
+                map_state = max(self.distribution.items(), key=lambda x: x[1])
+                self.value = map_state[0]
+                self.confidence = map_state[1]
+            else:
+                self.distribution = {k: 0.0 for k in validated}
+                self.value = None
+                self.confidence = 0.0
+            self.last_updated = time.time()
             return self.distribution
 
-        unnormalized = {}
-        for state, prior in self.distribution.items():
-            lh = likelihoods.get(state, 1.0)
-            unnormalized[state] = prior * lh
-
+        unnormalized = {
+            state: prior * validated.get(state, 1.0) for state, prior in self.distribution.items()
+        }
         total = sum(unnormalized.values())
         if total > 0.0:
             self.distribution = {k: v / total for k, v in unnormalized.items()}
-            # Update value to maximum a posteriori (MAP) state
             map_state = max(self.distribution.items(), key=lambda x: x[1])
             self.value = map_state[0]
             self.confidence = map_state[1]
+        else:
+            # Zero total likelihood indicates unresolved contradiction rather than valid MAP.
+            self.distribution = {k: 0.0 for k in unnormalized}
+            self.value = None
+            self.confidence = 0.0
         self.last_updated = time.time()
         return self.distribution
 
@@ -86,12 +105,30 @@ class WorldBeliefNode:
                     "predicate": self.predicate,
                     "value": self.value,
                     "confidence": self.confidence,
+                    "distribution": dict(self.distribution),
                     "evidence_sources": list(self.evidence_sources),
                     "is_latent": self.is_latent,
                     "last_updated": self.last_updated,
                 },
             )
         ]
+
+    @classmethod
+    def from_node_data(cls, node_data: dict[str, Any]) -> WorldBeliefNode:
+        """Rehydrate a WorldBeliefNode (including full posterior distribution) from HCIR payload."""
+        raw_dist = node_data.get("distribution")
+        dist = {str(k): float(v) for k, v in raw_dist.items()} if isinstance(raw_dist, dict) else {}
+        return cls(
+            belief_id=str(node_data.get("belief_id") or node_data.get("id") or ""),
+            subject=str(node_data.get("subject", "")),
+            predicate=str(node_data.get("predicate", "has_state")),
+            value=node_data.get("value"),
+            confidence=float(node_data.get("confidence", 0.9)),
+            evidence_sources=list(node_data.get("evidence_sources") or []),
+            last_updated=float(node_data.get("last_updated", time.time())),
+            is_latent=bool(node_data.get("is_latent", False)),
+            distribution=dist,
+        )
 
 
 class WorldBeliefGraph:
@@ -120,22 +157,55 @@ class WorldBeliefGraph:
         )
 
     def ingest_hypotheses(self, hypotheses: list[InterpretedBeliefHypothesis]) -> None:
-        """Incorporate interpreted hypotheses into belief graph."""
+        """Incorporate interpreted hypotheses into belief graph without dropping provenance."""
         for hyp in hypotheses:
             belief_id = f"b_{hyp.subject}_{hyp.predicate}"
             existing = self._beliefs.get(belief_id)
-            sources = [hyp.evidence_source]
-            if existing and hyp.evidence_source not in existing.evidence_sources:
-                sources = existing.evidence_sources + [hyp.evidence_source]
+            sources = list(existing.evidence_sources) if existing is not None else []
+            if hyp.evidence_source and hyp.evidence_source not in sources:
+                sources.append(hyp.evidence_source)
+
+            dist: dict[str, float] = (
+                dict(existing.distribution)
+                if existing is not None and existing.distribution
+                else {}
+            )
+            if existing is not None and not dist and existing.value is not None:
+                dist[str(existing.value)] = max(0.0, min(1.0, float(existing.confidence)))
+
+            val_key = str(hyp.value)
+            hyp_conf = max(0.0, min(1.0, float(hyp.confidence)))
+            if dist:
+                # Merge competing alternative mass and renormalize rather than erasing prior beliefs.
+                dist[val_key] = dist.get(val_key, 0.0) + hyp_conf
+                tot = sum(dist.values())
+                if tot > 0.0:
+                    dist = {k: v / tot for k, v in dist.items()}
+                best_k, best_p = max(dist.items(), key=lambda kv: kv[1])
+                eff_val: Any = (
+                    hyp.value
+                    if best_k == val_key
+                    else (
+                        existing.value
+                        if existing is not None and best_k == str(existing.value)
+                        else best_k
+                    )
+                )
+                eff_conf = best_p
+            else:
+                dist = {val_key: 1.0} if hyp.value is not None else {}
+                eff_val = hyp.value
+                eff_conf = hyp_conf
 
             self._beliefs[belief_id] = WorldBeliefNode(
                 belief_id=belief_id,
                 subject=hyp.subject,
                 predicate=hyp.predicate,
-                value=hyp.value,
-                confidence=hyp.confidence,
+                value=eff_val,
+                confidence=eff_conf,
                 evidence_sources=sources,
                 last_updated=time.time(),
+                distribution=dist,
             )
 
     def get_belief(self, belief_id: str) -> WorldBeliefNode | None:

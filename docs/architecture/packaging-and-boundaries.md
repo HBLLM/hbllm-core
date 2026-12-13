@@ -15,7 +15,7 @@ graph TD
     subgraph CORE["🌱 Core Runtime (hbllm)"]
         NUMPY["numpy, pyarrow, zstandard"]
         SQLITE["aiosqlite (local storage)"]
-        CORE_UTILS["pydantic, rich, typer, networkx, Pillow, orjson, uvloop"]
+        CORE_UTILS["pydantic, rich, typer, networkx, Pillow, uvloop"]
     end
 
     subgraph EXTRAS_SERVER["🌐 Server Extra (hbllm[server])"]

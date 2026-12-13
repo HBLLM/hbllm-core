@@ -1512,9 +1512,108 @@ pub fn run_betti_invariants(
     Ok((b_0, b_1, chi, cavities, bottlenecks))
 }
 
+/// Bounded BFS over a compacted transition graph to recover `best_goal_node` or strictly lower goal distance.
+#[allow(clippy::too_many_arguments)]
+pub fn run_goal_descent_bfs(
+    adj: &[Vec<(usize, i32, bool)>],
+    goal_dists: &[f64],
+    visit_counts: &[usize],
+    start_node: usize,
+    curr_gdist: f64,
+    best_goal_node: usize,
+    has_regression: bool,
+    max_depth: usize,
+    max_expansions: usize,
+    max_visit_count: usize,
+) -> Result<Option<Vec<i32>>, String> {
+    let n = adj.len();
+    if n == 0 || start_node >= n {
+        return Err(format!(
+            "invalid start_node {} for graph with {} nodes",
+            start_node, n
+        ));
+    }
+    if goal_dists.len() != n || visit_counts.len() != n {
+        return Err(format!(
+            "length mismatch: n={}, goal_dists={}, visit_counts={}",
+            n,
+            goal_dists.len(),
+            visit_counts.len()
+        ));
+    }
+    if !curr_gdist.is_finite() || max_depth == 0 || max_expansions == 0 {
+        return Ok(None);
+    }
+
+    let mut visited = vec![false; n];
+    let mut parent_node = vec![usize::MAX; n];
+    let mut parent_edge = vec![-1i32; n];
+    let mut depth_arr = vec![0usize; n];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(n.min(256));
+
+    visited[start_node] = true;
+    queue.push_back(start_node);
+    let mut pops = 0usize;
+    let mut best_recovery: Option<(f64, usize, usize)> = None; // (dist, len, target_node)
+
+    while let Some(u) = queue.pop_front() {
+        if pops >= max_expansions {
+            break;
+        }
+        pops += 1;
+        let d = depth_arr[u];
+        if u != start_node {
+            let cur_d = goal_dists[u];
+            if cur_d.is_finite() && cur_d < curr_gdist - 1e-6 {
+                let priority_match = u == best_goal_node;
+                let better = match best_recovery {
+                    None => true,
+                    Some((bd, _, _)) => (cur_d < bd - 1e-6) || (priority_match && !has_regression),
+                };
+                if better {
+                    best_recovery = Some((cur_d, d, u));
+                }
+                if priority_match || d == 1 {
+                    break;
+                }
+            }
+        }
+        if d >= max_depth {
+            continue;
+        }
+        for &(v, edge_id, first_ok) in &adj[u] {
+            if v >= n || visited[v] || visit_counts[v] >= max_visit_count {
+                continue;
+            }
+            if u == start_node && !first_ok {
+                continue;
+            }
+            visited[v] = true;
+            parent_node[v] = u;
+            parent_edge[v] = edge_id;
+            depth_arr[v] = d + 1;
+            queue.push_back(v);
+        }
+    }
+
+    let Some((_, len, target)) = best_recovery else {
+        return Ok(None);
+    };
+    let mut path = Vec::with_capacity(len);
+    let mut cur = target;
+    while cur != start_node {
+        path.push(parent_edge[cur]);
+        cur = parent_node[cur];
+    }
+    path.reverse();
+    Ok(Some(path))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{run_betti_invariants, run_weighted_cut_set, run_weighted_min_cut};
+    use super::{
+        run_betti_invariants, run_goal_descent_bfs, run_weighted_cut_set, run_weighted_min_cut,
+    };
 
     #[test]
     fn test_weighted_cut_set_unweighted_and_weighted() {
@@ -1556,7 +1655,7 @@ mod tests {
         }
         let traversable: Vec<bool> = blocked.iter().map(|&b| !b).collect();
         let mut caps = vec![2.0; h * w];
-        caps[1 * w + 2] = 0.25;
+        caps[w + 2] = 0.25;
         let (max_flow, cut_edges, _, _, crit) =
             run_weighted_min_cut(h, w, 1, 0, 1, 4, &traversable, &blocked, &caps).unwrap();
         // 3 rows @ 2.0 + 1 row @ 0.25 = 6.25
@@ -1585,5 +1684,19 @@ mod tests {
         assert_eq!(chi_l, 0);
         assert!(cav_l.is_empty());
         assert!(bn_l.is_empty());
+    }
+
+    #[test]
+    fn test_goal_descent_bfs_finds_multi_hop_recovery() {
+        let adj = vec![
+            vec![(1, 10, true)],
+            vec![(2, 11, true)],
+            vec![(3, 12, true)],
+            vec![],
+        ];
+        let gd = vec![5.0, 5.0, 5.0, 1.0];
+        let visits = vec![0, 0, 0, 0];
+        let res = run_goal_descent_bfs(&adj, &gd, &visits, 0, 5.0, 3, false, 10, 1024, 4).unwrap();
+        assert_eq!(res, Some(vec![10, 11, 12]));
     }
 }

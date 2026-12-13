@@ -43,6 +43,14 @@ class HCIRExecutionContext:
     )
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if isinstance(self.attention_budget, bool) or not isinstance(self.attention_budget, int):
+            raise TypeError(
+                f"attention_budget must be a non-negative int, got {type(self.attention_budget).__name__}"
+            )
+        if self.attention_budget < 0:
+            raise ValueError(f"attention_budget must be non-negative, got {self.attention_budget}")
+
     def is_simulation(self) -> bool:
         """True if executing within a simulation branch."""
         return self.simulation_branch is not None and self.simulation_branch != "main"
@@ -62,6 +70,10 @@ class HCIRExecutionContext:
 
     def consume_budget(self, cost: CostMetric) -> bool:
         """Deduct execution cost. Returns False if budget exhausted."""
+        if isinstance(cost, bool) or not isinstance(cost, int):
+            raise TypeError(f"cost must be a non-negative int, got {type(cost).__name__}")
+        if cost < 0:
+            raise ValueError(f"cost must be non-negative, got {cost}")
         if self.attention_budget < cost:
             return False
         self.attention_budget -= cost

@@ -324,8 +324,8 @@ def _compute_entity_morphology_and_topology(
                         distinct_8.add(v8)
         heterogeneity_8 = len(distinct_8) / 8.0
 
-    vel = ent.get("velocity", (0.0, 0.0))
-    speed = math.hypot(float(vel[0]), float(vel[1])) if vel and len(vel) >= 2 else 0.0
+    vel = ent.get("velocity", ())
+    speed = math.sqrt(sum(float(v) ** 2 for v in vel)) if vel else 0.0
     norm_speed = min(1.0, speed / 2.0)
     is_mobile = 1.0 if (speed > 1e-6 or bool(ent.get("moved", False))) else 0.0
 
@@ -341,7 +341,7 @@ def _compute_entity_morphology_and_topology(
         norm_speed,
         is_mobile,
     )
-    spatial = tuple(float(x) for x in bbox) if bbox else (float(pos[0]), float(pos[1]))
+    spatial = tuple(float(x) for x in bbox) if bbox else tuple(float(x) for x in pos)
     return base_4, full_14, spatial, raw_color
 
 
@@ -417,8 +417,8 @@ def _extract_raw_patch_and_scalars(
         same_count = int(size)
         grid_area = max(16, int(size) * 4)
 
-    vel = ent.get("velocity", (0.0, 0.0))
-    speed = math.hypot(float(vel[0]), float(vel[1])) if vel and len(vel) >= 2 else 0.0
+    vel = ent.get("velocity", ())
+    speed = math.sqrt(sum(float(v) ** 2 for v in vel)) if vel else 0.0
     norm_speed = min(1.0, speed / 2.0)
     moved_flag = 1.0 if (speed > 1e-6 or bool(ent.get("moved", False))) else 0.0
     if moved_flag > 0.0 and prev_grid is None:
@@ -431,7 +431,7 @@ def _extract_raw_patch_and_scalars(
         norm_speed,
         moved_flag,
     )
-    spatial = tuple(float(x) for x in bbox) if bbox else (float(pos[0]), float(pos[1]))
+    spatial = tuple(float(x) for x in bbox) if bbox else tuple(float(x) for x in pos)
     return patch_ch, delta_patch, scalars5, spatial, raw_color
 
 

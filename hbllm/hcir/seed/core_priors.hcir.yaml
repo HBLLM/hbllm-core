@@ -338,6 +338,9 @@ skills:
         - opcode: RETURN
           params:
             yield: ["$r1"]
+        - opcode: RETURN
+          params:
+            yield: ["$r0"]
           label: inquiry_done
 
   - id: prior_skill_geodesic_field

@@ -13,27 +13,51 @@ import threading
 from collections.abc import Sequence
 from typing import Any
 
-from hbllm.hcir.stores.postgres_event_store import _open_pg_connection
+from hbllm.hcir.stores.postgres_event_store import (
+    _open_pg_connection,
+    _pg_existing_columns,
+    _pg_existing_indexes,
+    _pg_existing_tables,
+    _pg_finish_read,
+)
 from hbllm.hcir.stores.span_store import (
+    _DOCUMENT_SELECT_COLS,
+    ApprovalStatus,
     DocumentManifest,
     ISpanStore,
     VerbatimSpan,
     _compress_blob,
     _decompress_blob,
+    _filter_manifests_for_query,
+    _row_to_manifest,
+    _validate_immutable_header_update,
 )
 
 _PG_SPAN_SCHEMA: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS hcir_documents (
-        tenant_id        TEXT NOT NULL,
-        doc_id           TEXT NOT NULL,
-        span_count       INTEGER NOT NULL,
-        total_bytes      INTEGER NOT NULL,
-        total_chars      INTEGER NOT NULL,
-        total_tokens_est INTEGER NOT NULL,
-        content_hash     TEXT NOT NULL,
-        source_uri       TEXT NOT NULL DEFAULT '',
-        created_at       DOUBLE PRECISION NOT NULL,
+        tenant_id            TEXT NOT NULL,
+        doc_id               TEXT NOT NULL,
+        span_count           INTEGER NOT NULL,
+        total_bytes          INTEGER NOT NULL,
+        total_chars          INTEGER NOT NULL,
+        total_tokens_est     INTEGER NOT NULL,
+        content_hash         TEXT NOT NULL,
+        source_uri           TEXT NOT NULL DEFAULT '',
+        created_at           DOUBLE PRECISION NOT NULL,
+        project_id           TEXT NOT NULL DEFAULT 'default',
+        collection_id        TEXT NOT NULL DEFAULT 'default',
+        revision_id          TEXT NOT NULL DEFAULT 'rev-1',
+        doc_lineage_id       TEXT NOT NULL DEFAULT '',
+        effective_from       TEXT,
+        effective_until      TEXT,
+        approval_status      TEXT NOT NULL DEFAULT 'draft',
+        supersedes_doc_id    TEXT,
+        amends_doc_id        TEXT,
+        amended_clauses_json TEXT NOT NULL DEFAULT '[]',
+        ingested_at          DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        approved_at          TEXT,
+        doc_metadata_json    TEXT NOT NULL DEFAULT '{}',
         PRIMARY KEY (tenant_id, doc_id)
     )
     """,
@@ -62,6 +86,22 @@ _PG_SPAN_SCHEMA: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_hcir_spans_doc_ord ON hcir_spans(tenant_id, doc_id, ordinal)",
 )
 
+_PG_DOC_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
+    ("collection_id", "TEXT NOT NULL DEFAULT 'default'"),
+    ("revision_id", "TEXT NOT NULL DEFAULT 'rev-1'"),
+    ("doc_lineage_id", "TEXT NOT NULL DEFAULT ''"),
+    ("effective_from", "TEXT"),
+    ("effective_until", "TEXT"),
+    ("approval_status", "TEXT NOT NULL DEFAULT 'draft'"),
+    ("supersedes_doc_id", "TEXT"),
+    ("amends_doc_id", "TEXT"),
+    ("amended_clauses_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("ingested_at", "DOUBLE PRECISION NOT NULL DEFAULT 0.0"),
+    ("approved_at", "TEXT"),
+    ("doc_metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
 
 class PostgresSpanStore(ISpanStore):
     """Persistent PostgreSQL span store isolated cleanly from ``hcir_events``."""
@@ -88,13 +128,82 @@ class PostgresSpanStore(ISpanStore):
         self._compression_threshold = max(64, int(compression_threshold))
 
         with self._lock:
+            existing_tables = _pg_existing_tables(self._conn)
+            existing_span_idx = _pg_existing_indexes(self._conn, "hcir_spans")
+            needs_schema = (
+                existing_tables is None
+                or "hcir_documents" not in existing_tables
+                or "hcir_spans" not in existing_tables
+                or existing_span_idx is None
+                or "idx_hcir_spans_doc_ord" not in existing_span_idx
+            )
+            if needs_schema:
+                cur = self._conn.cursor()
+                try:
+                    for stmt in _PG_SPAN_SCHEMA:
+                        cur.execute(stmt)
+                    self._conn.commit()
+                finally:
+                    cur.close()
+            self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Idempotently add Phase 2A/2B Document Registry columns and indexes without lock contention."""
+        existing_cols = _pg_existing_columns(self._conn, "hcir_documents")
+        added_cols = False
+        for col_name, col_def in _PG_DOC_MIGRATION_COLUMNS:
+            if existing_cols is not None and col_name.lower() in existing_cols:
+                continue
             cur = self._conn.cursor()
             try:
-                for stmt in _PG_SPAN_SCHEMA:
-                    cur.execute(stmt)
+                cur.execute(
+                    f"ALTER TABLE hcir_documents ADD COLUMN {col_name} {col_def}"  # nosec B608
+                )
                 self._conn.commit()
+                added_cols = True
+            except Exception:
+                self._conn.rollback()
             finally:
                 cur.close()
+
+        existing_idx = _pg_existing_indexes(self._conn, "hcir_documents")
+        needs_backfill = added_cols
+        if not needs_backfill:
+            chk_cur = self._conn.cursor()
+            try:
+                chk_cur.execute("SELECT 1 FROM hcir_documents WHERE ingested_at = 0.0 LIMIT 1")
+                needs_backfill = chk_cur.fetchone() is not None
+            finally:
+                chk_cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
+
+        need_scope_idx = existing_idx is None or "idx_hcir_docs_scope" not in existing_idx
+        need_lineage_idx = existing_idx is None or "idx_hcir_docs_lineage" not in existing_idx
+        if not (needs_backfill or need_scope_idx or need_lineage_idx):
+            return
+
+        cur = self._conn.cursor()
+        try:
+            if needs_backfill:
+                cur.execute(
+                    "UPDATE hcir_documents SET ingested_at = created_at WHERE ingested_at = 0.0"
+                )
+            if need_scope_idx:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_hcir_docs_scope "
+                    "ON hcir_documents(tenant_id, project_id, collection_id)"
+                )
+            if need_lineage_idx:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_hcir_docs_lineage "
+                    "ON hcir_documents(tenant_id, doc_lineage_id)"
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        finally:
+            cur.close()
 
     def close(self) -> None:
         with self._lock:
@@ -103,14 +212,21 @@ class PostgresSpanStore(ISpanStore):
 
     def put_document_header(self, manifest: DocumentManifest) -> None:
         with self._lock:
+            existing = self.get_document_manifest(manifest.tenant_id, manifest.doc_id)
+            if existing is not None:
+                _validate_immutable_header_update(existing, manifest)
             cur = self._conn.cursor()
             try:
                 cur.execute(
                     """
                     INSERT INTO hcir_documents (
                         tenant_id, doc_id, span_count, total_bytes, total_chars,
-                        total_tokens_est, content_hash, source_uri, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        total_tokens_est, content_hash, source_uri, created_at,
+                        project_id, collection_id, revision_id, doc_lineage_id,
+                        effective_from, effective_until, approval_status,
+                        supersedes_doc_id, amends_doc_id, amended_clauses_json,
+                        ingested_at, approved_at, doc_metadata_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id, doc_id) DO UPDATE SET
                         span_count = EXCLUDED.span_count,
                         total_bytes = EXCLUDED.total_bytes,
@@ -118,7 +234,20 @@ class PostgresSpanStore(ISpanStore):
                         total_tokens_est = EXCLUDED.total_tokens_est,
                         content_hash = EXCLUDED.content_hash,
                         source_uri = EXCLUDED.source_uri,
-                        created_at = EXCLUDED.created_at
+                        created_at = EXCLUDED.created_at,
+                        project_id = EXCLUDED.project_id,
+                        collection_id = EXCLUDED.collection_id,
+                        revision_id = EXCLUDED.revision_id,
+                        doc_lineage_id = EXCLUDED.doc_lineage_id,
+                        effective_from = EXCLUDED.effective_from,
+                        effective_until = EXCLUDED.effective_until,
+                        approval_status = EXCLUDED.approval_status,
+                        supersedes_doc_id = EXCLUDED.supersedes_doc_id,
+                        amends_doc_id = EXCLUDED.amends_doc_id,
+                        amended_clauses_json = EXCLUDED.amended_clauses_json,
+                        ingested_at = EXCLUDED.ingested_at,
+                        approved_at = EXCLUDED.approved_at,
+                        doc_metadata_json = EXCLUDED.doc_metadata_json
                     """,
                     (
                         manifest.tenant_id,
@@ -130,6 +259,23 @@ class PostgresSpanStore(ISpanStore):
                         manifest.content_hash,
                         manifest.source_uri,
                         float(manifest.created_at),
+                        manifest.project_id,
+                        manifest.collection_id,
+                        manifest.revision_id,
+                        manifest.doc_lineage_id,
+                        manifest.effective_from,
+                        manifest.effective_until,
+                        manifest.approval_status.value,
+                        manifest.supersedes_doc_id,
+                        manifest.amends_doc_id,
+                        json.dumps(list(manifest.amended_clauses)),
+                        float(
+                            manifest.ingested_at
+                            if manifest.ingested_at > 0.0
+                            else manifest.created_at
+                        ),
+                        manifest.approved_at,
+                        json.dumps(dict(manifest.doc_metadata)),
                     ),
                 )
                 self._conn.commit()
@@ -242,6 +388,7 @@ class PostgresSpanStore(ISpanStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return self._row_to_span(row) if row is not None else None
 
     def read_span_bytes(
@@ -258,6 +405,7 @@ class PostgresSpanStore(ISpanStore):
                 row = cur.fetchone()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         if row is None:
             return None
         raw = bytes(row[0])
@@ -291,6 +439,7 @@ class PostgresSpanStore(ISpanStore):
                         out[str(r[0])] = _decompress_blob(raw) if self._compress_blobs else raw
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return out
 
     def list_document_spans(self, tenant_id: str, doc_id: str) -> list[VerbatimSpan]:
@@ -311,6 +460,7 @@ class PostgresSpanStore(ISpanStore):
                 rows = cur.fetchall()
             finally:
                 cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
         return [self._row_to_span(r) for r in rows]
 
     def get_document_manifest(self, tenant_id: str, doc_id: str) -> DocumentManifest | None:
@@ -318,29 +468,56 @@ class PostgresSpanStore(ISpanStore):
             cur = self._conn.cursor()
             try:
                 cur.execute(
-                    """
-                    SELECT tenant_id, doc_id, span_count, total_bytes, total_chars,
-                           total_tokens_est, content_hash, source_uri, created_at
+                    f"""
+                    SELECT {_DOCUMENT_SELECT_COLS}
                     FROM hcir_documents
                     WHERE tenant_id = %s AND doc_id = %s
-                    """,
+                    """,  # nosec B608
                     (tenant_id, doc_id),
                 )
                 row = cur.fetchone()
             finally:
                 cur.close()
-        if row is None:
-            return None
-        return DocumentManifest(
-            tenant_id=str(row[0]),
-            doc_id=str(row[1]),
-            span_count=int(row[2]),
-            total_bytes=int(row[3]),
-            total_chars=int(row[4]),
-            total_tokens_est=int(row[5]),
-            content_hash=str(row[6]),
-            source_uri=str(row[7]),
-            created_at=float(row[8]),
+                _pg_finish_read(self._conn, self._owns_connection)
+        return _row_to_manifest(row) if row is not None else None
+
+    def list_documents(
+        self,
+        tenant_id: str,
+        *,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        doc_lineage_id: str | None = None,
+        approval_statuses: Sequence[ApprovalStatus | str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+    ) -> list[DocumentManifest]:
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(
+                    f"""
+                    SELECT {_DOCUMENT_SELECT_COLS}
+                    FROM hcir_documents
+                    WHERE tenant_id = %s
+                    """,  # nosec B608
+                    (tenant_id,),
+                )
+                rows = cur.fetchall()
+            finally:
+                cur.close()
+                _pg_finish_read(self._conn, self._owns_connection)
+        manifests = [_row_to_manifest(r) for r in rows]
+        return _filter_manifests_for_query(
+            manifests,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            doc_lineage_id=doc_lineage_id,
+            approval_statuses=approval_statuses,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
         )
 
     def delete_document_spans_from(self, tenant_id: str, doc_id: str, from_ordinal: int) -> int:

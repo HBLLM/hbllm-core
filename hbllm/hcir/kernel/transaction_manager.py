@@ -217,6 +217,8 @@ class TransactionManager:
         self._lock = threading.RLock()
         self._local = threading.local()
         self._event_queue: list[KernelEvent] = []
+        self._quarantined: bool = False
+        self._quarantine_reason: str | None = None
         attach = getattr(workspace, "attach_transaction_manager", None)
         if callable(attach):
             attach(self)
@@ -238,17 +240,41 @@ class TransactionManager:
         """The verification pipeline this manager enforces (read-only)."""
         return tuple(self._verification_stages)
 
-    def spawn_for(self, workspace: HCIRWorkspaceState) -> TransactionManager:
+    def spawn_for(
+        self,
+        workspace: HCIRWorkspaceState,
+        *,
+        verification_stages: list[IVerificationStage] | None = None,
+        suppress_events: bool = False,
+    ) -> TransactionManager:
         """Create a sibling commit authority for a related workspace
         (simulation branch, replay, or tier workspace) sharing this
-        manager's verification pipeline and event bus."""
+        manager's verification pipeline and optional event bus isolation."""
         return TransactionManager(
             workspace,
-            verification_stages=list(self._verification_stages),
+            verification_stages=(
+                list(verification_stages)
+                if verification_stages is not None
+                else list(self._verification_stages)
+            ),
             validator=self._validator,
-            event_bus=self._event_bus,
+            event_bus=None if suppress_events else self._event_bus,
             unsafe_allow_unverified=self.unverified,
         )
+
+    @property
+    def is_quarantined(self) -> bool:
+        """True if an in-flight revert failed and reconciliation is required."""
+        return self._quarantined
+
+    @property
+    def quarantine_reason(self) -> str | None:
+        return self._quarantine_reason
+
+    def clear_quarantine(self) -> None:
+        """Clear quarantine after durable state reconciliation."""
+        self._quarantined = False
+        self._quarantine_reason = None
 
     @property
     def committed_count(self) -> int:
@@ -355,6 +381,21 @@ class TransactionManager:
             logger.warning("Transaction %s already %s", transaction.id, transaction.status)
             return transaction
 
+        if self._quarantined:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="TransactionManager",
+                    assertion=f"Workspace quarantined after revert failure: {self._quarantine_reason}",
+                    severity="error",
+                )
+            )
+            self._mark_rejected(transaction, "WorkspaceQuarantined")
+            return transaction
+
+        if not self._validate_context(transaction, context):
+            self._mark_rejected(transaction, "IdentityBridge")
+            return transaction
+
         self._annotate_context(transaction, context)
         if normalize:
             self._normalize(transaction)
@@ -386,11 +427,11 @@ class TransactionManager:
         event_store = getattr(self._workspace, "_event_store", None)
         batch_fn = getattr(event_store, "batch", None)
         batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
-        undo_entries: list[dict[str, Any]] | None = None
+        undo_entries: list[dict[str, Any]] = []
         snap: Any = None
         try:
             with batch_cm:
-                undo_entries = self._apply_operations(transaction)
+                self._apply_operations(transaction, undo_entries)
                 snap = self._workspace.create_snapshot(publish=False)
                 self._workspace.snapshot_manager.record_kernel_event(
                     EventType.TRANSACTION_COMMITTED,
@@ -401,15 +442,23 @@ class TransactionManager:
                     },
                 )
         except BaseException as exc:
+            revert_ok = True
             if undo_entries:
-                self._revert_in_flight(undo_entries, record_events=not callable(batch_fn))
+                revert_ok = self._revert_in_flight(
+                    undo_entries, record_events=not callable(batch_fn)
+                )
             self._undo_logs.pop(transaction.id, None)
             self._tx_versions.pop(transaction.id, None)
             transaction.status = TransactionStatus.REJECTED
+            status_msg = (
+                f"Apply failed (atomically reverted): {exc}"
+                if revert_ok
+                else f"Apply failed and rollback failed (workspace quarantined): {exc}"
+            )
             transaction.annotations.append(
                 TransactionAnnotation(
                     author="TransactionManager",
-                    assertion=f"Apply failed (atomically reverted): {exc}",
+                    assertion=status_msg,
                     severity="error",
                 )
             )
@@ -418,7 +467,11 @@ class TransactionManager:
                 KernelEventType.TRANSACTION_REJECTED,
                 {"tx_id": transaction.id, "author": transaction.author, "reason": str(exc)},
             )
-            logger.error("Transaction %s apply failed, reverted: %s", transaction.id, exc)
+            logger.error(
+                "Transaction %s apply failed (revert_ok=%s): %s", transaction.id, revert_ok, exc
+            )
+            if not revert_ok:
+                raise RuntimeError(status_msg) from exc
             if not isinstance(exc, Exception):
                 raise
             return transaction
@@ -510,6 +563,86 @@ class TransactionManager:
                 return self._mark_rejected(transaction, stage_name)
             if not passed:
                 return self._mark_rejected(transaction, stage_name)
+        return True
+
+    def _validate_context(self, transaction: HCIRTransaction, context: Any) -> bool:
+        """Enforce tenant, branch, and authority-chain consistency when context is supplied."""
+        if context is None:
+            return True
+        from hbllm.hcir.context import HCIRExecutionContext
+        from hbllm.hcir.kernel.transaction_envelope import KernelTransactionEnvelope
+
+        ws_tenant = self._workspace.tenant_id
+        tx_tenant = transaction.tenant_id
+
+        exec_ctx: HCIRExecutionContext | None = None
+        if isinstance(context, KernelTransactionEnvelope):
+            exec_ctx = context.execution_context
+            if context.branch_mode != self._workspace.branch_mode:
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion=(
+                            f"Envelope branch_mode '{context.branch_mode}' does not match "
+                            f"workspace branch_mode '{self._workspace.branch_mode}'"
+                        ),
+                        severity="error",
+                    )
+                )
+                return False
+            auth_tenant = context.authority_chain.tenant
+            ctx_tenant = exec_ctx.tenant_scope.tenant_id
+            if ctx_tenant not in (None, "default") and auth_tenant not in (
+                None,
+                "default",
+                ctx_tenant,
+            ):
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion=(
+                            f"Authority chain tenant '{auth_tenant}' mismatches "
+                            f"execution context tenant '{ctx_tenant}'"
+                        ),
+                        severity="error",
+                    )
+                )
+                return False
+        elif isinstance(context, HCIRExecutionContext):
+            exec_ctx = context
+
+        if exec_ctx is not None:
+            ctx_tenant = exec_ctx.tenant_scope.tenant_id
+            if ws_tenant not in (None, "default") and ctx_tenant not in (
+                None,
+                "default",
+                ws_tenant,
+            ):
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion=(
+                            f"Context tenant '{ctx_tenant}' mismatches workspace tenant '{ws_tenant}'"
+                        ),
+                        severity="error",
+                    )
+                )
+                return False
+            if tx_tenant not in (None, "default") and ctx_tenant not in (
+                None,
+                "default",
+                tx_tenant,
+            ):
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion=(
+                            f"Context tenant '{ctx_tenant}' mismatches transaction tenant '{tx_tenant}'"
+                        ),
+                        severity="error",
+                    )
+                )
+                return False
         return True
 
     @staticmethod
@@ -932,31 +1065,32 @@ class TransactionManager:
 
     # ── Raw application (kernel-internal) ────────────────────────────
 
-    def _apply_operations(self, transaction: HCIRTransaction) -> list[dict[str, Any]]:
+    def _apply_operations(
+        self,
+        transaction: HCIRTransaction,
+        undo_entries: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Apply transaction operations to the workspace graph with undo logging.
 
         Atomic: if any operation raises, every operation already applied is
         reverted from its captured before-image before the exception propagates.
         """
-        undo_entries: list[dict[str, Any]] = []
-        try:
-            for op in transaction.operations:
-                self._apply_one(op, transaction.author, undo_entries)
-        except Exception:
-            if undo_entries:
-                self._revert_in_flight(
-                    undo_entries,
-                    record_events=not callable(
-                        getattr(self._workspace._event_store, "batch", None)
-                    ),
-                )
-            raise
-        return undo_entries
+        entries = undo_entries if undo_entries is not None else []
+        for op in transaction.operations:
+            self._apply_one(op, transaction.author, entries)
+        return entries
 
-    def _revert_in_flight(self, undo_entries: list[dict[str, Any]], *, record_events: bool) -> None:
-        inverse = self._inverse_from_undo(undo_entries)
+    def _revert_in_flight(self, undo_entries: list[dict[str, Any]], *, record_events: bool) -> bool:
+        try:
+            inverse = self._inverse_from_undo(undo_entries)
+        except BaseException as exc:  # pragma: no cover - defensive
+            self._quarantined = True
+            self._quarantine_reason = f"In-flight inverse construction failed: {exc}"
+            logger.critical("In-flight inverse construction failed: %s", exc)
+            return False
         ws = self._workspace
         scratch: list[dict[str, Any]] = []
+        ok = True
         for op in inverse:
             try:
                 # The event store rolls back the batch independently.
@@ -978,8 +1112,12 @@ class TransactionManager:
                     )
                 elif op.op == TransactionOp.REMOVE_EDGE and op.edge_id:
                     ws._remove_edge(op.edge_id, author=KERNEL_AUTHOR, record_event=False)
-            except Exception as exc:  # pragma: no cover - defensive
+            except BaseException as exc:  # pragma: no cover - defensive
+                ok = False
+                self._quarantined = True
+                self._quarantine_reason = f"In-flight revert failed for {op.op}: {exc}"
                 logger.critical("In-flight revert failed for %s: %s", op.op, exc)
+        return ok
 
     def _edge_snapshot(self, edge_id: str | None) -> dict[str, Any] | None:
         if not edge_id:

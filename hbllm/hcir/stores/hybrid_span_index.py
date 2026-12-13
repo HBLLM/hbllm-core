@@ -134,9 +134,12 @@ def _score_candidate_entries(
     n_docs: float,
     avgdl: float,
     term_dfs: dict[str, int],
+    doc_ids: frozenset[str] | None = None,
 ) -> list[tuple[str, str, int, float, float, float, float, float, float, int | None]]:
     """Score candidate span entries across exact, symbol, BM25, TF-IDF sparse, and dense channels."""
     if n_docs <= 0 or top_k <= 0 or not entries:
+        return []
+    if doc_ids is not None and not doc_ids:
         return []
     q_trim = query_text.strip()
     q_tokens = _tokenize_lower(q_trim)
@@ -172,6 +175,8 @@ def _score_candidate_entries(
         if not rec.active:
             continue
         if doc_filter is not None and rec.doc_id != doc_filter:
+            continue
+        if doc_ids is not None and rec.doc_id not in doc_ids:
             continue
         by_slot[slot] = rec
 
@@ -412,8 +417,12 @@ class _PyTenantIndex:
         top_k: int,
         query_vec: Sequence[float] | None,
         doc_filter: str | None,
+        doc_ids: Sequence[str] | None = None,
     ) -> list[tuple[str, str, int, float, float, float, float, float, float, int | None]]:
         if self.active_count == 0 or top_k <= 0:
+            return []
+        doc_set = frozenset(doc_ids) if doc_ids is not None else None
+        if doc_set is not None and not doc_set:
             return []
         q_trim = query_text.strip()
         q_tokens = _tokenize_lower(q_trim)
@@ -453,6 +462,7 @@ class _PyTenantIndex:
             n_docs,
             avgdl,
             self.doc_freqs,
+            doc_ids=doc_set,
         )
 
 
@@ -898,9 +908,13 @@ class PythonHybridSpanIndex:
         top_k: int,
         query_vec: Sequence[float] | None,
         doc_filter: str | None,
+        doc_ids: Sequence[str] | None = None,
     ) -> list[tuple[str, str, int, float, float, float, float, float, float, int | None]]:
         assert self._conn is not None
         if top_k <= 0:
+            return []
+        doc_set = frozenset(doc_ids) if doc_ids is not None else None
+        if doc_set is not None and not doc_set:
             return []
         cached_stats = self._tenant_stats_cache.get(tenant_id)
         if cached_stats is not None:
@@ -1152,6 +1166,7 @@ class PythonHybridSpanIndex:
             n_docs,
             avgdl,
             term_dfs,
+            doc_ids=doc_set,
         )
 
     def query(
@@ -1161,14 +1176,17 @@ class PythonHybridSpanIndex:
         top_k: int = 10,
         query_vec: Sequence[float] | None = None,
         doc_filter: str | None = None,
+        doc_ids: Sequence[str] | None = None,
     ) -> list[tuple[str, str, int, float, float, float, float, float, float, int | None]]:
         with self._lock:
             if self._conn is not None:
-                return self._query_disk(tenant_id, query_text, top_k, query_vec, doc_filter)
+                return self._query_disk(
+                    tenant_id, query_text, top_k, query_vec, doc_filter, doc_ids=doc_ids
+                )
             t_idx = self._tenants.get(tenant_id)
             if t_idx is None:
                 return []
-            return t_idx.query(query_text, top_k, query_vec, doc_filter)
+            return t_idx.query(query_text, top_k, query_vec, doc_filter, doc_ids=doc_ids)
 
 
 class HybridSpanIndex:
@@ -1478,7 +1496,46 @@ class HybridSpanIndex:
         top_k: int = 10,
         query_vec: Sequence[float] | None = None,
         doc_filter: str | None = None,
+        doc_ids: Sequence[str] | None = None,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+        span_store: Any | None = None,
     ) -> list[SpanSearchHit]:
+        resolved_doc_ids: list[str] | None = (
+            [str(d) for d in doc_ids] if doc_ids is not None else None
+        )
+        scope_active = (
+            project_id is not None
+            or collection_id is not None
+            or authorized_project_ids is not None
+            or as_of_date is not None
+            or not include_superseded
+        )
+        if scope_active:
+            if span_store is None:
+                raise ValueError(
+                    "span_store is required when project, collection, authorization, or temporal filters are used"
+                )
+            allowed_manifests = span_store.list_documents(
+                tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+            )
+            allowed_ids = [m.doc_id for m in allowed_manifests]
+            if resolved_doc_ids is not None:
+                allowed_set = set(allowed_ids)
+                resolved_doc_ids = [d for d in resolved_doc_ids if d in allowed_set]
+            else:
+                resolved_doc_ids = allowed_ids
+            if not resolved_doc_ids:
+                return []
+
         qv: list[float] | None = (
             [float(x) for x in query_vec]
             if query_vec is not None
@@ -1495,6 +1552,7 @@ class HybridSpanIndex:
                 int(top_k),
                 qv,
                 doc_filter,
+                resolved_doc_ids,
             )
             return [
                 SpanSearchHit(

@@ -9,6 +9,7 @@ bounded linguistic realization without ever materializing 1M-token prompts.
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -89,6 +90,10 @@ class EvidenceItem:
     exact_offset: int | None = None
     claim_ids: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
+    localized_excerpt: str = ""
+    localized_byte_start: int | None = None
+    localized_byte_end: int | None = None
+    clause_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,9 @@ class EvidenceBundle:
     enumerated_records: tuple[dict[str, Any], ...] = ()
     audit_findings: tuple[dict[str, Any], ...] = ()
     provenance_summary: dict[str, Any] = field(default_factory=dict)
+    abstained: bool = False
+    abstention_reason: str = ""
+    confidence: float = 1.0
 
     def to_evidence_node(self) -> EvidenceNode:
         """Project compact bundle metadata & digest as a commit-ready ``EvidenceNode``."""
@@ -258,6 +266,209 @@ class EvidenceBundle:
         return joined[:max_chars]
 
 
+_LOC_CLAUSE_RE = re.compile(
+    r"\b(?:Section|Clause|Article|Note|Hold\s+Point|HP)\s+([A-Za-z0-9.\-]+)",
+    re.IGNORECASE,
+)
+_META_BULLET_RE = re.compile(r"^\s*[-*]\s+\*\*[^*]+:\*\*")
+_LOC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "for",
+        "with",
+        "that",
+        "this",
+        "these",
+        "those",
+        "from",
+        "into",
+        "onto",
+        "across",
+        "all",
+        "any",
+        "what",
+        "which",
+        "who",
+        "whom",
+        "when",
+        "where",
+        "how",
+        "why",
+        "does",
+        "do",
+        "did",
+        "are",
+        "is",
+        "was",
+        "were",
+        "be",
+        "been",
+        "have",
+        "has",
+        "had",
+        "there",
+        "their",
+        "its",
+        "between",
+        "under",
+        "over",
+        "per",
+        "to",
+        "in",
+        "on",
+        "of",
+        "by",
+        "as",
+        "at",
+        "if",
+        "not",
+        "no",
+        "can",
+        "may",
+        "will",
+        "shall",
+        "must",
+        "active",
+        "current",
+        "status",
+        "policy",
+        "policies",
+        "document",
+        "documents",
+        "regarding",
+        "following",
+        "conflict",
+        "conflicts",
+        "contradiction",
+        "contradictions",
+        "difference",
+        "differences",
+        "which",
+        "contain",
+    }
+)
+
+
+def _expand_token_stems(tok: str) -> set[str]:
+    forms = {tok}
+    if "-" in tok:
+        forms.update(part for part in tok.split("-") if len(part) >= 2)
+    if len(tok) > 4 and tok.endswith("ies"):
+        forms.add(tok[:-3] + "y")
+    elif len(tok) > 4 and tok.endswith("es"):
+        forms.add(tok[:-2])
+    elif len(tok) > 3 and tok.endswith("s"):
+        forms.add(tok[:-1])
+    return forms
+
+
+def localize_span_excerpt(
+    full_text: str,
+    query: str,
+    *,
+    span_byte_start: int = 0,
+    max_lines: int = 3,
+) -> tuple[str, int, int, str | None]:
+    """Locate the highest-relevance contiguous verbatim line slice and exact UTF-8 byte range."""
+    if not full_text:
+        return ("", span_byte_start, span_byte_start, None)
+
+    q_token_sets = [
+        _expand_token_stems(tok.lower())
+        for tok in re.findall(r"[A-Za-z0-9_\-]{2,}", query)
+        if tok.lower() not in _LOC_STOPWORDS
+    ]
+    q_phrase = " ".join(query.strip().lower().split())
+
+    # Partition full_text into (char_start, char_end, line_text) preserving exact offsets
+    lines: list[tuple[int, int, str]] = []
+    pos = 0
+    for raw_ln in full_text.splitlines(keepends=True):
+        ln_stripped = raw_ln.rstrip("\r\n")
+        lines.append((pos, pos + len(ln_stripped), ln_stripped))
+        pos += len(raw_ln)
+
+    if not lines:
+        raw_b = full_text.encode("utf-8")
+        return (full_text, span_byte_start, span_byte_start + len(raw_b), None)
+
+    best_idx = 0
+    best_score = -1.0
+    line_scores: list[float] = []
+    for idx, (_cs, _ce, ln) in enumerate(lines):
+        ln_s = ln.strip()
+        if not ln_s or ln_s.startswith("#"):
+            line_scores.append(0.0)
+            continue
+        low = ln_s.lower()
+        ln_words: set[str] = set()
+        for w in re.findall(r"[A-Za-z0-9_\-]{2,}", low):
+            ln_words.update(_expand_token_stems(w))
+        sc = float(sum(1 for t_forms in q_token_sets if t_forms & ln_words))
+        if len(q_phrase) >= 4 and q_phrase in low:
+            sc += 3.0
+        if sc > 0.0 and _META_BULLET_RE.match(ln_s) and "reference" not in low:
+            sc = max(0.25, sc - 0.5)
+        line_scores.append(sc)
+        if sc > best_score:
+            best_score = sc
+            best_idx = idx
+
+    if best_score <= 0.0:
+        # No direct line match: fall back to full span range cleanly
+        raw_b = full_text.encode("utf-8")
+        cm = _LOC_CLAUSE_RE.search(full_text)
+        return (
+            full_text,
+            span_byte_start,
+            span_byte_start + len(raw_b),
+            cm.group(1) if cm else None,
+        )
+
+    # Expand across multi-hit lines in compact spans if total slice stays tight (<= 700 chars)
+    threshold = max(1.0, best_score * 0.4)
+    high_indices = [i for i, sc in enumerate(line_scores) if sc >= threshold]
+    win_start = best_idx
+    win_end = best_idx
+    if len(high_indices) > 1:
+        span_lo, span_hi = high_indices[0], high_indices[-1]
+        if (lines[span_hi][1] - lines[span_lo][0]) <= 700:
+            win_start, win_end = span_lo, span_hi
+    if win_start == win_end:
+        while (win_end - win_start + 1) < max_lines and win_end + 1 < len(lines):
+            nxt_txt = lines[win_end + 1][2].strip()
+            if not nxt_txt or nxt_txt.startswith("#"):
+                break
+            win_end += 1
+
+    # Include immediate owning subsection heading (## ...) if directly above win_start
+    if win_start > 0 and lines[win_start - 1][2].strip().startswith("##"):
+        win_start -= 1
+
+    c_start = lines[win_start][0]
+    c_end = lines[win_end][1]
+    loc_text = full_text[c_start:c_end]
+    b_prefix = len(full_text[:c_start].encode("utf-8"))
+    b_slice = len(loc_text.encode("utf-8"))
+    loc_b_start = span_byte_start + b_prefix
+    loc_b_end = loc_b_start + b_slice
+
+    clause_ref: str | None = None
+    # Check localized slice or preceding heading line for clause/section number
+    for probe in (loc_text, lines[max(0, win_start - 1)][2]):
+        cm = _LOC_CLAUSE_RE.search(probe)
+        if cm:
+            clause_ref = cm.group(1).strip().rstrip(".,;:")
+            break
+
+    return (loc_text, loc_b_start, loc_b_end, clause_ref)
+
+
 class EvidenceBundleBuilder:
     """Assembles deduplicated, budget-bounded ``EvidenceBundle`` instances from ``ISpanStore``."""
 
@@ -288,6 +499,10 @@ class EvidenceBundleBuilder:
         total_partitions: int = 0,
         coverage_score: float | None = None,
         completeness_satisfied: bool | None = None,
+        extra_provenance: dict[str, Any] | None = None,
+        abstained: bool = False,
+        abstention_reason: str = "",
+        confidence: float | None = None,
     ) -> EvidenceBundle:
         """Deduplicate, verify, and pack top-scoring candidates within token & item budgets."""
         merged: dict[tuple[str, str], CandidateSpan] = {}
@@ -405,6 +620,12 @@ class EvidenceBundleBuilder:
             if items and used_tokens + tok_est > budget_tok:
                 continue
 
+            loc_txt, loc_bs, loc_be, clause_ref = localize_span_excerpt(
+                text_full,
+                query,
+                span_byte_start=sp.byte_start,
+            )
+
             items.append(
                 EvidenceItem(
                     span_id=sp.span_id,
@@ -420,6 +641,10 @@ class EvidenceBundleBuilder:
                     score=cand.score,
                     exact_offset=rel_offset,
                     reasons=cand.reasons,
+                    localized_excerpt=loc_txt,
+                    localized_byte_start=loc_bs,
+                    localized_byte_end=loc_be,
+                    clause_ref=clause_ref,
                 )
             )
             used_tokens += tok_est
@@ -446,6 +671,20 @@ class EvidenceBundleBuilder:
             )
         )
 
+        resolved_conf = (
+            float(confidence)
+            if confidence is not None
+            else (
+                0.0
+                if abstained
+                else (
+                    max(0.1, min(0.99, 0.4 + 0.59 * cov))
+                    if (items or enumerated_records or aggregated_metrics or contradictions)
+                    else 0.0
+                )
+            )
+        )
+
         return EvidenceBundle(
             bundle_id=f"bnd_{uuid.uuid4().hex[:12]}",
             tenant_id=tenant_id,
@@ -469,5 +708,9 @@ class EvidenceBundleBuilder:
                 "selected_count": len(items),
                 "verified_hashes": verified_hashes,
                 "verify_hashes_enabled": verify_hashes,
+                **(extra_provenance or {}),
             },
+            abstained=bool(abstained),
+            abstention_reason=str(abstention_reason),
+            confidence=resolved_conf,
         )

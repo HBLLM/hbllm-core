@@ -109,7 +109,7 @@ class ServiceRegistry:
         if self._owner_public_key:
             from hbllm.security.trust_chain import TrustChain
 
-            tc = TrustChain()
+            tc = TrustChain(pinned_owner_public_key_b64=self._owner_public_key)
             if not node_info.owner_signature or not tc.verify_node_registration(
                 node_id=node_info.node_id,
                 public_key_b64=node_info.public_key or "",

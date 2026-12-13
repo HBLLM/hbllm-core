@@ -4,6 +4,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Any
 
 from hbllm.hcir.grounding.contracts.references import GroundedRef
@@ -65,16 +66,14 @@ class GroundingSurpriseAssimilator:
                 alerts.append(alert)
                 continue
 
-            # 1. Spatial Euclidean distance error
-            obs_pos = obs.get("position", (0.0, 0.0))
-            dx = obs_pos[0] - pred.predicted_position[0]
-            dy = obs_pos[1] - pred.predicted_position[1]
-            dz = (
-                obs_pos[2] - pred.predicted_position[2]
-                if len(obs_pos) > 2 and len(pred.predicted_position) > 2
-                else 0.0
+            # 1. N-D Spatial Euclidean distance error
+            obs_pos = obs.get("position", ())
+            pos_err = math.sqrt(
+                sum(
+                    (float(a) - float(b)) ** 2
+                    for a, b in zip_longest(obs_pos, pred.predicted_position, fillvalue=0.0)
+                )
             )
-            pos_err = math.sqrt(dx * dx + dy * dy + dz * dz)
 
             # 2. Property mismatches
             mismatches: dict[str, tuple[Any, Any]] = {}

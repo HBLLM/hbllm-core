@@ -1,6 +1,7 @@
 # HBLLM — Remaining Work & Hugging Face Knowledge Ingestion Guide
 
 > **Baseline:** Branch `feat/snn-planning-alu-and-benchmarks` (`e22ab96f`, `2026-12-05`, covering P0–P3 remediation, LOC decomposition, Rust SNN/planning ALUs, live SNN cognitive integration, and closed-loop SSP/probe/occlusion fixes).
+> **Active Governance Policy:** [ADR 011 (CRASP)](../adr/0011-capability-refinement-and-architectural-stability-policy.md) & [Capability Excellence Roadmap](capability-excellence-roadmap.md) — **Phase 1: Planning Excellence** (architectural expansion frozen; prove-or-prune and 5-dimension scorecard active).
 
 ---
 
@@ -27,18 +28,17 @@ The following audit waves and architectural upgrades are implemented, verified, 
    - Run live `psycopg` integration tests in CI against a real PostgreSQL container exercising `PostgresEventStore`, `PostgresSpanStore`, and concurrent `CognitiveSystemRegistry` workers.
    - Transition `helm/hbllm/values-production.yaml` from `replicaCount: 1` + `Recreate` to `replicaCount >= 2` + `RollingUpdate` once PostgreSQL persistence is enabled in deployment tests.
    - Either wire `HBLLM_BUS_BACKEND=redis` in `_boot_brain()` + include `redis` in the runtime image (`Dockerfile`), or remove the dead configuration option.
-2. **Decide `CorticalGroundingBridge` Fate (`enable_grounding`):**
-   - Measure appearance/scale-shifted closed-loop ablation with `CorticalGroundingBridge` (`Δ > 0` gate) or set `enable_grounding=False` by default.
+2. **`CorticalGroundingBridge` Prove-or-Prune Gate (`Resolved: KEEP`):**
+   - Verified on `widened_dev` (`reports/ablation/20261209_162323_r1_widened_dev.json`, `n=120` zero-shot + `114` cross-seed): ablating `grounding_bridge` drops `zero_shot` by `-10.84%` (`0.8917 -> 0.7833`, `language_goals` `1.00 -> 0.35`), drops `cross_seed` by `-16.66%` (`0.9912 -> 0.8246`), and doubles deaths (`13 -> 26`, `+13`) for `1.03 ms` median cost (`Δp50 = -1.03 ms`). Keep `enable_grounding=True`.
 
 ### Tier 2 — Domain Purity, Correctness & Static Analysis
 
 1. **Invariant #7 & #9 Purity Cleanup:**
    - Relocate domain-specific chess evaluation heuristics (`adversarial_kinematics.py` and `rust/simulation_engine/src/adversarial_search.rs`) into `plugins/chess_adapter` (or learnable priors).
+   - Generalize 2D discrete occupancy-lattice (`cells` / `blocked_cells` / `(row, col)` tuple) planning abstractions in `hbllm/hcir/planning/` (`universal_spatial.py`, `affordance_map.py`, `dynamics_synergies.py`, `synergies.py`, `spatiotemporal.py`) into a generic topological/region adjacency graph model so 2D occupancy grids act strictly as one grounded spatial adapter instance alongside non-geometric/3D/symbolic graphs.
    - Complete remaining multi-hop edge cases in `compiler.py` unknown-instruction `QUERY`/`WAIT` resolution across `TieredWorkspace`.
-2. **Remaining Edge Cases & Static Analysis Ratchets:**
-   - `hbllm/hcir/planning/output_compiler.py`: detect same-wave sibling contradictions and run contract/contradiction checks on resumed units; align DPO `chosen`/`rejected` truncation limits.
-   - `hbllm/hcir/validation.py` (`GraphValidator._check_dependency_cycles`): fix missed 2-node cycles when a node carries a sibling edge.
-   - Bind `ContextNavigatorOperator` via `bind_substrates()` in the default operator registry.
+2. **Remaining Static Analysis Ratchets (Correctness Bugs Resolved):**
+   - Verified resolved in `tests/unit/hcir/test_output_compiler_hardening.py`: `output_compiler.py` same-wave sibling contradictions, resumed-unit cross-contradiction checks, aligned `8192`-char DPO `chosen`/`rejected` truncation, `GraphValidator._check_dependency_cycles` 2-node cycles with sibling edges, and `ContextNavigatorOperator` `bind_substrates()` wiring.
    - Progressively move `hbllm.serving.*`, `hbllm.hcir.world.*`, `hbllm.hcir.planning.*`, and `hbllm.hcir.language.*` into strict `[[tool.mypy.overrides]]` in `pyproject.toml`, and expand `test_structural_debt_ratchet.py` / `test_homoiconic_invariants.py`.
 
 ### Tier 3 — Algorithmic Capability & Sealed Benchmark Milestone
@@ -47,6 +47,8 @@ The following audit waves and architectural upgrades are implemented, verified, 
    - Lift remaining zero-shot tails (`widened_dev` `long_horizon_dev=0.45`, `novelty` `decoy_hazard=0.40`, `dev` `grid_nav_dev=0.75`, `independent` `gym_frozenlake=0.70`) and cut a fresh sealed `eval-*` Held-Out v2 tag to refresh `reports/heldout/LEDGER.md`.
 2. **External Baselines:**
    - Add automated Stockfish Elo benchmarking for `plugins/chess_adapter` and expand mathematical theory-discovery evaluation beyond smoke tests.
+3. **Generalize Cell-Centric Spatial Planning Abstractions (Post-Phase 1 CRASP Follow-up):**
+   - Refactor 2D cell/grid-indexed spatial helpers in `hbllm/hcir/planning/` (coordinate probes, patch/frontier selection, and planar displacement/proximity tracking hardened during Phase 1 continuous/discrete spatial testbeds) into modality-agnostic spatial entity and topological manifold abstractions (`PerceptualEntity` relations, arbitrary-dimension metric spaces, and generalized affordance contact regions) so Desktop, Vision, Audio, and Robotics share one domain-independent planning substrate without 2D-pixel bias.
 
 ---
 

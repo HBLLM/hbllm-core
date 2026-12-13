@@ -97,8 +97,10 @@ class ReferenceResolver:
                     continue
             return item
 
-        # Fallback to most salient entity if general pronoun ("it", "this", "that")
-        return self._history[0] if self._history else None
+        # Fallback to most salient entity only for unconstrained general pronouns ("it", "this", "that")
+        if not ref.concept_name and not ref.properties:
+            return self._history[0]
+        return None
 
     def register_topic(
         self,

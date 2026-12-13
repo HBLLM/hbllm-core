@@ -366,13 +366,18 @@ class CausalEffectRule:
         )
 
 
+def _norm_locus(coord: Sequence[Any]) -> tuple[int, ...]:
+    """Normalize an N-dimensional coordinate sequence to an integer tuple."""
+    return tuple(int(c) for c in coord)
+
+
 @dataclass
 class TransitionKnowledgeBase:
     """Unified empirical transition & causal-rule knowledge base backed by HCIR nodes."""
 
     _feature_beliefs: dict[Any, TransitionBelief] = field(default_factory=dict)
-    _locus_beliefs: dict[tuple[int, int], TransitionBelief] = field(default_factory=dict)
-    _pos_action_beliefs: dict[tuple[tuple[int, int], Any], TransitionBelief] = field(
+    _locus_beliefs: dict[tuple[int, ...], TransitionBelief] = field(default_factory=dict)
+    _pos_action_beliefs: dict[tuple[tuple[int, ...], Any], TransitionBelief] = field(
         default_factory=dict
     )
     _modality_beliefs: dict[tuple[str, Any], TransitionBelief] = field(default_factory=dict)
@@ -412,7 +417,7 @@ class TransitionKnowledgeBase:
         """Record an empirical transition outcome under a feature or locus key."""
         epoch = self._context_epoch if mark_verified else None
         if scope == "locus":
-            locus = (int(context_key[0]), int(context_key[1]))
+            locus = _norm_locus(context_key)
             belief = self._locus_beliefs.get(locus)
             if belief is None:
                 belief = TransitionBelief(scope="locus", context_key=locus)
@@ -434,7 +439,7 @@ class TransitionKnowledgeBase:
 
     def record_action_outcome(
         self,
-        pos: tuple[int, int],
+        pos: Sequence[int],
         action: Any,
         outcome: TransitionOutcome,
         *,
@@ -444,11 +449,11 @@ class TransitionKnowledgeBase:
         mark_verified: bool = True,
     ) -> TransitionBelief:
         """Record an empirical transition outcome under a directional `(pos, action)` pair."""
-        locus = (int(pos[0]), int(pos[1]))
+        locus = _norm_locus(pos)
         key = (locus, action)
         belief = self._pos_action_beliefs.get(key)
         if belief is None:
-            belief = TransitionBelief(scope="pos_action", context_key=(locus[0], locus[1], action))
+            belief = TransitionBelief(scope="pos_action", context_key=(*locus, action))
             self._pos_action_beliefs[key] = belief
         belief.record(
             outcome,
@@ -460,9 +465,9 @@ class TransitionKnowledgeBase:
         self._invalidate_caches()
         return belief
 
-    def get_action_belief(self, pos: tuple[int, int], action: Any) -> TransitionBelief | None:
+    def get_action_belief(self, pos: Sequence[int], action: Any) -> TransitionBelief | None:
         """Return stored directional `(pos, action)` belief, if present."""
-        return self._pos_action_beliefs.get(((int(pos[0]), int(pos[1])), action))
+        return self._pos_action_beliefs.get((_norm_locus(pos), action))
 
     def record_modality_outcome(
         self,
@@ -478,8 +483,8 @@ class TransitionKnowledgeBase:
         """Record an empirical transition outcome scoped by effector ``modality``."""
         mod = str(modality or "locomote")
         norm_key = (
-            (int(context_key[0]), int(context_key[1]))
-            if isinstance(context_key, tuple) and len(context_key) == 2
+            _norm_locus(context_key)
+            if isinstance(context_key, tuple) and len(context_key) >= 1
             else context_key
         )
         m_key = (mod, norm_key)
@@ -506,7 +511,7 @@ class TransitionKnowledgeBase:
     ) -> None:
         """Retract accumulated counts for a specific outcome under a context key."""
         if scope == "locus":
-            locus = (int(context_key[0]), int(context_key[1]))
+            locus = _norm_locus(context_key)
             belief = self._locus_beliefs.get(locus)
         else:
             belief = self._feature_beliefs.get(context_key)
@@ -567,7 +572,7 @@ class TransitionKnowledgeBase:
     ) -> TransitionBelief | None:
         """Return stored belief for ``context_key``, if present."""
         if scope == "locus":
-            locus = (int(context_key[0]), int(context_key[1]))
+            locus = _norm_locus(context_key)
             return self._locus_beliefs.get(locus)
         return self._feature_beliefs.get(context_key)
 
@@ -582,7 +587,7 @@ class TransitionKnowledgeBase:
         self,
         feature_id: Any,
         *,
-        locus: tuple[int, int] | None = None,
+        locus: Sequence[int] | None = None,
         active_state_tokens: frozenset[str] | set[str] | None = None,
         modality: str = "locomote",
         is_ambient_prior: bool = False,
@@ -593,7 +598,7 @@ class TransitionKnowledgeBase:
         """Evaluate edge feasibility, cost, risk, goal value, and uncertainty."""
         norm_mod = str(modality or "locomote")
         is_distal = norm_mod in ("distal", "point", "effector", "symbolic")
-        norm_locus = (int(locus[0]), int(locus[1])) if locus is not None else None
+        norm_locus = _norm_locus(locus) if locus is not None else None
 
         if is_distal:
             distal_belief: TransitionBelief | None = None
@@ -882,19 +887,19 @@ class TransitionKnowledgeBase:
 
     def loci_with_outcome(
         self, outcome: TransitionOutcome, *, min_count: float = 0.0
-    ) -> frozenset[tuple[int, int]]:
+    ) -> frozenset[tuple[int, ...]]:
         """Return locus coordinates having observed ``outcome`` above ``min_count``."""
         key = outcome.value
         return frozenset(
-            (int(k[0]), int(k[1]))
+            _norm_locus(k)
             for k, b in self._locus_beliefs.items()
             if b.counts.get(key, 0.0) > min_count
         )
 
-    def impassable_loci(self) -> frozenset[tuple[int, int]]:
+    def impassable_loci(self) -> frozenset[tuple[int, ...]]:
         """Return coordinate loci empirically evaluated as non-traversable."""
         return frozenset(
-            (int(k[0]), int(k[1]))
+            _norm_locus(k)
             for k, b in self._locus_beliefs.items()
             if (
                 b.counts.get(_OUT_BLOCKED, 0.0) > 0.0 or b.counts.get(_OUT_TERMINAL_FAIL, 0.0) > 0.0
@@ -902,10 +907,10 @@ class TransitionKnowledgeBase:
             and not b.traversability_posterior() >= 0.5
         )
 
-    def traversable_loci(self) -> frozenset[tuple[int, int]]:
+    def traversable_loci(self) -> frozenset[tuple[int, ...]]:
         """Return coordinate loci empirically evaluated as safely traversable."""
         return frozenset(
-            (int(k[0]), int(k[1]))
+            _norm_locus(k)
             for k, b in self._locus_beliefs.items()
             if (
                 b.counts.get(_OUT_TRAVERSED, 0.0) > 0.0
@@ -1039,16 +1044,14 @@ class TransitionKnowledgeBase:
                 if belief is None:
                     continue
                 if belief.scope == "locus" and isinstance(belief.context_key, tuple):
-                    self._locus_beliefs[
-                        (int(belief.context_key[0]), int(belief.context_key[1]))
-                    ] = belief
+                    self._locus_beliefs[_norm_locus(belief.context_key)] = belief
                 elif (
                     belief.scope == "pos_action"
                     and isinstance(belief.context_key, tuple)
-                    and len(belief.context_key) >= 3
+                    and len(belief.context_key) >= 2
                 ):
-                    loc = (int(belief.context_key[0]), int(belief.context_key[1]))
-                    self._pos_action_beliefs[(loc, belief.context_key[2])] = belief
+                    loc = _norm_locus(belief.context_key[:-1])
+                    self._pos_action_beliefs[(loc, belief.context_key[-1])] = belief
                 elif (
                     belief.scope == "modality_feature"
                     and isinstance(belief.context_key, tuple)
