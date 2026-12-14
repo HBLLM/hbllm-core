@@ -89,6 +89,8 @@ class TestPhase11PredictiveWorldKernel:
         assert best_action.utility_score > 0.0
 
     def test_verification_gate_and_promotion(self):
+        from hbllm.hcir.world.prediction_promotion import ObservedPredictionEvidence
+
         gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
         promotion = PredictionPromotion(verification_gate=gate)
 
@@ -98,9 +100,18 @@ class TestPhase11PredictiveWorldKernel:
                 prediction_id="pred_cool_1",
                 action_intent="engage_secondary_cooling",
                 observed_outcome="temperature_lowered",
+                predicted_outcome="temperature_lowered",
                 confidence=0.89,
                 confirmations=1,
                 evidence_ids=["obs_1"],
+                observations=[
+                    ObservedPredictionEvidence(
+                        observation_id="obs_1",
+                        prediction_id="pred_cool_1",
+                        observed_outcome="temperature_lowered",
+                        trial_id="t1",
+                    )
+                ],
             )
             is None
         )
@@ -109,9 +120,24 @@ class TestPhase11PredictiveWorldKernel:
             prediction_id="pred_cool_1",
             action_intent="engage_secondary_cooling",
             observed_outcome="temperature_lowered",
+            predicted_outcome="temperature_lowered",
             confidence=0.89,
             confirmations=2,
             evidence_ids=["obs_1", "obs_2"],
+            observations=[
+                ObservedPredictionEvidence(
+                    observation_id="obs_1",
+                    prediction_id="pred_cool_1",
+                    observed_outcome="temperature_lowered",
+                    trial_id="t1",
+                ),
+                ObservedPredictionEvidence(
+                    observation_id="obs_2",
+                    prediction_id="pred_cool_1",
+                    observed_outcome="temperature_lowered",
+                    trial_id="t2",
+                ),
+            ],
         )
 
         assert receipt is not None

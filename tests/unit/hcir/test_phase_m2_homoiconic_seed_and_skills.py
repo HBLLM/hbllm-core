@@ -211,7 +211,19 @@ class TestPersistentHomoiconicSkillRoundTrip:
         assert decl_opt.__class__.__name__ == "DeclarativeNeuroSymbolicSkill"
         candidate_opt_node = opt.to_skill_node()
         assert candidate_opt_node.lifecycle == NodeLifecycle.OBSERVED
-        opt_skill_node = opt.to_skill_node(verified=True)
+        assert candidate_opt_node.bytecode_stream is not None
+        opt_stream = InstructionStream.model_validate(candidate_opt_node.bytecode_stream)
+        opt_receipt = ExecutionReceipt(
+            execution_id="rcpt_opt_m2",
+            author="agent",
+            success=True,
+            instruction_stream_full_hash=opt_stream.compute_full_hash(),
+            semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+            capabilities_used=["motor.interact"],
+            outputs={"branch_mode": "live"},
+        )
+        opt_receipt.seal()
+        opt_skill_node = opt.to_skill_node(verified_receipt=opt_receipt)
 
         # 2. SkillCompiler compiles receipt to homoiconic SkillNode with bytecode_stream
         receipt = ExecutionReceipt(

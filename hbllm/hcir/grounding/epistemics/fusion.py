@@ -3,8 +3,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from hbllm.hcir.grounding.contracts.enums import EvidenceRelation
-from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+from hbllm.hcir.grounding.contracts.evidence import (
+    EvidenceRecord,
+    resolve_and_validate_likelihood_ratio,
+)
 
 
 def _validated_likelihood_ratio(record: EvidenceRecord) -> float:
@@ -18,51 +20,10 @@ def _validated_likelihood_ratio(record: EvidenceRecord) -> float:
     ):
         raise ValueError(f"Invalid evidence_strength on {record.evidence_id!r}: {strength!r}")
 
-    if record.likelihood_ratio is not None:
-        raw_lr = record.likelihood_ratio
-        if (
-            isinstance(raw_lr, bool)
-            or not isinstance(raw_lr, (int, float))
-            or not math.isfinite(float(raw_lr))
-            or float(raw_lr) <= 0.0
-        ):
-            raise ValueError(f"Invalid likelihood_ratio on {record.evidence_id!r}: {raw_lr!r}")
-        lr_val = float(raw_lr)
-        if (
-            record.relation == EvidenceRelation.SUPPORTS
-            and float(record.calibrated_likelihood) >= 0.5
-            and lr_val < 1.0
-        ):
-            raise ValueError(
-                f"SUPPORTS record {record.evidence_id!r} with calibrated_likelihood >= 0.5 cannot have likelihood_ratio < 1.0 ({lr_val!r})"
-            )
-        if record.relation == EvidenceRelation.REFUTES and lr_val > 1.0:
-            raise ValueError(
-                f"REFUTES record {record.evidence_id!r} cannot have likelihood_ratio > 1.0 ({lr_val!r})"
-            )
-        if record.relation == EvidenceRelation.NEUTRAL and not math.isclose(
-            lr_val, 1.0, rel_tol=1e-6, abs_tol=1e-6
-        ):
-            raise ValueError(
-                f"NEUTRAL record {record.evidence_id!r} must have likelihood_ratio == 1.0 ({lr_val!r})"
-            )
-        return max(0.001, min(1000.0, lr_val))
-
-    raw_prob = record.calibrated_likelihood
-    if (
-        isinstance(raw_prob, bool)
-        or not isinstance(raw_prob, (int, float))
-        or not math.isfinite(float(raw_prob))
-        or not (0.0 <= float(raw_prob) <= 1.0)
-    ):
-        raise ValueError(f"Invalid calibrated_likelihood on {record.evidence_id!r}: {raw_prob!r}")
-    p_clamped = max(0.001, min(0.999, float(raw_prob)))
-    base_lr = p_clamped / (1.0 - p_clamped)
-    if record.relation == EvidenceRelation.REFUTES:
-        return max(0.001, min(1000.0, 1.0 / base_lr))
-    if record.relation == EvidenceRelation.NEUTRAL:
-        return 1.0
-    return max(0.001, min(1000.0, base_lr))
+    lr_val = resolve_and_validate_likelihood_ratio(
+        record.calibrated_likelihood, record.relation, record.likelihood_ratio
+    )
+    return max(0.001, min(1000.0, lr_val))
 
 
 @dataclass(frozen=True)

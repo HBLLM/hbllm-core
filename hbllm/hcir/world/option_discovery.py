@@ -42,10 +42,7 @@ class DiscoveredOption:
         )
         return skill
 
-    def to_skill_node(self, *, verified: bool = False) -> SkillNode:
-        target_val: Any = (
-            list(self.bottleneck) if isinstance(self.bottleneck, (tuple, list)) else self.bottleneck
-        )
+    def _compile_stream(self) -> InstructionStream:
         instructions: list[Instruction] = [
             Instruction(
                 opcode=Opcode.UNIFY,
@@ -69,10 +66,24 @@ class DiscoveredOption:
         instructions.append(
             Instruction(opcode=Opcode.RETURN, params={"yield": [yield_reg]}, cost_estimate=0)
         )
-        stream = InstructionStream(
+        return InstructionStream(
             author="option_discovery",
             description=self.description or f"Option {self.option_id}",
             instructions=instructions,
+        )
+
+    def to_skill_node(
+        self,
+        *,
+        verified_receipt: ExecutionReceipt | None = None,
+        expected_scope: str | None = None,
+    ) -> SkillNode:
+        target_val: Any = (
+            list(self.bottleneck) if isinstance(self.bottleneck, (tuple, list)) else self.bottleneck
+        )
+        stream = self._compile_stream()
+        is_verified = _verify_option_execution_receipt(
+            self, stream, verified_receipt, expected_scope=expected_scope
         )
         postcondition = (
             {"intent": "reach_bottleneck", "target": "?target"}
@@ -91,22 +102,58 @@ class DiscoveredOption:
             parameters=parameters,
             postcondition_pattern=postcondition,
             bytecode_stream=stream.model_dump(),
-            alpha_success=2.0 if verified else 1.0,
+            alpha_success=2.0 if is_verified else 1.0,
             beta_failure=1.0,
-            success_rate=self.confidence if verified else 0.0,
-            lifecycle=NodeLifecycle.ACTIVE if verified else NodeLifecycle.OBSERVED,
+            success_rate=self.confidence if is_verified else 0.0,
+            lifecycle=NodeLifecycle.ACTIVE if is_verified else NodeLifecycle.OBSERVED,
             provenance=Provenance(created_by="option_discovery"),
             properties={"sequence": [{"action_id": a} for a in self.action_sequence]},
             tags=["discovered_option", "domain_blind"],
         )
 
 
+def _verify_option_execution_receipt(
+    option: DiscoveredOption,
+    stream: InstructionStream,
+    receipt: ExecutionReceipt | None,
+    *,
+    expected_scope: str | None = None,
+) -> bool:
+    """Verify an ExecutionReceipt cryptographically and semantically against *option*."""
+    if not isinstance(receipt, ExecutionReceipt):
+        return False
+    if receipt.success is not True or receipt.error is not None or not receipt.execution_id.strip():
+        return False
+    if not receipt.verify_certificate_hash():
+        return False
+    branch_mode = str(receipt.outputs.get("branch_mode", "live")).strip().lower()
+    if branch_mode not in {"live", "reality"} or receipt.outputs.get("simulated") is True:
+        return False
+    if expected_scope is not None and receipt.outputs.get("scope_key") != expected_scope:
+        return False
+    sem_match = bool(
+        receipt.semantic_stream_hash
+        and receipt.semantic_stream_hash == stream.compute_semantic_full_hash()
+    )
+    full_match = bool(
+        receipt.instruction_stream_full_hash
+        and receipt.instruction_stream_full_hash == stream.compute_full_hash()
+    )
+    if not (sem_match or full_match):
+        return False
+    if option.action_sequence and "motor.interact" not in receipt.capabilities_used:
+        return False
+    return True
+
+
 class SymbolicOptionDiscovery:
     """Maintains recurring multi-step action motifs as executable `SkillNode`s."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, recorded_receipt_keys: set[str] | None = None) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
-        self._recorded_receipt_ids: set[str] = set()
+        self._recorded_receipt_keys: set[str] = (
+            recorded_receipt_keys if recorded_receipt_keys is not None else set()
+        )
 
     def register_sequence(
         self, option_id: str, seq: Sequence[Any], description: str = ""
@@ -145,17 +192,17 @@ class SymbolicOptionDiscovery:
         *,
         tenant_id: str | None = None,
         verified_receipt: ExecutionReceipt | None = None,
+        expected_scope: str | None = None,
     ) -> None:
         """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
-        is_verified = (
-            isinstance(verified_receipt, ExecutionReceipt)
-            and verified_receipt.success is True
-            and bool(verified_receipt.execution_id.strip())
+        skill_node = option.to_skill_node(
+            verified_receipt=verified_receipt,
+            expected_scope=expected_scope,
         )
-        skill_node = option.to_skill_node(verified=is_verified)
         if skill_node.bytecode_stream is None:
             return
         stream = InstructionStream.model_validate(skill_node.bytecode_stream)
+        is_verified = skill_node.lifecycle == NodeLifecycle.ACTIVE
         if not is_verified:
             learner.record_stream(
                 stream,
@@ -167,14 +214,18 @@ class SymbolicOptionDiscovery:
             )
             return
         assert verified_receipt is not None
-        if verified_receipt.execution_id in self._recorded_receipt_ids:
+        receipt_key = (
+            f"{verified_receipt.execution_id}:{verified_receipt.compute_certificate_hash()}"
+        )
+        if receipt_key in self._recorded_receipt_keys:
             return
-        self._recorded_receipt_ids.add(verified_receipt.execution_id)
+        self._recorded_receipt_keys.add(receipt_key)
         learner.record_stream(
             stream,
             success=True,
             tenant_id=tenant_id,
             domain="option_discovery",
+            capabilities_used=verified_receipt.capabilities_used,
             epistemic_modality=EpistemicModality.OBSERVED,
         )
 

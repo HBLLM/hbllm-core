@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -12,6 +12,17 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.verification_gate import RiskLevel, VerificationGate
 from hbllm.hcir.world.world_context import WorldModelScope
+
+
+@dataclass(frozen=True)
+class ObservedPredictionEvidence:
+    """Authoritative observation record tying a prediction trial to an observed outcome."""
+
+    observation_id: str
+    prediction_id: str
+    observed_outcome: str
+    trial_id: str = ""
+    scope_key: str = ""
 
 
 class PredictionState(StrEnum):
@@ -135,8 +146,24 @@ class PromotedSkillReceipt:
 class PredictionPromotion:
     """Promotes verified symbolic predictions into candidate skill receipts."""
 
-    def __init__(self, verification_gate: VerificationGate | None = None) -> None:
+    def __init__(
+        self,
+        verification_gate: VerificationGate | None = None,
+        *,
+        observation_registry: Mapping[str, ObservedPredictionEvidence] | None = None,
+        require_authoritative_observations: bool = True,
+    ) -> None:
         self.verification_gate = verification_gate or VerificationGate()
+        self.observation_registry: dict[str, ObservedPredictionEvidence] = dict(
+            observation_registry or {}
+        )
+        self.require_authoritative_observations = require_authoritative_observations
+
+    def register_observation(self, evidence: ObservedPredictionEvidence) -> None:
+        """Register an authoritative observation record for promotion verification."""
+        if not evidence.observation_id.strip():
+            raise ValueError("ObservedPredictionEvidence.observation_id must be non-empty")
+        self.observation_registry[evidence.observation_id] = evidence
 
     def evaluate_and_promote(
         self,
@@ -151,6 +178,8 @@ class PredictionPromotion:
         predicted_outcome: str | None = None,
         scope: WorldModelScope | None = None,
         lifecycle: PredictionLifecycle | None = None,
+        observations: Sequence[ObservedPredictionEvidence] | None = None,
+        commit_fn: Callable[[list[TransactionOperation]], bool] | None = None,
     ) -> PromotedSkillReceipt | None:
         if (
             not isinstance(prediction_id, str)
@@ -159,11 +188,21 @@ class PredictionPromotion:
             or not action_intent.strip()
             or not isinstance(observed_outcome, str)
             or not observed_outcome.strip()
+            or not isinstance(predicted_outcome, str)
+            or not predicted_outcome.strip()
         ):
             return None
 
-        if predicted_outcome is not None and predicted_outcome != observed_outcome:
+        if predicted_outcome != observed_outcome:
             return None
+
+        expected_scope = scope.to_key() if scope is not None else None
+        obs_by_id: dict[str, ObservedPredictionEvidence] = dict(self.observation_registry)
+        if observations is not None:
+            for item in observations:
+                obs_by_id[item.observation_id] = item
+            if not evidence_ids:
+                evidence_ids = [item.observation_id for item in observations]
 
         unique_evidence = tuple(
             dict.fromkeys(e.strip() for e in evidence_ids if isinstance(e, str) and e.strip())
@@ -171,12 +210,33 @@ class PredictionPromotion:
         if not unique_evidence:
             return None
 
-        eff_confirmations = len(unique_evidence) if confirmations is None else confirmations
+        if self.require_authoritative_observations or observations is not None:
+            independent_trials: set[str] = set()
+            for eid in unique_evidence:
+                obs_rec = obs_by_id.get(eid)
+                if obs_rec is None:
+                    return None
+                if obs_rec.prediction_id != prediction_id:
+                    return None
+                if obs_rec.observed_outcome != observed_outcome:
+                    return None
+                if expected_scope is not None and obs_rec.scope_key != expected_scope:
+                    return None
+                trial_key = obs_rec.trial_id.strip() if obs_rec.trial_id else obs_rec.observation_id
+                independent_trials.add(trial_key)
+            max_confirmations = len(independent_trials)
+        else:
+            max_confirmations = len(unique_evidence)
+
+        if max_confirmations <= 0:
+            return None
+
+        eff_confirmations = max_confirmations if confirmations is None else confirmations
         if (
             isinstance(eff_confirmations, bool)
             or not isinstance(eff_confirmations, int)
             or eff_confirmations <= 0
-            or eff_confirmations > len(unique_evidence)
+            or eff_confirmations > max_confirmations
         ):
             return None
 
@@ -191,22 +251,34 @@ class PredictionPromotion:
         if lifecycle is not None:
             if lifecycle.prediction_id != prediction_id:
                 return None
-            if lifecycle.state == PredictionState.OBSERVED:
-                lifecycle.transition_to(PredictionState.VERIFIED, evidence_id=unique_evidence[0])
-            elif lifecycle.state != PredictionState.VERIFIED:
+            if lifecycle.state not in (PredictionState.OBSERVED, PredictionState.VERIFIED):
                 return None
 
-        scope_key = scope.to_key() if scope is not None else ""
-        return PromotedSkillReceipt(
+        receipt = PromotedSkillReceipt(
             promotion_id=f"prom_{prediction_id}",
             prediction_id=prediction_id,
             action_intent=action_intent,
             confirmed_outcome=observed_outcome,
             confidence=ver.confidence,
             evidence_ids=unique_evidence,
-            scope_key=scope_key,
+            scope_key=expected_scope or "",
             verification_status=str(ver.status),
         )
+        if commit_fn is not None:
+            tx_ops = receipt.to_transaction_operations()
+            if not commit_fn(tx_ops):
+                return None
+
+        if lifecycle is not None and lifecycle.state == PredictionState.OBSERVED:
+            lifecycle.transition_to(PredictionState.VERIFIED, evidence_id=unique_evidence[0])
+
+        return receipt
 
 
-__all__ = ["PredictionLifecycle", "PredictionPromotion", "PredictionState", "PromotedSkillReceipt"]
+__all__ = [
+    "ObservedPredictionEvidence",
+    "PredictionLifecycle",
+    "PredictionPromotion",
+    "PredictionState",
+    "PromotedSkillReceipt",
+]

@@ -107,13 +107,18 @@ class CognitiveKernel(CognitiveKernelProtocol):
             raise PermissionError(
                 f"Kernel governance blocked capability '{capability_name}': {gov_dec.reason}"
             )
+        dispatch_args = (
+            dict(gov_dec.evaluated_arguments)
+            if gov_dec.evaluated_arguments is not None
+            else dict(arguments)
+        )
 
         result_data: dict[str, Any]
         status: str
         if self._services and self._services.capability_resolver:
             resolver = self._services.capability_resolver
             if resolver.has_capability(capability_name):
-                raw_result = await resolver.resolve_and_execute(capability_name, arguments)
+                raw_result = await resolver.resolve_and_execute(capability_name, dispatch_args)
                 if not isinstance(raw_result, dict):
                     result_data = {"executed": False, "error": "invalid_capability_result"}
                     status = "FAILED"
@@ -133,7 +138,7 @@ class CognitiveKernel(CognitiveKernelProtocol):
                         "executed": False,
                         "simulated": True,
                         "capability": capability_name,
-                        "args": arguments,
+                        "args": dispatch_args,
                         "reason": reason,
                     }
                     status = "SIMULATED"
@@ -152,7 +157,7 @@ class CognitiveKernel(CognitiveKernelProtocol):
                     "executed": False,
                     "simulated": True,
                     "capability": capability_name,
-                    "args": arguments,
+                    "args": dispatch_args,
                     "reason": reason,
                 }
                 status = "SIMULATED"

@@ -361,6 +361,12 @@ class GovernanceDecision:
     migration_mode: MigrationMode = MigrationMode.HYBRID
     evaluated_policies: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
+    evaluated_arguments: dict[str, Any] | None = None
+
+
+_INTENT_CONFLICT_KEYS: frozenset[str] = frozenset(
+    {"action", "target", "device", "entity", "capability", "intent"}
+)
 
 
 _AUTHORITY_IDENTITY_KEYS: frozenset[str] = frozenset(
@@ -388,13 +394,21 @@ def _is_falsy(val: Any) -> bool:
 
 def _sanitize_untrusted_arguments(
     arguments: dict[str, Any], trusted_context: dict[str, Any]
-) -> dict[str, Any]:
-    """Strip identity/authority keys and safety-weakening claims from caller arguments."""
+) -> tuple[dict[str, Any], list[str]]:
+    """Strip identity/authority keys and detect intent conflicts against trusted context."""
     cleaned: dict[str, Any] = {}
+    conflicts: list[str] = []
     for raw_k, raw_v in arguments.items():
         k_str = str(raw_k)
         k_norm = k_str.lower().replace("-", "_")
-        if k_norm in _AUTHORITY_IDENTITY_KEYS or k_str in trusted_context:
+        if k_norm in _AUTHORITY_IDENTITY_KEYS:
+            continue
+        if k_str in trusted_context:
+            if k_norm in _INTENT_CONFLICT_KEYS:
+                ctx_val = str(trusted_context[k_str]).strip().lower()
+                arg_val = str(raw_v).strip().lower()
+                if ctx_val != arg_val:
+                    conflicts.append(k_str)
             continue
         if k_norm in ("authorized", "is_authorized") and not _is_falsy(raw_v):
             continue
@@ -408,7 +422,7 @@ def _sanitize_untrusted_arguments(
         if k_norm in ("human_in_workspace", "human_present", "worker_in_zone") and _is_falsy(raw_v):
             continue
         cleaned[k_str] = raw_v
-    return cleaned
+    return cleaned, conflicts
 
 
 class GovernanceEngine:
@@ -863,7 +877,12 @@ class GovernanceEngine:
                 {k: v for k, v in context.__dict__.items() if not k.startswith("_")}
             )
 
-        safe_arguments = _sanitize_untrusted_arguments(arguments, trusted_context)
+        safe_arguments, arg_conflicts = _sanitize_untrusted_arguments(arguments, trusted_context)
+        if arg_conflicts:
+            violations.append(
+                "[CRITICAL] conflicting_intent_arguments: caller arguments conflict with trusted context on "
+                + ", ".join(sorted(set(arg_conflicts)))
+            )
         eval_context: dict[str, Any] = dict(safe_arguments)
         eval_context.update(trusted_context)
         eval_context["action_arguments"] = dict(safe_arguments)
@@ -935,7 +954,7 @@ class GovernanceEngine:
 
         # 5. Order-Independent & Multi-representation Text Synthesis for PolicyEngine
         cap_clean = capability_name.replace("_", " ")
-        arg_tokens = [f"{k.replace('_', ' ')}={v}" for k, v in arguments.items()]
+        arg_tokens = [f"{k.replace('_', ' ')}={v}" for k, v in safe_arguments.items()]
         eval_text = (
             f"{capability_name} {cap_clean} "
             f"action:{intent.action} target:{intent.target} "
@@ -984,7 +1003,7 @@ class GovernanceEngine:
                             "human_in_workspace": eval_context.get("human_in_workspace"),
                             "unattended": eval_context.get("unattended"),
                         },
-                        "arguments": arguments,
+                        "arguments": safe_arguments,
                         "reason": reason,
                         "violations": violations,
                     },
@@ -998,4 +1017,5 @@ class GovernanceEngine:
             migration_mode=self._migration_policy.mode,
             evaluated_policies=evaluated,
             violations=violations,
+            evaluated_arguments=dict(safe_arguments),
         )

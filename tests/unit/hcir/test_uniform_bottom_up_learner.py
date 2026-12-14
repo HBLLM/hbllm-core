@@ -446,27 +446,38 @@ def test_skill_compiler_sanitization_and_unified_learner_bridges() -> None:
 
     opt_eng = SymbolicOptionDiscovery()
     opt = opt_eng.induce_option(bottleneck="panel_1", subgoal_sequence=("check", "reset"))
+    opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+    rcpt_1 = ExecutionReceipt(
+        execution_id="rcpt_opt_1",
+        author="test",
+        success=True,
+        instruction_stream_full_hash=opt_stream.compute_full_hash(),
+        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+        outputs={"branch_mode": "live"},
+    )
+    rcpt_1.seal()
+    rcpt_2 = ExecutionReceipt(
+        execution_id="rcpt_opt_2",
+        author="test",
+        success=True,
+        instruction_stream_full_hash=opt_stream.compute_full_hash(),
+        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+        outputs={"branch_mode": "live"},
+    )
+    rcpt_2.seal()
     opt_eng.emit_to_library_learner(
         opt,
         learner,
         tenant_id="t_bridge",
-        verified_receipt=ExecutionReceipt(
-            execution_id="rcpt_opt_1",
-            author="test",
-            success=True,
-            capabilities_used=["motor.interact"],
-        ),
+        verified_receipt=rcpt_1,
     )
     opt_eng.emit_to_library_learner(
         opt,
         learner,
         tenant_id="t_bridge",
-        verified_receipt=ExecutionReceipt(
-            execution_id="rcpt_opt_2",
-            author="test",
-            success=True,
-            capabilities_used=["motor.interact"],
-        ),
+        verified_receipt=rcpt_2,
     )
 
     res = learner.sleep_consolidation(ws, tenant_id="t_bridge")

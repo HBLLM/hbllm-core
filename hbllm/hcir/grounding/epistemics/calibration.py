@@ -3,8 +3,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from hbllm.hcir.grounding.contracts.enums import EvidenceRelation
-from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+from hbllm.hcir.grounding.contracts.evidence import (
+    EvidenceRecord,
+    resolve_and_validate_likelihood_ratio,
+)
 
 
 @dataclass(frozen=True)
@@ -56,15 +58,7 @@ class EvidenceCalibrator:
         """Returns an EvidenceRecord with calibrated posterior and likelihood ratio."""
         calibrated_p = self.calibrate(record.perceptual_score, model_name=record.model_name)
         profile_name = record.model_name if record.model_name in self._profiles else "default"
-
-        clamped_p = max(0.001, min(0.999, calibrated_p))
-        base_lr = clamped_p / (1.0 - clamped_p)
-        if record.relation == EvidenceRelation.REFUTES:
-            lr = 1.0 / base_lr
-        elif record.relation == EvidenceRelation.NEUTRAL:
-            lr = 1.0
-        else:
-            lr = base_lr
+        lr = resolve_and_validate_likelihood_ratio(calibrated_p, record.relation)
 
         return EvidenceRecord(
             evidence_id=record.evidence_id,

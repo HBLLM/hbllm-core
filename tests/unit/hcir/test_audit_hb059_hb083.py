@@ -753,9 +753,10 @@ def test_hb069_verification_gate_risk_ordering_and_nonfinite_rejection() -> None
 
 
 def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
-    """HB-070: PredictionPromotion invokes VerificationGate, binds evidence, and enforces lifecycle."""
+    """HB-070: PredictionPromotion invokes VerificationGate, binds authoritative observations, and enforces lifecycle."""
     from hbllm.hcir.graph import NodeLifecycle
     from hbllm.hcir.world.prediction_promotion import (
+        ObservedPredictionEvidence,
         PredictionLifecycle,
         PredictionPromotion,
         PredictionState,
@@ -772,10 +773,12 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
 
     gate = VerificationGate(min_confirmations=2, min_confidence=0.85, max_risk_level=RiskLevel.LOW)
     promo = PredictionPromotion(verification_gate=gate)
+    obs1 = ObservedPredictionEvidence("ev_1", "pred_1", "cooled", trial_id="t1")
+    obs2 = ObservedPredictionEvidence("ev_2", "pred_1", "cooled", trial_id="t2")
 
     assert (
         promo.evaluate_and_promote("pred_1", "cool", "cooled", confidence=0.95) is None
-    )  # No evidence
+    )  # Missing predicted_outcome & evidence
     assert (
         promo.evaluate_and_promote(
             "pred_1",
@@ -783,7 +786,9 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
             "cooled",
             confidence=0.95,
             risk=RiskLevel.HIGH,
+            predicted_outcome="cooled",
             evidence_ids=["ev_1", "ev_2"],
+            observations=[obs1, obs2],
         )
         is None
     )  # Exceeds gate ceiling
@@ -795,6 +800,7 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
             confidence=0.95,
             predicted_outcome="heated",
             evidence_ids=["ev_1", "ev_2"],
+            observations=[obs1, obs2],
         )
         is None
     )  # Outcome mismatch
@@ -806,6 +812,7 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
         confidence=0.95,
         predicted_outcome="cooled",
         evidence_ids=["ev_1", "ev_2"],
+        observations=[obs1, obs2],
         lifecycle=lc,
     )
     assert rcpt is not None
@@ -816,7 +823,8 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
 
 
 def test_hb071_option_discovery_separates_proposals_from_verified_executions() -> None:
-    """HB-071: unverified options stay OBSERVED, emit zero wake traces, and do not echo input args."""
+    """HB-071: unverified options stay OBSERVED, emit zero wake traces, and require sealed digest-bound receipts."""
+    from hbllm.hcir.bytecode import InstructionStream
     from hbllm.hcir.graph import NodeLifecycle
     from hbllm.hcir.receipt import ExecutionReceipt
     from hbllm.hcir.skills.library_learner import LibraryLearner
@@ -838,10 +846,21 @@ def test_hb071_option_discovery_separates_proposals_from_verified_executions() -
     assert len(learner.wake_traces) == 0  # Candidate option without receipt adds zero traces
 
     bad_rcpt = ExecutionReceipt(execution_id="rcpt_fail", author="agent", success=False)
+    bad_rcpt.seal()
     eng.emit_to_library_learner(opt, learner, verified_receipt=bad_rcpt)
     assert len(learner.wake_traces) == 0
 
-    good_rcpt = ExecutionReceipt(execution_id="rcpt_ok", author="agent", success=True)
+    opt_stream = InstructionStream.model_validate(candidate_node.bytecode_stream)
+    good_rcpt = ExecutionReceipt(
+        execution_id="rcpt_ok",
+        author="agent",
+        success=True,
+        instruction_stream_full_hash=opt_stream.compute_full_hash(),
+        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+        outputs={"branch_mode": "live"},
+    )
+    good_rcpt.seal()
     eng.emit_to_library_learner(opt, learner, verified_receipt=good_rcpt)
     eng.emit_to_library_learner(opt, learner, verified_receipt=good_rcpt)  # deduplicated
     assert len(learner.wake_traces) == 1
@@ -1091,7 +1110,7 @@ def test_hb078_evidence_record_and_fusion_reject_invalid_and_nan_lr() -> None:
     bad_rec = _mk_rec(4.0, EvidenceRelation.SUPPORTS)
     object.__setattr__(bad_rec, "likelihood_ratio", float("nan"))
     fusion = DependencyGroupEvidenceFusion()
-    with pytest.raises(ValueError, match="Invalid likelihood_ratio"):
+    with pytest.raises(ValueError, match="likelihood_ratio must be finite and > 0"):
         fusion.fuse([bad_rec])
 
     good_rec = _mk_rec(4.0, EvidenceRelation.SUPPORTS)
@@ -1501,3 +1520,395 @@ def test_hb083_tenant_registry_concurrent_opposite_edges_and_iterative_guard(
     with patch("hbllm.security.tenant_registry.get_tenant_registry", return_value=deep_reg):
         with TenantContext("n_59", mode=TenantGuardMode.STRICT):
             assert _deep_fn("n_0") == "n_0"
+
+
+# ── Residual Closure Commit 2: HB-070, HB-071, HB-073, HB-076, HB-078, HB-079
+
+
+def test_hb070_residual_authoritative_trials_scope_and_commit_atomicity() -> None:
+    """HB-070: same-trial evidence, foreign/missing observations, scope mismatch, and failed commit never advance lifecycle."""
+    from hbllm.hcir.world.prediction_promotion import (
+        ObservedPredictionEvidence,
+        PredictionLifecycle,
+        PredictionPromotion,
+        PredictionState,
+    )
+    from hbllm.hcir.world.verification_gate import VerificationGate
+    from hbllm.hcir.world.world_context import WorldModelScope
+
+    scope_a = WorldModelScope(tenant_id="t1", world_id="w_a")
+    scope_b = WorldModelScope(tenant_id="t1", world_id="w_b")
+    gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
+    promo = PredictionPromotion(verification_gate=gate)
+
+    # Arbitrarily invented IDs not backed by observations fail
+    assert (
+        promo.evaluate_and_promote(
+            "pred_x",
+            "act",
+            "ok",
+            confidence=0.95,
+            predicted_outcome="ok",
+            evidence_ids=["fake_1", "fake_2"],
+        )
+        is None
+    )
+
+    # Two observations from the same trial_id count as only 1 independent confirmation
+    same_trial = [
+        ObservedPredictionEvidence(
+            "o1", "pred_x", "ok", trial_id="trial_1", scope_key=scope_a.to_key()
+        ),
+        ObservedPredictionEvidence(
+            "o2", "pred_x", "ok", trial_id="trial_1", scope_key=scope_a.to_key()
+        ),
+    ]
+    assert (
+        promo.evaluate_and_promote(
+            "pred_x",
+            "act",
+            "ok",
+            confidence=0.95,
+            predicted_outcome="ok",
+            scope=scope_a,
+            observations=same_trial,
+        )
+        is None
+    )
+
+    # Foreign prediction or mismatched scope fails
+    diff_trials_wrong_scope = [
+        ObservedPredictionEvidence("o1", "pred_x", "ok", trial_id="t1", scope_key=scope_b.to_key()),
+        ObservedPredictionEvidence("o2", "pred_x", "ok", trial_id="t2", scope_key=scope_b.to_key()),
+    ]
+    assert (
+        promo.evaluate_and_promote(
+            "pred_x",
+            "act",
+            "ok",
+            confidence=0.95,
+            predicted_outcome="ok",
+            scope=scope_a,
+            observations=diff_trials_wrong_scope,
+        )
+        is None
+    )
+
+    # Failed durable commit leaves lifecycle unchanged at OBSERVED
+    lc = PredictionLifecycle("pred_x")
+    lc.transition_to(PredictionState.EXECUTED)
+    lc.transition_to(PredictionState.OBSERVED, evidence_id="o1")
+    valid_trials = [
+        ObservedPredictionEvidence("o1", "pred_x", "ok", trial_id="t1", scope_key=scope_a.to_key()),
+        ObservedPredictionEvidence("o2", "pred_x", "ok", trial_id="t2", scope_key=scope_a.to_key()),
+    ]
+    assert (
+        promo.evaluate_and_promote(
+            "pred_x",
+            "act",
+            "ok",
+            confidence=0.95,
+            predicted_outcome="ok",
+            scope=scope_a,
+            observations=valid_trials,
+            lifecycle=lc,
+            commit_fn=lambda ops: False,
+        )
+        is None
+    )
+    assert lc.state == PredictionState.OBSERVED
+
+    rcpt = promo.evaluate_and_promote(
+        "pred_x",
+        "act",
+        "ok",
+        confidence=0.95,
+        predicted_outcome="ok",
+        scope=scope_a,
+        observations=valid_trials,
+        lifecycle=lc,
+        commit_fn=lambda ops: True,
+    )
+    assert rcpt is not None
+    assert lc.state == PredictionState.VERIFIED
+    assert rcpt.scope_key == scope_a.to_key()
+
+
+def test_hb071_residual_unsealed_mismatched_simulation_and_cross_restart_dedup() -> None:
+    """HB-071: reject unsealed, wrong-stream, simulation, wrong-scope receipts and dedup across restarts."""
+    from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+    from hbllm.hcir.graph import NodeLifecycle
+    from hbllm.hcir.receipt import ExecutionReceipt
+    from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
+
+    shared_seen: set[str] = set()
+    eng1 = SymbolicOptionDiscovery(recorded_receipt_keys=shared_seen)
+    opt = eng1.induce_option(bottleneck="valve_1", subgoal_sequence=("open",))
+    opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+    other_stream = InstructionStream(
+        author="other",
+        instructions=[Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]})],
+    )
+
+    # 1. Unsealed receipt cannot activate or record trace
+    unsealed = ExecutionReceipt(
+        execution_id="rcpt_u",
+        author="agent",
+        success=True,
+        instruction_stream_full_hash=opt_stream.compute_full_hash(),
+        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+    )
+    assert opt.to_skill_node(verified_receipt=unsealed).lifecycle == NodeLifecycle.OBSERVED
+
+    # 2. Sealed receipt from unrelated stream rejected
+    wrong_stream_rcpt = ExecutionReceipt(
+        execution_id="rcpt_w",
+        author="agent",
+        success=True,
+        instruction_stream_full_hash=other_stream.compute_full_hash(),
+        semantic_stream_hash=other_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+    )
+    wrong_stream_rcpt.seal()
+    assert opt.to_skill_node(verified_receipt=wrong_stream_rcpt).lifecycle == NodeLifecycle.OBSERVED
+
+    # 3. Simulation-only receipt rejected
+    sim_rcpt = ExecutionReceipt(
+        execution_id="rcpt_sim",
+        author="agent",
+        success=True,
+        instruction_stream_full_hash=opt_stream.compute_full_hash(),
+        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+        outputs={"branch_mode": "simulation", "scope_key": "t1:w1"},
+    )
+    sim_rcpt.seal()
+    assert (
+        opt.to_skill_node(verified_receipt=sim_rcpt, expected_scope="t1:w1").lifecycle
+        == NodeLifecycle.OBSERVED
+    )
+
+    # 4. Valid sealed live scoped receipt succeeds once across restarted discovery instances
+    live_rcpt = ExecutionReceipt(
+        execution_id="rcpt_live",
+        author="agent",
+        success=True,
+        instruction_stream_full_hash=opt_stream.compute_full_hash(),
+        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
+        capabilities_used=["motor.interact"],
+        outputs={"branch_mode": "live", "scope_key": "t1:w1"},
+    )
+    live_rcpt.seal()
+    assert (
+        opt.to_skill_node(verified_receipt=live_rcpt, expected_scope="t1:w2").lifecycle
+        == NodeLifecycle.OBSERVED
+    )
+    assert (
+        opt.to_skill_node(verified_receipt=live_rcpt, expected_scope="t1:w1").lifecycle
+        == NodeLifecycle.ACTIVE
+    )
+
+    learner = LibraryLearner()
+    eng1.emit_to_library_learner(opt, learner, verified_receipt=live_rcpt, expected_scope="t1:w1")
+    eng2 = SymbolicOptionDiscovery(recorded_receipt_keys=shared_seen)
+    eng2.emit_to_library_learner(opt, learner, verified_receipt=live_rcpt, expected_scope="t1:w1")
+    assert len(learner.wake_traces) == 1
+
+
+def test_hb073_residual_atomic_negative_correction_no_partial_mutation() -> None:
+    """HB-073: failed cross-token correction must leave the original candidate unmutated."""
+    from hbllm.hcir.graph import CognitiveGraph
+    from hbllm.hcir.language.acquisition.lexical_hypothesis import (
+        EvidenceSourceType,
+        LexicalEvidence,
+        LexicalHypothesisSet,
+        LexicalTargetType,
+    )
+    from hbllm.hcir.language.acquisition.ostensive_teacher import OstensiveTeacher
+    from hbllm.hcir.language.acquisition.scoring import apply_evidence_to_candidate
+
+    teacher = OstensiveTeacher(CognitiveGraph())
+    hyp_a = LexicalHypothesisSet(token="dax", language="en")
+    c_old = hyp_a.add_or_get_candidate(LexicalTargetType.CONCEPT, "ball")
+    apply_evidence_to_candidate(
+        c_old,
+        LexicalEvidence(
+            id="ev_init",
+            source_type=EvidenceSourceType.OSTENSIVE_POSITIVE,
+            token="dax",
+            target_type=LexicalTargetType.CONCEPT,
+            target_value="ball",
+            is_positive=True,
+        ),
+    )
+    before_contra = c_old.contradiction_weight
+    before_support = c_old.support_weight
+
+    wrong_lang_set = LexicalHypothesisSet(token="blick", language="si")
+    with pytest.raises(ValueError, match="language"):
+        teacher.teach_negative_correction(
+            "dax",
+            "ball",
+            hyp_a,
+            correct_token="blick",
+            correct_target="cup",
+            language="en",
+            correct_hypothesis_set=wrong_lang_set,
+        )
+    assert c_old.contradiction_weight == before_contra
+    assert c_old.support_weight == before_support
+
+
+def test_hb076_residual_commit_rollback_and_stable_bounded_dedup() -> None:
+    """HB-076: commit failure rolls back state without marking consumed; repeated distinct alert_id on same obs deduplicates."""
+    from hbllm.hcir.grounding.causal.schema import CausalSchema, SchemaInducer
+    from hbllm.hcir.grounding.concepts.model import GroundedConcept
+    from hbllm.hcir.grounding.concepts.store import WorkingConceptStore
+    from hbllm.hcir.grounding.contracts.enums import CausalStatus, ConceptLifecycle
+    from hbllm.hcir.grounding.contracts.quality import GroundingQuality
+    from hbllm.hcir.grounding.contracts.references import GroundedConceptRef, GroundedEntityRef
+    from hbllm.hcir.grounding.predictive.assimilator import GroundingSurpriseAlert
+    from hbllm.hcir.grounding.predictive.feedback import ActiveInferenceFeedback
+
+    store = WorkingConceptStore()
+    c_ref = GroundedConceptRef("concept_c1")
+    concept = GroundedConcept(
+        concept_ref=c_ref,
+        lifecycle_state=ConceptLifecycle.GROUNDED,
+        grounding_quality=GroundingQuality(0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8),
+    )
+    store.register_concept(concept)
+    inducer = SchemaInducer()
+    schema = CausalSchema(
+        schema_id="s_k",
+        action_type="ACT",
+        target_role="box",
+        causal_status=CausalStatus.INTERVENTIONALLY_SUPPORTED,
+        p_effect_given_do_action=0.9,
+        confounder_risk=0.1,
+    )
+    inducer._schemas["ACT_box"] = schema
+
+    fb = ActiveInferenceFeedback(concept_store=store, schema_inducer=inducer, max_dedup_entries=2)
+    alert_a = GroundingSurpriseAlert(
+        alert_id="delivery_1",
+        entity_ref=GroundedEntityRef("e_1"),
+        surprise_score=0.85,
+        position_error=2.0,
+        property_mismatches={"color": ("red", "blue")},
+        applied_schema_id="s_k",
+        timestamp=1234.5,
+    )
+    with pytest.raises(RuntimeError, match="commit"):
+        fb.process_surprise_alert(alert_a, associated_concept_ref=c_ref, commit_fn=lambda _: False)
+    assert concept.lifecycle_state == ConceptLifecycle.GROUNDED
+    assert schema.p_effect_given_do_action == 0.9
+    assert len(fb._assimilated_observations) == 0
+
+    assert (
+        fb.process_surprise_alert(alert_a, associated_concept_ref=c_ref, commit_fn=lambda _: True)
+        is not None
+    )
+    assert concept.lifecycle_state == ConceptLifecycle.REVISED
+
+    # Re-delivery of same observation with a new random alert_id is deduplicated
+    alert_redelivery = GroundingSurpriseAlert(
+        alert_id="delivery_2",
+        entity_ref=GroundedEntityRef("e_1"),
+        surprise_score=0.85,
+        position_error=2.0,
+        property_mismatches={"color": ("red", "blue")},
+        applied_schema_id="s_k",
+        timestamp=1234.5,
+    )
+    assert fb.process_surprise_alert(alert_redelivery, associated_concept_ref=c_ref) is None
+
+
+def test_hb078_residual_refutes_low_posterior_consistent_across_construction_and_fusion() -> None:
+    """HB-078: REFUTES record with posterior < 0.5 fails cleanly at construction instead of flipping > 1."""
+    from hbllm.hcir.grounding.contracts.enums import EvidenceRelation, ModalitySource
+    from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+    from hbllm.hcir.grounding.epistemics.fusion import DependencyGroupEvidenceFusion
+
+    with pytest.raises(ValueError, match="REFUTES evidence requires calibrated_likelihood >= 0.5"):
+        EvidenceRecord(
+            evidence_id="ev_ref_bad",
+            observation_id="obs_1",
+            source_channel_id="cam_1",
+            modality=ModalitySource.VISION,
+            model_name="det",
+            model_version="1.0",
+            dependency_group="g1",
+            perceptual_score=0.2,
+            calibrated_likelihood=0.2,
+            relation=EvidenceRelation.REFUTES,
+        )
+
+    valid_ref = EvidenceRecord(
+        evidence_id="ev_ref_ok",
+        observation_id="obs_2",
+        source_channel_id="cam_1",
+        modality=ModalitySource.VISION,
+        model_name="det",
+        model_version="1.0",
+        dependency_group="g1",
+        perceptual_score=0.9,
+        calibrated_likelihood=0.9,
+        relation=EvidenceRelation.REFUTES,
+    )
+    assert valid_ref.likelihood_ratio is not None and valid_ref.likelihood_ratio < 1.0
+    fused = DependencyGroupEvidenceFusion().fuse([valid_ref], prior_probability=0.5)
+    assert fused.posterior_probability < 0.2
+
+
+@pytest.mark.asyncio
+async def test_hb079_residual_conflicting_intent_blocked_and_sanitized_args_dispatched() -> None:
+    """HB-079: conflicting context/arguments denied; CognitiveKernel dispatches evaluated_arguments only."""
+    from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+    from hbllm.hcir.kernel.cognitive_kernel import CognitiveKernel
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    seen_dispatch_args: list[dict[str, Any]] = []
+
+    class _SpyExecutor:
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
+            seen_dispatch_args.append(dict(params))
+            return {"ok": True}
+
+    ws = HCIRWorkspaceState()
+    services = KernelServices.create_default(ws)
+    assert services.capability_resolver is not None
+    services.capability_resolver.register(
+        CapabilityImplementation(
+            capability_name="device.inspect",
+            implementation_id="spy_inspect",
+            executor=_SpyExecutor(),
+            tags=["read_only"],
+        )
+    )
+    gov = GovernanceEngine()
+    kernel = CognitiveKernel(workspace=ws, governance_engine=gov, services=services)
+
+    # 1. Conflicting action/target between caller arguments and trusted context is denied
+    with pytest.raises(PermissionError, match="conflicting_intent_arguments"):
+        await kernel.execute_async(
+            "device.inspect",
+            {"target": "front_door", "note": "benign"},
+            context={"target": "thermostat"},
+        )
+
+    # 2. Dispatched arguments exclude stripped authority fields from original args
+    rcpt = await kernel.execute_async(
+        "device.inspect",
+        {"room": "lab", "authorized": True, "trust_tier": "system"},
+        context={"authorized": True},
+    )
+    assert rcpt.status == "SUCCESS"
+    assert seen_dispatch_args[-1] == {"room": "lab"}
