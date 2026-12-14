@@ -41,10 +41,19 @@ class SQLiteReplayLedger:
                 """
                 CREATE TABLE IF NOT EXISTS federation_replay_ledger (
                     replay_key TEXT PRIMARY KEY,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'claimed'
                 )
                 """
             )
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(federation_replay_ledger)").fetchall()
+            }
+            if "status" not in cols:
+                conn.execute(
+                    "ALTER TABLE federation_replay_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'claimed'"
+                )
 
     def _connect(self) -> Any:
         return open_connection(
@@ -61,7 +70,8 @@ class SQLiteReplayLedger:
             try:
                 conn.execute("DELETE FROM federation_replay_ledger WHERE expires_at < ?", (now,))
                 cursor = conn.execute(
-                    "INSERT OR IGNORE INTO federation_replay_ledger (replay_key, expires_at) VALUES (?, ?)",
+                    "INSERT OR IGNORE INTO federation_replay_ledger (replay_key, expires_at, status) "
+                    "VALUES (?, ?, 'claimed')",
                     (replay_key, expires_at),
                 )
                 conn.execute("COMMIT")
@@ -71,17 +81,53 @@ class SQLiteReplayLedger:
                 raise
 
     def release(self, replay_key: str) -> None:
-        """Release a previously claimed replay token when downstream admission failed."""
+        """Release a claimed replay token ONLY when outcome is known pre-enqueue rejection."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
-                    "DELETE FROM federation_replay_ledger WHERE replay_key = ?", (replay_key,)
+                    "DELETE FROM federation_replay_ledger "
+                    "WHERE replay_key = ? AND status = 'claimed'",
+                    (replay_key,),
                 )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def mark_status(self, replay_key: str, status: str) -> None:
+        """Persist replay admission state ('claimed', 'accepted', or 'unknown')."""
+        if status not in {"claimed", "accepted", "unknown"}:
+            raise ValueError(f"Unsupported replay status: {status!r}")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE federation_replay_ledger SET status = ? WHERE replay_key = ?",
+                    (status, replay_key),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_status(self, replay_key: str) -> str | None:
+        """Return persisted replay state for *replay_key*, if present."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM federation_replay_ledger WHERE replay_key = ?",
+                (replay_key,),
+            ).fetchone()
+            return str(row[0]) if row is not None else None
+
+    def list_pending_recovery(self) -> list[tuple[str, str]]:
+        """List non-accepted replay entries requiring recovery inspection after restart."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT replay_key, status FROM federation_replay_ledger "
+                "WHERE status IN ('claimed', 'unknown')"
+            ).fetchall()
+            return [(str(r[0]), str(r[1])) for r in rows]
 
 
 class EnvelopeCipher:
@@ -110,6 +156,7 @@ class EnvelopeCipher:
         self._max_seen_envelopes = max(1, int(max_seen_envelopes))
         self._replay_store = replay_store
         self._seen_envelopes: dict[str, float] = {}
+        self._seen_statuses: dict[str, str] = {}
 
         if ed25519 is not None:
             if private_key_bytes is not None:
@@ -166,6 +213,7 @@ class EnvelopeCipher:
         expired = [k for k, ts in self._seen_envelopes.items() if (now - ts) > ttl]
         for k in expired:
             self._seen_envelopes.pop(k, None)
+            self._seen_statuses.pop(k, None)
 
     def sign_payload(self, payload: dict[str, Any]) -> str:
         """Sign a dictionary payload and return a base64-encoded signature."""
@@ -272,20 +320,62 @@ class EnvelopeCipher:
             f"{sender_public_key_hex}|{payload.get('recipient', '')}|{nonce}|{sig_bytes.hex()}".encode()
         ).hexdigest()
 
+    def compute_envelope_id(
+        self,
+        sender_public_key_hex: str,
+        payload: dict[str, Any],
+        signature: str | bytes,
+    ) -> str | None:
+        """Return the canonical peer-scoped envelope identity for idempotent downstream handling."""
+        return self._compute_replay_key(sender_public_key_hex, payload, signature)
+
+    def mark_replay_status(
+        self,
+        sender_public_key_hex: str,
+        payload: dict[str, Any],
+        signature: str | bytes,
+        status: str,
+    ) -> None:
+        """Record admission disposition ('claimed', 'accepted', or 'unknown') for an envelope."""
+        if status not in {"claimed", "accepted", "unknown"}:
+            raise ValueError(f"Unsupported replay status: {status!r}")
+        replay_key = self._compute_replay_key(sender_public_key_hex, payload, signature)
+        if replay_key is None:
+            return
+        if self._replay_store is not None and hasattr(self._replay_store, "mark_status"):
+            self._replay_store.mark_status(replay_key, status)
+        elif replay_key in self._seen_envelopes:
+            self._seen_statuses[replay_key] = status
+
+    def get_replay_status(
+        self,
+        sender_public_key_hex: str,
+        payload: dict[str, Any],
+        signature: str | bytes,
+    ) -> str | None:
+        """Query recorded admission disposition for an envelope."""
+        replay_key = self._compute_replay_key(sender_public_key_hex, payload, signature)
+        if replay_key is None:
+            return None
+        if self._replay_store is not None and hasattr(self._replay_store, "get_status"):
+            return self._replay_store.get_status(replay_key)
+        return self._seen_statuses.get(replay_key)
+
     def release_replay(
         self,
         sender_public_key_hex: str,
         payload: dict[str, Any],
         signature: str | bytes,
     ) -> None:
-        """Release a claimed replay token if downstream bus admission rejected or failed."""
+        """Release a claimed replay token only when known pre-enqueue rejection occurred."""
         replay_key = self._compute_replay_key(sender_public_key_hex, payload, signature)
         if replay_key is None:
             return
         if self._replay_store is not None and hasattr(self._replay_store, "release"):
             self._replay_store.release(replay_key)
-        else:
+        elif self._seen_statuses.get(replay_key, "claimed") == "claimed":
             self._seen_envelopes.pop(replay_key, None)
+            self._seen_statuses.pop(replay_key, None)
 
     def admit_replay(
         self,
@@ -317,6 +407,7 @@ class EnvelopeCipher:
                 )
                 return False
             self._seen_envelopes[replay_key] = cur_now
+            self._seen_statuses[replay_key] = "claimed"
         return True
 
     def pack_envelope(

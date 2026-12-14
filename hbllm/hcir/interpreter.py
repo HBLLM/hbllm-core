@@ -23,6 +23,7 @@ from hbllm.hcir.nodes import (
     skill_revision,
 )
 from hbllm.hcir.query import GraphQuery
+from hbllm.hcir.receipt import ExecutionReceiptLookup
 from hbllm.hcir.registers import (
     REGISTER_NAMES,
     CallFrame,
@@ -697,8 +698,18 @@ class HCIRInterpreter:
         # B7: per-workspace executable-node index, invalidated by workspace version.
         self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
         self._callable_closure_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
-        self.issued_receipt_digests: dict[str, str] = {}
+        self._receipt_ledger = services.receipt_ledger
         self._skill_assoc_index: dict[tuple[Any, ...], SpikingAssociativeIndex] = {}
+
+    @property
+    def receipt_lookup(self) -> ExecutionReceiptLookup:
+        """Read-only authority view of kernel-issued execution receipts."""
+        return self._receipt_ledger.as_read_only()
+
+    @property
+    def issued_receipt_digests(self) -> Mapping[str, str]:
+        """Read-only digest mapping view of kernel-issued receipts."""
+        return self._receipt_ledger.digests_view
 
     def _target_context(
         self, ins: Instruction, frame: CallFrame
@@ -1489,7 +1500,12 @@ class HCIRInterpreter:
         )
 
     async def execute_with_receipt(
-        self, stream: InstructionStream, process_id: str = "", thread_id: str = ""
+        self,
+        stream: InstructionStream,
+        process_id: str = "",
+        thread_id: str = "",
+        *,
+        scope_key: str | None = None,
     ) -> tuple[ExecutionResult, Any]:
         """Execute an instruction stream and return an ExecutionReceipt."""
         from hbllm.hcir.receipt import ExecutionReceipt
@@ -1507,6 +1523,28 @@ class HCIRInterpreter:
         caps_attempted = list(evt0.get("capabilities_attempted", []))
         caps_failed = list(evt0.get("capabilities_failed", []))
         cap_calls = list(evt0.get("capability_calls", []))
+        resolved_tenant = (self._workspace.tenant_id or "default").strip() or "default"
+        resolved_scope = (
+            scope_key.strip()
+            if isinstance(scope_key, str) and scope_key.strip()
+            else str(evt0.get("scope_key", "") or "").strip()
+        ) or f"{resolved_tenant}:{self._workspace.branch_name}"
+        outputs_payload: dict[str, Any] = (
+            {
+                "results": evt0.get("results", []),
+                "return_value": evt0.get("return_value"),
+                "registers": evt0.get("registers", {}),
+                "branch_mode": str(self._workspace.branch_mode.value),
+                "tenant_id": resolved_tenant,
+                "scope_key": resolved_scope,
+            }
+            if evt0
+            else {
+                "branch_mode": str(self._workspace.branch_mode.value),
+                "tenant_id": resolved_tenant,
+                "scope_key": resolved_scope,
+            }
+        )
         receipt = ExecutionReceipt(
             process_id=process_id,
             thread_id=thread_id,
@@ -1528,23 +1566,15 @@ class HCIRInterpreter:
             capabilities_failed=caps_failed,
             capability_calls=cap_calls,
             metrics=res.metrics,
-            outputs={
-                "results": evt0.get("results", []),
-                "return_value": evt0.get("return_value"),
-                "registers": evt0.get("registers", {}),
-                "branch_mode": str(self._workspace.branch_mode.value),
-                "scope_key": evt0.get("scope_key", ""),
-            }
-            if evt0
-            else {"branch_mode": str(self._workspace.branch_mode.value)},
+            outputs=outputs_payload,
             success=res.success,
             error=res.error,
         )
         digest = receipt.seal()
-        self.issued_receipt_digests[receipt.execution_id] = digest
-        ledger = self._services.extensions.get("issued_receipt_digests")
-        if not isinstance(ledger, dict):
-            ledger = {}
-            self._services.extensions["issued_receipt_digests"] = ledger
-        ledger[receipt.execution_id] = digest
+        self._receipt_ledger.record_issued(
+            receipt,
+            digest=digest,
+            tenant_id=resolved_tenant,
+            scope_key=resolved_scope,
+        )
         return res, receipt

@@ -36,6 +36,76 @@ class PendingRequest:
     expected_responder: str | None
     request_topic: str
     requester_node_id: str | None = None
+    admitted: bool = True
+
+
+async def _run_correlated_request(
+    pending_map: dict[str, PendingRequest],
+    topic: str,
+    message: Message,
+    timeout: float,
+    *,
+    use_admitted_path: bool,
+    prepare_outbound: Callable[[str, Message], Coroutine[Any, Any, Message | None]],
+    enqueue_admitted: Callable[[str, Message], Coroutine[Any, Any, Any]],
+    publish: Callable[[str, Message], Coroutine[Any, Any, Any]],
+) -> Message:
+    """Reserve a correlation slot, validate outbound admission, and clean up by entry identity."""
+    req_id = message.id
+    if req_id in pending_map:
+        raise ValueError(f"Duplicate live pending request ID: {req_id}")
+    future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
+    reservation = PendingRequest(
+        future=future,
+        tenant_id=message.tenant_id or None,
+        expected_responder=message.target_node_id or None,
+        request_topic=topic,
+        requester_node_id=message.source_node_id or None,
+        admitted=False,
+    )
+    pending_map[req_id] = reservation
+    owned_entry = reservation
+
+    try:
+        if use_admitted_path:
+            admitted = await prepare_outbound(topic, message)
+            if admitted is None:
+                raise RuntimeError(f"Request {req_id} to topic '{topic}' was not admitted")
+            if admitted.id != req_id:
+                raise RuntimeError(
+                    f"Outbound interceptor mutated request correlation ID from {req_id!r} to {admitted.id!r}"
+                )
+            if pending_map.get(req_id) is not owned_entry:
+                raise ValueError(f"Duplicate live pending request ID: {req_id}")
+            bound = PendingRequest(
+                future=future,
+                tenant_id=admitted.tenant_id or None,
+                expected_responder=admitted.target_node_id or None,
+                request_topic=topic,
+                requester_node_id=admitted.source_node_id or None,
+                admitted=True,
+            )
+            pending_map[req_id] = bound
+            owned_entry = bound
+            await enqueue_admitted(topic, admitted)
+        else:
+            bound = PendingRequest(
+                future=future,
+                tenant_id=message.tenant_id or None,
+                expected_responder=message.target_node_id or None,
+                request_topic=topic,
+                requester_node_id=message.source_node_id or None,
+                admitted=True,
+            )
+            pending_map[req_id] = bound
+            owned_entry = bound
+            await publish(topic, message)
+        return await asyncio.wait_for(future, timeout=timeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise TimeoutError(f"Request {req_id} to topic '{topic}' timed out after {timeout}s")
+    finally:
+        if pending_map.get(req_id) is owned_entry:
+            pending_map.pop(req_id, None)
 
 
 def resolve_pending_request(
@@ -60,6 +130,8 @@ def resolve_pending_request(
         )
         return False
     pending = pending_map[corr_id]
+    if not pending.admitted:
+        return False
     if pending.request_topic:
         allowed_topics = (
             pending.request_topic,
@@ -369,41 +441,16 @@ class InProcessBus:
 
     async def request(self, topic: str, message: Message, timeout: float = 90.0) -> Message:
         """Send a request and wait for a bound correlated response."""
-        if message.id in self._pending_requests:
-            raise ValueError(f"Duplicate live pending request ID: {message.id}")
-        future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-
-        try:
-            if type(self).publish is InProcessBus.publish:
-                admitted = await self._prepare_outbound(topic, message)
-                if admitted is None:
-                    raise RuntimeError(f"Request {message.id} to topic '{topic}' was not admitted")
-                if message.id in self._pending_requests:
-                    raise ValueError(f"Duplicate live pending request ID: {message.id}")
-                self._pending_requests[message.id] = PendingRequest(
-                    future=future,
-                    tenant_id=admitted.tenant_id or None,
-                    expected_responder=admitted.target_node_id or None,
-                    request_topic=topic,
-                    requester_node_id=admitted.source_node_id or None,
-                )
-                await self._enqueue_admitted(topic, admitted)
-            else:
-                self._pending_requests[message.id] = PendingRequest(
-                    future=future,
-                    tenant_id=message.tenant_id or None,
-                    expected_responder=message.target_node_id or None,
-                    request_topic=topic,
-                    requester_node_id=message.source_node_id or None,
-                )
-                await self.publish(topic, message)
-            return await asyncio.wait_for(future, timeout=timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            raise TimeoutError(
-                f"Request {message.id} to topic '{topic}' timed out after {timeout}s"
-            )
-        finally:
-            self._pending_requests.pop(message.id, None)
+        return await _run_correlated_request(
+            self._pending_requests,
+            topic,
+            message,
+            timeout,
+            use_admitted_path=type(self).publish is InProcessBus.publish,
+            prepare_outbound=self._prepare_outbound,
+            enqueue_admitted=self._enqueue_admitted,
+            publish=self.publish,
+        )
 
     async def subscribe(
         self, topic: str, handler: MessageHandler, tenant_id: str | None = None

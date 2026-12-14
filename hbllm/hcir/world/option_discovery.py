@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
-from hbllm.hcir.receipt import ExecutionReceipt
+from hbllm.hcir.receipt import ExecutionReceipt, ExecutionReceiptLookup
 from hbllm.hcir.types import EpistemicModality, Provenance
 from hbllm.persistence.sqlite_profiles import open_connection
 
@@ -78,9 +79,11 @@ class DiscoveredOption:
         self,
         *,
         verified_receipt: ExecutionReceipt | None = None,
-        authoritative_receipts: Mapping[str, str] | None = None,
+        receipt_lookup: ExecutionReceiptLookup | None = None,
+        authoritative_receipts: Any | None = None,
         expected_scope: str | None = None,
         expected_outcome: Any | None = None,
+        tenant_id: str | None = None,
     ) -> SkillNode:
         target_val: Any = (
             list(self.bottleneck) if isinstance(self.bottleneck, (tuple, list)) else self.bottleneck
@@ -90,9 +93,11 @@ class DiscoveredOption:
             self,
             stream,
             verified_receipt,
+            receipt_lookup=receipt_lookup,
             authoritative_receipts=authoritative_receipts,
             expected_scope=expected_scope,
             expected_outcome=expected_outcome,
+            tenant_id=tenant_id,
         )
         postcondition = (
             {"intent": "reach_bottleneck", "target": "?target"}
@@ -126,26 +131,38 @@ def _verify_option_execution_receipt(
     stream: InstructionStream,
     receipt: ExecutionReceipt | None,
     *,
-    authoritative_receipts: Mapping[str, str] | None = None,
+    receipt_lookup: ExecutionReceiptLookup | None = None,
+    authoritative_receipts: Any | None = None,
     expected_scope: str | None = None,
     expected_outcome: Any | None = None,
+    tenant_id: str | None = None,
 ) -> bool:
-    """Verify an interpreter-issued ExecutionReceipt against *option* and its canonical stream."""
+    """Verify a kernel-issued ExecutionReceipt against *option*, scope, tenant, and effect."""
     if not isinstance(receipt, ExecutionReceipt):
         return False
-    if authoritative_receipts is None:
+    lookup = receipt_lookup if receipt_lookup is not None else authoritative_receipts
+    if not isinstance(lookup, ExecutionReceiptLookup):
         return False
     if receipt.success is not True or receipt.error is not None or not receipt.execution_id.strip():
         return False
-    trusted_digest = authoritative_receipts.get(receipt.execution_id)
-    if not trusted_digest or not receipt.verify_certificate_hash(trusted_digest):
+    if not lookup.verify_issued(receipt):
+        return False
+    issued_record = lookup.get_issued_record(receipt.execution_id)
+    if issued_record is None:
+        return False
+    _, issued_tenant, issued_scope = issued_record
+    if not issued_tenant or receipt.outputs.get("tenant_id") != issued_tenant:
+        return False
+    if tenant_id is not None and tenant_id != issued_tenant:
         return False
     if "branch_mode" not in receipt.outputs:
         return False
     branch_mode = str(receipt.outputs.get("branch_mode", "")).strip().lower()
     if branch_mode not in {"live", "reality"} or receipt.outputs.get("simulated") is True:
         return False
-    if expected_scope is not None and receipt.outputs.get("scope_key") != expected_scope:
+    if not isinstance(expected_scope, str) or not expected_scope.strip():
+        return False
+    if receipt.outputs.get("scope_key") != expected_scope or issued_scope != expected_scope:
         return False
     sem_match = bool(
         receipt.semantic_stream_hash
@@ -159,43 +176,114 @@ def _verify_option_execution_receipt(
         return False
     if option.action_sequence and "motor.interact" not in receipt.capabilities_used:
         return False
-    if expected_outcome is not None:
-        observed = receipt.outputs.get("observed_outcome", receipt.outputs.get("return_value"))
-        if observed != expected_outcome:
-            return False
+    if expected_outcome is None:
+        return False
+    observed = receipt.outputs.get("observed_outcome", receipt.outputs.get("return_value"))
+    if observed != expected_outcome:
+        return False
     return True
 
 
 class _SQLiteOptionReceiptDedup:
-    """Durable SQLite dedup store preventing option receipt replay across process restarts."""
+    """Two-phase durable SQLite dedup store preventing option replay and crash-induced drops."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS option_receipt_dedup (
-                    receipt_key TEXT PRIMARY KEY
+                    receipt_key TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'committed',
+                    owner_id TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(option_receipt_dedup)").fetchall()
+            }
+            if "status" not in cols:
+                conn.execute(
+                    "ALTER TABLE option_receipt_dedup ADD COLUMN status TEXT NOT NULL DEFAULT 'committed'"
+                )
+            if "owner_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE option_receipt_dedup ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
+                )
 
     def _connect(self) -> Any:
         return open_connection(self._db_path, profile="event_log", isolation_level=None)
 
-    def claim(self, receipt_key: str) -> bool:
+    def reserve(self, receipt_key: str, owner_id: str) -> bool:
+        """Reserve an uncommitted receipt slot or reclaim a stale prior-owner reservation."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                cursor = conn.execute(
-                    "INSERT OR IGNORE INTO option_receipt_dedup (receipt_key) VALUES (?)",
+                row = conn.execute(
+                    "SELECT status, owner_id FROM option_receipt_dedup WHERE receipt_key = ?",
                     (receipt_key,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO option_receipt_dedup (receipt_key, status, owner_id) "
+                        "VALUES (?, 'reserved', ?)",
+                        (receipt_key, owner_id),
+                    )
+                    conn.execute("COMMIT")
+                    return True
+                status, existing_owner = str(row[0]), str(row[1])
+                if status == "committed" or existing_owner == owner_id:
+                    conn.execute("COMMIT")
+                    return False
+                conn.execute(
+                    "UPDATE option_receipt_dedup SET owner_id = ? "
+                    "WHERE receipt_key = ? AND status = 'reserved'",
+                    (owner_id, receipt_key),
                 )
                 conn.execute("COMMIT")
-                return cursor.rowcount == 1
+                return True
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def commit(self, receipt_key: str, owner_id: str) -> None:
+        """Finalize a reserved receipt after durable learner assimilation succeeded."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE option_receipt_dedup SET status = 'committed' "
+                    "WHERE receipt_key = ? AND owner_id = ?",
+                    (receipt_key, owner_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def release_reservation(self, receipt_key: str, owner_id: str) -> None:
+        """Release an uncommitted reservation when learner consumption failed."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM option_receipt_dedup "
+                    "WHERE receipt_key = ? AND status = 'reserved' AND owner_id = ?",
+                    (receipt_key, owner_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim(self, receipt_key: str) -> bool:
+        """Atomically reserve and commit for legacy single-step callers."""
+        owner = f"direct:{uuid.uuid4().hex}"
+        if not self.reserve(receipt_key, owner):
+            return False
+        self.commit(receipt_key, owner)
+        return True
 
 
 class SymbolicOptionDiscovery:
@@ -204,10 +292,13 @@ class SymbolicOptionDiscovery:
     def __init__(
         self,
         *,
+        receipt_lookup: ExecutionReceiptLookup | None = None,
         recorded_receipt_keys: set[str] | None = None,
         dedup_db_path: str | Path | None = None,
     ) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
+        self._receipt_lookup: ExecutionReceiptLookup | None = receipt_lookup
+        self._instance_id: str = uuid.uuid4().hex
         self._recorded_receipt_keys: set[str] = (
             recorded_receipt_keys if recorded_receipt_keys is not None else set()
         )
@@ -252,16 +343,26 @@ class SymbolicOptionDiscovery:
         *,
         tenant_id: str | None = None,
         verified_receipt: ExecutionReceipt | None = None,
-        authoritative_receipts: Mapping[str, str] | None = None,
+        receipt_lookup: ExecutionReceiptLookup | None = None,
+        authoritative_receipts: Any | None = None,
         expected_scope: str | None = None,
         expected_outcome: Any | None = None,
     ) -> None:
         """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
+        lookup: Any | None = receipt_lookup
+        if lookup is None:
+            lookup = (
+                authoritative_receipts
+                if authoritative_receipts is not None
+                else self._receipt_lookup
+            )
         skill_node = option.to_skill_node(
             verified_receipt=verified_receipt,
-            authoritative_receipts=authoritative_receipts,
+            receipt_lookup=lookup if isinstance(lookup, ExecutionReceiptLookup) else None,
+            authoritative_receipts=lookup,
             expected_scope=expected_scope,
             expected_outcome=expected_outcome,
+            tenant_id=tenant_id,
         )
         if skill_node.bytecode_stream is None:
             return
@@ -278,23 +379,33 @@ class SymbolicOptionDiscovery:
             )
             return
         assert verified_receipt is not None
+        assert isinstance(lookup, ExecutionReceiptLookup)
+        issued_rec = lookup.get_issued_record(verified_receipt.execution_id)
+        bound_tenant = issued_rec[1] if issued_rec is not None else tenant_id
         receipt_key = (
             f"{verified_receipt.execution_id}:{verified_receipt.compute_certificate_hash()}"
         )
-        if self._dedup_store is not None:
-            if not self._dedup_store.claim(receipt_key):
-                return
         if receipt_key in self._recorded_receipt_keys:
             return
+        if self._dedup_store is not None:
+            if not self._dedup_store.reserve(receipt_key, self._instance_id):
+                return
+        try:
+            learner.record_stream(
+                stream,
+                success=True,
+                tenant_id=bound_tenant,
+                domain="option_discovery",
+                capabilities_used=verified_receipt.capabilities_used,
+                epistemic_modality=EpistemicModality.OBSERVED,
+            )
+        except BaseException:
+            if self._dedup_store is not None:
+                self._dedup_store.release_reservation(receipt_key, self._instance_id)
+            raise
+        if self._dedup_store is not None:
+            self._dedup_store.commit(receipt_key, self._instance_id)
         self._recorded_receipt_keys.add(receipt_key)
-        learner.record_stream(
-            stream,
-            success=True,
-            tenant_id=tenant_id,
-            domain="option_discovery",
-            capabilities_used=verified_receipt.capabilities_used,
-            epistemic_modality=EpistemicModality.OBSERVED,
-        )
 
 
 OptionDiscoveryEngine = SymbolicOptionDiscovery

@@ -24,6 +24,7 @@ from hbllm.network.bus import (
     MessageHandler,
     PendingRequest,
     Subscription,
+    _run_correlated_request,
     resolve_pending_request,
 )
 from hbllm.network.messages import Message
@@ -171,41 +172,16 @@ class RedisBus(MessageBus):
 
     async def request(self, topic: str, message: Message, timeout: float = 30.0) -> Message:
         """Send a request and wait for a bound correlated response."""
-        if message.id in self._pending_requests:
-            raise ValueError(f"Duplicate live pending request ID: {message.id}")
-        future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-
-        try:
-            if type(self).publish is RedisBus.publish:
-                admitted = await self._prepare_outbound(topic, message)
-                if admitted is None:
-                    raise RuntimeError(f"Request {message.id} to topic '{topic}' was not admitted")
-                if message.id in self._pending_requests:
-                    raise ValueError(f"Duplicate live pending request ID: {message.id}")
-                self._pending_requests[message.id] = PendingRequest(
-                    future=future,
-                    tenant_id=admitted.tenant_id or None,
-                    expected_responder=admitted.target_node_id or None,
-                    request_topic=topic,
-                    requester_node_id=admitted.source_node_id or None,
-                )
-                await self._enqueue_admitted(topic, admitted)
-            else:
-                self._pending_requests[message.id] = PendingRequest(
-                    future=future,
-                    tenant_id=message.tenant_id or None,
-                    expected_responder=message.target_node_id or None,
-                    request_topic=topic,
-                    requester_node_id=message.source_node_id or None,
-                )
-                await self.publish(topic, message)
-            return await asyncio.wait_for(future, timeout=timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            raise TimeoutError(
-                f"Request {message.id} to topic '{topic}' timed out after {timeout}s"
-            )
-        finally:
-            self._pending_requests.pop(message.id, None)
+        return await _run_correlated_request(
+            self._pending_requests,
+            topic,
+            message,
+            timeout,
+            use_admitted_path=type(self).publish is RedisBus.publish,
+            prepare_outbound=self._prepare_outbound,
+            enqueue_admitted=self._enqueue_admitted,
+            publish=self.publish,
+        )
 
     async def subscribe(
         self, topic: str, handler: MessageHandler, tenant_id: str | None = None

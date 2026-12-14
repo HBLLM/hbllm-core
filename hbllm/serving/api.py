@@ -209,11 +209,17 @@ async def _boot_brain(
     except ImportError:
         logger.warning("aiortc not installed. WebRTC perception plane disabled.")
 
-    # Initialize FederatedMailbox
+    # Initialize FederatedMailbox with durable replay ledger
     try:
         from hbllm.network.federation.mailbox import FederatedMailbox
 
-        mailbox = FederatedMailbox(bus=bus, embedder=None)
+        replay_db_path = pathlib.Path(os.getenv("HBLLM_DATA_DIR", "data")) / "federation_replay.db"
+        mailbox = FederatedMailbox(
+            bus=bus,
+            embedder=None,
+            replay_db_path=replay_db_path,
+            require_durable_replay=True,
+        )
         _state["federated_mailbox"] = mailbox
         logger.info("🔒 Zero-Trust Federated Mailbox initialized successfully.")
     except Exception as e:

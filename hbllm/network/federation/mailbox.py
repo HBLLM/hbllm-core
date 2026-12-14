@@ -4,14 +4,34 @@ Federated Mailbox — Sandbox inbox for incoming intent envelopes.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
-from hbllm.network.federation.cipher import EnvelopeCipher
+from hbllm.network.federation.cipher import EnvelopeCipher, SQLiteReplayLedger
 from hbllm.network.federation.firewall import FederatedFirewall, FederationSecurityError
 from hbllm.network.messages import Message, MessageType
 
 logger = logging.getLogger(__name__)
+
+
+class BusAdmissionStatus(StrEnum):
+    """Typed local-bus admission outcome distinguishing pre-enqueue reject vs uncertain delivery."""
+
+    ACCEPTED = "accepted"
+    DEFINITELY_REJECTED = "definitely_rejected"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class BusAdmissionResult:
+    """Structured bus admission outcome for federated envelope forwarding."""
+
+    status: BusAdmissionStatus
+    reason: str = ""
 
 
 class FederatedMailbox:
@@ -31,9 +51,21 @@ class FederatedMailbox:
         *,
         allowed_topics: frozenset[str] = frozenset({"external.event"}),
         allowed_topic_prefixes: tuple[str, ...] = ("federation.", "external."),
+        replay_db_path: str | Path | None = None,
+        require_durable_replay: bool = False,
     ) -> None:
         self.bus = bus
-        self.cipher = cipher or EnvelopeCipher()
+        replay_store = SQLiteReplayLedger(replay_db_path) if replay_db_path is not None else None
+        if cipher is None:
+            self.cipher = EnvelopeCipher(replay_store=replay_store)
+        else:
+            self.cipher = cipher
+            if replay_store is not None and self.cipher._replay_store is None:
+                self.cipher._replay_store = replay_store
+        if require_durable_replay and self.cipher._replay_store is None:
+            raise ValueError(
+                "FederatedMailbox requires durable replay storage when require_durable_replay=True"
+            )
         self.embedder = embedder
         self.peer_public_keys: dict[str, str] = {}  # alias -> public_key_b64/hex
         self._key_to_alias: dict[str, str] = {}
@@ -190,48 +222,121 @@ class FederatedMailbox:
             logger.warning("Federated envelope rejected: local MessageBus is not running.")
             return {"status": "unavailable", "reason": "Local MessageBus is not running."}
 
+        envelope_id = self.cipher.compute_envelope_id(sender_key, envelope, signature)
         if not self.cipher.admit_replay(sender_key, envelope, signature):
             logger.error("Envelope validation failed: replay or saturated replay cache.")
             return {"status": "error", "reason": "Replay validation failure."}
 
+        internal_msg = Message(
+            type=MessageType.EVENT,
+            source_node_id=f"federation_peer:{peer_alias}",
+            tenant_id=envelope_tenant or "default",
+            topic=topic,
+            is_security_cleared=False,
+            payload={
+                "peer_alias": peer_alias,
+                "sender": sender_key,
+                "envelope_id": envelope_id,
+                "data": sanitized_data,
+                "timestamp": envelope.get("timestamp"),
+            },
+        )
         try:
-            internal_msg = Message(
-                type=MessageType.EVENT,
-                source_node_id=f"federation_peer:{peer_alias}",
-                tenant_id=envelope_tenant or "default",
-                topic=topic,
-                is_security_cleared=False,
-                payload={
-                    "peer_alias": peer_alias,
-                    "sender": sender_key,
-                    "data": sanitized_data,
-                    "timestamp": envelope.get("timestamp"),
-                },
-            )
-            if hasattr(self.bus, "_publish_admitted"):
-                admitted = await self.bus._publish_admitted(topic, internal_msg)
-                if admitted is None:
-                    self.cipher.release_replay(sender_key, envelope, signature)
-                    return {
-                        "status": "rejected",
-                        "reason": "Local MessageBus rejected or dropped the federated message.",
-                    }
-            else:
-                ack = await self.bus.publish(topic, internal_msg)
-                if not (ack is True or isinstance(ack, Message)):
-                    self.cipher.release_replay(sender_key, envelope, signature)
-                    return {
-                        "status": "unacknowledged",
-                        "reason": "Local MessageBus did not acknowledge message admission.",
-                    }
-        except Exception as e:
-            self.cipher.release_replay(sender_key, envelope, signature)
-            logger.error("Failed to publish federated message onto local bus: %s", e)
-            return {"status": "error", "reason": f"Bus publish failed: {e}"}
+            admission = await self._admit_to_bus(topic, internal_msg)
+        except asyncio.CancelledError:
+            self.cipher.mark_replay_status(sender_key, envelope, signature, "unknown")
+            raise
 
+        if admission.status == BusAdmissionStatus.ACCEPTED:
+            self.cipher.mark_replay_status(sender_key, envelope, signature, "accepted")
+            return {
+                "status": "success",
+                "message": "Payload verified, scanned, and successfully queued for internal processing.",
+                "recipient": local_recipient,
+                "envelope_id": envelope_id,
+                "peer_alias": peer_alias,
+            }
+        if admission.status == BusAdmissionStatus.DEFINITELY_REJECTED:
+            self.cipher.release_replay(sender_key, envelope, signature)
+            return {
+                "status": "rejected",
+                "reason": admission.reason
+                or "Local MessageBus rejected or dropped the federated message.",
+                "envelope_id": envelope_id,
+            }
+        self.cipher.mark_replay_status(sender_key, envelope, signature, "unknown")
         return {
-            "status": "success",
-            "message": "Payload verified, scanned, and successfully queued for internal processing.",
-            "recipient": local_recipient,
-            "peer_alias": peer_alias,
+            "status": "unknown",
+            "reason": admission.reason
+            or "Local MessageBus delivery outcome uncertain; replay claim preserved.",
+            "envelope_id": envelope_id,
+            "replay_preserved": True,
         }
+
+    async def _admit_to_bus(self, topic: str, internal_msg: Message) -> BusAdmissionResult:
+        """Dispatch *internal_msg* onto ``self.bus`` with explicit pre-enqueue vs uncertain outcomes."""
+        if hasattr(self.bus, "admit_federated"):
+            try:
+                res = await self.bus.admit_federated(topic, internal_msg)
+                if isinstance(res, BusAdmissionResult):
+                    return res
+                return BusAdmissionResult(
+                    BusAdmissionStatus.UNKNOWN,
+                    "admit_federated returned untyped result",
+                )
+            except Exception as exc:
+                logger.error("Federated bus admit_federated raised uncertain outcome: %s", exc)
+                return BusAdmissionResult(BusAdmissionStatus.UNKNOWN, f"Bus admit failed: {exc}")
+
+        if hasattr(self.bus, "_prepare_outbound") and hasattr(self.bus, "_enqueue_admitted"):
+            try:
+                prepared = await self.bus._prepare_outbound(topic, internal_msg)
+            except Exception as exc:
+                logger.warning("Federated message rejected during outbound preparation: %s", exc)
+                return BusAdmissionResult(
+                    BusAdmissionStatus.DEFINITELY_REJECTED,
+                    f"Outbound preparation rejected: {exc}",
+                )
+            if prepared is None:
+                return BusAdmissionResult(
+                    BusAdmissionStatus.DEFINITELY_REJECTED,
+                    "Local MessageBus rejected or dropped the federated message.",
+                )
+            try:
+                enqueued = await self.bus._enqueue_admitted(topic, prepared)
+            except Exception as exc:
+                logger.error("Federated bus enqueue raised uncertain outcome: %s", exc)
+                return BusAdmissionResult(BusAdmissionStatus.UNKNOWN, f"Enqueue failed: {exc}")
+            if enqueued is not None:
+                return BusAdmissionResult(BusAdmissionStatus.ACCEPTED)
+            return BusAdmissionResult(
+                BusAdmissionStatus.UNKNOWN,
+                "Local MessageBus enqueue returned no confirmation.",
+            )
+
+        if hasattr(self.bus, "_publish_admitted"):
+            try:
+                admitted = await self.bus._publish_admitted(topic, internal_msg)
+            except Exception as exc:
+                logger.error("Federated bus _publish_admitted raised uncertain outcome: %s", exc)
+                return BusAdmissionResult(BusAdmissionStatus.UNKNOWN, f"Bus publish failed: {exc}")
+            if admitted is None:
+                return BusAdmissionResult(
+                    BusAdmissionStatus.DEFINITELY_REJECTED,
+                    "Local MessageBus rejected or dropped the federated message.",
+                )
+            return BusAdmissionResult(BusAdmissionStatus.ACCEPTED)
+
+        try:
+            ack = await self.bus.publish(topic, internal_msg)
+        except Exception as exc:
+            logger.error("Failed to publish federated message onto local bus: %s", exc)
+            return BusAdmissionResult(BusAdmissionStatus.UNKNOWN, f"Bus publish failed: {exc}")
+        if isinstance(ack, BusAdmissionResult):
+            return ack
+        if ack is True or isinstance(ack, Message):
+            return BusAdmissionResult(BusAdmissionStatus.ACCEPTED)
+        return BusAdmissionResult(
+            BusAdmissionStatus.UNKNOWN,
+            "Local MessageBus did not confirm message admission.",
+        )

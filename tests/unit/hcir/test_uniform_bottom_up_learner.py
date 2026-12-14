@@ -449,12 +449,11 @@ def test_skill_compiler_sanitization_and_unified_learner_bridges() -> None:
     from hbllm.hcir.kernel.services import KernelServices
     from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
-    opt_eng = SymbolicOptionDiscovery()
-    opt = opt_eng.induce_option(bottleneck="panel_1", subgoal_sequence=("check", "reset"))
-    opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
-
     exec_ws = TieredWorkspace(tenant_id="t_bridge")
     exec_services = KernelServices.create_default(exec_ws.working_state, tiered_workspace=exec_ws)
+    opt_eng = SymbolicOptionDiscovery(receipt_lookup=exec_services.receipt_lookup)
+    opt = opt_eng.induce_option(bottleneck="panel_1", subgoal_sequence=("check", "reset"))
+    opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
     exec_ws.working_state.commit_operations(
         [
             TransactionOperation(
@@ -480,14 +479,16 @@ def test_skill_compiler_sanitization_and_unified_learner_bridges() -> None:
         learner,
         tenant_id="t_bridge",
         verified_receipt=rcpt_1,
-        authoritative_receipts=interp.issued_receipt_digests,
+        expected_scope=rcpt_1.outputs["scope_key"],
+        expected_outcome=rcpt_1.outputs["return_value"],
     )
     opt_eng.emit_to_library_learner(
         opt,
         learner,
         tenant_id="t_bridge",
         verified_receipt=rcpt_2,
-        authoritative_receipts=interp.issued_receipt_digests,
+        expected_scope=rcpt_2.outputs["scope_key"],
+        expected_outcome=rcpt_2.outputs["return_value"],
     )
 
     res = learner.sleep_consolidation(ws, tenant_id="t_bridge")

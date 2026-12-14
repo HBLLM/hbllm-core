@@ -25,6 +25,7 @@ from hbllm.hcir.kernel.runtime_state import RuntimeState
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.telemetry import KernelTelemetry
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
+from hbllm.hcir.receipt import ExecutionReceiptLedger, ExecutionReceiptLookup
 from hbllm.hcir.stores import IEventStore
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
@@ -226,6 +227,12 @@ class KernelServices:
     intervention_service: Any | None = None
     feedback_assimilator: Any | None = None
     personalization_service: Any | None = None
+    receipt_ledger: ExecutionReceiptLedger = field(default_factory=ExecutionReceiptLedger)
+
+    @property
+    def receipt_lookup(self) -> ExecutionReceiptLookup:
+        """Read-only capability view over interpreter-issued execution receipts."""
+        return self.receipt_ledger.as_read_only()
 
     # Extension point for future services
     extensions: MutableMapping[str, Any] = field(default_factory=dict)
@@ -342,10 +349,11 @@ class KernelServices:
             if isinstance(stage, (ScopeVerifier, ConstitutionalVerifier)):
                 stage.authority_registry = registry
         event_bus = KernelEventBus()
+        receipt_ledger = ExecutionReceiptLedger()
         tx_mgr = TransactionManager(workspace, verification_stages=pipeline, event_bus=event_bus)
         sandbox_mgr = CapabilitySandboxManager()
         resolver = CapabilityResolver(sandbox_manager=sandbox_mgr)
-        world_k = WorldKernel(workspace)
+        world_k = WorldKernel(workspace, receipt_lookup=receipt_ledger.as_read_only())
 
         least_privilege_in_memory = CapabilityPermissions(
             allow_filesystem=False,
@@ -698,4 +706,5 @@ class KernelServices:
             intervention_service=intervention_svc,
             feedback_assimilator=feedback_svc,
             personalization_service=personalization_svc,
+            receipt_ledger=receipt_ledger,
         )

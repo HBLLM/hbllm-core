@@ -29,8 +29,10 @@ import json
 import math
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from hbllm.hcir.abi import ExecutionMetrics
@@ -290,3 +292,99 @@ class ReceiptStore:
     @property
     def count(self) -> int:
         return len(self._receipts)
+
+
+_LEDGER_LOOKUP_TOKEN = object()
+
+
+class ExecutionReceiptLookup:
+    """Kernel-minted read-only authority lookup over interpreter-issued receipts."""
+
+    __slots__ = ("_ledger",)
+
+    def __init__(self, ledger: ExecutionReceiptLedger, *, _token: object | None = None) -> None:
+        if _token is not _LEDGER_LOOKUP_TOKEN:
+            raise TypeError(
+                "ExecutionReceiptLookup cannot be forged directly; obtain via KernelServices.receipt_lookup"
+            )
+        self._ledger = ledger
+
+    def verify_issued(self, receipt: ExecutionReceipt) -> bool:
+        """Return True iff *receipt* was issued by the kernel ledger and its seal matches."""
+        if not isinstance(receipt, ExecutionReceipt) or not receipt.execution_id.strip():
+            return False
+        record = self._ledger._records.get(receipt.execution_id)
+        if record is None:
+            return False
+        return receipt.verify_certificate_hash(record[0])
+
+    def get_issued_record(self, execution_id: str) -> tuple[str, str, str] | None:
+        """Return immutable ``(digest, tenant_id, scope_key)`` tuple if issued."""
+        return self._ledger._records.get(execution_id)
+
+    def get_digest(self, execution_id: str) -> str | None:
+        """Return sealed certificate digest if *execution_id* was issued."""
+        record = self._ledger._records.get(execution_id)
+        return record[0] if record is not None else None
+
+    def __contains__(self, execution_id: object) -> bool:
+        return isinstance(execution_id, str) and execution_id in self._ledger._records
+
+    def __len__(self) -> int:
+        return len(self._ledger._records)
+
+
+class ExecutionReceiptLedger:
+    """Authoritative append-only kernel ledger of interpreter-issued ExecutionReceipts."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, tuple[str, str, str]] = {}
+        self._digests: dict[str, str] = {}
+
+    def record_issued(
+        self,
+        receipt: ExecutionReceipt,
+        *,
+        digest: str,
+        tenant_id: str,
+        scope_key: str,
+    ) -> None:
+        """Record an interpreter-sealed receipt with immutable tenant and scope metadata."""
+        exec_id = receipt.execution_id.strip() if isinstance(receipt.execution_id, str) else ""
+        cleaned_digest = digest.strip() if isinstance(digest, str) else ""
+        cleaned_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+        cleaned_scope = scope_key.strip() if isinstance(scope_key, str) else ""
+        if not exec_id or not cleaned_digest or not cleaned_tenant or not cleaned_scope:
+            raise ValueError(
+                "ExecutionReceiptLedger.record_issued requires non-empty execution_id, digest, tenant_id, and scope_key"
+            )
+        if not receipt.verify_certificate_hash(cleaned_digest):
+            raise ValueError(
+                "ExecutionReceipt failed canonical digest verification at ledger admission"
+            )
+        entry = (cleaned_digest, cleaned_tenant, cleaned_scope)
+        existing = self._records.get(exec_id)
+        if existing is not None:
+            if existing == entry:
+                return
+            raise ValueError(f"Conflicting receipt ledger entry for execution_id {exec_id!r}")
+        self._records[exec_id] = entry
+        self._digests[exec_id] = cleaned_digest
+
+    def as_read_only(self) -> ExecutionReceiptLookup:
+        """Mint a non-forgeable read-only lookup capability over this ledger."""
+        return ExecutionReceiptLookup(self, _token=_LEDGER_LOOKUP_TOKEN)
+
+    @property
+    def digests_view(self) -> Mapping[str, str]:
+        """Read-only digest mapping view for backward-compatible inspection."""
+        return MappingProxyType(self._digests)
+
+
+__all__ = [
+    "ExecutionReceipt",
+    "ExecutionReceiptLedger",
+    "ExecutionReceiptLookup",
+    "ReceiptStore",
+    "VerificationStageSummary",
+]

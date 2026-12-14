@@ -20,14 +20,20 @@ from hbllm.hcir.graph import (
     PredictionNode,
     WorldVariableNode,
 )
-from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.receipt import ExecutionReceiptLookup
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation, TransactionStatus
 from hbllm.hcir.types import Provenance, Scope, UncertaintyVector
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.world.active_inference import ActiveInferenceEngine
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
 from hbllm.hcir.world.counterfactual_graph import CounterfactualGraph
 from hbllm.hcir.world.digital_twin import DigitalTwinRegistry
-from hbllm.hcir.world.prediction_promotion import PredictionPromotion
+from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
+from hbllm.hcir.world.prediction_promotion import (
+    PredictionLifecycle,
+    PredictionPromotion,
+    PromotedSkillReceipt,
+)
 from hbllm.hcir.world.predictive_reality import PredictiveRealityModel
 from hbllm.hcir.world.surprise_engine import SurpriseEngine, SurpriseEvaluation
 from hbllm.hcir.world.verification_gate import VerificationGate
@@ -54,7 +60,12 @@ class WorldStateSummary:
 class WorldKernel:
     """Predictive cognitive kernel for world model state estimation and forward prediction."""
 
-    def __init__(self, workspace: HCIRWorkspaceState) -> None:
+    def __init__(
+        self,
+        workspace: HCIRWorkspaceState,
+        *,
+        receipt_lookup: ExecutionReceiptLookup | None = None,
+    ) -> None:
         self._workspace = workspace
         branch = getattr(workspace, "branch_name", "main")
         self.digital_twin = DigitalTwinRegistry(world_id=branch)
@@ -67,8 +78,58 @@ class WorldKernel:
         self.active_inference = ActiveInferenceEngine()
         self.verification_gate = VerificationGate()
         self.promotion = PredictionPromotion(self.verification_gate)
+        self.option_discovery = SymbolicOptionDiscovery(receipt_lookup=receipt_lookup)
         self.transition_kb = TransitionKnowledgeBase()
         self._epistemic_engine: Any | None = None
+
+    def promote_verified_prediction(
+        self,
+        prediction_id: str,
+        action_intent: str,
+        observed_outcome: str,
+        confidence: float = 0.85,
+        risk: str = "low",
+        *,
+        confirmations: int | None = None,
+        evidence_ids: tuple[str, ...] | list[str] = (),
+        predicted_outcome: str | None = None,
+        scope: Any | None = None,
+        lifecycle: PredictionLifecycle | None = None,
+        author: str = "prediction_promotion",
+    ) -> PromotedSkillReceipt | None:
+        """Promote an authoritatively verified prediction and commit atomically into workspace."""
+        if lifecycle is not None:
+            pred_node_id = f"pred_{lifecycle.prediction_id}"
+            if self._workspace.graph.get_node(pred_node_id) is None:
+                pred_tenant = getattr(scope, "tenant_id", None) or "default"
+                seed_node = PredictionNode(
+                    id=pred_node_id,
+                    claim=f"Outcome of {action_intent}",
+                    predicted_outcome=predicted_outcome or "",
+                    observed_outcome=observed_outcome,
+                    scope=Scope(tenant_id=pred_tenant),
+                    provenance=Provenance(created_by=author),
+                    lifecycle=NodeLifecycle.OBSERVED,
+                )
+                self._commit_upsert(seed_node, author)
+
+        def _commit_tx(ops: list[TransactionOperation]) -> bool:
+            tx = self._workspace.commit_operations(ops, author=author)
+            return tx.status == TransactionStatus.COMMITTED
+
+        return self.promotion.evaluate_and_promote(
+            prediction_id,
+            action_intent,
+            observed_outcome,
+            confidence=confidence,
+            risk=risk,
+            confirmations=confirmations,
+            evidence_ids=evidence_ids,
+            predicted_outcome=predicted_outcome,
+            scope=scope,
+            lifecycle=lifecycle,
+            commit_fn=_commit_tx,
+        )
 
     def _commit_upsert(self, node: Any, author: str) -> None:
         self._workspace.commit_operations(

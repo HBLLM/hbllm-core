@@ -235,7 +235,9 @@ class TestPersistentHomoiconicSkillRoundTrip:
         assert exec_res.success is True
         opt_skill_node = opt.to_skill_node(
             verified_receipt=opt_receipt,
-            authoritative_receipts=interp_exec.issued_receipt_digests,
+            receipt_lookup=services_exec.receipt_lookup,
+            expected_scope=opt_receipt.outputs["scope_key"],
+            expected_outcome=opt_receipt.outputs["return_value"],
         )
         assert opt_skill_node.lifecycle == NodeLifecycle.ACTIVE
 

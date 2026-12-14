@@ -95,6 +95,22 @@ class TestPhase11PredictiveWorldKernel:
         gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
         promotion = PredictionPromotion(verification_gate=gate)
         scope = WorldModelScope(tenant_id="t_k11", world_id="w_k11")
+        obs_1 = ObservedPredictionEvidence(
+            observation_id="obs_1",
+            prediction_id="pred_cool_1",
+            observed_outcome="temperature_lowered",
+            trial_id="t1",
+            scope_key=scope.to_key(),
+        )
+        obs_2 = ObservedPredictionEvidence(
+            observation_id="obs_2",
+            prediction_id="pred_cool_1",
+            observed_outcome="temperature_lowered",
+            trial_id="t2",
+            scope_key=scope.to_key(),
+        )
+        promotion.register_observation(obs_1)
+        promotion.register_observation(obs_2)
 
         # Insufficient confirmations must be rejected by VerificationGate
         assert (
@@ -107,15 +123,7 @@ class TestPhase11PredictiveWorldKernel:
                 confirmations=1,
                 scope=scope,
                 evidence_ids=["obs_1"],
-                observations=[
-                    ObservedPredictionEvidence(
-                        observation_id="obs_1",
-                        prediction_id="pred_cool_1",
-                        observed_outcome="temperature_lowered",
-                        trial_id="t1",
-                        scope_key=scope.to_key(),
-                    )
-                ],
+                observations=[obs_1],
             )
             is None
         )
@@ -129,22 +137,7 @@ class TestPhase11PredictiveWorldKernel:
             confirmations=2,
             scope=scope,
             evidence_ids=["obs_1", "obs_2"],
-            observations=[
-                ObservedPredictionEvidence(
-                    observation_id="obs_1",
-                    prediction_id="pred_cool_1",
-                    observed_outcome="temperature_lowered",
-                    trial_id="t1",
-                    scope_key=scope.to_key(),
-                ),
-                ObservedPredictionEvidence(
-                    observation_id="obs_2",
-                    prediction_id="pred_cool_1",
-                    observed_outcome="temperature_lowered",
-                    trial_id="t2",
-                    scope_key=scope.to_key(),
-                ),
-            ],
+            observations=[obs_1, obs_2],
         )
 
         assert receipt is not None
