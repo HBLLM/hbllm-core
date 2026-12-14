@@ -11,7 +11,7 @@ from hbllm.hcir.transactions import TransactionOperation
 from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.world_context import WorldModelScope
-from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
+from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot, _to_json_native
 
 _DISAGREEMENT_THRESHOLD = 0.35
 _UNSEEN_BASELINE_CONFIDENCE = 0.15
@@ -159,7 +159,8 @@ class PredictiveRealityModel:
         transition_kb: TransitionKnowledgeBase | None = None,
     ) -> EnsemblePrediction:
         del scope
-        pred_state = dict(snapshot.variables)
+        raw_vars = _to_json_native(snapshot.variables)
+        pred_state = dict(raw_vars) if isinstance(raw_vars, dict) else {}
         pred_state["last_intent"] = action_intent
         component_predictions: dict[str, tuple[dict[str, Any], float]] = {}
         predictors_used: list[str] = []

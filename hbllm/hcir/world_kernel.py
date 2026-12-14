@@ -40,7 +40,7 @@ from hbllm.hcir.world.verification_gate import VerificationGate
 from hbllm.hcir.world.world_belief import WorldBeliefGraph, WorldBeliefNode
 from hbllm.hcir.world.world_causal import WorldCausalGraph
 from hbllm.hcir.world.world_state_interpreter import WorldStateInterpreter
-from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
+from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot, _to_json_native
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +284,7 @@ class WorldKernel:
             provenance=Provenance(created_by=author),
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=["prediction", "world_kernel", action.intent],
-            properties={"predicted_state": ensemble_pred.predicted_state},
+            properties={"predicted_state": _to_json_native(ensemble_pred.predicted_state)},
         )
 
         self._commit_upsert(pred_node, author)
