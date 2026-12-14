@@ -33,72 +33,109 @@ class DBPool:
 
     _pool: Any | None = None
     _db_url: str | None = None
+    _pool_lock: asyncio.Lock | None = None
+    _pool_lock_loop: asyncio.AbstractEventLoop | None = None
     _tenant_semaphores: OrderedDict[str, asyncio.Semaphore] | None = None
+    _semaphore_refs: dict[str, int] | None = None
     _max_per_tenant: int = 5  # Max concurrent connections per tenant
     _max_tenant_semaphores: int = 1000  # LRU cap on tracked tenants
 
     @classmethod
+    def _get_pool_lock(cls) -> asyncio.Lock:
+        """Return a single-flight init lock bound to the current running event loop."""
+        loop = asyncio.get_running_loop()
+        if cls._pool_lock is None or cls._pool_lock_loop is not loop:
+            cls._pool_lock = asyncio.Lock()
+            cls._pool_lock_loop = loop
+        return cls._pool_lock
+
+    @classmethod
     async def get_pool(cls) -> Any | None:
-        """Get the connection pool, initializing it if necessary."""
+        """Get the connection pool, initializing it once under a single-flight lock."""
         if cls._pool is not None:
             return cls._pool
 
-        cls._db_url = os.getenv("HBLLM_DATABASE_URL")
-        if not cls._db_url:
-            # We don't error out, allowing SQLite fallbacks
-            return None
+        async with cls._get_pool_lock():
+            if cls._pool is not None:
+                return cls._pool
 
-        asyncpg, register_vector = _load_asyncpg()
-        if asyncpg is None or register_vector is None:
-            logger.warning("asyncpg or pgvector not installed. PostgreSQL persistence unavailable.")
-            return None
+            cls._db_url = os.getenv("HBLLM_DATABASE_URL")
+            if not cls._db_url:
+                # We don't error out, allowing SQLite fallbacks
+                return None
 
-        cls._max_per_tenant = int(os.getenv("HBLLM_DB_MAX_PER_TENANT", "5"))
-
-        try:
-
-            async def init_connection(conn: Any) -> None:
-                await register_vector(conn)
-                import json
-
-                await conn.set_type_codec(
-                    "json", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+            asyncpg, register_vector = _load_asyncpg()
+            if asyncpg is None or register_vector is None:
+                logger.warning(
+                    "asyncpg or pgvector not installed. PostgreSQL persistence unavailable."
                 )
+                return None
 
-            cls._pool = await asyncpg.create_pool(
-                dsn=cls._db_url,
-                min_size=2,
-                max_size=20,
-                init=init_connection,
-                timeout=10.0,
-            )
-            logger.info(
-                "PostgreSQL connection pool initialized (max_per_tenant=%d).",
-                cls._max_per_tenant,
-            )
-            return cls._pool
-        except Exception as e:
-            logger.error(f"Failed to initialize PostgreSQL pool: {e}")
-            return None
+            cls._max_per_tenant = int(os.getenv("HBLLM_DB_MAX_PER_TENANT", "5"))
+
+            try:
+
+                async def init_connection(conn: Any) -> None:
+                    await register_vector(conn)
+                    import json
+
+                    await conn.set_type_codec(
+                        "json", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+                    )
+
+                cls._pool = await asyncpg.create_pool(
+                    dsn=cls._db_url,
+                    min_size=2,
+                    max_size=20,
+                    init=init_connection,
+                    timeout=10.0,
+                )
+                logger.info(
+                    "PostgreSQL connection pool initialized (max_per_tenant=%d).",
+                    cls._max_per_tenant,
+                )
+                return cls._pool
+            except Exception as e:
+                logger.error(f"Failed to initialize PostgreSQL pool: {e}")
+                return None
+
+    @classmethod
+    def _evict_idle_semaphores_locked(cls) -> None:
+        """Evict least-recently-used idle semaphores without disturbing held/awaited ones."""
+        if (
+            cls._tenant_semaphores is None
+            or len(cls._tenant_semaphores) <= cls._max_tenant_semaphores
+        ):
+            return
+        refs = cls._semaphore_refs or {}
+        idle_keys = [
+            key
+            for key, existing_sem in cls._tenant_semaphores.items()
+            if refs.get(key, 0) == 0 and not existing_sem.locked()
+        ]
+        excess = len(cls._tenant_semaphores) - cls._max_tenant_semaphores
+        for key in idle_keys[:excess]:
+            cls._tenant_semaphores.pop(key, None)
+            refs.pop(key, None)
 
     @classmethod
     def _get_semaphore(cls, tenant_id: str) -> asyncio.Semaphore:
         """Get or create a semaphore for a tenant.
 
         Lazily initialises the semaphore dict so that objects are always
-        created within the current event-loop context.  Uses LRU eviction
-        to prevent unbounded growth from tenant churn.
+        created within the current event-loop context. Only evicts idle LRU
+        semaphores so active holders/waiters keep mutual exclusion intact.
         """
         if cls._tenant_semaphores is None:
             cls._tenant_semaphores = OrderedDict()
+        if cls._semaphore_refs is None:
+            cls._semaphore_refs = {}
         if tenant_id in cls._tenant_semaphores:
             cls._tenant_semaphores.move_to_end(tenant_id)
             return cls._tenant_semaphores[tenant_id]
-        # Evict least-recently-used tenant semaphore if at capacity
-        while len(cls._tenant_semaphores) >= cls._max_tenant_semaphores:
-            cls._tenant_semaphores.popitem(last=False)
         sem = asyncio.Semaphore(cls._max_per_tenant)
         cls._tenant_semaphores[tenant_id] = sem
+        cls._evict_idle_semaphores_locked()
         return sem
 
     @classmethod
@@ -120,22 +157,35 @@ class DBPool:
             return
 
         sem = cls._get_semaphore(tenant_id)
+        if cls._semaphore_refs is None:
+            cls._semaphore_refs = {}
+        cls._semaphore_refs[tenant_id] = cls._semaphore_refs.get(tenant_id, 0) + 1
+        acquired = False
         try:
-            # Wait up to 10s for a tenant slot
-            await asyncio.wait_for(sem.acquire(), timeout=10.0)
-        except (TimeoutError, asyncio.TimeoutError):
-            logger.warning(
-                "[DBPool] Tenant %s exceeded max %d concurrent connections",
-                tenant_id,
-                cls._max_per_tenant,
-            )
-            raise
+            try:
+                # Wait up to 10s for a tenant slot
+                await asyncio.wait_for(sem.acquire(), timeout=10.0)
+                acquired = True
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning(
+                    "[DBPool] Tenant %s exceeded max %d concurrent connections",
+                    tenant_id,
+                    cls._max_per_tenant,
+                )
+                raise
 
-        try:
             async with pool.acquire() as conn:
                 yield conn
         finally:
-            sem.release()
+            if acquired:
+                sem.release()
+            if cls._semaphore_refs is not None:
+                remaining = cls._semaphore_refs.get(tenant_id, 0) - 1
+                if remaining > 0:
+                    cls._semaphore_refs[tenant_id] = remaining
+                else:
+                    cls._semaphore_refs.pop(tenant_id, None)
+                    cls._evict_idle_semaphores_locked()
 
     @classmethod
     async def close(cls) -> None:
@@ -143,5 +193,8 @@ class DBPool:
         if cls._pool:
             await cls._pool.close()
             cls._pool = None
+        cls._pool_lock = None
+        cls._pool_lock_loop = None
         cls._tenant_semaphores = None
+        cls._semaphore_refs = None
         logger.info("PostgreSQL connection pool closed.")

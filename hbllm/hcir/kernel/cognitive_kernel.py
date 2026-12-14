@@ -69,10 +69,13 @@ class CognitiveKernel(CognitiveKernelProtocol):
         workspace: HCIRWorkspaceState,
         governance_engine: GovernanceEngine | None = None,
         services: KernelServices | None = None,
+        *,
+        allow_dry_run: bool = False,
     ) -> None:
         self._workspace = workspace
         self._governance = governance_engine or GovernanceEngine()
         self._services = services
+        self._allow_dry_run = allow_dry_run
         self._execution_count = 0
 
     @property
@@ -106,20 +109,67 @@ class CognitiveKernel(CognitiveKernelProtocol):
             )
 
         result_data: dict[str, Any]
+        status: str
         if self._services and self._services.capability_resolver:
             resolver = self._services.capability_resolver
             if resolver.has_capability(capability_name):
-                result_data = await resolver.resolve_and_execute(capability_name, arguments)
+                raw_result = await resolver.resolve_and_execute(capability_name, arguments)
+                if not isinstance(raw_result, dict):
+                    result_data = {"executed": False, "error": "invalid_capability_result"}
+                    status = "FAILED"
+                else:
+                    result_data = raw_result
+                    raw_status = str(result_data.get("status", "")).upper()
+                    failed = (
+                        "error" in result_data
+                        or result_data.get("executed") is False
+                        or raw_status in {"FAILED", "ERROR", "UNAVAILABLE"}
+                    )
+                    status = "FAILED" if failed else "SUCCESS"
             else:
-                result_data = {"executed": True, "capability": capability_name, "args": arguments}
+                reason = "capability_not_registered"
+                if self._allow_dry_run:
+                    result_data = {
+                        "executed": False,
+                        "simulated": True,
+                        "capability": capability_name,
+                        "args": arguments,
+                        "reason": reason,
+                    }
+                    status = "SIMULATED"
+                else:
+                    result_data = {
+                        "executed": False,
+                        "error": f"Capability '{capability_name}' unavailable ({reason})",
+                        "reason": reason,
+                        "capability": capability_name,
+                    }
+                    status = "UNAVAILABLE"
         else:
-            result_data = {"executed": True, "capability": capability_name, "args": arguments}
+            reason = "services_unavailable"
+            if self._allow_dry_run:
+                result_data = {
+                    "executed": False,
+                    "simulated": True,
+                    "capability": capability_name,
+                    "args": arguments,
+                    "reason": reason,
+                }
+                status = "SIMULATED"
+            else:
+                result_data = {
+                    "executed": False,
+                    "error": f"Capability '{capability_name}' unavailable ({reason})",
+                    "reason": reason,
+                    "capability": capability_name,
+                }
+                status = "UNAVAILABLE"
 
         elapsed_ms = int((time.monotonic() - start_time) * 1000)
         receipt = KernelExecutionReceipt(
             receipt_id=receipt_id,
             capability_name=capability_name,
-            status="SUCCESS" if "error" not in result_data else "FAILED",
+            status=status,
             result=result_data,
             elapsed_ms=elapsed_ms,
             governance_decision=gov_dec,

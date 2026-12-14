@@ -38,7 +38,9 @@ def test_t3_shadow_distillation_enables_pure_hcir_native_autonomy(tmp_path: Path
             enable_brain_llm=True,
         )
     )
-    tracker = AutonomyTracker(min_turns_for_retirement=4, retirement_threshold=0.75)
+    tracker = AutonomyTracker(
+        min_turns_for_retirement=4, retirement_threshold=0.75, require_plan_evidence=False
+    )
     system.services.extensions["autonomy_metrics"] = tracker
 
     def teacher(utterance: str) -> dict[str, object]:

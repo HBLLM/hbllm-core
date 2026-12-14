@@ -479,9 +479,30 @@ class TestGovernanceEngineKernelGate:
 
     def test_safe_capability_executions_authorized_cleanly(self) -> None:
         """Safe non-hazardous capability executions pass cleanly through the kernel pipeline."""
+        from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+        from hbllm.hcir.kernel.services import KernelServices
+
+        class _TempSensorExecutor:
+            @property
+            def is_available(self) -> bool:
+                return True
+
+            async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
+                return {"temperature_c": 21.5, "room": params.get("room", "unknown")}
+
         ws = HCIRWorkspaceState()
+        services = KernelServices.create_default(ws)
+        assert services.capability_resolver is not None
+        services.capability_resolver.register(
+            CapabilityImplementation(
+                capability_name="sensor.read_temperature",
+                implementation_id="temp_sensor_mock",
+                executor=_TempSensorExecutor(),
+                tags=["read_only"],
+            )
+        )
         gov = GovernanceEngine()
-        kernel = CognitiveKernel(workspace=ws, governance_engine=gov)
+        kernel = CognitiveKernel(workspace=ws, governance_engine=gov, services=services)
 
         receipt = kernel.execute(
             "sensor.read_temperature",
@@ -525,9 +546,30 @@ class TestGovernanceEngineKernelGate:
         audit = AuditTrail(db_path=db_file)
         await audit.init_db()
 
+        from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+        from hbllm.hcir.kernel.services import KernelServices
+
+        class _TempSensorExecutor:
+            @property
+            def is_available(self) -> bool:
+                return True
+
+            async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
+                return {"temperature_c": 21.5, "room": params.get("room", "unknown")}
+
         gov = GovernanceEngine(audit_trail=audit)
         ws = HCIRWorkspaceState()
-        kernel = CognitiveKernel(workspace=ws, governance_engine=gov)
+        services = KernelServices.create_default(ws)
+        assert services.capability_resolver is not None
+        services.capability_resolver.register(
+            CapabilityImplementation(
+                capability_name="sensor.read_temperature",
+                implementation_id="temp_sensor_mock",
+                executor=_TempSensorExecutor(),
+                tags=["read_only"],
+            )
+        )
+        kernel = CognitiveKernel(workspace=ws, governance_engine=gov, services=services)
 
         # 1. Execute authorized request (inside a running loop the async entry must be used)
         await kernel.execute_async("sensor.read_temperature", {"room": "kitchen"})

@@ -136,6 +136,7 @@ def test_llm_teacher_scaffold_verifier_gated_and_self_retiring() -> None:
 
     for _ in range(3):
         tracker.record_parse(True)
+        tracker.record_plan(True)
         tracker.record_realize(True)
 
     r_ret = scaffold.advise_and_distill("anything", system.workspace)

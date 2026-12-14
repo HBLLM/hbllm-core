@@ -432,3 +432,279 @@ def test_hb083_tenant_registry_dag_acyclicity_fk_and_auxiliary_children(tmp_path
         with TenantContext("leaf", mode=TenantGuardMode.STRICT):
             with pytest.raises(TenantIsolationError):
                 _guarded("root")
+
+
+# ── Wave 2: HB-065–068, HB-074, HB-077 ──────────────────────────────────────
+
+
+def test_hb065_json_graph_store_corrupt_read_and_write_failure(tmp_path: Path) -> None:
+    """HB-065: corrupt JSON raises on load; write failure does not poison _cached_graph."""
+    import json
+
+    from hbllm.hcir.graph import CognitiveGraph, FactNode
+    from hbllm.hcir.stores.json_graph_store import JsonFileGraphStore
+
+    graph_path = tmp_path / "graph.json"
+    store = JsonFileGraphStore(graph_path)
+    g1 = CognitiveGraph()
+    g1.add_node(FactNode(id="f1", claim="water_is_wet"))
+    store.save_graph(g1)
+    assert store._cached_graph is g1
+
+    g2 = CognitiveGraph()
+    g2.add_node(FactNode(id="f2", claim="unsaved"))
+    with patch("os.replace", side_effect=OSError("disk full")):
+        with pytest.raises(OSError):
+            store.save_graph(g2)
+    assert store._cached_graph is g1
+
+    graph_path.write_text("{corrupt_json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        store.load_graph()
+
+
+@pytest.mark.asyncio
+async def test_hb066_db_pool_single_flight_and_active_semaphore_retention() -> None:
+    """HB-066: single-flight get_pool init and LRU eviction skips held/awaited semaphores."""
+    from types import SimpleNamespace
+
+    from hbllm.persistence.db_pool import DBPool
+
+    DBPool._pool = None
+    DBPool._pool_lock = None
+    DBPool._pool_lock_loop = None
+    DBPool._tenant_semaphores = None
+    DBPool._semaphore_refs = None
+    orig_max = DBPool._max_tenant_semaphores
+    DBPool._max_tenant_semaphores = 2
+
+    init_calls = 0
+
+    class _FakePool:
+        def acquire(self):
+            class _Ctx:
+                async def __aenter__(self):
+                    return object()
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Ctx()
+
+        async def close(self) -> None:
+            return None
+
+    async def _fake_create_pool(**kwargs: Any) -> _FakePool:
+        nonlocal init_calls
+        init_calls += 1
+        await asyncio.sleep(0.02)
+        return _FakePool()
+
+    fake_asyncpg = SimpleNamespace(create_pool=_fake_create_pool)
+    try:
+        with patch.dict("os.environ", {"HBLLM_DATABASE_URL": "postgresql://u:p@localhost/db"}):
+            with patch(
+                "hbllm.persistence.db_pool._load_asyncpg",
+                return_value=(fake_asyncpg, lambda conn: None),
+            ):
+                p1, p2, p3 = await asyncio.gather(
+                    DBPool.get_pool(), DBPool.get_pool(), DBPool.get_pool()
+                )
+        assert p1 is p2 is p3
+        assert init_calls == 1
+
+        async with DBPool.acquire("active_tenant"):
+            held_sem = DBPool._tenant_semaphores["active_tenant"]
+            DBPool._get_semaphore("idle_a")
+            DBPool._get_semaphore("idle_b")
+            DBPool._get_semaphore("idle_c")
+            assert "active_tenant" in DBPool._tenant_semaphores
+            assert DBPool._tenant_semaphores["active_tenant"] is held_sem
+    finally:
+        DBPool._max_tenant_semaphores = orig_max
+        await DBPool.close()
+
+
+@pytest.mark.asyncio
+async def test_hb067_store_pool_enforces_max_connections_profile_and_error_close(
+    tmp_path: Path,
+) -> None:
+    """HB-067: StorePool enforces max_connections, applies named profiles, and closes on init error."""
+    from hbllm.persistence.service import PersistenceService
+
+    svc = PersistenceService(data_dir=tmp_path)
+    pool = svc.register_store("mem", "mem.db", profile="semantic_memory", max_connections=1)
+
+    c1 = await pool.acquire()
+    async with c1.execute("PRAGMA cache_size;") as cur:
+        cache_row = await cur.fetchone()
+    assert cache_row is not None and abs(int(cache_row[0])) == 64_000
+
+    acquired_second = False
+
+    async def _second_acq() -> None:
+        nonlocal acquired_second
+        c2 = await pool.acquire()
+        acquired_second = True
+        await pool.release(c2)
+
+    waiter = asyncio.create_task(_second_acq())
+    await asyncio.sleep(0.03)
+    assert acquired_second is False
+    await pool.release(c1)
+    await waiter
+    assert acquired_second is True
+
+    # Reuse pooled connection sequentially via acquire_async
+    async with svc.acquire_async("mem") as reused:
+        assert reused is c1
+
+    # Verify PRAGMA failure closes the opened connection
+    closed_flags: list[bool] = []
+
+    class _BadConn:
+        row_factory = None
+        in_transaction = False
+
+        async def execute(self, sql: str) -> None:
+            raise RuntimeError("pragma boom")
+
+        async def close(self) -> None:
+            closed_flags.append(True)
+
+    async def _fake_connect(*args: object, **kwargs: object) -> _BadConn:
+        return _BadConn()
+
+    err_pool = svc.register_store("bad", "bad.db", profile="default", max_connections=1)
+    with patch("aiosqlite.connect", side_effect=_fake_connect):
+        with pytest.raises(RuntimeError, match="pragma boom"):
+            await err_pool.acquire()
+    assert closed_flags == [True]
+    await svc.close_all()
+    assert len(pool._connections) == 0
+
+
+@pytest.mark.asyncio
+async def test_hb068_cognitive_kernel_no_services_missing_capability_and_dry_run() -> None:
+    """HB-068: unresolved/missing capabilities fail closed; dry-run is explicitly SIMULATED."""
+    from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+    from hbllm.hcir.kernel.cognitive_kernel import CognitiveKernel
+    from hbllm.hcir.kernel.governance.governance_engine import GovernanceEngine
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    ws = HCIRWorkspaceState()
+    k_no_svc = CognitiveKernel(workspace=ws, governance_engine=GovernanceEngine())
+    rcpt1 = await k_no_svc.execute_async("sensor.read_temperature", {"room": "lab"})
+    assert rcpt1.status == "UNAVAILABLE"
+    assert rcpt1.result["executed"] is False
+
+    k_dry = CognitiveKernel(workspace=ws, governance_engine=GovernanceEngine(), allow_dry_run=True)
+    rcpt_dry = await k_dry.execute_async("sensor.read_temperature", {"room": "lab"})
+    assert rcpt_dry.status == "SIMULATED"
+    assert rcpt_dry.result["simulated"] is True
+    assert rcpt_dry.result["executed"] is False
+
+    services = KernelServices.create_default(ws)
+    assert services.capability_resolver is not None
+
+    class _FailingExecutor:
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
+            return {"error": "hardware_timeout", "executed": False}
+
+    services.capability_resolver.register(
+        CapabilityImplementation(
+            capability_name="motor.faulty",
+            implementation_id="faulty",
+            executor=_FailingExecutor(),
+        )
+    )
+    k_svc = CognitiveKernel(workspace=ws, governance_engine=GovernanceEngine(), services=services)
+    rcpt_missing = await k_svc.execute_async("unregistered.cap", {})
+    assert rcpt_missing.status == "UNAVAILABLE"
+    assert rcpt_missing.result["executed"] is False
+
+    rcpt_err = await k_svc.execute_async("motor.faulty", {})
+    assert rcpt_err.status == "FAILED"
+
+
+def test_hb074_model_provenance_tracker_lineage_hashes_and_active_flag() -> None:
+    """HB-074: dynamic timestamps, SHA-256 hashes, single active version, and acyclic DAG enforcement."""
+    from hbllm.hcir.world.verification_gate import ModelProvenanceTracker
+
+    tracker = ModelProvenanceTracker()
+    v1 = tracker.register_version("v1", description="base", artifact_state={"w": 1})
+    assert v1.is_active is True
+    assert v1.timestamp_iso != "2026-10-10T00:00:00Z"
+    assert len(v1.checkpoint_hash) == 64
+
+    v2 = tracker.register_version(
+        "v2", parent_version_id="v1", description="refined", artifact_state={"w": 2}
+    )
+    assert v2.is_active is True
+    assert v1.is_active is False
+    assert v2.checkpoint_hash != v1.checkpoint_hash
+    assert tracker.get_lineage("v2") == ["v2", "v1"]
+
+    with pytest.raises(ValueError):
+        tracker.register_version("v2")
+    with pytest.raises(ValueError):
+        tracker.register_version("v3", parent_version_id="v3")
+    with pytest.raises(ValueError):
+        tracker.register_version("v3", parent_version_id="missing_parent")
+
+    # Simulate legacy cyclic state: get_lineage must fail closed instead of infinite looping
+    tracker.versions["v1"].parent_version_id = "v2"
+    with pytest.raises(ValueError, match="Cycle detected"):
+        tracker.get_lineage("v2")
+
+
+def test_hb077_autonomy_tracker_calibration_and_capability_health() -> None:
+    """HB-077: zero evidence never qualifies autonomy, calibration, or health readiness."""
+    from hbllm.hcir.kernel.autonomy_tracker import AutonomyTracker, EpistemicCalibrator
+    from hbllm.hcir.kernel.capability_health import CapabilityHealthRegistry
+
+    tracker = AutonomyTracker(min_turns_for_retirement=2, retirement_threshold=0.9)
+    assert tracker.hcir_parse_autonomy_rate == 0.0
+    assert tracker.hcir_plan_autonomy_rate == 0.0
+    assert tracker.hcir_realize_autonomy_rate == 0.0
+    assert tracker.overall_autonomy_rate == 0.0
+    assert tracker.can_retire_llm is False
+
+    for _ in range(3):
+        tracker.record_parse(True)
+        tracker.record_realize(True)
+    assert tracker.can_retire_llm is False  # Missing plan evidence when required
+
+    tracker.record_plan(False)
+    tracker.record_plan(False)
+    assert tracker.can_retire_llm is False  # Failing plans block retirement
+
+    cal = EpistemicCalibrator(num_bins=5)
+    empty_rep = cal.evaluate_calibration("spatial", [], [])
+    assert empty_rep.sample_count == 0
+    assert empty_rep.is_well_calibrated is False
+
+    with pytest.raises(ValueError):
+        cal.evaluate_calibration("spatial", [0.9, 0.8], [True])
+    with pytest.raises(ValueError):
+        cal.evaluate_calibration("spatial", [float("nan")], [True])
+    with pytest.raises(ValueError):
+        cal.evaluate_calibration("spatial", [1.5], [True])
+
+    good_rep = cal.evaluate_calibration(
+        "spatial", [0.99, 0.01, 0.99, 0.01], [True, False, True, False]
+    )
+    assert good_rep.is_well_calibrated is True
+    assert good_rep.sample_count == 4
+
+    reg = CapabilityHealthRegistry()
+    assert reg.is_all_ready() is False
+    assert reg.is_all_ready([]) is False
+    reg.register_health("planning.core", status="READY")
+    assert reg.is_all_ready(["planning.core"]) is True
+    assert reg.is_all_ready(["planning.core", "missing.cap"]) is False

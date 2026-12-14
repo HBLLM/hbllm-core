@@ -7,9 +7,12 @@ being promoted into reality belief stores or dispatched to execution layers.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -321,16 +324,46 @@ class ModelProvenanceTracker:
         parent_version_id: str | None = None,
         author_faculty: str = "HCIR_COGNITIVE_CORE",
         description: str = "",
-        checkpoint_hash: str = "hash_0",
+        checkpoint_hash: str | None = None,
+        artifact_state: Any | None = None,
     ) -> ModelVersionRecord:
         """Register a new world-model version in the provenance DAG."""
+        if not isinstance(version_id, str) or not version_id.strip():
+            raise ValueError("version_id must be a non-empty string")
+        if version_id in self.versions:
+            raise ValueError(f"Model version '{version_id}' is already registered")
+        if parent_version_id is not None:
+            if parent_version_id == version_id:
+                raise ValueError(f"Model version '{version_id}' cannot be its own parent")
+            if parent_version_id not in self.versions:
+                raise ValueError(f"Unknown parent_version_id '{parent_version_id}'")
+
+        timestamp_iso = datetime.now(UTC).isoformat()
+        resolved_hash = (checkpoint_hash or "").strip()
+        if not resolved_hash:
+            digest_payload = {
+                "version_id": version_id,
+                "parent_version_id": parent_version_id,
+                "author_faculty": author_faculty,
+                "description": description,
+                "timestamp_iso": timestamp_iso,
+                "artifact_state": artifact_state,
+            }
+            canonical = json.dumps(
+                digest_payload, sort_keys=True, separators=(",", ":"), default=str
+            )
+            resolved_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+        if self.active_version_id and self.active_version_id in self.versions:
+            self.versions[self.active_version_id].is_active = False
+
         record = ModelVersionRecord(
             version_id=version_id,
             parent_version_id=parent_version_id,
             author_faculty=author_faculty,
-            timestamp_iso="2026-10-10T00:00:00Z",
+            timestamp_iso=timestamp_iso,
             description=description,
-            checkpoint_hash=checkpoint_hash,
+            checkpoint_hash=resolved_hash,
             is_active=True,
         )
         self.versions[version_id] = record
@@ -340,8 +373,13 @@ class ModelProvenanceTracker:
     def get_lineage(self, version_id: str) -> list[str]:
         """Trace lineage path from the given version back to root ancestor."""
         lineage: list[str] = []
+        visited: set[str] = set()
         curr: str | None = version_id
-        while curr is not None:
+        max_steps = len(self.versions) + 1
+        while curr is not None and len(lineage) < max_steps:
+            if curr in visited:
+                raise ValueError(f"Cycle detected in model provenance lineage at '{curr}'")
+            visited.add(curr)
             lineage.append(curr)
             curr = self.versions[curr].parent_version_id if curr in self.versions else None
         return lineage

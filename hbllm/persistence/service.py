@@ -7,6 +7,7 @@ abstraction for SQLite (and future PostgreSQL / libSQL) across all cognitive sub
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncGenerator
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from hbllm.persistence.sqlite_profiles import SQLiteProfile, open_connection
+from hbllm.persistence.sqlite_profiles import SQLiteProfile, get_profile, open_connection
 
 logger = logging.getLogger(__name__)
 
@@ -33,22 +34,92 @@ class StorePool:
         self.name = name
         self.db_path = Path(db_path)
         self.profile = profile
-        self.max_connections = max_connections
+        self.max_connections = max(1, int(max_connections))
         self._connections: list[aiosqlite.Connection] = []
+        self._in_use: set[aiosqlite.Connection] = set()
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._semaphore_loop is not loop:
+            self._semaphore = asyncio.Semaphore(self.max_connections)
+            self._semaphore_loop = loop
+        return self._semaphore
+
+    def _resolve_profile(self) -> SQLiteProfile:
+        return get_profile(self.profile) if isinstance(self.profile, str) else self.profile
+
+    async def _open_configured_connection(self) -> aiosqlite.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(str(self.db_path))
+        try:
+            conn.row_factory = aiosqlite.Row
+            prof = self._resolve_profile()
+            await conn.execute(f"PRAGMA journal_mode={prof.journal_mode};")
+            await conn.execute(f"PRAGMA synchronous={prof.synchronous};")
+            await conn.execute(f"PRAGMA cache_size=-{prof.cache_size_kb};")
+            await conn.execute(f"PRAGMA temp_store={prof.temp_store};")
+            await conn.execute(f"PRAGMA mmap_size={prof.mmap_size_mb * 1024 * 1024};")
+            await conn.execute(f"PRAGMA busy_timeout={prof.busy_timeout_ms};")
+            return conn
+        except Exception:
+            await conn.close()
+            raise
 
     async def acquire(self) -> aiosqlite.Connection:
-        """Create or reuse an tuned aiosqlite connection."""
-        conn = await aiosqlite.connect(str(self.db_path))
-        conn.row_factory = aiosqlite.Row
+        """Acquire or reuse a tuned aiosqlite connection up to max_connections."""
+        sem = self._get_semaphore()
+        await sem.acquire()
+        try:
+            while self._connections:
+                conn = self._connections.pop()
+                try:
+                    await conn.execute("SELECT 1")
+                    self._in_use.add(conn)
+                    return conn
+                except Exception:
+                    try:
+                        await conn.close()
+                    except Exception:
+                        pass
+            conn = await self._open_configured_connection()
+            self._in_use.add(conn)
+            return conn
+        except Exception:
+            sem.release()
+            raise
 
-        # Apply profile PRAGMAs
-        prof = self.profile if isinstance(self.profile, SQLiteProfile) else SQLiteProfile()
-        await conn.execute(f"PRAGMA journal_mode={prof.journal_mode};")
-        await conn.execute(f"PRAGMA synchronous={prof.synchronous};")
-        await conn.execute(f"PRAGMA cache_size=-{prof.cache_size_kb};")
-        await conn.execute(f"PRAGMA mmap_size={prof.mmap_size_mb * 1024 * 1024};")
+    async def release(self, conn: aiosqlite.Connection) -> None:
+        """Return a connection to the pool or close it if excess/dirty."""
+        try:
+            self._in_use.discard(conn)
+            if conn.in_transaction:
+                await conn.rollback()
+            total_open = len(self._connections) + len(self._in_use)
+            if total_open < self.max_connections:
+                self._connections.append(conn)
+            else:
+                await conn.close()
+        except Exception:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+        finally:
+            if self._semaphore is not None:
+                self._semaphore.release()
 
-        return conn
+    async def close_all(self) -> None:
+        """Close all idle and in-use connections tracked by this pool."""
+        to_close = [*self._connections, *self._in_use]
+        self._connections.clear()
+        self._in_use.clear()
+        for conn in to_close:
+            try:
+                await conn.close()
+            except Exception as e:
+                logger.debug("[StorePool:%s] Error closing conn: %s", self.name, e)
 
 
 class PersistenceService:
@@ -107,16 +178,11 @@ class PersistenceService:
         try:
             yield conn
         finally:
-            await conn.close()
+            await pool.release(conn)
 
     async def close_all(self) -> None:
         """Close all registered database pools."""
-        for name, pool in self._stores.items():
-            for conn in pool._connections:
-                try:
-                    await conn.close()
-                except Exception as e:
-                    logger.debug("[PersistenceService] Error closing %s conn: %s", name, e)
-            pool._connections.clear()
+        for pool in self._stores.values():
+            await pool.close_all()
         self._stores.clear()
         logger.info("[PersistenceService] All persistence pools closed")

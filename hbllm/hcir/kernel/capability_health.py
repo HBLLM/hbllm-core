@@ -54,7 +54,14 @@ class CapabilityHealthRegistry:
 
     def is_all_ready(self, required_capabilities: list[str] | None = None) -> bool:
         """Verify if all required capabilities report status=READY."""
-        targets = required_capabilities or list(self._health_map.keys())
+        if required_capabilities is not None:
+            if not required_capabilities:
+                return False
+            targets = required_capabilities
+        else:
+            if not self._health_map:
+                return False
+            targets = list(self._health_map.keys())
         for cap in targets:
             h = self._health_map.get(cap)
             if not h or h.status != "READY":

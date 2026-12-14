@@ -6,6 +6,7 @@ across dialogue and interaction turns.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,33 +28,42 @@ class AutonomyTracker:
     rejected_lessons: int = 0
     retirement_threshold: float = 0.98
     min_turns_for_retirement: int = 50
+    require_plan_evidence: bool = True
 
     @property
     def hcir_parse_autonomy_rate(self) -> float:
-        return self.parse_hcir_success / self.parse_attempts if self.parse_attempts else 1.0
+        return self.parse_hcir_success / self.parse_attempts if self.parse_attempts > 0 else 0.0
 
     @property
     def hcir_plan_autonomy_rate(self) -> float:
-        return self.plan_hcir_success / self.plan_attempts if self.plan_attempts else 1.0
+        return self.plan_hcir_success / self.plan_attempts if self.plan_attempts > 0 else 0.0
 
     @property
     def hcir_realize_autonomy_rate(self) -> float:
-        return self.realize_hcir_success / self.realize_attempts if self.realize_attempts else 1.0
+        return (
+            self.realize_hcir_success / self.realize_attempts if self.realize_attempts > 0 else 0.0
+        )
 
     @property
     def overall_autonomy_rate(self) -> float:
         total = self.parse_attempts + self.plan_attempts + self.realize_attempts
         if total == 0:
-            return 1.0
+            return 0.0
         ok = self.parse_hcir_success + self.plan_hcir_success + self.realize_hcir_success
         return ok / total
 
     @property
     def can_retire_llm(self) -> bool:
+        plan_ok = (not self.require_plan_evidence and self.plan_attempts == 0) or (
+            self.plan_attempts >= self.min_turns_for_retirement
+            and self.hcir_plan_autonomy_rate >= self.retirement_threshold
+        )
         return (
             self.parse_attempts >= self.min_turns_for_retirement
+            and self.realize_attempts >= self.min_turns_for_retirement
             and self.hcir_parse_autonomy_rate >= self.retirement_threshold
             and self.hcir_realize_autonomy_rate >= self.retirement_threshold
+            and plan_ok
         )
 
     def record_parse(self, hcir_ok: bool) -> None:
@@ -74,6 +84,9 @@ class AutonomyTracker:
     def to_dict(self) -> dict[str, Any]:
         return {
             "parse_attempts": self.parse_attempts,
+            "plan_attempts": self.plan_attempts,
+            "realize_attempts": self.realize_attempts,
+            "require_plan_evidence": self.require_plan_evidence,
             "hcir_parse_autonomy_rate": round(self.hcir_parse_autonomy_rate, 4),
             "hcir_plan_autonomy_rate": round(self.hcir_plan_autonomy_rate, 4),
             "hcir_realize_autonomy_rate": round(self.hcir_realize_autonomy_rate, 4),
@@ -100,7 +113,11 @@ class CalibrationReport:
 
     @property
     def is_well_calibrated(self) -> bool:
-        return self.expected_calibration_error < 0.05
+        return (
+            self.sample_count > 0
+            and math.isfinite(self.expected_calibration_error)
+            and self.expected_calibration_error < 0.05
+        )
 
 
 class EpistemicCalibrator:
@@ -115,20 +132,33 @@ class EpistemicCalibrator:
         predicted_confidences: list[float],
         actual_outcomes: list[bool],
     ) -> CalibrationReport:
-        n = min(len(predicted_confidences), len(actual_outcomes))
+        if len(predicted_confidences) != len(actual_outcomes):
+            raise ValueError(
+                f"Mismatched calibration sample lengths: "
+                f"{len(predicted_confidences)} confidences vs {len(actual_outcomes)} outcomes"
+            )
+        n = len(predicted_confidences)
         if n == 0:
             return CalibrationReport(
                 domain=domain,
-                expected_calibration_error=0.0,
-                brier_score=0.0,
+                expected_calibration_error=1.0,
+                brier_score=1.0,
                 overconfidence_count=0,
                 underconfidence_count=0,
                 sample_count=0,
             )
 
-        pairs = list(zip(predicted_confidences[:n], actual_outcomes[:n]))
+        validated_pairs: list[tuple[float, bool]] = []
+        for idx, (raw_p, raw_outcome) in enumerate(zip(predicted_confidences, actual_outcomes)):
+            if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
+                raise ValueError(f"Invalid confidence type at index {idx}: {type(raw_p).__name__}")
+            p = float(raw_p)
+            if not math.isfinite(p) or p < 0.0 or p > 1.0:
+                raise ValueError(f"Predicted confidence at index {idx} out of [0, 1]: {raw_p!r}")
+            validated_pairs.append((p, bool(raw_outcome)))
+
         brier = round(
-            sum((float(p) - (1.0 if a else 0.0)) ** 2 for p, a in pairs) / n,
+            sum((p - (1.0 if a else 0.0)) ** 2 for p, a in validated_pairs) / n,
             4,
         )
 
@@ -137,9 +167,9 @@ class EpistemicCalibrator:
             b_min = b / self.num_bins
             b_max = (b + 1) / self.num_bins
             if b == self.num_bins - 1:
-                bin_items = [(float(p), a) for p, a in pairs if b_min <= float(p) <= b_max]
+                bin_items = [(p, a) for p, a in validated_pairs if b_min <= p <= b_max]
             else:
-                bin_items = [(float(p), a) for p, a in pairs if b_min <= float(p) < b_max]
+                bin_items = [(p, a) for p, a in validated_pairs if b_min <= p < b_max]
             if not bin_items:
                 continue
             bin_size = len(bin_items)
@@ -147,8 +177,8 @@ class EpistemicCalibrator:
             avg_acc = sum(1.0 if a else 0.0 for _, a in bin_items) / bin_size
             ece += (bin_size / n) * abs(avg_acc - avg_conf)
 
-        overconfidence = sum(1 for p, a in pairs if float(p) >= 0.80 and not a)
-        underconfidence = sum(1 for p, a in pairs if float(p) <= 0.20 and a)
+        overconfidence = sum(1 for p, a in validated_pairs if p >= 0.80 and not a)
+        underconfidence = sum(1 for p, a in validated_pairs if p <= 0.20 and a)
         return CalibrationReport(
             domain=domain,
             expected_calibration_error=round(ece, 4),
