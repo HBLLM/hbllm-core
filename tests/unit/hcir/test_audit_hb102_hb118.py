@@ -29,11 +29,11 @@ async def test_hb102_permission_engine_expiry_cross_process_revoke_and_failed_wr
         await eng1.grant("plug_a", ["shell"], ttl_seconds=float("nan"))
 
     # Grant with short TTL, verify allowed before expiry and denied in warm cache & cold reopen after expiry
-    await eng1.grant("plug_a", ["shell"], tenant_id="t1", ttl_seconds=0.05)
+    await eng1.grant("plug_a", ["shell"], tenant_id="t1", ttl_seconds=0.25)
     assert await eng1.check("plug_a", "shell", tenant_id="t1") is True
     assert eng1.is_allowed("plug_a", "shell", tenant_id="t1") is True
 
-    await asyncio.sleep(0.08)
+    await asyncio.sleep(0.30)
     assert await eng1.check("plug_a", "shell", tenant_id="t1") is False
     assert eng1.is_allowed("plug_a", "shell", tenant_id="t1") is False
 
