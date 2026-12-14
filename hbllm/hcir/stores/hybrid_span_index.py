@@ -581,13 +581,15 @@ class PythonHybridSpanIndex:
                 self._conn.close()
                 self._conn = None
 
-    def set_section_path(self, tenant_id: str, span_id: str, section_path: Sequence[str]) -> None:
+    def set_section_path(
+        self, tenant_id: str, span_id: str, section_path: Sequence[str] | None
+    ) -> None:
         if self._conn is None:
             return
         with self._lock:
             self._conn.execute(
                 "UPDATE hybrid_spans SET section_path_json = ? WHERE tenant_id = ? AND span_id = ?",
-                (json.dumps([str(p) for p in section_path]), tenant_id, span_id),
+                (json.dumps([str(p) for p in (section_path or ())]), tenant_id, span_id),
             )
             self._maybe_commit()
 
@@ -612,7 +614,7 @@ class PythonHybridSpanIndex:
         text: str,
         symbols: Sequence[str] = (),
         dense_vec: Sequence[float] = (),
-        section_path: Sequence[str] = (),
+        section_path: Sequence[str] | None = (),
     ) -> None:
         with self._lock:
             if self._conn is not None:
@@ -660,7 +662,7 @@ class PythonHybridSpanIndex:
                         int(ordinal),
                         text,
                         json.dumps([str(s) for s in symbols]),
-                        json.dumps([str(p) for p in section_path]),
+                        json.dumps([str(p) for p in (section_path or ())]),
                         dv_blob,
                         doc_len,
                     ),
@@ -1373,7 +1375,7 @@ class HybridSpanIndex:
                 for (tenant_id, span_id, doc_id, ordinal, text, symbols, section_path), dv in zip(
                     items, vecs, strict=True
                 ):
-                    sec_list = [str(p) for p in section_path]
+                    sec_list = [str(p) for p in (section_path or ())]
                     self._doc_spans[(tenant_id, doc_id)].add(span_id)
                     if sec_list:
                         self._section_paths[(tenant_id, span_id)] = tuple(sec_list)
@@ -1417,7 +1419,7 @@ class HybridSpanIndex:
         ordinal: int,
         text: str,
         symbols: Sequence[str] = (),
-        section_path: Sequence[str] = (),
+        section_path: Sequence[str] | None = (),
         dense_vec: Sequence[float] | None = None,
     ) -> None:
         dv: list[float] = (
@@ -1429,7 +1431,7 @@ class HybridSpanIndex:
                 else []
             )
         )
-        sec_tup = tuple(str(p) for p in section_path)
+        sec_tup = tuple(str(p) for p in (section_path or ()))
         with self._lock:
             self._backend.upsert_span(
                 str(tenant_id),
