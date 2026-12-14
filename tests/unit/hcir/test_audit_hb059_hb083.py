@@ -708,3 +708,403 @@ def test_hb077_autonomy_tracker_calibration_and_capability_health() -> None:
     reg.register_health("planning.core", status="READY")
     assert reg.is_all_ready(["planning.core"]) is True
     assert reg.is_all_ready(["planning.core", "missing.cap"]) is False
+
+
+# ── Wave 3: HB-069–073, HB-075–076, HB-078, HB-082 ─────────────────────────
+
+
+def test_hb069_verification_gate_risk_ordering_and_nonfinite_rejection() -> None:
+    """HB-069: VerificationGate enforces ordered RiskLevel ceilings and rejects non-finite/bool values."""
+    from hbllm.hcir.world.verification_gate import (
+        RiskLevel,
+        VerificationGate,
+        VerificationStatus,
+    )
+
+    gate_low = VerificationGate(
+        min_confirmations=1, min_confidence=0.8, max_risk_level=RiskLevel.LOW
+    )
+    assert gate_low.evaluate_verification(1, 0.95, RiskLevel.LOW).is_approved is True
+    for higher in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL, "UNKNOWN"):
+        res = gate_low.evaluate_verification(1, 0.95, higher)
+        assert res.is_approved is False
+        assert res.status == VerificationStatus.REJECTED_RISK
+
+    gate_med = VerificationGate(
+        min_confirmations=1, min_confidence=0.8, max_risk_level=RiskLevel.MEDIUM
+    )
+    assert gate_med.evaluate_verification(1, 0.9, RiskLevel.MEDIUM).is_approved is True
+    assert gate_med.evaluate_verification(1, 0.9, RiskLevel.HIGH).is_approved is False
+
+    for bad_conf in (float("nan"), float("inf"), float("-inf"), -0.1, 1.1, True):
+        res_bad = gate_low.evaluate_verification(1, bad_conf, RiskLevel.LOW)  # type: ignore[arg-type]
+        assert res_bad.is_approved is False
+        assert res_bad.status == VerificationStatus.REJECTED_CONFIDENCE
+        ok, _ = VerificationGate.validate_final_prediction("ok", bad_conf, 0.75)  # type: ignore[arg-type]
+        assert ok is False
+
+    assert gate_low.evaluate_verification(True, 0.95, RiskLevel.LOW).is_approved is False  # type: ignore[arg-type]
+
+
+def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
+    """HB-070: PredictionPromotion invokes VerificationGate, binds evidence, and enforces lifecycle."""
+    from hbllm.hcir.graph import NodeLifecycle
+    from hbllm.hcir.world.prediction_promotion import (
+        PredictionLifecycle,
+        PredictionPromotion,
+        PredictionState,
+    )
+    from hbllm.hcir.world.verification_gate import RiskLevel, VerificationGate
+
+    lc = PredictionLifecycle("pred_1")
+    with pytest.raises(ValueError, match="Disallowed"):
+        lc.transition_to(PredictionState.VERIFIED)
+    lc.transition_to(PredictionState.EXECUTED)
+    with pytest.raises(ValueError, match="requires bound evidence_id"):
+        lc.transition_to(PredictionState.OBSERVED)
+    lc.transition_to(PredictionState.OBSERVED, evidence_id="ev_1")
+
+    gate = VerificationGate(min_confirmations=2, min_confidence=0.85, max_risk_level=RiskLevel.LOW)
+    promo = PredictionPromotion(verification_gate=gate)
+
+    assert (
+        promo.evaluate_and_promote("pred_1", "cool", "cooled", confidence=0.95) is None
+    )  # No evidence
+    assert (
+        promo.evaluate_and_promote(
+            "pred_1",
+            "cool",
+            "cooled",
+            confidence=0.95,
+            risk=RiskLevel.HIGH,
+            evidence_ids=["ev_1", "ev_2"],
+        )
+        is None
+    )  # Exceeds gate ceiling
+    assert (
+        promo.evaluate_and_promote(
+            "pred_1",
+            "cool",
+            "cooled",
+            confidence=0.95,
+            predicted_outcome="heated",
+            evidence_ids=["ev_1", "ev_2"],
+        )
+        is None
+    )  # Outcome mismatch
+
+    rcpt = promo.evaluate_and_promote(
+        "pred_1",
+        "cool",
+        "cooled",
+        confidence=0.95,
+        predicted_outcome="cooled",
+        evidence_ids=["ev_1", "ev_2"],
+        lifecycle=lc,
+    )
+    assert rcpt is not None
+    assert lc.state == PredictionState.VERIFIED
+    assert rcpt.evidence_ids == ("ev_1", "ev_2")
+    tx = rcpt.to_transaction_operations()
+    assert tx[0].node_data["lifecycle"] == NodeLifecycle.OBSERVED.value
+
+
+def test_hb071_option_discovery_separates_proposals_from_verified_executions() -> None:
+    """HB-071: unverified options stay OBSERVED, emit zero wake traces, and do not echo input args."""
+    from hbllm.hcir.graph import NodeLifecycle
+    from hbllm.hcir.receipt import ExecutionReceipt
+    from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
+
+    eng = SymbolicOptionDiscovery()
+    with pytest.raises(ValueError):
+        eng.induce_option(bottleneck="door_1", subgoal_sequence=())
+
+    opt = eng.induce_option(bottleneck="door_1", subgoal_sequence=("approach", "unlock"))
+    candidate_node = opt.to_skill_node()
+    assert candidate_node.lifecycle == NodeLifecycle.OBSERVED
+    assert candidate_node.success_rate == 0.0
+    assert candidate_node.bytecode_stream is not None
+    assert candidate_node.bytecode_stream["instructions"][-1]["params"]["yield"] == ["$r2"]
+
+    learner = LibraryLearner()
+    eng.emit_to_library_learner(opt, learner)
+    assert len(learner.wake_traces) == 0  # Candidate option without receipt adds zero traces
+
+    bad_rcpt = ExecutionReceipt(execution_id="rcpt_fail", author="agent", success=False)
+    eng.emit_to_library_learner(opt, learner, verified_receipt=bad_rcpt)
+    assert len(learner.wake_traces) == 0
+
+    good_rcpt = ExecutionReceipt(execution_id="rcpt_ok", author="agent", success=True)
+    eng.emit_to_library_learner(opt, learner, verified_receipt=good_rcpt)
+    eng.emit_to_library_learner(opt, learner, verified_receipt=good_rcpt)  # deduplicated
+    assert len(learner.wake_traces) == 1
+
+
+def test_hb072_lexical_evidence_idempotent_on_duplicate_id() -> None:
+    """HB-072: replaying identical evidence does not inflate weight; conflicting ID raises."""
+    from hbllm.hcir.language.acquisition.lexical_hypothesis import (
+        EvidenceSourceType,
+        LexicalCandidate,
+        LexicalEvidence,
+        LexicalTargetType,
+    )
+    from hbllm.hcir.language.acquisition.scoring import apply_evidence_to_candidate
+
+    cand = LexicalCandidate(target_type=LexicalTargetType.CONCEPT, target_id="cup")
+    ev = LexicalEvidence(
+        id="ev_same",
+        source_type=EvidenceSourceType.OSTENSIVE_POSITIVE,
+        token="cup",
+        target_type=LexicalTargetType.CONCEPT,
+        target_value="cup",
+        is_positive=True,
+    )
+    apply_evidence_to_candidate(cand, ev)
+    w1 = cand.support_weight
+    apply_evidence_to_candidate(cand, ev)
+    assert cand.support_weight == w1
+    assert len(cand.evidence_ids) == 1
+
+    conflicting = LexicalEvidence(
+        id="ev_same",
+        source_type=EvidenceSourceType.OSTENSIVE_NEGATIVE,
+        token="cup",
+        target_type=LexicalTargetType.CONCEPT,
+        target_value="cup",
+        is_positive=False,
+    )
+    with pytest.raises(ValueError, match="Conflicting"):
+        apply_evidence_to_candidate(cand, conflicting)
+
+
+def test_hb073_contrastive_and_ostensive_target_specificity() -> None:
+    """HB-073: identical prototypes emit no difference; missing entity fails; correction respects correct_token."""
+    from hbllm.hcir.graph import CognitiveGraph, PhysicalEntityNode
+    from hbllm.hcir.language.acquisition.contrastive_learner import ContrastiveLearner
+    from hbllm.hcir.language.acquisition.lexical_hypothesis import (
+        LexicalHypothesisSet,
+        LexicalTargetType,
+    )
+    from hbllm.hcir.language.acquisition.ostensive_teacher import OstensiveTeacher
+
+    learner = ContrastiveLearner()
+    hyp_a = LexicalHypothesisSet(token="cup", language="en")
+    c_target = hyp_a.add_or_get_candidate(LexicalTargetType.CONCEPT, "cup")
+    c_unrelated = hyp_a.add_or_get_candidate(LexicalTargetType.CONCEPT, "unrelated")
+    hyp_b = LexicalHypothesisSet(token="bowl", language="en")
+    c_b = hyp_b.add_or_get_candidate(LexicalTargetType.CONCEPT, "bowl")
+
+    rel_same = learner.learn_contrast(
+        "cup", "bowl", {"color": "red"}, {"color": "red"}, hyp_set_a=hyp_a, hyp_set_b=hyp_b
+    )
+    assert rel_same.relation_type != "DIFFERENT_FROM"
+    assert len(learner.contrast_relations) == 0
+
+    rel_diff = learner.learn_contrast(
+        "cup",
+        "bowl",
+        {"has_handle": True},
+        {"has_handle": False},
+        hyp_set_a=hyp_a,
+        hyp_set_b=hyp_b,
+    )
+    assert rel_diff.relation_type == "DIFFERENT_FROM"
+    assert c_target.support_weight > 0.0
+    assert c_b.support_weight > 0.0
+    assert c_unrelated.support_weight == 0.0
+
+    graph = CognitiveGraph()
+    teacher = OstensiveTeacher(graph)
+    with pytest.raises(ValueError, match="Unresolved"):
+        teacher.teach_positive("cup", hyp_a, entity_id="missing_ent")
+
+    ball = PhysicalEntityNode(entity_type="ball")
+    graph.add_node(ball)
+    hyp_dax = LexicalHypothesisSet(token="dax", language="en")
+    hyp_blick = LexicalHypothesisSet(token="blick", language="en")
+    with pytest.raises(ValueError, match="correct_hypothesis_set"):
+        teacher.teach_negative_correction(
+            "dax", "cup", hyp_dax, correct_token="blick", correct_target="ball"
+        )
+    teacher.teach_negative_correction(
+        "dax",
+        "cup",
+        hyp_dax,
+        correct_token="blick",
+        correct_target="ball",
+        correct_hypothesis_set=hyp_blick,
+    )
+    assert hyp_dax.get_candidate(LexicalTargetType.CONCEPT, "ball") is None
+    assert hyp_blick.get_candidate(LexicalTargetType.CONCEPT, "ball") is not None
+
+
+def test_hb075_world_prediction_error_populates_typed_node_fields() -> None:
+    """HB-075: WorldPredictionError.to_transaction_operations sets typed PredictionErrorNode fields."""
+    from hbllm.hcir.nodes import PredictionErrorNode
+    from hbllm.hcir.world.prediction_error import PredictionErrorTypology, WorldPredictionError
+
+    err = WorldPredictionError(
+        prediction_id="pred_42",
+        error_id="err_42",
+        typology=PredictionErrorTypology.MODEL_ERROR,
+        expected_state={"x": 1},
+        actual_state={"x": 5},
+        error_variance=4.5,
+        weight_delta=-0.25,
+    )
+    txs = err.to_transaction_operations()
+    node = PredictionErrorNode.model_validate(txs[0].node_data)
+    assert node.prediction_id == "pred_42"
+    assert node.error_magnitude == pytest.approx(4.5)
+    assert node.delta == pytest.approx(-0.25)
+    assert node.predicted_value == {"x": 1}
+    assert node.observed_value == {"x": 5}
+
+
+def test_hb076_predictive_missing_observation_finite_and_feedback_deduplicated() -> None:
+    """HB-076: vanished entity emits finite error + missing flag; feedback transitions concept & deduplicates alerts."""
+    from hbllm.hcir.grounding.causal.schema import CausalSchema, SchemaInducer
+    from hbllm.hcir.grounding.concepts.model import GroundedConcept
+    from hbllm.hcir.grounding.concepts.store import WorkingConceptStore
+    from hbllm.hcir.grounding.contracts.enums import CausalStatus, ConceptLifecycle
+    from hbllm.hcir.grounding.contracts.quality import GroundingQuality
+    from hbllm.hcir.grounding.contracts.references import (
+        GroundedConceptRef,
+        GroundedEntityRef,
+    )
+    from hbllm.hcir.grounding.predictive.assimilator import (
+        GroundingSurpriseAlert,
+        GroundingSurpriseAssimilator,
+    )
+    from hbllm.hcir.grounding.predictive.feedback import ActiveInferenceFeedback
+    from hbllm.hcir.grounding.predictive.predictor import PredictedEntityState
+
+    assimilator = GroundingSurpriseAssimilator()
+    preds = {
+        "e1": PredictedEntityState(
+            entity_ref=GroundedEntityRef("e_1"), predicted_position=(1.0, 2.0)
+        )
+    }
+    alerts = assimilator.evaluate_observation(preds, {})
+    assert len(alerts) == 1
+    assert alerts[0].observation_missing is True
+    assert alerts[0].position_error == 0.0
+
+    store = WorkingConceptStore()
+    c_ref = GroundedConceptRef("concept_box")
+    concept = GroundedConcept(
+        concept_ref=c_ref,
+        lifecycle_state=ConceptLifecycle.GROUNDED,
+        grounding_quality=GroundingQuality(
+            perceptual_stability=0.8,
+            predictive_utility=0.8,
+            temporal_persistence=0.8,
+            relational_consistency=0.8,
+            cross_modal_support=0.8,
+            interaction_support=0.8,
+            boundary_stability=0.8,
+        ),
+    )
+    store.register_concept(concept)
+
+    inducer = SchemaInducer()
+    schema = CausalSchema(
+        schema_id="s_push",
+        action_type="PUSH",
+        target_role="box",
+        causal_status=CausalStatus.INTERVENTIONALLY_SUPPORTED,
+        p_effect_given_do_action=0.9,
+        confounder_risk=0.1,
+    )
+    inducer._schemas["PUSH_box"] = schema
+
+    fb = ActiveInferenceFeedback(concept_store=store, schema_inducer=inducer)
+    # Missing-observation alert should not directly falsify causal probability, and replay deduplicates
+    missing_alert = alerts[0]
+    from dataclasses import replace
+
+    missing_with_schema = replace(missing_alert, applied_schema_id="s_push")
+    goal1 = fb.process_surprise_alert(missing_with_schema, associated_concept_ref=c_ref)
+    assert goal1 is not None
+    assert schema.p_effect_given_do_action == 0.9
+    assert concept.lifecycle_state == ConceptLifecycle.GROUNDED
+
+    # Duplicate alert is ignored cleanly
+    assert fb.process_surprise_alert(missing_with_schema, associated_concept_ref=c_ref) is None
+    assert schema.confounder_risk == pytest.approx(0.15)
+
+    # Observed high-surprise mismatch transitions GROUNDED -> REVISED and degrades schema
+    obs_alert = GroundingSurpriseAlert(
+        alert_id="alert_observed_mismatch",
+        entity_ref=GroundedEntityRef("e_1"),
+        surprise_score=0.85,
+        position_error=3.0,
+        property_mismatches={"color": ("red", "blue")},
+        applied_schema_id="s_push",
+        observation_missing=False,
+    )
+    assert fb.process_surprise_alert(obs_alert, associated_concept_ref=c_ref) is not None
+    assert concept.lifecycle_state == ConceptLifecycle.REVISED
+    assert schema.p_effect_given_do_action < 0.9
+
+
+def test_hb078_evidence_record_and_fusion_reject_invalid_and_nan_lr() -> None:
+    """HB-078: NaN/inf/<=0 and polarity-contradicting likelihood_ratio fail explicitly."""
+    from hbllm.hcir.grounding.contracts.enums import EvidenceRelation, ModalitySource
+    from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+    from hbllm.hcir.grounding.epistemics.fusion import DependencyGroupEvidenceFusion
+
+    def _mk_rec(lr: Any, relation: EvidenceRelation = EvidenceRelation.SUPPORTS) -> EvidenceRecord:
+        return EvidenceRecord(
+            evidence_id="ev_1",
+            observation_id="obs_1",
+            source_channel_id="cam_1",
+            modality=ModalitySource.VISION,
+            model_name="det",
+            model_version="1.0",
+            dependency_group="g1",
+            perceptual_score=0.8,
+            calibrated_likelihood=0.8,
+            relation=relation,
+            likelihood_ratio=lr,
+        )
+
+    for bad_lr in (float("nan"), float("inf"), float("-inf"), 0.0, -2.0, True):
+        with pytest.raises(ValueError):
+            _mk_rec(bad_lr)
+
+    with pytest.raises(ValueError):
+        _mk_rec(0.2, EvidenceRelation.SUPPORTS)
+    with pytest.raises(ValueError):
+        _mk_rec(5.0, EvidenceRelation.REFUTES)
+    with pytest.raises(ValueError):
+        _mk_rec(2.0, EvidenceRelation.NEUTRAL)
+
+    # Defensively corrupted record bypassed __post_init__ -> fusion still rejects NaN!
+    bad_rec = _mk_rec(4.0, EvidenceRelation.SUPPORTS)
+    object.__setattr__(bad_rec, "likelihood_ratio", float("nan"))
+    fusion = DependencyGroupEvidenceFusion()
+    with pytest.raises(ValueError, match="Invalid likelihood_ratio"):
+        fusion.fuse([bad_rec])
+
+    good_rec = _mk_rec(4.0, EvidenceRelation.SUPPORTS)
+    res = fusion.fuse([good_rec], prior_probability=0.5)
+    assert res.posterior_probability == pytest.approx(0.8, abs=1e-4)
+
+
+def test_hb082_world_model_scope_collision_free_key_and_validation() -> None:
+    """HB-082: WorldModelScope prevents colon-delimiter collision and rejects empty/control chars."""
+    from hbllm.hcir.world.world_context import WorldModelScope
+
+    s1 = WorldModelScope(tenant_id="a:b", world_id="c")
+    s2 = WorldModelScope(tenant_id="a", world_id="b:c")
+    assert s1.to_key() != s2.to_key()
+
+    s_percent = WorldModelScope(tenant_id="a%3Ab", world_id="c")
+    assert s_percent.to_key() != s1.to_key()
+
+    with pytest.raises(ValueError):
+        WorldModelScope(tenant_id="", world_id="w1")
+    with pytest.raises(ValueError):
+        WorldModelScope(tenant_id="t\n1", world_id="w1")

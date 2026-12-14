@@ -92,11 +92,26 @@ class TestPhase11PredictiveWorldKernel:
         gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
         promotion = PredictionPromotion(verification_gate=gate)
 
+        # Insufficient confirmations must be rejected by VerificationGate
+        assert (
+            promotion.evaluate_and_promote(
+                prediction_id="pred_cool_1",
+                action_intent="engage_secondary_cooling",
+                observed_outcome="temperature_lowered",
+                confidence=0.89,
+                confirmations=1,
+                evidence_ids=["obs_1"],
+            )
+            is None
+        )
+
         receipt = promotion.evaluate_and_promote(
             prediction_id="pred_cool_1",
             action_intent="engage_secondary_cooling",
             observed_outcome="temperature_lowered",
             confidence=0.89,
+            confirmations=2,
+            evidence_ids=["obs_1", "obs_2"],
         )
 
         assert receipt is not None

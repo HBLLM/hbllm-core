@@ -49,6 +49,9 @@ class ContrastiveLearner:
         hyp_set_a: LexicalHypothesisSet | None = None,
         hyp_set_b: LexicalHypothesisSet | None = None,
         timestamp: float = 0.0,
+        *,
+        target_a: str | None = None,
+        target_b: str | None = None,
     ) -> ContrastiveRelation:
         """Extract the minimal distinguishing feature delta between two concepts and record contrast."""
         distinguishing: dict[str, tuple[Any, Any]] = {}
@@ -61,6 +64,16 @@ class ContrastiveLearner:
             if val_a != val_b:
                 distinguishing[k] = (val_a, val_b)
 
+        if not distinguishing:
+            return ContrastiveRelation(
+                source_token=token_a,
+                target_token=token_b,
+                relation_type="UNCERTAIN_EQUIVALENCE",
+                distinguishing_features={},
+                confidence=0.0,
+                timestamp=timestamp,
+            )
+
         relation = ContrastiveRelation(
             source_token=token_a,
             target_token=token_b,
@@ -71,19 +84,36 @@ class ContrastiveLearner:
         )
         self._contrast_graph.append(relation)
 
-        # Strengthen contrastive support on candidate hypotheses if available
-        if hyp_set_a:
-            for c in hyp_set_a.candidates:
-                if c.target_type == LexicalTargetType.CONCEPT:
-                    ev = LexicalEvidence(
-                        source_type=EvidenceSourceType.CONTRASTIVE,
-                        token=token_a,
-                        target_type=LexicalTargetType.CONCEPT,
-                        target_value=distinguishing,
-                        is_positive=True,
-                        timestamp=timestamp,
-                    )
-                    apply_evidence_to_candidate(c, ev)
+        # Strengthen contrastive support only on the specific target concept candidate per token
+        expected_target_a = target_a or token_a
+        if hyp_set_a is not None:
+            cand_a = hyp_set_a.get_candidate(LexicalTargetType.CONCEPT, expected_target_a)
+            if cand_a is not None:
+                ev_a = LexicalEvidence(
+                    source_type=EvidenceSourceType.CONTRASTIVE,
+                    token=token_a,
+                    language=hyp_set_a.language,
+                    target_type=LexicalTargetType.CONCEPT,
+                    target_value=distinguishing,
+                    is_positive=True,
+                    timestamp=timestamp,
+                )
+                apply_evidence_to_candidate(cand_a, ev_a)
+
+        expected_target_b = target_b or token_b
+        if hyp_set_b is not None:
+            cand_b = hyp_set_b.get_candidate(LexicalTargetType.CONCEPT, expected_target_b)
+            if cand_b is not None:
+                ev_b = LexicalEvidence(
+                    source_type=EvidenceSourceType.CONTRASTIVE,
+                    token=token_b,
+                    language=hyp_set_b.language,
+                    target_type=LexicalTargetType.CONCEPT,
+                    target_value=distinguishing,
+                    is_positive=True,
+                    timestamp=timestamp,
+                )
+                apply_evidence_to_candidate(cand_b, ev_b)
 
         return relation
 

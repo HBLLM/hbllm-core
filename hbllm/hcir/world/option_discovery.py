@@ -8,7 +8,8 @@ from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
-from hbllm.hcir.types import Provenance
+from hbllm.hcir.receipt import ExecutionReceipt
+from hbllm.hcir.types import EpistemicModality, Provenance
 
 
 @dataclass
@@ -41,7 +42,7 @@ class DiscoveredOption:
         )
         return skill
 
-    def to_skill_node(self) -> SkillNode:
+    def to_skill_node(self, *, verified: bool = False) -> SkillNode:
         target_val: Any = (
             list(self.bottleneck) if isinstance(self.bottleneck, (tuple, list)) else self.bottleneck
         )
@@ -64,9 +65,7 @@ class DiscoveredOption:
                     cost_estimate=5,
                 )
             )
-        yield_reg = (
-            "$r0" if self.bottleneck is not None else ("$r2" if self.action_sequence else "$r1")
-        )
+        yield_reg = "$r2" if self.action_sequence else "$r1"
         instructions.append(
             Instruction(opcode=Opcode.RETURN, params={"yield": [yield_reg]}, cost_estimate=0)
         )
@@ -92,10 +91,10 @@ class DiscoveredOption:
             parameters=parameters,
             postcondition_pattern=postcondition,
             bytecode_stream=stream.model_dump(),
-            alpha_success=2.0,
+            alpha_success=2.0 if verified else 1.0,
             beta_failure=1.0,
-            success_rate=self.confidence,
-            lifecycle=NodeLifecycle.ACTIVE,
+            success_rate=self.confidence if verified else 0.0,
+            lifecycle=NodeLifecycle.ACTIVE if verified else NodeLifecycle.OBSERVED,
             provenance=Provenance(created_by="option_discovery"),
             properties={"sequence": [{"action_id": a} for a in self.action_sequence]},
             tags=["discovered_option", "domain_blind"],
@@ -107,6 +106,7 @@ class SymbolicOptionDiscovery:
 
     def __init__(self) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
+        self._recorded_receipt_ids: set[str] = set()
 
     def register_sequence(
         self, option_id: str, seq: Sequence[Any], description: str = ""
@@ -125,10 +125,13 @@ class SymbolicOptionDiscovery:
         subgoal_sequence: Sequence[Any] = (),
         option_id: str | None = None,
     ) -> DiscoveredOption:
+        seq = tuple(subgoal_sequence)
+        if not seq:
+            raise ValueError("subgoal_sequence must be non-empty")
         oid = option_id or f"opt_{bottleneck}"
         opt = DiscoveredOption(
             option_id=oid,
-            action_sequence=tuple(subgoal_sequence or ("execute",)),
+            action_sequence=seq,
             description=f"Option induced for {oid}",
             bottleneck=bottleneck,
         )
@@ -141,12 +144,39 @@ class SymbolicOptionDiscovery:
         learner: Any,
         *,
         tenant_id: str | None = None,
+        verified_receipt: ExecutionReceipt | None = None,
     ) -> None:
         """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
-        skill_node = option.to_skill_node()
-        if skill_node.bytecode_stream is not None:
-            stream = InstructionStream.model_validate(skill_node.bytecode_stream)
-            learner.record_stream(stream, tenant_id=tenant_id, domain="option_discovery")
+        is_verified = (
+            isinstance(verified_receipt, ExecutionReceipt)
+            and verified_receipt.success is True
+            and bool(verified_receipt.execution_id.strip())
+        )
+        skill_node = option.to_skill_node(verified=is_verified)
+        if skill_node.bytecode_stream is None:
+            return
+        stream = InstructionStream.model_validate(skill_node.bytecode_stream)
+        if not is_verified:
+            learner.record_stream(
+                stream,
+                success=False,
+                tenant_id=tenant_id,
+                domain="option_discovery",
+                epistemic_modality=EpistemicModality.HYPOTHETICAL,
+                non_executable=True,
+            )
+            return
+        assert verified_receipt is not None
+        if verified_receipt.execution_id in self._recorded_receipt_ids:
+            return
+        self._recorded_receipt_ids.add(verified_receipt.execution_id)
+        learner.record_stream(
+            stream,
+            success=True,
+            tenant_id=tenant_id,
+            domain="option_discovery",
+            epistemic_modality=EpistemicModality.OBSERVED,
+        )
 
 
 OptionDiscoveryEngine = SymbolicOptionDiscovery

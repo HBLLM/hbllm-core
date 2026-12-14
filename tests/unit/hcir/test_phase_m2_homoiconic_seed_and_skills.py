@@ -10,7 +10,7 @@ import pytest
 
 from hbllm.hcir.abi import ExecutionMetrics
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
-from hbllm.hcir.graph import GoalNode, PhysicalEntityNode, SkillNode
+from hbllm.hcir.graph import GoalNode, NodeLifecycle, PhysicalEntityNode, SkillNode
 from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.learning_loop import SkillCompiler
@@ -209,7 +209,9 @@ class TestPersistentHomoiconicSkillRoundTrip:
         decl_opt = opt.to_declarative_skill()
         assert type(decl_opt) is DeclarativeNeuroSymbolicSkill
         assert decl_opt.__class__.__name__ == "DeclarativeNeuroSymbolicSkill"
-        opt_skill_node = opt.to_skill_node()
+        candidate_opt_node = opt.to_skill_node()
+        assert candidate_opt_node.lifecycle == NodeLifecycle.OBSERVED
+        opt_skill_node = opt.to_skill_node(verified=True)
 
         # 2. SkillCompiler compiles receipt to homoiconic SkillNode with bytecode_stream
         receipt = ExecutionReceipt(
@@ -342,7 +344,9 @@ class TestPersistentHomoiconicSkillRoundTrip:
         regs = res.events[0]["registers"]
         assert regs["$r0"] == "portal_1"
         assert regs["$r1"] == "portal_1"
-        assert regs["$r2"] == [2, 4]
+        assert isinstance(regs["$r2"], dict)
+        assert regs["$r2"]["ok"] is True
+        assert regs["$r2"]["action_id"] == "NAVIGATE_TO"
         assert regs["$r3"] == "portal_1"
         store2.close()
 

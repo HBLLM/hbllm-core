@@ -442,10 +442,32 @@ def test_skill_compiler_sanitization_and_unified_learner_bridges() -> None:
         )
     assert chunker.emit_traces_to_library_learner(learner, tenant_id="t_bridge") == 2
 
+    from hbllm.hcir.receipt import ExecutionReceipt
+
     opt_eng = SymbolicOptionDiscovery()
     opt = opt_eng.induce_option(bottleneck="panel_1", subgoal_sequence=("check", "reset"))
-    opt_eng.emit_to_library_learner(opt, learner, tenant_id="t_bridge")
-    opt_eng.emit_to_library_learner(opt, learner, tenant_id="t_bridge")
+    opt_eng.emit_to_library_learner(
+        opt,
+        learner,
+        tenant_id="t_bridge",
+        verified_receipt=ExecutionReceipt(
+            execution_id="rcpt_opt_1",
+            author="test",
+            success=True,
+            capabilities_used=["motor.interact"],
+        ),
+    )
+    opt_eng.emit_to_library_learner(
+        opt,
+        learner,
+        tenant_id="t_bridge",
+        verified_receipt=ExecutionReceipt(
+            execution_id="rcpt_opt_2",
+            author="test",
+            success=True,
+            capabilities_used=["motor.interact"],
+        ),
+    )
 
     res = learner.sleep_consolidation(ws, tenant_id="t_bridge")
     assert res["promoted_count"] >= 2

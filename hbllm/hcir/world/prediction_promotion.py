@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
 
+from hbllm.hcir.graph import NodeLifecycle
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.verification_gate import RiskLevel, VerificationGate
+from hbllm.hcir.world.world_context import WorldModelScope
 
 
 class PredictionState(StrEnum):
@@ -22,12 +24,50 @@ class PredictionState(StrEnum):
     ARCHIVED = "archived"
 
 
+_ALLOWED_PREDICTION_TRANSITIONS: dict[PredictionState, frozenset[PredictionState]] = {
+    PredictionState.CREATED: frozenset({PredictionState.EXECUTED, PredictionState.ARCHIVED}),
+    PredictionState.EXECUTED: frozenset(
+        {PredictionState.OBSERVED, PredictionState.ERROR_DETECTED, PredictionState.ARCHIVED}
+    ),
+    PredictionState.OBSERVED: frozenset(
+        {PredictionState.VERIFIED, PredictionState.ERROR_DETECTED, PredictionState.ARCHIVED}
+    ),
+    PredictionState.VERIFIED: frozenset({PredictionState.LEARNED, PredictionState.ARCHIVED}),
+    PredictionState.ERROR_DETECTED: frozenset({PredictionState.ARCHIVED}),
+    PredictionState.LEARNED: frozenset({PredictionState.ARCHIVED}),
+    PredictionState.ARCHIVED: frozenset(),
+}
+
+
 @dataclass
 class PredictionLifecycle:
     prediction_id: str
     state: PredictionState = PredictionState.CREATED
+    evidence_ids: list[str] = field(default_factory=list)
 
-    def transition_to(self, new_state: PredictionState) -> None:
+    def transition_to(
+        self,
+        new_state: PredictionState,
+        *,
+        evidence_id: str | None = None,
+    ) -> None:
+        if not isinstance(new_state, PredictionState):
+            raise ValueError(f"Invalid prediction state: {new_state!r}")
+        allowed = _ALLOWED_PREDICTION_TRANSITIONS.get(self.state, frozenset())
+        if new_state not in allowed:
+            raise ValueError(
+                f"Disallowed prediction lifecycle transition: {self.state.value} -> {new_state.value}"
+            )
+        if new_state in {
+            PredictionState.OBSERVED,
+            PredictionState.VERIFIED,
+            PredictionState.LEARNED,
+        }:
+            cleaned_ev = evidence_id.strip() if isinstance(evidence_id, str) else ""
+            if not cleaned_ev and not self.evidence_ids:
+                raise ValueError(f"Transition to '{new_state.value}' requires bound evidence_id")
+            if cleaned_ev and cleaned_ev not in self.evidence_ids:
+                self.evidence_ids.append(cleaned_ev)
         self.state = new_state
 
     def to_causal_predicate(self) -> CausalPredicate:
@@ -43,7 +83,10 @@ class PredictionLifecycle:
             TransactionOperation(
                 op=TransactionOp.MODIFY_NODE,
                 node_id=f"pred_{self.prediction_id}",
-                changes={"lifecycle_state": self.state.value},
+                changes={
+                    "lifecycle_state": self.state.value,
+                    "evidence_ids": list(self.evidence_ids),
+                },
             )
         ]
 
@@ -55,6 +98,9 @@ class PromotedSkillReceipt:
     action_intent: str
     confirmed_outcome: str
     confidence: float
+    evidence_ids: tuple[str, ...] = ()
+    scope_key: str = ""
+    verification_status: str = "approved"
     promoted_at: float = field(default_factory=time.time)
 
     def to_causal_predicate(self) -> CausalPredicate:
@@ -77,13 +123,17 @@ class PromotedSkillReceipt:
                     "skill_name": self.action_intent,
                     "description": f"Promoted prediction {self.prediction_id}: {self.confirmed_outcome}",
                     "confidence": float(self.confidence),
+                    "lifecycle": NodeLifecycle.OBSERVED.value,
+                    "evidence_ids": list(self.evidence_ids),
+                    "scope_key": self.scope_key,
+                    "verification_status": self.verification_status,
                 },
             )
         ]
 
 
 class PredictionPromotion:
-    """Promotes verified symbolic predictions into skill receipts."""
+    """Promotes verified symbolic predictions into candidate skill receipts."""
 
     def __init__(self, verification_gate: VerificationGate | None = None) -> None:
         self.verification_gate = verification_gate or VerificationGate()
@@ -94,17 +144,68 @@ class PredictionPromotion:
         action_intent: str,
         observed_outcome: str,
         confidence: float = 0.85,
-        risk: RiskLevel = RiskLevel.LOW,
-        **_: Any,
+        risk: RiskLevel | str = RiskLevel.LOW,
+        *,
+        confirmations: int | None = None,
+        evidence_ids: Sequence[str] = (),
+        predicted_outcome: str | None = None,
+        scope: WorldModelScope | None = None,
+        lifecycle: PredictionLifecycle | None = None,
     ) -> PromotedSkillReceipt | None:
-        if confidence < 0.5 or risk == RiskLevel.CRITICAL:
+        if (
+            not isinstance(prediction_id, str)
+            or not prediction_id.strip()
+            or not isinstance(action_intent, str)
+            or not action_intent.strip()
+            or not isinstance(observed_outcome, str)
+            or not observed_outcome.strip()
+        ):
             return None
+
+        if predicted_outcome is not None and predicted_outcome != observed_outcome:
+            return None
+
+        unique_evidence = tuple(
+            dict.fromkeys(e.strip() for e in evidence_ids if isinstance(e, str) and e.strip())
+        )
+        if not unique_evidence:
+            return None
+
+        eff_confirmations = len(unique_evidence) if confirmations is None else confirmations
+        if (
+            isinstance(eff_confirmations, bool)
+            or not isinstance(eff_confirmations, int)
+            or eff_confirmations <= 0
+            or eff_confirmations > len(unique_evidence)
+        ):
+            return None
+
+        ver = self.verification_gate.evaluate_verification(
+            confirmations=eff_confirmations,
+            confidence=confidence,
+            risk_level=risk,
+        )
+        if not ver.is_approved:
+            return None
+
+        if lifecycle is not None:
+            if lifecycle.prediction_id != prediction_id:
+                return None
+            if lifecycle.state == PredictionState.OBSERVED:
+                lifecycle.transition_to(PredictionState.VERIFIED, evidence_id=unique_evidence[0])
+            elif lifecycle.state != PredictionState.VERIFIED:
+                return None
+
+        scope_key = scope.to_key() if scope is not None else ""
         return PromotedSkillReceipt(
             promotion_id=f"prom_{prediction_id}",
             prediction_id=prediction_id,
             action_intent=action_intent,
             confirmed_outcome=observed_outcome,
-            confidence=confidence,
+            confidence=ver.confidence,
+            evidence_ids=unique_evidence,
+            scope_key=scope_key,
+            verification_status=str(ver.status),
         )
 
 

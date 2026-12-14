@@ -104,6 +104,7 @@ class LexicalCandidate:
     predictive_score: float = 0.5  # A15 predictive utility baseline
     evidence_ids: list[str] = field(default_factory=list)
     contradiction_ids: list[str] = field(default_factory=list)
+    evidence_fingerprints: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     first_observed: float = 0.0
     last_updated: float = 0.0
     status: LexicalCandidateStatus = LexicalCandidateStatus.HYPOTHESIS

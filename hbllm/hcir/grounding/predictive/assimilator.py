@@ -22,6 +22,7 @@ class GroundingSurpriseAlert:
     property_mismatches: dict[str, tuple[Any, Any]]  # prop -> (predicted, observed)
     applied_schema_id: str | None = None
     timestamp: float = field(default_factory=time.time)
+    observation_missing: bool = False
 
 
 class GroundingSurpriseAssimilator:
@@ -53,15 +54,16 @@ class GroundingSurpriseAssimilator:
         for ent_id, pred in predicted_states.items():
             obs = observed_entities.get(ent_id)
             if obs is None:
-                # Entity unexpectedly vanished
+                # Entity unexpectedly absent/occluded; record finite position_error and explicit flag
                 alert = GroundingSurpriseAlert(
                     alert_id=f"alert_vanished_{uuid.uuid4().hex[:8]}",
                     entity_ref=pred.entity_ref,
                     surprise_score=0.9,
-                    position_error=float("inf"),
+                    position_error=0.0,
                     property_mismatches={"presence": ("visible", "absent")},
                     applied_schema_id=pred.applied_schema_id,
                     timestamp=now,
+                    observation_missing=True,
                 )
                 alerts.append(alert)
                 continue

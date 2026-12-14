@@ -81,8 +81,10 @@ class StorePool:
                 except Exception:
                     try:
                         await conn.close()
-                    except Exception:
-                        pass
+                    except Exception as close_err:
+                        logger.debug(
+                            "[StorePool:%s] Error closing stale conn: %s", self.name, close_err
+                        )
             conn = await self._open_configured_connection()
             self._in_use.add(conn)
             return conn
@@ -104,8 +106,8 @@ class StorePool:
         except Exception:
             try:
                 await conn.close()
-            except Exception:
-                pass
+            except Exception as close_err:
+                logger.debug("[StorePool:%s] Error closing released conn: %s", self.name, close_err)
         finally:
             if self._semaphore is not None:
                 self._semaphore.release()
