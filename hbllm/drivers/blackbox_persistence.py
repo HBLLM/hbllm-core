@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -465,6 +466,8 @@ class BlackboxPersistenceMixin:
                 state.avatar_feature = env_ent.attributes["avatar_feature"]
 
         # Extract entities and relations from KnowledgeGraph
+        loaded_rules_count = 0
+        rejected_rules: list[dict[str, Any]] = []
         for ent in loaded_kg._entities.values():
             if ent.entity_type == "motor_action":
                 act_id = ent.attributes.get("action_id")
@@ -481,14 +484,57 @@ class BlackboxPersistenceMixin:
                             probes_tested=int(ent.attributes.get("probes_tested", 1)),
                         )
             elif ent.entity_type == "affordance_rule":
-                sig_key = ent.attributes.get("signature_key")
-                if sig_key:
-                    try:
-                        state.learned_affordance_rules[sig_key] = ObjectAffordanceRule(
-                            **ent.attributes
+                attrs = ent.attributes if isinstance(ent.attributes, dict) else None
+                sig_key = attrs.get("signature_key") if attrs is not None else None
+                if not isinstance(sig_key, str) or not sig_key.strip():
+                    rejected_rules.append(
+                        {"entity_id": ent.id, "reason": "missing_or_invalid_signature_key"}
+                    )
+                    continue
+                if attrs is not None:
+                    allowed_keys = {
+                        "signature_key",
+                        "role",
+                        "preferred_action",
+                        "action_intent",
+                        "outcomes",
+                        "confidence",
+                        "times_confirmed",
+                    }
+                    unknown_keys = set(attrs.keys()) - allowed_keys
+                    if unknown_keys:
+                        rejected_rules.append(
+                            {
+                                "entity_id": ent.id,
+                                "signature_key": sig_key,
+                                "reason": f"unexpected_fields:{sorted(unknown_keys)}",
+                            }
                         )
-                    except Exception:
-                        pass
+                        continue
+                    try:
+                        rule = ObjectAffordanceRule.from_dict(attrs)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        rejected_rules.append(
+                            {
+                                "entity_id": ent.id,
+                                "signature_key": sig_key,
+                                "reason": f"invalid_rule:{type(exc).__name__}:{exc}",
+                            }
+                        )
+                        continue
+                    if not math.isfinite(float(rule.confidence)) or not (
+                        0.0 <= float(rule.confidence) <= 1.0
+                    ):
+                        rejected_rules.append(
+                            {
+                                "entity_id": ent.id,
+                                "signature_key": sig_key,
+                                "reason": "non_finite_or_out_of_range_confidence",
+                            }
+                        )
+                        continue
+                    state.learned_affordance_rules[sig_key] = rule
+                    loaded_rules_count += 1
 
         # Extract obstacle, target, traversable, avatar from relations
         for rel in loaded_kg._relations.values():
@@ -524,13 +570,33 @@ class BlackboxPersistenceMixin:
         if hasattr(self.spatial_planner, "step_size"):
             self.spatial_planner.step_size = state.step_size
 
+        self.last_load_report = {
+            "source_id": source_id,
+            "loaded_rules": loaded_rules_count,
+            "rejected_rules": len(rejected_rules),
+            "rejected_details": rejected_rules,
+            "partial": len(rejected_rules) > 0,
+        }
+        if rejected_rules:
+            logger.warning(
+                "BlackboxPersistence.load_knowledge partial restore for source '%s': "
+                "loaded=%d rejected=%d details=%s",
+                source_id,
+                loaded_rules_count,
+                len(rejected_rules),
+                rejected_rules,
+            )
+
         logger.info(
             "Loaded KnowledgeGraph for source '%s' from %s: "
-            "avatar=%s, %d action models, %d obstacles, %d targets, %d traversable",
+            "avatar=%s, %d action models, %d affordance rules (%d rejected), "
+            "%d obstacles, %d targets, %d traversable",
             source_id,
             target_path,
             state.avatar_feature,
             len(state.action_models),
+            loaded_rules_count,
+            len(rejected_rules),
             len(state.learned_obstacle_features),
             len(state.learned_target_features),
             len(state.learned_traversable_features),

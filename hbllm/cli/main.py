@@ -377,7 +377,20 @@ def bench_profile(
             json.dumps(serialize_profile_report(report, e2e_report), indent=2),
             encoding="utf-8",
         )
-    if strict and (not report.budget_met or not e2e_report.budget_met):
+    if strict and (
+        not report.budget_met
+        or not report.all_native_available
+        or not report.all_parity_verified
+        or not e2e_report.budget_met
+    ):
+        typer.echo(
+            "Strict profile failed: "
+            f"budget_met={report.budget_met}, "
+            f"all_native_available={report.all_native_available}, "
+            f"all_parity_verified={report.all_parity_verified}, "
+            f"e2e_budget_met={e2e_report.budget_met}",
+            err=True,
+        )
         raise typer.Exit(code=1)
 
 

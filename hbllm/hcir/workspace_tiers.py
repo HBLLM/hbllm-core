@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -227,23 +227,69 @@ class InterruptionCheckpoint(BaseModel):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+class WorkingFrameCapacityError(RuntimeError):
+    """Raised when WorkingWorkspace is at capacity with active frames under reject policy."""
+
+    def __init__(self, max_frames: int, active_frame_ids: Sequence[str]) -> None:
+        self.max_frames = max_frames
+        self.active_frame_ids = tuple(active_frame_ids)
+        super().__init__(
+            f"WorkingWorkspace at full capacity ({max_frames}) with {len(self.active_frame_ids)} active frames"
+        )
+
+
 class WorkingWorkspace:
     """Working tier: manages a collection of active task frames and hierarchical goal interruptions.
 
     Each frame scopes scratch reasoning to a specific goal.
     Frames persist across conversational turns and are closed when
-    the goal completes, topics change, or eviction is needed.
+    the goal completes, topics change, or explicit eviction policy permits.
     """
 
-    def __init__(self, max_frames: int = 10, tenant_id: str | None = None) -> None:
+    def __init__(
+        self,
+        max_frames: int = 10,
+        tenant_id: str | None = None,
+        *,
+        capacity_policy: Literal["reject", "archive_evict", "evict_oldest_active"] = "reject",
+        on_evict: Callable[[TaskFrame], None] | None = None,
+    ) -> None:
+        if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 1:
+            raise ValueError(f"max_frames must be int >= 1, got {max_frames!r}")
+        if capacity_policy not in ("reject", "archive_evict", "evict_oldest_active"):
+            raise ValueError(f"Invalid capacity_policy: {capacity_policy!r}")
         self._frames: dict[str, TaskFrame] = {}
+        self._archived_frames: dict[str, TaskFrame] = {}
         self._max_frames = max_frames
         self._tenant_id = tenant_id
+        self._capacity_policy = capacity_policy
+        self._on_evict = on_evict
         self._interruption_stack: list[InterruptionCheckpoint] = []
         # Set by TieredWorkspace.attach_authorities (WP6.4) — when present, new
         # frames spawn a TransactionManager from this template sharing the
         # kernel verification pipeline and event bus.
         self._tm_template: Any | None = None
+
+    @property
+    def archived_frames(self) -> dict[str, TaskFrame]:
+        """Return recoverable archived active frames displaced under ``archive_evict`` policy."""
+        return dict(self._archived_frames)
+
+    def recover_frame(self, frame_id: str) -> TaskFrame | None:
+        """Restore a previously archived frame when capacity is available."""
+        archived = self._archived_frames.get(frame_id)
+        if archived is None:
+            return None
+        while len(self._frames) >= self._max_frames:
+            if not self._evict_oldest_inactive():
+                raise WorkingFrameCapacityError(
+                    self._max_frames, [f.frame_id for f in self.active_frames]
+                )
+        self._archived_frames.pop(frame_id)
+        archived.status = "active"
+        archived.closed_at = None
+        self._frames[archived.frame_id] = archived
+        return archived
 
     @property
     def interruption_stack(self) -> list[InterruptionCheckpoint]:
@@ -269,7 +315,7 @@ class WorkingWorkspace:
         parent_frame = self._frames.get(parent_frame_id)
         parent_goal = parent_frame.goal_id if parent_frame else "unknown_goal"
 
-        interrupt_frame = self.create_frame(interrupt_goal_id)
+        interrupt_frame = self.create_frame(interrupt_goal_id, protected_frame_id=parent_frame_id)
 
         checkpoint = InterruptionCheckpoint(
             parent_goal_id=parent_goal,
@@ -348,20 +394,38 @@ class WorkingWorkspace:
         """Return all frames (active and closed)."""
         return list(self._frames.values())
 
-    def create_frame(self, goal_id: str) -> TaskFrame:
+    def create_frame(
+        self,
+        goal_id: str,
+        *,
+        protected_frame_id: str | None = None,
+    ) -> TaskFrame:
         """Create a new task frame for a goal.
 
-        If the maximum number of frames is exceeded, the oldest
-        inactive frame is evicted.
+        Evicts oldest inactive frames first. If only active frames remain,
+        follows ``self._capacity_policy`` (default ``"reject"`` raises
+        ``WorkingFrameCapacityError``; ``"archive_evict"`` archives the oldest
+        unprotected active frame for recovery and notifies ``on_evict``;
+        ``"evict_oldest_active"`` closes/removes the oldest unprotected active
+        frame and notifies ``on_evict``).
         """
-        # Evict oldest inactive frames if needed
         while len(self._frames) >= self._max_frames:
-            evicted = self._evict_oldest_inactive()
-            if not evicted:
-                # No inactive frames to evict — evict oldest active
-                evicted = self._evict_oldest_active()
-                if not evicted:
-                    break  # Can't evict anything
+            if self._evict_oldest_inactive():
+                continue
+            if self._capacity_policy == "reject":
+                raise WorkingFrameCapacityError(
+                    self._max_frames, [f.frame_id for f in self.active_frames]
+                )
+            if self._capacity_policy == "archive_evict":
+                if not self._archive_oldest_active(protected_frame_id=protected_frame_id):
+                    raise WorkingFrameCapacityError(
+                        self._max_frames, [f.frame_id for f in self.active_frames]
+                    )
+                continue
+            if not self._evict_oldest_active(protected_frame_id=protected_frame_id):
+                raise WorkingFrameCapacityError(
+                    self._max_frames, [f.frame_id for f in self.active_frames]
+                )
 
         frame = TaskFrame(goal_id=goal_id, tenant_id=self._tenant_id)
         self._frames[frame.frame_id] = frame
@@ -429,14 +493,43 @@ class WorkingWorkspace:
         del self._frames[oldest.frame_id]
         return True
 
-    def _evict_oldest_active(self) -> bool:
-        """Evict the oldest active frame. Returns True if evicted."""
-        active = self.active_frames
-        if not active:
+    def _archive_oldest_active(self, *, protected_frame_id: str | None = None) -> bool:
+        """Archive an unprotected active frame for later recovery and notify callback."""
+        candidates = [
+            f
+            for f in self.active_frames
+            if protected_frame_id is None or f.frame_id != protected_frame_id
+        ]
+        if not candidates:
             return False
-        oldest = min(active, key=lambda f: f.created_at)
+        oldest = min(candidates, key=lambda f: f.created_at)
+        oldest.status = "suspended"
+        del self._frames[oldest.frame_id]
+        self._archived_frames[oldest.frame_id] = oldest
+        logger.warning(
+            "WorkingWorkspace archived active frame %s (goal=%s) at capacity=%d",
+            oldest.frame_id,
+            oldest.goal_id,
+            self._max_frames,
+        )
+        if self._on_evict is not None:
+            self._on_evict(oldest)
+        return True
+
+    def _evict_oldest_active(self, *, protected_frame_id: str | None = None) -> bool:
+        """Evict the oldest unprotected active frame and notify callback."""
+        candidates = [
+            f
+            for f in self.active_frames
+            if protected_frame_id is None or f.frame_id != protected_frame_id
+        ]
+        if not candidates:
+            return False
+        oldest = min(candidates, key=lambda f: f.created_at)
         oldest.close("evicted")
         del self._frames[oldest.frame_id]
+        if self._on_evict is not None:
+            self._on_evict(oldest)
         return True
 
 

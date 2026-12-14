@@ -1377,6 +1377,8 @@ class HybridSpanIndex:
                     self._doc_spans[(tenant_id, doc_id)].add(span_id)
                     if sec_list:
                         self._section_paths[(tenant_id, span_id)] = tuple(sec_list)
+                    else:
+                        self._section_paths.pop((tenant_id, span_id), None)
                     payload.append(
                         (
                             str(tenant_id),
@@ -1429,29 +1431,21 @@ class HybridSpanIndex:
         )
         sec_tup = tuple(str(p) for p in section_path)
         with self._lock:
-            if not self._use_native:
-                self._backend.upsert_span(
-                    str(tenant_id),
-                    str(span_id),
-                    str(doc_id),
-                    int(ordinal),
-                    str(text),
-                    [str(s) for s in symbols],
-                    dv,
-                    sec_tup,
-                )
-            else:
-                self._backend.upsert_span(
-                    str(tenant_id),
-                    str(span_id),
-                    str(doc_id),
-                    int(ordinal),
-                    str(text),
-                    [str(s) for s in symbols],
-                    dv,
-                )
+            self._backend.upsert_span(
+                str(tenant_id),
+                str(span_id),
+                str(doc_id),
+                int(ordinal),
+                str(text),
+                [str(s) for s in symbols],
+                dv,
+                list(sec_tup) if sec_tup else None,
+            )
             if self._disk_index_path is None:
-                self._section_paths[(tenant_id, span_id)] = sec_tup
+                if sec_tup:
+                    self._section_paths[(tenant_id, span_id)] = sec_tup
+                else:
+                    self._section_paths.pop((tenant_id, span_id), None)
                 self._doc_spans[(tenant_id, doc_id)].add(span_id)
 
     def remove_span(self, tenant_id: str, span_id: str) -> bool:

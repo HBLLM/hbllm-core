@@ -22,13 +22,23 @@ ENV PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
 COPY Cargo.toml Cargo.lock* ./
 COPY rust/ rust/
 
-RUN mkdir -p /build/wheels && \
+RUN set -eu; \
+    mkdir -p /build/wheels; \
+    built=0; \
     for crate in rust/hcir_graph rust/compute_kernel rust/simulation_engine rust/structure_matcher rust/semantic_search rust/perception rust/knowledge_graph rust/concept_extract rust/tokenizer rust/data_tools; do \
-        if [ -f "$crate/Cargo.toml" ]; then \
-            echo "Building wheel for $crate..." && \
-            (cd "$crate" && maturin build --release --out /build/wheels); \
+        if [ ! -f "$crate/Cargo.toml" ]; then \
+            echo "ERROR: Missing Cargo.toml for required crate: $crate" >&2; \
+            exit 1; \
         fi; \
-    done
+        echo "Building wheel for $crate..."; \
+        (cd "$crate" && maturin build --release --out /build/wheels) || exit 1; \
+        built=$((built + 1)); \
+    done; \
+    wheel_count="$(ls -1 /build/wheels/*.whl | wc -l)"; \
+    if [ "$wheel_count" -ne 10 ] || [ "$built" -ne 10 ]; then \
+        echo "ERROR: Expected 10 native wheels, built=$built wheels=$wheel_count" >&2; \
+        exit 1; \
+    fi
 
 
 # ── Stage 2: Python Builder ───────────────────────────────────────────
@@ -72,7 +82,8 @@ COPY hbllm/ /app/hbllm/
 COPY pyproject.toml /app/
 
 RUN mkdir -p /app/data /app/models /app/logs && \
-    chown -R hbllm:hbllm /app
+    chown -R hbllm:hbllm /app && \
+    PYTHONPATH=/app python -c "import importlib; mods=('hbllm_hcir_graph','hbllm_compute','hbllm_simulation_engine','hbllm_structure_matcher','hbllm_semantic_search','hbllm_perception_rs','hbllm_knowledge_graph','hbllm_concept_extract','hbllm_tokenizer_rs','hbllm_data_tools_rs'); [importlib.import_module(m) for m in mods]; from hbllm.native.registry import NativeAccelerationRegistry; caps=NativeAccelerationRegistry.get_instance().list_capabilities(); missing=[k for k,v in caps.items() if not v.available]; assert not missing, f'Missing native capabilities: {missing}'"
 
 ENV PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \

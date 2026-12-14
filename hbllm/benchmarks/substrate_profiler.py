@@ -17,6 +17,7 @@ import copy
 import logging
 import subprocess  # nosec B404
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -34,9 +35,11 @@ class HotPathBenchmarkResult:
 
     name: str
     python_latency_ms: float
-    rust_latency_ms: float
-    speedup: float
+    rust_latency_ms: float | None
+    speedup: float | None
     parity_verified: bool
+    native_available: bool = False
+    parity_status: str = "unverified"
     details: dict[str, Any] = field(default_factory=dict)
 
 
@@ -49,6 +52,11 @@ class SubstrateProfileReport:
     total_native_p95_ms: float
     budget_met: bool
     native_available: bool
+    all_native_available: bool = False
+    all_parity_verified: bool = False
+    synthetic_estimate_p50_ms: float = 0.0
+    synthetic_estimate_p95_ms: float = 0.0
+    cycle_sample_count: int = 0
 
 
 @dataclass
@@ -83,6 +91,86 @@ class CognitiveStepProfileReport:
 DEFAULT_E2E_32X32_P95_BUDGET_MS = 45.0
 
 
+def _verify_snapshot_parity(
+    snap: Any,
+    node_count: int,
+    edge_count: int,
+) -> bool:
+    """Verify snapshot counts AND sample node/edge endpoint identity against Python ground truth."""
+    if snap is None:
+        return False
+    if snap.node_count() != node_count or snap.edge_count() != edge_count:
+        return False
+    get_node = getattr(snap, "get_node", None)
+    get_edge = getattr(snap, "get_edge", None)
+    if callable(get_node) and callable(get_edge):
+        probe_indices = sorted({0, node_count // 2, max(0, node_count - 1)})
+        for idx in probe_indices:
+            if idx < node_count and get_node(f"node_{idx}") is None:
+                return False
+        for idx in probe_indices:
+            if idx < edge_count and get_edge(f"edge_{idx}") is None:
+                return False
+    return True
+
+
+def _verify_connected_components_parity(
+    rust_comps_raw: Sequence[Sequence[tuple[int, int]]] | None,
+    py_comps: Sequence[set[tuple[int, int]]],
+) -> bool:
+    """Verify exact canonical cell-partition equivalence between Rust and Python components."""
+    if rust_comps_raw is None:
+        return False
+    rust_partition = frozenset(
+        frozenset((int(r), int(c)) for r, c in comp) for comp in rust_comps_raw
+    )
+    py_partition = frozenset(frozenset((int(r), int(c)) for r, c in comp) for comp in py_comps)
+    return len(rust_comps_raw) == len(py_comps) and rust_partition == py_partition
+
+
+def _verify_astar_path_parity(
+    rust_path: Sequence[tuple[int, int]] | None,
+    py_path: Sequence[tuple[int, int]] | None,
+    *,
+    height: int,
+    width: int,
+    start: tuple[int, int],
+    goal: tuple[int, int],
+    barriers: set[tuple[int, int]],
+) -> bool:
+    """Verify Rust A* path stays in-bounds, obstacle-free, 4-connected, and optimal length."""
+    if not rust_path or not py_path:
+        return False
+    if tuple(rust_path[0]) != start or tuple(rust_path[-1]) != goal or tuple(py_path[-1]) != goal:
+        return False
+    if len(rust_path) != len(py_path):
+        return False
+    for r_raw, c_raw in rust_path:
+        r, c = int(r_raw), int(c_raw)
+        if not (0 <= r < height and 0 <= c < width) or (r, c) in barriers:
+            return False
+    for (r0, c0), (r1, c1) in zip(rust_path, rust_path[1:]):
+        if abs(int(r1) - int(r0)) + abs(int(c1) - int(c0)) != 1:
+            return False
+    return True
+
+
+def summarize_cycle_samples(
+    samples_ms: Sequence[float],
+    *,
+    budget_ms: float = 10.0,
+) -> tuple[float, float, bool]:
+    """Compute empirical (p50_ms, p95_ms, budget_met) from measured cycle samples."""
+    if not samples_ms:
+        return 0.0, 0.0, False
+    import numpy as np
+
+    arr = np.asarray(samples_ms, dtype=float)
+    p50_ms = round(float(np.percentile(arr, 50)), 3)
+    p95_ms = round(float(np.percentile(arr, 95)), 3)
+    return p50_ms, p95_ms, p95_ms <= budget_ms
+
+
 def benchmark_graph_snapshotting(
     node_count: int = 500, iterations: int = 20
 ) -> HotPathBenchmarkResult:
@@ -106,9 +194,13 @@ def benchmark_graph_snapshotting(
     py_ms = (time.perf_counter() - t0) / iterations * 1000.0
 
     # Rust timing
-    rust_ms = 0.0
+    rust_ms: float | None = None
+    speedup: float | None = None
     parity = False
+    native_ok = False
+    parity_status = "skipped_no_native"
     if _rust_graph is not None and hasattr(_rust_graph, "NativeGraph"):
+        native_ok = True
         g = _rust_graph.NativeGraph()
         for i in range(node_count):
             g.add_node(f"node_{i}", "Concept", "ACTIVE", {"idx": str(i)}, 0.0)
@@ -119,20 +211,19 @@ def benchmark_graph_snapshotting(
         snap = None
         for _ in range(iterations):
             snap = g.snapshot()
-        rust_ms = (time.perf_counter() - t0) / iterations * 1000.0
-        if snap is not None:
-            parity = (snap.node_count() == node_count) and (snap.edge_count() == node_count - 1)
-    else:
-        rust_ms = py_ms
-        parity = True
+        rust_ms = round((time.perf_counter() - t0) / iterations * 1000.0, 3)
+        speedup = round(py_ms / max(rust_ms, 1e-6), 1)
+        parity = _verify_snapshot_parity(snap, node_count, node_count - 1)
+        parity_status = "verified" if parity else "mismatch"
 
-    speedup = py_ms / max(rust_ms, 1e-6)
     return HotPathBenchmarkResult(
         name="Graph Snapshotting (500 nodes)",
         python_latency_ms=round(py_ms, 3),
-        rust_latency_ms=round(rust_ms, 3),
-        speedup=round(speedup, 1),
+        rust_latency_ms=rust_ms,
+        speedup=speedup,
         parity_verified=parity,
+        native_available=native_ok,
+        parity_status=parity_status,
         details={"node_count": node_count},
     )
 
@@ -185,32 +276,31 @@ def benchmark_connected_components(
     py_ms = (time.perf_counter() - t0) / iterations * 1000.0
 
     # Rust implementation
-    rust_ms = 0.0
+    rust_ms: float | None = None
+    speedup: float | None = None
     parity = False
+    native_ok = False
+    parity_status = "skipped_no_native"
     if _rust_graph is not None and hasattr(_rust_graph, "topological_connected_components"):
+        native_ok = True
         bar_list = list(barriers)
         t0 = time.perf_counter()
         rust_comps_raw = None
         for _ in range(iterations):
             rust_comps_raw = _rust_graph.topological_connected_components(height, width, bar_list)
-        rust_ms = (time.perf_counter() - t0) / iterations * 1000.0
+        rust_ms = round((time.perf_counter() - t0) / iterations * 1000.0, 3)
+        speedup = round(py_ms / max(rust_ms, 1e-6), 1)
+        parity = _verify_connected_components_parity(rust_comps_raw, py_comps)
+        parity_status = "verified" if parity else "mismatch"
 
-        if rust_comps_raw is not None:
-            # Check parity: total cells and component count
-            rust_total = sum(len(c) for c in rust_comps_raw)
-            py_total = sum(len(c) for c in py_comps)
-            parity = (len(rust_comps_raw) == len(py_comps)) and (rust_total == py_total)
-    else:
-        rust_ms = py_ms
-        parity = True
-
-    speedup = py_ms / max(rust_ms, 1e-6)
     return HotPathBenchmarkResult(
         name="Topological Components (32x32 Grid)",
         python_latency_ms=round(py_ms, 3),
-        rust_latency_ms=round(rust_ms, 3),
-        speedup=round(speedup, 1),
+        rust_latency_ms=rust_ms,
+        speedup=speedup,
         parity_verified=parity,
+        native_available=native_ok,
+        parity_status=parity_status,
         details={"components": len(py_comps)},
     )
 
@@ -250,28 +340,32 @@ def benchmark_collision_cone_sweep(iterations: int = 50) -> HotPathBenchmarkResu
     py_ms = (time.perf_counter() - t0) / iterations * 1000.0
 
     # Rust implementation
-    rust_ms = 0.0
+    rust_ms: float | None = None
+    speedup: float | None = None
     parity = False
+    native_ok = False
+    parity_status = "skipped_no_native"
     if _rust_graph is not None and hasattr(_rust_graph, "fast_collision_cone_sweep"):
+        native_ok = True
         t0 = time.perf_counter()
         rust_res = None
         for _ in range(iterations):
             rust_res = _rust_graph.fast_collision_cone_sweep(
                 trajectories, target_pos, horizon, clearance
             )
-        rust_ms = (time.perf_counter() - t0) / iterations * 1000.0
+        rust_ms = round((time.perf_counter() - t0) / iterations * 1000.0, 3)
+        speedup = round(py_ms / max(rust_ms, 1e-6), 1)
         parity = rust_res == py_res
-    else:
-        rust_ms = py_ms
-        parity = True
+        parity_status = "verified" if parity else "mismatch"
 
-    speedup = py_ms / max(rust_ms, 1e-6)
     return HotPathBenchmarkResult(
         name="Collision Cone Sweep (5 Trajectories)",
         python_latency_ms=round(py_ms, 3),
-        rust_latency_ms=round(rust_ms, 3),
-        speedup=round(speedup, 1),
+        rust_latency_ms=rust_ms,
+        speedup=speedup,
         parity_verified=parity,
+        native_available=native_ok,
+        parity_status=parity_status,
         details={"intercept_step": py_res},
     )
 
@@ -292,6 +386,7 @@ def benchmark_astar_geodesic(
     # Python implementation (from hcir.algorithms.geodesic)
     from hbllm.hcir.algorithms.geodesic import compute_geodesic_path
 
+    barrier_set = set(barriers)
     # Python path timing (using Python reference loop)
     t0 = time.perf_counter()
     py_path: list[tuple[int, int]] = []
@@ -300,7 +395,7 @@ def benchmark_astar_geodesic(
         py_path = compute_geodesic_path(
             start=start,
             goal=goal,
-            blocked_nodes=set(barriers),
+            blocked_nodes=barrier_set,
             grid_shape=(height, width),
             step_size=1,
             use_native=False,
@@ -308,37 +403,94 @@ def benchmark_astar_geodesic(
     py_ms = (time.perf_counter() - t0) / iterations * 1000.0
 
     # Rust implementation
-    rust_ms = 0.0
+    rust_ms: float | None = None
+    speedup: float | None = None
     parity = False
+    native_ok = False
+    parity_status = "skipped_no_native"
     if _rust_graph is not None and hasattr(_rust_graph, "fast_geodesic_astar"):
+        native_ok = True
         t0 = time.perf_counter()
         rust_path: list[tuple[int, int]] = []
         for _ in range(iterations):
             rust_path = _rust_graph.fast_geodesic_astar(
                 height, width, start, goal, barriers, 1, 3500
             )
-        rust_ms = (time.perf_counter() - t0) / iterations * 1000.0
+        rust_ms = round((time.perf_counter() - t0) / iterations * 1000.0, 3)
+        speedup = round(py_ms / max(rust_ms, 1e-6), 1)
+        parity = _verify_astar_path_parity(
+            rust_path,
+            py_path,
+            height=height,
+            width=width,
+            start=start,
+            goal=goal,
+            barriers=barrier_set,
+        )
+        parity_status = "verified" if parity else "mismatch"
 
-        # Parity check: both must start at start and end at goal (or same closest point)
-        if rust_path and py_path:
-            parity = (rust_path[0] == start) and (rust_path[-1] == goal) and (py_path[-1] == goal)
-    else:
-        rust_ms = py_ms
-        parity = True
-
-    speedup = py_ms / max(rust_ms, 1e-6)
     return HotPathBenchmarkResult(
         name="A* Geodesic Path (30x30 Maze)",
         python_latency_ms=round(py_ms, 3),
-        rust_latency_ms=round(rust_ms, 3),
-        speedup=round(speedup, 1),
+        rust_latency_ms=rust_ms,
+        speedup=speedup,
         parity_verified=parity,
+        native_available=native_ok,
+        parity_status=parity_status,
         details={"path_length": len(py_path)},
     )
 
 
-def run_substrate_profile() -> SubstrateProfileReport:
-    """Run all decisional hot-path benchmarks and compute latency envelope."""
+def measure_decisional_cycle_samples(cycles: int = 30, warmup_cycles: int = 5) -> list[float]:
+    """Measure empirical full-cycle wall durations across all 4 native decisional hot paths."""
+    if _rust_graph is None or not all(
+        hasattr(_rust_graph, sym)
+        for sym in (
+            "NativeGraph",
+            "topological_connected_components",
+            "fast_collision_cone_sweep",
+            "fast_geodesic_astar",
+        )
+    ):
+        return []
+
+    g = _rust_graph.NativeGraph()
+    for i in range(500):
+        g.add_node(f"node_{i}", "Concept", "ACTIVE", {"idx": str(i)}, 0.0)
+    for i in range(499):
+        g.add_edge(f"edge_{i}", "TRANSITION", [f"node_{i}"], [f"node_{i + 1}"], 1.0, {}, 0.0)
+
+    comp_barriers = [(r, c) for r in range(32) if r % 4 == 0 for c in range(32) if c != (r % 32)]
+    trajectories = [
+        (0, 5, 1, 0, 15),
+        (2, 0, 0, 1, 15),
+        (10, 10, -1, -1, 12),
+        (5, 5, 0, -1, 10),
+        (1, 1, 1, 1, 15),
+    ]
+    astar_barriers = [
+        (r, c) for r in range(3, 27) if r % 2 == 0 for c in range(1, 29) if c != ((r * 3) % 28 + 1)
+    ]
+
+    def _run_one() -> None:
+        _ = g.snapshot()
+        _rust_graph.topological_connected_components(32, 32, comp_barriers)
+        _rust_graph.fast_collision_cone_sweep(trajectories, (5, 5), 12, 1)
+        _rust_graph.fast_geodesic_astar(30, 30, (1, 1), (28, 28), astar_barriers, 1, 3500)
+
+    for _ in range(max(0, warmup_cycles)):
+        _run_one()
+
+    samples: list[float] = []
+    for _ in range(max(1, cycles)):
+        t0 = time.perf_counter()
+        _run_one()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return samples
+
+
+def run_substrate_profile(cycles: int = 30, warmup_cycles: int = 5) -> SubstrateProfileReport:
+    """Run all decisional hot-path benchmarks and measure empirical cycle latency."""
     results = [
         benchmark_graph_snapshotting(),
         benchmark_connected_components(),
@@ -346,19 +498,31 @@ def run_substrate_profile() -> SubstrateProfileReport:
         benchmark_astar_geodesic(),
     ]
 
-    total_rust_ms = sum(r.rust_latency_ms for r in results)
-    # Estimate p50 and p95 under typical variance
-    p50_ms = round(total_rust_ms, 3)
-    p95_ms = round(total_rust_ms * 1.25, 3)
-    budget_met = p95_ms <= 10.0
-    native_avail = _rust_graph is not None
+    all_native = all(r.native_available for r in results)
+    all_parity = all(r.native_available and r.parity_verified for r in results)
+    synthetic_sum_ms = sum(r.rust_latency_ms for r in results if r.rust_latency_ms is not None)
+    synthetic_p50_ms = round(synthetic_sum_ms, 3)
+    synthetic_p95_ms = round(synthetic_sum_ms * 1.25, 3)
+
+    cycle_samples = measure_decisional_cycle_samples(cycles=cycles, warmup_cycles=warmup_cycles)
+    if cycle_samples:
+        p50_ms, p95_ms, budget_met = summarize_cycle_samples(cycle_samples, budget_ms=10.0)
+    else:
+        p50_ms = 0.0
+        p95_ms = 0.0
+        budget_met = False
 
     return SubstrateProfileReport(
         results=results,
         total_native_p50_ms=p50_ms,
         total_native_p95_ms=p95_ms,
-        budget_met=budget_met,
-        native_available=native_avail,
+        budget_met=budget_met and all_native,
+        native_available=any(r.native_available for r in results),
+        all_native_available=all_native,
+        all_parity_verified=all_parity,
+        synthetic_estimate_p50_ms=synthetic_p50_ms,
+        synthetic_estimate_p95_ms=synthetic_p95_ms,
+        cycle_sample_count=len(cycle_samples),
     )
 
 
@@ -375,26 +539,45 @@ def print_substrate_profile_report(report: SubstrateProfileReport) -> None:
     total_count = len(caps)
     native_str = (
         f"ENABLED ({compiled_count}/{total_count} native crates compiled)"
-        if report.native_available
-        else "DISABLED (pure-Python fallback)"
+        if report.all_native_available
+        else f"PARTIAL/DISABLED ({compiled_count}/{total_count} native crates compiled)"
     )
     print(f"  Native Substrate Acceleration: {native_str}")
-    print("  Target Latency Budget        : p95 <= 10.0 ms\n")
+    print("  Target Latency Budget        : empirical cycle p95 <= 10.0 ms\n")
 
     header = f"  {'Decisional Hot Path':<36} | {'Python (ms)':<11} | {'Rust (ms)':<10} | {'Speedup':<8} | {'Parity'}"
     print(header)
     print("  " + "─" * (len(header) - 2))
 
     for r in report.results:
-        parity_str = "✓ MATCH" if r.parity_verified else "✗ MISMATCH"
+        if r.parity_status == "skipped_no_native":
+            parity_str = "⚠ SKIPPED (no native)"
+        elif r.parity_verified:
+            parity_str = "✓ MATCH"
+        else:
+            parity_str = "✗ MISMATCH"
+        rust_col = (
+            f"{r.rust_latency_ms:<10.3f}" if r.rust_latency_ms is not None else f"{'N/A':<10}"
+        )
+        spd_col = f"{r.speedup:<7.1f}x" if r.speedup is not None else f"{'N/A':<8}"
         print(
-            f"  {r.name:<36} | {r.python_latency_ms:<11.3f} | {r.rust_latency_ms:<10.3f} | {r.speedup:<7.1f}x | {parity_str}"
+            f"  {r.name:<36} | {r.python_latency_ms:<11.3f} | {rust_col} | {spd_col} | {parity_str}"
         )
 
     print("  " + "─" * (len(header) - 2))
-    budget_str = "✓ PASSED (<= 10.0 ms)" if report.budget_met else "✗ FAILED (> 10.0 ms)"
-    print(f"  Combined Decisional Cycle p50: {report.total_native_p50_ms:.3f} ms")
-    print(f"  Combined Decisional Cycle p95: {report.total_native_p95_ms:.3f} ms -> {budget_str}\n")
+    budget_str = "✓ PASSED (<= 10.0 ms)" if report.budget_met else "✗ FAILED"
+    print(
+        f"  Empirical Decisional Cycle p50 (n={report.cycle_sample_count}): "
+        f"{report.total_native_p50_ms:.3f} ms"
+    )
+    print(
+        f"  Empirical Decisional Cycle p95 (n={report.cycle_sample_count}): "
+        f"{report.total_native_p95_ms:.3f} ms -> {budget_str}"
+    )
+    print(
+        f"  Historical Mean-Sum Estimate : p50={report.synthetic_estimate_p50_ms:.3f} ms, "
+        f"p95={report.synthetic_estimate_p95_ms:.3f} ms\n"
+    )
 
 
 def _resolve_git_sha() -> str:

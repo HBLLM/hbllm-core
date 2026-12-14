@@ -35,9 +35,14 @@ spec:
         - name: hbllm
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "{{ .Values.service.targetPort | default 8000 }}"
           ports:
             - name: http
-              containerPort: {{ .Values.service.port }}
+              containerPort: {{ .Values.service.targetPort | default 8000 }}
               protocol: TCP
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}

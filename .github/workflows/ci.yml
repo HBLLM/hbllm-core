@@ -127,9 +127,19 @@ jobs:
           path: dist/*.whl
           retention-days: 1
 
-      - name: Run unit and plugin tests
+      - name: Run unit and hermetic plugin tests
         run: |
-          python -m pytest tests/unit/ plugins/compiler-verification/tests/ plugins/hbllm_terminal/tests/ plugins/git-workflow/tests/ plugins/lsp-bridge/tests/ plugins/hbllm_telegram/tests/ plugins/hbllm_doc_ingestor/tests/ plugins/hbllm_home_assistant/tests/ \
+          echo "External-simulator plugin modules excluded (no optional external binary/physics engine in CI):"
+          echo "  - plugins/highway_env_adapter/tests/test_highway_env_adapter.py (highway-env)"
+          echo "  - plugins/metadrive_adapter/tests/test_metadrive_adapter.py (metadrive)"
+          echo "  - plugins/mujoco_adapter/tests/test_mujoco_adapter.py (mujoco)"
+          echo "  - plugins/multiagent_pomdp_adapter/tests/test_multiagent_pomdp_adapter.py (mpe2)"
+          python -m pytest tests/unit/ plugins/ \
+            --ignore=plugins/highway_env_adapter/tests/test_highway_env_adapter.py \
+            --ignore=plugins/metadrive_adapter/tests/test_metadrive_adapter.py \
+            --ignore=plugins/mujoco_adapter/tests/test_mujoco_adapter.py \
+            --ignore=plugins/multiagent_pomdp_adapter/tests/test_multiagent_pomdp_adapter.py \
+            -m "not slow" \
             --timeout=120 \
             -q
 

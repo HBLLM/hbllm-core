@@ -27,6 +27,17 @@ pub struct SnapshotSpan {
     pub dense_vec: Vec<f64>,
 }
 
+/// Borrowed serializable snapshot record for zero-copy streaming export.
+pub struct SnapshotSpanRef<'a> {
+    pub span_id: &'a str,
+    pub doc_id: &'a str,
+    pub ordinal: usize,
+    pub text: &'a str,
+    pub symbols: Vec<&'a str>,
+    pub section_path: &'a [String],
+    pub dense_vec: &'a [f64],
+}
+
 fn write_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
@@ -41,6 +52,16 @@ fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string exceeds u32::MAX"))?;
     write_u32(w, len)?;
     w.write_all(bytes)
+}
+
+fn write_str_slices<W: Write>(w: &mut W, items: &[&str]) -> io::Result<()> {
+    let len = u32::try_from(items.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "vec exceeds u32::MAX"))?;
+    write_u32(w, len)?;
+    for &item in items {
+        write_str(w, item)?;
+    }
+    Ok(())
 }
 
 fn write_str_vec<W: Write>(w: &mut W, items: &[String]) -> io::Result<()> {
@@ -93,11 +114,16 @@ fn read_str_vec<R: Read>(r: &mut R) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Atomically persist tenant span records to a compressed `.hbhs` binary file.
-pub fn write_index_snapshot(
+/// Atomically persist streamed tenant span references without cloning payloads in RAM.
+pub fn write_index_snapshot_streaming<'a, F, S>(
     path: &Path,
-    tenants: &[(&str, Vec<SnapshotSpan>)],
-) -> io::Result<usize> {
+    tenant_count: usize,
+    tenants: F,
+) -> io::Result<usize>
+where
+    F: IntoIterator<Item = (&'a str, usize, S)>,
+    S: IntoIterator<Item = SnapshotSpanRef<'a>>,
+{
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -120,28 +146,28 @@ pub fn write_index_snapshot(
         let mut gz = GzEncoder::new(writer, Compression::fast());
 
         gz.write_all(SNAPSHOT_MAGIC)?;
-        let n_tenants = u32::try_from(tenants.len())
+        let n_tenants = u32::try_from(tenant_count)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many tenants"))?;
         write_u32(&mut gz, n_tenants)?;
 
-        for (tenant_id, spans) in tenants {
+        for (tenant_id, span_count, spans) in tenants {
             write_str(&mut gz, tenant_id)?;
-            let n_spans = u32::try_from(spans.len())
+            let n_spans = u32::try_from(span_count)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many spans"))?;
             write_u32(&mut gz, n_spans)?;
             for s in spans {
                 total_spans += 1;
-                write_str(&mut gz, &s.span_id)?;
-                write_str(&mut gz, &s.doc_id)?;
+                write_str(&mut gz, s.span_id)?;
+                write_str(&mut gz, s.doc_id)?;
                 write_u64(&mut gz, s.ordinal as u64)?;
-                write_str(&mut gz, &s.text)?;
-                write_str_vec(&mut gz, &s.symbols)?;
-                write_str_vec(&mut gz, &s.section_path)?;
+                write_str(&mut gz, s.text)?;
+                write_str_slices(&mut gz, &s.symbols)?;
+                write_str_vec(&mut gz, s.section_path)?;
                 let dv_len = u32::try_from(s.dense_vec.len()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "dense vec too long")
                 })?;
                 write_u32(&mut gz, dv_len)?;
-                for &val in &s.dense_vec {
+                for &val in s.dense_vec {
                     gz.write_all(&val.to_le_bytes())?;
                 }
             }
@@ -155,8 +181,32 @@ pub fn write_index_snapshot(
     Ok(total_spans)
 }
 
-/// Load compressed `.hbhs` snapshot records into memory.
-pub fn read_index_snapshot(path: &Path) -> io::Result<Vec<(String, Vec<SnapshotSpan>)>> {
+/// Atomically persist tenant span records to a compressed `.hbhs` binary file.
+#[allow(dead_code)]
+pub fn write_index_snapshot(
+    path: &Path,
+    tenants: &[(&str, Vec<SnapshotSpan>)],
+) -> io::Result<usize> {
+    let streamed = tenants.iter().map(|(tid, spans)| {
+        let refs = spans.iter().map(|s| SnapshotSpanRef {
+            span_id: s.span_id.as_str(),
+            doc_id: s.doc_id.as_str(),
+            ordinal: s.ordinal,
+            text: s.text.as_str(),
+            symbols: s.symbols.iter().map(String::as_str).collect(),
+            section_path: s.section_path.as_slice(),
+            dense_vec: s.dense_vec.as_slice(),
+        });
+        (*tid, spans.len(), refs)
+    });
+    write_index_snapshot_streaming(path, tenants.len(), streamed)
+}
+
+/// Stream compressed `.hbhs` snapshot records one span at a time into `on_span`.
+pub fn read_index_snapshot_streaming<F>(path: &Path, mut on_span: F) -> io::Result<usize>
+where
+    F: FnMut(&str, SnapshotSpan),
+{
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut gz = GzDecoder::new(reader);
@@ -178,7 +228,7 @@ pub fn read_index_snapshot(path: &Path) -> io::Result<Vec<(String, Vec<SnapshotS
         ));
     }
 
-    let mut result = Vec::with_capacity(n_tenants);
+    let mut total = 0usize;
     for _ in 0..n_tenants {
         let tenant_id = read_str(&mut gz)?;
         let n_spans = read_u32(&mut gz)? as usize;
@@ -188,11 +238,11 @@ pub fn read_index_snapshot(path: &Path) -> io::Result<Vec<(String, Vec<SnapshotS
                 "span count exceeds snapshot safety bound",
             ));
         }
-        let mut spans = Vec::with_capacity(n_spans);
         for _ in 0..n_spans {
             let span_id = read_str(&mut gz)?;
             let doc_id = read_str(&mut gz)?;
-            let ordinal = read_u64(&mut gz)? as usize;
+            let ordinal = usize::try_from(read_u64(&mut gz)?)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ordinal overflow"))?;
             let text = read_str(&mut gz)?;
             let symbols = read_str_vec(&mut gz)?;
             let section_path = read_str_vec(&mut gz)?;
@@ -203,26 +253,45 @@ pub fn read_index_snapshot(path: &Path) -> io::Result<Vec<(String, Vec<SnapshotS
                     "dense vec length exceeds snapshot safety bound",
                 ));
             }
-            let mut dense_vec = Vec::with_capacity(dv_len);
+            let mut dense_vec = Vec::with_capacity(dv_len.min(4096));
             for _ in 0..dv_len {
                 let mut fbuf = [0u8; 8];
                 gz.read_exact(&mut fbuf)?;
                 dense_vec.push(f64::from_le_bytes(fbuf));
             }
-            spans.push(SnapshotSpan {
-                span_id,
-                doc_id,
-                ordinal,
-                text,
-                symbols,
-                section_path,
-                dense_vec,
-            });
+            total += 1;
+            on_span(
+                &tenant_id,
+                SnapshotSpan {
+                    span_id,
+                    doc_id,
+                    ordinal,
+                    text,
+                    symbols,
+                    section_path,
+                    dense_vec,
+                },
+            );
         }
-        result.push((tenant_id, spans));
     }
 
-    Ok(result)
+    Ok(total)
+}
+
+/// Load compressed `.hbhs` snapshot records into memory.
+#[allow(dead_code)]
+pub fn read_index_snapshot(path: &Path) -> io::Result<Vec<(String, Vec<SnapshotSpan>)>> {
+    let mut by_tenant: Vec<(String, Vec<SnapshotSpan>)> = Vec::new();
+    let mut pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    read_index_snapshot_streaming(path, |tid, span| {
+        if let Some(&idx) = pos.get(tid) {
+            by_tenant[idx].1.push(span);
+        } else {
+            pos.insert(tid.to_string(), by_tenant.len());
+            by_tenant.push((tid.to_string(), vec![span]));
+        }
+    })?;
+    Ok(by_tenant)
 }
 
 #[cfg(test)]
