@@ -17,6 +17,11 @@ from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import CognitiveCategory, HCIRNodeType, NodeLifecycle
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
+from hbllm.hcir.nodes import (
+    compute_executable_skill_closure,
+    skill_dependency_ids,
+    skill_revision,
+)
 from hbllm.hcir.query import GraphQuery
 from hbllm.hcir.registers import (
     REGISTER_NAMES,
@@ -691,6 +696,7 @@ class HCIRInterpreter:
         self._branch_tx_managers: dict[str, TransactionManager] = {}
         # B7: per-workspace executable-node index, invalidated by workspace version.
         self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
+        self._callable_closure_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._skill_assoc_index: dict[tuple[int, int], SpikingAssociativeIndex] = {}
 
     def _target_context(
@@ -765,26 +771,66 @@ class HCIRInterpreter:
             str(node.id),
         )
 
+    def _resolved_callable_map(
+        self, workspaces: list[HCIRWorkspaceState], tenant: str | None
+    ) -> dict[str, Any]:
+        """Compute dependency-closed executable callables across workspace tiers."""
+        cache_key = (tenant, tuple((id(ws), ws.current_version) for ws in workspaces))
+        cached = self._callable_closure_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        winners: dict[str, tuple[tuple[float, int, int], Any]] = {}
+        for ws_rank, ws in enumerate(workspaces):
+            for node in ws.graph.nodes.values():
+                if not _node_visible_for_tenant(node, tenant):
+                    continue
+                prov = getattr(node, "provenance", None)
+                ts = float(getattr(prov, "timestamp", 0.0) or 0.0)
+                prec = (ts, skill_revision(node), -ws_rank)
+                prev = winners.get(node.id)
+                if prev is None or prec >= prev[0]:
+                    winners[node.id] = (prec, node)
+
+        archived_ids: set[str] = set()
+        exec_candidates: dict[str, Any] = {}
+        for nid, (_, node) in winners.items():
+            lc = getattr(node, "lifecycle", None)
+            if lc in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN, NodeLifecycle.OBSERVED):
+                archived_ids.add(nid)
+                continue
+            if getattr(node, "bytecode_stream", None) is not None:
+                exec_candidates[nid] = node
+
+        builtin_l1_ids = {
+            dep
+            for node in exec_candidates.values()
+            for dep in skill_dependency_ids(node)
+            if dep.startswith("skill_plan_l1_") and dep not in archived_ids
+        }
+        closed, _ = compute_executable_skill_closure(
+            exec_candidates,
+            builtin_ids=builtin_l1_ids,
+            archived_ids=archived_ids,
+        )
+        if len(self._callable_closure_cache) >= 64:
+            self._callable_closure_cache.clear()
+        self._callable_closure_cache[cache_key] = closed
+        return closed
+
     def _resolve_callable(
         self, params: Mapping[str, Any], active_ws: HCIRWorkspaceState, frame: CallFrame
     ) -> tuple[Any | None, dict[str, Any]]:
         workspaces = self._candidate_workspaces(active_ws)
+        valid_callables = self._resolved_callable_map(workspaces, active_ws.tenant_id)
         if skill_id := params.get("skill_id"):
-            tenant = active_ws.tenant_id
-            for ws in workspaces:
-                node = ws.get_node(str(skill_id))
-                if (
-                    node is not None
-                    and getattr(node, "bytecode_stream", None) is not None
-                    and _node_visible_for_tenant(node, tenant)
-                ):
-                    return node, {}
-            return None, {}
+            node = valid_callables.get(str(skill_id))
+            return (node, {}) if node is not None else (None, {})
         if skill_name := params.get("skill_name"):
+            target_name = str(skill_name)
             matches = [
                 n
-                for n in self._iter_executable_nodes(workspaces)
-                if str(skill_name)
+                for n in valid_callables.values()
+                if target_name
                 in {
                     getattr(n, "name", ""),
                     getattr(n, "skill_name", ""),
@@ -800,11 +846,12 @@ class HCIRInterpreter:
             use_fuzzy = bool(params.get("fuzzy", self._enable_fuzzy_reasoning))
             profile_id = str(params.get("profile_id", "product"))
             min_deg = float(params.get("min_degree", 0.01))
-            exec_nodes = list(self._iter_executable_nodes(workspaces))
+            exec_nodes = list(valid_callables.values())
             candidate_nodes: list[Any] = exec_nodes
             fallback_nodes: list[Any] = []
             if len(exec_nodes) >= 24:
-                cache_key = (id(active_ws), active_ws.current_version)
+                tier_sig = hash(tuple((id(ws), ws.current_version) for ws in workspaces))
+                cache_key = (id(active_ws), tier_sig)
                 assoc = self._skill_assoc_index.get(cache_key)
                 if assoc is None or assoc.size != len(exec_nodes):
                     assoc = SpikingAssociativeIndex()

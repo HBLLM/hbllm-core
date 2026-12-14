@@ -19,6 +19,11 @@ from hbllm.hcir.graph import (
     NodeLifecycle,
     SkillNode,
 )
+from hbllm.hcir.nodes import (
+    compute_executable_skill_closure,
+    skill_contract_signature,
+    skill_revision,
+)
 from hbllm.hcir.planning.plan_composer import structural_context_key
 from hbllm.hcir.planning.universal_types import (
     _MAX_FAILED_PREFIXES,
@@ -46,42 +51,12 @@ _EXECUTABLE_SKILL_LIFECYCLES: frozenset[NodeLifecycle] = frozenset(
 )
 
 
-def _skill_revision_key(sk: SkillNode) -> tuple[int, float, int]:
-    props = sk.properties if isinstance(sk.properties, Mapping) else {}
+def _skill_revision_key(sk: SkillNode) -> tuple[float, int, int]:
     return (
-        int(props.get("revision", 0) or 0),
         float(sk.provenance.timestamp),
+        skill_revision(sk),
         int(sk.invocation_count),
     )
-
-
-def _skill_contract_signature(sk: SkillNode) -> str:
-    payload = {
-        "description": sk.description,
-        "lifecycle": sk.lifecycle.value,
-        "parameters": sk.parameters,
-        "precondition_pattern": sk.precondition_pattern,
-        "postcondition_pattern": sk.postcondition_pattern,
-        "bytecode_stream": sk.bytecode_stream,
-        "properties": sk.properties,
-        "tags": list(sk.tags or ()),
-    }
-    return hashlib.blake2b(
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"),
-        digest_size=8,
-    ).hexdigest()
-
-
-def _skill_dependencies(sk: SkillNode) -> set[str]:
-    props = sk.properties if isinstance(sk.properties, Mapping) else {}
-    deps: set[str] = set()
-    for key in ("composed_from", "child_skill_ids"):
-        raw = props.get(key)
-        if isinstance(raw, (list, tuple, set)):
-            for item in raw:
-                if item:
-                    deps.add(str(item))
-    return deps
 
 
 def _prune_skill_stats(stats: Any, skill_id: str) -> None:
@@ -429,7 +404,7 @@ class UniversalWorkspaceMixin:
             graphs.append(workspace.graph)
 
         ws_tenant = getattr(workspace, "tenant_id", None)
-        winning_nodes: dict[str, tuple[tuple[int, float, int], Any]] = {}
+        winning_nodes: dict[str, tuple[tuple[float, int, int], Any]] = {}
         for tier_rank, g in enumerate(graphs):
             for node in g.nodes.values():
                 if ws_tenant:
@@ -443,12 +418,8 @@ class UniversalWorkspaceMixin:
                         node_tenant = getattr(scope, "tenant_id", None)
                         if not is_sys and node_tenant not in (None, ws_tenant, "default", "system"):
                             continue
-                raw_rev = (
-                    int(node.properties.get("revision", 0) or 0)
-                    if isinstance(node, SkillNode) and isinstance(node.properties, Mapping)
-                    else 0
-                )
-                prec = (raw_rev, float(node.provenance.timestamp), tier_rank)
+                raw_rev = skill_revision(node) if isinstance(node, SkillNode) else 0
+                prec = (float(node.provenance.timestamp), raw_rev, tier_rank)
                 prev = winning_nodes.get(node.id)
                 if prev is None or prec >= prev[0]:
                     winning_nodes[node.id] = (prec, node)
@@ -457,20 +428,26 @@ class UniversalWorkspaceMixin:
         active_ws_skills: dict[str, SkillNode] = {}
         candidate_ws_skills: dict[str, SkillNode] = {}
         seen_ws_skill_ids: set[str] = set()
-        removed_skill_ids: set[str] = set()
+        archived_skill_ids: set[str] = set()
         stats = getattr(self, "_skill_context_stats", None)
+        invalidated = self.invalidated_skills
 
         def _purge_skill_refs(skill_id: str) -> None:
             self.consolidated_skills.pop(skill_id, None)
             self.candidate_skills.pop(skill_id, None)
+            invalidated.pop(skill_id, None)
             self._hydrated_skill_ids.discard(skill_id)
             _prune_skill_stats(stats, skill_id)
             self._plan_composer.remove_skill(skill_id)
 
         for _, node in winning_nodes.values():
             if node.lifecycle in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN):
-                if isinstance(node, SkillNode) or node.id in self.consolidated_skills:
-                    removed_skill_ids.add(node.id)
+                if (
+                    isinstance(node, SkillNode)
+                    or node.id in self.consolidated_skills
+                    or node.id in invalidated
+                ):
+                    archived_skill_ids.add(node.id)
                     _purge_skill_refs(node.id)
                 if isinstance(node, LearnedRuleNode):
                     restored_arch = SymbolicTransitionRule.from_learned_rule_node(node)
@@ -507,10 +484,10 @@ class UniversalWorkspaceMixin:
                     prev_c = candidate_ws_skills.get(node.id)
                     if prev_c is None or _skill_revision_key(node) >= _skill_revision_key(prev_c):
                         candidate_ws_skills[node.id] = node
-                    if node.id in self.consolidated_skills:
-                        self.consolidated_skills.pop(node.id, None)
-                        self._plan_composer.remove_skill(node.id)
-                        removed_skill_ids.add(node.id)
+                    self.consolidated_skills.pop(node.id, None)
+                    invalidated.pop(node.id, None)
+                    self._plan_composer.remove_skill(node.id)
+                    archived_skill_ids.add(node.id)
             elif isinstance(node, GoalNode):
                 gs = GoalSpec.from_goal_node(node)
                 if gs is not None and gs.goal_id not in self.goals:
@@ -593,21 +570,23 @@ class UniversalWorkspaceMixin:
         # Remove previously hydrated skills that vanished from authoritative workspace state,
         # while leaving explicitly local/uncommitted skills intact.
         for deleted_id in list(self._hydrated_skill_ids - seen_ws_skill_ids):
-            removed_skill_ids.add(deleted_id)
+            archived_skill_ids.add(deleted_id)
             _purge_skill_refs(deleted_id)
 
-        merged_skills: dict[str, SkillNode] = dict(self.consolidated_skills)
+        authoritative_pool: dict[str, SkillNode] = dict(self.consolidated_skills)
+        reconciled_ids: set[str] = set()
         for sid, sk in active_ws_skills.items():
-            existing = merged_skills.get(sid)
+            existing = authoritative_pool.get(sid) or invalidated.get(sid)
             sk_rev = _skill_revision_key(sk)
-            ex_rev = _skill_revision_key(existing) if existing is not None else (-1, -1.0, -1)
+            ex_rev = _skill_revision_key(existing) if existing is not None else (-1.0, -1, -1)
             contract_changed = (
                 existing is not None
                 and sid in self._hydrated_skill_ids
-                and _skill_contract_signature(sk) != _skill_contract_signature(existing)
+                and skill_contract_signature(sk) != skill_contract_signature(existing)
             )
             should_replace = (
                 existing is None
+                or sid in invalidated
                 or sk_rev[:2] > ex_rev[:2]
                 or (
                     sk_rev[:2] == ex_rev[:2]
@@ -615,30 +594,45 @@ class UniversalWorkspaceMixin:
                 )
             )
             if should_replace:
-                if existing is not None and _skill_contract_signature(
+                if existing is not None and skill_contract_signature(
                     sk
-                ) != _skill_contract_signature(existing):
+                ) != skill_contract_signature(existing):
                     self._plan_composer.remove_skill(sid)
-                merged_skills[sid] = sk
-                hydrated += 1
+                authoritative_pool[sid] = sk
+                reconciled_ids.add(sid)
+            elif existing is not None:
+                authoritative_pool[sid] = existing
             self._hydrated_skill_ids.add(sid)
             self.candidate_skills.pop(sid, None)
 
-        # Retire any composite/derived skills whose dependencies were deleted or demoted.
-        if removed_skill_ids:
-            changed = True
-            while changed:
-                changed = False
-                for sid, sk in list(merged_skills.items()):
-                    if _skill_dependencies(sk) & removed_skill_ids:
-                        merged_skills.pop(sid, None)
-                        self._hydrated_skill_ids.discard(sid)
-                        removed_skill_ids.add(sid)
-                        self._plan_composer.remove_skill(sid)
-                        _prune_skill_stats(stats, sid)
-                        changed = True
+        # Compute absolute transitive dependency closure across every hydration (stateless w.r.t.
+        # transient removal flags) BEFORE _MAX_SKILLS cache eviction so evicted children do not
+        # falsely break parents while missing/archived/demoted/incompatible children never resurrect.
+        builtin_ids = self._plan_composer.builtin_micro_skill_ids() - archived_skill_ids
+        closed_skills, broken_ids = compute_executable_skill_closure(
+            authoritative_pool,
+            builtin_ids=builtin_ids,
+            archived_ids=archived_skill_ids,
+        )
+        for bid in broken_ids:
+            invalidated[bid] = authoritative_pool[bid]
+            self._plan_composer.remove_skill(bid)
+            _prune_skill_stats(stats, bid)
+        for vid in closed_skills:
+            was_invalid = vid in invalidated
+            invalidated.pop(vid, None)
+            if vid in reconciled_ids or was_invalid:
+                hydrated += 1
+        if len(invalidated) > _MAX_SKILLS:
+            kept_inv = sorted(
+                invalidated.values(),
+                key=lambda s: (_skill_revision_key(s), s.id),
+                reverse=True,
+            )[:_MAX_SKILLS]
+            self.invalidated_skills = {s.id: s for s in kept_inv}
 
-        # Unconditionally enforce capacity bound (even on no-candidate path).
+        # Enforce capacity bound on the closed executable projection (cache eviction only).
+        merged_skills: dict[str, SkillNode] = dict(closed_skills)
         if len(merged_skills) > _MAX_SKILLS:
             protected = [
                 s
@@ -657,9 +651,8 @@ class UniversalWorkspaceMixin:
             evicted_ids = set(merged_skills) - kept_ids
             merged_skills = {s.id: s for s in kept}
             for ev_id in evicted_ids:
-                self._hydrated_skill_ids.discard(ev_id)
-                self._plan_composer.remove_skill(ev_id)
                 _prune_skill_stats(stats, ev_id)
+                self._plan_composer.remove_skill(ev_id)
         self.consolidated_skills = merged_skills
 
         for sid, sk in candidate_ws_skills.items():
@@ -681,6 +674,9 @@ class UniversalWorkspaceMixin:
                 self._plan_composer.hydrate_composite_skill(sk, force=from_ws)
             if "plan_subgoal_skill" in (sk.tags or ()):
                 self._plan_composer.hydrate_subgoal_skill(sk, force=from_ws)
+        self._plan_composer.reconcile_with_executable_skills(
+            closed_skills, archived_ids=archived_skill_ids | broken_ids
+        )
 
         return hydrated
 
@@ -1026,6 +1022,8 @@ class UniversalWorkspaceMixin:
         )
         for skill in ranked:
             if skill.lifecycle not in _EXECUTABLE_SKILL_LIFECYCLES:
+                continue
+            if skill.id in self.invalidated_skills:
                 continue
             tags = set(skill.tags or ())
             if (

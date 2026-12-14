@@ -8,6 +8,7 @@ import copy
 import threading
 import time
 from dataclasses import replace as dc_replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,7 +34,7 @@ from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.kernel.verification import create_default_pipeline
 from hbllm.hcir.memory.hierarchical_index import HierarchicalCorpusIndex
-from hbllm.hcir.nodes import GoalNode, NodeLifecycle, SkillNode
+from hbllm.hcir.nodes import GoalNode, NodeLifecycle, SkillNode, skill_contract_signature
 from hbllm.hcir.planning.plan_composer import build_composite_plan_skill
 from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
 from hbllm.hcir.planning.universal_types import (
@@ -1516,3 +1517,456 @@ def test_r4_hb057_projection_reconciliation_lifecycle_revision_and_composer() ->
         overflow_planner.consolidated_skills[sk_i.id] = sk_i
     overflow_planner.hydrate_from_workspace(empty_ws)
     assert len(overflow_planner.consolidated_skills) == _MAX_SKILLS
+
+
+@pytest.mark.asyncio
+async def test_r4_hb057_repeated_hydration_restart_closure_and_vm_call(tmp_path: Path) -> None:
+    """HB-057 residual: dependency closure holds across repeated hydration, fresh planners, composer, VM CALL, and restarts."""
+    tw = TieredWorkspace()
+    services = KernelServices.create_default(
+        tw.working_state,
+        tiered_workspace=tw,
+        verification_pipeline=create_default_pipeline(),
+    )
+    interp = HCIRInterpreter(tw.working_state, services)
+
+    leaf_stream = InstructionStream(
+        author="test",
+        instructions=[Instruction(opcode=Opcode.RETURN, params={"yield": ["leaf_v1"]})],
+    )
+    mid_stream = InstructionStream(
+        author="test",
+        instructions=[
+            Instruction(opcode=Opcode.CALL, params={"skill_id": "sk_l1", "bind": "$r0"}),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    )
+    top_stream = InstructionStream(
+        author="test",
+        instructions=[
+            Instruction(opcode=Opcode.CALL, params={"skill_id": "sk_l2", "bind": "$r0"}),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    )
+
+    sk_l1 = SkillNode(
+        id="sk_l1",
+        skill_name="l1_leaf",
+        lifecycle=NodeLifecycle.ACTIVE,
+        postcondition_pattern={"intent": "dep_l1"},
+        bytecode_stream=leaf_stream.model_dump(),
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={"revision": 1},
+    )
+    sk_l1_sig = skill_contract_signature(sk_l1)
+    sk_l2 = SkillNode(
+        id="sk_l2",
+        skill_name="l2_mid",
+        lifecycle=NodeLifecycle.ACTIVE,
+        postcondition_pattern={"intent": "dep_l2"},
+        bytecode_stream=mid_stream.model_dump(),
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={
+            "revision": 1,
+            "composed_from": ["sk_l1"],
+            "dependency_revisions": {"sk_l1": 1},
+            "dependency_digests": {"sk_l1": sk_l1_sig},
+        },
+    )
+    sk_l3 = SkillNode(
+        id="sk_l3",
+        skill_name="l3_top",
+        lifecycle=NodeLifecycle.ACTIVE,
+        postcondition_pattern={"intent": "dep_l3"},
+        bytecode_stream=top_stream.model_dump(),
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={"revision": 1, "composed_from": ["sk_l2"]},
+    )
+    comp_dep = build_composite_plan_skill(
+        ("belief_mcts_goal", "symbolic_rule_search"),
+        context_key="minimal",
+        context_predicates={},
+    ).model_copy(
+        update={
+            "lifecycle": NodeLifecycle.ACTIVE,
+            "provenance": Provenance(created_by="test", timestamp=100.0),
+            "properties": {
+                "hierarchy_level": 2,
+                "plan_chain": ["belief_mcts_goal", "symbolic_rule_search"],
+                "context_key": "minimal",
+                "child_skill_ids": ["sk_l2"],
+                "revision": 1,
+            },
+        }
+    )
+
+    # Valid self-recursive & mutually recursive skills (must NOT be over-pruned)
+    self_rec = SkillNode(
+        id="sk_self_rec",
+        skill_name="self_rec",
+        lifecycle=NodeLifecycle.ACTIVE,
+        bytecode_stream=InstructionStream(
+            author="test",
+            instructions=[Instruction(opcode=Opcode.RETURN, params={"yield": ["self_ok"]})],
+        ).model_dump(),
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={"composed_from": ["sk_self_rec"]},
+    )
+    mut_a = SkillNode(
+        id="sk_mut_a",
+        skill_name="mut_a",
+        lifecycle=NodeLifecycle.ACTIVE,
+        bytecode_stream=leaf_stream.model_dump(),
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={"composed_from": ["sk_mut_b"]},
+    )
+    mut_b = SkillNode(
+        id="sk_mut_b",
+        skill_name="mut_b",
+        lifecycle=NodeLifecycle.ACTIVE,
+        bytecode_stream=leaf_stream.model_dump(),
+        provenance=Provenance(created_by="test", timestamp=100.0),
+        properties={"composed_from": ["sk_mut_a"]},
+    )
+
+    assert (
+        tw.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=n.id, node_data=n.model_dump()
+                )
+                for n in (sk_l1, sk_l2, sk_l3, comp_dep, self_rec, mut_a, mut_b)
+            ],
+            author="test",
+            grant=tw.system_grant,
+        ).is_committed
+        is True
+    )
+
+    planner1 = UniversalSymbolicPlanner()
+    planner1.hydrate_from_workspace(tw)
+    assert {"sk_l1", "sk_l2", "sk_l3", comp_dep.id, "sk_self_rec", "sk_mut_a", "sk_mut_b"} <= set(
+        planner1.consolidated_skills
+    )
+    assert comp_dep.id in planner1._plan_composer.composite_skills
+
+    call_l3 = InstructionStream(
+        author="test",
+        instructions=[
+            Instruction(opcode=Opcode.CALL, params={"skill_id": "sk_l3", "bind": "$r0"}),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    )
+    res_ok = await interp.execute(call_l3)
+    assert res_ok.success is True
+    assert res_ok.events[0]["return_value"] == "leaf_v1"
+
+    # 1. Delete sk_l1 while leaving sk_l2, sk_l3, and comp_dep persisted in workspace
+    assert (
+        tw.brain.commit_operations(
+            [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="sk_l1")],
+            author="test",
+            grant=tw.system_grant,
+        ).is_committed
+        is True
+    )
+    assert tw.brain.get_node("sk_l2") is not None  # Durable knowledge is not silently rewritten
+
+    # Repeat hydration TWICE -> parents must stay excluded on BOTH passes (no pass-2 resurrection)
+    for _ in range(2):
+        planner1.hydrate_from_workspace(tw)
+        for broken in ("sk_l1", "sk_l2", "sk_l3", comp_dep.id):
+            assert broken not in planner1.consolidated_skills
+        assert comp_dep.id not in planner1._plan_composer.composite_skills
+        assert {"sk_self_rec", "sk_mut_a", "sk_mut_b"} <= set(planner1.consolidated_skills)
+
+    # Fresh planner hydrating from the same workspace also excludes sk_l2/sk_l3/comp_dep
+    fresh_planner = UniversalSymbolicPlanner()
+    fresh_planner.hydrate_from_workspace(tw)
+    for broken in ("sk_l2", "sk_l3", comp_dep.id):
+        assert broken not in fresh_planner.consolidated_skills
+    assert comp_dep.id not in fresh_planner._plan_composer.composite_skills
+
+    # VM CALL resolution rejects sk_l2 / sk_l3 by skill_id, skill_name, and goal_pattern,
+    # while still allowing sk_self_rec / sk_mut_a
+    for bad_call in (
+        InstructionStream(
+            author="test",
+            instructions=[Instruction(opcode=Opcode.CALL, params={"skill_id": "sk_l3"})],
+        ),
+        InstructionStream(
+            author="test",
+            instructions=[Instruction(opcode=Opcode.CALL, params={"skill_name": "l2_mid"})],
+        ),
+        InstructionStream(
+            author="test",
+            instructions=[
+                Instruction(opcode=Opcode.CALL, params={"goal_pattern": {"intent": "dep_l3"}})
+            ],
+        ),
+    ):
+        bad_res = await interp.execute(bad_call)
+        assert bad_res.success is False
+    rec_res = await interp.execute(
+        InstructionStream(
+            author="test",
+            instructions=[
+                Instruction(opcode=Opcode.CALL, params={"skill_id": "sk_self_rec", "bind": "$r0"}),
+                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+            ],
+        )
+    )
+    assert rec_res.success is True
+    assert rec_res.events[0]["return_value"] == "self_ok"
+
+    # 2. Demote sk_l1 to OBSERVED, then archive it -> dependents remain non-executable
+    for bad_lc, ts in ((NodeLifecycle.OBSERVED, 110.0), (NodeLifecycle.ARCHIVED, 120.0)):
+        bad_child = sk_l1.model_copy(
+            update={
+                "lifecycle": bad_lc,
+                "provenance": Provenance(created_by="test", timestamp=ts),
+            }
+        )
+        assert (
+            tw.brain.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=bad_child.id,
+                        node_data=bad_child.model_dump(),
+                    )
+                ],
+                author="test",
+                grant=tw.system_grant,
+            ).is_committed
+            is True
+        )
+        planner1.hydrate_from_workspace(tw)
+        planner1.hydrate_from_workspace(tw)
+        for broken in ("sk_l2", "sk_l3", comp_dep.id):
+            assert broken not in planner1.consolidated_skills
+        assert (await interp.execute(call_l3)).success is False
+
+    # 3. Incompatible contract revision (rev 2 != expected rev 1) keeps parents excluded
+    incompat_l1 = sk_l1.model_copy(
+        update={
+            "description": "incompatible v2",
+            "lifecycle": NodeLifecycle.ACTIVE,
+            "provenance": Provenance(created_by="test", timestamp=130.0),
+            "properties": {"revision": 2},
+        }
+    )
+    assert (
+        tw.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=incompat_l1.id,
+                    node_data=incompat_l1.model_dump(),
+                )
+            ],
+            author="test",
+            grant=tw.system_grant,
+        ).is_committed
+        is True
+    )
+    planner1.hydrate_from_workspace(tw)
+    planner1.hydrate_from_workspace(tw)
+    assert "sk_l1" in planner1.consolidated_skills
+    for broken in ("sk_l2", "sk_l3", comp_dep.id):
+        assert broken not in planner1.consolidated_skills
+    assert (await interp.execute(call_l3)).success is False
+
+    # 4. Compatible replacement / revalidation restores closure automatically
+    compat_l1 = sk_l1.model_copy(
+        update={
+            "lifecycle": NodeLifecycle.ACTIVE,
+            "provenance": Provenance(created_by="test", timestamp=140.0),
+        }
+    )
+    assert (
+        tw.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=compat_l1.id,
+                    node_data=compat_l1.model_dump(),
+                )
+            ],
+            author="test",
+            grant=tw.system_grant,
+        ).is_committed
+        is True
+    )
+    planner1.hydrate_from_workspace(tw)
+    assert {"sk_l1", "sk_l2", "sk_l3", comp_dep.id} <= set(planner1.consolidated_skills)
+    assert comp_dep.id in planner1._plan_composer.composite_skills
+    restored_res = await interp.execute(call_l3)
+    assert restored_res.success is True
+    assert restored_res.events[0]["return_value"] == "leaf_v1"
+
+    # 5. Cache eviction by _MAX_SKILLS does NOT falsely invalidate a valid parent in closure
+    ws_ev = HCIRWorkspaceState()
+    low_child = SkillNode(
+        id="sk_ev_child",
+        skill_name="ev_child",
+        lifecycle=NodeLifecycle.ACTIVE,
+        alpha_success=1.0,
+        beta_failure=10.0,
+        success_rate=0.1,
+    )
+    high_parent = SkillNode(
+        id="sk_ev_parent",
+        skill_name="ev_parent",
+        lifecycle=NodeLifecycle.ACTIVE,
+        alpha_success=500.0,
+        beta_failure=1.0,
+        success_rate=0.99,
+        properties={"composed_from": ["sk_ev_child"]},
+    )
+    ev_ops = [
+        TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=n.id, node_data=n.model_dump())
+        for n in (low_child, high_parent)
+    ]
+    for i in range(_MAX_SKILLS + 5):
+        filler = SkillNode(
+            id=f"sk_ev_fill_{i}",
+            skill_name=f"ev_fill_{i}",
+            lifecycle=NodeLifecycle.ACTIVE,
+            alpha_success=20.0 + i,
+            beta_failure=1.0,
+            success_rate=0.5,
+        )
+        ev_ops.append(
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE, node_id=filler.id, node_data=filler.model_dump()
+            )
+        )
+    assert ws_ev.commit_operations(ev_ops, author="test").is_committed is True
+    ev_planner = UniversalSymbolicPlanner()
+    ev_planner.hydrate_from_workspace(ws_ev)
+    assert "sk_ev_parent" in ev_planner.consolidated_skills
+    assert "sk_ev_child" not in ev_planner.consolidated_skills
+
+    # 6. Persistent SQLite restart test for durable dependency closure + revalidation
+    mem_dir = tmp_path / "hb057_restart_db"
+    cfg = CognitiveSystemConfig(
+        world_id="w_hb057_restart",
+        tenant_id="t_rst",
+        memory_dir=mem_dir,
+        enable_grounding=False,
+        enable_brain_llm=False,
+        load_core_priors=False,
+    )
+    sys1 = build_cognitive_system(cfg)
+    assert sys1.tiered_workspace is not None
+    disk_child = SkillNode(
+        id="sk_disk_child",
+        skill_name="disk_child",
+        lifecycle=NodeLifecycle.ACTIVE,
+        bytecode_stream=leaf_stream.model_dump(),
+        scope=Scope(tenant_id="t_rst"),
+    )
+    disk_parent = SkillNode(
+        id="sk_disk_parent",
+        skill_name="disk_parent",
+        lifecycle=NodeLifecycle.ACTIVE,
+        bytecode_stream=InstructionStream(
+            author="test",
+            instructions=[
+                Instruction(
+                    opcode=Opcode.CALL, params={"skill_id": "sk_disk_child", "bind": "$r0"}
+                ),
+                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+            ],
+        ).model_dump(),
+        properties={"composed_from": ["sk_disk_child"]},
+        scope=Scope(tenant_id="t_rst"),
+    )
+    assert (
+        sys1.tiered_workspace.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=n.id, node_data=n.model_dump()
+                )
+                for n in (disk_child, disk_parent)
+            ],
+            author="test",
+            grant=sys1.tiered_workspace.system_grant,
+            tenant_id="t_rst",
+        ).is_committed
+        is True
+    )
+    disk_child_arch = disk_child.model_copy(
+        update={
+            "lifecycle": NodeLifecycle.ARCHIVED,
+            "provenance": Provenance(created_by="test", timestamp=110.0),
+        }
+    )
+    assert (
+        sys1.tiered_workspace.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=disk_child_arch.id,
+                    node_data=disk_child_arch.model_dump(),
+                )
+            ],
+            author="test",
+            grant=sys1.tiered_workspace.system_grant,
+            tenant_id="t_rst",
+        ).is_committed
+        is True
+    )
+    sys1.close()
+
+    sys2 = build_cognitive_system(cfg)
+    try:
+        assert sys2.tiered_workspace is not None
+        assert sys2.tiered_workspace.persistent.get_node("sk_disk_parent") is not None
+        p2 = sys2.engine.working_memory.symbolic_rule_planner
+        p2.hydrate_from_workspace(sys2.tiered_workspace)
+        p2.hydrate_from_workspace(sys2.tiered_workspace)
+        assert "sk_disk_parent" not in p2.consolidated_skills
+
+        interp2 = HCIRInterpreter(sys2.tiered_workspace.working_state, sys2.services)
+        disk_call = InstructionStream(
+            author="test",
+            instructions=[
+                Instruction(
+                    opcode=Opcode.CALL, params={"skill_id": "sk_disk_parent", "bind": "$r0"}
+                ),
+                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+            ],
+        )
+        assert (await interp2.execute(disk_call)).success is False
+
+        # Restore compatible child on reopened persistent store -> revalidates cleanly
+        disk_child_restored = disk_child.model_copy(
+            update={
+                "lifecycle": NodeLifecycle.ACTIVE,
+                "provenance": Provenance(created_by="test", timestamp=120.0),
+            }
+        )
+        assert (
+            sys2.tiered_workspace.persistent.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=disk_child_restored.id,
+                        node_data=disk_child_restored.model_dump(),
+                    )
+                ],
+                author="test",
+                grant=sys2.tiered_workspace.system_grant,
+                tenant_id="t_rst",
+            ).is_committed
+            is True
+        )
+        p2.hydrate_from_workspace(sys2.tiered_workspace)
+        assert "sk_disk_parent" in p2.consolidated_skills
+        ok_after_restore = await interp2.execute(disk_call)
+        assert ok_after_restore.success is True
+        assert ok_after_restore.events[0]["return_value"] == "leaf_v1"
+    finally:
+        sys2.close()

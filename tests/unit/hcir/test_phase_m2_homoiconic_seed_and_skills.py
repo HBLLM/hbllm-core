@@ -220,7 +220,18 @@ class TestPersistentHomoiconicSkillRoundTrip:
             metrics=ExecutionMetrics(tokens_consumed=25),
         )
         compiled_skill = SkillCompiler().compile_receipt_to_skill(
-            receipt, skill_name="compiled_touch"
+            receipt,
+            skill_name="compiled_touch",
+            source_stream=InstructionStream(
+                author="agent",
+                instructions=[
+                    Instruction(
+                        opcode=Opcode.UNIFY,
+                        params={"pattern": {"id": "?target"}, "bind": "$r0"},
+                    ),
+                    Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+                ],
+            ),
         )
 
         # 3. SkillInductionEngine produces parameterized SkillNode + DeclarativeNeuroSymbolicSkill conversion

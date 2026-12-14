@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 import uuid
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -1577,3 +1581,119 @@ NODE_TYPE_REGISTRY: dict[HCIRNodeType, type[HCIRNode]] = {
     HCIRNodeType.GROUNDED_CONCEPT: GroundedConceptNode,
     HCIRNodeType.ADAPTIVE_MEMBERSHIP: AdaptiveMembershipNode,
 }
+
+_SkillT = TypeVar("_SkillT")
+
+
+def skill_revision(node: Any) -> int:
+    """Return declared integer revision from ``node.properties['revision']`` (default 0)."""
+    props = getattr(node, "properties", None)
+    if not isinstance(props, Mapping):
+        return 0
+    try:
+        return int(props.get("revision", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def skill_contract_signature(node: Any) -> str:
+    """Deterministic contract digest independent of lifecycle and invocation counters."""
+    payload = {
+        "description": getattr(node, "description", ""),
+        "parameters": getattr(node, "parameters", None),
+        "precondition_pattern": getattr(node, "precondition_pattern", None),
+        "postcondition_pattern": getattr(node, "postcondition_pattern", None),
+        "bytecode_stream": getattr(node, "bytecode_stream", None),
+        "properties": getattr(node, "properties", None),
+        "tags": list(getattr(node, "tags", None) or ()),
+    }
+    return hashlib.blake2b(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"),
+        digest_size=8,
+    ).hexdigest()
+
+
+def skill_dependency_ids(node: Any) -> set[str]:
+    """Collect declared child/dependency skill IDs from a skill or callable node."""
+    props = getattr(node, "properties", None)
+    if not isinstance(props, Mapping):
+        return set()
+    deps: set[str] = set()
+    for key in ("composed_from", "child_skill_ids"):
+        raw = props.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            for item in raw:
+                if item:
+                    deps.add(str(item))
+    for map_key in ("dependency_revisions", "dependency_digests"):
+        raw_map = props.get(map_key)
+        if isinstance(raw_map, Mapping):
+            for k in raw_map:
+                if k:
+                    deps.add(str(k))
+    return deps
+
+
+def _skill_dependencies_valid(
+    node: Any,
+    valid: Mapping[str, Any],
+    *,
+    builtin_ids: AbstractSet[str],
+    archived_ids: AbstractSet[str],
+) -> bool:
+    props = getattr(node, "properties", None)
+    dep_revs = props.get("dependency_revisions") if isinstance(props, Mapping) else None
+    dep_digests = props.get("dependency_digests") if isinstance(props, Mapping) else None
+    for dep_id in skill_dependency_ids(node):
+        rev_constrained = isinstance(dep_revs, Mapping) and dep_id in dep_revs
+        dig_constrained = isinstance(dep_digests, Mapping) and dep_id in dep_digests
+        if (
+            dep_id in builtin_ids
+            and dep_id not in archived_ids
+            and dep_id not in valid
+            and not rev_constrained
+            and not dig_constrained
+        ):
+            continue
+        dep_node = valid.get(dep_id)
+        if dep_node is None or dep_id in archived_ids:
+            return False
+        if isinstance(dep_revs, Mapping) and dep_id in dep_revs:
+            try:
+                expected_rev = int(dep_revs[dep_id])
+            except (TypeError, ValueError):
+                return False
+            if skill_revision(dep_node) != expected_rev:
+                return False
+        if isinstance(dep_digests, Mapping) and dep_id in dep_digests:
+            if skill_contract_signature(dep_node) != str(dep_digests[dep_id]):
+                return False
+    return True
+
+
+def compute_executable_skill_closure(
+    candidates: Mapping[str, _SkillT],
+    *,
+    builtin_ids: AbstractSet[str] = frozenset(),
+    archived_ids: AbstractSet[str] = frozenset(),
+) -> tuple[dict[str, _SkillT], set[str]]:
+    """Compute transitive dependency closure over lifecycle-valid skills.
+
+    Returns ``(closed_valid, broken_ids)``. Built-in micro-skills and valid
+    self-/mutually-recursive skills present in ``candidates`` are preserved unless
+    archived or failing a declared revision/digest constraint.
+    """
+    valid: dict[str, _SkillT] = {
+        sid: sk for sid, sk in candidates.items() if sid not in archived_ids
+    }
+    changed = True
+    while changed:
+        changed = False
+        for sid, sk in list(valid.items()):
+            if not _skill_dependencies_valid(
+                sk, valid, builtin_ids=builtin_ids, archived_ids=archived_ids
+            ):
+                valid.pop(sid, None)
+                changed = True
+    broken = set(candidates) - set(valid)
+    return valid, broken
