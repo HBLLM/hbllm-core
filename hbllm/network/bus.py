@@ -13,17 +13,62 @@ import logging
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from datetime import timezone
 from typing import Any, Protocol, runtime_checkable
 
 from hbllm.network._tenant_bridge import restore_tenant_ctx
-from hbllm.network.messages import Message
+from hbllm.network.messages import Message, MessageType
 from hbllm.network.tracing import BusMetrics, trace_span
 
 logger = logging.getLogger(__name__)
 
 # Type alias for message handlers
 MessageHandler = Callable[[Message], Coroutine[Any, Any, Message | None]]
+
+
+@dataclass
+class PendingRequest:
+    """Correlation record binding an in-flight RPC future to tenant and peer identity."""
+
+    future: asyncio.Future[Message]
+    tenant_id: str | None
+    expected_responder: str | None
+    request_topic: str
+
+
+def resolve_pending_request(
+    pending_map: dict[str, PendingRequest],
+    message: Message,
+) -> bool:
+    """Validate and consume a correlated RESPONSE/ERROR message against ``pending_map``."""
+    corr_id = message.correlation_id
+    if not corr_id or corr_id not in pending_map:
+        return False
+    msg_type = message.type.value if isinstance(message.type, MessageType) else str(message.type)
+    if msg_type not in (MessageType.RESPONSE.value, MessageType.ERROR.value):
+        return False
+    pending = pending_map[corr_id]
+    if pending.tenant_id and message.tenant_id != pending.tenant_id:
+        logger.warning(
+            "Rejected cross-tenant correlated response %s (expected tenant=%r, got=%r)",
+            corr_id,
+            pending.tenant_id,
+            message.tenant_id,
+        )
+        return False
+    if pending.expected_responder and message.source_node_id != pending.expected_responder:
+        logger.warning(
+            "Rejected unexpected responder for %s (expected=%r, got=%r)",
+            corr_id,
+            pending.expected_responder,
+            message.source_node_id,
+        )
+        return False
+    pending_map.pop(corr_id, None)
+    if not pending.future.done():
+        pending.future.set_result(message)
+    return True
 
 
 class Subscription:
@@ -102,7 +147,7 @@ class InProcessBus:
 
     def __init__(self, queue_size: int = 1000, max_concurrent_handlers: int = 1000) -> None:
         self._subscriptions: dict[str, list[Subscription]] = defaultdict(list)
-        self._pending_requests: dict[str, asyncio.Future[Message]] = {}
+        self._pending_requests: dict[str, PendingRequest] = {}
         self._queue: asyncio.PriorityQueue[tuple[int, float, str, Message]] = asyncio.PriorityQueue(
             maxsize=queue_size
         )
@@ -148,9 +193,9 @@ class InProcessBus:
         self._running = False
 
         # Cancel all pending requests
-        for future in self._pending_requests.values():
-            if not future.done():
-                future.cancel()
+        for pending in self._pending_requests.values():
+            if not pending.future.done():
+                pending.future.cancel()
         self._pending_requests.clear()
 
         # Cancel all active handler tasks to prevent event-loop hang
@@ -279,18 +324,20 @@ class InProcessBus:
         await self._queue.put((priority_key, float(self._msg_counter), "system.dlq", dlq_msg))
 
     async def request(self, topic: str, message: Message, timeout: float = 90.0) -> Message:
-        """Send a request and wait for a correlated response."""
-        # Create a future for the response
+        """Send a request and wait for a bound correlated response."""
+        if message.id in self._pending_requests:
+            raise ValueError(f"Duplicate live pending request ID: {message.id}")
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        self._pending_requests[message.id] = future
-
-        # Publish the request
-        await self.publish(topic, message)
+        self._pending_requests[message.id] = PendingRequest(
+            future=future,
+            tenant_id=message.tenant_id or None,
+            expected_responder=message.target_node_id or None,
+            request_topic=topic,
+        )
 
         try:
-            # Wait for correlated response
-            response = await asyncio.wait_for(future, timeout=timeout)
-            return response
+            await self.publish(topic, message)
+            return await asyncio.wait_for(future, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):
             raise TimeoutError(
                 f"Request {message.id} to topic '{topic}' timed out after {timeout}s"
@@ -350,16 +397,9 @@ class InProcessBus:
                     )
                     await self._route_to_dlq(message, "ttl_expired")
                     continue
-            # Check if this is a response to a pending request
-            if (
-                message.type != "event"
-                and message.correlation_id
-                and message.correlation_id in self._pending_requests
-            ):
-                pending_f = self._pending_requests.pop(message.correlation_id)
-                if not pending_f.done():
-                    pending_f.set_result(message)
-                continue  # Dispatch to topic subscribers
+            # Check if this is a valid correlated response to a pending request
+            if resolve_pending_request(self._pending_requests, message):
+                continue  # Delivered to caller future
             await self._dispatch_to_subscribers(topic, message)
 
     async def _dispatch_to_subscribers(self, topic: str, message: Message) -> None:
@@ -410,10 +450,10 @@ class InProcessBus:
                             # If there's a pending request future, resolve it with an
                             # error immediately instead of forcing the caller to timeout.
                             corr = m.correlation_id or m.id
-                            pending_f = self._pending_requests.pop(corr, None)
-                            if pending_f and not pending_f.done():
+                            pending = self._pending_requests.pop(corr, None)
+                            if pending is not None and not pending.future.done():
                                 error_resp = m.create_error(f"Handler error: {type(exc).__name__}")
-                                pending_f.set_result(error_resp)
+                                pending.future.set_result(error_resp)
 
                 task = asyncio.create_task(_run_handler())
                 self._active_tasks.add(task)

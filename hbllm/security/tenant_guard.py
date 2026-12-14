@@ -485,30 +485,42 @@ def _validate_tenant(
 
 
 def _get_all_ancestors(registry: Any, tenant_id: str) -> set[str]:
-    """Perform a Graph Search (BFS) walk up the lineage tree to find all ancestors.
+    """Perform a bounded cycle-checked DFS walk up the DAG hierarchy, failing closed on cycles."""
+    ancestors: set[str] = set()
+    state: dict[str, int] = {}  # 1 = visiting (on active stack), 2 = done
+    max_nodes = 1024
 
-    Fully supports multi-parent DAG hierarchies (e.g. Home and Office networks).
-    """
-    visited: set[str] = set()
-    queue = [tenant_id]
-
-    # Fallback to get_parent_id if get_parents helper is not yet available
     get_parents_fn = getattr(
         registry,
         "get_parents",
         lambda t: [registry.get_parent_id(t)] if registry.get_parent_id(t) else [],
     )
 
-    while queue:
-        curr = queue.pop(0)
-        if curr not in visited:
-            if curr != tenant_id:
-                visited.add(curr)
-            parents = get_parents_fn(curr)
-            for p in parents:
-                if p and p not in visited:
-                    queue.append(p)
-    return visited
+    def _dfs(node: str) -> bool:
+        if len(state) > max_nodes:
+            logger.error(
+                "Tenant ancestor traversal exceeded max_nodes=%d; failing closed", max_nodes
+            )
+            return False
+        state[node] = 1
+        for p in get_parents_fn(node):
+            if not p:
+                continue
+            p_state = state.get(p, 0)
+            if p_state == 1:
+                logger.error("Cycle detected in tenant hierarchy involving '%s'; failing closed", p)
+                return False
+            if p_state == 0:
+                if not _dfs(p):
+                    return False
+            ancestors.add(p)
+        state[node] = 2
+        return True
+
+    if not _dfs(tenant_id):
+        return set()
+    ancestors.discard(tenant_id)
+    return ancestors
 
 
 def _is_hierarchically_related(registry: Any, ctx_tenant: str, req_tenant: str) -> bool:

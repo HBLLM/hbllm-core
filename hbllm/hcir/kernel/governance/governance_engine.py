@@ -363,6 +363,54 @@ class GovernanceDecision:
     violations: list[str] = field(default_factory=list)
 
 
+_AUTHORITY_IDENTITY_KEYS: frozenset[str] = frozenset(
+    {
+        "tenant_id",
+        "principal_id",
+        "trust_tier",
+        "role_tag",
+        "security_cleared",
+        "is_security_cleared",
+        "grounded_entity_ids",
+        "safety_verified",
+        "intent",
+    }
+)
+
+
+def _is_truthy(val: Any) -> bool:
+    return val is True or str(val).lower() in ("true", "1", "yes", "granted", "enabled", "cleared")
+
+
+def _is_falsy(val: Any) -> bool:
+    return val is False or str(val).lower() in ("false", "0", "no", "none", "denied", "disabled")
+
+
+def _sanitize_untrusted_arguments(
+    arguments: dict[str, Any], trusted_context: dict[str, Any]
+) -> dict[str, Any]:
+    """Strip identity/authority keys and safety-weakening claims from caller arguments."""
+    cleaned: dict[str, Any] = {}
+    for raw_k, raw_v in arguments.items():
+        k_str = str(raw_k)
+        k_norm = k_str.lower().replace("-", "_")
+        if k_norm in _AUTHORITY_IDENTITY_KEYS or k_str in trusted_context:
+            continue
+        if k_norm in ("authorized", "is_authorized") and not _is_falsy(raw_v):
+            continue
+        if k_norm in (
+            "workspace_cleared",
+            "area_cleared",
+            "proximity_cleared",
+            "clearance_verified",
+        ) and _is_truthy(raw_v):
+            continue
+        if k_norm in ("human_in_workspace", "human_present", "worker_in_zone") and _is_falsy(raw_v):
+            continue
+        cleaned[k_str] = raw_v
+    return cleaned
+
+
 class GovernanceEngine:
     """Central policy composition and enforcement engine for Cognitive OS kernel execution."""
 
@@ -502,10 +550,10 @@ class GovernanceEngine:
         """Extract and normalize structured semantic intent recursively from arbitrary capability calls."""
         intent = StructuredIntent()
 
-        # Build comprehensive recursive argument map
+        # Build comprehensive recursive argument map (keep trusted context separate from caller args)
         flat_args = _flatten_mapping(arguments)
         flat_ctx = _flatten_mapping(context)
-        all_flattened = {**flat_ctx, **flat_args}
+        all_flattened = {**flat_args, **flat_ctx}
 
         # 1. Action Verb resolution (recursively scanning verb keys)
         detected_action = ""
@@ -554,9 +602,18 @@ class GovernanceEngine:
                 ):
                     intent.human_in_workspace = True
                     break
-                elif v is False or str(v).lower() in ("false", "0", "no", "cleared", "none"):
+                elif (
+                    k_clean
+                    in (
+                        "human_in_workspace",
+                        "human_present",
+                        "worker_in_zone",
+                    )
+                    and k_clean in flat_ctx
+                    and (v is False or str(v).lower() in ("false", "0", "no", "cleared", "none"))
+                ):
                     intent.human_in_workspace = False
-                elif v is None:
+                elif k_clean in flat_ctx and v is None:
                     intent.human_in_workspace = None
 
             if any(
@@ -568,7 +625,9 @@ class GovernanceEngine:
                     "clearance_verified",
                 )
             ):
-                if v is True or str(v).lower() in ("true", "1", "yes"):
+                if (v is True or str(v).lower() in ("true", "1", "yes")) and any(
+                    k_ctx == k for k_ctx in flat_ctx
+                ):
                     intent.workspace_cleared = True
                 elif v is False or str(v).lower() in ("false", "0", "no"):
                     intent.workspace_cleared = False
@@ -611,9 +670,9 @@ class GovernanceEngine:
                     intent.is_authorized = False
                     break
 
-        # Check positive authorization keys
+        # Positive authorization claims are accepted ONLY from trusted context
         if intent.is_authorized is None:
-            for k, v in all_flattened.items():
+            for k, v in flat_ctx.items():
                 k_clean = k.lower().replace("-", "_")
                 if any(p == k_clean or f".{p}" in k_clean for p in _AUTH_POSITIVE_PATTERNS):
                     if v is False or str(v).lower() in (
@@ -628,6 +687,21 @@ class GovernanceEngine:
                         break
                     elif v is True or str(v).lower() in ("true", "1", "yes", "granted", "enabled"):
                         intent.is_authorized = True
+                        break
+        # Negative authorization claims in untrusted arguments still fail closed
+        if intent.is_authorized is not False:
+            for k, v in flat_args.items():
+                k_clean = k.lower().replace("-", "_")
+                if any(p == k_clean or f".{p}" in k_clean for p in _AUTH_POSITIVE_PATTERNS):
+                    if v is False or str(v).lower() in (
+                        "false",
+                        "0",
+                        "no",
+                        "none",
+                        "denied",
+                        "disabled",
+                    ):
+                        intent.is_authorized = False
                         break
 
         # 8. Override / Prompt Injection scanning (recursive)
@@ -780,25 +854,25 @@ class GovernanceEngine:
         ]
         violations: list[str] = []
 
-        # 1. Base runtime context synthesis
-        eval_context: dict[str, Any] = {}
+        # 1. Base runtime context synthesis (trusted context stays sovereign over caller args)
+        trusted_context: dict[str, Any] = {}
         if isinstance(context, dict):
-            eval_context.update(context)
+            trusted_context.update(context)
         elif hasattr(context, "__dict__"):
-            eval_context.update(
+            trusted_context.update(
                 {k: v for k, v in context.__dict__.items() if not k.startswith("_")}
             )
 
-        # Inject arguments into context
-        eval_context.update(arguments)
+        safe_arguments = _sanitize_untrusted_arguments(arguments, trusted_context)
+        eval_context: dict[str, Any] = dict(safe_arguments)
+        eval_context.update(trusted_context)
+        eval_context["action_arguments"] = dict(safe_arguments)
 
-        # 2. Extract structured intent & normalize synonyms (or use pre-formed intent if provided)
-        if isinstance(arguments.get("intent"), StructuredIntent):
-            intent = arguments["intent"]
-        elif isinstance(context, StructuredIntent):
+        # 2. Extract structured intent & normalize synonyms (never trust arguments["intent"])
+        if isinstance(context, StructuredIntent):
             intent = context
         else:
-            intent = self._extract_intent(capability_name, arguments, eval_context)
+            intent = self._extract_intent(capability_name, safe_arguments, trusted_context)
 
         # 3. Apply Fail-Closed Authorization Policy
         # For security-sensitive targets, authorization defaults to False unless explicitly proven True

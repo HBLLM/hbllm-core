@@ -2,12 +2,25 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 logger = logging.getLogger(__name__)
+
+
+def _load_ed25519_key(raw: bytes) -> ed25519.Ed25519PrivateKey:
+    """Load an Ed25519 private key in PKCS8 PEM or legacy OpenSSH format; fail closed."""
+    key: object
+    try:
+        key = serialization.load_pem_private_key(raw, password=None)
+    except ValueError:
+        key = serialization.load_ssh_private_key(raw, password=None)
+    if not isinstance(key, ed25519.Ed25519PrivateKey):
+        raise ValueError("Key file does not contain an Ed25519 private key")
+    return key
 
 
 class NodeIdentity:
@@ -27,29 +40,40 @@ class NodeIdentity:
 
     @classmethod
     def load_or_create(cls, key_path: str | Path) -> NodeIdentity:
-        """Load identity from disk or create if missing."""
+        """Load identity from disk or atomically create a new PKCS8 identity if missing.
+
+        Supports both PKCS8 PEM and legacy OpenSSH key files on load, and fails
+        closed on corrupt or invalid existing files rather than rotating silently.
+        """
         p = Path(key_path)
         if p.exists():
-            try:
-                raw = p.read_bytes()
-                key = serialization.load_pem_private_key(raw, password=None)
-                if not isinstance(key, ed25519.Ed25519PrivateKey):
-                    raise ValueError("Key is not an Ed25519 private key")
-                return cls(key)
-            except Exception as e:
-                logger.error("Failed to load node identity: %s", e)
-                # Fallback to new key if corrupted
+            return cls(_load_ed25519_key(p.read_bytes()))
 
         identity = cls.generate()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(
-            identity._private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.OpenSSH,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
+        pem_bytes = identity._private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
         )
-        p.chmod(0o600)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        try:
+            fd = os.open(str(p), flags, 0o600)
+        except FileExistsError:
+            # Concurrent initializer created the key first — load and fail closed if invalid.
+            return cls(_load_ed25519_key(p.read_bytes()))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(pem_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(p, 0o600)
+        except BaseException:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         logger.info("Generated new node identity at %s", key_path)
         return identity
 

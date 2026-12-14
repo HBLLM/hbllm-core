@@ -78,50 +78,69 @@ class MsgpackSerializer(Serializer):
 
 # Protobuf support (optional)
 try:
-    from google.protobuf import (
-        json_format,  # type: ignore
-        struct_pb2,  # type: ignore
-    )
+    from google.protobuf import wrappers_pb2  # type: ignore
 
     _HAS_PROTOBUF = True
 except ImportError:
+    wrappers_pb2 = None  # type: ignore
     _HAS_PROTOBUF = False
+
+_DEFAULT_MAX_WIRE_BYTES = 16 * 1024 * 1024
 
 
 class ProtobufSerializer(Serializer):
     """
-    Protobuf-based serialization for cross-language compatibility (Phase 3+).
+    Protobuf-based serialization preserving exact JSON numeric & canonical byte fidelity.
 
-    Uses google.protobuf.Struct as a dynamic schema to serialize
-    pydantic Message models without requiring compiled .proto files.
-    Falls back to JSON if protobuf is not available.
+    Encodes canonical UTF-8 JSON bytes inside ``google.protobuf.BytesValue`` so large
+    int64 values (``> 2**53``), ``int`` vs ``float`` distinction, and canonical v2
+    signatures roundtrip losslessly without ``google.protobuf.Struct`` double rounding.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        allow_json_fallback: bool = False,
+        max_bytes: int = _DEFAULT_MAX_WIRE_BYTES,
+    ) -> None:
+        self._max_bytes = max(1, int(max_bytes))
         self._fallback = JsonSerializer()
-        if _HAS_PROTOBUF:
+        if _HAS_PROTOBUF and wrappers_pb2 is not None:
             self._has_protobuf = True
-        else:
-            logger.warning("protobuf not installed, falling back to JSON serialization")
+        elif allow_json_fallback:
+            logger.warning("protobuf not installed, falling back to explicit JSON serialization")
             self._has_protobuf = False
+        else:
+            raise RuntimeError(
+                "protobuf package is required for ProtobufSerializer "
+                "(pass allow_json_fallback=True for explicit JSON fallback)"
+            )
 
     def serialize(self, message: Message) -> bytes:
-        if not self._has_protobuf:
-            return self._fallback.serialize(message)
+        if not self._has_protobuf or wrappers_pb2 is None:
+            raw = self._fallback.serialize(message)
+            if len(raw) > self._max_bytes:
+                raise ValueError(f"Serialized message exceeds max_bytes={self._max_bytes}")
+            return raw
 
-        data = message.model_dump(mode="json")
-        struct = struct_pb2.Struct()
-        struct.update(data)
-        return struct.SerializeToString()
+        raw_json = message.model_dump_json().encode("utf-8")
+        if len(raw_json) > self._max_bytes:
+            raise ValueError(f"Serialized message exceeds max_bytes={self._max_bytes}")
+        envelope = wrappers_pb2.BytesValue(value=raw_json)
+        return bytes(envelope.SerializeToString())
 
     def deserialize(self, data: bytes) -> Message:
-        if not self._has_protobuf:
+        if len(data) > self._max_bytes:
+            raise ValueError(f"Serialized payload exceeds max_bytes={self._max_bytes}")
+        if not self._has_protobuf or wrappers_pb2 is None:
             return self._fallback.deserialize(data)
 
-        struct = struct_pb2.Struct()
-        struct.ParseFromString(data)
-        raw = json_format.MessageToDict(struct)
-        return Message.model_validate(raw)
+        envelope = wrappers_pb2.BytesValue()
+        envelope.ParseFromString(data)
+        raw_json = bytes(envelope.value)
+        if not raw_json or len(raw_json) > self._max_bytes:
+            raise ValueError("Invalid or oversized protobuf BytesValue message payload")
+        return Message.model_validate_json(raw_json)
 
 
 def get_serializer(format_name: str = "json") -> Serializer:

@@ -28,10 +28,15 @@ class TenantRegistry:
 
         self._init_db()
 
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
     def _init_db(self) -> None:
         """Create the tenants metadata table if not exists."""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS tenants (
@@ -57,15 +62,61 @@ class TenantRegistry:
         except sqlite3.Error as e:
             logger.error("Failed to initialize tenants database: %s", e)
 
+    @staticmethod
+    def _all_ancestors_conn(conn: sqlite3.Connection, start_id: str) -> set[str]:
+        ancestors: set[str] = set()
+        queue = [start_id]
+        visited: set[str] = set()
+        while queue:
+            curr = queue.pop(0)
+            if curr in visited:
+                continue
+            visited.add(curr)
+            parents: list[str] = []
+            row = conn.execute("SELECT parent_id FROM tenants WHERE id = ?", (curr,)).fetchone()
+            if row and row[0]:
+                parents.append(str(row[0]))
+            aux = conn.execute(
+                "SELECT parent_id FROM tenant_parents WHERE tenant_id = ?", (curr,)
+            ).fetchall()
+            parents.extend(str(r[0]) for r in aux if r and r[0])
+            for p in parents:
+                if p == start_id:
+                    ancestors.add(p)
+                    continue
+                if p not in ancestors:
+                    ancestors.add(p)
+                    queue.append(p)
+        return ancestors
+
     def register_tenant(
         self,
         tenant_id: str,
         parent_id: str | None = None,
         name: str | None = None,
     ) -> None:
-        """Register or update a tenant and its optional parent relationship."""
+        """Register or update a tenant and its optional parent relationship (enforces DAG)."""
+        if not tenant_id or not isinstance(tenant_id, str):
+            raise ValueError("tenant_id must be a non-empty string")
+        if parent_id is not None:
+            if not parent_id:
+                raise ValueError("parent_id cannot be empty; pass None for root tenant")
+            if parent_id == tenant_id:
+                raise ValueError(f"Tenant '{tenant_id}' cannot be its own parent")
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
+                if parent_id is not None:
+                    parent_row = conn.execute(
+                        "SELECT 1 FROM tenants WHERE id = ?", (parent_id,)
+                    ).fetchone()
+                    if parent_row is None:
+                        raise ValueError(
+                            f"Parent tenant '{parent_id}' does not exist for '{tenant_id}'"
+                        )
+                    if tenant_id in self._all_ancestors_conn(conn, parent_id):
+                        raise ValueError(
+                            f"Cycle rejected: '{tenant_id}' is already an ancestor of '{parent_id}'"
+                        )
                 conn.execute(
                     """
                     INSERT INTO tenants (id, parent_id, name)
@@ -79,11 +130,26 @@ class TenantRegistry:
                 conn.commit()
         except sqlite3.Error as e:
             logger.error("Failed to register tenant %s: %s", tenant_id, e)
+            raise RuntimeError(f"Failed to register tenant '{tenant_id}': {e}") from e
 
     def register_parent_relationship(self, tenant_id: str, parent_id: str) -> None:
-        """Register an auxiliary parent-child relationship (supporting DAGs)."""
+        """Register an auxiliary parent-child relationship (enforces existence and acyclicity)."""
+        if not tenant_id or not parent_id:
+            raise ValueError("Both tenant_id and parent_id must be non-empty")
+        if tenant_id == parent_id:
+            raise ValueError(f"Tenant '{tenant_id}' cannot reference itself as parent")
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
+                for tid in (tenant_id, parent_id):
+                    if (
+                        conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tid,)).fetchone()
+                        is None
+                    ):
+                        raise ValueError(f"Tenant '{tid}' must be registered before linking")
+                if tenant_id in self._all_ancestors_conn(conn, parent_id):
+                    raise ValueError(
+                        f"Cycle rejected: '{tenant_id}' is already an ancestor of '{parent_id}'"
+                    )
                 conn.execute(
                     "INSERT OR IGNORE INTO tenant_parents (tenant_id, parent_id) VALUES (?, ?)",
                     (tenant_id, parent_id),
@@ -91,11 +157,14 @@ class TenantRegistry:
                 conn.commit()
         except sqlite3.Error as e:
             logger.error("Failed to register parent relation %s -> %s: %s", tenant_id, parent_id, e)
+            raise RuntimeError(
+                f"Failed to register parent relation '{tenant_id}' -> '{parent_id}': {e}"
+            ) from e
 
     def get_parent_id(self, tenant_id: str) -> str | None:
         """Retrieve the parent ID for a given child tenant."""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.execute("SELECT parent_id FROM tenants WHERE id = ?", (tenant_id,))
                 row = cursor.fetchone()
                 return str(row[0]) if row and row[0] is not None else None
@@ -111,7 +180,7 @@ class TenantRegistry:
             parents.append(default_parent)
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.execute(
                     "SELECT parent_id FROM tenant_parents WHERE tenant_id = ?", (tenant_id,)
                 )
@@ -122,14 +191,22 @@ class TenantRegistry:
         return list(dict.fromkeys(parents))
 
     def get_children_ids(self, parent_id: str) -> list[str]:
-        """Retrieve all registered child tenant IDs for a parent tenant."""
+        """Retrieve all registered primary and auxiliary child tenant IDs for a parent tenant."""
+        children: list[str] = []
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.execute("SELECT id FROM tenants WHERE parent_id = ?", (parent_id,))
-                return [str(row[0]) for row in cursor.fetchall()]
+            with self._connect() as conn:
+                primary = conn.execute(
+                    "SELECT id FROM tenants WHERE parent_id = ?", (parent_id,)
+                ).fetchall()
+                children.extend(str(row[0]) for row in primary)
+                aux = conn.execute(
+                    "SELECT tenant_id FROM tenant_parents WHERE parent_id = ?", (parent_id,)
+                ).fetchall()
+                children.extend(str(row[0]) for row in aux)
         except sqlite3.Error as e:
             logger.error("Failed to look up children for parent tenant %s: %s", parent_id, e)
             return []
+        return list(dict.fromkeys(children))
 
 
 _registry: TenantRegistry | None = None

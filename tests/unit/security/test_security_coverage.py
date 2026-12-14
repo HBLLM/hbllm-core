@@ -585,20 +585,20 @@ class TestNodeIdentity:
         from hbllm.security.identity import NodeIdentity
 
         key_path = tmp_path / "node.key"
-        _id1 = NodeIdentity.load_or_create(key_path)
+        id1 = NodeIdentity.load_or_create(key_path)
         assert key_path.exists()
-        # Subsequent call produces valid identity (key saved in OpenSSH format,
-        # which load_pem_private_key may not reload — falls back to new key)
         id2 = NodeIdentity.load_or_create(key_path)
-        assert id2.public_key_bytes is not None
+        assert id2.public_key_bytes == id1.public_key_bytes
 
-    def test_load_or_create_corrupted_fallback(self, tmp_path):
+    def test_load_or_create_corrupted_fails_closed(self, tmp_path):
         from hbllm.security.identity import NodeIdentity
 
         key_path = tmp_path / "node.key"
-        key_path.write_bytes(b"corrupted-key-data-not-valid-pem")
-        identity = NodeIdentity.load_or_create(key_path)
-        assert identity.public_key_bytes is not None
+        corrupt_bytes = b"corrupted-key-data-not-valid-pem"
+        key_path.write_bytes(corrupt_bytes)
+        with pytest.raises(ValueError):
+            NodeIdentity.load_or_create(key_path)
+        assert key_path.read_bytes() == corrupt_bytes
 
     def test_sign_and_verify(self):
         from hbllm.security.identity import NodeIdentity
