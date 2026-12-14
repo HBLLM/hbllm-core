@@ -131,10 +131,9 @@ async def test_symbolic_cognition_adapter() -> None:
 
 @pytest.mark.asyncio
 async def test_tts_action_adapter() -> None:
-    adapter = TTSActionAdapter()
-    await adapter.initialize()
-
-    assert adapter.capability.supports_capability("speak")
+    unwired = TTSActionAdapter()
+    await unwired.initialize()
+    assert unwired.capability.supports_capability("speak")
 
     intent = ActionIntent(
         action_type="speak",
@@ -143,20 +142,37 @@ async def test_tts_action_adapter() -> None:
         safety_constraints=["max_chars=100"],
     )
 
+    unwired_res = await unwired.execute(intent)
+    assert unwired_res.success is False
+    assert unwired_res.execution_status == "unavailable"
+    assert unwired_res.side_effects_observed == []
+    assert len(unwired.speech_history) == 0
+
+    spoken: list[str] = []
+
+    def _synth(text: str, _intent: ActionIntent) -> str:
+        spoken.append(text)
+        return f"Spoke '{text}'"
+
+    adapter = TTSActionAdapter(synthesizer=_synth)
+    await adapter.initialize()
     result = await adapter.execute(intent)
     assert result.success is True
+    assert result.execution_status == "executed"
+    assert result.simulated is False
     assert "Task completed" in result.actual_effect
     assert len(adapter.speech_history) == 1
+    assert spoken == ["Task completed successfully."]
 
+    await unwired.shutdown()
     await adapter.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_system_action_adapter() -> None:
-    adapter = SystemActionAdapter()
-    await adapter.initialize()
-
-    assert adapter.capability.supports_capability("notify")
+    unwired = SystemActionAdapter()
+    await unwired.initialize()
+    assert unwired.capability.supports_capability("notify")
 
     intent = ActionIntent(
         action_type="notify",
@@ -165,8 +181,18 @@ async def test_system_action_adapter() -> None:
         authorization="user",
     )
 
+    unwired_res = await unwired.execute(intent)
+    assert unwired_res.success is False
+    assert unwired_res.execution_status == "unavailable"
+    assert unwired_res.side_effects_observed == []
+
+    adapter = SystemActionAdapter(
+        executor=lambda req: f"Executed {req.action_type} on {req.target}"
+    )
     result = await adapter.execute(intent)
     assert result.success is True
+    assert result.execution_status == "executed"
+    assert result.simulated is False
     assert "Executed notify" in result.actual_effect
 
     # Unauthorized dangerous action test
@@ -178,6 +204,8 @@ async def test_system_action_adapter() -> None:
     )
     unauth_res = await adapter.execute(unauth_intent)
     assert unauth_res.success is False
+    assert unauth_res.execution_status == "failed"
     assert "Unauthorized" in unauth_res.error
 
+    await unwired.shutdown()
     await adapter.shutdown()

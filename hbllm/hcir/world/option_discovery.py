@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 import math
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.receipt import ExecutionReceipt, ExecutionReceiptLookup
-from hbllm.hcir.skills.library_learner import LibraryLearner
+from hbllm.hcir.skills.library_learner import LibraryLearner, StreamRecordOutcome
 from hbllm.hcir.types import EpistemicModality, Provenance
 from hbllm.persistence.sqlite_profiles import open_connection
 
@@ -239,6 +241,26 @@ class _SQLiteOptionReceiptDedup:
                 conn.execute(
                     "ALTER TABLE option_receipt_dedup ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0"
                 )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS option_learning_outbox (
+                    receipt_key TEXT PRIMARY KEY,
+                    option_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT '',
+                    trial_id TEXT NOT NULL DEFAULT '',
+                    stream_json TEXT NOT NULL,
+                    capabilities_json TEXT NOT NULL DEFAULT '[]',
+                    domain TEXT NOT NULL DEFAULT 'option_discovery',
+                    owner_id TEXT NOT NULL DEFAULT '',
+                    fence_token INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'staged',
+                    disposition TEXT NOT NULL DEFAULT '',
+                    learner_trace_id TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                )
+                """
+            )
 
     def _connect(self) -> Any:
         return open_connection(self._db_path, profile="event_log", isolation_level=None)
@@ -335,6 +357,13 @@ class _SQLiteOptionReceiptDedup:
                         "AND owner_id = ? AND fence_token = ?",
                         (receipt_key, owner_id, int(fence_token)),
                     )
+                    if cur.rowcount == 1:
+                        conn.execute(
+                            "UPDATE option_learning_outbox "
+                            "SET status = 'committed', owner_id = ?, fence_token = ?, updated_at = ? "
+                            "WHERE receipt_key = ?",
+                            (owner_id, int(fence_token), time.time(), receipt_key),
+                        )
                 else:
                     cur = conn.execute(
                         "UPDATE option_receipt_dedup "
@@ -342,6 +371,13 @@ class _SQLiteOptionReceiptDedup:
                         "WHERE receipt_key = ? AND status = 'reserved' AND owner_id = ?",
                         (receipt_key, owner_id),
                     )
+                    if cur.rowcount == 1:
+                        conn.execute(
+                            "UPDATE option_learning_outbox "
+                            "SET status = 'committed', owner_id = ?, updated_at = ? "
+                            "WHERE receipt_key = ?",
+                            (owner_id, time.time(), receipt_key),
+                        )
                 conn.execute("COMMIT")
                 return bool(cur.rowcount == 1)
             except Exception:
@@ -418,6 +454,217 @@ class _SQLiteOptionReceiptDedup:
                 conn.execute("ROLLBACK")
                 raise
 
+    def is_active_owner(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        *,
+        fence_token: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Return True iff `owner_id` holds an active unexpired fenced reservation."""
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT status, owner_id, lease_expires_at, fence_token "
+                "FROM option_receipt_dedup WHERE receipt_key = ?",
+                (receipt_key,),
+            ).fetchone()
+        if row is None:
+            return False
+        if str(row[0]) != "reserved" or str(row[1]) != owner_id:
+            return False
+        if float(row[2] or 0.0) <= ts:
+            return False
+        if fence_token is not None and int(row[3] or 0) != int(fence_token):
+            return False
+        return True
+
+    def stage_outbox(
+        self,
+        receipt_key: str,
+        *,
+        option_id: str,
+        tenant_id: str,
+        trial_id: str,
+        stream_json: str,
+        capabilities_json: str,
+        domain: str,
+        owner_id: str,
+        fence_token: int,
+        now: float | None = None,
+    ) -> bool:
+        """Persist recoverable learning intent iff caller owns the active fenced lease."""
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status, owner_id, lease_expires_at, fence_token "
+                    "FROM option_receipt_dedup WHERE receipt_key = ?",
+                    (receipt_key,),
+                ).fetchone()
+                if (
+                    row is None
+                    or str(row[0]) != "reserved"
+                    or str(row[1]) != owner_id
+                    or float(row[2] or 0.0) <= ts
+                    or int(row[3] or 0) != int(fence_token)
+                ):
+                    conn.execute("ROLLBACK")
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO option_learning_outbox (
+                        receipt_key, option_id, tenant_id, trial_id, stream_json,
+                        capabilities_json, domain, owner_id, fence_token, status,
+                        disposition, learner_trace_id, reason, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', '', '', '', ?)
+                    ON CONFLICT(receipt_key) DO UPDATE SET
+                        option_id = excluded.option_id,
+                        tenant_id = excluded.tenant_id,
+                        trial_id = excluded.trial_id,
+                        stream_json = excluded.stream_json,
+                        capabilities_json = excluded.capabilities_json,
+                        domain = excluded.domain,
+                        owner_id = excluded.owner_id,
+                        fence_token = excluded.fence_token,
+                        status = CASE
+                            WHEN option_learning_outbox.status = 'committed' THEN 'committed'
+                            ELSE 'staged'
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        receipt_key,
+                        option_id,
+                        tenant_id,
+                        trial_id,
+                        stream_json,
+                        capabilities_json,
+                        domain,
+                        owner_id,
+                        int(fence_token),
+                        ts,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def record_learner_outcome(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        fence_token: int,
+        *,
+        disposition: str,
+        trace_id: str = "",
+        reason: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Record durable learner acknowledgement in outbox iff caller holds active fence."""
+        ts = time.time() if now is None else float(now)
+        next_status = (
+            "learner_accepted" if disposition in ("accepted", "already_accepted") else "rejected"
+        )
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE option_learning_outbox "
+                    "SET status = ?, disposition = ?, learner_trace_id = ?, reason = ?, updated_at = ? "
+                    "WHERE receipt_key = ? AND owner_id = ? AND fence_token = ? AND status != 'committed'",
+                    (
+                        next_status,
+                        disposition,
+                        trace_id,
+                        reason,
+                        ts,
+                        receipt_key,
+                        owner_id,
+                        int(fence_token),
+                    ),
+                )
+                conn.execute("COMMIT")
+                return bool(cur.rowcount == 1)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_rejected(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        *,
+        fence_token: int | None = None,
+        disposition: str = "rejected",
+        reason: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Record explicit learner rejection/unknown outcome and release caller reservation."""
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE option_learning_outbox "
+                    "SET status = 'rejected', disposition = ?, reason = ?, owner_id = ?, updated_at = ? "
+                    "WHERE receipt_key = ? AND status != 'committed'",
+                    (disposition, reason, owner_id, ts, receipt_key),
+                )
+                if fence_token is not None:
+                    cur = conn.execute(
+                        "DELETE FROM option_receipt_dedup "
+                        "WHERE receipt_key = ? AND status = 'reserved' "
+                        "AND owner_id = ? AND fence_token = ?",
+                        (receipt_key, owner_id, int(fence_token)),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM option_receipt_dedup "
+                        "WHERE receipt_key = ? AND status = 'reserved' AND owner_id = ?",
+                        (receipt_key, owner_id),
+                    )
+                conn.execute("COMMIT")
+                return bool(cur.rowcount == 1)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def pending_outbox_entries(self) -> list[dict[str, Any]]:
+        """List recoverable outbox intents not yet committed in dedup store."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT receipt_key, option_id, tenant_id, trial_id, stream_json, "
+                "capabilities_json, domain, owner_id, fence_token, status, disposition, "
+                "learner_trace_id, reason, updated_at "
+                "FROM option_learning_outbox "
+                "WHERE status IN ('staged', 'learner_accepted') "
+                "ORDER BY updated_at ASC, receipt_key ASC"
+            ).fetchall()
+        return [
+            {
+                "receipt_key": str(row[0]),
+                "option_id": str(row[1]),
+                "tenant_id": str(row[2]) or None,
+                "trial_id": str(row[3]) or None,
+                "stream_json": str(row[4]),
+                "capabilities_used": list(json.loads(str(row[5] or "[]"))),
+                "domain": str(row[6] or "option_discovery"),
+                "owner_id": str(row[7] or ""),
+                "fence_token": int(row[8] or 0),
+                "status": str(row[9] or ""),
+                "disposition": str(row[10] or ""),
+                "learner_trace_id": str(row[11] or ""),
+                "reason": str(row[12] or ""),
+                "updated_at": float(row[13] or 0.0),
+            }
+            for row in rows
+        ]
+
 
 class SymbolicOptionDiscovery:
     """Maintains recurring multi-step action motifs as executable `SkillNode`s."""
@@ -474,6 +721,86 @@ class SymbolicOptionDiscovery:
         self.discovered_options[oid] = opt
         return opt
 
+    def _invoke_learner_record_stream(
+        self,
+        learner: Any,
+        stream: InstructionStream,
+        *,
+        tenant_id: str | None,
+        capabilities_used: Sequence[str],
+        domain: str,
+        receipt_key: str,
+        trial_id: str,
+        fence_token: int | None,
+        fence_checker: Callable[[], bool] | None,
+    ) -> StreamRecordOutcome:
+        """Pass verified handoff metadata to `LibraryLearner` or compatible custom learners."""
+        kwargs: dict[str, Any] = {
+            "success": True,
+            "tenant_id": tenant_id,
+            "domain": domain,
+            "capabilities_used": capabilities_used,
+            "epistemic_modality": EpistemicModality.OBSERVED,
+            "receipt_key": receipt_key,
+            "trial_id": trial_id,
+            "fence_token": fence_token,
+            "fence_checker": fence_checker,
+        }
+        if isinstance(learner, LibraryLearner):
+            return learner.record_stream(stream, **kwargs)
+        try:
+            sig = inspect.signature(learner.record_stream)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not accepts_var_kw:
+                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        raw = learner.record_stream(stream, **kwargs)
+        if isinstance(raw, StreamRecordOutcome):
+            return raw
+        if isinstance(raw, Mapping) and ("disposition" in raw or "accepted" in raw):
+            disp = str(raw.get("disposition", "unknown"))
+            accepted = bool(raw.get("accepted", disp in ("accepted", "already_accepted")))
+            return StreamRecordOutcome(
+                disposition=disp
+                if disp in ("accepted", "already_accepted", "rejected", "unknown")
+                else "unknown",  # type: ignore[arg-type]
+                accepted=accepted,
+                reason=str(raw.get("reason", "")),
+                trace_id=raw.get("trace_id"),
+                receipt_key=raw.get("receipt_key", receipt_key),
+                trial_id=raw.get("trial_id", trial_id),
+                fence_token=raw.get("fence_token", fence_token),
+            )
+        if raw is True:
+            return StreamRecordOutcome(
+                disposition="accepted",
+                accepted=True,
+                reason="custom_accepted",
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
+        if raw is False:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="custom_rejected",
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
+        return StreamRecordOutcome(
+            disposition="unknown",
+            accepted=False,
+            reason="unacknowledged_return",
+            receipt_key=receipt_key,
+            trial_id=trial_id,
+            fence_token=fence_token,
+        )
+
     def emit_to_library_learner(
         self,
         option: DiscoveredOption,
@@ -485,7 +812,8 @@ class SymbolicOptionDiscovery:
         authoritative_receipts: Any | None = None,
         expected_scope: str | None = None,
         expected_outcome: Any | None = None,
-    ) -> None:
+        trial_id: str | None = None,
+    ) -> StreamRecordOutcome:
         """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
         lookup: Any | None = receipt_lookup
         if lookup is None:
@@ -503,7 +831,11 @@ class SymbolicOptionDiscovery:
             tenant_id=tenant_id,
         )
         if skill_node.bytecode_stream is None:
-            return
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="missing_bytecode_stream",
+            )
         stream = InstructionStream.model_validate(skill_node.bytecode_stream)
         is_verified = skill_node.lifecycle == NodeLifecycle.ACTIVE
         if not is_verified:
@@ -515,22 +847,37 @@ class SymbolicOptionDiscovery:
                 epistemic_modality=EpistemicModality.HYPOTHETICAL,
                 non_executable=True,
             )
-            return
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="unverified_option",
+            )
         assert verified_receipt is not None
         assert isinstance(lookup, ExecutionReceiptLookup)
         issued_rec = lookup.get_issued_record(verified_receipt.execution_id)
         bound_tenant = issued_rec[1] if issued_rec is not None else tenant_id
         if tenant_id is not None and bound_tenant is not None and tenant_id != bound_tenant:
-            return
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="tenant_mismatch",
+            )
         receipt_key = (
             f"{verified_receipt.execution_id}:{verified_receipt.compute_certificate_hash()}"
         )
+        resolved_trial = trial_id or verified_receipt.execution_id
         with self._lock:
             if (
                 receipt_key in self._recorded_receipt_keys
                 or receipt_key in self._in_flight_receipt_keys
             ):
-                return
+                return StreamRecordOutcome(
+                    disposition="already_accepted",
+                    accepted=False,
+                    reason="already_recorded_or_in_flight",
+                    receipt_key=receipt_key,
+                    trial_id=resolved_trial,
+                )
             self._in_flight_receipt_keys.add(receipt_key)
         owner_token = f"{self._instance_id}:{uuid.uuid4().hex}"
         fence_token: int | None = None
@@ -538,34 +885,88 @@ class SymbolicOptionDiscovery:
             if self._dedup_store is not None:
                 fence_token = self._dedup_store.reserve_fenced(receipt_key, owner_token)
                 if fence_token is None:
-                    return
-            try:
-                if isinstance(learner, LibraryLearner):
-                    learner.record_stream(
-                        stream,
-                        success=True,
-                        tenant_id=bound_tenant,
-                        domain="option_discovery",
-                        capabilities_used=verified_receipt.capabilities_used,
-                        epistemic_modality=EpistemicModality.OBSERVED,
+                    return StreamRecordOutcome(
+                        disposition="already_accepted",
+                        accepted=False,
+                        reason="dedup_committed_or_active_lease",
                         receipt_key=receipt_key,
+                        trial_id=resolved_trial,
                     )
-                else:
-                    learner.record_stream(
-                        stream,
-                        success=True,
-                        tenant_id=bound_tenant,
-                        domain="option_discovery",
-                        capabilities_used=verified_receipt.capabilities_used,
-                        epistemic_modality=EpistemicModality.OBSERVED,
+                staged = self._dedup_store.stage_outbox(
+                    receipt_key,
+                    option_id=option.option_id,
+                    tenant_id=str(bound_tenant or ""),
+                    trial_id=resolved_trial,
+                    stream_json=stream.model_dump_json(),
+                    capabilities_json=json.dumps(list(verified_receipt.capabilities_used)),
+                    domain="option_discovery",
+                    owner_id=owner_token,
+                    fence_token=fence_token,
+                )
+                if not staged:
+                    self._dedup_store.release_reservation(
+                        receipt_key, owner_token, fence_token=fence_token
                     )
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="lost_fence_before_staging",
+                        receipt_key=receipt_key,
+                        trial_id=resolved_trial,
+                        fence_token=fence_token,
+                    )
+
+            def _check_fence() -> bool:
+                if self._dedup_store is not None and fence_token is not None:
+                    return self._dedup_store.is_active_owner(
+                        receipt_key, owner_token, fence_token=fence_token
+                    )
+                with self._lock:
+                    return receipt_key in self._in_flight_receipt_keys
+
+            try:
+                outcome = self._invoke_learner_record_stream(
+                    learner,
+                    stream,
+                    tenant_id=bound_tenant,
+                    capabilities_used=verified_receipt.capabilities_used,
+                    domain="option_discovery",
+                    receipt_key=receipt_key,
+                    trial_id=resolved_trial,
+                    fence_token=fence_token,
+                    fence_checker=_check_fence,
+                )
             except BaseException:
                 if self._dedup_store is not None:
                     self._dedup_store.release_reservation(
                         receipt_key, owner_token, fence_token=fence_token
                     )
                 raise
-            if self._dedup_store is not None:
+
+            if not outcome.accepted or outcome.disposition not in ("accepted", "already_accepted"):
+                if self._dedup_store is not None:
+                    self._dedup_store.mark_rejected(
+                        receipt_key,
+                        owner_token,
+                        fence_token=fence_token,
+                        disposition=outcome.disposition,
+                        reason=outcome.reason or "learner_not_accepted",
+                    )
+                return outcome
+
+            if self._dedup_store is not None and fence_token is not None:
+                self._dedup_store.record_learner_outcome(
+                    receipt_key,
+                    owner_token,
+                    fence_token,
+                    disposition=outcome.disposition,
+                    trace_id=outcome.trace_id or "",
+                    reason=outcome.reason,
+                )
+                if not _check_fence():
+                    raise RuntimeError(
+                        f"Expired exclusive receipt reservation before commit for {receipt_key}"
+                    )
                 committed = self._dedup_store.commit(
                     receipt_key, owner_token, fence_token=fence_token
                 )
@@ -575,9 +976,85 @@ class SymbolicOptionDiscovery:
                     )
             with self._lock:
                 self._recorded_receipt_keys.add(receipt_key)
+            return outcome
         finally:
             with self._lock:
                 self._in_flight_receipt_keys.discard(receipt_key)
+
+    def recover_pending_outbox(
+        self,
+        learner: Any,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[StreamRecordOutcome]:
+        """Replay staged/learner-accepted outbox intents after crash recovery."""
+        if self._dedup_store is None:
+            return []
+        outcomes: list[StreamRecordOutcome] = []
+        for entry in self._dedup_store.pending_outbox_entries():
+            entry_tenant = entry["tenant_id"]
+            if tenant_id is not None and entry_tenant is not None and entry_tenant != tenant_id:
+                continue
+            receipt_key = str(entry["receipt_key"])
+            trial_id = str(entry["trial_id"] or "") or receipt_key.split(":", 1)[0]
+            owner_token = f"{self._instance_id}:recover:{uuid.uuid4().hex}"
+            fence_token = self._dedup_store.reserve_fenced(receipt_key, owner_token)
+            if fence_token is None:
+                continue
+            stream = InstructionStream.model_validate_json(str(entry["stream_json"]))
+            self._dedup_store.stage_outbox(
+                receipt_key,
+                option_id=str(entry["option_id"]),
+                tenant_id=str(entry_tenant or ""),
+                trial_id=trial_id,
+                stream_json=str(entry["stream_json"]),
+                capabilities_json=json.dumps(list(entry["capabilities_used"])),
+                domain=str(entry["domain"] or "option_discovery"),
+                owner_id=owner_token,
+                fence_token=fence_token,
+            )
+
+            def _check_fence(
+                rkey: str = receipt_key, ow: str = owner_token, ft: int = fence_token
+            ) -> bool:
+                assert self._dedup_store is not None
+                return self._dedup_store.is_active_owner(rkey, ow, fence_token=ft)
+
+            try:
+                outcome = self._invoke_learner_record_stream(
+                    learner,
+                    stream,
+                    tenant_id=entry_tenant,
+                    capabilities_used=tuple(entry["capabilities_used"]),
+                    domain=str(entry["domain"] or "option_discovery"),
+                    receipt_key=receipt_key,
+                    trial_id=trial_id,
+                    fence_token=fence_token,
+                    fence_checker=_check_fence,
+                )
+            except BaseException:
+                self._dedup_store.release_reservation(
+                    receipt_key, owner_token, fence_token=fence_token
+                )
+                raise
+
+            if not outcome.accepted or outcome.disposition not in ("accepted", "already_accepted"):
+                self._dedup_store.mark_rejected(
+                    receipt_key,
+                    owner_token,
+                    fence_token=fence_token,
+                    disposition=outcome.disposition,
+                    reason=outcome.reason or "recovery_rejected",
+                )
+                outcomes.append(outcome)
+                continue
+
+            committed = self._dedup_store.commit(receipt_key, owner_token, fence_token=fence_token)
+            if committed:
+                with self._lock:
+                    self._recorded_receipt_keys.add(receipt_key)
+            outcomes.append(outcome)
+        return outcomes
 
 
 OptionDiscoveryEngine = SymbolicOptionDiscovery

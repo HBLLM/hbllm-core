@@ -587,6 +587,88 @@ class TestTieredTransferSafetyLA01LA02:
         assert len(tiered.unresolved_transfers) == 1
         assert tiered.unresolved_transfers[0].reason == "intervening_write_on_destination"
 
+    def test_la02_durable_ledger_cas_source_durable_exc_and_restart_reconcile(self) -> None:
+        from hbllm.hcir.stores import EventType, InMemoryEventStore
+
+        store = InMemoryEventStore()
+        tiered = TieredWorkspace(persistent_store=store)
+        _seed_node(tiered.persistent, GoalNode(id="g_cas", description="Original persistent"))
+
+        # 1. Source state mutates right before source CAS check -> aborts and preserves dest before-image
+        _seed_node(tiered.brain, GoalNode(id="g_cas", description="Original brain"))
+        orig_dest_commit = tiered.brain.commit_operations
+        mutated_once = False
+
+        def mutate_source_after_dest(
+            ops: list[TransactionOperation], **kwargs: Any
+        ) -> HCIRTransaction:
+            nonlocal mutated_once
+            res = orig_dest_commit(ops, **kwargs)
+            if not mutated_once and any(
+                op.op == TransactionOp.UPSERT_NODE and op.node_id == "g_cas" for op in ops
+            ):
+                mutated_once = True
+                _seed_node(
+                    tiered.persistent, GoalNode(id="g_cas", description="Mutated concurrent source")
+                )
+            return res
+
+        tiered.brain.commit_operations = mutate_source_after_dest  # type: ignore[method-assign]
+        assert tiered.demote("g_cas", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) is False
+        assert getattr(tiered.brain.get_node("g_cas"), "description", None) == "Original brain"
+        assert (
+            getattr(tiered.persistent.get_node("g_cas"), "description", None)
+            == "Mutated concurrent source"
+        )
+
+        # 2. Exception raised AFTER durable source delete must NOT erase destination copy!
+        tiered2 = TieredWorkspace(persistent_store=InMemoryEventStore())
+        _seed_node(tiered2.persistent, GoalNode(id="g_dur_exc", description="Move safely"))
+        orig_src_commit = tiered2.persistent.commit_operations
+
+        def commit_then_raise(ops: list[TransactionOperation], **kwargs: Any) -> HCIRTransaction:
+            res = orig_src_commit(ops, **kwargs)
+            if any(op.op == TransactionOp.REMOVE_NODE for op in ops):
+                raise RuntimeError("post-commit transport error")
+            return res
+
+        tiered2.persistent.commit_operations = commit_then_raise  # type: ignore[method-assign]
+        assert tiered2.demote("g_dur_exc", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) is True
+        assert tiered2.persistent.get_node("g_dur_exc") is None
+        kept = tiered2.brain.get_node("g_dur_exc")
+        assert kept is not None and getattr(kept, "description", None) == "Move safely"
+
+        # 3. Unresolved transfer & interrupted 'dest_committed' intent survive restart via persistent store
+        tiered_crash = TieredWorkspace(persistent_store=store)
+        _seed_node(tiered_crash.persistent, GoalNode(id="g_rec", description="Interrupted demote"))
+        _seed_node(tiered_crash.brain, GoalNode(id="g_rec", description="Interrupted demote"))
+        tiered_crash.persistent.snapshot_manager.record_kernel_event(
+            EventType.TRANSACTION_COMMITTED,
+            {
+                "tier_transfer_ledger": True,
+                "transfer_id": "xfer_restart_1",
+                "phase": "dest_committed",
+                "node_id": "g_rec",
+                "from_tier": str(WorkspaceTier.PERSISTENT),
+                "to_tier": str(WorkspaceTier.BRAIN),
+                "src_digest": "",
+                "dest_tx_id": "tx_crash_dest",
+            },
+            author="test",
+        )
+        tiered_restarted = TieredWorkspace(persistent_store=store)
+        assert any(p.transfer_id == "xfer_restart_1" for p in tiered_restarted.pending_transfers)
+        # Re-hydrate persistent & brain nodes as in durable snapshot restore and reconcile
+        _seed_node(
+            tiered_restarted.persistent, GoalNode(id="g_rec", description="Interrupted demote")
+        )
+        _seed_node(tiered_restarted.brain, GoalNode(id="g_rec", description="Interrupted demote"))
+        assert tiered_restarted.reconcile_pending_transfers() >= 1
+        assert tiered_restarted.persistent.get_node("g_rec") is None
+        assert not any(
+            p.transfer_id == "xfer_restart_1" for p in tiered_restarted.pending_transfers
+        )
+
 
 class TestCrossTierQueryBoundariesLA03:
     """LA-03 regression tests for tiers=[], global limits, dedup precedence, and truncation."""

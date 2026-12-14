@@ -21,6 +21,7 @@ executes them is a deployment detail.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
@@ -67,6 +68,16 @@ class ActionIntent(BaseModel):
     max_duration_ms: int = 5000
 
 
+class ExecutionStatus(StrEnum):
+    """Typed execution disposition returned by ActionProvider implementations."""
+
+    EXECUTED = "executed"
+    SIMULATED = "simulated"
+    UNAVAILABLE = "unavailable"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
 class ExecutionResult(BaseModel):
     """Result from any action provider.
 
@@ -81,6 +92,9 @@ class ExecutionResult(BaseModel):
         error: Error description if failed.
         duration_ms: Wall-clock duration in milliseconds.
         provider_id: Which provider executed this action.
+        execution_status: Typed execution status (`executed`, `simulated`, `unavailable`, `failed`, `unknown`).
+        simulated: True only when synthetic simulation was explicitly permitted and run.
+        side_effects_observed: Non-empty only for verified/real side effects (empty for simulated/unavailable).
     """
 
     success: bool = False
@@ -89,6 +103,9 @@ class ExecutionResult(BaseModel):
     error: str = ""
     duration_ms: float = 0.0
     provider_id: str = ""
+    execution_status: ExecutionStatus = ExecutionStatus.FAILED
+    simulated: bool = False
+    side_effects_observed: list[str] = Field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -9,13 +9,18 @@ boundaries, and rewrites future bytecode streams into `Opcode.CALL` sites.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+import threading
+import time
 import uuid
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
@@ -23,6 +28,7 @@ from hbllm.hcir.nodes import HCIRNodeType
 from hbllm.hcir.receipt import ExecutionReceipt
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import EpistemicModality, Provenance, Scope
+from hbllm.persistence.sqlite_profiles import open_connection
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +201,22 @@ def _longest_common_subsequence(
     return list(seq_a[best_i : best_i + best_len]), list(seq_b[best_j : best_j + best_len])
 
 
+StreamRecordDisposition = Literal["accepted", "already_accepted", "rejected", "unknown"]
+
+
+@dataclass(frozen=True)
+class StreamRecordOutcome:
+    """Explicit acknowledgement returned by `LibraryLearner.record_stream`."""
+
+    disposition: StreamRecordDisposition
+    accepted: bool
+    reason: str = ""
+    trace_id: str | None = None
+    receipt_key: str | None = None
+    trial_id: str | None = None
+    fence_token: int | None = None
+
+
 @dataclass
 class WakeTraceRecord:
     """Recorded wake-phase bytecode execution trace for offline consolidation."""
@@ -211,6 +233,8 @@ class WakeTraceRecord:
     non_executable: bool = False
     human_reward: float | None = None
     receipt_key: str | None = None
+    trial_id: str | None = None
+    fence_token: int | None = None
 
 
 @dataclass
@@ -567,19 +591,106 @@ class LibraryLearner:
         tiered_workspace: Any | None = None,
         tenant_id: str | None = None,
         min_mdl_gain: float = 0.01,
+        ledger_db_path: str | Path | None = None,
     ) -> None:
         self._tiered_workspace = tiered_workspace
         self._tenant_id = tenant_id
         self.min_mdl_gain = min_mdl_gain
         self._episodic_cortex: Any | None = None
         self._ingested_trajectory_count: int = 0
+        self._lock = threading.RLock()
         self.wake_traces: list[WakeTraceRecord] = []
         self.promoted_skills: dict[str, SkillNode] = {}
         self.consolidation_runs: int = 0
         self._seen_receipt_ids: set[str] = set()
         self._seen_receipt_order: deque[str] = deque()
         self._max_seen_receipts: int = 4096
+        self._accepted_receipt_tenants: dict[tuple[str, str], str] = {}
+        self._receipt_bound_tenants: dict[str, str] = {}
         self._consolidated_trace_ids_by_skill: dict[str, set[str]] = {}
+        self._ledger_db_path: Path | None = (
+            Path(ledger_db_path) if ledger_db_path is not None else None
+        )
+        if self._ledger_db_path is not None:
+            self._init_inbox_ledger()
+            self.hydrate_inbox()
+
+    def _connect_inbox(self) -> Any:
+        assert self._ledger_db_path is not None
+        return open_connection(self._ledger_db_path, profile="event_log", isolation_level=None)
+
+    def _init_inbox_ledger(self) -> None:
+        if self._ledger_db_path is None:
+            return
+        self._ledger_db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect_inbox()) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS learner_wake_inbox (
+                    tenant_scope TEXT NOT NULL DEFAULT '',
+                    receipt_key TEXT NOT NULL,
+                    trace_id TEXT NOT NULL,
+                    trial_id TEXT NOT NULL DEFAULT '',
+                    fence_token INTEGER,
+                    domain TEXT NOT NULL DEFAULT '',
+                    episode_epoch INTEGER NOT NULL DEFAULT 0,
+                    capabilities_json TEXT NOT NULL DEFAULT '[]',
+                    epistemic_modality TEXT NOT NULL DEFAULT 'observed',
+                    human_reward REAL,
+                    stream_json TEXT NOT NULL,
+                    accepted_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_scope, receipt_key)
+                )
+                """
+            )
+
+    def hydrate_inbox(self) -> int:
+        """Reload durable wake traces from the SQLite inbox ledger after restart."""
+        if self._ledger_db_path is None:
+            return 0
+        loaded = 0
+        with self._lock:
+            with closing(self._connect_inbox()) as conn:
+                rows = conn.execute(
+                    "SELECT tenant_scope, receipt_key, trace_id, trial_id, fence_token, domain, "
+                    "episode_epoch, capabilities_json, epistemic_modality, human_reward, stream_json "
+                    "FROM learner_wake_inbox ORDER BY accepted_at ASC, trace_id ASC"
+                ).fetchall()
+            for row in rows:
+                tenant_scope = str(row[0] or "")
+                rkey = str(row[1])
+                tid_key = (tenant_scope, rkey)
+                if tid_key in self._accepted_receipt_tenants:
+                    continue
+                trace_id = str(row[2])
+                stream = InstructionStream.model_validate_json(str(row[10]))
+                caps = list(json.loads(str(row[7] or "[]")))
+                modality = EpistemicModality(str(row[8] or EpistemicModality.OBSERVED.value))
+                tenant_val = tenant_scope or None
+                fence_val = int(row[4]) if row[4] is not None else None
+                trial_val = str(row[3]) if row[3] else None
+                self._accepted_receipt_tenants[tid_key] = trace_id
+                self._receipt_bound_tenants.setdefault(rkey, tenant_scope)
+                self._seen_receipt_ids.add(rkey)
+                self.wake_traces.append(
+                    WakeTraceRecord(
+                        trace_id=trace_id,
+                        stream=stream,
+                        success=True,
+                        episode_epoch=int(row[6] or 0),
+                        tenant_id=tenant_val,
+                        capabilities_used=caps,
+                        domain=str(row[5] or ""),
+                        epistemic_modality=modality,
+                        non_executable=False,
+                        human_reward=float(row[9]) if row[9] is not None else None,
+                        receipt_key=rkey,
+                        trial_id=trial_val,
+                        fence_token=fence_val,
+                    )
+                )
+                loaded += 1
+        return loaded
 
     def attach_workspace(self, workspace: Any, tenant_id: str | None = None) -> None:
         self._tiered_workspace = workspace
@@ -602,10 +713,29 @@ class LibraryLearner:
         non_executable: bool = False,
         human_reward: float | None = None,
         receipt_key: str | None = None,
-    ) -> None:
+        trial_id: str | None = None,
+        fence_token: int | None = None,
+        fence_checker: Callable[[], bool] | None = None,
+    ) -> StreamRecordOutcome:
         """Buffer a wake-phase instruction stream for offline anti-unification."""
+        clean_receipt_key = receipt_key.strip() if isinstance(receipt_key, str) else None
+        if clean_receipt_key == "":
+            clean_receipt_key = None
+        clean_trial_id = (
+            trial_id.strip() if isinstance(trial_id, str) and trial_id.strip() else None
+        )
+        effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
+        tenant_scope = str(effective_tenant or "")
+
         if not success or len(stream.instructions) < 2:
-            return
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="unsuccessful_or_short_stream",
+                receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
+            )
         if non_executable or epistemic_modality in (
             EpistemicModality.FICTIONAL,
             EpistemicModality.EXTERNAL_DATA,
@@ -615,39 +745,183 @@ class LibraryLearner:
                 "LibraryLearner skipped non-executable/fictional trace (modality=%s)",
                 epistemic_modality,
             )
-            return
-        clean_receipt_key = receipt_key.strip() if isinstance(receipt_key, str) else None
-        if clean_receipt_key:
-            if clean_receipt_key in self._seen_receipt_ids or any(
-                wt.receipt_key == clean_receipt_key for wt in self.wake_traces
-            ):
-                return
-            if len(self._seen_receipt_order) >= self._max_seen_receipts:
-                evicted = self._seen_receipt_order.popleft()
-                self._seen_receipt_ids.discard(evicted)
-            self._seen_receipt_ids.add(clean_receipt_key)
-            self._seen_receipt_order.append(clean_receipt_key)
-        caps = list(capabilities_used) or [
-            str(ins.params["capability"])
-            for ins in stream.instructions
-            if ins.opcode == Opcode.EXECUTE and "capability" in ins.params
-        ]
-        trace_id = f"wt_{len(self.wake_traces)}_{uuid.uuid4().hex[:6]}"
-        self.wake_traces.append(
-            WakeTraceRecord(
-                trace_id=trace_id,
-                stream=stream.model_copy(deep=True),
-                success=True,
-                episode_epoch=episode_epoch,
-                tenant_id=tenant_id,
-                capabilities_used=caps,
-                domain=domain,
-                epistemic_modality=epistemic_modality,
-                non_executable=non_executable,
-                human_reward=human_reward,
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="non_executable_or_unverified_modality",
                 receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
             )
-        )
+        if fence_token is not None and (
+            isinstance(fence_token, bool) or not isinstance(fence_token, int) or fence_token <= 0
+        ):
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="invalid_fence_token",
+                receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
+            )
+
+        with self._lock:
+            if clean_receipt_key:
+                bound_owner_tenant = self._receipt_bound_tenants.get(clean_receipt_key)
+                if bound_owner_tenant is not None and bound_owner_tenant != tenant_scope:
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="tenant_mismatch_for_receipt",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+                existing_tid = self._accepted_receipt_tenants.get((tenant_scope, clean_receipt_key))
+                if existing_tid is not None:
+                    return StreamRecordOutcome(
+                        disposition="already_accepted",
+                        accepted=True,
+                        reason="duplicate_receipt_key",
+                        trace_id=existing_tid,
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+                for wt in self.wake_traces:
+                    if wt.receipt_key == clean_receipt_key and (wt.tenant_id or "") == tenant_scope:
+                        self._accepted_receipt_tenants[(tenant_scope, clean_receipt_key)] = (
+                            wt.trace_id
+                        )
+                        return StreamRecordOutcome(
+                            disposition="already_accepted",
+                            accepted=True,
+                            reason="duplicate_receipt_key",
+                            trace_id=wt.trace_id,
+                            receipt_key=clean_receipt_key,
+                            trial_id=clean_trial_id,
+                            fence_token=fence_token,
+                        )
+
+            if fence_checker is not None:
+                try:
+                    fence_valid = bool(fence_checker())
+                except Exception:
+                    fence_valid = False
+                if not fence_valid:
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="stale_or_invalid_fence",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+
+            caps = list(capabilities_used) or [
+                str(ins.params["capability"])
+                for ins in stream.instructions
+                if ins.opcode == Opcode.EXECUTE and "capability" in ins.params
+            ]
+            trace_id = f"wt_{len(self.wake_traces)}_{uuid.uuid4().hex[:6]}"
+            stream_copy = stream.model_copy(deep=True)
+
+            if self._ledger_db_path is not None and clean_receipt_key:
+                now_ts = time.time()
+                with closing(self._connect_inbox()) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT trace_id, tenant_scope FROM learner_wake_inbox "
+                            "WHERE receipt_key = ?",
+                            (clean_receipt_key,),
+                        ).fetchone()
+                        if row is not None:
+                            row_trace_id = str(row[0])
+                            row_tenant = str(row[1] or "")
+                            conn.execute("COMMIT")
+                            if row_tenant != tenant_scope:
+                                return StreamRecordOutcome(
+                                    disposition="rejected",
+                                    accepted=False,
+                                    reason="tenant_mismatch_for_receipt",
+                                    receipt_key=clean_receipt_key,
+                                    trial_id=clean_trial_id,
+                                    fence_token=fence_token,
+                                )
+                            self._accepted_receipt_tenants[(tenant_scope, clean_receipt_key)] = (
+                                row_trace_id
+                            )
+                            self._receipt_bound_tenants.setdefault(clean_receipt_key, tenant_scope)
+                            return StreamRecordOutcome(
+                                disposition="already_accepted",
+                                accepted=True,
+                                reason="duplicate_receipt_key",
+                                trace_id=row_trace_id,
+                                receipt_key=clean_receipt_key,
+                                trial_id=clean_trial_id,
+                                fence_token=fence_token,
+                            )
+                        conn.execute(
+                            "INSERT INTO learner_wake_inbox "
+                            "(tenant_scope, receipt_key, trace_id, trial_id, fence_token, domain, "
+                            "episode_epoch, capabilities_json, epistemic_modality, human_reward, "
+                            "stream_json, accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                tenant_scope,
+                                clean_receipt_key,
+                                trace_id,
+                                clean_trial_id or "",
+                                fence_token,
+                                domain,
+                                int(episode_epoch),
+                                json.dumps(caps),
+                                epistemic_modality.value,
+                                float(human_reward) if human_reward is not None else None,
+                                stream_copy.model_dump_json(),
+                                now_ts,
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+
+            if clean_receipt_key:
+                if len(self._seen_receipt_order) >= self._max_seen_receipts:
+                    evicted = self._seen_receipt_order.popleft()
+                    self._seen_receipt_ids.discard(evicted)
+                self._seen_receipt_ids.add(clean_receipt_key)
+                self._seen_receipt_order.append(clean_receipt_key)
+                self._accepted_receipt_tenants[(tenant_scope, clean_receipt_key)] = trace_id
+                self._receipt_bound_tenants.setdefault(clean_receipt_key, tenant_scope)
+
+            self.wake_traces.append(
+                WakeTraceRecord(
+                    trace_id=trace_id,
+                    stream=stream_copy,
+                    success=True,
+                    episode_epoch=episode_epoch,
+                    tenant_id=effective_tenant,
+                    capabilities_used=caps,
+                    domain=domain,
+                    epistemic_modality=epistemic_modality,
+                    non_executable=non_executable,
+                    human_reward=human_reward,
+                    receipt_key=clean_receipt_key,
+                    trial_id=clean_trial_id,
+                    fence_token=fence_token,
+                )
+            )
+            return StreamRecordOutcome(
+                disposition="accepted",
+                accepted=True,
+                reason="recorded",
+                trace_id=trace_id,
+                receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
+            )
 
     def apply_feedback_weight(self, trace_id: str, reward: float) -> bool:
         """Attach or update a human reward weight on a buffered wake trace."""
@@ -665,24 +939,29 @@ class LibraryLearner:
         episode_epoch: int = 0,
         tenant_id: str | None = None,
         human_reward: float | None = None,
-    ) -> None:
+    ) -> StreamRecordOutcome | None:
         """Buffer a successful ExecutionReceipt + its InstructionStream from wake phase."""
         if receipt.execution_id in self._seen_receipt_ids:
-            return
+            return StreamRecordOutcome(
+                disposition="already_accepted",
+                accepted=True,
+                reason="duplicate_execution_id",
+                receipt_key=f"{receipt.execution_id}:{receipt.compute_certificate_hash()}",
+                trial_id=receipt.execution_id,
+            )
         if receipt.success and source_stream is not None:
-            if len(self._seen_receipt_order) >= self._max_seen_receipts:
-                evicted = self._seen_receipt_order.popleft()
-                self._seen_receipt_ids.discard(evicted)
-            self._seen_receipt_ids.add(receipt.execution_id)
-            self._seen_receipt_order.append(receipt.execution_id)
-            self.record_stream(
+            rkey = f"{receipt.execution_id}:{receipt.compute_certificate_hash()}"
+            return self.record_stream(
                 source_stream,
                 success=True,
                 episode_epoch=episode_epoch,
                 tenant_id=tenant_id,
                 capabilities_used=receipt.capabilities_used,
                 human_reward=human_reward,
+                receipt_key=rkey,
+                trial_id=receipt.execution_id,
             )
+        return None
 
     @staticmethod
     def trajectory_to_stream(
@@ -1016,6 +1295,8 @@ WakeSleepLibraryLearner = LibraryLearner
 __all__ = [
     "AntiUnifiedCandidate",
     "LibraryLearner",
+    "StreamRecordDisposition",
+    "StreamRecordOutcome",
     "WakeSleepLibraryLearner",
     "WakeTraceRecord",
     "anti_unify_streams",

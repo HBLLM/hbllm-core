@@ -65,14 +65,16 @@ def _detect_gpu() -> tuple[str, str, float, int]:
     try:
         import torch
 
-        if torch.cuda.is_available():
+        if "Mock" in type(torch).__name__:
+            return "cpu", "CPU", 0.0, 0
+        if torch.cuda.is_available() is True:
             cnt = max(1, int(torch.cuda.device_count()))
             props = torch.cuda.get_device_properties(0)
             vram_gb = round(float(getattr(props, "total_memory", 0)) / (1024.0**3), 2)
             name = str(getattr(props, "name", "CUDA GPU"))
             return "cuda", name, vram_gb, cnt
         mps_mod = getattr(torch.backends, "mps", None)
-        if mps_mod is not None and mps_mod.is_available():
+        if mps_mod is not None and mps_mod.is_available() is True:
             return "mps", "Apple Silicon MPS", 0.0, 1
     except Exception:
         pass

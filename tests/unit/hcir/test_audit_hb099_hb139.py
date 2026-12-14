@@ -808,6 +808,34 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     )
     assert res_random_only.confidence == 0.0
 
+    # HB-119 P1: empty dict {}, unrelated string, expired/wrong-scope/mismatched/untrusted evidence fail closed (NEVER 0.75)
+    for bad_ev in (
+        {},
+        "unrelated",
+        {"foo": "bar"},
+        {"verified": True, "expires_at": 1.0},
+        {"verified": True, "timestamp": 1.0, "ttl_s": 5.0},
+        {"verified": True, "tenant_id": "tenant_other"},
+        {"verified": True, "scope": "scope_other"},
+        {"verified": True, "trusted": False},
+        {"verified": True, "intent": "unrelated_intent"},
+        {"verified": True, "proposition": "other_proposition"},
+    ):
+        bad_adapter = SymbolicCognitionAdapter(evidence_store={"bad_ev": bad_ev})
+        bad_res = await bad_adapter.reason(
+            CognitionRequest(
+                intent="verify",
+                cognitive_state_summary={
+                    "tenant_id": "tenant_a",
+                    "scope": "scope_a",
+                    "proposition": "robot_safe",
+                },
+                evidence_refs=["bad_ev"],
+            )
+        )
+        assert bad_res.confidence == 0.0
+        assert bad_res.evidence_produced == []
+
 
 @pytest.mark.asyncio
 async def test_hb120_hb121_hb122_perception_adapters_honest_ranking_provenance_and_egress(

@@ -563,3 +563,26 @@ def test_rust_parallel_proposition_batch_extraction() -> None:
         "is_a",
         "enzyme",
     ) in triples
+
+
+def test_gpu_batch_encoder_mocked_torch_fallback(monkeypatch: Any) -> None:
+    """When torch is mocked (CI without real torch), GPUBatchDenseEncoder falls back deterministically."""
+    import sys
+    from unittest.mock import MagicMock
+
+    from plugins.hbllm_hf_trainer import GPUBatchDenseEncoder, detect_hardware_profile
+
+    monkeypatch.setitem(sys.modules, "torch", MagicMock())
+    hw = detect_hardware_profile()
+    assert hw.gpu_backend == "cpu"
+
+    enc = GPUBatchDenseEncoder(dim=64)
+    vecs = enc.encode_spans_batch(
+        [
+            "Photosynthesis converts solar energy in chloroplasts.",
+            "Mitochondria synthesize ATP during cellular respiration.",
+        ]
+    )
+    assert len(vecs) == 2
+    assert len(vecs[0]) == 64
+    assert abs(sum(x * x for x in vecs[0]) - 1.0) < 1e-4

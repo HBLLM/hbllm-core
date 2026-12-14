@@ -157,21 +157,117 @@ class SymbolicCognitionAdapter:
             return isinstance(actual, str) and actual == expected
         return bool(actual == expected)
 
-    @staticmethod
-    def _is_refuting_evidence(val: Any) -> bool:
+    @classmethod
+    def _classify_evidence(
+        cls,
+        val: Any,
+        *,
+        request: CognitionRequest,
+        state: dict[str, Any],
+        now_ts: float,
+    ) -> str:
+        """Classify an evidence item as 'supports', 'refutes', or 'irrelevant'."""
         if val is False or val is None:
-            return True
+            return "refutes"
+        if isinstance(val, bool):
+            return "supports"
         if isinstance(val, str):
-            return val.strip().lower() in ("false", "refuted", "contradicted", "denied", "")
+            norm = val.strip().lower()
+            if norm in ("false", "refuted", "contradicted", "denied", ""):
+                return "refutes"
+            if norm in ("true", "verified", "supported", "confirmed", "ok", "valid", "approved"):
+                return "supports"
+            return "irrelevant"
         if isinstance(val, dict):
             if val.get("refutes") is True or val.get("supports") is False:
-                return True
-            if val.get("verified") is False or val.get("ok") is False:
-                return True
+                return "refutes"
+            if val.get("verified") is False or val.get("ok") is False or val.get("valid") is False:
+                return "refutes"
             verdict = str(val.get("verdict", val.get("status", ""))).strip().lower()
             if verdict in ("refuted", "contradicted", "false", "denied", "rejected"):
-                return True
-        return False
+                return "refutes"
+
+            # Expiration / freshness check
+            exp = val.get("expires_at", val.get("valid_until"))
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) < now_ts:
+                return "irrelevant"
+            if exp is not None and not isinstance(exp, (int, float)):
+                return "irrelevant"
+            ts_val = val.get("timestamp")
+            ttl_val = val.get("ttl_s")
+            if (
+                isinstance(ts_val, (int, float))
+                and not isinstance(ts_val, bool)
+                and isinstance(ttl_val, (int, float))
+                and not isinstance(ttl_val, bool)
+                and (float(ts_val) + float(ttl_val)) < now_ts
+            ):
+                return "irrelevant"
+
+            # Provenance / trust check
+            if val.get("trusted") is False or str(val.get("origin", "")).strip().lower() in (
+                "untrusted",
+                "unknown",
+                "synthetic_placeholder",
+            ):
+                return "irrelevant"
+
+            # Tenant & scope binding check
+            req_tenant = state.get("tenant_id")
+            ev_tenant = val.get("tenant_id")
+            if (
+                ev_tenant is not None
+                and req_tenant is not None
+                and str(ev_tenant) != str(req_tenant)
+            ):
+                return "irrelevant"
+            req_scope = state.get("scope")
+            ev_scope = val.get("scope")
+            if ev_scope is not None and req_scope is not None and str(ev_scope) != str(req_scope):
+                return "irrelevant"
+
+            # Relevance binding against intent / proposition / subject / constraints
+            req_intent = (request.intent or "").strip().lower()
+            ev_intent = val.get("intent")
+            if ev_intent is not None:
+                if not req_intent or str(ev_intent).strip().lower() != req_intent:
+                    return "irrelevant"
+
+            ev_prop = val.get("proposition", val.get("subject", val.get("target")))
+            if ev_prop is not None:
+                ev_prop_str = str(ev_prop).strip().lower()
+                if not ev_prop_str:
+                    return "irrelevant"
+                candidates: set[str] = set()
+                if req_intent:
+                    candidates.add(req_intent)
+                for g in request.goals:
+                    if isinstance(g, str) and g.strip():
+                        candidates.add(g.strip().lower())
+                if isinstance(state.get("proposition"), str):
+                    candidates.add(state["proposition"].strip().lower())
+                if isinstance(state.get("belief"), str):
+                    candidates.add(state["belief"].strip().lower())
+                for c in request.constraints:
+                    parsed = cls._parse_constraint(c)
+                    if parsed is not None:
+                        candidates.add(parsed[0].strip().lower())
+                if ev_prop_str not in candidates and not any(
+                    ev_prop_str in cand for cand in candidates
+                ):
+                    return "irrelevant"
+
+            # Explicit positive affirmation required — {} or {"foo": "bar"} cannot count as support
+            has_positive = (
+                val.get("supports") is True
+                or val.get("verified") is True
+                or val.get("ok") is True
+                or val.get("confirmed") is True
+                or val.get("valid") is True
+                or verdict in ("verified", "supported", "confirmed", "true", "valid", "approved")
+            )
+            return "supports" if has_positive else "irrelevant"
+        return "irrelevant"
 
     async def reason(self, request: CognitionRequest) -> ThoughtResult:
         """Evaluate typed constraints & evidence references without inflation or fabrication."""
@@ -219,28 +315,45 @@ class SymbolicCognitionAdapter:
 
         missing_refs: list[str] = []
         refuting_refs: list[str] = []
+        irrelevant_refs: list[str] = []
         auth_verified_refs: list[str] = []
         state_verified_refs: list[str] = []
+        now_ts = time.time()
 
         for ref in unique_refs:
             if ref in authoritative_evidence:
                 ev_val = authoritative_evidence[ref]
-                if self._is_refuting_evidence(ev_val):
+                verdict_cls = self._classify_evidence(
+                    ev_val, request=request, state=state, now_ts=now_ts
+                )
+                if verdict_cls == "refutes":
                     refuting_refs.append(ref)
-                else:
+                elif verdict_cls == "supports":
                     auth_verified_refs.append(ref)
+                else:
+                    irrelevant_refs.append(ref)
             elif ref in state_evidence:
                 ev_val = state_evidence[ref]
-                if self._is_refuting_evidence(ev_val):
+                verdict_cls = self._classify_evidence(
+                    ev_val, request=request, state=state, now_ts=now_ts
+                )
+                if verdict_cls == "refutes":
                     refuting_refs.append(ref)
-                else:
+                elif verdict_cls == "supports":
                     state_verified_refs.append(ref)
+                else:
+                    irrelevant_refs.append(ref)
             elif ref in state:
                 ev_val = state[ref]
-                if self._is_refuting_evidence(ev_val):
+                verdict_cls = self._classify_evidence(
+                    ev_val, request=request, state=state, now_ts=now_ts
+                )
+                if verdict_cls == "refutes":
                     refuting_refs.append(ref)
-                else:
+                elif verdict_cls == "supports":
                     state_verified_refs.append(ref)
+                else:
+                    irrelevant_refs.append(ref)
             else:
                 missing_refs.append(ref)
 
@@ -260,6 +373,18 @@ class SymbolicCognitionAdapter:
             trace.append(f"Refuting evidence observed: {refuting_refs}")
             return ThoughtResult(
                 conclusion=f"contradicted: refuting evidence {refuting_refs}",
+                confidence=0.0,
+                reasoning_trace=trace,
+                evidence_produced=[],
+                tokens_used=0,
+                latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                provider_id=self._provider_id,
+            )
+
+        if irrelevant_refs:
+            trace.append(f"Unverified, expired, or irrelevant evidence: {irrelevant_refs}")
+            return ThoughtResult(
+                conclusion=f"unknown: unverified or irrelevant evidence {irrelevant_refs}",
                 confidence=0.0,
                 reasoning_trace=trace,
                 evidence_produced=[],
@@ -371,18 +496,16 @@ class SymbolicCognitionAdapter:
                 provider_id=self._provider_id,
             )
 
-        # 3. Synthesize grounded conclusion ONLY when meaningful inference/evidence occurred
+        # 3. Synthesize grounded conclusion ONLY when positive verification occurred
+        norm_intent = (request.intent or "").strip().lower()
+        has_valid_intent = bool(norm_intent) and norm_intent not in ("unknown", "none", "n/a")
         has_evaluable_work = bool(
-            request.constraints
-            or auth_verified_refs
-            or state_verified_refs
-            or "belief" in state
-            or "spatial_location" in state
-        )
+            request.constraints or auth_verified_refs or state_verified_refs
+        ) and (has_valid_intent or bool(request.constraints))
         if not has_evaluable_work:
-            trace.append("No evaluable constraints, beliefs, or verified evidence")
+            trace.append("No positively verified evidence or evaluable constraints")
             return ThoughtResult(
-                conclusion="unknown: no evaluable constraints or evidence",
+                conclusion="unknown: no evaluable constraints or verified support",
                 confidence=0.0,
                 reasoning_trace=trace,
                 evidence_produced=[],

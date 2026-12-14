@@ -106,13 +106,22 @@ class CircuitBreaker:
         self._last_failure_time = 0.0
         self._last_failure_epoch = 0.0
         self._half_open_calls = 0
+        self._generation = 0
         self._half_open_generation = 0
         self._current_recovery_timeout = self.base_recovery_timeout
 
         # Metrics
         self.total_failures = 0
         self.total_successes = 0
+        self.stale_completions_ignored = 0
+        self.stale_failures_ignored = 0
+        self.stale_successes_ignored = 0
         self.last_state_change = time.time()
+
+    @property
+    def generation(self) -> int:
+        """Monotonic circuit epoch incremented on transitions, reset(), and load_dict()."""
+        return self._generation
 
     @property
     def state(self) -> CircuitState:
@@ -127,6 +136,8 @@ class CircuitBreaker:
         return self._state
 
     def _change_state(self, new_state: CircuitState) -> None:
+        if self._state != new_state:
+            self._generation += 1
         self._state = new_state
         self.last_state_change = time.time()
 
@@ -150,9 +161,13 @@ class CircuitBreaker:
             return random.random() < 0.5
         return False  # OPEN
 
-    def record_success(self) -> None:
-        """Record a successful request."""
+    def record_success(self, *, expected_generation: int | None = None) -> None:
+        """Record a successful request, ignoring stale completions from prior generations."""
         cur_state = self.state
+        if expected_generation is not None and expected_generation != self._generation:
+            self.stale_completions_ignored += 1
+            self.stale_successes_ignored += 1
+            return
         self.total_successes += 1
         if cur_state == CircuitState.HALF_OPEN:
             self._success_count += 1
@@ -174,9 +189,13 @@ class CircuitBreaker:
         elif cur_state == CircuitState.CLOSED:
             self._failure_count = 0
 
-    def record_failure(self) -> None:
-        """Record a failed request."""
+    def record_failure(self, *, expected_generation: int | None = None) -> None:
+        """Record a failed request, ignoring stale completions from prior generations."""
         prev_state = self.state
+        if expected_generation is not None and expected_generation != self._generation:
+            self.stale_completions_ignored += 1
+            self.stale_failures_ignored += 1
+            return
         self.total_failures += 1
         self._failure_count += 1
         if prev_state == CircuitState.OPEN:
@@ -222,10 +241,11 @@ class CircuitBreaker:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        """Execute a function through the circuit breaker with generation-fenced probe cleanup."""
+        """Execute a function through the circuit breaker with all-state generation fencing."""
         if not self.can_execute():
             raise CircuitOpenError(self.node_id, self.time_until_retry)
 
+        admit_gen = self._generation
         reserved_probe = False
         probe_gen = self._half_open_generation
         if self._state == CircuitState.HALF_OPEN:
@@ -240,15 +260,17 @@ class CircuitBreaker:
                 is_healthy = await self.health_check()
                 if not is_healthy:
                     if not reserved_probe or self._half_open_generation == probe_gen:
-                        self.record_failure()
+                        self.record_failure(expected_generation=admit_gen)
                     health_rejected = True
                     raise CircuitOpenError(self.node_id, self.time_until_retry)
 
             result = await func(*args, **kwargs)
             if not reserved_probe or self._half_open_generation == probe_gen:
-                self.record_success()
+                self.record_success(expected_generation=admit_gen)
             else:
                 self._release_probe_slot(reserved_probe, probe_gen)
+                self.stale_completions_ignored += 1
+                self.stale_successes_ignored += 1
             return result
         except CircuitOpenError:
             if not health_rejected:
@@ -258,15 +280,18 @@ class CircuitBreaker:
         except BaseException as exc:
             if isinstance(exc, Exception):
                 if not reserved_probe or self._half_open_generation == probe_gen:
-                    self.record_failure()
+                    self.record_failure(expected_generation=admit_gen)
                 else:
                     self._release_probe_slot(reserved_probe, probe_gen)
+                    self.stale_completions_ignored += 1
+                    self.stale_failures_ignored += 1
             else:
                 self._release_probe_slot(reserved_probe, probe_gen)
             raise
 
     def reset(self) -> None:
         """Manually reset the circuit to CLOSED state."""
+        self._generation += 1
         self._change_state(CircuitState.CLOSED)
         self._failure_count = 0
         self._success_count = 0
@@ -352,6 +377,7 @@ class CircuitBreaker:
         self._last_failure_epoch = last_failure_epoch
         self._last_failure_time = last_failure_time
         self._half_open_calls = 0
+        self._generation += 1
         self._half_open_generation += 1
         self.total_failures = total_failures
         self.total_successes = total_successes

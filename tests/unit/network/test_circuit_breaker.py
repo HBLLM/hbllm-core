@@ -382,3 +382,48 @@ async def test_hb124_half_open_restart_nested_open_and_generation_fencing(tmp_pa
     with pytest.raises(ValueError, match="Invalid"):
         cb_rem.load_dict({"state": "closed", "current_recovery_timeout": float("nan")})
     assert cb_rem._state == CircuitState.OPEN
+
+    # 5. HB-124 Qualification: ALL in-flight completions (including CLOSED and PARTIAL_OPEN) are generation-fenced across reset()/load_dict()/transitions
+    cb_all = CircuitBreaker("all_states", failure_threshold=2, recovery_timeout=0.02)
+    c_started = asyncio.Event()
+    c_release = asyncio.Event()
+
+    async def _slow_closed_fail() -> str:
+        c_started.set()
+        await c_release.wait()
+        raise RuntimeError("late closed failure")
+
+    stale_closed_task = asyncio.create_task(cb_all.call(_slow_closed_fail))
+    await c_started.wait()
+    cb_all.reset()  # Advances global generation while CLOSED call is in flight
+    c_release.set()
+    with pytest.raises(RuntimeError, match="late closed failure"):
+        await stale_closed_task
+    assert cb_all.state == CircuitState.CLOSED
+    assert cb_all._failure_count == 0
+    assert cb_all.total_failures == 0
+    assert cb_all.stale_failures_ignored == 1
+
+    # Also test slow PARTIAL_OPEN completion completing after load_dict() epoch change
+    cb_po = CircuitBreaker("po_fenced", failure_threshold=1, recovery_timeout=0.01)
+    cb_po._state = CircuitState.PARTIAL_OPEN
+    po_started = asyncio.Event()
+    po_release = asyncio.Event()
+
+    async def _slow_po_ok() -> str:
+        po_started.set()
+        await po_release.wait()
+        return "late_po_ok"
+
+    # Force deterministic admission even if random() < 0.5 by probing directly
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("random.random", lambda: 0.0)
+        stale_po_task = asyncio.create_task(cb_po.call(_slow_po_ok))
+        await po_started.wait()
+    cb_po.load_dict(
+        {"state": "closed", "failure_count": 0, "total_successes": 0, "total_failures": 0}
+    )
+    po_release.set()
+    assert await stale_po_task == "late_po_ok"
+    assert cb_po.total_successes == 0
+    assert cb_po.stale_successes_ignored == 1

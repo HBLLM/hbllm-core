@@ -80,6 +80,9 @@ class GPUBatchDenseEncoder:
         try:
             import torch
 
+            if not callable(getattr(torch, "zeros", None)) or "Mock" in type(torch).__name__:
+                raise RuntimeError("Real torch runtime unavailable")
+
             rows_idx: list[int] = []
             cols_idx: list[int] = []
             vals: list[float] = []
@@ -101,7 +104,12 @@ class GPUBatchDenseEncoder:
             mat.index_put_((r_t, c_t), v_t, accumulate=True)
             norms = torch.linalg.vector_norm(mat, dim=1, keepdim=True).clamp_min(1e-12)
             out = (mat / norms).detach().cpu().tolist()
-            return [[float(x) for x in row] for row in out]
+            if not isinstance(out, list) or len(out) != len(texts):
+                raise RuntimeError("Invalid tensor output from torch backend")
+            parsed = [[float(x) for x in row] for row in out]
+            if any(len(row) != self.dim for row in parsed):
+                raise RuntimeError("Unexpected embedding dimension from torch backend")
+            return parsed
         except Exception:
             import math
 

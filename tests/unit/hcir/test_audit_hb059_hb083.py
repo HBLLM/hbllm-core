@@ -3130,3 +3130,152 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
         ).lifecycle
         == NodeLifecycle.OBSERVED
     )
+
+
+@pytest.mark.asyncio
+async def test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence(
+    tmp_path: Path,
+) -> None:
+    """HB-071: explicit dispositions, custom-learner rejection protection, durable inbox/outbox recovery."""
+    import time
+
+    from hbllm.hcir.bytecode import InstructionStream
+    from hbllm.hcir.graph import GoalNode
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.skills.library_learner import LibraryLearner, StreamRecordOutcome
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
+    from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery, _SQLiteOptionReceiptDedup
+
+    ws = TieredWorkspace(tenant_id="tenant_hb071")
+    services = KernelServices.create_default(ws.working_state, tiered_workspace=ws)
+    ws.working_state.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=GoalNode(
+                    id="g_hb071_durable",
+                    description="goal",
+                    scope=Scope(tenant_id="tenant_hb071"),
+                ).model_dump(),
+            )
+        ],
+        author="test",
+    )
+    eng_helper = SymbolicOptionDiscovery()
+    opt = eng_helper.induce_option(
+        bottleneck="door_1",
+        subgoal_sequence=("flip_switch", "enter_door"),
+        option_id="opt_durable_handoff",
+    )
+    opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+    interp = HCIRInterpreter(
+        ws.working_state, services, syscall_allowlist=SyscallAllowlist(strict=True)
+    )
+    exec_res, rcpt = await interp.execute_with_receipt(opt_stream, scope_key="tenant_hb071:w1")
+    assert exec_res.success is True
+    expected_out = rcpt.outputs["return_value"]
+
+    # 1. Custom learner returning None or False must NOT commit dedup receipt
+    dedup_db = tmp_path / "hb071_outbox.db"
+
+    class _SilentNoneLearner:
+        def record_stream(self, stream: Any, **kwargs: Any) -> Any:
+            return None
+
+    eng_custom = SymbolicOptionDiscovery(
+        dedup_db_path=dedup_db, receipt_lookup=services.receipt_lookup
+    )
+    none_out = eng_custom.emit_to_library_learner(
+        opt,
+        _SilentNoneLearner(),
+        verified_receipt=rcpt,
+        expected_scope="tenant_hb071:w1",
+        expected_outcome=expected_out,
+    )
+    assert isinstance(none_out, StreamRecordOutcome)
+    assert none_out.disposition == "unknown"
+    assert none_out.accepted is False
+
+    # Because custom learner did not accept, retry with durable LibraryLearner succeeds and commits
+    learner_db = tmp_path / "hb071_learner.db"
+    eng_retry = SymbolicOptionDiscovery(
+        dedup_db_path=dedup_db, receipt_lookup=services.receipt_lookup
+    )
+    learner = LibraryLearner(ledger_db_path=learner_db)
+    acc_out = eng_retry.emit_to_library_learner(
+        opt,
+        learner,
+        verified_receipt=rcpt,
+        expected_scope="tenant_hb071:w1",
+        expected_outcome=expected_out,
+    )
+    assert acc_out.disposition == "accepted"
+    assert acc_out.accepted is True
+    assert acc_out.fence_token is not None
+    assert len(learner.wake_traces) == 1
+
+    # 2. Durable LibraryLearner inbox survives restart and rejects stale fences + cross-tenant reuse
+    restarted_learner = LibraryLearner(ledger_db_path=learner_db)
+    assert len(restarted_learner.wake_traces) == 1
+    dup_out = restarted_learner.record_stream(
+        learner.wake_traces[0].stream,
+        tenant_id="tenant_hb071",
+        receipt_key=acc_out.receipt_key,
+    )
+    assert dup_out.disposition == "already_accepted"
+    assert dup_out.accepted is True
+
+    stale_rejected = restarted_learner.record_stream(
+        learner.wake_traces[0].stream,
+        tenant_id="tenant_hb071",
+        receipt_key="fresh_rkey_stale_fence",
+        fence_token=99,
+        fence_checker=lambda: False,
+    )
+    assert stale_rejected.disposition == "rejected"
+    assert stale_rejected.accepted is False
+    assert len(restarted_learner.wake_traces) == 1
+
+    # 3. Crash between stage_outbox and commit recovers cleanly via recover_pending_outbox()
+    crash_db = tmp_path / "hb071_crash_outbox.db"
+    exec_res2, rcpt2 = await interp.execute_with_receipt(opt_stream, scope_key="tenant_hb071:w1")
+    assert exec_res2.success is True
+    expected_out2 = rcpt2.outputs["return_value"]
+    rkey2 = f"{rcpt2.execution_id}:{rcpt2.compute_certificate_hash()}"
+    store = _SQLiteOptionReceiptDedup(crash_db, default_lease_ttl_s=0.02)
+    tok = store.reserve_fenced(rkey2, "crashed-worker", lease_ttl_s=0.02)
+    assert tok is not None
+    node2 = opt.to_skill_node(
+        verified_receipt=rcpt2,
+        receipt_lookup=services.receipt_lookup,
+        expected_scope="tenant_hb071:w1",
+        expected_outcome=expected_out2,
+    )
+    assert node2.bytecode_stream is not None
+    stream2 = InstructionStream.model_validate(node2.bytecode_stream)
+    assert store.stage_outbox(
+        rkey2,
+        option_id=opt.option_id,
+        tenant_id="tenant_hb071",
+        trial_id=rcpt2.execution_id,
+        stream_json=stream2.model_dump_json(),
+        capabilities_json='["cognitive.query"]',
+        domain="option_discovery",
+        owner_id="crashed-worker",
+        fence_token=tok,
+    )
+    time.sleep(0.05)
+
+    recovered_eng = SymbolicOptionDiscovery(
+        dedup_db_path=crash_db, receipt_lookup=services.receipt_lookup
+    )
+    recovered_learner = LibraryLearner(ledger_db_path=tmp_path / "hb071_rec_learner.db")
+    recovered = recovered_eng.recover_pending_outbox(recovered_learner)
+    assert len(recovered) == 1
+    assert recovered[0].accepted is True
+    assert len(recovered_learner.wake_traces) == 1
+    assert recovered_eng._dedup_store is not None
+    assert recovered_eng._dedup_store.pending_outbox_entries() == []

@@ -80,9 +80,10 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
         )
     )
     assert r1.success is False
+    assert r1.execution_status == "failed"
     assert "Unauthorized" in (r1.error or "")
 
-    # Privileged action denied with admin if no executor backend is wired
+    # Privileged AND unprivileged real actions fail closed without executor backend
     r2 = asyncio.run(
         adapter.execute(
             ActionIntent(
@@ -93,7 +94,37 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
         )
     )
     assert r2.success is False
+    assert r2.execution_status == "unavailable"
+    assert r2.side_effects_observed == []
     assert "no OS/system executor attached" in (r2.error or "")
+
+    r_notify_unwired = asyncio.run(
+        adapter.execute(
+            ActionIntent(
+                action_type="notify",
+                target="dashboard",
+                parameters={"message": "ping"},
+                authorization="user",
+            )
+        )
+    )
+    assert r_notify_unwired.success is False
+    assert r_notify_unwired.execution_status == "unavailable"
+    assert r_notify_unwired.simulated is False
+    assert r_notify_unwired.side_effects_observed == []
+
+    # Explicit simulation mode never claims success=True or observed side effects
+    sim_adapter = SystemActionAdapter(allow_simulation=True)
+    r_notify_sim = asyncio.run(
+        sim_adapter.execute(
+            ActionIntent(action_type="notify", target="dashboard", authorization="user")
+        )
+    )
+    assert r_notify_sim.success is False
+    assert r_notify_sim.execution_status == "simulated"
+    assert r_notify_sim.simulated is True
+    assert r_notify_sim.side_effects_observed == []
+    assert not r_notify_sim.actual_effect.startswith("Executed")
 
     # Unknown action rejected
     r3 = asyncio.run(
@@ -102,6 +133,7 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
         )
     )
     assert r3.success is False
+    assert r3.execution_status == "failed"
 
     # With injected executor & admin auth, privileged action succeeds honestly
     calls: list[str] = []
@@ -117,7 +149,53 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
         )
     )
     assert r4.success is True
+    assert r4.execution_status == "executed"
+    assert r4.simulated is False
+    assert r4.side_effects_observed == ["deleted"]
     assert calls == ["/tmp/ok"]
+
+    # Backend returning False, None, failing dict, timeout, or authority rejection fails closed
+    assert (
+        asyncio.run(
+            SystemActionAdapter(executor=lambda _i: False).execute(
+                ActionIntent(action_type="notify", target="u", authorization="user")
+            )
+        ).execution_status
+        == "failed"
+    )
+    assert (
+        asyncio.run(
+            SystemActionAdapter(executor=lambda _i: None).execute(
+                ActionIntent(action_type="notify", target="u", authorization="user")
+            )
+        ).execution_status
+        == "unknown"
+    )
+    dict_fail = asyncio.run(
+        SystemActionAdapter(executor=lambda _i: {"ok": False, "error": "perm"}).execute(
+            ActionIntent(action_type="notify", target="u", authorization="user")
+        )
+    )
+    assert dict_fail.success is False and dict_fail.execution_status == "failed"
+
+    async def _slow_exec(_i: ActionIntent) -> str:
+        await asyncio.sleep(0.05)
+        return "late"
+
+    timed_out = asyncio.run(
+        SystemActionAdapter(executor=_slow_exec).execute(
+            ActionIntent(action_type="notify", target="u", authorization="user", max_duration_ms=5)
+        )
+    )
+    assert timed_out.success is False and "timed out" in timed_out.error.lower()
+
+    auth_denied = asyncio.run(
+        SystemActionAdapter(
+            executor=_exec,
+            authority_verifier=lambda _i: (False, "policy_freeze"),
+        ).execute(ActionIntent(action_type="notify", target="u", authorization="user"))
+    )
+    assert auth_denied.success is False and "policy_freeze" in auth_denied.error
 
 
 def test_hb084_tts_adapter_validates_constraints_and_backend() -> None:
@@ -147,8 +225,8 @@ def test_hb084_tts_adapter_validates_constraints_and_backend() -> None:
     )
     assert bad_zero.success is False
 
-    # Simulated default must not claim Hardware spoken when no synthesizer attached
-    sim = asyncio.run(
+    # Default unwired adapter fails closed (unavailable) and records zero speech_history
+    unwired_res = asyncio.run(
         tts.execute(
             ActionIntent(
                 action_type="speak",
@@ -158,18 +236,80 @@ def test_hb084_tts_adapter_validates_constraints_and_backend() -> None:
             )
         )
     )
-    assert sim.success is True
-    assert sim.actual_effect.startswith("Simulated speech")
-    assert len(tts.speech_history[-1]) == 3
+    assert unwired_res.success is False
+    assert unwired_res.execution_status == "unavailable"
+    assert unwired_res.side_effects_observed == []
+    assert tts.speech_history == []
 
-    # require_backend fails closed when synthesizer is missing
-    strict_tts = TTSActionAdapter(require_backend=True)
+    # Explicit simulation mode never claims success=True or observed hardware side effects
+    sim_tts = TTSActionAdapter(allow_simulation=True)
+    sim = asyncio.run(
+        sim_tts.execute(
+            ActionIntent(
+                action_type="speak",
+                target="speaker",
+                parameters={"text": "abcdefgh"},
+                safety_constraints=["max_chars=3"],
+            )
+        )
+    )
+    assert sim.success is False
+    assert sim.execution_status == "simulated"
+    assert sim.simulated is True
+    assert sim.side_effects_observed == []
+    assert sim.actual_effect.startswith("Simulated speech")
+
+    # Wired synthesizer backend executes honestly and rejects False / None / failing outputs
+    spoken: list[str] = []
+
+    def _synth(txt: str, _i: ActionIntent) -> str:
+        spoken.append(txt)
+        return f"Audio: {txt}"
+
+    wired_tts = TTSActionAdapter(synthesizer=_synth)
+    real_res = asyncio.run(
+        wired_tts.execute(
+            ActionIntent(
+                action_type="speak",
+                target="speaker",
+                parameters={"text": "abcdefgh"},
+                safety_constraints=["max_chars=3"],
+            )
+        )
+    )
+    assert real_res.success is True
+    assert real_res.execution_status == "executed"
+    assert real_res.simulated is False
+    assert real_res.side_effects_observed == ["Audio: abc"]
+    assert spoken == ["abc"]
+    assert wired_tts.speech_history == ["abc"]
+
+    assert (
+        asyncio.run(
+            TTSActionAdapter(synthesizer=lambda _t, _i: False).execute(
+                ActionIntent(action_type="speak", target="speaker", parameters={"text": "hi"})
+            )
+        ).execution_status
+        == "failed"
+    )
+    assert (
+        asyncio.run(
+            TTSActionAdapter(synthesizer=lambda _t, _i: None).execute(
+                ActionIntent(action_type="speak", target="speaker", parameters={"text": "hi"})
+            )
+        ).execution_status
+        == "unknown"
+    )
+
+    # require_backend fails closed when synthesizer is missing even if allow_simulation=True
+    strict_tts = TTSActionAdapter(require_backend=True, allow_simulation=True)
     strict_res = asyncio.run(
         strict_tts.execute(
             ActionIntent(action_type="speak", target="speaker", parameters={"text": "hi"})
         )
     )
     assert strict_res.success is False
+    assert strict_res.execution_status == "unavailable"
 
 
 # ── HB-085 & HB-086: ProviderRegistry + CognitiveBudgetEngine ────────────────
