@@ -442,42 +442,52 @@ def test_skill_compiler_sanitization_and_unified_learner_bridges() -> None:
         )
     assert chunker.emit_traces_to_library_learner(learner, tenant_id="t_bridge") == 2
 
-    from hbllm.hcir.receipt import ExecutionReceipt
+    import asyncio
+
+    from hbllm.hcir.graph import GoalNode
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
     opt_eng = SymbolicOptionDiscovery()
     opt = opt_eng.induce_option(bottleneck="panel_1", subgoal_sequence=("check", "reset"))
     opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
-    rcpt_1 = ExecutionReceipt(
-        execution_id="rcpt_opt_1",
+
+    exec_ws = TieredWorkspace(tenant_id="t_bridge")
+    exec_services = KernelServices.create_default(exec_ws.working_state, tiered_workspace=exec_ws)
+    exec_ws.working_state.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=GoalNode(id="g_opt", description="reach panel").model_dump(),
+            )
+        ],
         author="test",
-        success=True,
-        instruction_stream_full_hash=opt_stream.compute_full_hash(),
-        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
-        capabilities_used=["motor.interact"],
-        outputs={"branch_mode": "live"},
     )
-    rcpt_1.seal()
-    rcpt_2 = ExecutionReceipt(
-        execution_id="rcpt_opt_2",
-        author="test",
-        success=True,
-        instruction_stream_full_hash=opt_stream.compute_full_hash(),
-        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
-        capabilities_used=["motor.interact"],
-        outputs={"branch_mode": "live"},
+    interp = HCIRInterpreter(
+        exec_ws.working_state, exec_services, syscall_allowlist=SyscallAllowlist(strict=True)
     )
-    rcpt_2.seal()
+
+    async def _run_twice() -> tuple[ExecutionReceipt, ExecutionReceipt]:
+        res1, r1 = await interp.execute_with_receipt(opt_stream)
+        res2, r2 = await interp.execute_with_receipt(opt_stream)
+        assert res1.success and res2.success
+        return r1, r2
+
+    rcpt_1, rcpt_2 = asyncio.run(_run_twice())
     opt_eng.emit_to_library_learner(
         opt,
         learner,
         tenant_id="t_bridge",
         verified_receipt=rcpt_1,
+        authoritative_receipts=interp.issued_receipt_digests,
     )
     opt_eng.emit_to_library_learner(
         opt,
         learner,
         tenant_id="t_bridge",
         verified_receipt=rcpt_2,
+        authoritative_receipts=interp.issued_receipt_digests,
     )
 
     res = learner.sleep_consolidation(ws, tenant_id="t_bridge")

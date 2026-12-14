@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ class ObservedPredictionEvidence:
     observed_outcome: str
     trial_id: str = ""
     scope_key: str = ""
+    confidence: float | None = None
 
 
 class PredictionState(StrEnum):
@@ -152,12 +154,14 @@ class PredictionPromotion:
         *,
         observation_registry: Mapping[str, ObservedPredictionEvidence] | None = None,
         require_authoritative_observations: bool = True,
+        require_scope: bool = True,
     ) -> None:
         self.verification_gate = verification_gate or VerificationGate()
         self.observation_registry: dict[str, ObservedPredictionEvidence] = dict(
             observation_registry or {}
         )
         self.require_authoritative_observations = require_authoritative_observations
+        self.require_scope = require_scope
 
     def register_observation(self, evidence: ObservedPredictionEvidence) -> None:
         """Register an authoritative observation record for promotion verification."""
@@ -196,10 +200,16 @@ class PredictionPromotion:
         if predicted_outcome != observed_outcome:
             return None
 
+        if self.require_scope and scope is None:
+            return None
+
         expected_scope = scope.to_key() if scope is not None else None
         obs_by_id: dict[str, ObservedPredictionEvidence] = dict(self.observation_registry)
         if observations is not None:
             for item in observations:
+                existing = self.observation_registry.get(item.observation_id)
+                if existing is not None and existing != item:
+                    return None
                 obs_by_id[item.observation_id] = item
             if not evidence_ids:
                 evidence_ids = [item.observation_id for item in observations]
@@ -210,6 +220,7 @@ class PredictionPromotion:
         if not unique_evidence:
             return None
 
+        obs_confidences: list[float] = []
         if self.require_authoritative_observations or observations is not None:
             independent_trials: set[str] = set()
             for eid in unique_evidence:
@@ -222,6 +233,15 @@ class PredictionPromotion:
                     return None
                 if expected_scope is not None and obs_rec.scope_key != expected_scope:
                     return None
+                if obs_rec.confidence is not None:
+                    if (
+                        isinstance(obs_rec.confidence, bool)
+                        or not isinstance(obs_rec.confidence, (int, float))
+                        or not math.isfinite(float(obs_rec.confidence))
+                        or not (0.0 <= float(obs_rec.confidence) <= 1.0)
+                    ):
+                        return None
+                    obs_confidences.append(float(obs_rec.confidence))
                 trial_key = obs_rec.trial_id.strip() if obs_rec.trial_id else obs_rec.observation_id
                 independent_trials.add(trial_key)
             max_confirmations = len(independent_trials)
@@ -230,6 +250,16 @@ class PredictionPromotion:
 
         if max_confirmations <= 0:
             return None
+
+        if obs_confidences:
+            mean_obs_conf = sum(obs_confidences) / len(obs_confidences)
+            if (
+                isinstance(confidence, bool)
+                or not isinstance(confidence, (int, float))
+                or not math.isfinite(float(confidence))
+                or float(confidence) > mean_obs_conf + 1e-9
+            ):
+                return None
 
         eff_confirmations = max_confirmations if confirmations is None else confirmations
         if (
@@ -248,11 +278,22 @@ class PredictionPromotion:
         if not ver.is_approved:
             return None
 
+        lifecycle_op: TransactionOperation | None = None
         if lifecycle is not None:
             if lifecycle.prediction_id != prediction_id:
                 return None
             if lifecycle.state not in (PredictionState.OBSERVED, PredictionState.VERIFIED):
                 return None
+            if lifecycle.state == PredictionState.OBSERVED:
+                staged_evs = list(dict.fromkeys([*lifecycle.evidence_ids, unique_evidence[0]]))
+                lifecycle_op = TransactionOperation(
+                    op=TransactionOp.MODIFY_NODE,
+                    node_id=f"pred_{lifecycle.prediction_id}",
+                    changes={
+                        "lifecycle_state": PredictionState.VERIFIED.value,
+                        "evidence_ids": staged_evs,
+                    },
+                )
 
         receipt = PromotedSkillReceipt(
             promotion_id=f"prom_{prediction_id}",
@@ -265,8 +306,10 @@ class PredictionPromotion:
             verification_status=str(ver.status),
         )
         if commit_fn is not None:
-            tx_ops = receipt.to_transaction_operations()
-            if not commit_fn(tx_ops):
+            atomic_ops = receipt.to_transaction_operations()
+            if lifecycle_op is not None:
+                atomic_ops.append(lifecycle_op)
+            if not commit_fn(atomic_ops):
                 return None
 
         if lifecycle is not None and lifecycle.state == PredictionState.OBSERVED:

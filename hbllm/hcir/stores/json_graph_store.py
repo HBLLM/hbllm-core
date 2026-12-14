@@ -32,9 +32,16 @@ def _compute_snapshot_digest(nodes: list[Any], edges: list[Any]) -> str:
 class JsonFileGraphStore(IGraphStore):
     """File-backed JSON store for CognitiveGraph with atomic write semantics."""
 
-    def __init__(self, file_path: str | Path, auto_save: bool = True) -> None:
+    def __init__(
+        self,
+        file_path: str | Path,
+        auto_save: bool = True,
+        *,
+        allow_legacy_unversioned: bool = False,
+    ) -> None:
         self.file_path = Path(file_path).resolve()
         self.auto_save = auto_save
+        self.allow_legacy_unversioned = allow_legacy_unversioned
         self._cached_graph: CognitiveGraph | None = None
         # Ensure parent directory exists
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,13 +126,34 @@ class JsonFileGraphStore(IGraphStore):
             raise ValueError(
                 f"Corrupted CognitiveGraph schema in {self.file_path}: 'nodes' and 'edges' lists required"
             )
-        recorded_digest = data.get("content_sha256")
-        if recorded_digest is not None:
+        if "schema_version" in data:
+            ver = data.get("schema_version")
+            if isinstance(ver, bool) or ver != 1:
+                raise ValueError(
+                    f"Unsupported CognitiveGraph schema_version {ver!r} in {self.file_path}"
+                )
+            recorded_digest = data.get("content_sha256")
+            if not isinstance(recorded_digest, str) or not recorded_digest:
+                raise ValueError(
+                    f"Versioned CognitiveGraph snapshot missing required content_sha256 in {self.file_path}"
+                )
             expected_digest = _compute_snapshot_digest(nodes, edges)
-            if not isinstance(recorded_digest, str) or recorded_digest != expected_digest:
+            if recorded_digest != expected_digest:
                 raise ValueError(
                     f"Corrupted CognitiveGraph snapshot digest mismatch in {self.file_path}"
                 )
+        else:
+            if not self.allow_legacy_unversioned:
+                raise ValueError(
+                    f"Unversioned CognitiveGraph snapshot in {self.file_path} rejected (schema_version required)"
+                )
+            recorded_digest = data.get("content_sha256")
+            if recorded_digest is not None:
+                expected_digest = _compute_snapshot_digest(nodes, edges)
+                if not isinstance(recorded_digest, str) or recorded_digest != expected_digest:
+                    raise ValueError(
+                        f"Corrupted CognitiveGraph snapshot digest mismatch in {self.file_path}"
+                    )
 
         graph = CognitiveGraph.from_dict(data)
         for edge in graph.all_edges():

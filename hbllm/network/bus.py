@@ -90,10 +90,8 @@ def resolve_pending_request(
             message.source_node_id,
         )
         return False
-    if (
-        pending.requester_node_id
-        and message.target_node_id
-        and message.target_node_id != pending.requester_node_id
+    if pending.requester_node_id and (
+        not message.target_node_id or message.target_node_id != pending.requester_node_id
     ):
         logger.warning(
             "Rejected target-mismatched correlated response %s (expected target=%r, got=%r)",
@@ -296,14 +294,13 @@ class InProcessBus:
         except Exception:
             logger.warning("Error during bus drain")
 
-    async def _publish_admitted(self, topic: str, message: Message) -> Message | None:
-        """Publish a message if running and admitted by interceptors; return admitted Message or None."""
+    async def _prepare_outbound(self, topic: str, message: Message) -> Message | None:
+        """Run running-state, backpressure, and outbound interceptor checks before enqueue."""
         if not self._running:
             self.metrics.record_drop(topic)
             logger.warning("Bus is not running, message dropped: %s", message.id)
             return None
 
-        # Backpressure monitoring
         queue_fullness = self._queue.qsize() / self._queue_size
         if queue_fullness >= self._backpressure_warning_threshold:
             logger.warning(
@@ -313,12 +310,10 @@ class InProcessBus:
                 self._queue_size,
             )
 
-        # ── Proactive Interceptor Chain ──
         for interceptor in self._interceptors:
             try:
                 new_msg = await interceptor(message)
                 if new_msg is None:
-                    # Message blocked by interceptor
                     self.metrics.record_drop(topic)
                     await self._route_to_dlq(message, "interceptor_blocked")
                     return None
@@ -331,14 +326,21 @@ class InProcessBus:
                 await self._route_to_dlq(message, f"interceptor_error: {e}")
                 return None
 
-        self.metrics.record_publish(topic)
+        return message
 
-        # Priority queue: lower number = higher priority. Negate message priority value.
-        # Use a monotonic counter as tiebreaker to preserve FIFO order within same priority.
+    async def _enqueue_admitted(self, topic: str, message: Message) -> Message:
+        self.metrics.record_publish(topic)
         self._msg_counter += 1
         priority_key = -message.priority.value  # CRITICAL=3 → -3 (highest)
         await self._queue.put((priority_key, float(self._msg_counter), topic, message))
         return message
+
+    async def _publish_admitted(self, topic: str, message: Message) -> Message | None:
+        """Publish a message if running and admitted by interceptors; return admitted Message or None."""
+        prepared = await self._prepare_outbound(topic, message)
+        if prepared is None:
+            return None
+        return await self._enqueue_admitted(topic, prepared)
 
     async def publish(self, topic: str, message: Message) -> None:
         """Publish a message to all subscribers of a topic, respecting priority."""
@@ -370,24 +372,30 @@ class InProcessBus:
         if message.id in self._pending_requests:
             raise ValueError(f"Duplicate live pending request ID: {message.id}")
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        pending = PendingRequest(
-            future=future,
-            tenant_id=message.tenant_id or None,
-            expected_responder=message.target_node_id or None,
-            request_topic=topic,
-            requester_node_id=message.source_node_id or None,
-        )
-        self._pending_requests[message.id] = pending
 
         try:
             if type(self).publish is InProcessBus.publish:
-                admitted = await self._publish_admitted(topic, message)
+                admitted = await self._prepare_outbound(topic, message)
                 if admitted is None:
                     raise RuntimeError(f"Request {message.id} to topic '{topic}' was not admitted")
-                pending.tenant_id = admitted.tenant_id or pending.tenant_id
-                pending.expected_responder = admitted.target_node_id or pending.expected_responder
-                pending.requester_node_id = admitted.source_node_id or pending.requester_node_id
+                if message.id in self._pending_requests:
+                    raise ValueError(f"Duplicate live pending request ID: {message.id}")
+                self._pending_requests[message.id] = PendingRequest(
+                    future=future,
+                    tenant_id=admitted.tenant_id or None,
+                    expected_responder=admitted.target_node_id or None,
+                    request_topic=topic,
+                    requester_node_id=admitted.source_node_id or None,
+                )
+                await self._enqueue_admitted(topic, admitted)
             else:
+                self._pending_requests[message.id] = PendingRequest(
+                    future=future,
+                    tenant_id=message.tenant_id or None,
+                    expected_responder=message.target_node_id or None,
+                    request_topic=topic,
+                    requester_node_id=message.source_node_id or None,
+                )
                 await self.publish(topic, message)
             return await asyncio.wait_for(future, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):

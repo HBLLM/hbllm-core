@@ -65,14 +65,25 @@ class TenantRegistry:
 
     @staticmethod
     def _all_ancestors_conn(conn: sqlite3.Connection, start_id: str) -> set[str]:
+        """Iterative 3-color DFS allowing valid diamond convergence while rejecting true cycles."""
         ancestors: set[str] = set()
-        queue = [start_id]
-        visited: set[str] = set()
-        while queue:
-            curr = queue.pop(0)
-            if curr in visited:
+        state: dict[str, int] = {}  # 1 = visiting (on active stack), 2 = done
+        max_nodes = 1024
+        stack: list[tuple[str, int]] = [(start_id, 0)]
+
+        while stack:
+            curr, phase = stack.pop()
+            if phase == 1:
+                state[curr] = 2
                 continue
-            visited.add(curr)
+            cur_state = state.get(curr, 0)
+            if cur_state == 2:
+                continue
+            if len(state) >= max_nodes:
+                raise ValueError(f"Tenant hierarchy traversal exceeded max_nodes={max_nodes}")
+            state[curr] = 1
+            stack.append((curr, 1))
+
             parents: list[str] = []
             row = conn.execute("SELECT parent_id FROM tenants WHERE id = ?", (curr,)).fetchone()
             if row and row[0]:
@@ -81,15 +92,18 @@ class TenantRegistry:
                 "SELECT parent_id FROM tenant_parents WHERE tenant_id = ?", (curr,)
             ).fetchall()
             parents.extend(str(r[0]) for r in aux if r and r[0])
+
             for p in parents:
                 if p == start_id:
                     ancestors.add(p)
                     continue
-                if p in visited:
+                p_state = state.get(p, 0)
+                if p_state == 1:
                     raise ValueError(f"Corrupt cyclic tenant hierarchy detected involving '{p}'")
-                if p not in ancestors:
-                    ancestors.add(p)
-                    queue.append(p)
+                ancestors.add(p)
+                if p_state == 0:
+                    stack.append((p, 0))
+
         return ancestors
 
     def register_tenant(

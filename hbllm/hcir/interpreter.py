@@ -697,6 +697,7 @@ class HCIRInterpreter:
         # B7: per-workspace executable-node index, invalidated by workspace version.
         self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
         self._callable_closure_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.issued_receipt_digests: dict[str, str] = {}
         self._skill_assoc_index: dict[tuple[int, int], SpikingAssociativeIndex] = {}
 
     def _target_context(
@@ -1528,10 +1529,19 @@ class HCIRInterpreter:
                 "results": evt0.get("results", []),
                 "return_value": evt0.get("return_value"),
                 "registers": evt0.get("registers", {}),
+                "branch_mode": str(self._workspace.branch_mode.value),
+                "scope_key": evt0.get("scope_key", ""),
             }
             if evt0
-            else {},
+            else {"branch_mode": str(self._workspace.branch_mode.value)},
             success=res.success,
             error=res.error,
         )
+        digest = receipt.seal()
+        self.issued_receipt_digests[receipt.execution_id] = digest
+        ledger = self._services.extensions.get("issued_receipt_digests")
+        if not isinstance(ledger, dict):
+            ledger = {}
+            self._services.extensions["issued_receipt_digests"] = ledger
+        ledger[receipt.execution_id] = digest
         return res, receipt

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.receipt import ExecutionReceipt
 from hbllm.hcir.types import EpistemicModality, Provenance
+from hbllm.persistence.sqlite_profiles import open_connection
 
 
 @dataclass
@@ -76,14 +78,21 @@ class DiscoveredOption:
         self,
         *,
         verified_receipt: ExecutionReceipt | None = None,
+        authoritative_receipts: Mapping[str, str] | None = None,
         expected_scope: str | None = None,
+        expected_outcome: Any | None = None,
     ) -> SkillNode:
         target_val: Any = (
             list(self.bottleneck) if isinstance(self.bottleneck, (tuple, list)) else self.bottleneck
         )
         stream = self._compile_stream()
         is_verified = _verify_option_execution_receipt(
-            self, stream, verified_receipt, expected_scope=expected_scope
+            self,
+            stream,
+            verified_receipt,
+            authoritative_receipts=authoritative_receipts,
+            expected_scope=expected_scope,
+            expected_outcome=expected_outcome,
         )
         postcondition = (
             {"intent": "reach_bottleneck", "target": "?target"}
@@ -117,16 +126,23 @@ def _verify_option_execution_receipt(
     stream: InstructionStream,
     receipt: ExecutionReceipt | None,
     *,
+    authoritative_receipts: Mapping[str, str] | None = None,
     expected_scope: str | None = None,
+    expected_outcome: Any | None = None,
 ) -> bool:
-    """Verify an ExecutionReceipt cryptographically and semantically against *option*."""
+    """Verify an interpreter-issued ExecutionReceipt against *option* and its canonical stream."""
     if not isinstance(receipt, ExecutionReceipt):
+        return False
+    if authoritative_receipts is None:
         return False
     if receipt.success is not True or receipt.error is not None or not receipt.execution_id.strip():
         return False
-    if not receipt.verify_certificate_hash():
+    trusted_digest = authoritative_receipts.get(receipt.execution_id)
+    if not trusted_digest or not receipt.verify_certificate_hash(trusted_digest):
         return False
-    branch_mode = str(receipt.outputs.get("branch_mode", "live")).strip().lower()
+    if "branch_mode" not in receipt.outputs:
+        return False
+    branch_mode = str(receipt.outputs.get("branch_mode", "")).strip().lower()
     if branch_mode not in {"live", "reality"} or receipt.outputs.get("simulated") is True:
         return False
     if expected_scope is not None and receipt.outputs.get("scope_key") != expected_scope:
@@ -143,16 +159,60 @@ def _verify_option_execution_receipt(
         return False
     if option.action_sequence and "motor.interact" not in receipt.capabilities_used:
         return False
+    if expected_outcome is not None:
+        observed = receipt.outputs.get("observed_outcome", receipt.outputs.get("return_value"))
+        if observed != expected_outcome:
+            return False
     return True
+
+
+class _SQLiteOptionReceiptDedup:
+    """Durable SQLite dedup store preventing option receipt replay across process restarts."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._db_path = Path(db_path)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS option_receipt_dedup (
+                    receipt_key TEXT PRIMARY KEY
+                )
+                """
+            )
+
+    def _connect(self) -> Any:
+        return open_connection(self._db_path, profile="event_log", isolation_level=None)
+
+    def claim(self, receipt_key: str) -> bool:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO option_receipt_dedup (receipt_key) VALUES (?)",
+                    (receipt_key,),
+                )
+                conn.execute("COMMIT")
+                return cursor.rowcount == 1
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
 
 class SymbolicOptionDiscovery:
     """Maintains recurring multi-step action motifs as executable `SkillNode`s."""
 
-    def __init__(self, *, recorded_receipt_keys: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        recorded_receipt_keys: set[str] | None = None,
+        dedup_db_path: str | Path | None = None,
+    ) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
         self._recorded_receipt_keys: set[str] = (
             recorded_receipt_keys if recorded_receipt_keys is not None else set()
+        )
+        self._dedup_store: _SQLiteOptionReceiptDedup | None = (
+            _SQLiteOptionReceiptDedup(dedup_db_path) if dedup_db_path is not None else None
         )
 
     def register_sequence(
@@ -192,12 +252,16 @@ class SymbolicOptionDiscovery:
         *,
         tenant_id: str | None = None,
         verified_receipt: ExecutionReceipt | None = None,
+        authoritative_receipts: Mapping[str, str] | None = None,
         expected_scope: str | None = None,
+        expected_outcome: Any | None = None,
     ) -> None:
         """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
         skill_node = option.to_skill_node(
             verified_receipt=verified_receipt,
+            authoritative_receipts=authoritative_receipts,
             expected_scope=expected_scope,
+            expected_outcome=expected_outcome,
         )
         if skill_node.bytecode_stream is None:
             return
@@ -217,6 +281,9 @@ class SymbolicOptionDiscovery:
         receipt_key = (
             f"{verified_receipt.execution_id}:{verified_receipt.compute_certificate_hash()}"
         )
+        if self._dedup_store is not None:
+            if not self._dedup_store.claim(receipt_key):
+                return
         if receipt_key in self._recorded_receipt_keys:
             return
         self._recorded_receipt_keys.add(receipt_key)

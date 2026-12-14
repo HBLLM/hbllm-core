@@ -94,84 +94,81 @@ class ActiveInferenceFeedback:
             alert.observation_missing,
         )
 
-        # Snapshot mutable targets for atomic rollback on commit failure
+        # Stage all mutations first so failed commits leave Concept & Schema 100% untouched
         concept = (
             self._concept_store.get_concept(associated_concept_ref.id)
             if (self._concept_store and associated_concept_ref)
             else None
         )
-        prev_concept_state = concept.lifecycle_state if concept is not None else None
+        next_concept_state = None
+        if concept is not None and self._concept_store is not None:
+            effective_err = (
+                min(alert.surprise_score, 0.5)
+                if alert.observation_missing
+                else alert.surprise_score
+            )
+            evaluated = self._concept_store._lifecycle_manager.evaluate_transition(
+                concept, prediction_error=effective_err
+            )
+            if evaluated is not None and evaluated != concept.lifecycle_state:
+                next_concept_state = evaluated
+
         schema = (
             self._schema_inducer.get_schema(alert.applied_schema_id)
             if (self._schema_inducer and alert.applied_schema_id)
             else None
         )
-        prev_schema_risk = schema.confounder_risk if schema is not None else None
-        prev_schema_prob = schema.p_effect_given_do_action if schema is not None else None
+        target_schema_risk = None
+        target_schema_prob = None
+        if schema is not None:
+            if alert.observation_missing:
+                target_schema_risk = min(1.0, schema.confounder_risk + 0.05)
+                target_schema_prob = schema.p_effect_given_do_action
+            else:
+                target_schema_risk = min(1.0, schema.confounder_risk + 0.2)
+                target_schema_prob = max(0.0, schema.p_effect_given_do_action - 0.25)
+
+        proposal: GoalProposal | None = None
+        if alert.surprise_score >= 0.5:
+            proposal = GoalProposal(
+                proposal_id=f"goal_epistemic_explore_{uuid.uuid4().hex[:8]}",
+                goal_intent="INSPECT_ENTITY",
+                target_entity=alert.entity_ref,
+                parameters={
+                    "surprise_score": alert.surprise_score,
+                    "position_error": alert.position_error,
+                    "observation_missing": alert.observation_missing,
+                    "property_mismatches": {
+                        k: {"pred": str(v[0]), "obs": str(v[1])}
+                        for k, v in alert.property_mismatches.items()
+                    },
+                },
+                priority=alert.surprise_score,
+            )
 
         active_commit = commit_fn if commit_fn is not None else self._commit_fn
-        try:
-            # 1. Feedback to WorkingConceptStore: apply evaluated lifecycle transition
-            if concept is not None and self._concept_store is not None:
-                effective_err = (
-                    min(alert.surprise_score, 0.5)
-                    if alert.observation_missing
-                    else alert.surprise_score
-                )
-                next_state = self._concept_store._lifecycle_manager.evaluate_transition(
-                    concept, prediction_error=effective_err
-                )
-                if next_state is not None and next_state != concept.lifecycle_state:
-                    concept.transition_lifecycle(next_state)
+        if active_commit is not None:
+            staged_state = (
+                next_concept_state.value
+                if next_concept_state is not None
+                else (concept.lifecycle_state.value if concept is not None else None)
+            )
+            revision_payload = {
+                "observation_key": dedup_key,
+                "entity_id": alert.entity_ref.id,
+                "concept_state": staged_state,
+                "schema_id": schema.schema_id if schema is not None else None,
+                "confounder_risk": target_schema_risk,
+                "p_effect_given_do_action": target_schema_prob,
+            }
+            if not active_commit(revision_payload):
+                raise RuntimeError("Surprise assimilation revision commit returned False")
 
-            # 2. Feedback to SchemaInducer: separate missing observations from observed falsifications
-            if schema is not None:
-                if alert.observation_missing:
-                    schema.confounder_risk = min(1.0, schema.confounder_risk + 0.05)
-                else:
-                    schema.confounder_risk = min(1.0, schema.confounder_risk + 0.2)
-                    schema.p_effect_given_do_action = max(
-                        0.0, schema.p_effect_given_do_action - 0.25
-                    )
-
-            proposal: GoalProposal | None = None
-            if alert.surprise_score >= 0.5:
-                proposal = GoalProposal(
-                    proposal_id=f"goal_epistemic_explore_{uuid.uuid4().hex[:8]}",
-                    goal_intent="INSPECT_ENTITY",
-                    target_entity=alert.entity_ref,
-                    parameters={
-                        "surprise_score": alert.surprise_score,
-                        "position_error": alert.position_error,
-                        "observation_missing": alert.observation_missing,
-                        "property_mismatches": {
-                            k: {"pred": str(v[0]), "obs": str(v[1])}
-                            for k, v in alert.property_mismatches.items()
-                        },
-                    },
-                    priority=alert.surprise_score,
-                )
-
-            if active_commit is not None:
-                revision_payload = {
-                    "observation_key": dedup_key,
-                    "entity_id": alert.entity_ref.id,
-                    "concept_state": concept.lifecycle_state.value if concept is not None else None,
-                    "schema_id": schema.schema_id if schema is not None else None,
-                    "confounder_risk": schema.confounder_risk if schema is not None else None,
-                    "p_effect_given_do_action": (
-                        schema.p_effect_given_do_action if schema is not None else None
-                    ),
-                }
-                if not active_commit(revision_payload):
-                    raise RuntimeError("Surprise assimilation revision commit returned False")
-
-            self._record_dedup_key(dedup_key, alert.timestamp)
-            return proposal
-        except Exception:
-            if concept is not None and prev_concept_state is not None:
-                concept.lifecycle_state = prev_concept_state
-            if schema is not None and prev_schema_risk is not None and prev_schema_prob is not None:
-                schema.confounder_risk = prev_schema_risk
-                schema.p_effect_given_do_action = prev_schema_prob
-            raise
+        # Apply committed state updates & mark observation consumed only after commit succeeds
+        if concept is not None and next_concept_state is not None:
+            concept.transition_lifecycle(next_concept_state)
+        if schema is not None and target_schema_risk is not None and target_schema_prob is not None:
+            schema.confounder_risk = target_schema_risk
+            schema.p_effect_given_do_action = target_schema_prob
+        self._record_dedup_key(dedup_key, alert.timestamp)
+        return proposal

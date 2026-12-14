@@ -211,13 +211,21 @@ class FederatedMailbox:
             if hasattr(self.bus, "_publish_admitted"):
                 admitted = await self.bus._publish_admitted(topic, internal_msg)
                 if admitted is None:
+                    self.cipher.release_replay(sender_key, envelope, signature)
                     return {
                         "status": "rejected",
                         "reason": "Local MessageBus rejected or dropped the federated message.",
                     }
             else:
-                await self.bus.publish(topic, internal_msg)
+                ack = await self.bus.publish(topic, internal_msg)
+                if not (ack is True or isinstance(ack, Message)):
+                    self.cipher.release_replay(sender_key, envelope, signature)
+                    return {
+                        "status": "unacknowledged",
+                        "reason": "Local MessageBus did not acknowledge message admission.",
+                    }
         except Exception as e:
+            self.cipher.release_replay(sender_key, envelope, signature)
             logger.error("Failed to publish federated message onto local bus: %s", e)
             return {"status": "error", "reason": f"Bus publish failed: {e}"}
 

@@ -90,9 +90,11 @@ class TestPhase11PredictiveWorldKernel:
 
     def test_verification_gate_and_promotion(self):
         from hbllm.hcir.world.prediction_promotion import ObservedPredictionEvidence
+        from hbllm.hcir.world.world_context import WorldModelScope
 
         gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
         promotion = PredictionPromotion(verification_gate=gate)
+        scope = WorldModelScope(tenant_id="t_k11", world_id="w_k11")
 
         # Insufficient confirmations must be rejected by VerificationGate
         assert (
@@ -103,6 +105,7 @@ class TestPhase11PredictiveWorldKernel:
                 predicted_outcome="temperature_lowered",
                 confidence=0.89,
                 confirmations=1,
+                scope=scope,
                 evidence_ids=["obs_1"],
                 observations=[
                     ObservedPredictionEvidence(
@@ -110,6 +113,7 @@ class TestPhase11PredictiveWorldKernel:
                         prediction_id="pred_cool_1",
                         observed_outcome="temperature_lowered",
                         trial_id="t1",
+                        scope_key=scope.to_key(),
                     )
                 ],
             )
@@ -123,6 +127,7 @@ class TestPhase11PredictiveWorldKernel:
             predicted_outcome="temperature_lowered",
             confidence=0.89,
             confirmations=2,
+            scope=scope,
             evidence_ids=["obs_1", "obs_2"],
             observations=[
                 ObservedPredictionEvidence(
@@ -130,12 +135,14 @@ class TestPhase11PredictiveWorldKernel:
                     prediction_id="pred_cool_1",
                     observed_outcome="temperature_lowered",
                     trial_id="t1",
+                    scope_key=scope.to_key(),
                 ),
                 ObservedPredictionEvidence(
                     observation_id="obs_2",
                     prediction_id="pred_cool_1",
                     observed_outcome="temperature_lowered",
                     trial_id="t2",
+                    scope_key=scope.to_key(),
                 ),
             ],
         )

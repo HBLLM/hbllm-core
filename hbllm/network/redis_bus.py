@@ -123,18 +123,15 @@ class RedisBus(MessageBus):
 
         logger.info("RedisBus stopped")
 
-    async def _publish_admitted(self, topic: str, message: Message) -> Message | None:
-        """Publish a message to Redis if running and admitted by interceptors."""
+    async def _prepare_outbound(self, topic: str, message: Message) -> Message | None:
         if not self._running or not self.client:
             logger.warning("Bus is not running, message dropped: %s", message.id)
             return None
 
-        # ── Proactive Interceptor Chain ──
         for interceptor in self._interceptors:
             try:
                 new_msg = await interceptor(message)
                 if new_msg is None:
-                    # Message blocked by interceptor
                     self.metrics.record_drop(topic)
                     return None
                 message = new_msg
@@ -145,9 +142,11 @@ class RedisBus(MessageBus):
                 self.metrics.record_drop(topic)
                 return None
 
-        payload_json = message.model_dump_json()
+        return message
 
-        # Sign if auth is configured
+    async def _enqueue_admitted(self, topic: str, message: Message) -> Message:
+        assert self.client is not None
+        payload_json = message.model_dump_json()
         if self.auth_secret:
             sig = self._sign(payload_json)
             wire = f"{sig}|{payload_json}"
@@ -156,11 +155,15 @@ class RedisBus(MessageBus):
 
         await self.client.publish(topic, wire)
         self.metrics.messages_published += 1
-
-        # When a node fulfills a request locally, it calls bus.publish(response)
-        # Check correlated pending request under tenant/responder/route binding.
         resolve_pending_request(self._pending_requests, message, delivery_topic=topic)
         return message
+
+    async def _publish_admitted(self, topic: str, message: Message) -> Message | None:
+        """Publish a message to Redis if running and admitted by interceptors."""
+        prepared = await self._prepare_outbound(topic, message)
+        if prepared is None:
+            return None
+        return await self._enqueue_admitted(topic, prepared)
 
     async def publish(self, topic: str, message: Message) -> None:
         """Publish a message to Redis, optionally signing with HMAC."""
@@ -171,24 +174,30 @@ class RedisBus(MessageBus):
         if message.id in self._pending_requests:
             raise ValueError(f"Duplicate live pending request ID: {message.id}")
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        pending = PendingRequest(
-            future=future,
-            tenant_id=message.tenant_id or None,
-            expected_responder=message.target_node_id or None,
-            request_topic=topic,
-            requester_node_id=message.source_node_id or None,
-        )
-        self._pending_requests[message.id] = pending
 
         try:
             if type(self).publish is RedisBus.publish:
-                admitted = await self._publish_admitted(topic, message)
+                admitted = await self._prepare_outbound(topic, message)
                 if admitted is None:
                     raise RuntimeError(f"Request {message.id} to topic '{topic}' was not admitted")
-                pending.tenant_id = admitted.tenant_id or pending.tenant_id
-                pending.expected_responder = admitted.target_node_id or pending.expected_responder
-                pending.requester_node_id = admitted.source_node_id or pending.requester_node_id
+                if message.id in self._pending_requests:
+                    raise ValueError(f"Duplicate live pending request ID: {message.id}")
+                self._pending_requests[message.id] = PendingRequest(
+                    future=future,
+                    tenant_id=admitted.tenant_id or None,
+                    expected_responder=admitted.target_node_id or None,
+                    request_topic=topic,
+                    requester_node_id=admitted.source_node_id or None,
+                )
+                await self._enqueue_admitted(topic, admitted)
             else:
+                self._pending_requests[message.id] = PendingRequest(
+                    future=future,
+                    tenant_id=message.tenant_id or None,
+                    expected_responder=message.target_node_id or None,
+                    request_topic=topic,
+                    requester_node_id=message.source_node_id or None,
+                )
                 await self.publish(topic, message)
             return await asyncio.wait_for(future, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):

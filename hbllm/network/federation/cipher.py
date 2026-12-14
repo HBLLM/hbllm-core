@@ -70,6 +70,19 @@ class SQLiteReplayLedger:
                 conn.execute("ROLLBACK")
                 raise
 
+    def release(self, replay_key: str) -> None:
+        """Release a previously claimed replay token when downstream admission failed."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM federation_replay_ledger WHERE replay_key = ?", (replay_key,)
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
 
 class EnvelopeCipher:
     """
@@ -234,6 +247,46 @@ class EnvelopeCipher:
 
         return True
 
+    def _compute_replay_key(
+        self,
+        sender_public_key_hex: str,
+        payload: dict[str, Any],
+        signature: str | bytes,
+    ) -> str | None:
+        if isinstance(signature, bytes):
+            sig_bytes = signature
+        else:
+            try:
+                sig_bytes = base64.b64decode(signature, validate=True)
+            except Exception:
+                return None
+        if "nonce" in payload:
+            raw_nonce = payload.get("nonce")
+            if not isinstance(raw_nonce, str) or not raw_nonce.strip():
+                logger.warning("Envelope validation failed: invalid empty replay nonce.")
+                return None
+            nonce = raw_nonce
+        else:
+            nonce = ""
+        return hashlib.sha256(
+            f"{sender_public_key_hex}|{payload.get('recipient', '')}|{nonce}|{sig_bytes.hex()}".encode()
+        ).hexdigest()
+
+    def release_replay(
+        self,
+        sender_public_key_hex: str,
+        payload: dict[str, Any],
+        signature: str | bytes,
+    ) -> None:
+        """Release a claimed replay token if downstream bus admission rejected or failed."""
+        replay_key = self._compute_replay_key(sender_public_key_hex, payload, signature)
+        if replay_key is None:
+            return
+        if self._replay_store is not None and hasattr(self._replay_store, "release"):
+            self._replay_store.release(replay_key)
+        else:
+            self._seen_envelopes.pop(replay_key, None)
+
     def admit_replay(
         self,
         sender_public_key_hex: str,
@@ -244,25 +297,10 @@ class EnvelopeCipher:
     ) -> bool:
         """Validate nonce rules and atomically record an envelope's replay token."""
         cur_now = time.time() if now is None else now
-        if isinstance(signature, bytes):
-            sig_bytes = signature
-        else:
-            try:
-                sig_bytes = base64.b64decode(signature, validate=True)
-            except Exception:
-                return False
-        if "nonce" in payload:
-            raw_nonce = payload.get("nonce")
-            if not isinstance(raw_nonce, str) or not raw_nonce.strip():
-                logger.warning("Envelope validation failed: invalid empty replay nonce.")
-                return False
-            nonce = raw_nonce
-        else:
-            nonce = ""
+        replay_key = self._compute_replay_key(sender_public_key_hex, payload, signature)
+        if replay_key is None:
+            return False
         ttl = self._max_age_s + self._max_future_skew_s
-        replay_key = hashlib.sha256(
-            f"{sender_public_key_hex}|{payload.get('recipient', '')}|{nonce}|{sig_bytes.hex()}".encode()
-        ).hexdigest()
         if self._replay_store is not None:
             if not self._replay_store.check_and_record(replay_key, cur_now, ttl):
                 logger.warning("Envelope validation failed: durable replay detected.")

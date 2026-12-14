@@ -81,8 +81,16 @@ class StorePool:
                 conn = self._connections.pop()
                 try:
                     await conn.execute("SELECT 1")
-                    self._in_use.add(conn)
-                    return conn
+                except asyncio.CancelledError:
+                    try:
+                        await conn.close()
+                    except Exception as close_err:
+                        logger.debug(
+                            "[StorePool:%s] Error closing cancelled conn: %s",
+                            self.name,
+                            close_err,
+                        )
+                    raise
                 except Exception:
                     try:
                         await conn.close()
@@ -90,7 +98,26 @@ class StorePool:
                         logger.debug(
                             "[StorePool:%s] Error closing stale conn: %s", self.name, close_err
                         )
+                    continue
+                if self._closing:
+                    try:
+                        await conn.close()
+                    except Exception as close_err:
+                        logger.debug(
+                            "[StorePool:%s] Error closing drained conn: %s", self.name, close_err
+                        )
+                    raise RuntimeError(f"StorePool '{self.name}' is closed")
+                self._in_use.add(conn)
+                return conn
             conn = await self._open_configured_connection()
+            if self._closing:
+                try:
+                    await conn.close()
+                except Exception as close_err:
+                    logger.debug(
+                        "[StorePool:%s] Error closing late-opened conn: %s", self.name, close_err
+                    )
+                raise RuntimeError(f"StorePool '{self.name}' is closed")
             self._in_use.add(conn)
             return conn
         except BaseException:

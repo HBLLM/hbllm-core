@@ -280,14 +280,16 @@ async def test_hb062_hb063_federated_mailbox_auth_replay_and_publish_failure() -
 
     # HB-062: mailbox enforces registered peer, recipient match, topic allowlist, replay, and bus failure
     class _SpyBus:
-        def __init__(self, *, fail: bool = False) -> None:
+        def __init__(self, *, fail: bool = False, ack: bool = True) -> None:
             self.fail = fail
+            self.ack = ack
             self.published: list[tuple[str, Message]] = []
 
-        async def publish(self, topic: str, msg: Message) -> None:
+        async def publish(self, topic: str, msg: Message) -> bool | None:
             if self.fail:
                 raise RuntimeError("bus unavailable")
             self.published.append((topic, msg))
+            return True if self.ack else None
 
     bus = _SpyBus()
     mailbox = FederatedMailbox(bus=bus, cipher=recipient)
@@ -771,10 +773,17 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
         lc.transition_to(PredictionState.OBSERVED)
     lc.transition_to(PredictionState.OBSERVED, evidence_id="ev_1")
 
+    from hbllm.hcir.world.world_context import WorldModelScope
+
     gate = VerificationGate(min_confirmations=2, min_confidence=0.85, max_risk_level=RiskLevel.LOW)
     promo = PredictionPromotion(verification_gate=gate)
-    obs1 = ObservedPredictionEvidence("ev_1", "pred_1", "cooled", trial_id="t1")
-    obs2 = ObservedPredictionEvidence("ev_2", "pred_1", "cooled", trial_id="t2")
+    scope = WorldModelScope(tenant_id="t_hb070", world_id="w_hb070")
+    obs1 = ObservedPredictionEvidence(
+        "ev_1", "pred_1", "cooled", trial_id="t1", scope_key=scope.to_key()
+    )
+    obs2 = ObservedPredictionEvidence(
+        "ev_2", "pred_1", "cooled", trial_id="t2", scope_key=scope.to_key()
+    )
 
     assert (
         promo.evaluate_and_promote("pred_1", "cool", "cooled", confidence=0.95) is None
@@ -787,6 +796,7 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
             confidence=0.95,
             risk=RiskLevel.HIGH,
             predicted_outcome="cooled",
+            scope=scope,
             evidence_ids=["ev_1", "ev_2"],
             observations=[obs1, obs2],
         )
@@ -799,6 +809,7 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
             "cooled",
             confidence=0.95,
             predicted_outcome="heated",
+            scope=scope,
             evidence_ids=["ev_1", "ev_2"],
             observations=[obs1, obs2],
         )
@@ -811,6 +822,7 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
         "cooled",
         confidence=0.95,
         predicted_outcome="cooled",
+        scope=scope,
         evidence_ids=["ev_1", "ev_2"],
         observations=[obs1, obs2],
         lifecycle=lc,
@@ -822,12 +834,17 @@ def test_hb070_prediction_promotion_uses_gate_and_state_machine() -> None:
     assert tx[0].node_data["lifecycle"] == NodeLifecycle.OBSERVED.value
 
 
-def test_hb071_option_discovery_separates_proposals_from_verified_executions() -> None:
-    """HB-071: unverified options stay OBSERVED, emit zero wake traces, and require sealed digest-bound receipts."""
+@pytest.mark.asyncio
+async def test_hb071_option_discovery_separates_proposals_from_verified_executions() -> None:
+    """HB-071: unverified options stay OBSERVED, emit zero wake traces, and require interpreter-issued receipts."""
     from hbllm.hcir.bytecode import InstructionStream
-    from hbllm.hcir.graph import NodeLifecycle
+    from hbllm.hcir.graph import GoalNode, NodeLifecycle
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.kernel.services import KernelServices
     from hbllm.hcir.receipt import ExecutionReceipt
     from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
     from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
 
     eng = SymbolicOptionDiscovery()
@@ -850,9 +867,10 @@ def test_hb071_option_discovery_separates_proposals_from_verified_executions() -
     eng.emit_to_library_learner(opt, learner, verified_receipt=bad_rcpt)
     assert len(learner.wake_traces) == 0
 
+    # Caller self-sealed receipt not issued by interpreter must fail activation
     opt_stream = InstructionStream.model_validate(candidate_node.bytecode_stream)
-    good_rcpt = ExecutionReceipt(
-        execution_id="rcpt_ok",
+    self_sealed = ExecutionReceipt(
+        execution_id="rcpt_fake",
         author="agent",
         success=True,
         instruction_stream_full_hash=opt_stream.compute_full_hash(),
@@ -860,9 +878,37 @@ def test_hb071_option_discovery_separates_proposals_from_verified_executions() -
         capabilities_used=["motor.interact"],
         outputs={"branch_mode": "live"},
     )
-    good_rcpt.seal()
-    eng.emit_to_library_learner(opt, learner, verified_receipt=good_rcpt)
-    eng.emit_to_library_learner(opt, learner, verified_receipt=good_rcpt)  # deduplicated
+    self_sealed.seal()
+    assert opt.to_skill_node(verified_receipt=self_sealed).lifecycle == NodeLifecycle.OBSERVED
+
+    ws = TieredWorkspace()
+    services = KernelServices.create_default(ws.working_state, tiered_workspace=ws)
+    ws.working_state.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=GoalNode(id="g_door", description="door").model_dump(),
+            )
+        ],
+        author="test",
+    )
+    interp = HCIRInterpreter(
+        ws.working_state, services, syscall_allowlist=SyscallAllowlist(strict=True)
+    )
+    exec_res, good_rcpt = await interp.execute_with_receipt(opt_stream)
+    assert exec_res.success is True
+    eng.emit_to_library_learner(
+        opt,
+        learner,
+        verified_receipt=good_rcpt,
+        authoritative_receipts=interp.issued_receipt_digests,
+    )
+    eng.emit_to_library_learner(
+        opt,
+        learner,
+        verified_receipt=good_rcpt,
+        authoritative_receipts=interp.issued_receipt_digests,
+    )  # deduplicated
     assert len(learner.wake_traces) == 1
 
 
@@ -1348,19 +1394,25 @@ def test_hb065_json_graph_store_schema_digest_and_staged_mutations(tmp_path: Pat
     g.add_node(FactNode(id="f1", claim="one"))
     store.save_graph(g)
 
-    # Dangling edge check
+    # Dangling edge check (on valid versioned snapshot with matching checksum)
+    from hbllm.hcir.stores.json_graph_store import _compute_snapshot_digest
+
+    dangling_nodes = [FactNode(id="f1", claim="one").model_dump()]
+    dangling_edges = [
+        HCIREdge(
+            id="e_bad",
+            edge_type=HCIREdgeType.SUPPORTS,
+            sources=["f1"],
+            targets=["missing"],
+        ).model_dump()
+    ]
     p.write_text(
         json.dumps(
             {
-                "nodes": [FactNode(id="f1", claim="one").model_dump()],
-                "edges": [
-                    HCIREdge(
-                        id="e_bad",
-                        edge_type=HCIREdgeType.SUPPORTS,
-                        sources=["f1"],
-                        targets=["missing"],
-                    ).model_dump()
-                ],
+                "schema_version": 1,
+                "nodes": dangling_nodes,
+                "edges": dangling_edges,
+                "content_sha256": _compute_snapshot_digest(dangling_nodes, dangling_edges),
             }
         ),
         encoding="utf-8",
@@ -1634,16 +1686,23 @@ def test_hb070_residual_authoritative_trials_scope_and_commit_atomicity() -> Non
     assert rcpt.scope_key == scope_a.to_key()
 
 
-def test_hb071_residual_unsealed_mismatched_simulation_and_cross_restart_dedup() -> None:
-    """HB-071: reject unsealed, wrong-stream, simulation, wrong-scope receipts and dedup across restarts."""
+@pytest.mark.asyncio
+async def test_hb071_residual_unsealed_mismatched_simulation_and_cross_restart_dedup(
+    tmp_path: Path,
+) -> None:
+    """HB-071: reject self-sealed, unrelated, simulation, wrong-outcome receipts and dedup across restarts."""
     from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
-    from hbllm.hcir.graph import NodeLifecycle
-    from hbllm.hcir.receipt import ExecutionReceipt
+    from hbllm.hcir.graph import GoalNode, NodeLifecycle
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.kernel.services import KernelServices
     from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import BranchMode
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
     from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
 
-    shared_seen: set[str] = set()
-    eng1 = SymbolicOptionDiscovery(recorded_receipt_keys=shared_seen)
+    dedup_db = tmp_path / "option_dedup.db"
+    eng1 = SymbolicOptionDiscovery(dedup_db_path=dedup_db)
     opt = eng1.induce_option(bottleneck="valve_1", subgoal_sequence=("open",))
     opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
     other_stream = InstructionStream(
@@ -1651,69 +1710,76 @@ def test_hb071_residual_unsealed_mismatched_simulation_and_cross_restart_dedup()
         instructions=[Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]})],
     )
 
-    # 1. Unsealed receipt cannot activate or record trace
-    unsealed = ExecutionReceipt(
-        execution_id="rcpt_u",
-        author="agent",
-        success=True,
-        instruction_stream_full_hash=opt_stream.compute_full_hash(),
-        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
-        capabilities_used=["motor.interact"],
+    ws = TieredWorkspace()
+    services = KernelServices.create_default(ws.working_state, tiered_workspace=ws)
+    ws.working_state.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=GoalNode(id="g_v", description="valve").model_dump(),
+            )
+        ],
+        author="test",
     )
-    assert opt.to_skill_node(verified_receipt=unsealed).lifecycle == NodeLifecycle.OBSERVED
+    interp = HCIRInterpreter(
+        ws.working_state, services, syscall_allowlist=SyscallAllowlist(strict=True)
+    )
 
-    # 2. Sealed receipt from unrelated stream rejected
-    wrong_stream_rcpt = ExecutionReceipt(
-        execution_id="rcpt_w",
-        author="agent",
-        success=True,
-        instruction_stream_full_hash=other_stream.compute_full_hash(),
-        semantic_stream_hash=other_stream.compute_semantic_full_hash(),
-        capabilities_used=["motor.interact"],
-    )
-    wrong_stream_rcpt.seal()
-    assert opt.to_skill_node(verified_receipt=wrong_stream_rcpt).lifecycle == NodeLifecycle.OBSERVED
-
-    # 3. Simulation-only receipt rejected
-    sim_rcpt = ExecutionReceipt(
-        execution_id="rcpt_sim",
-        author="agent",
-        success=True,
-        instruction_stream_full_hash=opt_stream.compute_full_hash(),
-        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
-        capabilities_used=["motor.interact"],
-        outputs={"branch_mode": "simulation", "scope_key": "t1:w1"},
-    )
-    sim_rcpt.seal()
+    # 1. Real unrelated interpreter execution rejected
+    _, wrong_rcpt = await interp.execute_with_receipt(other_stream)
     assert (
-        opt.to_skill_node(verified_receipt=sim_rcpt, expected_scope="t1:w1").lifecycle
+        opt.to_skill_node(
+            verified_receipt=wrong_rcpt, authoritative_receipts=interp.issued_receipt_digests
+        ).lifecycle
         == NodeLifecycle.OBSERVED
     )
 
-    # 4. Valid sealed live scoped receipt succeeds once across restarted discovery instances
-    live_rcpt = ExecutionReceipt(
-        execution_id="rcpt_live",
-        author="agent",
-        success=True,
-        instruction_stream_full_hash=opt_stream.compute_full_hash(),
-        semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
-        capabilities_used=["motor.interact"],
-        outputs={"branch_mode": "live", "scope_key": "t1:w1"},
+    # 2. Simulation branch interpreter execution rejected
+    sim_ws = ws.working_state.fork("sim_b", mode=BranchMode.SIMULATION)
+    sim_services = KernelServices.create_default(sim_ws)
+    sim_interp = HCIRInterpreter(
+        sim_ws, sim_services, syscall_allowlist=SyscallAllowlist(strict=True)
     )
-    live_rcpt.seal()
+    _, sim_rcpt = await sim_interp.execute_with_receipt(opt_stream)
     assert (
-        opt.to_skill_node(verified_receipt=live_rcpt, expected_scope="t1:w2").lifecycle
+        opt.to_skill_node(
+            verified_receipt=sim_rcpt, authoritative_receipts=sim_interp.issued_receipt_digests
+        ).lifecycle
+        == NodeLifecycle.OBSERVED
+    )
+
+    # 3. Valid live execution fails on wrong expected_outcome, passes without mismatch & dedups across restart
+    _, live_rcpt = await interp.execute_with_receipt(opt_stream)
+    assert (
+        opt.to_skill_node(
+            verified_receipt=live_rcpt,
+            authoritative_receipts=interp.issued_receipt_digests,
+            expected_outcome="wrong_effect",
+        ).lifecycle
         == NodeLifecycle.OBSERVED
     )
     assert (
-        opt.to_skill_node(verified_receipt=live_rcpt, expected_scope="t1:w1").lifecycle
+        opt.to_skill_node(
+            verified_receipt=live_rcpt,
+            authoritative_receipts=interp.issued_receipt_digests,
+        ).lifecycle
         == NodeLifecycle.ACTIVE
     )
 
     learner = LibraryLearner()
-    eng1.emit_to_library_learner(opt, learner, verified_receipt=live_rcpt, expected_scope="t1:w1")
-    eng2 = SymbolicOptionDiscovery(recorded_receipt_keys=shared_seen)
-    eng2.emit_to_library_learner(opt, learner, verified_receipt=live_rcpt, expected_scope="t1:w1")
+    eng1.emit_to_library_learner(
+        opt,
+        learner,
+        verified_receipt=live_rcpt,
+        authoritative_receipts=interp.issued_receipt_digests,
+    )
+    eng2 = SymbolicOptionDiscovery(dedup_db_path=dedup_db)
+    eng2.emit_to_library_learner(
+        opt,
+        learner,
+        verified_receipt=live_rcpt,
+        authoritative_receipts=interp.issued_receipt_digests,
+    )
     assert len(learner.wake_traces) == 1
 
 
@@ -1912,3 +1978,348 @@ async def test_hb079_residual_conflicting_intent_blocked_and_sanitized_args_disp
     )
     assert rcpt.status == "SUCCESS"
     assert seen_dispatch_args[-1] == {"room": "lab"}
+
+
+# ── Final 9 Residual Hardening Regressions ───────────────────────────────────
+
+
+def test_hb083_final_convergent_diamond_dag_and_true_cycle(tmp_path: Path) -> None:
+    """HB-083: legal diamond multi-parent DAGs succeed while true cycles remain rejected."""
+    reg = TenantRegistry(db_path=tmp_path / "diamond_tenants.db")
+    reg.register_tenant("A")
+    reg.register_tenant("B", parent_id="A")
+    reg.register_tenant("C", parent_id="A")
+    reg.register_parent_relationship("C", "B")  # Diamond: C -> A, C -> B -> A
+    # Adding child D -> C traverses both C->A and C->B->A without false cycle detection
+    reg.register_tenant("D", parent_id="C")
+    assert set(reg.get_parents("C")) == {"A", "B"}
+    assert "A" in reg.get_children_ids("A") or "B" in reg.get_children_ids("A")
+    with pytest.raises(ValueError, match="Cycle rejected"):
+        reg.register_parent_relationship("A", "D")
+
+
+def test_hb076_final_lossless_complete_state_rollback_on_rejected_commit() -> None:
+    """HB-076: rejected commit leaves concept_version, last_updated_at, lifecycle_history, and schema intact."""
+    from hbllm.hcir.grounding.causal.schema import CausalSchema, SchemaInducer
+    from hbllm.hcir.grounding.concepts.model import GroundedConcept
+    from hbllm.hcir.grounding.concepts.store import WorkingConceptStore
+    from hbllm.hcir.grounding.contracts.enums import CausalStatus, ConceptLifecycle
+    from hbllm.hcir.grounding.contracts.quality import GroundingQuality
+    from hbllm.hcir.grounding.contracts.references import GroundedConceptRef, GroundedEntityRef
+    from hbllm.hcir.grounding.predictive.assimilator import GroundingSurpriseAlert
+    from hbllm.hcir.grounding.predictive.feedback import ActiveInferenceFeedback
+
+    store = WorkingConceptStore()
+    c_ref = GroundedConceptRef("concept_exact")
+    concept = GroundedConcept(
+        concept_ref=c_ref,
+        lifecycle_state=ConceptLifecycle.GROUNDED,
+        grounding_quality=GroundingQuality(0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8),
+    )
+    store.register_concept(concept)
+    inducer = SchemaInducer()
+    schema = CausalSchema(
+        schema_id="s_exact",
+        action_type="ACT",
+        target_role="obj",
+        causal_status=CausalStatus.INTERVENTIONALLY_SUPPORTED,
+        p_effect_given_do_action=0.9,
+        confounder_risk=0.1,
+    )
+    inducer._schemas["ACT_obj"] = schema
+    fb = ActiveInferenceFeedback(concept_store=store, schema_inducer=inducer)
+
+    before_version = concept.concept_version
+    before_ts = concept.last_updated_at
+    before_history = list(concept.lifecycle_history)
+
+    alert = GroundingSurpriseAlert(
+        alert_id="a_exact",
+        entity_ref=GroundedEntityRef("e_exact"),
+        surprise_score=0.9,
+        position_error=2.5,
+        property_mismatches={"color": ("red", "blue")},
+        applied_schema_id="s_exact",
+        timestamp=999.0,
+    )
+    with pytest.raises(RuntimeError):
+        fb.process_surprise_alert(alert, associated_concept_ref=c_ref, commit_fn=lambda _: False)
+
+    assert concept.concept_version == before_version
+    assert concept.last_updated_at == before_ts
+    assert concept.lifecycle_history == before_history
+    assert concept.lifecycle_state == ConceptLifecycle.GROUNDED
+    assert schema.confounder_risk == 0.1
+    assert schema.p_effect_given_do_action == 0.9
+
+    # Subsequent retry commits cleanly once
+    assert (
+        fb.process_surprise_alert(alert, associated_concept_ref=c_ref, commit_fn=lambda _: True)
+        is not None
+    )
+    assert concept.concept_version == before_version + 1
+    assert concept.lifecycle_state == ConceptLifecycle.REVISED
+
+
+@pytest.mark.asyncio
+async def test_hb061_final_missing_destination_rejected_and_post_interceptor_pre_registered() -> (
+    None
+):
+    """HB-061: missing target_node_id fails destination binding; immediate handler gets bound tenant."""
+    ibus = InProcessBus()
+
+    async def _stamp_tenant(m: Message) -> Message:
+        if m.type == MessageType.QUERY and not m.tenant_id:
+            return m.model_copy(update={"tenant_id": "tenant_bound"})
+        return m
+
+    ibus.add_interceptor(_stamp_tenant)
+    await ibus.start()
+    try:
+
+        async def _reply(m: Message) -> Message | None:
+            # First publish a reply missing target_node_id (should be rejected), then valid reply
+            bad_missing_tgt = Message(
+                type=MessageType.RESPONSE,
+                source_node_id="worker_x",
+                target_node_id="",
+                tenant_id="tenant_bound",
+                correlation_id=m.id,
+                topic="svc.bind.response",
+            )
+            await ibus.publish("svc.bind.response", bad_missing_tgt)
+            return m.create_response({"ok": True}).model_copy(update={"source_node_id": "worker_x"})
+
+        await ibus.subscribe("svc.bind", _reply)
+        req = Message(
+            id="req_bind_1",
+            type=MessageType.QUERY,
+            source_node_id="caller_x",
+            target_node_id="worker_x",
+            tenant_id="",
+            topic="svc.bind",
+        )
+        resp = await ibus.request("svc.bind", req, timeout=2.0)
+        assert resp.target_node_id == "caller_x"
+        assert resp.payload == {"ok": True}
+    finally:
+        await ibus.stop()
+
+
+@pytest.mark.asyncio
+async def test_hb062_hb063_final_silent_drop_unacknowledged_and_retry_succeeds() -> None:
+    """HB-062/HB-063: unacknowledged publish fails with unacknowledged and releases replay for retry."""
+
+    class _AckConfigurableBus:
+        def __init__(self, *, ack: bool) -> None:
+            self.ack = ack
+            self.published: list[tuple[str, Message]] = []
+
+        async def publish(self, topic: str, msg: Message) -> bool | None:
+            self.published.append((topic, msg))
+            return True if self.ack else None
+
+    sender = EnvelopeCipher()
+    recip = EnvelopeCipher()
+    env = sender.pack_envelope(recip.public_key_hex, "federation.sync", {"context_query": "hi"})
+
+    drop_bus = _AckConfigurableBus(ack=False)
+    mb = FederatedMailbox(bus=drop_bus, cipher=recip)
+    mb.register_peer("peer_a", sender.public_key_hex)
+
+    res_drop = await mb.receive_envelope(env)
+    assert res_drop["status"] == "unacknowledged"
+
+    # Transient drop released replay token so legitimate retry with healthy bus succeeds once
+    ok_bus = _AckConfigurableBus(ack=True)
+    mb.bus = ok_bus
+    res_retry = await mb.receive_envelope(env)
+    assert res_retry["status"] == "success"
+    assert (await mb.receive_envelope(env))["status"] == "error"  # second replay blocked
+
+
+def test_hb065_final_versioned_digest_required_unknown_version_and_legacy(tmp_path: Path) -> None:
+    """HB-065: require checksum on versioned snapshots, reject unknown version, gate legacy unversioned."""
+    import json
+
+    from hbllm.hcir.graph import CognitiveGraph, FactNode
+    from hbllm.hcir.stores.json_graph_store import JsonFileGraphStore
+
+    p = tmp_path / "ver_graph.json"
+    store = JsonFileGraphStore(p)
+    g = CognitiveGraph()
+    g.add_node(FactNode(id="f1", claim="one"))
+    store.save_graph(g)
+
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    # Stripped checksum on versioned snapshot
+    stripped = dict(raw)
+    stripped.pop("content_sha256", None)
+    p.write_text(json.dumps(stripped), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required content_sha256"):
+        store.load_graph()
+
+    # Unknown schema version
+    bad_ver = dict(raw, schema_version=99)
+    p.write_text(json.dumps(bad_ver), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported"):
+        store.load_graph()
+
+    # Unversioned legacy snapshot rejected by default, allowed with opt-in
+    legacy = {"nodes": raw["nodes"], "edges": raw["edges"]}
+    p.write_text(json.dumps(legacy), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unversioned"):
+        store.load_graph()
+    assert (
+        JsonFileGraphStore(p, allow_legacy_unversioned=True).load_graph().get_node("f1") is not None
+    )
+
+
+@pytest.mark.asyncio
+async def test_hb067_final_cancelled_reuse_and_closing_race_during_open(tmp_path: Path) -> None:
+    """HB-067: cancelling SELECT 1 closes popped handle; closing during open closes late handle."""
+    from hbllm.persistence.service import PersistenceService
+
+    svc = PersistenceService(data_dir=tmp_path)
+    pool = svc.register_store("race_pool", "race.db", max_connections=1)
+    c1 = await pool.acquire()
+    await pool.release(c1)
+
+    closed_reused = False
+    orig_exec = c1.execute
+
+    async def _cancel_select(sql: str, *args: Any, **kwargs: Any) -> Any:
+        if sql.strip().upper() == "SELECT 1":
+            raise asyncio.CancelledError()
+        return await orig_exec(sql, *args, **kwargs)
+
+    orig_close = c1.close
+
+    async def _spy_close() -> None:
+        nonlocal closed_reused
+        closed_reused = True
+        await orig_close()
+
+    with patch.object(c1, "execute", side_effect=_cancel_select):
+        with patch.object(c1, "close", side_effect=_spy_close):
+            with pytest.raises(asyncio.CancelledError):
+                await pool.acquire()
+    assert closed_reused is True
+
+    # Racing close_all while opening closes late-opened handle and raises RuntimeError
+    open_started = asyncio.Event()
+    proceed_open = asyncio.Event()
+    late_closed = False
+
+    class _LateConn:
+        async def close(self) -> None:
+            nonlocal late_closed
+            late_closed = True
+
+    async def _slow_open() -> Any:
+        open_started.set()
+        await proceed_open.wait()
+        return _LateConn()
+
+    with patch.object(pool, "_open_configured_connection", side_effect=_slow_open):
+        acq_task = asyncio.create_task(pool.acquire())
+        await open_started.wait()
+        await svc.close_all()
+        proceed_open.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            await acq_task
+    assert late_closed is True
+
+
+def test_hb070_final_no_registry_override_required_scope_confidence_cap_and_atomic_tx() -> None:
+    """HB-070: cannot override authoritative registry observations, requires scope, caps confidence, commits atomically."""
+    from hbllm.hcir.world.prediction_promotion import (
+        ObservedPredictionEvidence,
+        PredictionLifecycle,
+        PredictionPromotion,
+        PredictionState,
+    )
+    from hbllm.hcir.world.verification_gate import VerificationGate
+    from hbllm.hcir.world.world_context import WorldModelScope
+
+    scope = WorldModelScope(tenant_id="t_p", world_id="w_p")
+    auth_o1 = ObservedPredictionEvidence(
+        "o1", "pred_p", "cooled", trial_id="t1", scope_key=scope.to_key(), confidence=0.82
+    )
+    auth_o2 = ObservedPredictionEvidence(
+        "o2", "pred_p", "cooled", trial_id="t2", scope_key=scope.to_key(), confidence=0.84
+    )
+    promo = PredictionPromotion(
+        verification_gate=VerificationGate(min_confirmations=2, min_confidence=0.80),
+        observation_registry={"o1": auth_o1, "o2": auth_o2},
+    )
+
+    # 1. Omitted scope rejected when require_scope=True
+    assert (
+        promo.evaluate_and_promote(
+            "pred_p",
+            "act",
+            "cooled",
+            confidence=0.82,
+            predicted_outcome="cooled",
+            evidence_ids=["o1", "o2"],
+        )
+        is None
+    )
+
+    # 2. Caller cannot override registered observation with inflated/altered payload
+    spoof_o1 = ObservedPredictionEvidence(
+        "o1", "pred_p", "cooled", trial_id="t1", scope_key=scope.to_key(), confidence=0.99
+    )
+    assert (
+        promo.evaluate_and_promote(
+            "pred_p",
+            "act",
+            "cooled",
+            confidence=0.82,
+            predicted_outcome="cooled",
+            scope=scope,
+            observations=[spoof_o1, auth_o2],
+        )
+        is None
+    )
+
+    # 3. Caller confidence above observed mean confidence (0.83) rejected
+    assert (
+        promo.evaluate_and_promote(
+            "pred_p",
+            "act",
+            "cooled",
+            confidence=0.95,
+            predicted_outcome="cooled",
+            scope=scope,
+            evidence_ids=["o1", "o2"],
+        )
+        is None
+    )
+
+    # 4. Atomic commit_fn receives BOTH skill upsert and lifecycle VERIFIED transition
+    lc = PredictionLifecycle("pred_p")
+    lc.transition_to(PredictionState.EXECUTED)
+    lc.transition_to(PredictionState.OBSERVED, evidence_id="o1")
+    committed_ops: list[Any] = []
+
+    def _capture_tx(ops: list[Any]) -> bool:
+        committed_ops.extend(ops)
+        return True
+
+    rcpt = promo.evaluate_and_promote(
+        "pred_p",
+        "act",
+        "cooled",
+        confidence=0.83,
+        predicted_outcome="cooled",
+        scope=scope,
+        evidence_ids=["o1", "o2"],
+        lifecycle=lc,
+        commit_fn=_capture_tx,
+    )
+    assert rcpt is not None
+    assert lc.state == PredictionState.VERIFIED
+    assert len(committed_ops) == 2
+    assert committed_ops[1].changes["lifecycle_state"] == PredictionState.VERIFIED.value

@@ -213,17 +213,31 @@ class TestPersistentHomoiconicSkillRoundTrip:
         assert candidate_opt_node.lifecycle == NodeLifecycle.OBSERVED
         assert candidate_opt_node.bytecode_stream is not None
         opt_stream = InstructionStream.model_validate(candidate_opt_node.bytecode_stream)
-        opt_receipt = ExecutionReceipt(
-            execution_id="rcpt_opt_m2",
-            author="agent",
-            success=True,
-            instruction_stream_full_hash=opt_stream.compute_full_hash(),
-            semantic_stream_hash=opt_stream.compute_semantic_full_hash(),
-            capabilities_used=["motor.interact"],
-            outputs={"branch_mode": "live"},
+
+        # Execute the option via a real HCIRInterpreter on live branch to obtain authoritative receipt
+        ws_exec = TieredWorkspace(persistent_store=SQLiteEventStore(tmp_path / "m2_opt_exec.db"))
+        services_exec = KernelServices.create_default(
+            ws_exec.working_state, tiered_workspace=ws_exec
         )
-        opt_receipt.seal()
-        opt_skill_node = opt.to_skill_node(verified_receipt=opt_receipt)
+        ws_exec.working_state.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_NODE,
+                    node_data=GoalNode(id="g_opt", description="reach bottleneck").model_dump(),
+                )
+            ],
+            author="scene",
+        )
+        interp_exec = HCIRInterpreter(
+            ws_exec.working_state, services_exec, syscall_allowlist=SyscallAllowlist(strict=True)
+        )
+        exec_res, opt_receipt = await interp_exec.execute_with_receipt(opt_stream)
+        assert exec_res.success is True
+        opt_skill_node = opt.to_skill_node(
+            verified_receipt=opt_receipt,
+            authoritative_receipts=interp_exec.issued_receipt_digests,
+        )
+        assert opt_skill_node.lifecycle == NodeLifecycle.ACTIVE
 
         # 2. SkillCompiler compiles receipt to homoiconic SkillNode with bytecode_stream
         receipt = ExecutionReceipt(
