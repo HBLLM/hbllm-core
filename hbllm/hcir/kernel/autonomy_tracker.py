@@ -28,6 +28,7 @@ class AutonomyTracker:
     rejected_lessons: int = 0
     retirement_threshold: float = 0.98
     min_turns_for_retirement: int = 50
+    min_plan_turns_for_retirement: int | None = None
     require_plan_evidence: bool = True
 
     @property
@@ -52,15 +53,25 @@ class AutonomyTracker:
         ok = self.parse_hcir_success + self.plan_hcir_success + self.realize_hcir_success
         return ok / total
 
+    def _required_plan_turns(self) -> int:
+        raw = (
+            self.min_turns_for_retirement
+            if self.min_plan_turns_for_retirement is None
+            else self.min_plan_turns_for_retirement
+        )
+        return max(1, raw)
+
     @property
     def can_retire_llm(self) -> bool:
+        required_parse_realize = max(1, self.min_turns_for_retirement)
+        required_plan = self._required_plan_turns()
         plan_ok = (not self.require_plan_evidence and self.plan_attempts == 0) or (
-            self.plan_attempts >= self.min_turns_for_retirement
+            self.plan_attempts >= required_plan
             and self.hcir_plan_autonomy_rate >= self.retirement_threshold
         )
         return (
-            self.parse_attempts >= self.min_turns_for_retirement
-            and self.realize_attempts >= self.min_turns_for_retirement
+            self.parse_attempts >= required_parse_realize
+            and self.realize_attempts >= required_parse_realize
             and self.hcir_parse_autonomy_rate >= self.retirement_threshold
             and self.hcir_realize_autonomy_rate >= self.retirement_threshold
             and plan_ok
@@ -86,6 +97,7 @@ class AutonomyTracker:
             "parse_attempts": self.parse_attempts,
             "plan_attempts": self.plan_attempts,
             "realize_attempts": self.realize_attempts,
+            "min_plan_turns_for_retirement": self._required_plan_turns(),
             "require_plan_evidence": self.require_plan_evidence,
             "hcir_parse_autonomy_rate": round(self.hcir_parse_autonomy_rate, 4),
             "hcir_plan_autonomy_rate": round(self.hcir_plan_autonomy_rate, 4),

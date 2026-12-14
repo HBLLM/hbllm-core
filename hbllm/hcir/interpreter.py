@@ -698,7 +698,7 @@ class HCIRInterpreter:
         self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
         self._callable_closure_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self.issued_receipt_digests: dict[str, str] = {}
-        self._skill_assoc_index: dict[tuple[int, int], SpikingAssociativeIndex] = {}
+        self._skill_assoc_index: dict[tuple[Any, ...], SpikingAssociativeIndex] = {}
 
     def _target_context(
         self, ins: Instruction, frame: CallFrame
@@ -851,8 +851,11 @@ class HCIRInterpreter:
             candidate_nodes: list[Any] = exec_nodes
             fallback_nodes: list[Any] = []
             if len(exec_nodes) >= 24:
-                tier_sig = hash(tuple((id(ws), ws.current_version) for ws in workspaces))
-                cache_key = (id(active_ws), tier_sig)
+                cache_key: tuple[Any, ...] = (
+                    id(active_ws),
+                    active_ws.tenant_id,
+                    tuple((id(ws), ws.current_version) for ws in workspaces),
+                )
                 assoc = self._skill_assoc_index.get(cache_key)
                 if assoc is None or assoc.size != len(exec_nodes):
                     assoc = SpikingAssociativeIndex()

@@ -352,7 +352,11 @@ def _run_pure_hcir_graduation_cases(system: Any) -> dict[str, Any]:
 
     gc.collect()
 
-    tracker = AutonomyTracker(min_turns_for_retirement=50, retirement_threshold=0.98)
+    tracker = AutonomyTracker(
+        min_turns_for_retirement=50,
+        min_plan_turns_for_retirement=10,
+        retirement_threshold=0.98,
+    )
     system.services.extensions["autonomy_metrics"] = tracker
 
     outcomes: list[TurnOutcome] = []

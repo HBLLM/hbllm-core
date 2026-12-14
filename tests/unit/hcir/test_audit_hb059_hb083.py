@@ -692,6 +692,30 @@ def test_hb077_autonomy_tracker_calibration_and_capability_health() -> None:
     tracker.record_plan(False)
     assert tracker.can_retire_llm is False  # Failing plans block retirement
 
+    independent_plan_tracker = AutonomyTracker(
+        min_turns_for_retirement=3,
+        min_plan_turns_for_retirement=2,
+        retirement_threshold=0.9,
+    )
+    for _ in range(3):
+        independent_plan_tracker.record_parse(True)
+        independent_plan_tracker.record_realize(True)
+    independent_plan_tracker.record_plan(True)
+    assert independent_plan_tracker.can_retire_llm is False
+    independent_plan_tracker.record_plan(True)
+    assert independent_plan_tracker.can_retire_llm is True
+
+    zero_floor_tracker = AutonomyTracker(
+        min_turns_for_retirement=2,
+        min_plan_turns_for_retirement=0,
+        retirement_threshold=0.9,
+        require_plan_evidence=True,
+    )
+    for _ in range(2):
+        zero_floor_tracker.record_parse(True)
+        zero_floor_tracker.record_realize(True)
+    assert zero_floor_tracker.can_retire_llm is False
+
     cal = EpistemicCalibrator(num_bins=5)
     empty_rep = cal.evaluate_calibration("spatial", [], [])
     assert empty_rep.sample_count == 0
