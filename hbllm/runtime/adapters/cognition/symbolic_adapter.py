@@ -7,6 +7,7 @@ without invoking LLMs or consuming token budgets.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -28,9 +29,12 @@ class SymbolicCognitionAdapter:
         self,
         provider_id: str = "symbolic_reasoner",
         evidence_store: dict[str, Any] | None = None,
+        *,
+        require_freshness: bool = False,
     ) -> None:
         self._provider_id = provider_id
         self._evidence_store: dict[str, Any] = dict(evidence_store or {})
+        self._require_freshness = bool(require_freshness)
 
     @property
     def capability(self) -> ProviderCapability:
@@ -158,6 +162,31 @@ class SymbolicCognitionAdapter:
         return bool(actual == expected)
 
     @classmethod
+    def _extract_claim_targets(
+        cls,
+        request: CognitionRequest,
+        state: dict[str, Any],
+    ) -> tuple[set[str], dict[str, tuple[str, Any]]]:
+        """Extract exact canonical claim propositions and parsed constraint bindings."""
+        claims: set[str] = set()
+        parsed_constraints: dict[str, tuple[str, Any]] = {}
+        for raw_c in request.constraints:
+            parsed = cls._parse_constraint(raw_c)
+            if parsed is not None:
+                var, op, exp = parsed
+                norm_var = var.strip().lower()
+                claims.add(norm_var)
+                parsed_constraints[norm_var] = (op, exp)
+        if isinstance(state.get("proposition"), str) and state["proposition"].strip():
+            claims.add(state["proposition"].strip().lower())
+        if isinstance(state.get("claim"), str) and state["claim"].strip():
+            claims.add(state["claim"].strip().lower())
+        for g in request.goals:
+            if isinstance(g, str) and g.strip():
+                claims.add(g.strip().lower())
+        return claims, parsed_constraints
+
+    @classmethod
     def _classify_evidence(
         cls,
         val: Any,
@@ -165,109 +194,132 @@ class SymbolicCognitionAdapter:
         request: CognitionRequest,
         state: dict[str, Any],
         now_ts: float,
+        require_freshness: bool = False,
     ) -> str:
-        """Classify an evidence item as 'supports', 'refutes', or 'irrelevant'."""
-        if val is False or val is None:
-            return "refutes"
-        if isinstance(val, bool):
-            return "supports"
-        if isinstance(val, str):
-            norm = val.strip().lower()
-            if norm in ("false", "refuted", "contradicted", "denied", ""):
-                return "refutes"
-            if norm in ("true", "verified", "supported", "confirmed", "ok", "valid", "approved"):
-                return "supports"
-            return "irrelevant"
-        if isinstance(val, dict):
-            if val.get("refutes") is True or val.get("supports") is False:
-                return "refutes"
-            if val.get("verified") is False or val.get("ok") is False or val.get("valid") is False:
-                return "refutes"
-            verdict = str(val.get("verdict", val.get("status", ""))).strip().lower()
-            if verdict in ("refuted", "contradicted", "false", "denied", "rejected"):
-                return "refutes"
+        """Classify an evidence item as 'supports', 'refutes', or 'irrelevant'.
 
-            # Expiration / freshness check
+        Evaluates metadata, provenance, freshness, tenant/scope binding, and exact
+        proposition/polarity match BEFORE polarity classification so unrelated or
+        untrusted items never falsely support OR falsely refute a distinct claim.
+        """
+        # Reject bare bools, None, and unstructured strings as unbound evidence
+        if not isinstance(val, dict):
+            return "irrelevant"
+
+        # 1. Freshness & finite timestamp validation (fail closed on NaN/Inf/expired)
+        has_freshness = False
+        if "expires_at" in val or "valid_until" in val:
             exp = val.get("expires_at", val.get("valid_until"))
-            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and float(exp) < now_ts:
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)):
                 return "irrelevant"
-            if exp is not None and not isinstance(exp, (int, float)):
+            exp_f = float(exp)
+            if not math.isfinite(exp_f) or exp_f < now_ts:
                 return "irrelevant"
+            has_freshness = True
+
+        if "timestamp" in val or "ttl_s" in val:
             ts_val = val.get("timestamp")
             ttl_val = val.get("ttl_s")
+            if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+                return "irrelevant"
+            ts_f = float(ts_val)
+            if not math.isfinite(ts_f):
+                return "irrelevant"
+            if ttl_val is not None:
+                if isinstance(ttl_val, bool) or not isinstance(ttl_val, (int, float)):
+                    return "irrelevant"
+                ttl_f = float(ttl_val)
+                if not math.isfinite(ttl_f) or ttl_f < 0.0 or (ts_f + ttl_f) < now_ts:
+                    return "irrelevant"
+                has_freshness = True
+
+        need_fresh = bool(
+            require_freshness or state.get("require_freshness") or val.get("require_freshness")
+        )
+        if need_fresh and not has_freshness:
+            return "irrelevant"
+
+        # 2. Provenance & trust check
+        if val.get("trusted") is False or str(val.get("origin", "")).strip().lower() in (
+            "untrusted",
+            "unknown",
+            "synthetic_placeholder",
+        ):
+            return "irrelevant"
+
+        # 3. Asymmetric Tenant & Scope binding: if EITHER side sets tenant_id/scope, BOTH must match
+        req_tenant = state.get("tenant_id")
+        ev_tenant = val.get("tenant_id")
+        if ev_tenant is not None or req_tenant is not None:
             if (
-                isinstance(ts_val, (int, float))
-                and not isinstance(ts_val, bool)
-                and isinstance(ttl_val, (int, float))
-                and not isinstance(ttl_val, bool)
-                and (float(ts_val) + float(ttl_val)) < now_ts
+                ev_tenant is None
+                or req_tenant is None
+                or not str(ev_tenant).strip()
+                or str(ev_tenant) != str(req_tenant)
             ):
                 return "irrelevant"
 
-            # Provenance / trust check
-            if val.get("trusted") is False or str(val.get("origin", "")).strip().lower() in (
-                "untrusted",
-                "unknown",
-                "synthetic_placeholder",
-            ):
-                return "irrelevant"
-
-            # Tenant & scope binding check
-            req_tenant = state.get("tenant_id")
-            ev_tenant = val.get("tenant_id")
+        req_scope = state.get("scope")
+        ev_scope = val.get("scope")
+        if ev_scope is not None or req_scope is not None:
             if (
-                ev_tenant is not None
-                and req_tenant is not None
-                and str(ev_tenant) != str(req_tenant)
+                ev_scope is None
+                or req_scope is None
+                or not str(ev_scope).strip()
+                or str(ev_scope) != str(req_scope)
             ):
                 return "irrelevant"
-            req_scope = state.get("scope")
-            ev_scope = val.get("scope")
-            if ev_scope is not None and req_scope is not None and str(ev_scope) != str(req_scope):
+
+        # 4. Intent binding if specified on evidence
+        req_intent = (request.intent or "").strip().lower()
+        ev_intent = val.get("intent")
+        if ev_intent is not None:
+            if not req_intent or str(ev_intent).strip().lower() != req_intent:
                 return "irrelevant"
 
-            # Relevance binding against intent / proposition / subject / constraints
-            req_intent = (request.intent or "").strip().lower()
-            ev_intent = val.get("intent")
-            if ev_intent is not None:
-                if not req_intent or str(ev_intent).strip().lower() != req_intent:
+        # 5. Mandatory exact claim / proposition / polarity binding (NO substring matching!)
+        claims, parsed_constraints = cls._extract_claim_targets(request, state)
+        raw_prop = val.get(
+            "proposition",
+            val.get("claim", val.get("subject", val.get("predicate", val.get("target")))),
+        )
+        if not isinstance(raw_prop, str) or not raw_prop.strip():
+            return "irrelevant"
+        ev_prop = raw_prop.strip().lower()
+        if not claims or ev_prop not in claims:
+            return "irrelevant"
+
+        if ev_prop in parsed_constraints:
+            c_op, c_exp = parsed_constraints[ev_prop]
+            if "value" in val and c_op == "==" and not cls._typed_equals(val["value"], c_exp):
+                return "irrelevant"
+            if "polarity" in val:
+                ev_pol = cls._coerce_bool(val["polarity"])
+                if ev_pol is None:
+                    return "irrelevant"
+                if c_op == "bool" and ev_pol is not c_exp:
+                    return "irrelevant"
+                if c_op == "==" and isinstance(c_exp, bool) and ev_pol is not c_exp:
                     return "irrelevant"
 
-            ev_prop = val.get("proposition", val.get("subject", val.get("target")))
-            if ev_prop is not None:
-                ev_prop_str = str(ev_prop).strip().lower()
-                if not ev_prop_str:
-                    return "irrelevant"
-                candidates: set[str] = set()
-                if req_intent:
-                    candidates.add(req_intent)
-                for g in request.goals:
-                    if isinstance(g, str) and g.strip():
-                        candidates.add(g.strip().lower())
-                if isinstance(state.get("proposition"), str):
-                    candidates.add(state["proposition"].strip().lower())
-                if isinstance(state.get("belief"), str):
-                    candidates.add(state["belief"].strip().lower())
-                for c in request.constraints:
-                    parsed = cls._parse_constraint(c)
-                    if parsed is not None:
-                        candidates.add(parsed[0].strip().lower())
-                if ev_prop_str not in candidates and not any(
-                    ev_prop_str in cand for cand in candidates
-                ):
-                    return "irrelevant"
+        # 6. Classify polarity ONLY after relevance, scope, freshness, and claim binding succeed
+        if val.get("refutes") is True or val.get("supports") is False:
+            return "refutes"
+        if val.get("verified") is False or val.get("ok") is False or val.get("valid") is False:
+            return "refutes"
+        verdict = str(val.get("verdict", val.get("status", ""))).strip().lower()
+        if verdict in ("refuted", "contradicted", "false", "denied", "rejected"):
+            return "refutes"
 
-            # Explicit positive affirmation required — {} or {"foo": "bar"} cannot count as support
-            has_positive = (
-                val.get("supports") is True
-                or val.get("verified") is True
-                or val.get("ok") is True
-                or val.get("confirmed") is True
-                or val.get("valid") is True
-                or verdict in ("verified", "supported", "confirmed", "true", "valid", "approved")
-            )
-            return "supports" if has_positive else "irrelevant"
-        return "irrelevant"
+        has_positive = (
+            val.get("supports") is True
+            or val.get("verified") is True
+            or val.get("ok") is True
+            or val.get("confirmed") is True
+            or val.get("valid") is True
+            or verdict in ("verified", "supported", "confirmed", "true", "valid", "approved")
+        )
+        return "supports" if has_positive else "irrelevant"
 
     async def reason(self, request: CognitionRequest) -> ThoughtResult:
         """Evaluate typed constraints & evidence references without inflation or fabrication."""
@@ -324,7 +376,11 @@ class SymbolicCognitionAdapter:
             if ref in authoritative_evidence:
                 ev_val = authoritative_evidence[ref]
                 verdict_cls = self._classify_evidence(
-                    ev_val, request=request, state=state, now_ts=now_ts
+                    ev_val,
+                    request=request,
+                    state=state,
+                    now_ts=now_ts,
+                    require_freshness=self._require_freshness,
                 )
                 if verdict_cls == "refutes":
                     refuting_refs.append(ref)
@@ -335,7 +391,11 @@ class SymbolicCognitionAdapter:
             elif ref in state_evidence:
                 ev_val = state_evidence[ref]
                 verdict_cls = self._classify_evidence(
-                    ev_val, request=request, state=state, now_ts=now_ts
+                    ev_val,
+                    request=request,
+                    state=state,
+                    now_ts=now_ts,
+                    require_freshness=self._require_freshness,
                 )
                 if verdict_cls == "refutes":
                     refuting_refs.append(ref)
@@ -346,7 +406,11 @@ class SymbolicCognitionAdapter:
             elif ref in state:
                 ev_val = state[ref]
                 verdict_cls = self._classify_evidence(
-                    ev_val, request=request, state=state, now_ts=now_ts
+                    ev_val,
+                    request=request,
+                    state=state,
+                    now_ts=now_ts,
+                    require_freshness=self._require_freshness,
                 )
                 if verdict_cls == "refutes":
                     refuting_refs.append(ref)

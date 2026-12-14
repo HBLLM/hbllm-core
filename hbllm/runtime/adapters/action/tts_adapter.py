@@ -9,10 +9,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any
 
-from hbllm.runtime.providers.action import ActionIntent, ExecutionResult, ExecutionStatus
+from hbllm.runtime.providers.action import (
+    ActionIntent,
+    ExecutionResult,
+    ExecutionStatus,
+    parse_positive_backend_acknowledgement,
+)
 from hbllm.runtime.providers.capability import ProviderCapability
 
 logger = logging.getLogger(__name__)
@@ -31,6 +36,7 @@ class TTSActionAdapter:
         require_backend: bool = False,
         allow_simulation: bool = False,
         authority_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
+        precondition_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
     ) -> None:
         self._provider_id = provider_id
         self._backend = backend
@@ -38,6 +44,7 @@ class TTSActionAdapter:
         self._require_backend = require_backend
         self._allow_simulation = bool(allow_simulation) and not bool(require_backend)
         self._authority_verifier = authority_verifier
+        self._precondition_verifier = precondition_verifier
         self.speech_history: list[str] = []
 
     @property
@@ -79,6 +86,38 @@ class TTSActionAdapter:
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
+
+        if intent.preconditions:
+            if self._precondition_verifier is None:
+                return ExecutionResult(
+                    success=False,
+                    action_type=intent.action_type,
+                    execution_status=ExecutionStatus.FAILED,
+                    error=f"Unverified preconditions for 'speak': {intent.preconditions}",
+                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+            try:
+                pre_out = self._precondition_verifier(intent)
+                pre_ok, pre_reason = (
+                    (bool(pre_out[0]), str(pre_out[1]))
+                    if isinstance(pre_out, tuple)
+                    else (bool(pre_out), "")
+                )
+            except Exception as exc:
+                pre_ok, pre_reason = False, str(exc)
+            if not pre_ok:
+                return ExecutionResult(
+                    success=False,
+                    action_type=intent.action_type,
+                    execution_status=ExecutionStatus.FAILED,
+                    error=(
+                        "Preconditions not satisfied for 'speak'"
+                        f"{': ' + pre_reason if pre_reason else ''}"
+                    ),
+                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
 
         if self._authority_verifier is not None:
             try:
@@ -186,8 +225,8 @@ class TTSActionAdapter:
             return ExecutionResult(
                 success=False,
                 action_type=intent.action_type,
-                execution_status=ExecutionStatus.FAILED,
-                error="TTS synthesizer backend timed out",
+                execution_status=ExecutionStatus.UNKNOWN,
+                error="TTS synthesizer backend timed out; audio output outcome unknown",
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
@@ -201,66 +240,21 @@ class TTSActionAdapter:
                 provider_id=self._provider_id,
             )
 
-        if out is False:
+        status, simulated_flag, effect, ack_err = parse_positive_backend_acknowledgement(
+            out, adapter_label="TTS synthesizer backend"
+        )
+        if status != ExecutionStatus.EXECUTED:
             return ExecutionResult(
                 success=False,
                 action_type=intent.action_type,
-                execution_status=ExecutionStatus.FAILED,
-                error="TTS synthesizer backend reported failure (False)",
+                actual_effect=effect,
+                execution_status=status,
+                simulated=simulated_flag,
+                side_effects_observed=[],
+                error=ack_err or "TTS synthesizer backend did not confirm synthesis",
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
-        if out is None:
-            return ExecutionResult(
-                success=False,
-                action_type=intent.action_type,
-                execution_status=ExecutionStatus.UNKNOWN,
-                error="TTS synthesizer backend returned indeterminate None",
-                duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                provider_id=self._provider_id,
-            )
-        if isinstance(out, Mapping):
-            failed_flag = (
-                out.get("success") is False
-                or out.get("ok") is False
-                or out.get("executed") is False
-                or str(out.get("status", "")).strip().lower()
-                in ("failed", "error", "denied", "unavailable", "unknown")
-            )
-            if failed_flag:
-                err_detail = str(
-                    out.get("error") or out.get("reason") or out.get("status") or "tts_failed"
-                )
-                status_val = (
-                    ExecutionStatus.UNKNOWN
-                    if str(out.get("status", "")).strip().lower() == "unknown"
-                    else ExecutionStatus.FAILED
-                )
-                return ExecutionResult(
-                    success=False,
-                    action_type=intent.action_type,
-                    execution_status=status_val,
-                    error=f"TTS synthesizer backend failed: {err_detail}",
-                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                    provider_id=self._provider_id,
-                )
-            effect = str(
-                out.get("actual_effect")
-                or out.get("effect")
-                or out.get("message")
-                or f"Synthesized speech ({len(text)} chars): '{text}'"
-            ).strip()
-        else:
-            effect = str(out).strip()
-            if not effect:
-                return ExecutionResult(
-                    success=False,
-                    action_type=intent.action_type,
-                    execution_status=ExecutionStatus.UNKNOWN,
-                    error="TTS synthesizer backend returned empty outcome",
-                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                    provider_id=self._provider_id,
-                )
 
         self.speech_history.append(text)
         if len(self.speech_history) > _MAX_SPEECH_HISTORY:

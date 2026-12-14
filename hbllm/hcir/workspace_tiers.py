@@ -698,6 +698,10 @@ class TieredWorkspace:
                     author="tiered_workspace:reconcile",
                 )
 
+    def _has_durable_store(self) -> bool:
+        store = self.persistent.event_store
+        return store is not None and not isinstance(store, InMemoryEventStore)
+
     def _emit_transfer_ledger_event(
         self,
         event_type: EventType,
@@ -705,16 +709,67 @@ class TieredWorkspace:
         *,
         author: str,
         extra_ws: HCIRWorkspaceState | None = None,
+        required: bool = False,
     ) -> None:
-        """Append transfer-intent state transition to durable persistent ledger."""
+        """Append transfer-intent state transition to persistent ledger (fail-closed on durable/required failure)."""
         targets: list[HCIRWorkspaceState] = [self.persistent]
         if extra_ws is not None and extra_ws is not self.persistent:
             targets.append(extra_ws)
-        for ws in targets:
+        must_succeed = bool(required or self._has_durable_store())
+        for idx, ws in enumerate(targets):
             try:
                 ws.snapshot_manager.record_kernel_event(event_type, dict(payload), author=author)
             except Exception as exc:
                 logger.warning("Failed to record tier transfer ledger event: %s", exc)
+                if idx == 0 and must_succeed:
+                    raise RuntimeError(
+                        f"Durable tier transfer ledger write failed for {payload.get('transfer_id')}: {exc}"
+                    ) from exc
+
+    @staticmethod
+    def _has_source_remove_evidence(
+        source_ws: HCIRWorkspaceState, node_id: str, *, after_seq: int
+    ) -> bool:
+        """Confirm durable NODE_REMOVED evidence exists in source event log after `after_seq`."""
+        store = source_ws.event_store
+        if store is None:
+            return False
+        try:
+            events = store.get_events(
+                from_sequence=max(0, after_seq + 1),
+                event_types=[EventType.NODE_REMOVED, EventType.TRANSACTION_COMMITTED],
+            )
+        except Exception:
+            return False
+        for ev in events:
+            data = ev.data if isinstance(ev.data, dict) else {}
+            if ev.event_type == EventType.NODE_REMOVED and str(data.get("node_id", "")) == node_id:
+                return True
+            if ev.event_type == EventType.TRANSACTION_COMMITTED:
+                if any(
+                    str(op.get("op", "")) == "remove_node" and str(op.get("node_id", "")) == node_id
+                    for op in (data.get("operations") or ())
+                    if isinstance(op, dict)
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _confirm_dest_transfer_evidence(
+        dest_ws: HCIRWorkspaceState, intent: TierTransferIntent
+    ) -> bool:
+        """Prove destination node exists, matches copied digest, and agrees with transfer revision."""
+        dest_node = dest_ws.get_node(intent.node_id)
+        if dest_node is None or not intent.src_digest:
+            return False
+        if _node_state_digest(dest_node) != intent.src_digest:
+            return False
+        if intent.dest_after_version > 0 and dest_ws.current_version < intent.dest_after_version:
+            return False
+        if intent.dest_before_version > 0 and dest_ws.current_version <= intent.dest_before_version:
+            if intent.dest_after_version <= 0:
+                return False
+        return True
 
     def _hydrate_transfer_ledger(self) -> None:
         """Reconstruct unresolved and interrupted cross-tier transfers from durable event store."""
@@ -777,7 +832,7 @@ class TieredWorkspace:
                         src_digest=str(state.get("src_digest", "")),
                     )
                 )
-            elif phase == "dest_committed":
+            elif phase in ("dest_committed", "intent_started"):
                 edges_raw = state.get("dest_before_edges") or []
                 pending[tid] = TierTransferIntent(
                     transfer_id=tid,
@@ -799,7 +854,12 @@ class TieredWorkspace:
             self._pending_transfers = pending
 
     def reconcile_pending_transfers(self) -> int:
-        """Complete or safely compensate durable interrupted transfers after restart."""
+        """Complete or safely compensate durable interrupted transfers after restart.
+
+        Never removes a valid source copy unless destination content, digest, and
+        revision ownership are verified. Records an UnresolvedTierTransfer when state
+        is diverged or unverified.
+        """
         with self._transfer_lock:
             pending_items = list(self._pending_transfers.values())
         reconciled = 0
@@ -812,37 +872,10 @@ class TieredWorkspace:
             with _acquire_tier_locks(source_ws, dest_ws):
                 src_node = source_ws.get_node(intent.node_id)
                 dest_node = dest_ws.get_node(intent.node_id)
-                if src_node is None and dest_node is not None:
-                    self._emit_transfer_ledger_event(
-                        EventType.TRANSACTION_COMMITTED,
-                        {
-                            "tier_transfer_ledger": True,
-                            "transfer_id": intent.transfer_id,
-                            "phase": "committed",
-                            "node_id": intent.node_id,
-                            "from_tier": str(intent.from_tier),
-                            "to_tier": str(intent.to_tier),
-                        },
-                        author=author,
-                        extra_ws=dest_ws,
-                    )
-                    with self._transfer_lock:
-                        self._pending_transfers.pop(intent.transfer_id, None)
-                    reconciled += 1
-                    continue
-                if src_node is not None and (
-                    not intent.src_digest or _node_state_digest(src_node) == intent.src_digest
-                ):
-                    removed = source_ws.commit_operations(
-                        [
-                            TransactionOperation(
-                                op=TransactionOp.REMOVE_NODE, node_id=intent.node_id
-                            )
-                        ],
-                        author=author,
-                        grant=self.system_grant,
-                    )
-                    if removed.is_committed:
+                dest_verified = self._confirm_dest_transfer_evidence(dest_ws, intent)
+
+                if src_node is None:
+                    if dest_verified:
                         self._emit_transfer_ledger_event(
                             EventType.TRANSACTION_COMMITTED,
                             {
@@ -859,6 +892,118 @@ class TieredWorkspace:
                         with self._transfer_lock:
                             self._pending_transfers.pop(intent.transfer_id, None)
                         reconciled += 1
+                    else:
+                        self._record_unresolved_transfer(
+                            dest_ws=dest_ws,
+                            entry=UnresolvedTierTransfer(
+                                node_id=intent.node_id,
+                                from_tier=intent.from_tier,
+                                to_tier=intent.to_tier,
+                                dest_tx_id=intent.dest_tx_id,
+                                dest_before_version=intent.dest_before_version,
+                                dest_after_version=intent.dest_after_version,
+                                had_previous_dest=intent.had_previous_dest,
+                                reason="reconcile_source_absent_dest_unverified",
+                                timestamp=time.time(),
+                                transfer_id=intent.transfer_id,
+                                src_digest=intent.src_digest,
+                            ),
+                            author=author,
+                        )
+                    continue
+
+                # Source STILL exists: if interrupted at intent_started before destination mutated, close cleanly
+                if intent.phase == "intent_started" and not dest_verified:
+                    dest_matches_before = (dest_node is None and not intent.had_previous_dest) or (
+                        dest_node is not None
+                        and intent.dest_before_dump is not None
+                        and _node_state_digest(dest_node)
+                        == _node_state_digest(intent.dest_before_dump)
+                    )
+                    if dest_matches_before:
+                        self._emit_transfer_ledger_event(
+                            EventType.TRANSACTION_COMPENSATED,
+                            {
+                                "tier_transfer_ledger": True,
+                                "transfer_id": intent.transfer_id,
+                                "phase": "compensated",
+                                "node_id": intent.node_id,
+                                "from_tier": str(intent.from_tier),
+                                "to_tier": str(intent.to_tier),
+                                "note": "crashed_before_dest_commit",
+                            },
+                            author=author,
+                            extra_ws=dest_ws,
+                        )
+                        with self._transfer_lock:
+                            self._pending_transfers.pop(intent.transfer_id, None)
+                        reconciled += 1
+                        continue
+
+                if not dest_verified:
+                    # Destination missing or diverged: NEVER delete valid source copy!
+                    self._record_unresolved_transfer(
+                        dest_ws=dest_ws,
+                        entry=UnresolvedTierTransfer(
+                            node_id=intent.node_id,
+                            from_tier=intent.from_tier,
+                            to_tier=intent.to_tier,
+                            dest_tx_id=intent.dest_tx_id,
+                            dest_before_version=intent.dest_before_version,
+                            dest_after_version=intent.dest_after_version,
+                            had_previous_dest=intent.had_previous_dest,
+                            reason="reconcile_dest_missing_or_diverged",
+                            timestamp=time.time(),
+                            transfer_id=intent.transfer_id,
+                            src_digest=intent.src_digest,
+                        ),
+                        author=author,
+                    )
+                    continue
+
+                if _node_state_digest(src_node) != intent.src_digest:
+                    # Source changed concurrently after transfer started: preserve newer source!
+                    self._record_unresolved_transfer(
+                        dest_ws=dest_ws,
+                        entry=UnresolvedTierTransfer(
+                            node_id=intent.node_id,
+                            from_tier=intent.from_tier,
+                            to_tier=intent.to_tier,
+                            dest_tx_id=intent.dest_tx_id,
+                            dest_before_version=intent.dest_before_version,
+                            dest_after_version=intent.dest_after_version,
+                            had_previous_dest=intent.had_previous_dest,
+                            reason="reconcile_source_modified_after_staging",
+                            timestamp=time.time(),
+                            transfer_id=intent.transfer_id,
+                            src_digest=intent.src_digest,
+                        ),
+                        author=author,
+                    )
+                    continue
+
+                removed = source_ws.commit_operations(
+                    [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=intent.node_id)],
+                    author=author,
+                    grant=self.system_grant,
+                )
+                if removed.is_committed:
+                    self._emit_transfer_ledger_event(
+                        EventType.TRANSACTION_COMMITTED,
+                        {
+                            "tier_transfer_ledger": True,
+                            "transfer_id": intent.transfer_id,
+                            "phase": "committed",
+                            "node_id": intent.node_id,
+                            "from_tier": str(intent.from_tier),
+                            "to_tier": str(intent.to_tier),
+                        },
+                        author=author,
+                        extra_ws=dest_ws,
+                    )
+                    with self._transfer_lock:
+                        self._pending_transfers.pop(intent.transfer_id, None)
+                    reconciled += 1
         return reconciled
 
     def get_retention_policy(self, tier: WorkspaceTier) -> TierRetentionPolicy:
@@ -1242,6 +1387,7 @@ class TieredWorkspace:
                 },
                 author=author,
                 extra_ws=dest_ws,
+                required=True,
             )
 
             moved = dest_ws.commit_operations(
@@ -1308,6 +1454,9 @@ class TieredWorkspace:
             source_exc: Exception | None = None
             removed = None
             cas_conflict = False
+            src_seq_before = (
+                source_ws.event_store.latest_sequence() if source_ws.event_store is not None else 0
+            )
             if not source_cas_ok:
                 cas_conflict = True
             else:
@@ -1343,10 +1492,17 @@ class TieredWorkspace:
                 logger.info("Demoted node %s from %s to %s", node_id, from_tier, to_tier)
                 return True
 
-            # If source removal committed durably before raising post-commit, keep destination copy!
+            # Require BOTH absence AND durable NODE_REMOVED event evidence before accepting source delete!
             if source_exc is not None and source_ws.get_node(node_id) is None:
                 dest_current = dest_ws.get_node(node_id)
-                if dest_current is not None and _node_state_digest(dest_current) == src_digest:
+                durable_removed = self._has_source_remove_evidence(
+                    source_ws, node_id, after_seq=src_seq_before
+                )
+                if (
+                    durable_removed
+                    and dest_current is not None
+                    and _node_state_digest(dest_current) == src_digest
+                ):
                     self._emit_transfer_ledger_event(
                         EventType.TRANSACTION_COMMITTED,
                         {
@@ -1371,6 +1527,24 @@ class TieredWorkspace:
                         to_tier,
                     )
                     return True
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=f"ambiguous_source_post_commit:{type(source_exc).__name__}",
+                    timestamp=time.time(),
+                    transfer_id=transfer_id,
+                    src_digest=src_digest,
+                )
+                self._record_unresolved_transfer(dest_ws=dest_ws, entry=entry, author=author)
+                raise RuntimeError(
+                    f"TieredWorkspace.demote source removal outcome ambiguous for node {node_id} "
+                    f"({from_tier} -> {to_tier})"
+                ) from source_exc
 
             logger.warning(
                 "Demote source removal failed for node %s (%s -> %s); compensating destination",

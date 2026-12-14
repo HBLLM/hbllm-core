@@ -227,6 +227,8 @@ class KernelServices:
     intervention_service: Any | None = None
     feedback_assimilator: Any | None = None
     personalization_service: Any | None = None
+    learner_ledger_db_path: Path | None = None
+    dedup_db_path: Path | None = None
     receipt_ledger: ExecutionReceiptLedger = field(default_factory=ExecutionReceiptLedger)
 
     @property
@@ -353,7 +355,29 @@ class KernelServices:
         tx_mgr = TransactionManager(workspace, verification_stages=pipeline, event_bus=event_bus)
         sandbox_mgr = CapabilitySandboxManager()
         resolver = CapabilityResolver(sandbox_manager=sandbox_mgr)
-        world_k = WorldKernel(workspace, receipt_lookup=receipt_ledger.as_read_only())
+        effective_tenant = getattr(tiered_workspace, "tenant_id", None) or getattr(
+            workspace, "tenant_id", None
+        )
+        dedup_db_path: Path | None = None
+        learner_ledger_db_path: Path | None = None
+        if span_store_db_path is not None:
+            base_dir = Path(span_store_db_path).parent
+            if effective_tenant:
+                safe_tid = "".join(
+                    ch if (ch.isalnum() or ch in ("-", "_")) else "_"
+                    for ch in str(effective_tenant)
+                )
+                scope_dir = base_dir / "tenants" / (safe_tid or "default")
+            else:
+                scope_dir = base_dir
+            dedup_db_path = scope_dir / "option_dedup.db"
+            learner_ledger_db_path = scope_dir / "library_learner_inbox.db"
+        world_k = WorldKernel(
+            workspace,
+            receipt_lookup=receipt_ledger.as_read_only(),
+            dedup_db_path=dedup_db_path,
+            tenant_id=effective_tenant,
+        )
 
         least_privilege_in_memory = CapabilityPermissions(
             allow_filesystem=False,
@@ -706,5 +730,7 @@ class KernelServices:
             intervention_service=intervention_svc,
             feedback_assimilator=feedback_svc,
             personalization_service=personalization_svc,
+            learner_ledger_db_path=learner_ledger_db_path,
+            dedup_db_path=dedup_db_path,
             receipt_ledger=receipt_ledger,
         )

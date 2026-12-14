@@ -215,6 +215,7 @@ class StreamRecordOutcome:
     receipt_key: str | None = None
     trial_id: str | None = None
     fence_token: int | None = None
+    durable_persisted: bool = False
 
 
 @dataclass
@@ -643,9 +644,19 @@ class LibraryLearner:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS learner_consolidated_traces (
+                    skill_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL,
+                    consolidated_at REAL NOT NULL,
+                    PRIMARY KEY (skill_id, trace_id)
+                )
+                """
+            )
 
     def hydrate_inbox(self) -> int:
-        """Reload durable wake traces from the SQLite inbox ledger after restart."""
+        """Reload durable wake traces and consolidation state from SQLite after restart."""
         if self._ledger_db_path is None:
             return 0
         loaded = 0
@@ -656,6 +667,13 @@ class LibraryLearner:
                     "episode_epoch, capabilities_json, epistemic_modality, human_reward, stream_json "
                     "FROM learner_wake_inbox ORDER BY accepted_at ASC, trace_id ASC"
                 ).fetchall()
+                consolidated_rows = conn.execute(
+                    "SELECT skill_id, trace_id FROM learner_consolidated_traces"
+                ).fetchall()
+            for skill_id, trace_id in consolidated_rows:
+                self._consolidated_trace_ids_by_skill.setdefault(str(skill_id), set()).add(
+                    str(trace_id)
+                )
             for row in rows:
                 tenant_scope = str(row[0] or "")
                 rkey = str(row[1])
@@ -699,6 +717,73 @@ class LibraryLearner:
 
     def attach_episodic_cortex(self, cortex: Any) -> None:
         self._episodic_cortex = cortex
+
+    def query_receipt_status(
+        self,
+        receipt_key: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> StreamRecordOutcome:
+        """Query authoritative durable/in-memory acceptance state for a receipt key."""
+        clean_rkey = receipt_key.strip() if isinstance(receipt_key, str) else ""
+        if not clean_rkey:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="empty_receipt_key",
+            )
+        effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
+        tenant_scope = str(effective_tenant or "")
+        with self._lock:
+            if self._ledger_db_path is not None:
+                with closing(self._connect_inbox()) as conn:
+                    row = conn.execute(
+                        "SELECT trace_id, tenant_scope, trial_id, fence_token "
+                        "FROM learner_wake_inbox WHERE receipt_key = ?",
+                        (clean_rkey,),
+                    ).fetchone()
+                if row is not None:
+                    row_tid = str(row[1] or "")
+                    if tenant_scope and row_tid and row_tid != tenant_scope:
+                        return StreamRecordOutcome(
+                            disposition="rejected",
+                            accepted=False,
+                            reason="tenant_mismatch_for_receipt",
+                            receipt_key=clean_rkey,
+                        )
+                    return StreamRecordOutcome(
+                        disposition="already_accepted",
+                        accepted=True,
+                        reason="durable_inbox_hit",
+                        trace_id=str(row[0]),
+                        receipt_key=clean_rkey,
+                        trial_id=str(row[2] or "") or None,
+                        fence_token=int(row[3]) if row[3] is not None else None,
+                        durable_persisted=True,
+                    )
+                return StreamRecordOutcome(
+                    disposition="unknown",
+                    accepted=False,
+                    reason="not_present_in_durable_inbox",
+                    receipt_key=clean_rkey,
+                )
+            existing_tid = self._accepted_receipt_tenants.get((tenant_scope, clean_rkey))
+            if existing_tid is not None:
+                return StreamRecordOutcome(
+                    disposition="already_accepted",
+                    accepted=True,
+                    reason="volatile_memory_hit",
+                    trace_id=existing_tid,
+                    receipt_key=clean_rkey,
+                    durable_persisted=False,
+                )
+            return StreamRecordOutcome(
+                disposition="unknown",
+                accepted=False,
+                reason="not_present",
+                receipt_key=clean_rkey,
+                durable_persisted=False,
+            )
 
     def record_stream(
         self,
@@ -787,6 +872,7 @@ class LibraryLearner:
                         receipt_key=clean_receipt_key,
                         trial_id=clean_trial_id,
                         fence_token=fence_token,
+                        durable_persisted=self._ledger_db_path is not None,
                     )
                 for wt in self.wake_traces:
                     if wt.receipt_key == clean_receipt_key and (wt.tenant_id or "") == tenant_scope:
@@ -801,22 +887,8 @@ class LibraryLearner:
                             receipt_key=clean_receipt_key,
                             trial_id=clean_trial_id,
                             fence_token=fence_token,
+                            durable_persisted=self._ledger_db_path is not None,
                         )
-
-            if fence_checker is not None:
-                try:
-                    fence_valid = bool(fence_checker())
-                except Exception:
-                    fence_valid = False
-                if not fence_valid:
-                    return StreamRecordOutcome(
-                        disposition="rejected",
-                        accepted=False,
-                        reason="stale_or_invalid_fence",
-                        receipt_key=clean_receipt_key,
-                        trial_id=clean_trial_id,
-                        fence_token=fence_token,
-                    )
 
             caps = list(capabilities_used) or [
                 str(ins.params["capability"])
@@ -825,14 +897,32 @@ class LibraryLearner:
             ]
             trace_id = f"wt_{len(self.wake_traces)}_{uuid.uuid4().hex[:6]}"
             stream_copy = stream.model_copy(deep=True)
+            durable_persisted = False
 
             if self._ledger_db_path is not None and clean_receipt_key:
                 now_ts = time.time()
                 with closing(self._connect_inbox()) as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
+                        # Enforce fence atomically under the SQLite writer lock before insert
+                        if fence_checker is not None:
+                            try:
+                                fence_valid = bool(fence_checker())
+                            except Exception:
+                                fence_valid = False
+                            if not fence_valid:
+                                conn.execute("ROLLBACK")
+                                return StreamRecordOutcome(
+                                    disposition="rejected",
+                                    accepted=False,
+                                    reason="stale_or_invalid_fence",
+                                    receipt_key=clean_receipt_key,
+                                    trial_id=clean_trial_id,
+                                    fence_token=fence_token,
+                                    durable_persisted=False,
+                                )
                         row = conn.execute(
-                            "SELECT trace_id, tenant_scope FROM learner_wake_inbox "
+                            "SELECT trace_id, tenant_scope, trial_id, fence_token FROM learner_wake_inbox "
                             "WHERE receipt_key = ?",
                             (clean_receipt_key,),
                         ).fetchone()
@@ -848,6 +938,7 @@ class LibraryLearner:
                                     receipt_key=clean_receipt_key,
                                     trial_id=clean_trial_id,
                                     fence_token=fence_token,
+                                    durable_persisted=True,
                                 )
                             self._accepted_receipt_tenants[(tenant_scope, clean_receipt_key)] = (
                                 row_trace_id
@@ -859,8 +950,9 @@ class LibraryLearner:
                                 reason="duplicate_receipt_key",
                                 trace_id=row_trace_id,
                                 receipt_key=clean_receipt_key,
-                                trial_id=clean_trial_id,
-                                fence_token=fence_token,
+                                trial_id=str(row[2] or "") or clean_trial_id,
+                                fence_token=int(row[3]) if row[3] is not None else fence_token,
+                                durable_persisted=True,
                             )
                         conn.execute(
                             "INSERT INTO learner_wake_inbox "
@@ -883,9 +975,25 @@ class LibraryLearner:
                             ),
                         )
                         conn.execute("COMMIT")
+                        durable_persisted = True
                     except Exception:
                         conn.execute("ROLLBACK")
                         raise
+            elif fence_checker is not None:
+                try:
+                    fence_valid = bool(fence_checker())
+                except Exception:
+                    fence_valid = False
+                if not fence_valid:
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="stale_or_invalid_fence",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                        durable_persisted=False,
+                    )
 
             if clean_receipt_key:
                 if len(self._seen_receipt_order) >= self._max_seen_receipts:
@@ -921,15 +1029,29 @@ class LibraryLearner:
                 receipt_key=clean_receipt_key,
                 trial_id=clean_trial_id,
                 fence_token=fence_token,
+                durable_persisted=durable_persisted,
             )
 
     def apply_feedback_weight(self, trace_id: str, reward: float) -> bool:
         """Attach or update a human reward weight on a buffered wake trace."""
-        for rec in self.wake_traces:
-            if rec.trace_id == trace_id:
-                rec.human_reward = float(reward)
-                return True
-        return False
+        with self._lock:
+            for rec in self.wake_traces:
+                if rec.trace_id == trace_id:
+                    rec.human_reward = float(reward)
+                    if self._ledger_db_path is not None and rec.receipt_key:
+                        with closing(self._connect_inbox()) as conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            try:
+                                conn.execute(
+                                    "UPDATE learner_wake_inbox SET human_reward = ? WHERE trace_id = ?",
+                                    (float(reward), trace_id),
+                                )
+                                conn.execute("COMMIT")
+                            except Exception:
+                                conn.execute("ROLLBACK")
+                                raise
+                    return True
+            return False
 
     def record_receipt(
         self,
@@ -1261,12 +1383,31 @@ class LibraryLearner:
                 tiered_workspace.notify_commit()
 
         if commit_ok:
+            new_consolidated: list[tuple[str, str]] = []
             for sid, node in staged_nodes.items():
                 self.promoted_skills[sid] = node
                 tids = self._consolidated_trace_ids_by_skill.setdefault(sid, set())
-                tids.update(staged_trace_ids.get(sid, set()))
+                newly = staged_trace_ids.get(sid, set())
+                for tid in newly:
+                    if tid not in tids:
+                        new_consolidated.append((sid, tid))
+                tids.update(newly)
                 if len(tids) > 512:
                     self._consolidated_trace_ids_by_skill[sid] = set(sorted(tids)[-512:])
+            if self._ledger_db_path is not None and new_consolidated:
+                now_c = time.time()
+                with closing(self._connect_inbox()) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO learner_consolidated_traces "
+                            "(skill_id, trace_id, consolidated_at) VALUES (?, ?, ?)",
+                            [(sid, tid, now_c) for sid, tid in new_consolidated],
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
         else:
             newly_promoted = []
             total_mdl_gain = 0.0

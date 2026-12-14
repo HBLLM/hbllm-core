@@ -709,11 +709,14 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     )
     assert res_missing_ev.confidence == 0.0
 
-    # Consistent grounded state + satisfied constraints + present evidence produces verified result
+    # Consistent grounded state + satisfied constraints + present claim-bound evidence produces verified result
     res_ok = await adapter.reason(
         CognitionRequest(
             intent="verify",
-            cognitive_state_summary={"mode": "safe", "ev_1": {"ok": True}},
+            cognitive_state_summary={
+                "mode": "safe",
+                "ev_1": {"ok": True, "proposition": "mode", "value": "safe"},
+            },
             constraints=["mode == safe"],
             evidence_refs=["ev_1"],
         )
@@ -752,13 +755,17 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     res_refuting_ev = await adapter.reason(
         CognitionRequest(
             intent="verify",
-            cognitive_state_summary={"mode": "safe", "ev_bad": {"supports": False}},
+            cognitive_state_summary={
+                "mode": "safe",
+                "ev_bad": {"supports": False, "proposition": "mode", "value": "safe"},
+            },
             constraints=["mode == safe"],
             evidence_refs=["ev_bad"],
         )
     )
     assert res_refuting_ev.confidence == 0.0
     assert res_refuting_ev.evidence_produced == []
+    assert "contradicted" in res_refuting_ev.conclusion
 
     # Confidence must remain strictly invariant under irrelevant state keys and duplicate evidence_refs
     res_inflated = await adapter.reason(
@@ -766,7 +773,7 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
             intent="verify",
             cognitive_state_summary={
                 "mode": "safe",
-                "ev_1": {"ok": True},
+                "ev_1": {"ok": True, "proposition": "mode", "value": "safe"},
                 "noise_a": 1,
                 "noise_b": "two",
                 "noise_c": [3, 4],
@@ -778,7 +785,7 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     assert res_inflated.confidence == res_ok.confidence
     assert res_inflated.evidence_produced == ["sym_ev_1"]
 
-    # Dotted nested state path & configured evidence_store with empty cognitive_state_summary
+    # Dotted nested state path & configured exact claim/scope/tenant-bound evidence_store
     res_nested = await adapter.reason(
         CognitionRequest(
             intent="verify",
@@ -788,11 +795,39 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     )
     assert 0.5 <= res_nested.confidence <= 0.95
 
-    store_adapter = SymbolicCognitionAdapter(evidence_store={"auth_ev": {"verified": True}})
+    store_adapter = SymbolicCognitionAdapter(
+        evidence_store={
+            "unbound_ev": {"verified": True},
+            "auth_ev": {
+                "verified": True,
+                "proposition": "robot_safe",
+                "tenant_id": "tenant_a",
+                "scope": "world_1",
+            },
+        }
+    )
+    # Unbound {'verified': True} without proposition/scope MUST fail closed (confidence == 0.0)
+    res_unbound = await store_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={
+                "tenant_id": "tenant_a",
+                "scope": "world_1",
+                "proposition": "robot_safe",
+            },
+            evidence_refs=["unbound_ev"],
+        )
+    )
+    assert res_unbound.confidence == 0.0
+
     res_store_only = await store_adapter.reason(
         CognitionRequest(
             intent="verify",
-            cognitive_state_summary={},
+            cognitive_state_summary={
+                "tenant_id": "tenant_a",
+                "scope": "world_1",
+                "proposition": "robot_safe",
+            },
             evidence_refs=["auth_ev"],
         )
     )
@@ -808,18 +843,49 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     )
     assert res_random_only.confidence == 0.0
 
-    # HB-119 P1: empty dict {}, unrelated string, expired/wrong-scope/mismatched/untrusted evidence fail closed (NEVER 0.75)
+    # HB-119 P1: empty dict {}, bare bools/strings, substring proposition, NaN expiry, missing tenant on request, unrelated refutation
     for bad_ev in (
         {},
+        True,
+        "verified",
         "unrelated",
         {"foo": "bar"},
-        {"verified": True, "expires_at": 1.0},
-        {"verified": True, "timestamp": 1.0, "ttl_s": 5.0},
-        {"verified": True, "tenant_id": "tenant_other"},
-        {"verified": True, "scope": "scope_other"},
-        {"verified": True, "trusted": False},
-        {"verified": True, "intent": "unrelated_intent"},
-        {"verified": True, "proposition": "other_proposition"},
+        {"verified": True, "proposition": "robot_safe", "expires_at": float("nan")},
+        {"verified": True, "proposition": "robot_safe", "timestamp": float("nan"), "ttl_s": 5.0},
+        {"verified": True, "proposition": "robot_safe", "expires_at": 1.0},
+        {"verified": True, "proposition": "robot_safe", "timestamp": 1.0, "ttl_s": 5.0},
+        {
+            "verified": True,
+            "proposition": "robot",
+            "tenant_id": "tenant_a",
+            "scope": "scope_a",
+        },  # substring cannot match!
+        {
+            "verified": True,
+            "proposition": "robot_safe",
+            "tenant_id": "tenant_other",
+            "scope": "scope_a",
+        },
+        {
+            "verified": True,
+            "proposition": "robot_safe",
+            "tenant_id": "tenant_a",
+            "scope": "scope_other",
+        },
+        {
+            "verified": True,
+            "proposition": "robot_safe",
+            "tenant_id": "tenant_a",
+            "scope": "scope_a",
+            "trusted": False,
+        },
+        {
+            "verified": True,
+            "proposition": "robot_safe",
+            "intent": "unrelated_intent",
+            "tenant_id": "tenant_a",
+            "scope": "scope_a",
+        },
     ):
         bad_adapter = SymbolicCognitionAdapter(evidence_store={"bad_ev": bad_ev})
         bad_res = await bad_adapter.reason(
@@ -835,6 +901,43 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
         )
         assert bad_res.confidence == 0.0
         assert bad_res.evidence_produced == []
+
+    # Evidence for another tenant when request omits tenant_id/scope MUST NOT be accepted
+    omitted_scope_res = await store_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"proposition": "robot_safe"},
+            evidence_refs=["auth_ev"],
+        )
+    )
+    assert omitted_scope_res.confidence == 0.0
+
+    # Unrelated negative evidence cannot veto/contradict a different proposition (returns unknown, not contradicted)
+    unrelated_neg = await SymbolicCognitionAdapter(
+        evidence_store={"neg_ev": {"supports": False, "proposition": "unrelated_claim"}}
+    ).reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"proposition": "robot_safe"},
+            evidence_refs=["neg_ev"],
+        )
+    )
+    assert unrelated_neg.confidence == 0.0
+    assert not unrelated_neg.conclusion.startswith("contradicted")
+
+    # require_freshness=True rejects valid-looking evidence missing finite expiry
+    fresh_adapter = SymbolicCognitionAdapter(
+        evidence_store={"auth_ev": {"verified": True, "proposition": "robot_safe"}},
+        require_freshness=True,
+    )
+    stale_res = await fresh_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"proposition": "robot_safe"},
+            evidence_refs=["auth_ev"],
+        )
+    )
+    assert stale_res.confidence == 0.0
 
 
 @pytest.mark.asyncio

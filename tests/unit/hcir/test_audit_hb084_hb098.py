@@ -142,7 +142,22 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
         calls.append(intent.target)
         return "deleted"
 
-    wired = SystemActionAdapter(executor=_exec)
+    # Privileged action WITHOUT bound authority_verifier is denied even if label says admin
+    unverified_priv = SystemActionAdapter(executor=_exec)
+    r_no_verif = asyncio.run(
+        unverified_priv.execute(
+            ActionIntent(action_type="delete_file", target="/tmp/ok", authorization="admin")
+        )
+    )
+    assert r_no_verif.success is False
+    assert r_no_verif.execution_status == "failed"
+    assert calls == []
+
+    # With injected executor & bound authority_verifier, privileged action succeeds honestly
+    wired = SystemActionAdapter(
+        executor=_exec,
+        authority_verifier=lambda i: i.authorization in ("admin", "safety_override"),
+    )
     r4 = asyncio.run(
         wired.execute(
             ActionIntent(action_type="delete_file", target="/tmp/ok", authorization="admin")
@@ -154,29 +169,49 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
     assert r4.side_effects_observed == ["deleted"]
     assert calls == ["/tmp/ok"]
 
-    # Backend returning False, None, failing dict, timeout, or authority rejection fails closed
-    assert (
-        asyncio.run(
-            SystemActionAdapter(executor=lambda _i: False).execute(
+    # Contradictory/empty/simulated/generic-message/non-stringifiable executor outputs fail closed
+    from hbllm.runtime.providers.action import ExecutionResult, ExecutionStatus
+
+    for bad_ret, expected_status in (
+        (False, "failed"),
+        (None, "unknown"),
+        (True, "unknown"),
+        ({}, "unknown"),
+        ({"status": "simulated"}, "simulated"),
+        ({"status": "simulated", "ok": True}, "unknown"),
+        ({"ok": True, "success": False}, "unknown"),
+        ({"ok": True}, "unknown"),  # no observed effect!
+        ({"message": "generic info without positive ack"}, "unknown"),
+        ({"ok": False, "error": "perm"}, "failed"),
+        (object(), "unknown"),
+    ):
+        res_bad = asyncio.run(
+            SystemActionAdapter(executor=lambda _i, _v=bad_ret: _v).execute(
                 ActionIntent(action_type="notify", target="u", authorization="user")
             )
-        ).execution_status
-        == "failed"
-    )
-    assert (
-        asyncio.run(
-            SystemActionAdapter(executor=lambda _i: None).execute(
-                ActionIntent(action_type="notify", target="u", authorization="user")
+        )
+        assert res_bad.success is False
+        assert res_bad.execution_status == expected_status
+        assert res_bad.side_effects_observed == []
+
+    # Unverified preconditions denied fail-closed
+    res_pre = asyncio.run(
+        wired.execute(
+            ActionIntent(
+                action_type="notify",
+                target="u",
+                authorization="user",
+                preconditions=["door_locked == True"],
             )
-        ).execution_status
-        == "unknown"
-    )
-    dict_fail = asyncio.run(
-        SystemActionAdapter(executor=lambda _i: {"ok": False, "error": "perm"}).execute(
-            ActionIntent(action_type="notify", target="u", authorization="user")
         )
     )
-    assert dict_fail.success is False and dict_fail.execution_status == "failed"
+    assert res_pre.success is False and "preconditions" in res_pre.error.lower()
+
+    # ExecutionResult enforces strict status consistency
+    with pytest.raises(ValueError):
+        ExecutionResult(success=True, execution_status=ExecutionStatus.FAILED)
+    with pytest.raises(ValueError):
+        ExecutionResult(success=True, execution_status=ExecutionStatus.SIMULATED, simulated=True)
 
     async def _slow_exec(_i: ActionIntent) -> str:
         await asyncio.sleep(0.05)
@@ -187,7 +222,10 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
             ActionIntent(action_type="notify", target="u", authorization="user", max_duration_ms=5)
         )
     )
-    assert timed_out.success is False and "timed out" in timed_out.error.lower()
+    assert timed_out.success is False
+    assert timed_out.execution_status == "unknown"
+    assert timed_out.side_effects_observed == []
+    assert "timed out" in timed_out.error.lower()
 
     auth_denied = asyncio.run(
         SystemActionAdapter(

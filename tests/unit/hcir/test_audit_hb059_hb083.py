@@ -3279,3 +3279,156 @@ async def test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence(
     assert len(recovered_learner.wake_traces) == 1
     assert recovered_eng._dedup_store is not None
     assert recovered_eng._dedup_store.pending_outbox_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_hb071_canonical_persistent_boot_volatile_rejection_and_replay(
+    tmp_path: Path,
+) -> None:
+    """HB-071: canonical boot wires durable inbox/outbox, rejects volatile/mismatched acks, & recovers across restarts."""
+    from hbllm.hcir.bytecode import InstructionStream
+    from hbllm.hcir.graph import GoalNode
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.skills.library_learner import LibraryLearner, StreamRecordOutcome
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    mem_dir = tmp_path / "canonical_persistent"
+    sys1 = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_hb071",
+            tenant_id="tenant_boot",
+            memory_dir=mem_dir,
+            load_core_priors=False,
+        )
+    )
+    try:
+        assert sys1.services.world_kernel is not None
+        opt_eng = sys1.services.world_kernel.option_discovery
+        assert opt_eng._dedup_store is not None
+        assert sys1.engine.library_learner._ledger_db_path is not None
+
+        sys1.workspace.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_NODE,
+                    node_data=GoalNode(
+                        id="g_boot_1",
+                        description="goal",
+                        scope=Scope(tenant_id="tenant_boot"),
+                    ).model_dump(),
+                )
+            ],
+            author="test",
+        )
+        opt = opt_eng.induce_option(
+            bottleneck="valve_1",
+            subgoal_sequence=("inspect", "toggle"),
+            option_id="opt_boot_durable",
+        )
+        opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+        interp = HCIRInterpreter(
+            sys1.workspace, sys1.services, syscall_allowlist=SyscallAllowlist(strict=True)
+        )
+        res, rcpt = await interp.execute_with_receipt(opt_stream, scope_key="tenant_boot:world_1")
+        assert res.success is True
+        expected_out = rcpt.outputs["return_value"]
+
+        # Reject volatile learner without durable inbox when durable outbox is configured
+        volatile_out = opt_eng.emit_to_library_learner(
+            opt,
+            LibraryLearner(),
+            verified_receipt=rcpt,
+            expected_scope="tenant_boot:world_1",
+            expected_outcome=expected_out,
+        )
+        assert volatile_out.accepted is False
+        assert volatile_out.reason == "volatile_learner_with_durable_outbox"
+
+        # Reject custom learner returning bare True or mismatched receipt_key
+        class _BadAckLearner:
+            def __init__(self, ret: Any) -> None:
+                self._ret = ret
+
+            def record_stream(self, stream: Any, **kwargs: Any) -> Any:
+                return self._ret
+
+        bad_bool = opt_eng.emit_to_library_learner(
+            opt,
+            _BadAckLearner(True),
+            verified_receipt=rcpt,
+            expected_scope="tenant_boot:world_1",
+            expected_outcome=expected_out,
+        )
+        assert bad_bool.accepted is False
+
+        bad_mismatch = opt_eng.emit_to_library_learner(
+            opt,
+            _BadAckLearner(
+                StreamRecordOutcome(
+                    disposition="accepted",
+                    accepted=True,
+                    receipt_key="wrong:receipt",
+                    trial_id=rcpt.execution_id,
+                    durable_persisted=True,
+                )
+            ),
+            verified_receipt=rcpt,
+            expected_scope="tenant_boot:world_1",
+            expected_outcome=expected_out,
+        )
+        assert bad_mismatch.accepted is False
+
+        # Genuine durable handoff through canonical runtime components succeeds & persists
+        good_out = opt_eng.emit_to_library_learner(
+            opt,
+            sys1.engine.library_learner,
+            verified_receipt=rcpt,
+            expected_scope="tenant_boot:world_1",
+            expected_outcome=expected_out,
+        )
+        assert good_out.accepted is True
+        assert good_out.durable_persisted is True
+
+        # Stage another verified option into outbox simulating crash BEFORE commit, then reboot cleanly
+        res2, rcpt2 = await interp.execute_with_receipt(opt_stream, scope_key="tenant_boot:world_1")
+        assert res2.success is True
+        rkey2 = f"{rcpt2.execution_id}:{rcpt2.compute_certificate_hash()}"
+        tok2 = opt_eng._dedup_store.reserve_fenced(rkey2, "crashed-proc", lease_ttl_s=0.01)
+        assert tok2 is not None
+        assert opt_eng._dedup_store.stage_outbox(
+            rkey2,
+            option_id=opt.option_id,
+            tenant_id="tenant_boot",
+            trial_id=rcpt2.execution_id,
+            stream_json=opt_stream.model_dump_json(),
+            capabilities_json='["cognitive.query"]',
+            domain="option_discovery",
+            owner_id="crashed-proc",
+            fence_token=tok2,
+        )
+        import time as _t
+
+        _t.sleep(0.03)
+    finally:
+        sys1.close()
+
+    # Reboot canonical system from same mem_dir -> startup recovery replays staged outbox automatically!
+    sys2 = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_hb071",
+            tenant_id="tenant_boot",
+            memory_dir=mem_dir,
+            load_core_priors=False,
+        )
+    )
+    try:
+        assert len(sys2.engine.library_learner.wake_traces) == 2
+        assert sys2.services.world_kernel is not None
+        assert sys2.services.world_kernel.option_discovery._dedup_store is not None
+        assert (
+            sys2.services.world_kernel.option_discovery._dedup_store.pending_outbox_entries() == []
+        )
+    finally:
+        sys2.close()

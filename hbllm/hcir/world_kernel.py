@@ -8,6 +8,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.graph import (
@@ -65,6 +66,8 @@ class WorldKernel:
         workspace: HCIRWorkspaceState,
         *,
         receipt_lookup: ExecutionReceiptLookup | None = None,
+        dedup_db_path: str | Path | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         self._workspace = workspace
         branch = getattr(workspace, "branch_name", "main")
@@ -78,7 +81,11 @@ class WorldKernel:
         self.active_inference = ActiveInferenceEngine()
         self.verification_gate = VerificationGate()
         self.promotion = PredictionPromotion(self.verification_gate)
-        self.option_discovery = SymbolicOptionDiscovery(receipt_lookup=receipt_lookup)
+        self.option_discovery = SymbolicOptionDiscovery(
+            receipt_lookup=receipt_lookup,
+            dedup_db_path=dedup_db_path,
+            tenant_id=tenant_id,
+        )
         self.transition_kb = TransitionKnowledgeBase()
         self._epistemic_engine: Any | None = None
 

@@ -639,9 +639,13 @@ class TestTieredTransferSafetyLA01LA02:
         assert kept is not None and getattr(kept, "description", None) == "Move safely"
 
         # 3. Unresolved transfer & interrupted 'dest_committed' intent survive restart via persistent store
+        from hbllm.hcir.workspace_tiers import _node_state_digest
+
         tiered_crash = TieredWorkspace(persistent_store=store)
-        _seed_node(tiered_crash.persistent, GoalNode(id="g_rec", description="Interrupted demote"))
-        _seed_node(tiered_crash.brain, GoalNode(id="g_rec", description="Interrupted demote"))
+        rec_node = GoalNode(id="g_rec", description="Interrupted demote")
+        _seed_node(tiered_crash.persistent, rec_node)
+        _seed_node(tiered_crash.brain, rec_node)
+        rec_digest = _node_state_digest(rec_node)
         tiered_crash.persistent.snapshot_manager.record_kernel_event(
             EventType.TRANSACTION_COMMITTED,
             {
@@ -651,23 +655,77 @@ class TestTieredTransferSafetyLA01LA02:
                 "node_id": "g_rec",
                 "from_tier": str(WorkspaceTier.PERSISTENT),
                 "to_tier": str(WorkspaceTier.BRAIN),
-                "src_digest": "",
+                "src_digest": rec_digest,
                 "dest_tx_id": "tx_crash_dest",
+                "dest_after_version": 0,
             },
             author="test",
         )
         tiered_restarted = TieredWorkspace(persistent_store=store)
         assert any(p.transfer_id == "xfer_restart_1" for p in tiered_restarted.pending_transfers)
         # Re-hydrate persistent & brain nodes as in durable snapshot restore and reconcile
-        _seed_node(
-            tiered_restarted.persistent, GoalNode(id="g_rec", description="Interrupted demote")
-        )
-        _seed_node(tiered_restarted.brain, GoalNode(id="g_rec", description="Interrupted demote"))
+        _seed_node(tiered_restarted.persistent, rec_node)
+        _seed_node(tiered_restarted.brain, rec_node)
         assert tiered_restarted.reconcile_pending_transfers() >= 1
         assert tiered_restarted.persistent.get_node("g_rec") is None
         assert not any(
             p.transfer_id == "xfer_restart_1" for p in tiered_restarted.pending_transfers
         )
+
+        # 4. Destination missing/diverged during dest_committed recovery MUST NOT delete valid source!
+        store_div = InMemoryEventStore()
+        t_div = TieredWorkspace(persistent_store=store_div)
+        div_node = GoalNode(id="g_div", description="Keep valid source")
+        t_div.persistent.snapshot_manager.record_kernel_event(
+            EventType.TRANSACTION_COMMITTED,
+            {
+                "tier_transfer_ledger": True,
+                "transfer_id": "xfer_div_1",
+                "phase": "dest_committed",
+                "node_id": "g_div",
+                "from_tier": str(WorkspaceTier.PERSISTENT),
+                "to_tier": str(WorkspaceTier.BRAIN),
+                "src_digest": _node_state_digest(div_node),
+                "dest_tx_id": "tx_div",
+                "dest_after_version": 1,
+            },
+            author="test",
+        )
+        t_div_restarted = TieredWorkspace(persistent_store=store_div)
+        _seed_node(t_div_restarted.persistent, div_node)
+        # Brain lacks g_div (deleted/replaced concurrently!) -> must preserve persistent g_div and record unresolved
+        assert t_div_restarted.reconcile_pending_transfers() == 0
+        assert t_div_restarted.persistent.get_node("g_div") is not None
+        assert any(
+            u.reason == "reconcile_dest_missing_or_diverged"
+            for u in t_div_restarted.unresolved_transfers
+        )
+
+        # 5. intent_started without dest mutation closes cleanly via compensated rollback without source loss
+        store_intent = InMemoryEventStore()
+        t_int = TieredWorkspace(persistent_store=store_intent)
+        int_node = GoalNode(id="g_int", description="Uncommitted start")
+        t_int.persistent.snapshot_manager.record_kernel_event(
+            EventType.TRANSACTION_COMMITTED,
+            {
+                "tier_transfer_ledger": True,
+                "transfer_id": "xfer_int_1",
+                "phase": "intent_started",
+                "node_id": "g_int",
+                "from_tier": str(WorkspaceTier.PERSISTENT),
+                "to_tier": str(WorkspaceTier.BRAIN),
+                "src_digest": _node_state_digest(int_node),
+                "dest_before_version": 0,
+                "had_previous_dest": False,
+            },
+            author="test",
+        )
+        t_int_restarted = TieredWorkspace(persistent_store=store_intent)
+        _seed_node(t_int_restarted.persistent, int_node)
+        assert any(p.transfer_id == "xfer_int_1" for p in t_int_restarted.pending_transfers)
+        assert t_int_restarted.reconcile_pending_transfers() == 1
+        assert t_int_restarted.persistent.get_node("g_int") is not None
+        assert not t_int_restarted.pending_transfers
 
 
 class TestCrossTierQueryBoundariesLA03:

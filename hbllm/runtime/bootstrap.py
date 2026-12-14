@@ -24,6 +24,7 @@ from hbllm.runtime.store_wiring import (
     close_runtime_stores,
     count_consolidated_skills,
     flush_persistent_stores,
+    hydrate_and_recover_runtime,
     open_runtime_stores,
     summarize_skill_inventory,
 )
@@ -269,6 +270,9 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                     "Hydrated %d nodes into epistemic engine from persistent tier",
                     hydrated_count,
                 )
+        hydrate_and_recover_runtime(
+            tiered_workspace, engine, services, tenant_id=cfg.tenant_id, log=logger
+        )
 
         # 5. Wire Grounding Bridge with the exact same KernelServices only when enabled
         bridge: Any | None = None

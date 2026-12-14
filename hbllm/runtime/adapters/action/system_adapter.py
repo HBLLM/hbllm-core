@@ -9,10 +9,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any
 
-from hbllm.runtime.providers.action import ActionIntent, ExecutionResult, ExecutionStatus
+from hbllm.runtime.providers.action import (
+    ActionIntent,
+    ExecutionResult,
+    ExecutionStatus,
+    parse_positive_backend_acknowledgement,
+)
 from hbllm.runtime.providers.capability import ProviderCapability
 
 logger = logging.getLogger(__name__)
@@ -33,11 +38,13 @@ class SystemActionAdapter:
         executor: Callable[[ActionIntent], Any] | None = None,
         allow_simulation: bool = False,
         authority_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
+        precondition_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
     ) -> None:
         self._provider_id = provider_id
         self._executor = executor
         self._allow_simulation = bool(allow_simulation)
         self._authority_verifier = authority_verifier
+        self._precondition_verifier = precondition_verifier
         self.executed_commands: list[dict[str, Any]] = []
 
     @property
@@ -82,6 +89,51 @@ class SystemActionAdapter:
                 provider_id=self._provider_id,
             )
 
+        if not isinstance(intent.target, str) or not intent.target.strip():
+            return ExecutionResult(
+                success=False,
+                action_type=intent.action_type,
+                execution_status=ExecutionStatus.FAILED,
+                error=f"Missing target for system action '{intent.action_type}'",
+                duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                provider_id=self._provider_id,
+            )
+
+        if intent.preconditions:
+            if self._precondition_verifier is None:
+                return ExecutionResult(
+                    success=False,
+                    action_type=intent.action_type,
+                    execution_status=ExecutionStatus.FAILED,
+                    error=(
+                        f"Unverified preconditions for '{intent.action_type}': "
+                        f"{intent.preconditions}"
+                    ),
+                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+            try:
+                pre_out = self._precondition_verifier(intent)
+                pre_ok, pre_reason = (
+                    (bool(pre_out[0]), str(pre_out[1]))
+                    if isinstance(pre_out, tuple)
+                    else (bool(pre_out), "")
+                )
+            except Exception as exc:
+                pre_ok, pre_reason = False, str(exc)
+            if not pre_ok:
+                return ExecutionResult(
+                    success=False,
+                    action_type=intent.action_type,
+                    execution_status=ExecutionStatus.FAILED,
+                    error=(
+                        f"Preconditions not satisfied for '{intent.action_type}'"
+                        f"{': ' + pre_reason if pre_reason else ''}"
+                    ),
+                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+
         is_privileged = intent.action_type in _PRIVILEGED_ACTIONS
         if is_privileged and intent.authorization not in ("admin", "safety_override"):
             return ExecutionResult(
@@ -95,28 +147,6 @@ class SystemActionAdapter:
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
-
-        if self._authority_verifier is not None:
-            try:
-                auth_out = self._authority_verifier(intent)
-                if isinstance(auth_out, tuple):
-                    auth_ok, auth_reason = bool(auth_out[0]), str(auth_out[1])
-                else:
-                    auth_ok, auth_reason = bool(auth_out), ""
-            except Exception as exc:
-                auth_ok, auth_reason = False, str(exc)
-            if not auth_ok:
-                return ExecutionResult(
-                    success=False,
-                    action_type=intent.action_type,
-                    execution_status=ExecutionStatus.FAILED,
-                    error=(
-                        f"Authority verification denied '{intent.action_type}'"
-                        f"{': ' + auth_reason if auth_reason else ''}"
-                    ),
-                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                    provider_id=self._provider_id,
-                )
 
         if self._executor is None:
             if not is_privileged and self._allow_simulation:
@@ -148,6 +178,41 @@ class SystemActionAdapter:
                 provider_id=self._provider_id,
             )
 
+        if is_privileged and self._authority_verifier is None:
+            return ExecutionResult(
+                success=False,
+                action_type=intent.action_type,
+                execution_status=ExecutionStatus.FAILED,
+                error=(
+                    f"Unauthorized privileged action '{intent.action_type}': "
+                    "no runtime authority_verifier bound to verify credentials"
+                ),
+                duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                provider_id=self._provider_id,
+            )
+
+        if self._authority_verifier is not None:
+            try:
+                auth_out = self._authority_verifier(intent)
+                if isinstance(auth_out, tuple):
+                    auth_ok, auth_reason = bool(auth_out[0]), str(auth_out[1])
+                else:
+                    auth_ok, auth_reason = bool(auth_out), ""
+            except Exception as exc:
+                auth_ok, auth_reason = False, str(exc)
+            if not auth_ok:
+                return ExecutionResult(
+                    success=False,
+                    action_type=intent.action_type,
+                    execution_status=ExecutionStatus.FAILED,
+                    error=(
+                        f"Authority verification denied '{intent.action_type}'"
+                        f"{': ' + auth_reason if auth_reason else ''}"
+                    ),
+                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+
         try:
             out = self._executor(intent)
             if asyncio.iscoroutine(out):
@@ -161,8 +226,11 @@ class SystemActionAdapter:
             return ExecutionResult(
                 success=False,
                 action_type=intent.action_type,
-                execution_status=ExecutionStatus.FAILED,
-                error=f"System executor timed out for '{intent.action_type}'",
+                execution_status=ExecutionStatus.UNKNOWN,
+                error=(
+                    f"System executor timed out for '{intent.action_type}'; "
+                    "external side-effect outcome unknown"
+                ),
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
@@ -176,66 +244,22 @@ class SystemActionAdapter:
                 provider_id=self._provider_id,
             )
 
-        if out is False:
+        status, simulated_flag, observed_effect, ack_err = parse_positive_backend_acknowledgement(
+            out, adapter_label="System executor"
+        )
+        if status != ExecutionStatus.EXECUTED:
             return ExecutionResult(
                 success=False,
                 action_type=intent.action_type,
-                execution_status=ExecutionStatus.FAILED,
-                error=f"System executor reported failure (False) for '{intent.action_type}'",
+                actual_effect=observed_effect,
+                execution_status=status,
+                simulated=simulated_flag,
+                side_effects_observed=[],
+                error=ack_err
+                or f"System executor did not confirm execution of '{intent.action_type}'",
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
-        if out is None:
-            return ExecutionResult(
-                success=False,
-                action_type=intent.action_type,
-                execution_status=ExecutionStatus.UNKNOWN,
-                error=f"System executor returned indeterminate None for '{intent.action_type}'",
-                duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                provider_id=self._provider_id,
-            )
-        if isinstance(out, Mapping):
-            failed_flag = (
-                out.get("success") is False
-                or out.get("ok") is False
-                or out.get("executed") is False
-                or str(out.get("status", "")).strip().lower()
-                in ("failed", "error", "denied", "unavailable", "unknown")
-            )
-            if failed_flag:
-                err_detail = str(
-                    out.get("error") or out.get("reason") or out.get("status") or "executor_failed"
-                )
-                status_val = (
-                    ExecutionStatus.UNKNOWN
-                    if str(out.get("status", "")).strip().lower() == "unknown"
-                    else ExecutionStatus.FAILED
-                )
-                return ExecutionResult(
-                    success=False,
-                    action_type=intent.action_type,
-                    execution_status=status_val,
-                    error=f"System executor failed for '{intent.action_type}': {err_detail}",
-                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                    provider_id=self._provider_id,
-                )
-            observed_effect = str(
-                out.get("actual_effect")
-                or out.get("effect")
-                or out.get("message")
-                or f"Executed {intent.action_type} on target '{intent.target or 'local'}'"
-            ).strip()
-        else:
-            observed_effect = str(out).strip()
-            if not observed_effect:
-                return ExecutionResult(
-                    success=False,
-                    action_type=intent.action_type,
-                    execution_status=ExecutionStatus.UNKNOWN,
-                    error=f"System executor returned empty outcome for '{intent.action_type}'",
-                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                    provider_id=self._provider_id,
-                )
 
         self._append_history(
             {

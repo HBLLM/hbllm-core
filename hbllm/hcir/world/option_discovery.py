@@ -8,7 +8,7 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -567,9 +567,12 @@ class _SQLiteOptionReceiptDedup:
     ) -> bool:
         """Record durable learner acknowledgement in outbox iff caller holds active fence."""
         ts = time.time() if now is None else float(now)
-        next_status = (
-            "learner_accepted" if disposition in ("accepted", "already_accepted") else "rejected"
-        )
+        if disposition in ("accepted", "already_accepted"):
+            next_status = "learner_accepted"
+        elif disposition == "unknown":
+            next_status = "uncertain"
+        else:
+            next_status = "rejected"
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -602,18 +605,20 @@ class _SQLiteOptionReceiptDedup:
         fence_token: int | None = None,
         disposition: str = "rejected",
         reason: str = "",
+        keep_recoverable: bool = False,
         now: float | None = None,
     ) -> bool:
-        """Record explicit learner rejection/unknown outcome and release caller reservation."""
+        """Record rejection or uncertain learner outcome and release caller reservation."""
         ts = time.time() if now is None else float(now)
+        outbox_status = "uncertain" if keep_recoverable else "rejected"
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
                     "UPDATE option_learning_outbox "
-                    "SET status = 'rejected', disposition = ?, reason = ?, owner_id = ?, updated_at = ? "
+                    "SET status = ?, disposition = ?, reason = ?, owner_id = ?, updated_at = ? "
                     "WHERE receipt_key = ? AND status != 'committed'",
-                    (disposition, reason, owner_id, ts, receipt_key),
+                    (outbox_status, disposition, reason, owner_id, ts, receipt_key),
                 )
                 if fence_token is not None:
                     cur = conn.execute(
@@ -642,7 +647,7 @@ class _SQLiteOptionReceiptDedup:
                 "capabilities_json, domain, owner_id, fence_token, status, disposition, "
                 "learner_trace_id, reason, updated_at "
                 "FROM option_learning_outbox "
-                "WHERE status IN ('staged', 'learner_accepted') "
+                "WHERE status IN ('staged', 'learner_accepted', 'uncertain') "
                 "ORDER BY updated_at ASC, receipt_key ASC"
             ).fetchall()
         return [
@@ -676,9 +681,11 @@ class SymbolicOptionDiscovery:
         recorded_receipt_keys: set[str] | None = None,
         dedup_db_path: str | Path | None = None,
         reservation_ttl_s: float = 30.0,
+        tenant_id: str | None = None,
     ) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
         self._receipt_lookup: ExecutionReceiptLookup | None = receipt_lookup
+        self._tenant_id: str | None = tenant_id
         self._instance_id: str = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._in_flight_receipt_keys: set[str] = set()
@@ -721,6 +728,93 @@ class SymbolicOptionDiscovery:
         self.discovered_options[oid] = opt
         return opt
 
+    def _validate_learner_outcome(
+        self,
+        outcome: StreamRecordOutcome,
+        *,
+        receipt_key: str,
+        trial_id: str,
+        fence_token: int | None,
+        require_durable: bool,
+    ) -> StreamRecordOutcome:
+        """Verify learner acknowledgement matches exact receipt, trial, fence, and durability."""
+        if not outcome.accepted or outcome.disposition not in ("accepted", "already_accepted"):
+            return outcome
+        if outcome.receipt_key != receipt_key:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason=f"mismatched_ack_receipt_key:{outcome.receipt_key!r}",
+                trace_id=outcome.trace_id,
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
+        if outcome.trial_id is not None and outcome.trial_id != trial_id:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason=f"mismatched_ack_trial_id:{outcome.trial_id!r}",
+                trace_id=outcome.trace_id,
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
+        if (
+            fence_token is not None
+            and outcome.fence_token is not None
+            and outcome.fence_token != fence_token
+        ):
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason=f"mismatched_ack_fence_token:{outcome.fence_token!r}",
+                trace_id=outcome.trace_id,
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
+        if require_durable and not outcome.durable_persisted:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="volatile_learner_with_durable_outbox",
+                trace_id=outcome.trace_id,
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
+        return outcome
+
+    def _query_learner_status(
+        self,
+        learner: Any,
+        *,
+        receipt_key: str,
+        tenant_id: str | None,
+        trial_id: str,
+        fence_token: int | None,
+    ) -> StreamRecordOutcome | None:
+        try:
+            query_fn = learner.query_receipt_status
+        except AttributeError:
+            return None
+        if not callable(query_fn):
+            return None
+        try:
+            res = query_fn(receipt_key, tenant_id=tenant_id)
+        except Exception:
+            return None
+        if isinstance(res, StreamRecordOutcome):
+            return self._validate_learner_outcome(
+                res,
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+                require_durable=self._dedup_store is not None,
+            )
+        return None
+
     def _invoke_learner_record_stream(
         self,
         learner: Any,
@@ -734,7 +828,7 @@ class SymbolicOptionDiscovery:
         fence_token: int | None,
         fence_checker: Callable[[], bool] | None,
     ) -> StreamRecordOutcome:
-        """Pass verified handoff metadata to `LibraryLearner` or compatible custom learners."""
+        """Pass verified handoff metadata and require typed exact-bound acknowledgement."""
         kwargs: dict[str, Any] = {
             "success": True,
             "tenant_id": tenant_id,
@@ -747,7 +841,13 @@ class SymbolicOptionDiscovery:
             "fence_checker": fence_checker,
         }
         if isinstance(learner, LibraryLearner):
-            return learner.record_stream(stream, **kwargs)
+            return self._validate_learner_outcome(
+                learner.record_stream(stream, **kwargs),
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+                require_durable=self._dedup_store is not None,
+            )
         try:
             sig = inspect.signature(learner.record_stream)
             accepts_var_kw = any(
@@ -759,29 +859,12 @@ class SymbolicOptionDiscovery:
             pass
         raw = learner.record_stream(stream, **kwargs)
         if isinstance(raw, StreamRecordOutcome):
-            return raw
-        if isinstance(raw, Mapping) and ("disposition" in raw or "accepted" in raw):
-            disp = str(raw.get("disposition", "unknown"))
-            accepted = bool(raw.get("accepted", disp in ("accepted", "already_accepted")))
-            return StreamRecordOutcome(
-                disposition=disp
-                if disp in ("accepted", "already_accepted", "rejected", "unknown")
-                else "unknown",  # type: ignore[arg-type]
-                accepted=accepted,
-                reason=str(raw.get("reason", "")),
-                trace_id=raw.get("trace_id"),
-                receipt_key=raw.get("receipt_key", receipt_key),
-                trial_id=raw.get("trial_id", trial_id),
-                fence_token=raw.get("fence_token", fence_token),
-            )
-        if raw is True:
-            return StreamRecordOutcome(
-                disposition="accepted",
-                accepted=True,
-                reason="custom_accepted",
+            return self._validate_learner_outcome(
+                raw,
                 receipt_key=receipt_key,
                 trial_id=trial_id,
                 fence_token=fence_token,
+                require_durable=self._dedup_store is not None,
             )
         if raw is False:
             return StreamRecordOutcome(
@@ -795,7 +878,7 @@ class SymbolicOptionDiscovery:
         return StreamRecordOutcome(
             disposition="unknown",
             accepted=False,
-            reason="unacknowledged_return",
+            reason="untyped_or_unacknowledged_return",
             receipt_key=receipt_key,
             trial_id=trial_id,
             fence_token=fence_token,
@@ -815,20 +898,28 @@ class SymbolicOptionDiscovery:
         trial_id: str | None = None,
     ) -> StreamRecordOutcome:
         """Emit a discovered option's ISA v2 stream into ``LibraryLearner``."""
-        lookup: Any | None = receipt_lookup
-        if lookup is None:
-            lookup = (
-                authoritative_receipts
-                if authoritative_receipts is not None
-                else self._receipt_lookup
-            )
+        effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
+        # Reject per-call swapped lookup when runtime bound a canonical ExecutionReceiptLookup
+        if self._receipt_lookup is not None:
+            if (receipt_lookup is not None and receipt_lookup is not self._receipt_lookup) or (
+                authoritative_receipts is not None
+                and authoritative_receipts is not self._receipt_lookup
+            ):
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason="untrusted_per_call_receipt_lookup",
+                )
+            lookup: Any | None = self._receipt_lookup
+        else:
+            lookup = receipt_lookup if receipt_lookup is not None else authoritative_receipts
         skill_node = option.to_skill_node(
             verified_receipt=verified_receipt,
             receipt_lookup=lookup if isinstance(lookup, ExecutionReceiptLookup) else None,
             authoritative_receipts=lookup,
             expected_scope=expected_scope,
             expected_outcome=expected_outcome,
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant,
         )
         if skill_node.bytecode_stream is None:
             return StreamRecordOutcome(
@@ -842,7 +933,7 @@ class SymbolicOptionDiscovery:
             learner.record_stream(
                 stream,
                 success=False,
-                tenant_id=tenant_id,
+                tenant_id=effective_tenant,
                 domain="option_discovery",
                 epistemic_modality=EpistemicModality.HYPOTHETICAL,
                 non_executable=True,
@@ -855,8 +946,12 @@ class SymbolicOptionDiscovery:
         assert verified_receipt is not None
         assert isinstance(lookup, ExecutionReceiptLookup)
         issued_rec = lookup.get_issued_record(verified_receipt.execution_id)
-        bound_tenant = issued_rec[1] if issued_rec is not None else tenant_id
-        if tenant_id is not None and bound_tenant is not None and tenant_id != bound_tenant:
+        bound_tenant = issued_rec[1] if issued_rec is not None else effective_tenant
+        if (
+            effective_tenant is not None
+            and bound_tenant is not None
+            and effective_tenant != bound_tenant
+        ):
             return StreamRecordOutcome(
                 disposition="rejected",
                 accepted=False,
@@ -943,6 +1038,28 @@ class SymbolicOptionDiscovery:
                     )
                 raise
 
+            if outcome.disposition == "unknown":
+                queried = self._query_learner_status(
+                    learner,
+                    receipt_key=receipt_key,
+                    tenant_id=bound_tenant,
+                    trial_id=resolved_trial,
+                    fence_token=fence_token,
+                )
+                if queried is not None and queried.accepted:
+                    outcome = queried
+                else:
+                    if self._dedup_store is not None:
+                        self._dedup_store.mark_rejected(
+                            receipt_key,
+                            owner_token,
+                            fence_token=fence_token,
+                            disposition="unknown",
+                            reason=outcome.reason or "uncertain_learner_outcome",
+                            keep_recoverable=True,
+                        )
+                    return outcome
+
             if not outcome.accepted or outcome.disposition not in ("accepted", "already_accepted"):
                 if self._dedup_store is not None:
                     self._dedup_store.mark_rejected(
@@ -951,6 +1068,7 @@ class SymbolicOptionDiscovery:
                         fence_token=fence_token,
                         disposition=outcome.disposition,
                         reason=outcome.reason or "learner_not_accepted",
+                        keep_recoverable=False,
                     )
                 return outcome
 
@@ -987,13 +1105,18 @@ class SymbolicOptionDiscovery:
         *,
         tenant_id: str | None = None,
     ) -> list[StreamRecordOutcome]:
-        """Replay staged/learner-accepted outbox intents after crash recovery."""
+        """Replay staged/learner-accepted/uncertain outbox intents after crash recovery."""
         if self._dedup_store is None:
             return []
+        effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
         outcomes: list[StreamRecordOutcome] = []
         for entry in self._dedup_store.pending_outbox_entries():
             entry_tenant = entry["tenant_id"]
-            if tenant_id is not None and entry_tenant is not None and entry_tenant != tenant_id:
+            if (
+                effective_tenant is not None
+                and entry_tenant is not None
+                and entry_tenant != effective_tenant
+            ):
                 continue
             receipt_key = str(entry["receipt_key"])
             trial_id = str(entry["trial_id"] or "") or receipt_key.split(":", 1)[0]
@@ -1002,7 +1125,7 @@ class SymbolicOptionDiscovery:
             if fence_token is None:
                 continue
             stream = InstructionStream.model_validate_json(str(entry["stream_json"]))
-            self._dedup_store.stage_outbox(
+            restaged = self._dedup_store.stage_outbox(
                 receipt_key,
                 option_id=str(entry["option_id"]),
                 tenant_id=str(entry_tenant or ""),
@@ -1013,6 +1136,21 @@ class SymbolicOptionDiscovery:
                 owner_id=owner_token,
                 fence_token=fence_token,
             )
+            if not restaged:
+                self._dedup_store.release_reservation(
+                    receipt_key, owner_token, fence_token=fence_token
+                )
+                outcomes.append(
+                    StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="lost_fence_before_recovery_restage",
+                        receipt_key=receipt_key,
+                        trial_id=trial_id,
+                        fence_token=fence_token,
+                    )
+                )
+                continue
 
             def _check_fence(
                 rkey: str = receipt_key, ow: str = owner_token, ft: int = fence_token
@@ -1020,23 +1158,49 @@ class SymbolicOptionDiscovery:
                 assert self._dedup_store is not None
                 return self._dedup_store.is_active_owner(rkey, ow, fence_token=ft)
 
-            try:
-                outcome = self._invoke_learner_record_stream(
+            entry_status = str(entry.get("status", ""))
+            outcome: StreamRecordOutcome | None = None
+            if entry_status in ("uncertain", "learner_accepted"):
+                queried = self._query_learner_status(
                     learner,
-                    stream,
-                    tenant_id=entry_tenant,
-                    capabilities_used=tuple(entry["capabilities_used"]),
-                    domain=str(entry["domain"] or "option_discovery"),
                     receipt_key=receipt_key,
+                    tenant_id=entry_tenant,
                     trial_id=trial_id,
                     fence_token=fence_token,
-                    fence_checker=_check_fence,
                 )
-            except BaseException:
-                self._dedup_store.release_reservation(
-                    receipt_key, owner_token, fence_token=fence_token
+                if queried is not None and queried.accepted:
+                    outcome = queried
+
+            if outcome is None:
+                try:
+                    outcome = self._invoke_learner_record_stream(
+                        learner,
+                        stream,
+                        tenant_id=entry_tenant,
+                        capabilities_used=tuple(entry["capabilities_used"]),
+                        domain=str(entry["domain"] or "option_discovery"),
+                        receipt_key=receipt_key,
+                        trial_id=trial_id,
+                        fence_token=fence_token,
+                        fence_checker=_check_fence,
+                    )
+                except BaseException:
+                    self._dedup_store.release_reservation(
+                        receipt_key, owner_token, fence_token=fence_token
+                    )
+                    raise
+
+            if outcome.disposition == "unknown":
+                self._dedup_store.mark_rejected(
+                    receipt_key,
+                    owner_token,
+                    fence_token=fence_token,
+                    disposition="unknown",
+                    reason=outcome.reason or "uncertain_recovery_outcome",
+                    keep_recoverable=True,
                 )
-                raise
+                outcomes.append(outcome)
+                continue
 
             if not outcome.accepted or outcome.disposition not in ("accepted", "already_accepted"):
                 self._dedup_store.mark_rejected(
@@ -1045,15 +1209,50 @@ class SymbolicOptionDiscovery:
                     fence_token=fence_token,
                     disposition=outcome.disposition,
                     reason=outcome.reason or "recovery_rejected",
+                    keep_recoverable=False,
                 )
                 outcomes.append(outcome)
                 continue
 
+            self._dedup_store.record_learner_outcome(
+                receipt_key,
+                owner_token,
+                fence_token,
+                disposition=outcome.disposition,
+                trace_id=outcome.trace_id or "",
+                reason=outcome.reason,
+            )
+            if not _check_fence():
+                self._dedup_store.release_reservation(
+                    receipt_key, owner_token, fence_token=fence_token
+                )
+                outcomes.append(
+                    StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="expired_fence_before_recovery_commit",
+                        receipt_key=receipt_key,
+                        trial_id=trial_id,
+                        fence_token=fence_token,
+                    )
+                )
+                continue
             committed = self._dedup_store.commit(receipt_key, owner_token, fence_token=fence_token)
             if committed:
                 with self._lock:
                     self._recorded_receipt_keys.add(receipt_key)
-            outcomes.append(outcome)
+                outcomes.append(outcome)
+            else:
+                outcomes.append(
+                    StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="lost_fence_before_recovery_commit",
+                        receipt_key=receipt_key,
+                        trial_id=trial_id,
+                        fence_token=fence_token,
+                    )
+                )
         return outcomes
 
 

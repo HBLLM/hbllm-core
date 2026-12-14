@@ -114,7 +114,11 @@ async def test_symbolic_cognition_adapter() -> None:
         cognitive_state_summary={
             "belief": "Screwdriver on workbench",
             "spatial_location": "workbench_cam (depth 0.8m)",
-            "ev_001": {"verified": True},
+            "ev_001": {
+                "verified": True,
+                "proposition": "belief",
+                "value": "Screwdriver on workbench",
+            },
         },
         evidence_refs=["ev_001"],
         constraints=["belief == Screwdriver on workbench"],

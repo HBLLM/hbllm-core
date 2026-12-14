@@ -87,6 +87,37 @@ def flush_persistent_stores(tiered_workspace: Any, engine: Any) -> int:
     return count
 
 
+def hydrate_and_recover_runtime(
+    tiered_workspace: Any,
+    engine: Any,
+    services: Any,
+    *,
+    tenant_id: str | None = None,
+    log: Any = None,
+) -> dict[str, int]:
+    """Reconcile interrupted tier transfers and durable option-discovery outbox at boot."""
+    tiers_reconciled = 0
+    if tiered_workspace is not None and hasattr(tiered_workspace, "reconcile_pending_transfers"):
+        tiers_reconciled = int(tiered_workspace.reconcile_pending_transfers() or 0)
+    learner = getattr(engine, "library_learner", None)
+    wk = getattr(services, "world_kernel", None) if services is not None else None
+    opt_disc = getattr(wk, "option_discovery", None) if wk is not None else None
+    outbox_recovered = 0
+    if opt_disc is not None and learner is not None and hasattr(opt_disc, "recover_pending_outbox"):
+        outcomes = opt_disc.recover_pending_outbox(learner, tenant_id=tenant_id)
+        outbox_recovered = sum(1 for o in outcomes if getattr(o, "accepted", False))
+    if log is not None and (tiers_reconciled or outbox_recovered):
+        log.info(
+            "Startup recovery reconciled %d tier transfer(s) and %d pending learning intent(s)",
+            tiers_reconciled,
+            outbox_recovered,
+        )
+    return {
+        "tiers_reconciled": tiers_reconciled,
+        "outbox_recovered": outbox_recovered,
+    }
+
+
 def close_runtime_stores(
     tiered_workspace: Any, engine: Any, services: Any, *, log: Any = None
 ) -> None:
