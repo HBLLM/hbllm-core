@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from hbllm.hcir.graph import CognitiveGraph, HCIRNodeType
+from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation, CapabilityResolver
 from hbllm.hcir.reasoning.operators.base import (
     CognitiveContext,
     CognitiveResult,
@@ -46,9 +47,65 @@ from hbllm.hcir.transactions import (
     HCIRTransaction,
     TransactionOperation,
 )
-from hbllm.hcir.types import Provenance, Scope
+from hbllm.hcir.types import BranchMode, Provenance, Scope
 
 logger = logging.getLogger(__name__)
+
+
+class _SpeculativeCapabilityResolver(CapabilityResolver):
+    """Effect-denied resolver for speculative reasoning forks (permits only pure math.* ALUs)."""
+
+    def __init__(self, base_resolver: CapabilityResolver | None = None) -> None:
+        super().__init__()
+        self._base_resolver = base_resolver
+
+    @staticmethod
+    def _is_pure_math_alu(capability_name: str) -> bool:
+        return isinstance(capability_name, str) and capability_name.startswith("math.")
+
+    def resolve_implementation(self, capability_name: str) -> CapabilityImplementation | None:
+        if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
+            return self._base_resolver.resolve_implementation(capability_name)
+        return None
+
+    async def resolve(self, capability_name: str) -> Any:
+        if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
+            return await self._base_resolver.resolve(capability_name)
+        return None
+
+    async def resolve_cheapest(
+        self,
+        capability_name: str,
+        max_cost: int | None = None,
+        max_latency_ms: int | None = None,
+    ) -> CapabilityImplementation | None:
+        if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
+            return await self._base_resolver.resolve_cheapest(
+                capability_name, max_cost=max_cost, max_latency_ms=max_latency_ms
+            )
+        return None
+
+    async def resolve_and_execute(
+        self,
+        capability_name: str,
+        params: dict[str, Any],
+        budget: int | None = None,
+        required_permissions: set[str] | list[str] | None = None,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
+        if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
+            return await self._base_resolver.resolve_and_execute(
+                capability_name,
+                params,
+                budget=budget,
+                required_permissions=required_permissions,
+                timeout_override=timeout_override,
+            )
+        return {
+            "error": (
+                f"Side-effecting capability '{capability_name}' is denied in speculative reasoning fork"
+            )
+        }
 
 
 @dataclass
@@ -163,7 +220,7 @@ class UnifiedReasoningRuntime:
             A complete OperatorTrace with deterministic replay data and
             a proposed HCIRTransaction (if any conclusions were reached).
         """
-        start_time = time.time()
+        start_mono = time.monotonic()
 
         _budget = budget or ReasoningBudget()
         _scope = scope or Scope()
@@ -171,6 +228,20 @@ class UnifiedReasoningRuntime:
         # ── Step 1: Build bounded frozen view ────────────────────────
         view_node_ids = self._compute_view_boundary(graph, problem, node_ids)
         frozen_view = FrozenGraphView.from_graph(graph, view_node_ids, snapshot_sequence)
+
+        # ── Step 0: Pre-execution budget admission gate ──────────────
+        if _budget.compute_ms <= 0 or _budget.max_operators <= 0:
+            trace = OperatorTrace(
+                problem=problem,
+                context_hash=frozen_view.content_hash,
+                final_result=CognitiveResult(
+                    status=ResultStatus.BUDGET_EXCEEDED,
+                    operator_id="unified_runtime",
+                    metadata={"reason": "Zero or exhausted compute/operator budget at admission"},
+                ),
+                total_wall_clock_ms=(time.monotonic() - start_mono) * 1000.0,
+            )
+            return trace
 
         # ── Step 2: Build immutable context ──────────────────────────
         context = CognitiveContext(
@@ -185,12 +256,18 @@ class UnifiedReasoningRuntime:
         selection = self._registry.select(
             problem, context, min_applicability=self._config.min_selection_score
         )
+        selection = [s for s in selection if s.composite_score >= self._config.min_selection_score]
 
         if not selection:
             trace = OperatorTrace(
                 problem=problem,
                 context_hash=frozen_view.content_hash,
-                total_wall_clock_ms=(time.time() - start_time) * 1000,
+                final_result=CognitiveResult(
+                    status=ResultStatus.NO_RESULT,
+                    operator_id="unified_runtime",
+                    metadata={"reason": "No admissible operators selected within budget"},
+                ),
+                total_wall_clock_ms=(time.monotonic() - start_mono) * 1000.0,
             )
             logger.warning("No operators selected for problem '%s'", problem.problem_id)
             return trace
@@ -202,8 +279,9 @@ class UnifiedReasoningRuntime:
         )
 
         results: list[CognitiveResult] = []
-        remaining_budget_ms = _budget.compute_ms
         operators_run = 0
+        total_sim_steps = 0
+        budget_exhausted = False
 
         for score in selection:
             if operators_run >= self._config.max_operators_per_pass:
@@ -220,6 +298,14 @@ class UnifiedReasoningRuntime:
                 )
                 break
 
+            elapsed_ms = (time.monotonic() - start_mono) * 1000.0
+            remaining_ms = _budget.compute_ms - elapsed_ms
+            remaining_sim = _budget.simulation_steps - total_sim_steps
+            if remaining_ms <= 0.0 or (_budget.simulation_steps > 0 and remaining_sim <= 0):
+                budget_exhausted = True
+                logger.info("Budget exhausted before operator '%s'", score.operator_id)
+                break
+
             operator = self._registry.get(score.operator_id)
             if operator is None:
                 continue
@@ -232,10 +318,26 @@ class UnifiedReasoningRuntime:
                 )
                 continue
 
+            step_budget = ReasoningBudget(
+                compute_ms=max(1, int(remaining_ms)),
+                simulation_steps=max(0, remaining_sim),
+                memory_bytes=_budget.memory_bytes,
+                max_operators=max(0, _budget.max_operators - operators_run),
+                operator_depth=_budget.operator_depth,
+            )
+            step_context = CognitiveContext(
+                graph_view=frozen_view,
+                problem=problem,
+                budget=step_budget,
+                scope=_scope,
+                cognitive_mode=cognitive_mode,
+            )
+
             # Execute
-            inv_start = time.time()
+            inv_wall_start = time.time()
+            inv_start = time.monotonic()
             try:
-                result = operator.execute(problem, context)
+                result = operator.execute(problem, step_context)
                 result.operator_id = score.operator_id
             except Exception as e:
                 logger.error(
@@ -254,24 +356,31 @@ class UnifiedReasoningRuntime:
                 success = result.status in (ResultStatus.SUCCESS, ResultStatus.PARTIAL)
                 self._registry.record_outcome(score.operator_id, success)
 
-            inv_end = time.time()
-            inv_ms = (inv_end - inv_start) * 1000
+            inv_end = time.monotonic()
+            inv_wall_end = time.time()
+            inv_ms = (inv_end - inv_start) * 1000.0
+            if result.resource_cost.wall_clock_ms <= 0.0:
+                result.resource_cost.wall_clock_ms = inv_ms
+            total_sim_steps += max(0, int(result.resource_cost.simulation_steps_used))
 
             invocation = OperatorInvocation(
                 operator_id=score.operator_id,
                 problem_id=problem.problem_id,
                 context_hash=frozen_view.content_hash,
                 result=result,
-                started_at=inv_start,
-                finished_at=inv_end,
+                started_at=inv_wall_start,
+                finished_at=inv_wall_end,
                 selection_score=score.composite_score,
             )
             trace.invocations.append(invocation)
             results.append(result)
             operators_run += 1
 
-            remaining_budget_ms -= inv_ms
-            if remaining_budget_ms <= 0:
+            post_elapsed_ms = (time.monotonic() - start_mono) * 1000.0
+            if post_elapsed_ms >= _budget.compute_ms or (
+                _budget.simulation_steps > 0 and total_sim_steps >= _budget.simulation_steps
+            ):
+                budget_exhausted = True
                 logger.info("Budget exhausted after %d operators", operators_run)
                 break
 
@@ -279,11 +388,21 @@ class UnifiedReasoningRuntime:
                 break
 
         # ── Step 5: Merge results ────────────────────────────────────
-        final_result = self._merge_results(results, problem)
+        if not results and budget_exhausted:
+            final_result = CognitiveResult(
+                status=ResultStatus.BUDGET_EXCEEDED,
+                operator_id="unified_runtime",
+                metadata={"reason": "Compute or simulation budget exhausted"},
+            )
+        else:
+            final_result = self._merge_results(results, problem)
         trace.final_result = final_result
 
-        # ── Step 6: Assemble proposed transaction ────────────────────
-        if final_result.proposed_transitions:
+        # ── Step 6: Assemble proposed transaction (eligible results only) ──
+        if (
+            final_result.status in (ResultStatus.SUCCESS, ResultStatus.PARTIAL)
+            and final_result.proposed_transitions
+        ):
             transaction = HCIRTransaction(
                 author=f"reasoning_runtime:{problem.problem_id}",
                 parent_snapshot_hash=frozen_view.content_hash,
@@ -297,7 +416,7 @@ class UnifiedReasoningRuntime:
             )
             trace.proposed_transaction = transaction
 
-        trace.total_wall_clock_ms = (time.time() - start_time) * 1000
+        trace.total_wall_clock_ms = (time.monotonic() - start_mono) * 1000.0
 
         logger.info(
             "Reasoning complete: problem='%s' operators=%d wall_clock=%.1fms conclusions=%d",
@@ -411,9 +530,19 @@ class UnifiedReasoningRuntime:
         seen_evidence: set[str] = set()
         seen_assumptions: set[str] = set()
         best_action_conf = -1.0
+        error_messages: list[str] = []
 
         for result in results:
-            if result.status == ResultStatus.ERROR:
+            total_cost.wall_clock_ms += result.resource_cost.wall_clock_ms
+            total_cost.operators_invoked += 1
+            total_cost.simulation_steps_used += result.resource_cost.simulation_steps_used
+            total_cost.nodes_read += result.resource_cost.nodes_read
+            total_cost.edges_read += result.resource_cost.edges_read
+
+            if result.status not in (ResultStatus.SUCCESS, ResultStatus.PARTIAL):
+                err = result.metadata.get("error") if isinstance(result.metadata, dict) else None
+                if err:
+                    error_messages.append(f"{result.operator_id}: {err}")
                 continue
 
             for k, v in result.conclusions.items():
@@ -444,25 +573,27 @@ class UnifiedReasoningRuntime:
             merged_transitions.extend(result.proposed_transitions)
             merged_provenance.extend(result.provenance_chains)
 
-            total_cost.wall_clock_ms += result.resource_cost.wall_clock_ms
-            total_cost.operators_invoked += 1
-            total_cost.simulation_steps_used += result.resource_cost.simulation_steps_used
-            total_cost.nodes_read += result.resource_cost.nodes_read
-            total_cost.edges_read += result.resource_cost.edges_read
-
-        # Average confidence
+        # Average confidence across eligible results only
         avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
 
-        # Determine status
+        # Truthful aggregate status
         statuses = [r.status for r in results]
         if all(s == ResultStatus.SUCCESS for s in statuses):
             final_status = ResultStatus.SUCCESS
-        elif any(s == ResultStatus.SUCCESS for s in statuses):
+        elif any(s in (ResultStatus.SUCCESS, ResultStatus.PARTIAL) for s in statuses):
             final_status = ResultStatus.PARTIAL
+        elif any(s == ResultStatus.ERROR for s in statuses):
+            final_status = ResultStatus.ERROR
+        elif any(s == ResultStatus.BUDGET_EXCEEDED for s in statuses):
+            final_status = ResultStatus.BUDGET_EXCEEDED
         elif all(s == ResultStatus.NO_RESULT for s in statuses):
             final_status = ResultStatus.NO_RESULT
         else:
-            final_status = ResultStatus.PARTIAL
+            final_status = ResultStatus.ERROR
+
+        meta: dict[str, Any] = {}
+        if error_messages:
+            meta["errors"] = error_messages
 
         return CognitiveResult(
             status=final_status,
@@ -474,6 +605,7 @@ class UnifiedReasoningRuntime:
             provenance_chains=merged_provenance,
             operator_id="unified_runtime_merged",
             resource_cost=total_cost,
+            metadata=meta,
         )
 
     async def execute_homoiconic_program(
@@ -486,21 +618,19 @@ class UnifiedReasoningRuntime:
         scope: Scope | None = None,
         initial_bindings: dict[str, Any] | None = None,
     ) -> OperatorTrace:
-        """Execute an ISA v2 `InstructionStream` on a copy-on-write fork and propose a transaction.
-
-        Upholds the Reasoning Invariant ("Operators calculate; HCIR decides"): the input
-        `graph` is never mutated in place; committed mutations on the isolated branch are
-        diffed into `OperatorTrace.proposed_transaction`.
-        """
+        """Execute an ISA v2 `InstructionStream` on an isolated simulation fork and propose a transaction."""
         from collections.abc import Mapping as _Mapping
 
         from hbllm.hcir.interpreter import HCIRInterpreter
+        from hbllm.hcir.kernel.event_bus import KernelEventBus
+        from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
         from hbllm.hcir.kernel.services import KernelServices
+        from hbllm.hcir.kernel.transaction_manager import TransactionManager
         from hbllm.hcir.kernel.verification import create_default_pipeline
         from hbllm.hcir.transactions import TransactionOp
         from hbllm.hcir.workspace import HCIRWorkspaceState
 
-        start_time = time.time()
+        start_mono = time.monotonic()
         frozen_view = FrozenGraphView.from_graph(graph)
         eff_scope = scope or Scope()
         fork_graph = graph.fork()
@@ -510,66 +640,96 @@ class UnifiedReasoningRuntime:
         fork_ws = HCIRWorkspaceState(
             graph=fork_graph,
             tenant_id=eff_scope.tenant_id,
+            branch_mode=BranchMode.SIMULATION,
+            branch_name=f"reasoning_fork:{problem_id}",
         )
-        fork_services = services
-        if fork_services is None:
-            fork_services = KernelServices.create_default(
+        isolated_bus = KernelEventBus()
+        isolated_scheduler = KernelInstructionScheduler()
+        spec_resolver = _SpeculativeCapabilityResolver(
+            base_resolver=getattr(services, "capability_resolver", None)
+            if services is not None
+            else None
+        )
+        if services is None:
+            fork_tx_mgr = TransactionManager(
                 fork_ws,
-                verification_pipeline=create_default_pipeline(default_scope=eff_scope),
+                verification_stages=create_default_pipeline(default_scope=eff_scope),
+                event_bus=None,
             )
-        else:
             fork_services = KernelServices(
                 workspace=fork_ws,
-                transaction_manager=fork_services.transaction_manager.spawn_for(fork_ws),
-                capability_resolver=fork_services.capability_resolver,
-                scheduler=fork_services.scheduler,
-                event_bus=fork_services.event_bus,
+                transaction_manager=fork_tx_mgr,
+                capability_resolver=spec_resolver,
+                scheduler=isolated_scheduler,
+                event_bus=isolated_bus,
             )
+        else:
+            fork_tx_mgr = services.transaction_manager.spawn_for(fork_ws, suppress_events=True)
+            fork_services = KernelServices(
+                workspace=fork_ws,
+                transaction_manager=fork_tx_mgr,
+                capability_resolver=spec_resolver,
+                scheduler=isolated_scheduler,
+                event_bus=isolated_bus,
+            )
+        fork_ws.attach_transaction_manager(fork_tx_mgr)
 
         interp = HCIRInterpreter(fork_ws, services=fork_services)
         binds = dict(initial_bindings) if isinstance(initial_bindings, _Mapping) else None
-        exec_res = await interp.execute(stream, initial_bindings=binds)
+        exec_error: str | None = None
+        try:
+            exec_res = await interp.execute(stream, initial_bindings=binds)
+            exec_ok = bool(exec_res.success)
+            exec_error = exec_res.error
+            completed_evt = exec_res.events[0] if exec_res.events else {}
+        except Exception as exc:
+            logger.warning("Speculative homoiconic program '%s' raised: %s", problem_id, exc)
+            exec_ok = False
+            exec_error = str(exc)
+            completed_evt = {}
 
         proposed_ops: list[TransactionOperation] = []
-        for nid, node in fork_ws.graph.nodes.items():
-            prev_node = graph.nodes.get(nid)
-            if prev_node is None or prev_node.model_dump() != node.model_dump():
-                proposed_ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_NODE if nid in base_ids else TransactionOp.ADD_NODE,
-                        node_id=nid,
-                        node_data=node.model_dump(),
+        if exec_ok:
+            for nid, node in fork_ws.graph.nodes.items():
+                prev_node = graph.nodes.get(nid)
+                if prev_node is None or prev_node.model_dump() != node.model_dump():
+                    proposed_ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE
+                            if nid in base_ids
+                            else TransactionOp.ADD_NODE,
+                            node_id=nid,
+                            node_data=node.model_dump(),
+                        )
                     )
-                )
-        for nid in base_ids - set(fork_ws.graph.nodes.keys()):
-            proposed_ops.append(TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=nid))
-        for eid, edge in fork_ws.graph.edges.items():
-            prev_edge = graph.edges.get(eid)
-            if prev_edge is None or prev_edge.model_dump() != edge.model_dump():
-                proposed_ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.UPSERT_EDGE
-                        if eid in base_edge_ids
-                        else TransactionOp.ADD_EDGE,
-                        edge_id=eid,
-                        edge_data=edge.model_dump(),
+            for nid in base_ids - set(fork_ws.graph.nodes.keys()):
+                proposed_ops.append(TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=nid))
+            for eid, edge in fork_ws.graph.edges.items():
+                prev_edge = graph.edges.get(eid)
+                if prev_edge is None or prev_edge.model_dump() != edge.model_dump():
+                    proposed_ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_EDGE
+                            if eid in base_edge_ids
+                            else TransactionOp.ADD_EDGE,
+                            edge_id=eid,
+                            edge_data=edge.model_dump(),
+                        )
                     )
-                )
-        for eid in base_edge_ids - set(fork_ws.graph.edges.keys()):
-            proposed_ops.append(TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=eid))
+            for eid in base_edge_ids - set(fork_ws.graph.edges.keys()):
+                proposed_ops.append(TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=eid))
 
-        completed_evt = exec_res.events[0] if exec_res.events else {}
         final_res = CognitiveResult(
-            status=ResultStatus.SUCCESS if exec_res.success else ResultStatus.ERROR,
+            status=ResultStatus.SUCCESS if exec_ok else ResultStatus.ERROR,
             conclusions={
                 "program_description": getattr(stream, "description", problem_id),
-                "return_value": completed_evt.get("return_value"),
-                "registers": completed_evt.get("registers", {}),
+                "return_value": completed_evt.get("return_value") if exec_ok else None,
+                "registers": completed_evt.get("registers", {}) if exec_ok else {},
             },
-            confidence=1.0 if exec_res.success else 0.0,
+            confidence=1.0 if exec_ok else 0.0,
             proposed_transitions=proposed_ops,
             operator_id=problem_id,
-            metadata={"error": exec_res.error} if exec_res.error else {},
+            metadata={"error": exec_error} if exec_error else {},
         )
         tx = (
             HCIRTransaction(
@@ -581,7 +741,7 @@ class UnifiedReasoningRuntime:
                     created_by="unified_reasoning_runtime", source_type="inferred"
                 ),
             )
-            if proposed_ops
+            if (exec_ok and proposed_ops)
             else None
         )
         return OperatorTrace(
@@ -593,5 +753,5 @@ class UnifiedReasoningRuntime:
             context_hash=frozen_view.content_hash,
             final_result=final_res,
             proposed_transaction=tx,
-            total_wall_clock_ms=(time.time() - start_time) * 1000.0,
+            total_wall_clock_ms=(time.monotonic() - start_mono) * 1000.0,
         )

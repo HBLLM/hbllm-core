@@ -732,6 +732,26 @@ pub fn run_stochastic_shortest_path(
     {
         return None;
     }
+    for &cost in lethal_costs {
+        if !cost.is_finite() || cost < 0.0 {
+            return None;
+        }
+    }
+    for kernel in action_kernels {
+        if kernel.is_empty() {
+            continue;
+        }
+        let mut p_sum = 0.0_f64;
+        for &(_, _, prob) in kernel {
+            if !prob.is_finite() || prob < 0.0 {
+                return None;
+            }
+            p_sum += prob;
+        }
+        if (p_sum - 1.0).abs() > 1e-3 {
+            return None;
+        }
+    }
 
     let h_i = height as i32;
     let w_i = width as i32;
@@ -754,7 +774,7 @@ pub fn run_stochastic_shortest_path(
         for &(tr, tc) in target_cells {
             if tr < height && tc < width {
                 let sq = tr * width + tc;
-                if !obstacles[sq] {
+                if !obstacles[sq] && lethal_costs[sq] <= 0.0 {
                     is_goal_sq[sq] = true;
                 }
             }
@@ -767,6 +787,9 @@ pub fn run_stochastic_shortest_path(
 
     let inf = 1_000_000.0_f64;
     let start_sq = start_r * width + start_c;
+    if is_goal_sq[start_sq] {
+        return None;
+    }
     let mut val = vec![inf; n_sq];
     for sq in 0..n_sq {
         if is_goal_sq[sq] {
@@ -787,6 +810,10 @@ pub fn run_stochastic_shortest_path(
             if prob <= 0.0 {
                 continue;
             }
+            if dr == 0 && dc == 0 {
+                p_stay += prob;
+                continue;
+            }
             let nr = cr + dr;
             let nc = cc + dc;
             if nr < 0 || nr >= h_i || nc < 0 || nc >= w_i {
@@ -796,10 +823,10 @@ pub fn run_stochastic_shortest_path(
             let nxt_sq = (nr as usize) * width + (nc as usize);
             if obstacles[nxt_sq] {
                 p_stay += prob;
-            } else if is_goal_sq[nxt_sq] {
-                exp_non_stay += 0.0;
             } else if lethal_costs[nxt_sq] > 0.0 {
                 exp_non_stay += prob * lethal_costs[nxt_sq];
+            } else if is_goal_sq[nxt_sq] {
+                exp_non_stay += 0.0;
             } else {
                 exp_non_stay += prob * v[nxt_sq];
             }
@@ -847,44 +874,50 @@ pub fn run_stochastic_shortest_path(
     let mut cur_sq = start_sq;
     let mut seen_rollout = vec![false; n_sq];
     seen_rollout[cur_sq] = true;
+    let mut reached_goal = false;
 
     for step_idx in 0..max_plan_len {
         let mut best_a = usize::MAX;
         let mut best_q = inf;
+        let mut best_nxt = usize::MAX;
+        let cr = (cur_sq / width) as i32;
+        let cc = (cur_sq % width) as i32;
         for (a_idx, &blk) in first_blocked.iter().enumerate() {
             if step_idx == 0 && blk {
+                continue;
+            }
+            let Some((dr, dc)) = nominal_delta(a_idx) else {
+                continue;
+            };
+            let nr = cr + dr;
+            let nc = cc + dc;
+            if nr < 0 || nr >= h_i || nc < 0 || nc >= w_i {
+                continue;
+            }
+            let nxt_sq = (nr as usize) * width + (nc as usize);
+            if obstacles[nxt_sq] || lethal_costs[nxt_sq] > 0.0 || seen_rollout[nxt_sq] {
                 continue;
             }
             let q = eval_q(cur_sq, a_idx, &val);
             if q < best_q - 1e-9 {
                 best_q = q;
                 best_a = a_idx;
+                best_nxt = nxt_sq;
             }
         }
-        if best_a == usize::MAX || best_q >= 0.9 * inf {
-            break;
-        }
-        let Some((dr, dc)) = nominal_delta(best_a) else {
-            break;
-        };
-        let nr = (cur_sq / width) as i32 + dr;
-        let nc = (cur_sq % width) as i32 + dc;
-        if nr < 0 || nr >= h_i || nc < 0 || nc >= w_i {
-            break;
-        }
-        let nxt_sq = (nr as usize) * width + (nc as usize);
-        if obstacles[nxt_sq] || (!is_goal_sq[nxt_sq] && lethal_costs[nxt_sq] > 0.0) {
+        if best_a == usize::MAX || best_nxt == usize::MAX || best_q >= 0.9 * inf {
             break;
         }
         path.push(best_a);
-        if is_goal_sq[nxt_sq] || seen_rollout[nxt_sq] {
+        if is_goal_sq[best_nxt] {
+            reached_goal = true;
             break;
         }
-        seen_rollout[nxt_sq] = true;
-        cur_sq = nxt_sq;
+        seen_rollout[best_nxt] = true;
+        cur_sq = best_nxt;
     }
 
-    if path.is_empty() {
+    if !reached_goal || path.is_empty() {
         None
     } else {
         Some(path)

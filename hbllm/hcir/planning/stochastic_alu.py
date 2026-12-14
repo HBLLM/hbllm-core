@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -25,7 +26,8 @@ def build_empirical_action_kernels(
     param_key_fn: Callable[[Mapping[str, Any] | None], str],
 ) -> list[list[tuple[int, int, float]]]:
     """Build normalized displacement probability distributions per calibrated motion action."""
-    slip_p = max(0.0, min(0.5, float(global_slip_rate)))
+    raw_slip = float(global_slip_rate)
+    slip_p = max(0.0, min(0.5, raw_slip)) if math.isfinite(raw_slip) else 0.0
     prior_weight = 2.0
     kernels: list[list[tuple[int, int, float]]] = []
     for aid, prm, (nom_dr, nom_dc) in move_acts:
@@ -92,6 +94,19 @@ def solve_stochastic_shortest_path_py(
         or max_plan_len <= 0
     ):
         return None
+    for cost in lethal_costs:
+        if not math.isfinite(cost) or cost < 0.0:
+            return None
+    for kernel in action_kernels:
+        if not kernel:
+            continue
+        p_sum = 0.0
+        for _, _, prob in kernel:
+            if not math.isfinite(prob) or prob < 0.0:
+                return None
+            p_sum += prob
+        if abs(p_sum - 1.0) > 1e-3:
+            return None
 
     is_goal = [False] * n_sq
     if adj_only:
@@ -106,13 +121,15 @@ def solve_stochastic_shortest_path_py(
         for tr, tc in target_cells:
             if 0 <= tr < height and 0 <= tc < width:
                 sq = tr * width + tc
-                if not obstacles[sq]:
+                if not obstacles[sq] and lethal_costs[sq] <= 0.0:
                     is_goal[sq] = True
 
     if not any(is_goal):
         return None
 
     start_sq = start_r * width + start_c
+    if is_goal[start_sq]:
+        return None
     val = [0.0 if is_goal[sq] else _SSP_INF for sq in range(n_sq)]
 
     def _eval_q(sq: int, a_idx: int) -> float:
@@ -125,6 +142,9 @@ def solve_stochastic_shortest_path_py(
         for dr, dc, prob in kernel:
             if prob <= 0.0:
                 continue
+            if dr == 0 and dc == 0:
+                p_stay += prob
+                continue
             nr, nc = cr + dr, cc + dc
             if not (0 <= nr < height and 0 <= nc < width):
                 p_stay += prob
@@ -132,10 +152,10 @@ def solve_stochastic_shortest_path_py(
             nxt = nr * width + nc
             if obstacles[nxt]:
                 p_stay += prob
-            elif is_goal[nxt]:
-                exp_non_stay += 0.0
             elif lethal_costs[nxt] > 0.0:
                 exp_non_stay += prob * lethal_costs[nxt]
+            elif is_goal[nxt]:
+                exp_non_stay += 0.0
             else:
                 exp_non_stay += prob * val[nxt]
         if p_stay >= 0.999:
@@ -163,35 +183,40 @@ def solve_stochastic_shortest_path_py(
     path: list[int] = []
     cur_sq = start_sq
     seen_rollout = {cur_sq}
+    reached_goal = False
     for step_idx in range(max_plan_len):
         best_a = -1
         best_q = _SSP_INF
+        best_nxt = -1
+        cr, cc = divmod(cur_sq, width)
         for a_idx in range(n_acts):
             if step_idx == 0 and first_blocked[a_idx]:
+                continue
+            kernel = action_kernels[a_idx]
+            if not kernel:
+                continue
+            dr, dc, _ = max(kernel, key=lambda item: item[2])
+            nr, nc = cr + dr, cc + dc
+            if not (0 <= nr < height and 0 <= nc < width):
+                continue
+            nxt_sq = nr * width + nc
+            if obstacles[nxt_sq] or lethal_costs[nxt_sq] > 0.0 or nxt_sq in seen_rollout:
                 continue
             q = _eval_q(cur_sq, a_idx)
             if q < best_q - 1e-9:
                 best_q = q
                 best_a = a_idx
-        if best_a < 0 or best_q >= 0.9 * _SSP_INF:
-            break
-        kernel = action_kernels[best_a]
-        if not kernel:
-            break
-        dr, dc, _ = max(kernel, key=lambda item: item[2])
-        nr, nc = (cur_sq // width) + dr, (cur_sq % width) + dc
-        if not (0 <= nr < height and 0 <= nc < width):
-            break
-        nxt_sq = nr * width + nc
-        if obstacles[nxt_sq] or (not is_goal[nxt_sq] and lethal_costs[nxt_sq] > 0.0):
+                best_nxt = nxt_sq
+        if best_a < 0 or best_nxt < 0 or best_q >= 0.9 * _SSP_INF:
             break
         path.append(best_a)
-        if is_goal[nxt_sq] or nxt_sq in seen_rollout:
+        if is_goal[best_nxt]:
+            reached_goal = True
             break
-        seen_rollout.add(nxt_sq)
-        cur_sq = nxt_sq
+        seen_rollout.add(best_nxt)
+        cur_sq = best_nxt
 
-    return path if path else None
+    return path if (reached_goal and path) else None
 
 
 def plan_stochastic_shortest_path(

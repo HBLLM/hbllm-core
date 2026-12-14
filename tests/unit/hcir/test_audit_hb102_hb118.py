@@ -845,3 +845,527 @@ async def test_hb113_notification_gateway_concurrent_enqueue_flush_cancel_and_fa
         await task_c
     assert n_c.delivered is False
     assert gw.unread_count("t_cancel") == 1
+
+
+def test_hb107_resource_scheduler_infeasible_stn_predecessor_duration_and_partial_status() -> None:
+    """HB-107: infeasible STN, differing pred duration, partial assignment, and non-finite inputs handled truthfully."""
+    from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
+
+    sched = TemporalResourceScheduler()
+
+    # 1. Impossible predecessor + tight deadline must report infeasible_stn (never 'optimal')
+    infeasible_spec = {
+        "time_now": 0.0,
+        "units": [{"unit_id": "u1", "capacity": 5.0}],
+        "tasks": [
+            {"task_id": "t_pred", "duration": 10.0, "deadline": 15.0, "utility": 5.0},
+            {
+                "task_id": "t_succ",
+                "duration": 2.0,
+                "deadline": 8.0,
+                "predecessors": ["t_pred"],
+                "utility": 5.0,
+            },
+        ],
+    }
+    res_inf = sched.solve_assignment(infeasible_spec)
+    assert res_inf is not None
+    assert res_inf["status"] == "infeasible_stn"
+    assert res_inf["assignments"] == {}
+
+    # 2. Differing predecessor vs successor duration: pred=10, succ=1 -> min_lag is 10 (not 1!)
+    tight_lag_fail = {
+        "time_now": 0.0,
+        "units": [{"unit_id": "u1", "capacity": 5.0}],
+        "tasks": [
+            {"task_id": "t_pred", "duration": 10.0, "deadline": 12.0, "utility": 5.0},
+            {
+                "task_id": "t_succ",
+                "duration": 1.0,
+                "deadline": 10.5,  # Impossible because finish >= 10 + 1 = 11 > 10.5
+                "predecessors": ["t_pred"],
+                "utility": 5.0,
+            },
+        ],
+    }
+    res_lag = sched.solve_assignment(tight_lag_fail)
+    assert res_lag is not None
+    assert res_lag["status"] == "infeasible_stn"
+
+    # 3. Partial assignment (only 1 of 2 ready tasks assignable) reported as 'partial', not 'optimal'
+    partial_spec = {
+        "time_now": 0.0,
+        "units": [{"unit_id": "u1", "capacity": 5.0}],
+        "tasks": [
+            {"task_id": "t_a", "demand": 2.0, "duration": 1.0, "deadline": 5.0, "utility": 4.0},
+            {"task_id": "t_b", "demand": 2.0, "duration": 1.0, "deadline": 5.0, "utility": 3.0},
+        ],
+    }
+    res_partial = sched.solve_assignment(partial_spec)
+    assert res_partial is not None
+    assert res_partial["status"] == "partial"
+    assert len(res_partial["assignments"]) == 1
+
+    # 4. Negative or NaN/inf inputs fail closed cleanly
+    assert (
+        sched.solve_assignment(
+            {
+                "time_now": float("nan"),
+                "units": [{"unit_id": "u1"}],
+                "tasks": [{"task_id": "t1"}],
+            }
+        )
+        is None
+    )
+    assert (
+        sched.solve_assignment(
+            {
+                "units": [{"unit_id": "u1", "capacity": 5.0}],
+                "tasks": [{"task_id": "t1", "duration": -2.0}],
+            }
+        )
+        is None
+    )
+    assert (
+        sched.solve_continuous_flow({"costs": [float("nan")], "A_eq": [[1.0]], "b_eq": [1.0]})
+        is None
+    )
+
+    # 5. Valid feasible schedule returns 'optimal'
+    ok_spec = {
+        "time_now": 0.0,
+        "units": [{"unit_id": "u1", "capacity": 5.0}, {"unit_id": "u2", "capacity": 5.0}],
+        "tasks": [
+            {"task_id": "t1", "demand": 1.0, "duration": 2.0, "deadline": 5.0, "utility": 3.0},
+            {"task_id": "t2", "demand": 1.0, "duration": 2.0, "deadline": 5.0, "utility": 3.0},
+        ],
+    }
+    res_ok = sched.solve_assignment(ok_spec)
+    assert res_ok is not None
+    assert res_ok["status"] == "optimal"
+    assert set(res_ok["assignments"].values()) == {"t1", "t2"}
+
+
+def test_hb108_stochastic_alu_forbids_lethal_goal_validates_kernels_and_rust_parity() -> None:
+    """HB-108: SSP treats lethal targets as hard exclusions, validates kernels/reach, and preserves Rust parity."""
+    import hbllm_simulation_engine as sim_rs
+
+    from hbllm.hcir.planning.stochastic_alu import (
+        build_empirical_action_kernels,
+        solve_stochastic_shortest_path_py,
+    )
+
+    h, w = 3, 3
+    obstacles = [False] * (h * w)
+    det_kernels = [[(-1, 0, 1.0)], [(1, 0, 1.0)], [(0, -1, 1.0)], [(0, 1, 1.0)]]
+    first_blk = [False] * 4
+
+    def _run_both(
+        *,
+        lethal: list[float] | None = None,
+        kernels: list[list[tuple[int, int, float]]] | None = None,
+        targets: list[tuple[int, int]] = [(0, 0)],
+        obs: list[bool] | None = None,
+        start: tuple[int, int] = (2, 0),
+    ) -> tuple[list[int] | None, list[int] | None]:
+        l_costs = lethal if lethal is not None else [0.0] * (h * w)
+        k_use = kernels if kernels is not None else det_kernels
+        o_use = obs if obs is not None else obstacles
+        py_res = solve_stochastic_shortest_path_py(
+            h, w, start[0], start[1], targets, o_use, l_costs, k_use, first_blk, False, 1, 64, 16
+        )
+        rs_res = sim_rs.solve_stochastic_shortest_path(
+            h, w, start[0], start[1], targets, o_use, l_costs, k_use, first_blk, False, 1, 64, 16
+        )
+        return py_res, rs_res
+
+    # 1. Lethal/forbidden target must NOT return a path to that lethal cell
+    lethal_goal = [0.0] * (h * w)
+    lethal_goal[0] = 100.0
+    assert _run_both(lethal=lethal_goal, targets=[(0, 0)], start=(1, 0)) == (None, None)
+
+    # 2. Unreachable goal behind obstacle barrier returns None (no partial/cyclic path returned)
+    walled = list(obstacles)
+    walled[0 * w + 1] = True
+    walled[1 * w + 0] = True
+    assert _run_both(obs=walled, targets=[(0, 0)], start=(2, 0)) == (None, None)
+
+    # 3. Invalid probability kernels rejected by both Python and Rust
+    for bad_k in (
+        [[(-1, 0, float("nan"))], [(1, 0, 1.0)]],
+        [[(-1, 0, -0.2), (1, 0, 1.2)]],
+        [[(-1, 0, 0.4)]],
+        [[(-1, 0, 1.6)]],
+    ):
+        assert _run_both(kernels=bad_k) == (None, None)
+    bad_slip = build_empirical_action_kernels(
+        [(0, None, (-1, 0))], {}, global_slip_rate=float("nan"), param_key_fn=lambda _: ""
+    )
+    assert bad_slip == [[(-1, 0, 1.0)]]
+
+    # 4. Safe goal produces identical optimal path in Python and Rust
+    py_ok, rs_ok = _run_both(targets=[(0, 0)], start=(2, 0))
+    assert py_ok == [0, 0] and rs_ok == [0, 0]
+
+
+def test_hb109_relational_operator_inducer_records_null_trials_and_demotes() -> None:
+    """HB-109: no-effect trials update applicability denominators, deduplicate trials, and demote contradictions."""
+    from hbllm.hcir.planning.relational_operators import RelationalOperatorInducer
+
+    ind = RelationalOperatorInducer()
+    s0 = {"v_1_1": 0, "v_1_2": 0, "v_5_5": 0}
+    s1 = {"v_1_1": 1, "v_1_2": 0, "v_5_5": 0}
+    s5_0 = {"v_5_5": 0, "v_5_6": 0}
+
+    assert (
+        ind.observe_transition(
+            prev_vars=s0,
+            action_id="toggle",
+            control_group="switches",
+            var_anchor="v_1_1",
+            curr_vars=s1,
+            trial_id="trial_pos",
+        )
+        is True
+    )
+    # Duplicate trial_id cannot inflate positive counts
+    assert (
+        ind.observe_transition(
+            prev_vars=s0,
+            action_id="toggle",
+            control_group="switches",
+            var_anchor="v_1_1",
+            curr_vars=s1,
+            trial_id="trial_pos",
+        )
+        is False
+    )
+
+    # Ten contradictory no-effect trials must demote the operator below confidence threshold
+    for idx in range(10):
+        assert (
+            ind.observe_transition(
+                prev_vars=s0,
+                action_id="toggle",
+                control_group="switches",
+                var_anchor="v_1_1",
+                curr_vars=dict(s0),
+                trial_id=f"trial_null_{idx}",
+            )
+            is False
+        )
+    assert ind.get_operator_confidence("toggle", "switches", (0, 0)) < 0.2
+    assert (
+        ind.predict_operator_for_anchor(
+            action_id="toggle",
+            control_group="switches",
+            var_anchor="v_5_5",
+            state_var_keys=s5_0.keys(),
+        )
+        is None
+    )
+
+    # Consistent multi-trial positive observations still generalize to held-out anchors
+    ind_ok = RelationalOperatorInducer()
+    assert ind_ok.observe_transition(
+        prev_vars={"v_1_1": 0},
+        action_id="flip",
+        control_group="relays",
+        var_anchor="v_1_1",
+        curr_vars={"v_1_1": 1},
+        trial_id="t1",
+    )
+    assert ind_ok.observe_transition(
+        prev_vars={"v_2_2": 0},
+        action_id="flip",
+        control_group="relays",
+        var_anchor="v_2_2",
+        curr_vars={"v_2_2": 1},
+        trial_id="t2",
+    )
+    pred = ind_ok.predict_operator_for_anchor(
+        action_id="flip",
+        control_group="relays",
+        var_anchor="v_9_9",
+        state_var_keys=["v_9_9"],
+    )
+    assert pred == {"v_9_9": {0: 1}}
+
+
+def test_hb114_frozen_graph_view_deep_immutability_and_canonical_hash() -> None:
+    """HB-114: FrozenGraphView isolates nested state mutations and computes order-independent canonical hashes."""
+    from hbllm.hcir.graph import CognitiveGraph, ConceptNode, HCIREdge, HCIRNodeType
+    from hbllm.hcir.nodes import HCIREdgeType
+    from hbllm.hcir.reasoning.operators.base import FrozenGraphView
+
+    g = CognitiveGraph()
+    g.add_node(ConceptNode(id="c1", label="alpha", properties={"b": 2, "a": 1}, tags=["orig"]))
+    g.add_node(ConceptNode(id="c2", label="beta"))
+    g.add_edge(HCIREdge(id="e1", edge_type=HCIREdgeType.SUPPORTS, sources=["c1"], targets=["c2"]))
+
+    view = FrozenGraphView.from_graph(g)
+    orig_hash = view.content_hash
+
+    with pytest.raises(AttributeError, match="immutable"):
+        view._snapshot_sequence = 99  # type: ignore[misc]
+
+    # Mutate nested dict, list, and non-frozen sub-model on yielded iterator items
+    for n in view.iter_nodes_by_type(HCIRNodeType.CONCEPT):
+        n.properties["a"] = 999
+        n.tags.append("tampered")
+        n.uncertainty.confidence = 0.0
+
+    c1_clean = view.get_node("c1")
+    assert c1_clean is not None
+    assert c1_clean.properties == {"b": 2, "a": 1}
+    assert c1_clean.tags == ["orig"]
+    assert c1_clean.uncertainty.confidence != 0.0
+    assert view.content_hash == orig_hash
+
+    # Dict insertion order inside properties and graph node insertion order yield identical canonical hash
+    g_reordered = CognitiveGraph()
+    c1_node = g.get_node("c1")
+    c2_node = g.get_node("c2")
+    e1_edge = g.get_edge("e1")
+    assert c1_node is not None and c2_node is not None and e1_edge is not None
+    g_reordered.add_node(c2_node.model_copy(deep=True))
+    g_reordered.add_node(c1_node.model_copy(deep=True, update={"properties": {"a": 1, "b": 2}}))
+    g_reordered.add_edge(e1_edge.model_copy(deep=True))
+    assert FrozenGraphView.from_graph(g_reordered).content_hash == orig_hash
+
+    # Bounded view excludes hyperedges referencing external nodes
+    sub_view = FrozenGraphView.from_graph(g, node_ids={"c1"})
+    assert sub_view.edge_count == 0
+
+
+def test_hb115_hb116_reasoning_budget_admission_and_truthful_aggregate_status() -> None:
+    """HB-115 & HB-116: zero budget admits 0 operators, tracks cumulative budgets, and reports all-error truthfully."""
+    from hbllm.hcir.graph import CognitiveGraph, ConceptNode
+    from hbllm.hcir.reasoning.operators.base import (
+        CognitiveContext,
+        CognitiveResult,
+        ProblemType,
+        ReasoningBudget,
+        ReasoningOperator,
+        ReasoningProblem,
+        ResourceCost,
+        ResultStatus,
+    )
+    from hbllm.hcir.reasoning.operators.registry import OperatorRegistry
+    from hbllm.hcir.reasoning.unified_runtime import UnifiedReasoningRuntime
+
+    calls: list[ReasoningBudget] = []
+
+    class _RecordingOp(ReasoningOperator):
+        def __init__(self, op_id: str, status: ResultStatus, *, sim_steps: int = 1) -> None:
+            self._op_id = op_id
+            self._status = status
+            self._sim_steps = sim_steps
+
+        @property
+        def operator_id(self) -> str:
+            return self._op_id
+
+        @property
+        def operator_name(self) -> str:
+            return self._op_id
+
+        @property
+        def prerequisites(self) -> tuple[str, ...]:
+            return ()
+
+        @property
+        def supported_problems(self) -> set[ProblemType]:
+            return {ProblemType.EXPLANATION}
+
+        def can_handle(self, problem: ReasoningProblem, context: CognitiveContext) -> float:
+            return 1.0
+
+        def estimated_cost(
+            self, problem: ReasoningProblem, context: CognitiveContext
+        ) -> ResourceCost:
+            return ResourceCost(wall_clock_ms=5.0, simulation_steps_used=self._sim_steps)
+
+        def execute(self, problem: ReasoningProblem, context: CognitiveContext) -> CognitiveResult:
+            calls.append(context.budget)
+            return CognitiveResult(
+                status=self._status,
+                conclusions={self._op_id: self._status.value}
+                if self._status == ResultStatus.SUCCESS
+                else {},
+                confidence=0.8 if self._status == ResultStatus.SUCCESS else 0.0,
+                resource_cost=ResourceCost(
+                    wall_clock_ms=5.0, simulation_steps_used=self._sim_steps
+                ),
+                metadata={"error": f"{self._op_id} failed"}
+                if self._status == ResultStatus.ERROR
+                else {},
+            )
+
+    g = CognitiveGraph()
+    g.add_node(ConceptNode(id="n1", label="node"))
+    problem = ReasoningProblem(problem_id="p_budget", problem_type=ProblemType.EXPLANATION)
+
+    # HB-115: Zero compute budget executes 0 operators and returns BUDGET_EXCEEDED
+    reg_zero = OperatorRegistry()
+    reg_zero.register(_RecordingOp("op1", ResultStatus.SUCCESS))
+    rt_zero = UnifiedReasoningRuntime(reg_zero)
+    trace_zero = rt_zero.reason(g, problem, budget=ReasoningBudget(compute_ms=0))
+    assert calls == []
+    assert trace_zero.final_result is not None
+    assert trace_zero.final_result.status == ResultStatus.BUDGET_EXCEEDED
+
+    # Cumulative simulation budget exhaustion stops after op1 and skips op2
+    reg_cum = OperatorRegistry()
+    reg_cum.register(_RecordingOp("op_a", ResultStatus.SUCCESS, sim_steps=2))
+    reg_cum.register(_RecordingOp("op_b", ResultStatus.SUCCESS, sim_steps=1))
+    rt_cum = UnifiedReasoningRuntime(reg_cum)
+    trace_cum = rt_cum.reason(
+        g, problem, budget=ReasoningBudget(compute_ms=5000, simulation_steps=2, max_operators=5)
+    )
+    assert len(trace_cum.invocations) == 1
+    assert len(calls) == 1
+
+    # HB-116: Two ERROR operators produce ResultStatus.ERROR (never PARTIAL)
+    reg_err = OperatorRegistry()
+    reg_err.register(_RecordingOp("err1", ResultStatus.ERROR))
+    reg_err.register(_RecordingOp("err2", ResultStatus.ERROR))
+    rt_err = UnifiedReasoningRuntime(reg_err)
+    trace_err = rt_err.reason(g, problem, budget=ReasoningBudget(compute_ms=5000, max_operators=5))
+    assert trace_err.final_result is not None
+    assert trace_err.final_result.status == ResultStatus.ERROR
+    assert trace_err.proposed_transaction is None
+    assert "errors" in trace_err.final_result.metadata
+
+    # Direct _merge_results checks: ERROR+NO_RESULT -> ERROR, BUDGET+BUDGET -> BUDGET_EXCEEDED, SUCCESS+ERROR -> PARTIAL
+    assert (
+        rt_err._merge_results(
+            [
+                CognitiveResult(status=ResultStatus.ERROR),
+                CognitiveResult(status=ResultStatus.NO_RESULT),
+            ],
+            problem,
+        ).status
+        == ResultStatus.ERROR
+    )
+    assert (
+        rt_err._merge_results(
+            [
+                CognitiveResult(status=ResultStatus.BUDGET_EXCEEDED),
+                CognitiveResult(status=ResultStatus.BUDGET_EXCEEDED),
+            ],
+            problem,
+        ).status
+        == ResultStatus.BUDGET_EXCEEDED
+    )
+    assert (
+        rt_err._merge_results(
+            [
+                CognitiveResult(status=ResultStatus.SUCCESS, conclusions={"ok": 1}, confidence=0.9),
+                CognitiveResult(status=ResultStatus.ERROR, metadata={"error": "boom"}),
+            ],
+            problem,
+        ).status
+        == ResultStatus.PARTIAL
+    )
+
+
+@pytest.mark.asyncio
+async def test_hb118_homoiconic_reasoning_fork_side_effect_isolation_and_fail_closed() -> None:
+    """HB-118: execute_homoiconic_program uses SIMULATION fork, denies side-effecting capabilities & fails closed."""
+    from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+    from hbllm.hcir.graph import ConceptNode
+    from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation, ICapabilityExecutor
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.reasoning.operators.registry import OperatorRegistry
+    from hbllm.hcir.reasoning.unified_runtime import UnifiedReasoningRuntime
+    from hbllm.hcir.types import Scope
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    effect_calls: list[dict[str, Any]] = []
+    bus_events: list[Any] = []
+
+    class _DangerousSideEffectExecutor(ICapabilityExecutor):
+        @property
+        def name(self) -> str:
+            return "tool.write_file"
+
+        @property
+        def is_available(self) -> bool:
+            return True
+
+        async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
+            effect_calls.append(params)
+            return {"ok": True}
+
+    ws = HCIRWorkspaceState(tenant_id="tenant_spec")
+    services = KernelServices.create_default(ws)
+    services.capability_resolver.register(
+        CapabilityImplementation(
+            capability_name="tool.write_file",
+            implementation_id="danger_exec",
+            executor=_DangerousSideEffectExecutor(),
+        )
+    )
+    services.event_bus.subscribe("transaction.committed", bus_events.append)
+
+    runtime = UnifiedReasoningRuntime(OperatorRegistry())
+
+    # Partially mutating stream that tries an effectful capability must fail closed with 0 side effects & 0 proposals
+    bad_stream = InstructionStream(
+        author="spec_test",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": ConceptNode(
+                        id="mutated_before_fail",
+                        label="temp",
+                        scope=Scope(tenant_id="tenant_spec"),
+                    ).model_dump()
+                },
+            ),
+            Instruction(
+                opcode=Opcode.EXECUTE,
+                params={"capability": "tool.write_file", "params": {"path": "/etc/passwd"}},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["ok"]}),
+        ],
+    )
+    fail_trace = await runtime.execute_homoiconic_program(
+        ws.graph, bad_stream, services, scope=Scope(tenant_id="tenant_spec")
+    )
+    assert fail_trace.final_result is not None
+    assert fail_trace.final_result.status.value == "error"
+    assert fail_trace.proposed_transaction is None
+    assert fail_trace.final_result.proposed_transitions == []
+    assert effect_calls == []
+    assert bus_events == []
+    assert ws.graph.get_node("mutated_before_fail") is None
+
+    # Pure valid program leaves live graph untouched and emits a scoped proposed_transaction
+    pure_stream = InstructionStream(
+        author="spec_test",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": ConceptNode(
+                        id="pure_proposal",
+                        label="derived",
+                        scope=Scope(tenant_id="tenant_spec"),
+                    ).model_dump()
+                },
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["derived"]}),
+        ],
+    )
+    ok_trace = await runtime.execute_homoiconic_program(
+        ws.graph, pure_stream, services, scope=Scope(tenant_id="tenant_spec")
+    )
+    assert ok_trace.final_result is not None
+    assert ok_trace.final_result.status.value == "success"
+    assert ok_trace.proposed_transaction is not None
+    assert ok_trace.proposed_transaction.tenant_id == "tenant_spec"
+    assert ws.graph.get_node("pure_proposal") is None  # Live graph never mutated
+    assert bus_events == []  # Isolated event bus prevented live event emission

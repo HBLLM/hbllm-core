@@ -148,7 +148,8 @@ class OperatorRegistry:
         for oid, operator in self._operators.items():
             # 1. Applicability — does the operator think it can handle this?
             try:
-                applicability = operator.can_handle(problem, context)
+                raw_app = operator.can_handle(problem, context)
+                applicability = float(raw_app) if raw_app is not None else 0.0
             except Exception:
                 logger.warning(
                     "Operator '%s' raised during can_handle; skipping",
@@ -182,11 +183,14 @@ class OperatorRegistry:
                 budget_fit = self._compute_budget_fit(est_cost, budget)
             except Exception:
                 logger.warning(
-                    "Operator '%s' raised during estimated_cost; assuming default budget fit",
+                    "Operator '%s' raised during estimated_cost; denying inadmissible estimate",
                     oid,
                     exc_info=True,
                 )
-                budget_fit = 0.5
+                budget_fit = 0.0
+
+            if budget_fit <= 0.0 or prereq_satisfaction <= 0.0:
+                continue
 
             # 4. Reliability — historical success rate
             reliability = self._reliability_history.get(oid, 0.5)
@@ -240,16 +244,19 @@ class OperatorRegistry:
     ) -> float:
         """Compute how well an operator's estimated cost fits the budget.
 
-        Returns 1.0 if comfortably within budget, 0.0 if clearly exceeds.
+        Non-positive ``compute_ms`` or ``max_operators`` are treated as exhausted (fit=0.0).
         """
+        if budget.compute_ms <= 0 or budget.max_operators <= 0:
+            return 0.0
+        if budget.simulation_steps <= 0 and est_cost.simulation_steps_used > 0:
+            return 0.0
+
         fit = 1.0
 
-        if budget.compute_ms > 0 and est_cost.wall_clock_ms > 0:
+        if est_cost.wall_clock_ms > 0:
             ratio = est_cost.wall_clock_ms / budget.compute_ms
             if ratio > 1.0:
                 fit *= max(0.0, 1.0 - (ratio - 1.0))
-            else:
-                fit *= 1.0
 
         if budget.simulation_steps > 0 and est_cost.simulation_steps_used > 0:
             ratio = est_cost.simulation_steps_used / budget.simulation_steps
