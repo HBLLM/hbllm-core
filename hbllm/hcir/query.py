@@ -68,8 +68,12 @@ class GraphQuery:
     # Text search (substring match on common text fields)
     text_contains: str | None = None
 
-    # Limit
+    # Limit (>= 0; 0 yields an empty page with truncated=True if matches exist)
     limit: int = 100
+
+    def __post_init__(self) -> None:
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit < 0:
+            raise ValueError(f"GraphQuery limit must be a non-negative int, got {self.limit!r}")
 
 
 @dataclass
@@ -81,6 +85,10 @@ class EdgeQuery:
     target_id: str | None = None
     limit: int = 100
 
+    def __post_init__(self) -> None:
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit < 0:
+            raise ValueError(f"EdgeQuery limit must be a non-negative int, got {self.limit!r}")
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Query Result
@@ -89,7 +97,16 @@ class EdgeQuery:
 
 @dataclass
 class QueryResult:
-    """Result set from a graph query."""
+    """Result set from a graph query.
+
+    Attributes:
+        nodes: Matched nodes returned for this query (at most ``query.limit``).
+        edges: Matched edges returned for this query (at most ``query.limit``).
+        total_matches: Number of records returned in ``nodes`` or ``edges`` (capped
+            at ``query.limit``). ``truncated`` is ``True`` iff at least one additional
+            matching record existed beyond ``query.limit``.
+        truncated: Whether matching candidates were omitted due to ``query.limit``.
+    """
 
     nodes: list[HCIRNode] = field(default_factory=list)
     edges: list[HCIREdge] = field(default_factory=list)
@@ -165,7 +182,10 @@ class InMemoryQueryEngine(IQueryEngine):
         self._graph = graph
 
     def query_nodes(self, query: GraphQuery) -> QueryResult:
-        """Execute a node query using index-first filtering."""
+        """Execute a deterministic node query using index-first filtering."""
+        if isinstance(query.limit, bool) or not isinstance(query.limit, int) or query.limit < 0:
+            raise ValueError(f"GraphQuery limit must be a non-negative int, got {query.limit!r}")
+
         # Start with the smallest candidate set from indexes
         candidates: set[str] | None = None
 
@@ -190,16 +210,17 @@ class InMemoryQueryEngine(IQueryEngine):
                 ids = {n.id for n in self._graph.nodes_by_tag(tag)}
                 candidates = ids if candidates is None else candidates & ids
 
-        # If no index was used, scan all nodes
+        # Deterministic ordering independent of PYTHONHASHSEED
         if candidates is None:
-            candidate_nodes = list(self._graph.all_nodes())
+            candidate_nodes = sorted(self._graph.all_nodes(), key=lambda n: n.id)
         else:
             candidate_nodes = [
-                self._graph.get_node(nid) for nid in candidates if self._graph.has_node(nid)
+                node
+                for nid in sorted(candidates)
+                if self._graph.has_node(nid) and (node := self._graph.get_node(nid)) is not None
             ]
-            candidate_nodes = [n for n in candidate_nodes if n is not None]
 
-        # Post-filter
+        # Post-filter with limit checked BEFORE append so exact capacity is never marked truncated
         text_lower = query.text_contains.lower() if query.text_contains is not None else None
         results: list[HCIRNode] = []
         for node in candidate_nodes:
@@ -228,26 +249,31 @@ class InMemoryQueryEngine(IQueryEngine):
                 if not found:
                     continue
 
-            results.append(node)
             if len(results) >= query.limit:
                 return QueryResult(
                     nodes=results,
                     total_matches=len(results),
                     truncated=True,
                 )
+            results.append(node)
 
-        return QueryResult(nodes=results, total_matches=len(results))
+        return QueryResult(nodes=results, total_matches=len(results), truncated=False)
 
     def query_edges(self, query: EdgeQuery) -> QueryResult:
-        """Execute an edge query."""
+        """Execute a deterministic edge query."""
+        if isinstance(query.limit, bool) or not isinstance(query.limit, int) or query.limit < 0:
+            raise ValueError(f"EdgeQuery limit must be a non-negative int, got {query.limit!r}")
+
         results: list[HCIREdge] = []
 
         if query.source_id is not None:
-            candidate_edges = self._graph.edges_from(query.source_id)
+            raw_edges = self._graph.edges_from(query.source_id)
         elif query.target_id is not None:
-            candidate_edges = self._graph.edges_to(query.target_id)
+            raw_edges = self._graph.edges_to(query.target_id)
         else:
-            candidate_edges = list(self._graph.all_edges())
+            raw_edges = list(self._graph.all_edges())
+
+        candidate_edges = sorted(raw_edges, key=lambda e: e.id)
 
         for edge in candidate_edges:
             if query.edge_type is not None and edge.edge_type != query.edge_type:
@@ -256,8 +282,8 @@ class InMemoryQueryEngine(IQueryEngine):
                 continue
             if query.target_id is not None and query.target_id not in edge.targets:
                 continue
-            results.append(edge)
             if len(results) >= query.limit:
                 return QueryResult(edges=results, total_matches=len(results), truncated=True)
+            results.append(edge)
 
-        return QueryResult(edges=results, total_matches=len(results))
+        return QueryResult(edges=results, total_matches=len(results), truncated=False)

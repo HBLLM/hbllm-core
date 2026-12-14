@@ -586,3 +586,60 @@ class TestTieredTransferSafetyLA01LA02:
         assert getattr(winner, "description", None) == "Intervening winner"
         assert len(tiered.unresolved_transfers) == 1
         assert tiered.unresolved_transfers[0].reason == "intervening_write_on_destination"
+
+
+class TestCrossTierQueryBoundariesLA03:
+    """LA-03 regression tests for tiers=[], global limits, dedup precedence, and truncation."""
+
+    def test_la03_empty_tiers_vs_none_and_global_limit_dedup(self) -> None:
+        tiered = TieredWorkspace()
+        # Same ID in persistent and brain (persistent has precedence)
+        _seed_node(tiered.persistent, GoalNode(id="g1", description="Persistent g1"))
+        _seed_node(tiered.brain, GoalNode(id="g1", description="Brain g1"))
+        _seed_node(tiered.brain, GoalNode(id="g2", description="Brain g2"))
+        f1 = tiered.create_task_frame("frame1")
+        _seed_node(f1.workspace, GoalNode(id="g2", description="Working1 g2"))
+        _seed_node(f1.workspace, GoalNode(id="g3", description="Working1 g3"))
+        f2 = tiered.create_task_frame("frame2")
+        _seed_node(f2.workspace, GoalNode(id="g4", description="Working2 g4"))
+
+        query_all = GraphQuery(node_type=HCIRNodeType.GOAL, limit=10)
+        empty_res = tiered.query_across_tiers(query_all, tiers=[])
+        assert empty_res.nodes == []
+        assert empty_res.total_matches == 0
+        assert empty_res.truncated is False
+
+        # Negative limit raises
+        q_bad = GraphQuery(node_type=HCIRNodeType.GOAL)
+        q_bad.limit = -1
+        with pytest.raises(ValueError, match="non-negative"):
+            tiered.query_across_tiers(q_bad)
+
+        # Global limit=0 returns 0 nodes with truncated=True when matches exist
+        zero_res = tiered.query_across_tiers(GraphQuery(node_type=HCIRNodeType.GOAL, limit=0))
+        assert zero_res.nodes == []
+        assert zero_res.total_matches == 0
+        assert zero_res.truncated is True
+
+        # Global limit=1 across 2 populated tiers must return at most 1 node with truncated=True
+        lim1 = tiered.query_across_tiers(
+            GraphQuery(node_type=HCIRNodeType.GOAL, limit=1),
+            tiers=[WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN],
+        )
+        assert len(lim1.nodes) == 1
+        assert lim1.total_matches == 1
+        assert lim1.truncated is True
+        assert getattr(lim1.nodes[0], "description", None) == "Persistent g1"
+
+        # Overlapping IDs across tiers & working frames must NOT cause underfill for limit=3
+        lim3 = tiered.query_across_tiers(GraphQuery(node_type=HCIRNodeType.GOAL, limit=3))
+        assert [n.id for n in lim3.nodes] == ["g1", "g2", "g3"]
+        assert lim3.total_matches == 3
+        assert lim3.truncated is True
+        assert getattr(lim3.nodes[1], "description", None) == "Brain g2"
+
+        # Exact capacity (4 unique nodes across tiers) is NOT marked truncated
+        lim4 = tiered.query_across_tiers(GraphQuery(node_type=HCIRNodeType.GOAL, limit=4))
+        assert [n.id for n in lim4.nodes] == ["g1", "g2", "g3", "g4"]
+        assert lim4.total_matches == 4
+        assert lim4.truncated is False

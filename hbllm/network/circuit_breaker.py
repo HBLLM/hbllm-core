@@ -15,9 +15,9 @@ Transitions:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import math
 import os
 import random
 import tempfile
@@ -65,10 +65,38 @@ class CircuitBreaker:
         half_open_max_calls: int = 1,
         health_check: Callable[[], Coroutine[Any, Any, bool]] | None = None,
     ):
+        if (
+            isinstance(failure_threshold, bool)
+            or not isinstance(failure_threshold, int)
+            or failure_threshold < 1
+        ):
+            raise ValueError(f"failure_threshold must be int >= 1, got {failure_threshold!r}")
+        if (
+            isinstance(half_open_max_calls, bool)
+            or not isinstance(half_open_max_calls, int)
+            or half_open_max_calls < 1
+        ):
+            raise ValueError(f"half_open_max_calls must be int >= 1, got {half_open_max_calls!r}")
+        if (
+            isinstance(recovery_timeout, bool)
+            or not isinstance(recovery_timeout, (int, float))
+            or not math.isfinite(float(recovery_timeout))
+            or float(recovery_timeout) < 0.0
+        ):
+            raise ValueError(f"recovery_timeout must be finite >= 0, got {recovery_timeout!r}")
+        if (
+            isinstance(max_recovery_timeout, bool)
+            or not isinstance(max_recovery_timeout, (int, float))
+            or not math.isfinite(float(max_recovery_timeout))
+            or float(max_recovery_timeout) < 0.0
+        ):
+            raise ValueError(
+                f"max_recovery_timeout must be finite >= 0, got {max_recovery_timeout!r}"
+            )
         self.node_id = node_id
         self.failure_threshold = failure_threshold
-        self.base_recovery_timeout = recovery_timeout
-        self.max_recovery_timeout = max_recovery_timeout
+        self.base_recovery_timeout = float(recovery_timeout)
+        self.max_recovery_timeout = max(float(max_recovery_timeout), float(recovery_timeout))
         self.half_open_max_calls = half_open_max_calls
         self.health_check = health_check
 
@@ -143,7 +171,7 @@ class CircuitBreaker:
                 self._success_count = 0
                 self._current_recovery_timeout = self.base_recovery_timeout
                 logger.info("Circuit for '%s': PARTIAL_OPEN → CLOSED (recovered)", self.node_id)
-        else:
+        elif cur_state == CircuitState.CLOSED:
             self._failure_count = 0
 
     def record_failure(self) -> None:
@@ -180,13 +208,21 @@ class CircuitBreaker:
         jitter = new_timeout * 0.2 * random.random()
         self._current_recovery_timeout = min(self.max_recovery_timeout, new_timeout + jitter)
 
+    def _release_probe_slot(self, reserved_probe: bool, probe_gen: int) -> None:
+        if (
+            reserved_probe
+            and self._state == CircuitState.HALF_OPEN
+            and self._half_open_generation == probe_gen
+        ):
+            self._half_open_calls = max(0, self._half_open_calls - 1)
+
     async def call(
         self,
         func: Callable[..., Coroutine[Any, Any, Any]],
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        """Execute a function through the circuit breaker without stranding HALF_OPEN slots."""
+        """Execute a function through the circuit breaker with generation-fenced probe cleanup."""
         if not self.can_execute():
             raise CircuitOpenError(self.node_id, self.time_until_retry)
 
@@ -198,28 +234,35 @@ class CircuitBreaker:
             self._half_open_calls += 1
             reserved_probe = True
 
+        health_rejected = False
         try:
             if reserved_probe and self.health_check is not None:
                 is_healthy = await self.health_check()
                 if not is_healthy:
-                    self.record_failure()
+                    if not reserved_probe or self._half_open_generation == probe_gen:
+                        self.record_failure()
+                    health_rejected = True
                     raise CircuitOpenError(self.node_id, self.time_until_retry)
 
             result = await func(*args, **kwargs)
-            self.record_success()
+            if not reserved_probe or self._half_open_generation == probe_gen:
+                self.record_success()
+            else:
+                self._release_probe_slot(reserved_probe, probe_gen)
             return result
-        except asyncio.CancelledError:
-            if (
-                reserved_probe
-                and self._state == CircuitState.HALF_OPEN
-                and self._half_open_generation == probe_gen
-            ):
-                self._half_open_calls = max(0, self._half_open_calls - 1)
-            raise
         except CircuitOpenError:
+            if not health_rejected:
+                # Downstream nested CircuitOpenError must release our HALF_OPEN slot cleanly
+                self._release_probe_slot(reserved_probe, probe_gen)
             raise
-        except Exception:
-            self.record_failure()
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                if not reserved_probe or self._half_open_generation == probe_gen:
+                    self.record_failure()
+                else:
+                    self._release_probe_slot(reserved_probe, probe_gen)
+            else:
+                self._release_probe_slot(reserved_probe, probe_gen)
             raise
 
     def reset(self) -> None:
@@ -233,7 +276,7 @@ class CircuitBreaker:
         logger.info("Circuit for '%s' manually reset to CLOSED", self.node_id)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize circuit breaker state using wall-clock remaining recovery semantics."""
+        """Serialize circuit breaker state without persisting stale process-local probe counts."""
         return {
             "node_id": self.node_id,
             "state": self._state.value,
@@ -242,7 +285,7 @@ class CircuitBreaker:
             "last_failure_time": self._last_failure_time,
             "last_failure_epoch": self._last_failure_epoch,
             "remaining_recovery_s": self.time_until_retry,
-            "half_open_calls": self._half_open_calls,
+            "half_open_calls": 0,
             "current_recovery_timeout": self._current_recovery_timeout,
             "total_failures": self.total_failures,
             "total_successes": self.total_successes,
@@ -250,28 +293,69 @@ class CircuitBreaker:
         }
 
     def load_dict(self, data: dict[str, Any]) -> None:
-        """Restore circuit breaker state from a persisted snapshot."""
+        """Atomically restore circuit breaker state, resetting ephemeral in-flight probes."""
         if not isinstance(data, dict) or "state" not in data:
             raise ValueError("Invalid circuit breaker snapshot payload")
-        self._state = CircuitState(data["state"])
-        self._failure_count = int(data.get("failure_count", 0))
-        self._success_count = int(data.get("success_count", 0))
-        self._current_recovery_timeout = float(
-            data.get("current_recovery_timeout", self.base_recovery_timeout)
+
+        parsed_state = CircuitState(data["state"])
+
+        def _non_neg_int(key: str, default: int = 0) -> int:
+            raw = data.get(key, default)
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                if isinstance(raw, float) and raw.is_integer():
+                    raw = int(raw)
+                else:
+                    raise ValueError(f"Invalid integer snapshot field {key}: {raw!r}")
+            if raw < 0:
+                raise ValueError(f"Negative integer snapshot field {key}: {raw!r}")
+            return int(raw)
+
+        def _finite_non_neg_float(key: str, default: float = 0.0) -> float:
+            raw = data.get(key, default)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError(f"Invalid numeric snapshot field {key}: {raw!r}")
+            val = float(raw)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"Invalid numeric snapshot field {key}: {raw!r}")
+            return val
+
+        failure_count = _non_neg_int("failure_count", 0)
+        success_count = _non_neg_int("success_count", 0)
+        current_recovery_timeout = _finite_non_neg_float(
+            "current_recovery_timeout", self.base_recovery_timeout
         )
-        if "last_failure_epoch" in data and float(data["last_failure_epoch"]) > 0.0:
-            epoch_val = float(data["last_failure_epoch"])
-            self._last_failure_epoch = epoch_val
-            elapsed_wall = max(0.0, time.time() - epoch_val)
-            self._last_failure_time = time.monotonic() - elapsed_wall
+        total_failures = _non_neg_int("total_failures", 0)
+        total_successes = _non_neg_int("total_successes", 0)
+        last_state_change = _finite_non_neg_float("last_state_change", time.time())
+        last_failure_epoch = _finite_non_neg_float("last_failure_epoch", 0.0)
+        if last_failure_epoch > 0.0:
+            elapsed_wall = max(0.0, time.time() - last_failure_epoch)
+            last_failure_time = time.monotonic() - elapsed_wall
+        elif "remaining_recovery_s" in data:
+            remaining = _finite_non_neg_float("remaining_recovery_s", 0.0)
+            elapsed_equiv = max(0.0, current_recovery_timeout - remaining)
+            last_failure_time = time.monotonic() - elapsed_equiv
         else:
-            self._last_failure_epoch = 0.0
-            self._last_failure_time = float(data.get("last_failure_time", 0.0))
-        self._half_open_calls = int(data.get("half_open_calls", 0))
+            last_failure_time = _finite_non_neg_float("last_failure_time", 0.0)
+
+        # Validate half_open_calls if present (even though in-flight probes do not survive restart)
+        if "half_open_calls" in data:
+            _non_neg_int("half_open_calls", 0)
+
+        # Commit validated fields atomically
+        self._state = parsed_state
+        self._failure_count = failure_count
+        self._success_count = success_count
+        self._current_recovery_timeout = min(
+            self.max_recovery_timeout, max(0.0, current_recovery_timeout)
+        )
+        self._last_failure_epoch = last_failure_epoch
+        self._last_failure_time = last_failure_time
+        self._half_open_calls = 0
         self._half_open_generation += 1
-        self.total_failures = int(data.get("total_failures", 0))
-        self.total_successes = int(data.get("total_successes", 0))
-        self.last_state_change = float(data.get("last_state_change", time.time()))
+        self.total_failures = total_failures
+        self.total_successes = total_successes
+        self.last_state_change = last_state_change
 
     def __repr__(self) -> str:
         return (
@@ -354,8 +438,13 @@ class CircuitBreakerRegistry:
             if not isinstance(data, dict) or "state" not in data:
                 continue
             try:
-                breaker = self.get(node_id)
-                breaker.load_dict(data)
+                candidate = CircuitBreaker(
+                    node_id=node_id,
+                    failure_threshold=self._failure_threshold,
+                    recovery_timeout=self._recovery_timeout,
+                )
+                candidate.load_dict(data)
+                self._breakers[node_id] = candidate
                 restored += 1
             except (KeyError, TypeError, ValueError) as exc:
                 logger.warning("Skipping invalid circuit snapshot for '%s': %s", node_id, exc)

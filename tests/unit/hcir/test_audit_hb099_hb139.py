@@ -721,6 +721,93 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
     assert 0.5 <= res_ok.confidence <= 0.95
     assert res_ok.evidence_produced == ["sym_ev_1"]
 
+    # HB-119 residuals: string "false" truthiness, typed mismatches, refuting evidence, invariant confidence
+    res_str_false = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"flag": "false"},
+            constraints=["flag"],
+        )
+    )
+    assert res_str_false.confidence == 0.0
+
+    res_type_mismatch = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"count": 5},
+            constraints=["count == '5'"],
+        )
+    )
+    assert res_type_mismatch.confidence == 0.0
+
+    res_cross_contra = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"flag": False},
+            constraints=["flag == False", "flag"],
+        )
+    )
+    assert res_cross_contra.confidence == 0.0
+
+    res_refuting_ev = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"mode": "safe", "ev_bad": {"supports": False}},
+            constraints=["mode == safe"],
+            evidence_refs=["ev_bad"],
+        )
+    )
+    assert res_refuting_ev.confidence == 0.0
+    assert res_refuting_ev.evidence_produced == []
+
+    # Confidence must remain strictly invariant under irrelevant state keys and duplicate evidence_refs
+    res_inflated = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={
+                "mode": "safe",
+                "ev_1": {"ok": True},
+                "noise_a": 1,
+                "noise_b": "two",
+                "noise_c": [3, 4],
+            },
+            constraints=["mode == safe"],
+            evidence_refs=["ev_1", "ev_1", "ev_1"],
+        )
+    )
+    assert res_inflated.confidence == res_ok.confidence
+    assert res_inflated.evidence_produced == ["sym_ev_1"]
+
+    # Dotted nested state path & configured evidence_store with empty cognitive_state_summary
+    res_nested = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"robot": {"mode": "safe"}},
+            constraints=["robot.mode == safe"],
+        )
+    )
+    assert 0.5 <= res_nested.confidence <= 0.95
+
+    store_adapter = SymbolicCognitionAdapter(evidence_store={"auth_ev": {"verified": True}})
+    res_store_only = await store_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={},
+            evidence_refs=["auth_ev"],
+        )
+    )
+    assert 0.5 <= res_store_only.confidence <= 0.95
+    assert res_store_only.evidence_produced == ["sym_auth_ev"]
+
+    # Ungrounded random state without constraints or evidence cannot claim verified inference
+    res_random_only = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"irrelevant_1": "x", "irrelevant_2": "y"},
+        )
+    )
+    assert res_random_only.confidence == 0.0
+
 
 @pytest.mark.asyncio
 async def test_hb120_hb121_hb122_perception_adapters_honest_ranking_provenance_and_egress(

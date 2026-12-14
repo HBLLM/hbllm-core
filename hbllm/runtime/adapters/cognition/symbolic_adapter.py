@@ -60,23 +60,121 @@ class SymbolicCognitionAdapter:
         logger.info("Shutdown SymbolicCognitionAdapter (%s)", self._provider_id)
 
     @staticmethod
+    def _strip_single_quotes(raw_val: str) -> tuple[str, bool]:
+        s = raw_val.strip()
+        if len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
+            return s[1:-1], True
+        return s, False
+
+    @classmethod
+    def _parse_typed_literal(cls, raw_val: str) -> Any:
+        unquoted, was_quoted = cls._strip_single_quotes(raw_val)
+        if was_quoted:
+            return unquoted
+        low = unquoted.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        if low in ("none", "null"):
+            return None
+        try:
+            if re.fullmatch(r"[+-]?\d+", unquoted):
+                return int(unquoted)
+            if re.fullmatch(
+                r"[+-]?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d+[eE][+-]?\d+)", unquoted
+            ):
+                return float(unquoted)
+        except ValueError:
+            pass
+        return unquoted
+
+    @classmethod
     def _parse_constraint(
+        cls,
         raw: str,
-    ) -> tuple[str, str, str] | None:
-        """Parse simple propositional / equality constraints (`k == v`, `k != v`, `not k`, `k`)."""
+    ) -> tuple[str, str, Any] | None:
+        """Parse propositional/equality constraints (`k == v`, `k != v`, `not k`, `k`)."""
         m_eq = _EQ_CONSTRAINT_RE.match(raw)
         if m_eq:
-            return m_eq.group(1), m_eq.group(2), m_eq.group(3).strip().strip("\"'")
+            return m_eq.group(1), m_eq.group(2), cls._parse_typed_literal(m_eq.group(3))
         m_neg = _NEG_ATOM_RE.match(raw)
         if m_neg:
-            return m_neg.group(1), "bool", "false"
+            return m_neg.group(1), "bool", False
         m_pos = _POS_ATOM_RE.match(raw)
         if m_pos:
-            return m_pos.group(1), "bool", "true"
+            return m_pos.group(1), "bool", True
         return None
 
+    @staticmethod
+    def _resolve_state_value(state: dict[str, Any], var: str) -> tuple[bool, Any]:
+        if var in state:
+            return True, state[var]
+        if "." in var:
+            cur: Any = state
+            for part in var.split("."):
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    return False, None
+            return True, cur
+        return False, None
+
+    @staticmethod
+    def _coerce_bool(val: Any) -> bool | None:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in ("true", "1", "yes", "on"):
+                return True
+            if norm in ("false", "0", "no", "off", ""):
+                return False
+            return None
+        if val is None:
+            return False
+        return bool(val)
+
+    @staticmethod
+    def _typed_equals(actual: Any, expected: Any) -> bool:
+        if isinstance(expected, bool):
+            return isinstance(actual, bool) and actual is expected
+        if isinstance(actual, bool):
+            return False
+        if isinstance(expected, (int, float)):
+            return (
+                isinstance(actual, (int, float))
+                and not isinstance(actual, bool)
+                and actual == expected
+            )
+        if isinstance(actual, (int, float)):
+            return False
+        if expected is None:
+            return actual is None
+        if isinstance(expected, str):
+            return isinstance(actual, str) and actual == expected
+        return bool(actual == expected)
+
+    @staticmethod
+    def _is_refuting_evidence(val: Any) -> bool:
+        if val is False or val is None:
+            return True
+        if isinstance(val, str):
+            return val.strip().lower() in ("false", "refuted", "contradicted", "denied", "")
+        if isinstance(val, dict):
+            if val.get("refutes") is True or val.get("supports") is False:
+                return True
+            if val.get("verified") is False or val.get("ok") is False:
+                return True
+            verdict = str(val.get("verdict", val.get("status", ""))).strip().lower()
+            if verdict in ("refuted", "contradicted", "false", "denied", "rejected"):
+                return True
+        return False
+
     async def reason(self, request: CognitionRequest) -> ThoughtResult:
-        """Evaluate constraints & evidence references deterministically without fabrication."""
+        """Evaluate typed constraints & evidence references without inflation or fabrication."""
         start_time = time.perf_counter()
 
         # Respect explicit zero budget cleanly
@@ -94,21 +192,62 @@ class SymbolicCognitionAdapter:
         state = request.cognitive_state_summary
         trace: list[str] = [f"Symbolic evaluation for intent: {request.intent or '<empty>'}"]
 
-        # 1. Verify requested evidence references exist in state or configured evidence store
-        known_evidence: dict[str, Any] = {}
+        # 1. Verify deduplicated evidence references exist AND support (not refute) conclusion
+        authoritative_evidence = dict(self._evidence_store)
+        state_evidence: dict[str, Any] = {}
         if isinstance(state.get("evidence"), dict):
-            known_evidence.update(state["evidence"])
+            state_evidence.update(state["evidence"])
         if isinstance(state.get("evidence_refs"), dict):
-            known_evidence.update(state["evidence_refs"])
-        known_evidence.update(self._evidence_store)
+            state_evidence.update(state["evidence_refs"])
 
-        missing_refs = [
-            ref for ref in request.evidence_refs if ref not in known_evidence and ref not in state
-        ]
+        unique_refs: list[str] = []
+        seen_refs: set[str] = set()
+        for raw_ref in request.evidence_refs:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                return ThoughtResult(
+                    conclusion="unresolved: invalid empty evidence reference",
+                    confidence=0.0,
+                    reasoning_trace=[*trace, f"Rejected empty evidence ref: {raw_ref!r}"],
+                    evidence_produced=[],
+                    tokens_used=0,
+                    latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+            if raw_ref not in seen_refs:
+                seen_refs.add(raw_ref)
+                unique_refs.append(raw_ref)
+
+        missing_refs: list[str] = []
+        refuting_refs: list[str] = []
+        auth_verified_refs: list[str] = []
+        state_verified_refs: list[str] = []
+
+        for ref in unique_refs:
+            if ref in authoritative_evidence:
+                ev_val = authoritative_evidence[ref]
+                if self._is_refuting_evidence(ev_val):
+                    refuting_refs.append(ref)
+                else:
+                    auth_verified_refs.append(ref)
+            elif ref in state_evidence:
+                ev_val = state_evidence[ref]
+                if self._is_refuting_evidence(ev_val):
+                    refuting_refs.append(ref)
+                else:
+                    state_verified_refs.append(ref)
+            elif ref in state:
+                ev_val = state[ref]
+                if self._is_refuting_evidence(ev_val):
+                    refuting_refs.append(ref)
+                else:
+                    state_verified_refs.append(ref)
+            else:
+                missing_refs.append(ref)
+
         if missing_refs:
             trace.append(f"Unresolved evidence references: {missing_refs}")
             return ThoughtResult(
-                conclusion=f"unresolved: missing evidence {missing_refs}",
+                conclusion=f"unknown: missing evidence {missing_refs}",
                 confidence=0.0,
                 reasoning_trace=trace,
                 evidence_produced=[],
@@ -117,41 +256,107 @@ class SymbolicCognitionAdapter:
                 provider_id=self._provider_id,
             )
 
-        # 2. Check consistency among constraints AND against cognitive_state_summary
-        required_eq: dict[str, str] = {}
-        forbidden_eq: dict[str, set[str]] = {}
-        required_bool: dict[str, str] = {}
+        if refuting_refs:
+            trace.append(f"Refuting evidence observed: {refuting_refs}")
+            return ThoughtResult(
+                conclusion=f"contradicted: refuting evidence {refuting_refs}",
+                confidence=0.0,
+                reasoning_trace=trace,
+                evidence_produced=[],
+                tokens_used=0,
+                latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                provider_id=self._provider_id,
+            )
+
+        # 2. Check cross-constraint consistency AND typed evaluation against state
+        required_eq: dict[str, Any] = {}
+        forbidden_eq: dict[str, list[Any]] = {}
+        required_bool: dict[str, bool] = {}
         unsatisfied: list[str] = []
 
         for raw_c in request.constraints:
+            if (time.perf_counter() - start_time) * 1000.0 > request.latency_budget_ms:
+                return ThoughtResult(
+                    conclusion="abstained: latency budget exceeded",
+                    confidence=0.0,
+                    reasoning_trace=[*trace, "Stopped evaluation: elapsed > latency_budget_ms"],
+                    evidence_produced=[],
+                    tokens_used=0,
+                    latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+
             parsed = self._parse_constraint(raw_c)
             if parsed is None:
                 unsatisfied.append(f"unparseable:{raw_c}")
                 continue
-            var, op, val = parsed
+            var, op, expected = parsed
+
             if op == "==":
-                if var in required_eq and required_eq[var] != val:
-                    unsatisfied.append(f"contradiction:{var}=={required_eq[var]} vs {val}")
+                if var in required_eq and not self._typed_equals(required_eq[var], expected):
+                    unsatisfied.append(f"contradiction:{var}=={required_eq[var]!r} vs {expected!r}")
                     continue
-                if val in forbidden_eq.get(var, ()):
-                    unsatisfied.append(f"contradiction:{var}=={val} vs !={val}")
+                if any(self._typed_equals(fval, expected) for fval in forbidden_eq.get(var, ())):
+                    unsatisfied.append(f"contradiction:{var}=={expected!r} vs !={expected!r}")
                     continue
-                required_eq[var] = val
-                if var not in state or str(state[var]) != val:
-                    unsatisfied.append(f"unmet:{var}=={val}")
+                if (
+                    var in required_bool
+                    and isinstance(expected, bool)
+                    and required_bool[var] is not expected
+                ):
+                    unsatisfied.append(
+                        f"contradiction:{var}=={expected!r} vs bool={required_bool[var]}"
+                    )
+                    continue
+                required_eq[var] = expected
+                found, actual = self._resolve_state_value(state, var)
+                if not found or not self._typed_equals(actual, expected):
+                    unsatisfied.append(f"unmet:{var}=={expected!r}")
             elif op == "!=":
-                if required_eq.get(var) == val:
-                    unsatisfied.append(f"contradiction:{var}!={val} vs =={val}")
+                if var in required_eq and self._typed_equals(required_eq[var], expected):
+                    unsatisfied.append(f"contradiction:{var}!={expected!r} vs =={expected!r}")
                     continue
-                forbidden_eq.setdefault(var, set()).add(val)
-                if var not in state or str(state[var]) == val:
-                    unsatisfied.append(f"unmet:{var}!={val}")
+                if (
+                    var in required_bool
+                    and isinstance(expected, bool)
+                    and required_bool[var] is expected
+                ):
+                    unsatisfied.append(
+                        f"contradiction:{var}!={expected!r} vs bool={required_bool[var]}"
+                    )
+                    continue
+                forbidden_eq.setdefault(var, []).append(expected)
+                found, actual = self._resolve_state_value(state, var)
+                if not found or self._typed_equals(actual, expected):
+                    unsatisfied.append(f"unmet:{var}!={expected!r}")
             else:  # bool atom
-                if var in required_bool and required_bool[var] != val:
-                    unsatisfied.append(f"contradiction:{var}:{required_bool[var]} vs {val}")
+                if not isinstance(expected, bool):
+                    unsatisfied.append(f"unparseable:{raw_c}")
                     continue
-                required_bool[var] = val
-                if var not in state or bool(state[var]) is not (val == "true"):
+                if var in required_bool and required_bool[var] is not expected:
+                    unsatisfied.append(
+                        f"contradiction:{var}:bool {required_bool[var]} vs {expected}"
+                    )
+                    continue
+                if (
+                    var in required_eq
+                    and isinstance(required_eq[var], bool)
+                    and required_eq[var] is not expected
+                ):
+                    unsatisfied.append(
+                        f"contradiction:{var}=={required_eq[var]} vs bool={expected}"
+                    )
+                    continue
+                if any(
+                    isinstance(fval, bool) and fval is expected
+                    for fval in forbidden_eq.get(var, ())
+                ):
+                    unsatisfied.append(f"contradiction:{var}!={expected} vs bool={expected}")
+                    continue
+                required_bool[var] = expected
+                found, actual = self._resolve_state_value(state, var)
+                coerced = self._coerce_bool(actual) if found else None
+                if not found or coerced is None or coerced is not expected:
                     unsatisfied.append(f"unmet:{raw_c}")
 
         if unsatisfied:
@@ -166,11 +371,18 @@ class SymbolicCognitionAdapter:
                 provider_id=self._provider_id,
             )
 
-        # 3. Synthesize grounded conclusion if state supports evaluation; abstain with 0.0 if empty
-        if not state and not request.constraints:
-            trace.append("Insufficient state and constraints for symbolic derivation")
+        # 3. Synthesize grounded conclusion ONLY when meaningful inference/evidence occurred
+        has_evaluable_work = bool(
+            request.constraints
+            or auth_verified_refs
+            or state_verified_refs
+            or "belief" in state
+            or "spatial_location" in state
+        )
+        if not has_evaluable_work:
+            trace.append("No evaluable constraints, beliefs, or verified evidence")
             return ThoughtResult(
-                conclusion="unknown: insufficient grounded state",
+                conclusion="unknown: no evaluable constraints or evidence",
                 confidence=0.0,
                 reasoning_trace=trace,
                 evidence_produced=[],
@@ -185,23 +397,35 @@ class SymbolicCognitionAdapter:
         if "spatial_location" in state:
             conclusions.append(f"Spatial reference present: {state['spatial_location']}")
         for var, expected in required_eq.items():
-            conclusions.append(f"Verified constraint {var} == {expected}")
+            conclusions.append(f"Verified constraint {var} == {expected!r}")
+        for var, expected_b in required_bool.items():
+            conclusions.append(f"Verified boolean constraint {var} is {expected_b}")
+        if auth_verified_refs:
+            conclusions.append(f"Authoritative evidence confirmed ({len(auth_verified_refs)})")
+        elif state_verified_refs and not conclusions:
+            conclusions.append(
+                f"Caller-supplied state evidence checked ({len(state_verified_refs)})"
+            )
         if not conclusions:
             conclusions.append(
-                f"Verified state ({len(state)} keys, {len(request.constraints)} constraints) for '{request.intent}'"
+                f"Checked {len(request.constraints)} constraints for '{request.intent}'"
             )
 
-        verified_evidence = [f"sym_{ref}" for ref in request.evidence_refs]
-        # Calibrate confidence conservatively from grounded support (never hardcoded 0.98)
-        support_score = 0.5 + 0.1 * min(3, len(state)) + 0.1 * min(2, len(verified_evidence))
-        confidence = (
-            min(0.95, support_score)
-            if (verified_evidence or request.constraints)
-            else min(0.75, 0.4 + 0.1 * len(state))
-        )
+        verified_evidence = [f"sym_{ref}" for ref in unique_refs]
+        # Calibrate confidence from proposition-relevant checks & provenance ONLY (invariant to irrelevant state keys / duplicates)
+        base = 0.50
+        if auth_verified_refs:
+            base += 0.25
+        elif state_verified_refs:
+            base += 0.15
+        if request.constraints:
+            base += 0.15
+        confidence = min(0.95, base) if (verified_evidence or request.constraints) else 0.50
+
         duration_ms = (time.perf_counter() - start_time) * 1000.0
         trace.append(
-            f"Verified {len(request.constraints)} constraints and {len(verified_evidence)} evidence refs"
+            f"Verified {len(request.constraints)} constraints, "
+            f"{len(auth_verified_refs)} store evidence, {len(state_verified_refs)} state evidence"
         )
 
         return ThoughtResult(

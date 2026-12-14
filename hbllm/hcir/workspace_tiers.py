@@ -27,7 +27,7 @@ import logging
 import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -1056,47 +1056,61 @@ class TieredWorkspace:
         query: GraphQuery,
         tiers: list[WorkspaceTier] | None = None,
     ) -> QueryResult:
-        """Execute a query across multiple workspace tiers.
+        """Execute a deterministic bounded query across multiple workspace tiers.
 
-        Results are merged with persistent results first,
-        then brain, then working frames.
-
-        Args:
-            query: The graph query to execute.
-            tiers: Which tiers to search (default: all).
-
-        Returns:
-            Combined QueryResult from all specified tiers.
+        Results are merged in tier precedence order (``PERSISTENT``, then ``BRAIN``,
+        then active ``WORKING`` frames, then ``META``), deduplicating by ``node.id``,
+        enforcing a single global ``query.limit``, and reporting exact truncation.
         """
-        search_tiers = tiers or [
-            WorkspaceTier.PERSISTENT,
-            WorkspaceTier.BRAIN,
-            WorkspaceTier.WORKING,
-            WorkspaceTier.META,
-        ]
+        if isinstance(query.limit, bool) or not isinstance(query.limit, int) or query.limit < 0:
+            raise ValueError(f"GraphQuery limit must be a non-negative int, got {query.limit!r}")
 
+        if tiers is None:
+            search_tiers = [
+                WorkspaceTier.PERSISTENT,
+                WorkspaceTier.BRAIN,
+                WorkspaceTier.WORKING,
+                WorkspaceTier.META,
+            ]
+        else:
+            search_tiers = list(dict.fromkeys(tiers))
+
+        if not search_tiers:
+            return QueryResult(nodes=[], total_matches=0, truncated=False)
+
+        sub_query = replace(query, limit=query.limit + 1)
         all_nodes: list[HCIRNode] = []
         seen_ids: set[str] = set()
+        truncated = False
 
         for tier in search_tiers:
-            if tier == WorkspaceTier.WORKING:
-                # Search all active task frames
-                for frame in self.working.active_frames:
-                    result = frame.workspace.query(query)
-                    for node in result.nodes:
-                        if node.id not in seen_ids:
-                            all_nodes.append(node)
-                            seen_ids.add(node.id)
-            else:
-                ws = self.get_tier(tier)
-                if ws is not None:
-                    result = ws.query(query)
-                    for node in result.nodes:
-                        if node.id not in seen_ids:
-                            all_nodes.append(node)
-                            seen_ids.add(node.id)
+            workspaces = (
+                [frame.workspace for frame in self.working.active_frames]
+                if tier == WorkspaceTier.WORKING
+                else [ws]
+                if (ws := self.get_tier(tier)) is not None
+                else []
+            )
+            for workspace in workspaces:
+                result = workspace.query(sub_query)
+                for node in result.nodes:
+                    if node.id in seen_ids:
+                        continue
+                    if len(all_nodes) >= query.limit:
+                        truncated = True
+                        break
+                    all_nodes.append(node)
+                    seen_ids.add(node.id)
+                if truncated:
+                    break
+            if truncated:
+                break
 
-        return QueryResult(nodes=all_nodes, total_matches=len(all_nodes))
+        return QueryResult(
+            nodes=all_nodes,
+            total_matches=len(all_nodes),
+            truncated=truncated,
+        )
 
     # ── Lifecycle ────────────────────────────────────────────────────
 
