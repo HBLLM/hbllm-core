@@ -27,8 +27,10 @@ router = APIRouter(tags=["notifications"])
 
 
 def _get_brain(request: Request) -> Any:
-    """Extract brain from app state."""
-    state = getattr(request.app, "_state", None) or {}
+    """Extract brain from app state or shared serving state."""
+    from hbllm.serving.state import _state as shared_state
+
+    state = getattr(request.app, "_state", None) or shared_state
     brain = state.get("brain")
     if not brain:
         raise HTTPException(status_code=503, detail="Brain not initialized")
@@ -54,7 +56,13 @@ async def get_notifications(
 
     from hbllm.serving.notifications import NotificationCategory
 
-    cat = NotificationCategory(category) if category else None
+    if category:
+        try:
+            cat = NotificationCategory(category)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid category: {category}") from exc
+    else:
+        cat = None
     notifications = gateway.get_unread(tenant_id, category=cat, limit=limit)
 
     return {
@@ -134,8 +142,8 @@ async def notification_stream(request: Request) -> StreamingResponse:
     tenant_id = get_tenant_id(request)
 
     async def event_generator():
-        """Yield SSE events from the proactive channel."""
-        queue = sse_channel.get_queue(tenant_id)
+        """Yield SSE events from an owned per-subscriber queue."""
+        sub_id, queue = sse_channel.subscribe(tenant_id)
         try:
             while True:
                 try:
@@ -143,12 +151,14 @@ async def notification_stream(request: Request) -> StreamingResponse:
                     data = json.dumps(event.to_dict())
                     yield f"event: notification\ndata: {data}\n\n"
                 except (TimeoutError, asyncio.TimeoutError):
+                    if await request.is_disconnected():
+                        break
                     # Send keepalive
                     yield ": keepalive\n\n"
                 except asyncio.CancelledError:
                     break
         finally:
-            sse_channel.remove_tenant(tenant_id)
+            sse_channel.unsubscribe(tenant_id, sub_id)
 
     return StreamingResponse(
         event_generator(),

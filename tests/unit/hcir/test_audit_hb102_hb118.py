@@ -444,3 +444,404 @@ def test_hb117_metrics_collector_reset_registry_isolation_and_thread_safety(
         coll_b.close()
     finally:
         MetricsCollector.reset()
+
+
+@pytest.mark.asyncio
+async def test_hb103_device_bridge_tenant_scoping_bound_session_bus_ack_and_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HB-103: tenant-scoped device registry prevents ID takeover, requires bound sessions & bus ack."""
+    from starlette.testclient import TestClient
+
+    from hbllm.network.messages import Message, MessageType
+    from hbllm.serving.api import _state, app
+    from hbllm.serving.device_bridge import DeviceBridge, DeviceInfo
+
+    class _AckBus:
+        def __init__(self, *, admit: bool = True) -> None:
+            self.admit = admit
+            self.published: list[tuple[str, Message]] = []
+            self.subs: list[Any] = []
+
+        async def subscribe(self, topic: str, handler: Any) -> Any:
+            tok = (topic, handler)
+            self.subs.append(tok)
+            return tok
+
+        async def unsubscribe(self, sub: Any) -> None:
+            self.subs.remove(sub)
+
+        async def _publish_admitted(self, topic: str, msg: Message) -> Message | None:
+            self.published.append((topic, msg))
+            return msg if self.admit else None
+
+        async def publish(self, topic: str, msg: Message) -> Message | None:
+            return await self._publish_admitted(topic, msg)
+
+    bus = _AckBus(admit=True)
+    bridge = DeviceBridge(bus=bus)
+    await bridge.start()
+    try:
+        # Cross-tenant duplicate device_id cannot overwrite or leak into tenant_a queries
+        a_phone = DeviceInfo(
+            device_id="shared-phone",
+            tenant_id="tenant_a",
+            device_type="mobile",
+            capabilities=["touch"],
+            current_session_id="sess-a",
+        )
+        b_phone = DeviceInfo(
+            device_id="shared-phone",
+            tenant_id="tenant_b",
+            device_type="desktop",
+            capabilities=["display", "audio"],
+            current_session_id="sess-b",
+        )
+        bridge.register_device(a_phone)
+        bridge.register_device(b_phone)
+
+        active_a = bridge.get_active_devices("tenant_a")
+        active_b = bridge.get_active_devices("tenant_b")
+        assert [d.tenant_id for d in active_a] == ["tenant_a"]
+        assert active_a[0].current_session_id == "sess-a"
+        assert [d.tenant_id for d in active_b] == ["tenant_b"]
+        assert active_b[0].current_session_id == "sess-b"
+
+        # Unqualified ambiguous bare call fails closed; scoped call works cleanly
+        assert bridge.heartbeat("shared-phone") is False
+        assert bridge.heartbeat("shared-phone", tenant_id="tenant_a") is True
+        assert bridge.get_best_device("tenant_a", required_capabilities=["nonexistent_cap"]) is None
+
+        # Unbound or wrong session denied; foreign tenant caller denied
+        a_tablet = DeviceInfo(
+            device_id="tablet-a",
+            tenant_id="tenant_a",
+            device_type="mobile",
+            capabilities=["display"],
+        )
+        bridge.register_device(a_tablet)
+        assert (
+            await bridge.handoff_session(
+                "unbound", "tablet-a", "shared-phone", tenant_id="tenant_a"
+            )
+            is False
+        )
+        assert (
+            await bridge.handoff_session("sess-a", "shared-phone", "tablet-a", tenant_id="tenant_c")
+            is False
+        )
+
+        # Bus rejection rolls back / leaves session ownership untouched
+        bus.admit = False
+        assert (
+            await bridge.handoff_session("sess-a", "shared-phone", "tablet-a", tenant_id="tenant_a")
+            is False
+        )
+        assert a_phone.current_session_id == "sess-a"
+        assert a_tablet.current_session_id is None
+
+        # Admitted delivery completes handoff and stamps tenant_id + session_id on published event
+        bus.admit = True
+        assert (
+            await bridge.handoff_session("sess-a", "shared-phone", "tablet-a", tenant_id="tenant_a")
+            is True
+        )
+        assert a_phone.current_session_id is None
+        assert a_tablet.current_session_id == "sess-a"
+        handoff_msg = bus.published[-1][1]
+        assert handoff_msg.tenant_id == "tenant_a"
+        assert handoff_msg.session_id == "sess-a"
+        assert isinstance(handoff_msg, Message) and handoff_msg.type == MessageType.EVENT
+
+        # Unregister scoped cleanly
+        assert bridge.unregister_device("shared-phone", tenant_id="tenant_c") is False
+        assert bridge.unregister_device("shared-phone", tenant_id="tenant_a") is True
+        assert [d.tenant_id for d in bridge.get_active_devices("tenant_b")] == ["tenant_b"]
+
+        # HTTP router enforces authenticated tenant on heartbeat and handoff
+        monkeypatch.setenv("HBLLM_ENV", "development")
+        monkeypatch.setenv("HBLLM_UNSAFE_DEV_AUTH", "1")
+        _state["device_bridge"] = bridge
+        client = TestClient(app)
+        res_bad_hb = client.post(
+            "/v1/devices/presence/tablet-a/heartbeat",
+            headers={"X-Tenant-ID": "tenant_b"},
+        )
+        assert res_bad_hb.status_code == 404
+        res_bad_ho = client.post(
+            "/v1/devices/presence/handoff",
+            headers={"X-Tenant-ID": "tenant_b"},
+            json={"session_id": "sess-a", "from_device": "tablet-a", "to_device": "shared-phone"},
+        )
+        assert res_bad_ho.status_code == 400
+    finally:
+        await bridge.stop()
+        assert bus.subs == []
+
+
+@pytest.mark.asyncio
+async def test_hb104_sse_channel_per_subscriber_fanout_and_isolated_disconnect() -> None:
+    """HB-104: multiple SSE subscribers per tenant receive fan-out copies and disconnect independently."""
+    from hbllm.serving.proactive import ProactiveEvent, SSEChannel
+
+    channel = SSEChannel(max_queue_size=10)
+    sub1, q1 = channel.subscribe("t_sse")
+    sub2, q2 = channel.subscribe("t_sse")
+
+    ev1 = ProactiveEvent(tenant_id="t_sse", title="First", body="hello")
+    assert await channel.push(ev1) is True
+    assert (await asyncio.wait_for(q1.get(), timeout=1.0)).title == "First"
+    assert (await asyncio.wait_for(q2.get(), timeout=1.0)).title == "First"
+
+    # Disconnecting subscriber 1 must NOT starve subscriber 2
+    channel.unsubscribe("t_sse", sub1)
+    ev2 = ProactiveEvent(tenant_id="t_sse", title="Second", body="world")
+    assert await channel.push(ev2) is True
+    assert q1.empty()
+    assert (await asyncio.wait_for(q2.get(), timeout=1.0)).title == "Second"
+    channel.unsubscribe("t_sse", sub2)
+
+
+@pytest.mark.asyncio
+async def test_hb105_proactive_enrichment_preserves_tenant_and_session_isolation() -> None:
+    """HB-105: ProactiveProcessor propagates authenticated tenant, session, and TenantContext into pipeline."""
+    from dataclasses import dataclass
+
+    from hbllm.network.messages import Message, MessageType
+    from hbllm.security.tenant_guard import get_current_tenant
+    from hbllm.serving.notifications import NotificationGateway
+    from hbllm.serving.proactive import ProactiveProcessor
+
+    @dataclass
+    class _PipeResult:
+        text: str
+        error: str | None = None
+
+    observed_calls: list[tuple[str, str, str | None, str | None]] = []
+
+    class _SpyPipeline:
+        async def process(
+            self,
+            *,
+            text: str,
+            tenant_id: str,
+            session_id: str,
+            user_id: str | None = None,
+            purpose: str = "",
+        ) -> _PipeResult:
+            ctx_tenant = get_current_tenant()
+            observed_calls.append((tenant_id, session_id, ctx_tenant, purpose))
+            return _PipeResult(text=f"summary:{tenant_id}")
+
+    proc = ProactiveProcessor(gateway=NotificationGateway(), pipeline=_SpyPipeline())
+    for tid, ev_id in (("tenant_alpha", "ev1"), ("tenant_beta", "ev2")):
+        msg = Message(
+            type=MessageType.EVENT,
+            source_node_id="autonomy",
+            tenant_id=tid,
+            user_id=f"user_{tid}",
+            topic="cognitive.process",
+            payload={
+                "tier": "tier2_fast_router",
+                "category": "insight",
+                "source": "sensor.anomaly",
+                "event_id": ev_id,
+                "original_payload": {"content": f"private {tid} alert"},
+            },
+        )
+        await proc._handle_cognitive_action(msg)
+
+    assert len(observed_calls) == 2
+    t1, s1, c1, p1 = observed_calls[0]
+    t2, s2, c2, p2 = observed_calls[1]
+    assert (t1, c1) == ("tenant_alpha", "tenant_alpha")
+    assert (t2, c2) == ("tenant_beta", "tenant_beta")
+    assert (
+        s1 != s2
+        and s1.startswith("proactive:tenant_alpha:")
+        and s2.startswith("proactive:tenant_beta:")
+    )
+    assert "system" not in {t1, t2, c1, c2}
+    assert p1.startswith("proactive_enrichment:") and p2.startswith("proactive_enrichment:")
+
+
+@pytest.mark.asyncio
+async def test_hb112_cognitive_stream_tenant_responder_bounds_and_owned_cancellation() -> None:
+    """HB-112: CognitiveStream isolates tenant/source/session, bounds queue, and cleans subscriptions on cancel."""
+    from hbllm.network.bus import InProcessBus
+    from hbllm.network.messages import Message, MessageType
+    from hbllm.serving.streaming import CognitiveStream
+
+    bus = InProcessBus()
+    await bus.start()
+    try:
+        stream = CognitiveStream(
+            bus,
+            correlation_id="corr-hb112",
+            timeout=1.0,
+            tenant_id="tenant_a",
+            session_id="sess-1",
+            allowed_sources={"trusted_planner"},
+            max_queue_size=2,
+        )
+        await stream.start()
+        assert len(stream._subscriptions) == 7
+
+        # Duplicate live stream on same bus & tenant rejected
+        dup = CognitiveStream(bus, correlation_id="corr-hb112", tenant_id="tenant_a")
+        with pytest.raises(ValueError, match="Duplicate active stream ID"):
+            await dup.start()
+
+        # Forged cross-tenant, untrusted source, and wrong-session chunks all ignored
+        for bad_msg in (
+            Message(
+                type=MessageType.EVENT,
+                source_node_id="trusted_planner",
+                tenant_id="tenant_b",
+                session_id="sess-1",
+                topic="sensory.stream.chunk",
+                correlation_id="corr-hb112",
+                payload={"text": "spoofed_tenant"},
+            ),
+            Message(
+                type=MessageType.EVENT,
+                source_node_id="rogue_node",
+                tenant_id="tenant_a",
+                session_id="sess-1",
+                topic="sensory.stream.chunk",
+                correlation_id="corr-hb112",
+                payload={"text": "spoofed_source"},
+            ),
+            Message(
+                type=MessageType.EVENT,
+                source_node_id="trusted_planner",
+                tenant_id="tenant_a",
+                session_id="other-sess",
+                topic="sensory.output",
+                correlation_id="corr-hb112",
+                payload={"text": "premature_stop"},
+            ),
+        ):
+            await bus.publish(bad_msg.topic, bad_msg)
+
+        # Bounded overflow: 4 chunks into max_queue_size=2 drops excess non-blockingly and still completes
+        for idx in range(4):
+            await bus.publish(
+                "sensory.stream.chunk",
+                Message(
+                    type=MessageType.EVENT,
+                    source_node_id="trusted_planner",
+                    tenant_id="tenant_a",
+                    session_id="sess-1",
+                    topic="sensory.stream.chunk",
+                    correlation_id="corr-hb112",
+                    payload={"text": f"ok_{idx}"},
+                ),
+            )
+        await bus.publish(
+            "sensory.stream.end",
+            Message(
+                type=MessageType.EVENT,
+                source_node_id="trusted_planner",
+                tenant_id="tenant_a",
+                session_id="sess-1",
+                topic="sensory.stream.end",
+                correlation_id="corr-hb112",
+                payload={},
+            ),
+        )
+
+        received = [chunk async for chunk in stream]
+        assert all(
+            "spoofed" not in c.get("text", "") and "premature" not in c.get("text", "")
+            for c in received
+        )
+        assert len(received) <= 2
+        assert stream._subscriptions == []
+
+        # Cancellation mid-stream releases subscriptions cleanly
+        cstream = CognitiveStream(
+            bus, correlation_id="corr-cancel", timeout=5.0, tenant_id="tenant_a"
+        )
+        await cstream.start()
+        task = asyncio.create_task(cstream.__anext__())
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cstream._subscriptions == []
+    finally:
+        await bus.stop()
+
+
+@pytest.mark.asyncio
+async def test_hb113_notification_gateway_concurrent_enqueue_flush_cancel_and_failure() -> None:
+    """HB-113: safe snapshot iteration under concurrent push, serialized at-most-once flush, retry cap & cancel."""
+    from hbllm.serving.notifications import DeliveryBackend, Notification, NotificationGateway
+
+    gw = NotificationGateway(max_delivery_attempts=2)
+    started_deliver = asyncio.Event()
+    allow_finish = asyncio.Event()
+    delivered_ids: list[str] = []
+
+    class _SlowFailBackend(DeliveryBackend):
+        def __init__(self) -> None:
+            self.fail_ids: set[str] = set()
+            self.none_ids: set[str] = set()
+
+        async def deliver(self, notification: Notification) -> bool:
+            delivered_ids.append(notification.id)
+            if not started_deliver.is_set():
+                started_deliver.set()
+                await allow_finish.wait()
+            if notification.id in self.fail_ids:
+                raise RuntimeError("transient webhook failure")
+            if notification.id in self.none_ids:
+                return False
+            return True  # Does NOT mutate notification.delivered itself
+
+    backend = _SlowFailBackend()
+    gw.set_backend("t1", backend)
+    n1 = gw.push("t1", "Msg 1", "body 1")
+    n_bad = gw.push("t1", "Msg bad", "will fail")
+    backend.fail_ids.add(n_bad.id)
+
+    # Launch two concurrent deliver_pending calls while pushing n3 during awaited delivery
+    t_flush1 = asyncio.create_task(gw.deliver_pending("t1"))
+    t_flush2 = asyncio.create_task(gw.deliver_pending("t1"))
+    await started_deliver.wait()
+    n3 = gw.push("t1", "Msg 3 during delivery", "no deque mutation crash")
+    allow_finish.set()
+
+    c1, c2 = await asyncio.gather(t_flush1, t_flush2)
+    assert (
+        c1 == 1 and c2 == 1
+    )  # Flush 1 delivered n1; flush 2 picked up n3 cleanly; n1 delivered once
+    assert delivered_ids.count(n1.id) == 1
+    assert n1.delivered is True
+    assert n3.delivered is True
+    assert n_bad.delivered is False
+
+    # Second attempt moves failing n_bad to dead-letter after max_delivery_attempts=2
+    assert await gw.deliver_pending("t1") == 0
+    assert [d.id for d in gw.get_dead_letters("t1")] == [n_bad.id]
+    # Dead-lettered item is not retried again
+    attempts_before = len(delivered_ids)
+    await gw.deliver_pending("t1")
+    assert len(delivered_ids) == attempts_before
+
+    # Cancellation during delivery preserves undelivered notification cleanly
+    class _SlowCancelBackend(DeliveryBackend):
+        async def deliver(self, notification: Notification) -> bool:
+            await asyncio.sleep(5.0)
+            return True
+
+    gw.set_backend("t_cancel", _SlowCancelBackend())
+    n_c = gw.push("t_cancel", "Slow", "cancel me")
+    task_c = asyncio.create_task(gw.deliver_pending("t_cancel"))
+    await asyncio.sleep(0.02)
+    task_c.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_c
+    assert n_c.delivered is False
+    assert gw.unread_count("t_cancel") == 1
