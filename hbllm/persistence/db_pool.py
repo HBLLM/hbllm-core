@@ -37,6 +37,7 @@ class DBPool:
     _pool_lock_loop: asyncio.AbstractEventLoop | None = None
     _tenant_semaphores: OrderedDict[str, asyncio.Semaphore] | None = None
     _semaphore_refs: dict[str, int] | None = None
+    _semaphores_loop: asyncio.AbstractEventLoop | None = None
     _max_per_tenant: int = 5  # Max concurrent connections per tenant
     _max_tenant_semaphores: int = 1000  # LRU cap on tracked tenants
 
@@ -100,7 +101,23 @@ class DBPool:
                 return None
 
     @classmethod
-    def _evict_idle_semaphores_locked(cls) -> None:
+    def _ensure_semaphore_maps(cls) -> OrderedDict[str, asyncio.Semaphore]:
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and cls._semaphores_loop is not loop:
+            cls._tenant_semaphores = OrderedDict()
+            cls._semaphore_refs = {}
+            cls._semaphores_loop = loop
+        if cls._tenant_semaphores is None:
+            cls._tenant_semaphores = OrderedDict()
+        if cls._semaphore_refs is None:
+            cls._semaphore_refs = {}
+        return cls._tenant_semaphores
+
+    @classmethod
+    def _evict_idle_semaphores_locked(cls, *, exclude: str | None = None) -> None:
         """Evict least-recently-used idle semaphores without disturbing held/awaited ones."""
         if (
             cls._tenant_semaphores is None
@@ -111,7 +128,7 @@ class DBPool:
         idle_keys = [
             key
             for key, existing_sem in cls._tenant_semaphores.items()
-            if refs.get(key, 0) == 0 and not existing_sem.locked()
+            if key != exclude and refs.get(key, 0) == 0 and not existing_sem.locked()
         ]
         excess = len(cls._tenant_semaphores) - cls._max_tenant_semaphores
         for key in idle_keys[:excess]:
@@ -120,22 +137,29 @@ class DBPool:
 
     @classmethod
     def _get_semaphore(cls, tenant_id: str) -> asyncio.Semaphore:
-        """Get or create a semaphore for a tenant.
-
-        Lazily initialises the semaphore dict so that objects are always
-        created within the current event-loop context. Only evicts idle LRU
-        semaphores so active holders/waiters keep mutual exclusion intact.
-        """
-        if cls._tenant_semaphores is None:
-            cls._tenant_semaphores = OrderedDict()
-        if cls._semaphore_refs is None:
-            cls._semaphore_refs = {}
-        if tenant_id in cls._tenant_semaphores:
-            cls._tenant_semaphores.move_to_end(tenant_id)
-            return cls._tenant_semaphores[tenant_id]
+        """Get or create a semaphore for a tenant without evicting the target entry."""
+        sem_map = cls._ensure_semaphore_maps()
+        if tenant_id in sem_map:
+            sem_map.move_to_end(tenant_id)
+            return sem_map[tenant_id]
         sem = asyncio.Semaphore(cls._max_per_tenant)
-        cls._tenant_semaphores[tenant_id] = sem
-        cls._evict_idle_semaphores_locked()
+        sem_map[tenant_id] = sem
+        cls._evict_idle_semaphores_locked(exclude=tenant_id)
+        return sem
+
+    @classmethod
+    def _acquire_semaphore_ref(cls, tenant_id: str) -> asyncio.Semaphore:
+        """Reserve a reference on the tenant semaphore before eviction or waiting."""
+        sem_map = cls._ensure_semaphore_maps()
+        if tenant_id in sem_map:
+            sem_map.move_to_end(tenant_id)
+            sem = sem_map[tenant_id]
+        else:
+            sem = asyncio.Semaphore(cls._max_per_tenant)
+            sem_map[tenant_id] = sem
+        assert cls._semaphore_refs is not None
+        cls._semaphore_refs[tenant_id] = cls._semaphore_refs.get(tenant_id, 0) + 1
+        cls._evict_idle_semaphores_locked(exclude=tenant_id)
         return sem
 
     @classmethod
@@ -156,10 +180,7 @@ class DBPool:
             yield None
             return
 
-        sem = cls._get_semaphore(tenant_id)
-        if cls._semaphore_refs is None:
-            cls._semaphore_refs = {}
-        cls._semaphore_refs[tenant_id] = cls._semaphore_refs.get(tenant_id, 0) + 1
+        sem = cls._acquire_semaphore_ref(tenant_id)
         acquired = False
         try:
             try:
@@ -190,11 +211,13 @@ class DBPool:
     @classmethod
     async def close(cls) -> None:
         """Close the connection pool and clear per-tenant semaphores."""
-        if cls._pool:
-            await cls._pool.close()
-            cls._pool = None
+        async with cls._get_pool_lock():
+            if cls._pool:
+                await cls._pool.close()
+                cls._pool = None
+            cls._tenant_semaphores = None
+            cls._semaphore_refs = None
+            cls._semaphores_loop = None
         cls._pool_lock = None
         cls._pool_lock_loop = None
-        cls._tenant_semaphores = None
-        cls._semaphore_refs = None
         logger.info("PostgreSQL connection pool closed.")

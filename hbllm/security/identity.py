@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import uuid
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -56,24 +57,25 @@ class NodeIdentity:
             encryption_algorithm=serialization.NoEncryption(),
         )
         p.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        try:
-            fd = os.open(str(p), flags, 0o600)
-        except FileExistsError:
-            # Concurrent initializer created the key first — load and fail closed if invalid.
-            return cls(_load_ed25519_key(p.read_bytes()))
+        fd = os.open(str(temp_path), flags, 0o600)
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(pem_bytes)
                 f.flush()
                 os.fsync(f.fileno())
-            os.chmod(p, 0o600)
-        except BaseException:
+            os.chmod(temp_path, 0o600)
             try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+                os.link(str(temp_path), str(p))
+            except FileExistsError:
+                # Concurrent initializer published the key first — load and fail closed if invalid.
+                return cls(_load_ed25519_key(p.read_bytes()))
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError as cleanup_err:
+                logger.debug("Failed to unlink temporary key file %s: %s", temp_path, cleanup_err)
         logger.info("Generated new node identity at %s", key_path)
         return identity
 

@@ -37,6 +37,7 @@ class StorePool:
         self.max_connections = max(1, int(max_connections))
         self._connections: list[aiosqlite.Connection] = []
         self._in_use: set[aiosqlite.Connection] = set()
+        self._closing: bool = False
         self._semaphore: asyncio.Semaphore | None = None
         self._semaphore_loop: asyncio.AbstractEventLoop | None = None
 
@@ -63,15 +64,19 @@ class StorePool:
             await conn.execute(f"PRAGMA mmap_size={prof.mmap_size_mb * 1024 * 1024};")
             await conn.execute(f"PRAGMA busy_timeout={prof.busy_timeout_ms};")
             return conn
-        except Exception:
+        except BaseException:
             await conn.close()
             raise
 
     async def acquire(self) -> aiosqlite.Connection:
         """Acquire or reuse a tuned aiosqlite connection up to max_connections."""
+        if self._closing:
+            raise RuntimeError(f"StorePool '{self.name}' is closed")
         sem = self._get_semaphore()
         await sem.acquire()
         try:
+            if self._closing:
+                raise RuntimeError(f"StorePool '{self.name}' is closed")
             while self._connections:
                 conn = self._connections.pop()
                 try:
@@ -88,22 +93,26 @@ class StorePool:
             conn = await self._open_configured_connection()
             self._in_use.add(conn)
             return conn
-        except Exception:
+        except BaseException:
             sem.release()
             raise
 
     async def release(self, conn: aiosqlite.Connection) -> None:
-        """Return a connection to the pool or close it if excess/dirty."""
+        """Return an owned connection to the pool or close it if excess/dirty."""
+        if conn not in self._in_use:
+            raise ValueError(
+                f"Connection does not belong to active leases of StorePool '{self.name}'"
+            )
+        self._in_use.discard(conn)
         try:
-            self._in_use.discard(conn)
             if conn.in_transaction:
                 await conn.rollback()
             total_open = len(self._connections) + len(self._in_use)
-            if total_open < self.max_connections:
+            if not self._closing and total_open < self.max_connections:
                 self._connections.append(conn)
             else:
                 await conn.close()
-        except Exception:
+        except BaseException:
             try:
                 await conn.close()
             except Exception as close_err:
@@ -113,7 +122,8 @@ class StorePool:
                 self._semaphore.release()
 
     async def close_all(self) -> None:
-        """Close all idle and in-use connections tracked by this pool."""
+        """Fence off new acquires and close all idle and in-use connections."""
+        self._closing = True
         to_close = [*self._connections, *self._in_use]
         self._connections.clear()
         self._in_use.clear()

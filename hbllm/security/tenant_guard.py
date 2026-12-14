@@ -485,7 +485,7 @@ def _validate_tenant(
 
 
 def _get_all_ancestors(registry: Any, tenant_id: str) -> set[str]:
-    """Perform a bounded cycle-checked DFS walk up the DAG hierarchy, failing closed on cycles."""
+    """Perform a bounded iterative cycle-checked DFS walk up the DAG hierarchy, failing closed."""
     ancestors: set[str] = set()
     state: dict[str, int] = {}  # 1 = visiting (on active stack), 2 = done
     max_nodes = 1024
@@ -496,29 +496,38 @@ def _get_all_ancestors(registry: Any, tenant_id: str) -> set[str]:
         lambda t: [registry.get_parent_id(t)] if registry.get_parent_id(t) else [],
     )
 
-    def _dfs(node: str) -> bool:
-        if len(state) > max_nodes:
+    stack: list[tuple[str, int]] = [(tenant_id, 0)]
+    while stack:
+        node, phase = stack.pop()
+        if phase == 1:
+            state[node] = 2
+            continue
+        cur_state = state.get(node, 0)
+        if cur_state == 2:
+            continue
+        if len(state) >= max_nodes:
             logger.error(
                 "Tenant ancestor traversal exceeded max_nodes=%d; failing closed", max_nodes
             )
-            return False
+            return set()
         state[node] = 1
-        for p in get_parents_fn(node):
+        stack.append((node, 1))
+        try:
+            parents = get_parents_fn(node)
+        except Exception as exc:
+            logger.error("Tenant ancestor lookup failed for '%s'; failing closed: %s", node, exc)
+            return set()
+        for p in parents:
             if not p:
                 continue
             p_state = state.get(p, 0)
             if p_state == 1:
                 logger.error("Cycle detected in tenant hierarchy involving '%s'; failing closed", p)
-                return False
-            if p_state == 0:
-                if not _dfs(p):
-                    return False
+                return set()
             ancestors.add(p)
-        state[node] = 2
-        return True
+            if p_state == 0:
+                stack.append((p, 0))
 
-    if not _dfs(tenant_id):
-        return set()
     ancestors.discard(tenant_id)
     return ancestors
 

@@ -15,7 +15,10 @@ import logging
 import math
 import time
 import uuid
+from pathlib import Path
 from typing import Any
+
+from hbllm.persistence.sqlite_profiles import open_connection
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,47 @@ except ImportError:
     ed25519 = None  # type: ignore
 
 _MAX_SEEN_ENVELOPES = 4096
+
+
+class SQLiteReplayLedger:
+    """Durable SQLite-backed atomic replay admission ledger for federated envelopes."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS federation_replay_ledger (
+                    replay_key TEXT PRIMARY KEY,
+                    expires_at REAL NOT NULL
+                )
+                """
+            )
+
+    def _connect(self) -> Any:
+        return open_connection(
+            self._db_path,
+            profile="event_log",
+            isolation_level=None,
+        )
+
+    def check_and_record(self, replay_key: str, now: float, ttl: float) -> bool:
+        """Atomically admit an unseen key or reject replay across restarts."""
+        expires_at = now + ttl
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM federation_replay_ledger WHERE expires_at < ?", (now,))
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO federation_replay_ledger (replay_key, expires_at) VALUES (?, ?)",
+                    (replay_key, expires_at),
+                )
+                conn.execute("COMMIT")
+                return cursor.rowcount == 1
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
 
 class EnvelopeCipher:
@@ -42,12 +86,16 @@ class EnvelopeCipher:
         allow_mock: bool = False,
         max_age_s: float = 300.0,
         max_future_skew_s: float = 30.0,
+        max_seen_envelopes: int = _MAX_SEEN_ENVELOPES,
+        replay_store: SQLiteReplayLedger | Any | None = None,
     ) -> None:
         self._private_key: Any = None
         self._public_key: Any = None
         self._allow_mock = bool(allow_mock)
         self._max_age_s = float(max_age_s)
         self._max_future_skew_s = float(max_future_skew_s)
+        self._max_seen_envelopes = max(1, int(max_seen_envelopes))
+        self._replay_store = replay_store
         self._seen_envelopes: dict[str, float] = {}
 
         if ed25519 is not None:
@@ -100,13 +148,11 @@ class EnvelopeCipher:
         self._prune_seen(now)
 
     def _prune_seen(self, now: float) -> None:
+        """Remove strictly expired entries; never evict live unexpired replay tokens."""
         ttl = self._max_age_s + self._max_future_skew_s
         expired = [k for k, ts in self._seen_envelopes.items() if (now - ts) > ttl]
         for k in expired:
             self._seen_envelopes.pop(k, None)
-        while len(self._seen_envelopes) > _MAX_SEEN_ENVELOPES:
-            oldest_key = min(self._seen_envelopes, key=lambda k: self._seen_envelopes[k])
-            self._seen_envelopes.pop(oldest_key, None)
 
     def sign_payload(self, payload: dict[str, Any]) -> str:
         """Sign a dictionary payload and return a base64-encoded signature."""
@@ -154,19 +200,26 @@ class EnvelopeCipher:
             return False
 
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            sig_bytes = base64.b64decode(signature_b64, validate=True)
+        except Exception as e:
+            logger.warning("Envelope validation failed: malformed signature encoding (%s)", e)
+            return False
+
         sig_valid = False
         try:
             if ed25519 is not None:
-                public_bytes = base64.b64decode(sender_public_key_hex)
+                public_bytes = base64.b64decode(sender_public_key_hex, validate=True)
                 pub_key = ed25519.Ed25519PublicKey.from_public_bytes(public_bytes)
-                signature = base64.b64decode(signature_b64)
-                pub_key.verify(signature, serialized)
+                pub_key.verify(sig_bytes, serialized)
                 sig_valid = True
             elif self._allow_mock:
                 expected_hash = hashlib.sha256(serialized)
                 expected_hash.update(b"mock_private_key_fallback")
                 expected = base64.b64encode(expected_hash.digest()).decode("utf-8")
-                sig_valid = hmac.compare_digest(signature_b64, expected)
+                sig_valid = hmac.compare_digest(
+                    base64.b64encode(sig_bytes).decode("utf-8"), expected
+                )
             else:
                 return False
         except Exception as e:
@@ -177,16 +230,55 @@ class EnvelopeCipher:
             return False
 
         if check_replay:
-            self._prune_seen(now)
-            nonce = str(payload.get("nonce") or "")
-            replay_key = hashlib.sha256(
-                f"{sender_public_key_hex}|{payload.get('recipient', '')}|{nonce}|{signature_b64}".encode()
-            ).hexdigest()
+            return self.admit_replay(sender_public_key_hex, payload, sig_bytes, now=now)
+
+        return True
+
+    def admit_replay(
+        self,
+        sender_public_key_hex: str,
+        payload: dict[str, Any],
+        signature: str | bytes,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Validate nonce rules and atomically record an envelope's replay token."""
+        cur_now = time.time() if now is None else now
+        if isinstance(signature, bytes):
+            sig_bytes = signature
+        else:
+            try:
+                sig_bytes = base64.b64decode(signature, validate=True)
+            except Exception:
+                return False
+        if "nonce" in payload:
+            raw_nonce = payload.get("nonce")
+            if not isinstance(raw_nonce, str) or not raw_nonce.strip():
+                logger.warning("Envelope validation failed: invalid empty replay nonce.")
+                return False
+            nonce = raw_nonce
+        else:
+            nonce = ""
+        ttl = self._max_age_s + self._max_future_skew_s
+        replay_key = hashlib.sha256(
+            f"{sender_public_key_hex}|{payload.get('recipient', '')}|{nonce}|{sig_bytes.hex()}".encode()
+        ).hexdigest()
+        if self._replay_store is not None:
+            if not self._replay_store.check_and_record(replay_key, cur_now, ttl):
+                logger.warning("Envelope validation failed: durable replay detected.")
+                return False
+        else:
+            self._prune_seen(cur_now)
             if replay_key in self._seen_envelopes:
                 logger.warning("Envelope validation failed: replay detected.")
                 return False
-            self._seen_envelopes[replay_key] = now
-
+            if len(self._seen_envelopes) >= self._max_seen_envelopes:
+                logger.warning(
+                    "Envelope replay cache saturated (%d entries); rejecting admission fail-closed.",
+                    len(self._seen_envelopes),
+                )
+                return False
+            self._seen_envelopes[replay_key] = cur_now
         return True
 
     def pack_envelope(

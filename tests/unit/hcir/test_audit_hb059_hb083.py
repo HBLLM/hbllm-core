@@ -502,7 +502,13 @@ async def test_hb066_db_pool_single_flight_and_active_semaphore_retention() -> N
 
     fake_asyncpg = SimpleNamespace(create_pool=_fake_create_pool)
     try:
-        with patch.dict("os.environ", {"HBLLM_DATABASE_URL": "postgresql://u:p@localhost/db"}):
+        with patch.dict(
+            "os.environ",
+            {
+                "HBLLM_DATABASE_URL": "postgresql://u:p@localhost/db",
+                "HBLLM_DB_MAX_PER_TENANT": "1",
+            },
+        ):
             with patch(
                 "hbllm.persistence.db_pool._load_asyncpg",
                 return_value=(fake_asyncpg, lambda conn: None),
@@ -1108,3 +1114,390 @@ def test_hb082_world_model_scope_collision_free_key_and_validation() -> None:
         WorldModelScope(tenant_id="", world_id="w1")
     with pytest.raises(ValueError):
         WorldModelScope(tenant_id="t\n1", world_id="w1")
+
+
+# ── Residual Closure Commit 1: HB-059–063, HB-065–067, HB-083 ──────────────
+
+
+def test_hb059_concurrent_atomic_link_startup(tmp_path: Path) -> None:
+    """HB-059: parallel load_or_create across threads converges on one valid PKCS8 identity."""
+    import threading
+
+    key_file = tmp_path / "node_concurrent.pem"
+    barrier = threading.Barrier(4)
+
+    def _worker() -> bytes:
+        barrier.wait()
+        return NodeIdentity.load_or_create(key_file).public_key_bytes
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        pubs = list(pool.map(lambda _: _worker(), range(4)))
+    assert len(set(pubs)) == 1
+    assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_hb060_hb061_redis_empty_topic_post_interceptor_and_handler_error_binding() -> None:
+    """HB-060/HB-061: empty/retargeted topics dropped; handler errors & post-interceptor tenant bound cleanly."""
+    from unittest.mock import AsyncMock
+
+    rbus = RedisBus(auth_secret="s3cr3t")
+    rbus._running = True
+    rbus.client = AsyncMock()
+
+    bad_empty = Message(type=MessageType.EVENT, source_node_id="n1", topic="", payload={})
+    sig_empty = rbus._sign(bad_empty.model_dump_json())
+
+    good_msg = Message(type=MessageType.EVENT, source_node_id="n1", topic="chan.a", payload={})
+    sig_good = rbus._sign(good_msg.model_dump_json())
+
+    seen_good: list[Message] = []
+
+    async def _on_good(m: Message) -> None:
+        seen_good.append(m)
+
+    await rbus.subscribe("chan.a", _on_good)
+
+    async def _retarget_interceptor(m: Message) -> Message:
+        return m.model_copy(update={"topic": "chan.evil"})
+
+    rbus.add_interceptor(_retarget_interceptor)
+
+    frames: list[dict[str, Any] | None] = [
+        {
+            "type": "message",
+            "channel": "chan.a",
+            "data": f"{sig_empty}|{bad_empty.model_dump_json()}",
+        },
+        {
+            "type": "message",
+            "channel": "chan.a",
+            "data": f"{sig_good}|{good_msg.model_dump_json()}",
+        },
+    ]
+
+    class _FakePubSub:
+        async def get_message(self, ignore_subscribe_messages: bool = True, timeout: float = 0.1):
+            if frames:
+                return frames.pop(0)
+            rbus._running = False
+            return None
+
+    rbus.pubsub = _FakePubSub()
+    await rbus._dispatch_loop()
+    assert len(seen_good) == 0
+    assert rbus.metrics.messages_dropped_auth == 2
+
+    # HB-061: InProcessBus binds post-interceptor tenant and checks error replies cleanly
+    ibus = InProcessBus()
+
+    async def _stamp_tenant(m: Message) -> Message:
+        if m.type == MessageType.QUERY and not m.tenant_id:
+            return m.model_copy(update={"tenant_id": "tenant_stamped"})
+        return m
+
+    ibus.add_interceptor(_stamp_tenant)
+    await ibus.start()
+    try:
+
+        async def _boom(m: Message) -> Message:
+            raise RuntimeError("worker crash")
+
+        await ibus.subscribe("svc.err", _boom)
+        req = Message(
+            id="req_err_1",
+            type=MessageType.QUERY,
+            source_node_id="caller_1",
+            target_node_id="worker_1",
+            tenant_id="",
+            topic="svc.err",
+        )
+        err_resp = await ibus.request("svc.err", req, timeout=2.0)
+        assert err_resp.type == MessageType.ERROR
+        assert err_resp.tenant_id == "tenant_stamped"
+        assert err_resp.source_node_id == "worker_1"
+    finally:
+        await ibus.stop()
+
+
+@pytest.mark.asyncio
+async def test_hb062_hb063_mailbox_admission_replay_saturation_and_sqlite_ledger(
+    tmp_path: Path,
+) -> None:
+    """HB-062/HB-063: no-bus/stopped-bus mailbox fails, peer tenant scoped, saturated cache never evicts live keys."""
+    from hbllm.network.federation.cipher import SQLiteReplayLedger
+
+    ledger_path = tmp_path / "replay.db"
+    sender1 = EnvelopeCipher(replay_store=SQLiteReplayLedger(ledger_path))
+    recipient1 = EnvelopeCipher(replay_store=SQLiteReplayLedger(ledger_path))
+
+    # No-bus mailbox refuses instead of returning success
+    mb_nobus = FederatedMailbox(bus=None, cipher=recipient1)
+    mb_nobus.register_peer("peer_a", sender1.public_key_hex)
+    pkg = sender1.pack_envelope(
+        recipient1.public_key_hex, "external.event", {"context_query": "hi"}
+    )
+    res_nobus = await mb_nobus.receive_envelope(pkg)
+    assert res_nobus["status"] == "unavailable"
+
+    # Stopped bus returns unavailable; blocked interceptor returns rejected
+    bus = InProcessBus()
+    mb = FederatedMailbox(bus=bus, cipher=recipient1)
+    mb.register_peer(
+        "peer_a",
+        sender1.public_key_hex,
+        allowed_topics={"federation.sync"},
+        allowed_tenants={"tenant_alpha"},
+    )
+    pkg2 = sender1.pack_envelope(
+        recipient1.public_key_hex, "federation.sync", {"context_query": "ok"}
+    )
+    pkg2["envelope"]["tenant_id"] = "tenant_alpha"
+    pkg2["signature"] = sender1.sign_payload(pkg2["envelope"])
+    res_stopped = await mb.receive_envelope(pkg2)
+    assert res_stopped["status"] == "unavailable"
+
+    await bus.start()
+    try:
+        # Wrong tenant rejected per peer policy
+        pkg_bad_tenant = sender1.pack_envelope(
+            recipient1.public_key_hex, "federation.sync", {"context_query": "x"}
+        )
+        pkg_bad_tenant["envelope"]["tenant_id"] = "tenant_beta"
+        pkg_bad_tenant["signature"] = sender1.sign_payload(pkg_bad_tenant["envelope"])
+        assert (await mb.receive_envelope(pkg_bad_tenant))["status"] == "error"
+
+        # Valid tenant succeeds once, then restarts with SQLiteReplayLedger still reject replay
+        assert (await mb.receive_envelope(pkg2))["status"] == "success"
+        recipient_restarted = EnvelopeCipher(replay_store=SQLiteReplayLedger(ledger_path))
+        assert (
+            recipient_restarted.verify_envelope(
+                sender1.public_key_hex,
+                pkg2["envelope"],
+                pkg2["signature"],
+                expected_recipient=recipient_restarted.public_key_hex,
+            )
+            is False
+        )
+    finally:
+        await bus.stop()
+
+    # In-memory cache with cap=1 fails closed when saturated without evicting live key
+    cap_cipher = EnvelopeCipher(max_seen_envelopes=1)
+    p_a = sender1.pack_envelope(cap_cipher.public_key_hex, "external.event", {"context_query": "1"})
+    p_b = sender1.pack_envelope(cap_cipher.public_key_hex, "external.event", {"context_query": "2"})
+    assert cap_cipher.verify_envelope(
+        sender1.public_key_hex,
+        p_a["envelope"],
+        p_a["signature"],
+        expected_recipient=cap_cipher.public_key_hex,
+    )
+    assert (
+        cap_cipher.verify_envelope(
+            sender1.public_key_hex,
+            p_b["envelope"],
+            p_b["signature"],
+            expected_recipient=cap_cipher.public_key_hex,
+        )
+        is False
+    )
+    assert (
+        cap_cipher.verify_envelope(
+            sender1.public_key_hex,
+            p_a["envelope"],
+            p_a["signature"],
+            expected_recipient=cap_cipher.public_key_hex,
+        )
+        is False
+    )
+
+
+def test_hb065_json_graph_store_schema_digest_and_staged_mutations(tmp_path: Path) -> None:
+    """HB-065: reject empty/missing schema, digest tampering, and preserve cache on failed save_node."""
+    import json
+
+    from hbllm.hcir.graph import CognitiveGraph, FactNode, HCIREdge, HCIREdgeType
+    from hbllm.hcir.stores.json_graph_store import JsonFileGraphStore
+
+    p = tmp_path / "graph_schema.json"
+    p.write_text("{}", encoding="utf-8")
+    store = JsonFileGraphStore(p)
+    with pytest.raises(ValueError, match="schema"):
+        store.load_graph()
+
+    g = CognitiveGraph()
+    g.add_node(FactNode(id="f1", claim="one"))
+    store.save_graph(g)
+
+    # Dangling edge check
+    p.write_text(
+        json.dumps(
+            {
+                "nodes": [FactNode(id="f1", claim="one").model_dump()],
+                "edges": [
+                    HCIREdge(
+                        id="e_bad",
+                        edge_type=HCIREdgeType.SUPPORTS,
+                        sources=["f1"],
+                        targets=["missing"],
+                    ).model_dump()
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Dangling edge|missing node"):
+        store.load_graph()
+
+    # Digest tamper check
+    store.save_graph(g)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    raw["content_sha256"] = "0" * 64
+    p.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="digest"):
+        store.load_graph()
+
+    # Failed save_node must not mutate cached graph
+    store.save_graph(g)
+    with patch("os.replace", side_effect=OSError("disk error")):
+        with pytest.raises(OSError):
+            store.save_node(FactNode(id="f2", claim="two"))
+    assert store._cached_graph is not None
+    assert store._cached_graph.get_node("f2") is None
+
+
+@pytest.mark.asyncio
+async def test_hb066_db_pool_new_semaphore_never_self_evicts() -> None:
+    """HB-066: when cap=1 and tenant A is active, tenant B's semaphore stays alive and enforces quota."""
+    from types import SimpleNamespace
+
+    from hbllm.persistence.db_pool import DBPool
+
+    await DBPool.close()
+    orig_caps = (DBPool._max_tenant_semaphores, DBPool._max_per_tenant)
+    DBPool._max_tenant_semaphores = 1
+    DBPool._max_per_tenant = 1
+
+    class _FakePool:
+        def acquire(self):
+            class _Ctx:
+                async def __aenter__(self):
+                    return object()
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Ctx()
+
+        async def close(self) -> None:
+            return None
+
+    fake_asyncpg = SimpleNamespace(create_pool=lambda **kw: asyncio.sleep(0, result=_FakePool()))
+    try:
+        with patch.dict(
+            "os.environ",
+            {
+                "HBLLM_DATABASE_URL": "postgresql://u:p@localhost/db",
+                "HBLLM_DB_MAX_PER_TENANT": "1",
+            },
+        ):
+            with patch(
+                "hbllm.persistence.db_pool._load_asyncpg",
+                return_value=(fake_asyncpg, lambda conn: None),
+            ):
+                async with DBPool.acquire("tenant_a"):
+                    async with DBPool.acquire("tenant_b"):
+                        assert "tenant_b" in (DBPool._tenant_semaphores or {})
+                        b_entered = False
+
+                        async def _b2() -> None:
+                            nonlocal b_entered
+                            async with DBPool.acquire("tenant_b"):
+                                b_entered = True
+
+                        t = asyncio.create_task(_b2())
+                        await asyncio.sleep(0.03)
+                        assert b_entered is False
+                        t.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await t
+    finally:
+        DBPool._max_tenant_semaphores, DBPool._max_per_tenant = orig_caps
+        await DBPool.close()
+
+
+@pytest.mark.asyncio
+async def test_hb067_store_pool_cancellation_double_release_and_closing_fence(
+    tmp_path: Path,
+) -> None:
+    """HB-067: CancelledError releases slot, unowned/double release rejected, close_all blocks acquires."""
+    from hbllm.persistence.service import PersistenceService
+
+    svc = PersistenceService(data_dir=tmp_path)
+    pool = svc.register_store("c_test", "c.db", max_connections=1)
+
+    c1 = await pool.acquire()
+    with pytest.raises(ValueError, match="active leases"):
+        await pool.release(object())  # type: ignore[arg-type]
+    await pool.release(c1)
+    with pytest.raises(ValueError, match="active leases"):
+        await pool.release(c1)  # double release rejected
+
+    # Cancel during _open_configured_connection after semaphore acquired -> next acquire succeeds
+    async def _cancel_open() -> Any:
+        raise asyncio.CancelledError()
+
+    pool_cancel = svc.register_store("cancel_s", "cancel.db", max_connections=1)
+    with patch.object(pool_cancel, "_open_configured_connection", side_effect=_cancel_open):
+        with pytest.raises(asyncio.CancelledError):
+            await pool_cancel.acquire()
+    c_ok = await asyncio.wait_for(pool_cancel.acquire(), timeout=1.0)
+    await pool_cancel.release(c_ok)
+
+    await svc.close_all()
+    with pytest.raises(RuntimeError, match="closed"):
+        await pool.acquire()
+
+
+def test_hb083_tenant_registry_concurrent_opposite_edges_and_iterative_guard(
+    tmp_path: Path,
+) -> None:
+    """HB-083: concurrent opposite-edge transactions keep SQLite DAG acyclic; deep chain works iteratively."""
+    import threading
+
+    reg = TenantRegistry(db_path=tmp_path / "concurrent_tenants.db")
+    reg.register_tenant("t_a")
+    reg.register_tenant("t_b")
+
+    barrier = threading.Barrier(2)
+
+    def _link(child: str, parent: str) -> bool:
+        barrier.wait()
+        try:
+            reg.register_parent_relationship(child, parent)
+            return True
+        except ValueError:
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        r1 = pool.submit(_link, "t_a", "t_b")
+        r2 = pool.submit(_link, "t_b", "t_a")
+        outcomes = [r1.result(), r2.result()]
+
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 1
+    assert not ("t_a" in reg.get_parents("t_b") and "t_b" in reg.get_parents("t_a"))
+
+    # Iterative guard handles deep valid chain without hitting recursion issues
+    deep_reg = TenantRegistry(db_path=tmp_path / "deep_tenants.db")
+    deep_reg.register_tenant("n_0")
+    for idx in range(1, 60):
+        deep_reg.register_tenant(f"n_{idx}", parent_id=f"n_{idx - 1}")
+
+    @require_tenant
+    def _deep_fn(tenant_id: str) -> str:
+        return tenant_id
+
+    with patch("hbllm.security.tenant_registry.get_tenant_registry", return_value=deep_reg):
+        with TenantContext("n_59", mode=TenantGuardMode.STRICT):
+            assert _deep_fn("n_0") == "n_0"

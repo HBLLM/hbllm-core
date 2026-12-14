@@ -35,11 +35,14 @@ class PendingRequest:
     tenant_id: str | None
     expected_responder: str | None
     request_topic: str
+    requester_node_id: str | None = None
 
 
 def resolve_pending_request(
     pending_map: dict[str, PendingRequest],
     message: Message,
+    *,
+    delivery_topic: str | None = None,
 ) -> bool:
     """Validate and consume a correlated RESPONSE/ERROR message against ``pending_map``."""
     corr_id = message.correlation_id
@@ -48,7 +51,29 @@ def resolve_pending_request(
     msg_type = message.type.value if isinstance(message.type, MessageType) else str(message.type)
     if msg_type not in (MessageType.RESPONSE.value, MessageType.ERROR.value):
         return False
+    if delivery_topic and (not message.topic or message.topic != delivery_topic):
+        logger.warning(
+            "Rejected route-mismatched correlated response %s (wire=%r, message.topic=%r)",
+            corr_id,
+            delivery_topic,
+            message.topic,
+        )
+        return False
     pending = pending_map[corr_id]
+    if pending.request_topic:
+        allowed_topics = (
+            pending.request_topic,
+            f"{pending.request_topic}.response",
+            f"{pending.request_topic}.error",
+        )
+        if not message.topic or message.topic not in allowed_topics:
+            logger.warning(
+                "Rejected topic-mismatched correlated response %s (expected one of %s, got=%r)",
+                corr_id,
+                allowed_topics,
+                message.topic,
+            )
+            return False
     if pending.tenant_id and message.tenant_id != pending.tenant_id:
         logger.warning(
             "Rejected cross-tenant correlated response %s (expected tenant=%r, got=%r)",
@@ -63,6 +88,18 @@ def resolve_pending_request(
             corr_id,
             pending.expected_responder,
             message.source_node_id,
+        )
+        return False
+    if (
+        pending.requester_node_id
+        and message.target_node_id
+        and message.target_node_id != pending.requester_node_id
+    ):
+        logger.warning(
+            "Rejected target-mismatched correlated response %s (expected target=%r, got=%r)",
+            corr_id,
+            pending.requester_node_id,
+            message.target_node_id,
         )
         return False
     pending_map.pop(corr_id, None)
@@ -259,12 +296,12 @@ class InProcessBus:
         except Exception:
             logger.warning("Error during bus drain")
 
-    async def publish(self, topic: str, message: Message) -> None:
-        """Publish a message to all subscribers of a topic, respecting priority."""
+    async def _publish_admitted(self, topic: str, message: Message) -> Message | None:
+        """Publish a message if running and admitted by interceptors; return admitted Message or None."""
         if not self._running:
             self.metrics.record_drop(topic)
             logger.warning("Bus is not running, message dropped: %s", message.id)
-            return
+            return None
 
         # Backpressure monitoring
         queue_fullness = self._queue.qsize() / self._queue_size
@@ -284,7 +321,7 @@ class InProcessBus:
                     # Message blocked by interceptor
                     self.metrics.record_drop(topic)
                     await self._route_to_dlq(message, "interceptor_blocked")
-                    return
+                    return None
                 message = new_msg
             except Exception as e:
                 logger.error(
@@ -292,7 +329,7 @@ class InProcessBus:
                 )
                 self.metrics.record_drop(topic)
                 await self._route_to_dlq(message, f"interceptor_error: {e}")
-                return
+                return None
 
         self.metrics.record_publish(topic)
 
@@ -301,6 +338,11 @@ class InProcessBus:
         self._msg_counter += 1
         priority_key = -message.priority.value  # CRITICAL=3 → -3 (highest)
         await self._queue.put((priority_key, float(self._msg_counter), topic, message))
+        return message
+
+    async def publish(self, topic: str, message: Message) -> None:
+        """Publish a message to all subscribers of a topic, respecting priority."""
+        await self._publish_admitted(topic, message)
 
     async def _route_to_dlq(self, message: Message, reason: str) -> None:
         """Route a dropped message to the Dead Letter Queue (DLQ)."""
@@ -328,15 +370,25 @@ class InProcessBus:
         if message.id in self._pending_requests:
             raise ValueError(f"Duplicate live pending request ID: {message.id}")
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        self._pending_requests[message.id] = PendingRequest(
+        pending = PendingRequest(
             future=future,
             tenant_id=message.tenant_id or None,
             expected_responder=message.target_node_id or None,
             request_topic=topic,
+            requester_node_id=message.source_node_id or None,
         )
+        self._pending_requests[message.id] = pending
 
         try:
-            await self.publish(topic, message)
+            if type(self).publish is InProcessBus.publish:
+                admitted = await self._publish_admitted(topic, message)
+                if admitted is None:
+                    raise RuntimeError(f"Request {message.id} to topic '{topic}' was not admitted")
+                pending.tenant_id = admitted.tenant_id or pending.tenant_id
+                pending.expected_responder = admitted.target_node_id or pending.expected_responder
+                pending.requester_node_id = admitted.source_node_id or pending.requester_node_id
+            else:
+                await self.publish(topic, message)
             return await asyncio.wait_for(future, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):
             raise TimeoutError(
@@ -398,7 +450,7 @@ class InProcessBus:
                     await self._route_to_dlq(message, "ttl_expired")
                     continue
             # Check if this is a valid correlated response to a pending request
-            if resolve_pending_request(self._pending_requests, message):
+            if resolve_pending_request(self._pending_requests, message, delivery_topic=topic):
                 continue  # Delivered to caller future
             await self._dispatch_to_subscribers(topic, message)
 
@@ -447,13 +499,19 @@ class InProcessBus:
                             )
                             # Route failed messages to DLQ for observability
                             await self._route_to_dlq(m, f"handler_error: {type(exc).__name__}")
-                            # If there's a pending request future, resolve it with an
-                            # error immediately instead of forcing the caller to timeout.
-                            corr = m.correlation_id or m.id
-                            pending = self._pending_requests.pop(corr, None)
-                            if pending is not None and not pending.future.done():
-                                error_resp = m.create_error(f"Handler error: {type(exc).__name__}")
-                                pending.future.set_result(error_resp)
+                            # Resolve correlated pending request through the validated admission path
+                            error_resp = m.create_error(
+                                f"Handler error: {type(exc).__name__}"
+                            ).model_copy(
+                                update={
+                                    "source_node_id": m.target_node_id or s.id,
+                                    "target_node_id": m.source_node_id,
+                                    "tenant_id": m.tenant_id,
+                                    "correlation_id": m.correlation_id or m.id,
+                                    "topic": f"{t}.error",
+                                }
+                            )
+                            resolve_pending_request(self._pending_requests, error_resp)
 
                 task = asyncio.create_task(_run_handler())
                 self._active_tasks.add(task)

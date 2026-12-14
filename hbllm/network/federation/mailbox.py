@@ -37,24 +37,43 @@ class FederatedMailbox:
         self.embedder = embedder
         self.peer_public_keys: dict[str, str] = {}  # alias -> public_key_b64/hex
         self._key_to_alias: dict[str, str] = {}
+        self._peer_allowed_topics: dict[str, frozenset[str]] = {}
+        self._peer_allowed_tenants: dict[str, frozenset[str]] = {}
         self._allowed_topics = frozenset(allowed_topics)
         self._allowed_topic_prefixes = tuple(allowed_topic_prefixes)
 
         # Simple schema keys for standard task intent payloads
         self.intent_schema_keys = {"task_description", "context_query", "code_payload"}
 
-    def register_peer(self, alias: str, public_key_hex: str) -> None:
-        """Register a trusted external peer's public key (DID alias mapping)."""
+    def register_peer(
+        self,
+        alias: str,
+        public_key_hex: str,
+        *,
+        allowed_topics: frozenset[str] | set[str] | None = None,
+        allowed_tenants: frozenset[str] | set[str] | None = None,
+    ) -> None:
+        """Register a trusted external peer's public key and optional topic/tenant scopes."""
         prev_key = self.peer_public_keys.get(alias)
         if prev_key and prev_key != public_key_hex:
             self._key_to_alias.pop(prev_key, None)
         self.peer_public_keys[alias] = public_key_hex
         self._key_to_alias[public_key_hex] = alias
+        if allowed_topics is not None:
+            self._peer_allowed_topics[alias] = frozenset(allowed_topics)
+        else:
+            self._peer_allowed_topics.pop(alias, None)
+        if allowed_tenants is not None:
+            self._peer_allowed_tenants[alias] = frozenset(allowed_tenants)
+        else:
+            self._peer_allowed_tenants.pop(alias, None)
         logger.info("Registered federated peer alias '%s' -> %s...", alias, public_key_hex[:12])
 
     def revoke_peer(self, alias: str) -> bool:
         """Revoke a previously trusted federated peer alias."""
         key = self.peer_public_keys.pop(alias, None)
+        self._peer_allowed_topics.pop(alias, None)
+        self._peer_allowed_tenants.pop(alias, None)
         if key is None:
             return False
         if self._key_to_alias.get(key) == alias:
@@ -99,19 +118,43 @@ class FederatedMailbox:
             envelope,
             signature,
             expected_recipient=local_recipient,
-            check_replay=True,
+            check_replay=False,
         )
         if not is_valid:
             logger.error(
-                "Envelope validation failed: Invalid signature, timestamp skew, or replay."
+                "Envelope validation failed: Invalid signature, timestamp skew, or recipient."
             )
             return {"status": "error", "reason": "Cryptographic signature validation failure."}
 
-        # 3. Topic route authorization
+        # 3. Topic and peer-scoped tenant authorization
         topic = str(envelope.get("topic") or "external.event")
         if not self._is_topic_allowed(topic):
             logger.warning("Envelope rejected: disallowed federation topic '%s'.", topic)
             return {"status": "error", "reason": f"Disallowed federated topic '{topic}'."}
+        peer_topics = self._peer_allowed_topics.get(peer_alias)
+        if peer_topics is not None and topic not in peer_topics:
+            logger.warning(
+                "Envelope rejected: topic '%s' disallowed for peer '%s'.", topic, peer_alias
+            )
+            return {
+                "status": "error",
+                "reason": f"Peer '{peer_alias}' unauthorized for topic '{topic}'.",
+            }
+
+        envelope_tenant = str(envelope.get("tenant_id") or "")
+        peer_tenants = self._peer_allowed_tenants.get(peer_alias)
+        if peer_tenants is not None and (
+            not envelope_tenant or envelope_tenant not in peer_tenants
+        ):
+            logger.warning(
+                "Envelope rejected: tenant '%s' disallowed for peer '%s'.",
+                envelope_tenant,
+                peer_alias,
+            )
+            return {
+                "status": "error",
+                "reason": f"Peer '{peer_alias}' unauthorized for tenant '{envelope_tenant}'.",
+            }
 
         # 4. Payload quarantine sanitization
         intent_data = envelope.get("data")
@@ -139,25 +182,44 @@ class FederatedMailbox:
             logger.warning("Threat Shield Triggered: Federation Security Error: %s", fse)
             return {"status": "blocked", "reason": str(fse)}
 
-        # 6. Route to internal MessageBus (fail explicitly if publish raises)
-        if self.bus:
-            try:
-                internal_msg = Message(
-                    type=MessageType.EVENT,
-                    source_node_id=f"federation_peer:{peer_alias}",
-                    topic=topic,
-                    is_security_cleared=False,
-                    payload={
-                        "peer_alias": peer_alias,
-                        "sender": sender_key,
-                        "data": sanitized_data,
-                        "timestamp": envelope.get("timestamp"),
-                    },
-                )
+        # 6. Check bus availability, record atomic replay admission, and publish
+        if self.bus is None:
+            logger.error("Federated envelope rejected: no local MessageBus attached.")
+            return {"status": "unavailable", "reason": "No local MessageBus attached."}
+        if getattr(self.bus, "_running", True) is False:
+            logger.warning("Federated envelope rejected: local MessageBus is not running.")
+            return {"status": "unavailable", "reason": "Local MessageBus is not running."}
+
+        if not self.cipher.admit_replay(sender_key, envelope, signature):
+            logger.error("Envelope validation failed: replay or saturated replay cache.")
+            return {"status": "error", "reason": "Replay validation failure."}
+
+        try:
+            internal_msg = Message(
+                type=MessageType.EVENT,
+                source_node_id=f"federation_peer:{peer_alias}",
+                tenant_id=envelope_tenant or "default",
+                topic=topic,
+                is_security_cleared=False,
+                payload={
+                    "peer_alias": peer_alias,
+                    "sender": sender_key,
+                    "data": sanitized_data,
+                    "timestamp": envelope.get("timestamp"),
+                },
+            )
+            if hasattr(self.bus, "_publish_admitted"):
+                admitted = await self.bus._publish_admitted(topic, internal_msg)
+                if admitted is None:
+                    return {
+                        "status": "rejected",
+                        "reason": "Local MessageBus rejected or dropped the federated message.",
+                    }
+            else:
                 await self.bus.publish(topic, internal_msg)
-            except Exception as e:
-                logger.error("Failed to publish federated message onto local bus: %s", e)
-                return {"status": "error", "reason": f"Bus publish failed: {e}"}
+        except Exception as e:
+            logger.error("Failed to publish federated message onto local bus: %s", e)
+            return {"status": "error", "reason": f"Bus publish failed: {e}"}
 
         return {
             "status": "success",

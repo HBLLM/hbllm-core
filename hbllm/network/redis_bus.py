@@ -123,11 +123,11 @@ class RedisBus(MessageBus):
 
         logger.info("RedisBus stopped")
 
-    async def publish(self, topic: str, message: Message) -> None:
-        """Publish a message to Redis, optionally signing with HMAC."""
+    async def _publish_admitted(self, topic: str, message: Message) -> Message | None:
+        """Publish a message to Redis if running and admitted by interceptors."""
         if not self._running or not self.client:
             logger.warning("Bus is not running, message dropped: %s", message.id)
-            return
+            return None
 
         # ── Proactive Interceptor Chain ──
         for interceptor in self._interceptors:
@@ -136,14 +136,14 @@ class RedisBus(MessageBus):
                 if new_msg is None:
                     # Message blocked by interceptor
                     self.metrics.record_drop(topic)
-                    return
+                    return None
                 message = new_msg
             except Exception as e:
                 logger.error(
                     "Interceptor failed on topic '%s', blocking message. Error: %s", topic, e
                 )
                 self.metrics.record_drop(topic)
-                return
+                return None
 
         payload_json = message.model_dump_json()
 
@@ -158,23 +158,38 @@ class RedisBus(MessageBus):
         self.metrics.messages_published += 1
 
         # When a node fulfills a request locally, it calls bus.publish(response)
-        # Check correlated pending request under tenant/responder binding.
-        resolve_pending_request(self._pending_requests, message)
+        # Check correlated pending request under tenant/responder/route binding.
+        resolve_pending_request(self._pending_requests, message, delivery_topic=topic)
+        return message
+
+    async def publish(self, topic: str, message: Message) -> None:
+        """Publish a message to Redis, optionally signing with HMAC."""
+        await self._publish_admitted(topic, message)
 
     async def request(self, topic: str, message: Message, timeout: float = 30.0) -> Message:
         """Send a request and wait for a bound correlated response."""
         if message.id in self._pending_requests:
             raise ValueError(f"Duplicate live pending request ID: {message.id}")
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        self._pending_requests[message.id] = PendingRequest(
+        pending = PendingRequest(
             future=future,
             tenant_id=message.tenant_id or None,
             expected_responder=message.target_node_id or None,
             request_topic=topic,
+            requester_node_id=message.source_node_id or None,
         )
+        self._pending_requests[message.id] = pending
 
         try:
-            await self.publish(topic, message)
+            if type(self).publish is RedisBus.publish:
+                admitted = await self._publish_admitted(topic, message)
+                if admitted is None:
+                    raise RuntimeError(f"Request {message.id} to topic '{topic}' was not admitted")
+                pending.tenant_id = admitted.tenant_id or pending.tenant_id
+                pending.expected_responder = admitted.target_node_id or pending.expected_responder
+                pending.requester_node_id = admitted.source_node_id or pending.requester_node_id
+            else:
+                await self.publish(topic, message)
             return await asyncio.wait_for(future, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):
             raise TimeoutError(
@@ -256,8 +271,8 @@ class RedisBus(MessageBus):
                     # Strip remote clearance before local admission evaluation
                     message.is_security_cleared = False
 
-                    # Verify Redis channel routing agrees with signed Message.topic
-                    if message.topic and message.topic != topic:
+                    # Verify Redis channel routing agrees exactly with authenticated Message.topic
+                    if not message.topic or message.topic != topic:
                         logger.warning(
                             "Dropped route-mismatched frame on channel '%s' (message.topic='%s')",
                             topic,
@@ -284,6 +299,16 @@ class RedisBus(MessageBus):
                     if blocked_inbound:
                         continue
 
+                    # Re-verify route after inbound interceptors cannot silently retarget
+                    if not message.topic or message.topic != topic:
+                        logger.warning(
+                            "Dropped interceptor-retargeted frame on channel '%s' (message.topic='%s')",
+                            topic,
+                            message.topic,
+                        )
+                        self.metrics.messages_dropped_auth += 1
+                        continue
+
                     # ── TTL enforcement ──
                     if message.ttl_seconds is not None:
                         age = (
@@ -302,7 +327,9 @@ class RedisBus(MessageBus):
                     self.metrics.messages_received += 1
 
                     # Check bound request-response correlation before local dispatch
-                    if resolve_pending_request(self._pending_requests, message):
+                    if resolve_pending_request(
+                        self._pending_requests, message, delivery_topic=topic
+                    ):
                         continue
 
                     # Dispatch to local subscribers
