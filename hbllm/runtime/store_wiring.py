@@ -112,3 +112,115 @@ def close_runtime_stores(
             except Exception as exc:
                 if log is not None:
                     log.warning("CognitiveSystem.close: %s close failed: %s", label, exc)
+
+
+def _skill_canonical_id(node: Any) -> str:
+    props = getattr(node, "properties", None)
+    if isinstance(props, dict) and props.get("canonical_skill_id"):
+        return str(props["canonical_skill_id"])
+    return str(getattr(node, "id", ""))
+
+
+def _has_executable_bytecode(node: Any) -> bool:
+    stream = getattr(node, "bytecode_stream", None)
+    if isinstance(stream, dict):
+        return bool(stream.get("instructions"))
+    instructions = getattr(stream, "instructions", None)
+    return bool(instructions)
+
+
+def summarize_skill_inventory(source: Any) -> dict[str, int]:
+    """Summarize active executable skills separately from candidates, archived, and broken skills."""
+    zero = {
+        "active_executable": 0,
+        "durable_executable": 0,
+        "persisted_durable": 0,
+        "ephemeral_executable": 0,
+        "candidate_count": 0,
+        "archived_count": 0,
+        "broken_dependency_count": 0,
+    }
+    if source is None:
+        return zero
+
+    from hbllm.hcir.nodes import compute_executable_skill_closure
+
+    tiered = getattr(source, "tiered_workspace", None)
+    engine = getattr(source, "engine", source)
+
+    active_nodes: dict[str, Any] = {}
+    node_tiers: dict[str, set[str]] = {}
+    archived_ids: set[str] = set()
+    archived_canon_ids: set[str] = set()
+    candidate_ids: set[str] = set()
+
+    if tiered is not None:
+        tier_pairs = (
+            ("persistent", tiered.persistent),
+            ("brain", tiered.brain),
+            ("working_state", tiered.working_state),
+        )
+        for tier_name, tier_ws in tier_pairs:
+            for node in tier_ws.graph.all_nodes():
+                if str(getattr(node, "node_type", "")) != "skill":
+                    continue
+                nid = str(getattr(node, "id", ""))
+                cid = _skill_canonical_id(node)
+                lc = getattr(node, "lifecycle", None)
+                lc_val = str(getattr(lc, "value", lc) or "").lower()
+                if lc_val == "archived":
+                    archived_ids.add(nid)
+                    archived_ids.add(cid)
+                    archived_canon_ids.add(cid)
+                    active_nodes.pop(nid, None)
+                    continue
+                if lc_val == "active" and _has_executable_bytecode(node):
+                    node_tiers.setdefault(cid, set()).add(tier_name)
+                    if nid not in active_nodes:
+                        active_nodes[nid] = node
+                else:
+                    candidate_ids.add(cid)
+
+    closed_valid, broken_ids = compute_executable_skill_closure(
+        active_nodes,
+        archived_ids=archived_ids,
+    )
+    valid_canon_ids = {_skill_canonical_id(sk) for sk in closed_valid.values()}
+    durable_canon_ids = {
+        cid
+        for cid in valid_canon_ids
+        if ("persistent" in node_tiers.get(cid, ()) or "brain" in node_tiers.get(cid, ()))
+    }
+    persisted_canon_ids = {
+        cid for cid in valid_canon_ids if "persistent" in node_tiers.get(cid, ())
+    }
+    broken_canon_ids = {
+        _skill_canonical_id(active_nodes[bid]) for bid in broken_ids if bid in active_nodes
+    }
+
+    learner = getattr(engine, "library_learner", None)
+    if learner is not None:
+        raw_candidates = getattr(learner, "candidates", None) or {}
+        for cid in raw_candidates:
+            if str(cid) not in valid_canon_ids and str(cid) not in archived_ids:
+                candidate_ids.add(str(cid))
+    opt_eng = getattr(engine, "option_discovery", None)
+    if opt_eng is not None:
+        for oid in getattr(opt_eng, "discovered_options", None) or {}:
+            if str(oid) not in valid_canon_ids and str(oid) not in archived_ids:
+                candidate_ids.add(str(oid))
+
+    return {
+        "active_executable": len(valid_canon_ids),
+        "durable_executable": len(durable_canon_ids),
+        "persisted_durable": len(persisted_canon_ids),
+        "ephemeral_executable": len(valid_canon_ids - durable_canon_ids),
+        "candidate_count": len(candidate_ids - valid_canon_ids - archived_ids),
+        "archived_count": len(archived_canon_ids - valid_canon_ids),
+        "broken_dependency_count": len(broken_canon_ids),
+    }
+
+
+def count_consolidated_skills(source: Any) -> int:
+    """Count distinct dependency-valid ACTIVE executable skills across workspace tiers."""
+    return int(summarize_skill_inventory(source)["active_executable"])

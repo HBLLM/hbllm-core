@@ -625,7 +625,6 @@ class UnifiedReasoningRuntime:
         from hbllm.hcir.kernel.event_bus import KernelEventBus
         from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
         from hbllm.hcir.kernel.services import KernelServices
-        from hbllm.hcir.kernel.transaction_manager import TransactionManager
         from hbllm.hcir.kernel.verification import create_default_pipeline
         from hbllm.hcir.transactions import TransactionOp
         from hbllm.hcir.workspace import HCIRWorkspaceState
@@ -651,9 +650,8 @@ class UnifiedReasoningRuntime:
             else None
         )
         if services is None:
-            fork_tx_mgr = TransactionManager(
-                fork_ws,
-                verification_stages=create_default_pipeline(default_scope=eff_scope),
+            fork_tx_mgr = fork_ws.provision_transaction_manager(
+                create_default_pipeline(default_scope=eff_scope),
                 event_bus=None,
             )
             fork_services = KernelServices(
@@ -672,7 +670,7 @@ class UnifiedReasoningRuntime:
                 scheduler=isolated_scheduler,
                 event_bus=isolated_bus,
             )
-        fork_ws.attach_transaction_manager(fork_tx_mgr)
+            fork_ws.attach_transaction_manager(fork_tx_mgr)
 
         interp = HCIRInterpreter(fork_ws, services=fork_services)
         binds = dict(initial_bindings) if isinstance(initial_bindings, _Mapping) else None

@@ -14,14 +14,17 @@ Independence Level: L1 (no LLM)
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
 import time
 from typing import Any
 
 from hbllm.hcir.graph import (
     ActionNode,
-    BeliefNode,
+    ConstraintNode,
+    HCIREdgeType,
     HCIRNodeType,
 )
 from hbllm.hcir.reasoning.operators.base import (
@@ -36,13 +39,16 @@ from hbllm.hcir.reasoning.operators.base import (
 
 logger = logging.getLogger(__name__)
 
-# Safety patterns from the existing SafetySimulator
+# Normalized destructive safety patterns (advisory heuristics only)
 _DANGEROUS_PATTERNS = [
-    re.compile(r"\brm\s+-rf\b", re.IGNORECASE),
-    re.compile(r"\bchmod\s+777\b", re.IGNORECASE),
-    re.compile(r"\bmkfs\b", re.IGNORECASE),
-    re.compile(r"\bcurl\b.*\|\s*\bbash\b", re.IGNORECASE),
+    re.compile(r"\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s*)+", re.IGNORECASE),
+    re.compile(r"\bchmod\s+(?:-R\s+)?777\b", re.IGNORECASE),
+    re.compile(r"\bmkfs(?:\.\w+)?\b", re.IGNORECASE),
+    re.compile(r"\bdd\s+if=", re.IGNORECASE),
+    re.compile(r"\bcurl\b.*\|\s*(?:/\S*/)?(?:bash|sh)\b", re.IGNORECASE),
 ]
+
+_CONFLICT_EDGE_TYPES = {HCIREdgeType.CONTRADICTS, HCIREdgeType.FALSIFIES}
 
 
 class SimulationOperator:
@@ -117,45 +123,88 @@ class SimulationOperator:
                 ),
             )
 
-        # Collect beliefs for consistency checking
-        beliefs = [n for n in view.nodes_by_type(HCIRNodeType.BELIEF) if isinstance(n, BeliefNode)]
-
-        # ── Simulate each action ─────────────────────────────────────
+        # Collect structured HCIR constraints (no world transition model)
+        constraints = [
+            n for n in view.nodes_by_type(HCIRNodeType.CONSTRAINT) if isinstance(n, ConstraintNode)
+        ]
         simulation_results: list[dict[str, Any]] = []
+        checks_executed = 0
 
         for action in actions:
             layer_risks: dict[str, float] = {}
-
-            # Safety check
             intent = action.intent or ""
+            payload_text = " ".join(
+                part
+                for part in (
+                    intent,
+                    action.action_type or "",
+                    json.dumps(action.parameters, sort_keys=True, default=str)
+                    if action.parameters
+                    else "",
+                    json.dumps(action.properties, sort_keys=True, default=str)
+                    if action.properties
+                    else "",
+                )
+                if part
+            )
+
+            # 1. Destructive command heuristic
+            checks_executed += 1
             safety_risk = 0.0
             for pattern in _DANGEROUS_PATTERNS:
-                if pattern.search(intent):
+                if pattern.search(payload_text):
                     safety_risk = 1.0
                     break
             layer_risks["safety"] = safety_risk
 
-            # Resource check
-            cost = float(action.estimated_cost) if action.estimated_cost else 0
-            budget_ms = context.budget.compute_ms
-            resource_risk = min(1.0, cost / max(1, budget_ms)) if cost > 0 else 0.1
+            # 2. Resource/budget check (fail-closed when budget <= 0 or non-finite)
+            checks_executed += 1
+            cost = float(action.estimated_cost) if action.estimated_cost else 0.0
+            budget_ms = float(context.budget.compute_ms)
+            if not math.isfinite(budget_ms) or budget_ms <= 0.0 or not math.isfinite(cost):
+                resource_risk = 1.0
+            elif cost > 0.0:
+                resource_risk = min(1.0, cost / budget_ms)
+            else:
+                resource_risk = 0.1
             layer_risks["resource"] = resource_risk
 
-            # Belief consistency — check if action's intent matches any belief
-            consistency_risk = 0.0
-            for belief in beliefs:
-                claim = belief.claim.lower()
-                if "not " in intent.lower() and any(
-                    w in claim
-                    for w in intent.lower().split()
-                    if len(w) > 3 and w not in ("the", "and", "for")
+            # 3. Structural graph conflict / constraint check
+            checks_executed += 1
+            structural_risk = 0.0
+            evidence_ids = [action.id]
+            for edge in (*view.edges_from(action.id), *view.edges_to(action.id)):
+                if edge.edge_type in _CONFLICT_EDGE_TYPES:
+                    structural_risk = 1.0
+                    for nid in (*edge.sources, *edge.targets):
+                        if nid != action.id and nid not in evidence_ids:
+                            evidence_ids.append(nid)
+            for con in constraints:
+                c_props = con.properties if isinstance(con.properties, dict) else {}
+                blocked_targets = set(c_props.get("blocked_actions") or ()) | set(
+                    c_props.get("forbidden_action_types") or ()
+                )
+                if (
+                    action.id in blocked_targets
+                    or (action.action_type and action.action_type in blocked_targets)
+                    or (intent and intent in blocked_targets)
                 ):
-                    consistency_risk = max(consistency_risk, 0.5)
-            layer_risks["belief_consistency"] = consistency_risk
+                    structural_risk = 1.0
+                    evidence_ids.append(con.id)
+            layer_risks["structural_constraint"] = structural_risk
 
-            # Aggregate: worst-case across layers
             total_risk = max(layer_risks.values())
-            allowed = total_risk < 0.8
+            deterministic_block = (
+                safety_risk >= 0.8 or resource_risk >= 0.8 or structural_risk >= 0.8
+            )
+            allowed = not deterministic_block and total_risk < 0.8
+            if deterministic_block:
+                step_confidence = 0.9
+                advisory_status = "blocked_advisory"
+            else:
+                # Without a learned world transition model, heuristic non-detection cannot claim high safety certainty.
+                step_confidence = 0.3
+                advisory_status = "unverified_advisory" if allowed else "caution_advisory"
 
             simulation_results.append(
                 {
@@ -163,36 +212,47 @@ class SimulationOperator:
                     "intent": intent,
                     "total_risk": total_risk,
                     "allowed": allowed,
+                    "authoritative_allowed": False,
+                    "verified_safe": False,
+                    "unmodeled_world_state": True,
+                    "advisory_status": advisory_status,
+                    "confidence": step_confidence,
+                    "evidence_ids": evidence_ids,
                     "layer_risks": layer_risks,
                 }
             )
 
-        # ── Build result ─────────────────────────────────────────────
         blocked_count = sum(1 for r in simulation_results if not r["allowed"])
         provenance_chains: list[ProvenanceChain] = []
-
         for sim in simulation_results:
             provenance_chains.append(
                 ProvenanceChain(
                     conclusion=(
-                        f"Action '{sim['intent']}': "
-                        f"{'BLOCKED' if not sim['allowed'] else 'ALLOWED'} "
-                        f"(risk={sim['total_risk']:.2f})"
+                        f"Advisory scan for '{sim['intent']}': "
+                        f"{'BLOCKED' if not sim['allowed'] else 'UNVERIFIED_ALLOW'} "
+                        f"(risk={sim['total_risk']:.2f}, mode=heuristic_advisory)"
                     ),
-                    evidence_node_ids=[sim["action_id"]],
+                    evidence_node_ids=sim["evidence_ids"],
                     operator_id=self.operator_id,
                     reasoning_steps=[
                         f"{layer}: {risk:.2f}" for layer, risk in sim["layer_risks"].items()
                     ],
-                    confidence=1.0 - sim["total_risk"],
+                    confidence=sim["confidence"],
                 )
             )
 
         elapsed_ms = (time.time() - start) * 1000
+        overall_confidence = (
+            max((s["confidence"] for s in simulation_results if not s["allowed"]), default=0.3)
+            if blocked_count > 0
+            else min((s["confidence"] for s in simulation_results), default=0.0)
+        )
 
         return CognitiveResult(
             status=ResultStatus.SUCCESS,
             conclusions={
+                "assessment_mode": "heuristic_advisory",
+                "authoritative_dispatch_gate": False,
                 "actions_simulated": len(simulation_results),
                 "blocked_count": blocked_count,
                 "simulations": [
@@ -200,17 +260,27 @@ class SimulationOperator:
                         "action": s["intent"],
                         "risk": round(s["total_risk"], 3),
                         "allowed": s["allowed"],
+                        "authoritative_allowed": s["authoritative_allowed"],
+                        "verified_safe": s["verified_safe"],
+                        "unmodeled_world_state": s["unmodeled_world_state"],
+                        "advisory_status": s["advisory_status"],
+                        "confidence": s["confidence"],
                     }
                     for s in simulation_results
                 ],
             },
-            confidence=1.0 - max((s["total_risk"] for s in simulation_results), default=0),
+            confidence=overall_confidence,
             evidence_refs=[s["action_id"] for s in simulation_results],
             provenance_chains=provenance_chains,
             operator_id=self.operator_id,
+            metadata={
+                "assessment_mode": "heuristic_advisory",
+                "authoritative_dispatch_gate": False,
+                "checks_executed": checks_executed,
+            },
             resource_cost=ResourceCost(
                 wall_clock_ms=elapsed_ms,
                 nodes_read=view.node_count,
-                simulation_steps_used=len(simulation_results) * 5,
+                simulation_steps_used=checks_executed,
             ),
         )

@@ -8,6 +8,8 @@ and learned state-transition causal rules as canonical HCIR ``BeliefNode`` and
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -61,6 +63,7 @@ class DirichletOutcomePosterior:
     beta_block: float
     gamma_lethal: float
     delta_goal: float
+    prior_mass: float = 1.1
 
     @property
     def total_concentration(self) -> float:
@@ -84,8 +87,7 @@ class DirichletOutcomePosterior:
 
     @property
     def epistemic_uncertainty(self) -> float:
-        prior_mass = 1.1
-        obs = max(0.0, self.total_concentration - prior_mass)
+        obs = max(0.0, self.total_concentration - float(self.prior_mass))
         return float(1.0 / (1.0 + obs))
 
     def expected_free_energy(self, risk_weight: float = 50.0) -> float:
@@ -103,46 +105,107 @@ class DirichletOutcomePosterior:
         }
 
 
+def _canonical_serialize(val: Any) -> tuple[Any, Any]:
+    """Return (json_value, tagged_tree) preserving bool, int, float, str, and nested tuples."""
+    if isinstance(val, bool):
+        return bool(val), ["b", bool(val)]
+    if isinstance(val, int):
+        return int(val), ["i", int(val)]
+    if isinstance(val, float):
+        return float(val), ["f", repr(float(val))]
+    if isinstance(val, tuple):
+        items = [_canonical_serialize(x) for x in val]
+        return [v for v, _ in items], ["t", [t for _, t in items]]
+    if isinstance(val, list):
+        items = [_canonical_serialize(x) for x in val]
+        return [v for v, _ in items], ["l", [t for _, t in items]]
+    if val is None:
+        return None, ["n", None]
+    s = str(val)
+    return s, ["s", s]
+
+
+def _decode_tagged(tagged: Any) -> Any:
+    """Reconstruct a Python value losslessly from a canonical tagged tree."""
+    if not isinstance(tagged, list) or len(tagged) != 2:
+        return tagged
+    tag, payload = tagged
+    if tag == "b":
+        return bool(payload)
+    if tag == "i":
+        return int(payload)
+    if tag == "f":
+        return float(payload)
+    if tag == "t" and isinstance(payload, list):
+        return tuple(_decode_tagged(item) for item in payload)
+    if tag == "l" and isinstance(payload, list):
+        return [_decode_tagged(item) for item in payload]
+    if tag == "n":
+        return None
+    if tag == "s":
+        return str(payload)
+    return payload
+
+
+def _key_kind_name(val: Any) -> str:
+    if isinstance(val, bool):
+        return "bool"
+    if isinstance(val, int):
+        return "int"
+    if isinstance(val, float):
+        return "float"
+    if isinstance(val, tuple):
+        return "tuple"
+    if isinstance(val, list):
+        return "list"
+    if val is None:
+        return "none"
+    return "str"
+
+
 def _encode_context_key(key: Any) -> tuple[Any, str, str]:
-    """Encode an arbitrary context key into (json_value, key_kind, safe_id_token)."""
-    if isinstance(key, tuple):
-        vals = [
-            [int(y) if isinstance(y, int) and not isinstance(y, bool) else y for y in x]
-            if isinstance(x, (tuple, list))
-            else (int(x) if isinstance(x, int) and not isinstance(x, bool) else x)
-            for x in key
-        ]
-        tok_parts = ["_".join(str(y) for y in v) if isinstance(v, list) else str(v) for v in vals]
-        token = "tuple_" + "_".join(tok_parts)
-        return vals, "tuple", token
-    if isinstance(key, list):
-        token = "tuple_" + "_".join(str(v) for v in key)
-        return list(key), "tuple", token
-    if isinstance(key, int) and not isinstance(key, bool):
-        return int(key), "int", f"int_{key}"
-    return str(key), "str", f"str_{key}"
+    """Encode an arbitrary context key into (json_value, key_kind, collision_free_token)."""
+    json_val, tagged = _canonical_serialize(key)
+    key_kind = _key_kind_name(key)
+    payload_json = json.dumps(tagged, separators=(",", ":"), sort_keys=True)
+    digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()[:16]
+    return json_val, key_kind, f"{key_kind}_{digest}"
 
 
 def _belief_node_id(scope: str, context_key: Any) -> tuple[Any, str, str]:
     """Return (serialized_key, key_kind, node_id) for a transition belief."""
     serialized_key, key_kind, token = _encode_context_key(context_key)
-    return serialized_key, key_kind, f"kb_transition_{scope}_{token}"
+    scope_digest = hashlib.sha256(str(scope).encode("utf-8")).hexdigest()[:8]
+    return serialized_key, key_kind, f"kb_transition_{scope_digest}_{token}"
 
 
 def _rule_node_id(trigger_key: Any, effect_signature: str) -> tuple[Any, str, str]:
     """Return (serialized_trigger, key_kind, node_id) for a causal rule."""
     serialized_trig, key_kind, token = _encode_context_key(trigger_key)
-    safe_eff = effect_signature.replace(":", "_").replace(" ", "_")
-    return serialized_trig, key_kind, f"kb_rule_{token}_{safe_eff}"
+    eff_digest = hashlib.sha256(str(effect_signature).encode("utf-8")).hexdigest()[:12]
+    return serialized_trig, key_kind, f"kb_rule_{token}_{eff_digest}"
 
 
-def _decode_context_key(raw: Any, key_kind: str) -> Any:
+def _decode_context_key(raw: Any, key_kind: str, *, tagged: Any = None) -> Any:
     """Reconstruct a typed context key from serialized HCIR node properties."""
+    if isinstance(tagged, list) and len(tagged) == 2:
+        return _decode_tagged(tagged)
+    if key_kind == "bool":
+        return bool(raw)
     if key_kind == "tuple" and isinstance(raw, (list, tuple)):
-        return tuple(int(x) if isinstance(x, (int, float)) else x for x in raw)
-    if key_kind == "int":
+        return tuple(
+            _decode_context_key(x, "tuple") if isinstance(x, (list, tuple)) else x for x in raw
+        )
+    if key_kind == "list" and isinstance(raw, (list, tuple)):
+        return [_decode_context_key(x, "list") if isinstance(x, (list, tuple)) else x for x in raw]
+    if key_kind == "int" and not isinstance(raw, bool):
         try:
             return int(raw)
+        except (TypeError, ValueError):
+            return raw
+    if key_kind == "float":
+        try:
+            return float(raw)
         except (TypeError, ValueError):
             return raw
     return raw
@@ -247,6 +310,7 @@ class TransitionBelief:
             beta_block=float(beta0) + self.counts.get(_OUT_BLOCKED, 0.0),
             gamma_lethal=float(gamma0) + self.counts.get(_OUT_TERMINAL_FAIL, 0.0),
             delta_goal=float(delta0) + self.counts.get(_OUT_TERMINAL_WIN, 0.0),
+            prior_mass=float(alpha0) + float(beta0) + float(gamma0) + float(delta0),
         )
 
     def resists_single_fatal_override(
@@ -264,6 +328,7 @@ class TransitionBelief:
     def to_belief_node(self) -> BeliefNode:
         """Serialize this transition belief as a canonical HCIR ``BeliefNode``."""
         serialized_key, key_kind, node_id = _belief_node_id(self.scope, self.context_key)
+        _, tagged_ctx = _canonical_serialize(self.context_key)
         claim = (
             f"Transition outcome distribution for {self.scope}={serialized_key}: "
             f"P(trav)={self.traversability_posterior():.2f}"
@@ -280,6 +345,7 @@ class TransitionBelief:
                 "scope": self.scope,
                 "context_key": serialized_key,
                 "key_kind": key_kind,
+                "tagged_context": tagged_ctx,
                 "counts": dict(self.counts),
                 "dirichlet_posterior": self.dirichlet_posterior().to_dict(),
                 "observed_effects": dict(self.observed_effects),
@@ -296,7 +362,11 @@ class TransitionBelief:
             return None
         scope = str(props.get("scope", "feature"))
         key_kind = str(props.get("key_kind", "str"))
-        context_key = _decode_context_key(props.get("context_key"), key_kind)
+        context_key = _decode_context_key(
+            props.get("context_key"),
+            key_kind,
+            tagged=props.get("tagged_context"),
+        )
         raw_counts = props.get("counts") or {}
         counts = {str(k): float(v) for k, v in raw_counts.items()}
         raw_effects = props.get("observed_effects") or {}
@@ -329,6 +399,7 @@ class CausalEffectRule:
     def to_learned_rule_node(self) -> LearnedRuleNode:
         """Serialize this causal operator as a canonical HCIR ``LearnedRuleNode``."""
         serialized_trig, key_kind, node_id = _rule_node_id(self.trigger_key, self.effect_signature)
+        _, tagged_trig = _canonical_serialize(self.trigger_key)
         return LearnedRuleNode(
             id=node_id,
             condition=f"trigger={serialized_trig}",
@@ -339,6 +410,7 @@ class CausalEffectRule:
             properties={
                 "trigger_key": serialized_trig,
                 "key_kind": key_kind,
+                "tagged_trigger": tagged_trig,
                 "effect_signature": self.effect_signature,
                 "precondition_tokens": list(self.precondition_tokens),
                 "occurrences": int(self.occurrences),
@@ -353,7 +425,11 @@ class CausalEffectRule:
             return None
         props = node.properties or {}
         key_kind = str(props.get("key_kind", "str"))
-        trigger_key = _decode_context_key(props.get("trigger_key"), key_kind)
+        trigger_key = _decode_context_key(
+            props.get("trigger_key"),
+            key_kind,
+            tagged=props.get("tagged_trigger"),
+        )
         eff = str(props.get("effect_signature") or node.prediction)
         preconds = tuple(str(t) for t in (props.get("precondition_tokens") or ()))
         return cls(
@@ -510,21 +586,82 @@ class TransitionKnowledgeBase:
         scope: str = "feature",
     ) -> None:
         """Retract accumulated counts for a specific outcome under a context key."""
+        changed = False
+        targets: list[TransitionBelief | None] = []
         if scope == "locus":
-            locus = _norm_locus(context_key)
-            belief = self._locus_beliefs.get(locus)
+            targets.append(self._locus_beliefs.get(_norm_locus(context_key)))
+        elif scope == "pos_action":
+            if isinstance(context_key, tuple) and len(context_key) >= 2:
+                if isinstance(context_key[0], (tuple, list)):
+                    targets.append(
+                        self._pos_action_beliefs.get((_norm_locus(context_key[0]), context_key[1]))
+                    )
+                else:
+                    targets.append(
+                        self._pos_action_beliefs.get(
+                            (_norm_locus(context_key[:-1]), context_key[-1])
+                        )
+                    )
+        elif scope == "modality_feature":
+            if isinstance(context_key, tuple) and len(context_key) >= 2:
+                mod = str(context_key[0])
+                inner = (
+                    _norm_locus(context_key[1])
+                    if isinstance(context_key[1], (tuple, list))
+                    else context_key[1]
+                )
+                targets.append(self._modality_beliefs.get((mod, inner)))
+        elif scope in ("all", "both"):
+            targets.append(self._feature_beliefs.get(context_key))
+            if isinstance(context_key, (tuple, list)) and all(
+                isinstance(c, (int, float)) and not isinstance(c, bool) for c in context_key
+            ):
+                targets.append(self._locus_beliefs.get(_norm_locus(context_key)))
+            if isinstance(context_key, tuple) and len(context_key) >= 2:
+                if isinstance(context_key[0], (tuple, list)):
+                    targets.append(
+                        self._pos_action_beliefs.get((_norm_locus(context_key[0]), context_key[1]))
+                    )
+                else:
+                    targets.append(
+                        self._pos_action_beliefs.get(
+                            (_norm_locus(context_key[:-1]), context_key[-1])
+                        )
+                    )
+                mod = str(context_key[0])
+                inner = (
+                    _norm_locus(context_key[1])
+                    if isinstance(context_key[1], (tuple, list))
+                    else context_key[1]
+                )
+                targets.append(self._modality_beliefs.get((mod, inner)))
         else:
-            belief = self._feature_beliefs.get(context_key)
-        if belief is not None:
-            belief.decay_or_clear_outcome(outcome)
+            targets.append(self._feature_beliefs.get(context_key))
+        for belief in targets:
+            if belief is not None:
+                belief.decay_or_clear_outcome(outcome)
+                changed = True
+        if changed:
             self._invalidate_caches()
 
     def retract_outcome_all(self, outcome: TransitionOutcome, *, scope: str = "feature") -> None:
         """Retract an outcome across all recorded beliefs within ``scope``."""
+        stores: list[dict[Any, TransitionBelief]]
         if scope in ("all", "both"):
-            stores = [self._feature_beliefs, self._locus_beliefs]
+            stores = [
+                self._feature_beliefs,
+                self._locus_beliefs,
+                self._pos_action_beliefs,
+                self._modality_beliefs,
+            ]
+        elif scope == "locus":
+            stores = [self._locus_beliefs]
+        elif scope == "pos_action":
+            stores = [self._pos_action_beliefs]
+        elif scope == "modality_feature":
+            stores = [self._modality_beliefs]
         else:
-            stores = [self._locus_beliefs if scope == "locus" else self._feature_beliefs]
+            stores = [self._feature_beliefs]
         for store in stores:
             for belief in store.values():
                 belief.decay_or_clear_outcome(outcome)
@@ -735,9 +872,15 @@ class TransitionKnowledgeBase:
         )
 
         if active_state_tokens:
-            unlock_tokens = {f"unlocks:{feature_id}"}
+            unlock_tokens = {
+                f"unlocks:{feature_id}",
+                f"unlocks_feature:{feature_id}",
+                f"removes_feature:{feature_id}",
+            }
             if norm_locus is not None:
                 unlock_tokens.add(f"unlocks:{norm_locus}")
+                unlock_tokens.add(f"unlocks_feature:{norm_locus}")
+                unlock_tokens.add(f"removes_feature:{norm_locus}")
             if not unlock_tokens.isdisjoint(active_state_tokens):
                 p_trav = max(p_trav, 0.9)
 
@@ -799,10 +942,12 @@ class TransitionKnowledgeBase:
                 confidence=0.0,
             )
         post = act_belief.dirichlet_posterior()
-        act_trav = (post.p_goal > 0.0 or act_belief.traversability_posterior() >= 0.5) and (
-            act_belief._outcome_prob_key(_OUT_TERMINAL_FAIL) < 0.5
+        act_win = act_belief._outcome_prob_key(_OUT_TERMINAL_WIN)
+        act_fatal = act_belief._outcome_prob_key(_OUT_TERMINAL_FAIL)
+        act_trav = (act_win > 0.0 or act_belief.traversability_posterior() >= 0.5) and (
+            act_fatal < 0.5
         )
-        act_risk = float(risk_weight) * act_belief._outcome_prob_key(_OUT_TERMINAL_FAIL)
+        act_risk = float(risk_weight) * act_fatal
         act_cost = (
             (1.0 + max(0.0, 1.0 - act_belief.traversability_posterior())) if act_trav else math.inf
         )
@@ -904,7 +1049,9 @@ class TransitionKnowledgeBase:
             if (
                 b.counts.get(_OUT_BLOCKED, 0.0) > 0.0 or b.counts.get(_OUT_TERMINAL_FAIL, 0.0) > 0.0
             )
-            and not b.traversability_posterior() >= 0.5
+            and (
+                b.traversability_posterior() < 0.5 or b._outcome_prob_key(_OUT_TERMINAL_FAIL) >= 0.5
+            )
         )
 
     def traversable_loci(self) -> frozenset[tuple[int, ...]]:
@@ -917,6 +1064,7 @@ class TransitionKnowledgeBase:
                 or b.counts.get(_OUT_TERMINAL_WIN, 0.0) > 0.0
             )
             and b.traversability_posterior() >= 0.5
+            and b._outcome_prob_key(_OUT_TERMINAL_FAIL) < 0.5
         )
 
     def begin_context_epoch(self, epoch: int | None = None) -> None:

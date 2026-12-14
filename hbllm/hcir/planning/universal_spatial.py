@@ -451,10 +451,10 @@ class UniversalSpatialPlanMixin:
         non_motion_avail = {aid for aid, _ in non_motion}
         for pre_f in self._causal_affordance.get_precondition_target_features(non_motion_avail):
             if pre_f not in hard_fatal:
-                causal_boosts[pre_f] = max(causal_boosts.get(pre_f, 0), 3)
+                causal_boosts[pre_f] = min(causal_boosts.get(pre_f, 10), 3)
         for dep_f in self._causal_affordance.get_dependency_target_features(observation.facts):
             if dep_f not in hard_fatal:
-                causal_boosts[dep_f] = max(causal_boosts.get(dep_f, 0), 4)
+                causal_boosts[dep_f] = min(causal_boosts.get(dep_f, 10), 4)
         cut_set_cells: set[tuple[int, int]] | None = None
         if sep_count > 0 and H * W <= 4096:
             unreachable_goals: list[tuple[int, int]] = []
