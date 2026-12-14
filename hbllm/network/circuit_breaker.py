@@ -15,9 +15,12 @@ Transitions:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import random
+import tempfile
 import time
 from collections.abc import Callable, Coroutine
 from enum import StrEnum
@@ -73,7 +76,9 @@ class CircuitBreaker:
         self._failure_count = 0
         self._success_count = 0
         self._last_failure_time = 0.0
+        self._last_failure_epoch = 0.0
         self._half_open_calls = 0
+        self._half_open_generation = 0
         self._current_recovery_timeout = self.base_recovery_timeout
 
         # Metrics
@@ -89,6 +94,7 @@ class CircuitBreaker:
             if elapsed >= self._current_recovery_timeout:
                 self._change_state(CircuitState.HALF_OPEN)
                 self._half_open_calls = 0
+                self._half_open_generation += 1
                 logger.info("Circuit for '%s': OPEN → HALF_OPEN (testing recovery)", self.node_id)
         return self._state
 
@@ -118,18 +124,21 @@ class CircuitBreaker:
 
     def record_success(self) -> None:
         """Record a successful request."""
+        cur_state = self.state
         self.total_successes += 1
-        if self._state == CircuitState.HALF_OPEN:
+        if cur_state == CircuitState.HALF_OPEN:
             self._success_count += 1
             if self._success_count >= self.half_open_max_calls:
                 self._change_state(CircuitState.PARTIAL_OPEN)
+                self._half_open_calls = 0
                 self._failure_count = 0
                 self._success_count = 0
                 logger.info("Circuit for '%s': HALF_OPEN → PARTIAL_OPEN (recovering)", self.node_id)
-        elif self._state == CircuitState.PARTIAL_OPEN:
+        elif cur_state == CircuitState.PARTIAL_OPEN:
             self._success_count += 1
             if self._success_count >= 5:  # fully recover after 5 successes
                 self._change_state(CircuitState.CLOSED)
+                self._half_open_calls = 0
                 self._failure_count = 0
                 self._success_count = 0
                 self._current_recovery_timeout = self.base_recovery_timeout
@@ -139,15 +148,24 @@ class CircuitBreaker:
 
     def record_failure(self) -> None:
         """Record a failed request."""
+        prev_state = self.state
         self.total_failures += 1
         self._failure_count += 1
-        self._last_failure_time = time.monotonic()
+        if prev_state == CircuitState.OPEN:
+            # Already open — do not endlessly extend backoff for late in-flight failures
+            return
 
-        if self._state in (CircuitState.HALF_OPEN, CircuitState.PARTIAL_OPEN):
+        self._last_failure_time = time.monotonic()
+        self._last_failure_epoch = time.time()
+
+        if prev_state in (CircuitState.HALF_OPEN, CircuitState.PARTIAL_OPEN):
+            self._half_open_calls = 0
+            self._half_open_generation += 1
             self._change_state(CircuitState.OPEN)
             self._apply_backoff()
-            logger.warning("Circuit for '%s': %s → OPEN (still failing)", self.node_id, self._state)
+            logger.warning("Circuit for '%s': %s → OPEN (still failing)", self.node_id, prev_state)
         elif self._failure_count >= self.failure_threshold:
+            self._half_open_calls = 0
             self._change_state(CircuitState.OPEN)
             self._apply_backoff()
             logger.warning(
@@ -157,12 +175,10 @@ class CircuitBreaker:
             )
 
     def _apply_backoff(self) -> None:
-        """Apply exponential backoff with jitter to recovery timeout."""
-        # Double the timeout, cap at max
+        """Apply exponential backoff with bounded jitter up to max_recovery_timeout."""
         new_timeout = min(self._current_recovery_timeout * 2.0, self.max_recovery_timeout)
-        # Add jitter (up to 20%)
         jitter = new_timeout * 0.2 * random.random()
-        self._current_recovery_timeout = new_timeout + jitter
+        self._current_recovery_timeout = min(self.max_recovery_timeout, new_timeout + jitter)
 
     async def call(
         self,
@@ -170,26 +186,38 @@ class CircuitBreaker:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        """
-        Execute a function through the circuit breaker.
-
-        Raises CircuitOpenError if the circuit is open.
-        """
+        """Execute a function through the circuit breaker without stranding HALF_OPEN slots."""
         if not self.can_execute():
             raise CircuitOpenError(self.node_id, self.time_until_retry)
 
+        reserved_probe = False
+        probe_gen = self._half_open_generation
         if self._state == CircuitState.HALF_OPEN:
-            if self.health_check is not None:
+            if self._half_open_calls >= self.half_open_max_calls:
+                raise CircuitOpenError(self.node_id, self.time_until_retry)
+            self._half_open_calls += 1
+            reserved_probe = True
+
+        try:
+            if reserved_probe and self.health_check is not None:
                 is_healthy = await self.health_check()
                 if not is_healthy:
                     self.record_failure()
                     raise CircuitOpenError(self.node_id, self.time_until_retry)
-            self._half_open_calls += 1
 
-        try:
             result = await func(*args, **kwargs)
             self.record_success()
             return result
+        except asyncio.CancelledError:
+            if (
+                reserved_probe
+                and self._state == CircuitState.HALF_OPEN
+                and self._half_open_generation == probe_gen
+            ):
+                self._half_open_calls = max(0, self._half_open_calls - 1)
+            raise
+        except CircuitOpenError:
+            raise
         except Exception:
             self.record_failure()
             raise
@@ -200,17 +228,20 @@ class CircuitBreaker:
         self._failure_count = 0
         self._success_count = 0
         self._half_open_calls = 0
+        self._half_open_generation += 1
         self._current_recovery_timeout = self.base_recovery_timeout
         logger.info("Circuit for '%s' manually reset to CLOSED", self.node_id)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize circuit breaker state for persistence."""
+        """Serialize circuit breaker state using wall-clock remaining recovery semantics."""
         return {
             "node_id": self.node_id,
             "state": self._state.value,
             "failure_count": self._failure_count,
             "success_count": self._success_count,
             "last_failure_time": self._last_failure_time,
+            "last_failure_epoch": self._last_failure_epoch,
+            "remaining_recovery_s": self.time_until_retry,
             "half_open_calls": self._half_open_calls,
             "current_recovery_timeout": self._current_recovery_timeout,
             "total_failures": self.total_failures,
@@ -220,17 +251,27 @@ class CircuitBreaker:
 
     def load_dict(self, data: dict[str, Any]) -> None:
         """Restore circuit breaker state from a persisted snapshot."""
+        if not isinstance(data, dict) or "state" not in data:
+            raise ValueError("Invalid circuit breaker snapshot payload")
         self._state = CircuitState(data["state"])
-        self._failure_count = data.get("failure_count", 0)
-        self._success_count = data.get("success_count", 0)
-        self._last_failure_time = data.get("last_failure_time", 0.0)
-        self._half_open_calls = data.get("half_open_calls", 0)
-        self._current_recovery_timeout = data.get(
-            "current_recovery_timeout", self.base_recovery_timeout
+        self._failure_count = int(data.get("failure_count", 0))
+        self._success_count = int(data.get("success_count", 0))
+        self._current_recovery_timeout = float(
+            data.get("current_recovery_timeout", self.base_recovery_timeout)
         )
-        self.total_failures = data.get("total_failures", 0)
-        self.total_successes = data.get("total_successes", 0)
-        self.last_state_change = data.get("last_state_change", time.time())
+        if "last_failure_epoch" in data and float(data["last_failure_epoch"]) > 0.0:
+            epoch_val = float(data["last_failure_epoch"])
+            self._last_failure_epoch = epoch_val
+            elapsed_wall = max(0.0, time.time() - epoch_val)
+            self._last_failure_time = time.monotonic() - elapsed_wall
+        else:
+            self._last_failure_epoch = 0.0
+            self._last_failure_time = float(data.get("last_failure_time", 0.0))
+        self._half_open_calls = int(data.get("half_open_calls", 0))
+        self._half_open_generation += 1
+        self.total_failures = int(data.get("total_failures", 0))
+        self.total_successes = int(data.get("total_successes", 0))
+        self.last_state_change = float(data.get("last_state_change", time.time()))
 
     def __repr__(self) -> str:
         return (
@@ -277,16 +318,22 @@ class CircuitBreakerRegistry:
             breaker.reset()
 
     def save_state(self, path: str | Path) -> None:
-        """Persist all circuit breaker states to a JSON file."""
+        """Atomically persist all circuit breaker states to a JSON file."""
         state = {node_id: breaker.to_dict() for node_id, breaker in self._breakers.items()}
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(state, f, indent=2)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".cb_state_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2)
+            Path(tmp_name).replace(path)
+        finally:
+            if Path(tmp_name).exists():
+                Path(tmp_name).unlink(missing_ok=True)
         logger.info("Saved %d circuit breaker states to %s", len(state), path)
 
     def load_state(self, path: str | Path) -> None:
-        """Restore circuit breaker states from a JSON file."""
+        """Restore circuit breaker states from a JSON file cleanly."""
         path = Path(path)
         if not path.exists():
             logger.debug("No circuit breaker state file at %s, starting fresh", path)
@@ -298,10 +345,18 @@ class CircuitBreakerRegistry:
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Failed to load circuit breaker state from %s: %s", path, e)
             return
+        if not isinstance(state, dict):
+            logger.warning("Ignoring malformed non-dict circuit breaker state in %s", path)
+            return
 
         restored = 0
         for node_id, data in state.items():
-            breaker = self.get(node_id)
-            breaker.load_dict(data)
-            restored += 1
+            if not isinstance(data, dict) or "state" not in data:
+                continue
+            try:
+                breaker = self.get(node_id)
+                breaker.load_dict(data)
+                restored += 1
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.warning("Skipping invalid circuit snapshot for '%s': %s", node_id, exc)
         logger.info("Restored %d circuit breaker states from %s", restored, path)

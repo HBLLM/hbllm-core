@@ -84,71 +84,67 @@ class AudioEventPerceptionAdapter:
         logger.info("Shutdown AudioEventPerceptionAdapter (%s)", self._provider_id)
 
     async def observe(self, input_data: Any) -> list[SoundEventEvidence | AcousticSceneEvidence]:
-        """Produce typed acoustic event observations from audio input.
-
-        Args:
-            input_data: Audio input data (bytes, array, path).
-
-        Returns:
-            List of SoundEventEvidence and AcousticSceneEvidence objects.
-        """
+        """Produce typed acoustic event/scene observations with truthful backend provenance."""
         observations: list[SoundEventEvidence | AcousticSceneEvidence] = []
         try:
-            # 1. Classify sound events
-            events = await self._provider.classify(input_data)
-            for ev in events:
-                obs = AcousticObservation(
-                    temporal=ev.temporal if ev.temporal else TemporalSpan(start_time=time.time()),
-                    provenance=Provenance(
-                        created_by=self._provider_id,
-                        engine="yamnet",
-                        source_type="observed",
-                    ),
-                )
-                evidence = SoundEventEvidence(
-                    observation=obs,
-                    event_type=ev.event_type,
-                    confidence=ev.confidence,
-                    is_critical=ev.is_critical,
-                    event_state=AudioEventState.INSTANTANEOUS,
-                    top_classes=ev.top_classes,
-                    provider_provenance=ProviderProvenance(
-                        provider="yamnet",
-                        model="yamnet-onnx",
-                        version="1.0",
-                    ),
-                )
-                observations.append(evidence)
+            events, scene, raw_conf = await self._provider.classify_and_analyze_once(input_data)
+            if not events and scene.scene_tags == ["unknown"]:
+                return []
 
-            # 2. Analyze acoustic scene
-            scene = await self._provider.analyze_scene(input_data)
-            if scene is not None:
-                scene_obs = AcousticObservation(
-                    temporal=scene.temporal
-                    if scene.temporal
-                    else TemporalSpan(start_time=time.time()),
-                    provenance=Provenance(
-                        created_by=self._provider_id,
-                        engine="yamnet-scene",
-                        source_type="observed",
-                    ),
+            backend_id = getattr(self._provider, "provider_id", "ambient:heuristic")
+            is_onnx = "onnx" in backend_id
+            model_label = "yamnet-onnx" if is_onnx else "ambient-heuristic"
+            prov_name = "yamnet" if is_onnx else "ambient_heuristic"
+
+            shared_temporal = (
+                events[0].temporal
+                if events and events[0].temporal
+                else (scene.temporal if scene.temporal else TemporalSpan(start_time=time.time()))
+            )
+            shared_obs = AcousticObservation(
+                temporal=shared_temporal,
+                provenance=Provenance(
+                    created_by=self._provider_id,
+                    engine=backend_id,
+                    source_type="observed",
+                ),
+            )
+            prov_meta = ProviderProvenance(
+                provider=prov_name,
+                model=model_label,
+                version="1.0",
+            )
+
+            for ev in events:
+                observations.append(
+                    SoundEventEvidence(
+                        observation=shared_obs,
+                        event_type=ev.event_type,
+                        confidence=ev.confidence,
+                        is_critical=ev.is_critical,
+                        event_state=AudioEventState.INSTANTANEOUS,
+                        top_classes=ev.top_classes,
+                        provider_provenance=prov_meta,
+                    )
                 )
-                scene_evidence = AcousticSceneEvidence(
-                    observation=scene_obs,
+
+            scene_conf = (
+                max(0.0, min(1.0, raw_conf if is_onnx else min(raw_conf, 0.6)))
+                if scene.scene_tags != ["unknown"]
+                else 0.0
+            )
+            observations.append(
+                AcousticSceneEvidence(
+                    observation=shared_obs,
                     indoor=scene.indoor,
                     speech_present=scene.speech_present,
                     noise_level=scene.noise_level,
                     estimated_activity=scene.estimated_activity,
                     scene_tags=scene.scene_tags,
-                    confidence=0.85,
-                    provider_provenance=ProviderProvenance(
-                        provider="yamnet",
-                        model="yamnet-scene",
-                        version="1.0",
-                    ),
+                    confidence=scene_conf,
+                    provider_provenance=prov_meta,
                 )
-                observations.append(scene_evidence)
-
+            )
             return observations
         except Exception as e:
             logger.error("AudioEventPerceptionAdapter observation failed: %s", e)

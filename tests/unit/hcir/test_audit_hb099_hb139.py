@@ -8,6 +8,7 @@ import json
 import math
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -648,3 +649,320 @@ def test_hb139_theory_protects_lethal_features_from_unverified_candidates_and_pe
     assert 8 in hydrated.goal_features
     assert 5 in hydrated.barrier_features
     assert len(hydrated.causal_predicates) == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Wave F: HB-119, HB-120, HB-121, HB-122, HB-123, HB-124, HB-125, HB-126, HB-127
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.asyncio
+async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation() -> None:
+    """HB-119 & HB-127: Contracts reject invalid budgets/metrics; SymbolicCognitionAdapter rejects contradictions, missing evidence, & 0 budget."""
+    from pydantic import ValidationError
+
+    from hbllm.runtime.adapters.cognition.symbolic_adapter import SymbolicCognitionAdapter
+    from hbllm.runtime.providers.cognition import CognitionRequest, ThoughtResult
+
+    # HB-127: Negative budgets, NaN/out-of-range confidence, negative tokens/latency rejected
+    with pytest.raises(ValidationError):
+        CognitionRequest(latency_budget_ms=-1)
+    with pytest.raises(ValidationError):
+        CognitionRequest(reasoning_budget_tokens=-5)
+    with pytest.raises(ValidationError):
+        ThoughtResult(confidence=float("nan"))
+    with pytest.raises(ValidationError):
+        ThoughtResult(tokens_used=-1)
+    with pytest.raises(ValidationError):
+        ThoughtResult(latency_ms=-0.5)
+
+    adapter = SymbolicCognitionAdapter()
+
+    # Zero latency budget prohibits work cleanly
+    res_zero = await adapter.reason(
+        CognitionRequest(
+            intent="plan",
+            cognitive_state_summary={"flag": True},
+            latency_budget_ms=0,
+        )
+    )
+    assert res_zero.confidence == 0.0
+    assert res_zero.tokens_used == 0
+
+    # Contradictory constraints fail closed
+    res_contra = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"mode": "safe"},
+            constraints=["mode == safe", "mode == unsafe"],
+        )
+    )
+    assert res_contra.confidence == 0.0
+
+    # Missing evidence fails closed
+    res_missing_ev = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"mode": "safe"},
+            evidence_refs=["nonexistent_ev"],
+        )
+    )
+    assert res_missing_ev.confidence == 0.0
+
+    # Consistent grounded state + satisfied constraints + present evidence produces verified result
+    res_ok = await adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"mode": "safe", "ev_1": {"ok": True}},
+            constraints=["mode == safe"],
+            evidence_refs=["ev_1"],
+        )
+    )
+    assert 0.5 <= res_ok.confidence <= 0.95
+    assert res_ok.evidence_produced == ["sym_ev_1"]
+
+
+@pytest.mark.asyncio
+async def test_hb120_hb121_hb122_perception_adapters_honest_ranking_provenance_and_egress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HB-120, HB-121, HB-122: Honest empty-candidate uncertainty, real audio provenance, & speech local-only policy."""
+    from hbllm.perception.providers.audio_evidence import AcousticSceneEvidence
+    from hbllm.perception.providers.moonshine_speech_provider import MoonshineSpeechProvider
+    from hbllm.perception.providers.types import VisualEmbedding
+    from hbllm.runtime.adapters.perception.audio_event_adapter import AudioEventPerceptionAdapter
+    from hbllm.runtime.adapters.perception.speech_adapter import SpeechPerceptionAdapter
+    from hbllm.runtime.adapters.perception.vision_adapter import VisionPerceptionAdapter
+
+    # HB-120: Vision adapter with zero retrieved candidates preserves max ambiguity and 0 label provenance
+    class _StubVisionProv:
+        async def initialize(self) -> None:
+            pass
+
+        async def shutdown(self) -> None:
+            pass
+
+        async def encode(self, _data: Any) -> VisualEmbedding:
+            return VisualEmbedding(
+                vector=[0.2, 0.3],
+                model_id="stub-siglip-actual",
+                space_id="stub",
+                embedding_type="semantic",
+                dimensions=2,
+            )
+
+    vis = VisionPerceptionAdapter(underlying_provider=_StubVisionProv())  # type: ignore[arg-type]
+    vis_out = await vis.observe(b"img")
+    assert len(vis_out) == 1
+    assert vis_out[0].candidate_concepts == []
+    assert vis_out[0].ranking.best_score == 0.0
+    assert vis_out[0].ranking.ambiguity == 1.0
+    assert vis_out[0].epistemic_profile.label_provenance == 0.0
+    assert vis_out[0].evidence.provenance.engine == "stub-siglip-actual"
+
+    # HB-121: Empty PCM must NOT fabricate indoor=True at 0.85 confidence as yamnet-onnx
+    audio_adapter = AudioEventPerceptionAdapter()
+    await audio_adapter.initialize()
+    empty_audio_ev = await audio_adapter.observe(b"")
+    assert empty_audio_ev == []
+
+    # Non-empty signal in heuristic mode carries ambient_heuristic provenance, never yamnet-onnx
+    import numpy as np
+
+    pcm_loud = (np.sin(np.linspace(0, 50, 3200)) * 16000).astype(np.int16).tobytes()
+    real_audio_ev = await audio_adapter.observe(pcm_loud)
+    assert len(real_audio_ev) >= 1
+    for item in real_audio_ev:
+        assert item.provider_provenance.provider == "ambient_heuristic"
+        assert item.provider_provenance.model != "yamnet-onnx"
+    scenes = [x for x in real_audio_ev if isinstance(x, AcousticSceneEvidence)]
+    if scenes:
+        assert scenes[0].confidence < 0.85
+
+    # HB-122: Local-only speech adapter declares requires_network=False & blocks cloud fallback even if env enabled
+    monkeypatch.setenv("HBLLM_ENABLE_CLOUD_ASR", "true")
+    monkeypatch.setenv("NVIDIA_API_KEY", "fake-key")
+    cloud_calls: list[int] = []
+
+    speech_prov = MoonshineSpeechProvider(allow_cloud_fallback=False)
+
+    async def _fail_if_called(*_a: Any, **_kw: Any) -> str:
+        cloud_calls.append(1)
+        return "cloud leak"
+
+    monkeypatch.setattr(speech_prov, "_transcribe_nvidia_pcm", _fail_if_called)
+    speech_adapter = SpeechPerceptionAdapter(
+        underlying_provider=speech_prov, allow_cloud_fallback=False
+    )
+    assert speech_adapter.capability.requires_network is False
+    speech_out = await speech_adapter.observe(pcm_loud)
+    assert cloud_calls == []
+    assert speech_out == []
+
+
+@pytest.mark.asyncio
+async def test_hb123_hb124_hb125_hb126_network_resilience_ownership_and_transport_isolation() -> (
+    None
+):
+    """HB-123..126: Router ownership, CircuitBreaker cancel safety, Fallback no-chain breaker, RIL/Redis hardening."""
+    import asyncio
+
+    from hbllm.network.circuit_breaker import CircuitBreaker, CircuitState
+    from hbllm.network.cognition_router import CognitionRouter, CognitionTask
+    from hbllm.network.fallback import FallbackManager
+    from hbllm.network.messages import Message, MessageType
+    from hbllm.network.registry import ServiceRegistry
+    from hbllm.network.routing.ril import RoutingIntelligenceLayer
+    from hbllm.network.transports.inprocess import InProcessTransport
+    from hbllm.network.transports.redis import RedisTransport
+
+    # HB-123: Unowned / duplicate releases cannot decrement active worker capacity
+    router = CognitionRouter()
+    router.register_worker("w1", ["reasoning"], capacity=1)
+    t1 = CognitionTask(task_id="t1", domain="reasoning")
+    assigned = router.route(t1)
+    assert assigned is not None and assigned.current_load == 1
+    assert router.release("w1", "unrelated_task_id") is False
+    assert router._workers["w1"].current_load == 1
+    assert router.route(CognitionTask(task_id="t2", domain="reasoning")) is None
+    assert router.release("w1", "t1", success=True) is True
+    assert router._workers["w1"].current_load == 0
+    assert router.release("w1", "t1") is False  # Idempotent: duplicate release ignored
+
+    # HB-124: Cancelled HALF_OPEN probe does not strand recovery slot
+    cb = CircuitBreaker("n1", failure_threshold=1, recovery_timeout=0.005, half_open_max_calls=1)
+    cb.record_failure()
+    assert cb.state == CircuitState.OPEN
+    await asyncio.sleep(0.02)
+    assert cb.state == CircuitState.HALF_OPEN
+
+    async def _cancellable_op() -> str:
+        await asyncio.sleep(10)
+        return "ok"
+
+    task = asyncio.create_task(cb.call(_cancellable_op))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cb.can_execute() is True
+    ok_val = await cb.call(asyncio.sleep, 0, result="recovered")
+    assert ok_val == "recovered"
+
+    # HB-125: No-chain fallback discovery skips OPEN circuits & returns None if all blocked
+    from hbllm.network.circuit_breaker import CircuitBreakerRegistry
+    from hbllm.network.node import HealthStatus, NodeHealth, NodeInfo, NodeType
+
+    reg = ServiceRegistry()
+    await reg.start()
+    await reg.register(
+        NodeInfo(node_id="solo_node", node_type=NodeType.DOMAIN_MODULE, capabilities=["translate"])
+    )
+    await reg.update_health(NodeHealth(node_id="solo_node", status=HealthStatus.HEALTHY))
+    cbs = CircuitBreakerRegistry(failure_threshold=1)
+    fm = FallbackManager(reg, cbs)
+    assert (await fm.resolve("translate")) is not None
+    cbs.get("solo_node").record_failure()
+    assert cbs.get("solo_node").state == CircuitState.OPEN
+    assert (await fm.resolve("translate")) is None
+    await reg.stop()
+
+    # HB-126: Composite subscribe/unsubscribe clears ALL transports, & Redis enforces HMAC + tenant + wildcards
+    ril = RoutingIntelligenceLayer()
+    t_ipc = InProcessTransport(transport_id="ipc1")
+
+    class _FakeRedisClient:
+        def __init__(self) -> None:
+            self.published: list[tuple[str, str]] = []
+
+        async def publish(self, topic: str, wire: str) -> None:
+            self.published.append((topic, wire))
+
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            pass
+
+    t_red = RedisTransport(transport_id="red1", auth_secret="super-secret")
+    t_red.client = _FakeRedisClient()
+    t_red._running = True
+    await t_ipc.start()
+    ril.register_transport(t_ipc, priority=0)
+    ril.register_transport(t_red, priority=10)
+
+    received: list[str] = []
+
+    async def _handler(msg: Message) -> None:
+        received.append(msg.id)
+
+    comp_sub = await ril.subscribe("alerts.*", _handler, tenant_id="tenant_a")
+    assert t_ipc.has_subscribers("alerts.fire") is True
+    assert t_ipc.has_subscribers("alerts_evil") is False
+    assert t_red.has_subscribers("alerts.fire") is True
+    assert t_red.has_subscribers("alerts_evil") is False
+
+    # Unsigned or cross-tenant delivery on RedisTransport is dropped
+    unsigned_msg = Message(
+        type=MessageType.EVENT,
+        source_node_id="attacker",
+        tenant_id="",
+        topic="alerts.fire",
+    ).model_dump_json()
+
+    class _FakePubSub:
+        def __init__(self, frames: list[dict[str, Any]]) -> None:
+            self._frames = frames
+
+        async def get_message(self, **_kw: Any) -> dict[str, Any] | None:
+            if self._frames:
+                return self._frames.pop(0)
+            t_red._running = False
+            return None
+
+    msg_other_tenant = Message(
+        type=MessageType.EVENT,
+        source_node_id="peer_b",
+        tenant_id="tenant_b",
+        topic="alerts.fire",
+        is_security_cleared=True,
+    )
+    msg_ok = Message(
+        type=MessageType.EVENT,
+        source_node_id="peer_a",
+        tenant_id="tenant_a",
+        topic="alerts.fire",
+        is_security_cleared=True,
+    )
+    seen_cleared_flags: list[bool] = []
+    received.clear()
+
+    async def _check_handler(msg: Message) -> None:
+        received.append(msg.id)
+        seen_cleared_flags.append(msg.is_security_cleared)
+
+    await ril.unsubscribe(comp_sub)
+    comp_sub = await ril.subscribe("alerts.*", _check_handler, tenant_id="tenant_a")
+
+    raw_b = msg_other_tenant.model_dump_json()
+    raw_ok = msg_ok.model_dump_json()
+    t_red.pubsub = _FakePubSub(
+        [
+            {"type": "message", "channel": "alerts.fire", "data": unsigned_msg},
+            {"type": "message", "channel": "alerts.fire", "data": f"{t_red._sign(raw_b)}|{raw_b}"},
+            {
+                "type": "message",
+                "channel": "alerts.fire",
+                "data": f"{t_red._sign(raw_ok)}|{raw_ok}",
+            },
+        ]
+    )
+    await t_red._dispatch_loop()
+    await asyncio.gather(*list(t_red._active_tasks), return_exceptions=True)
+    assert received == [msg_ok.id]
+    assert seen_cleared_flags == [False]  # Stripped forged remote security claim
+    await ril.unsubscribe(comp_sub)
+    assert t_ipc.has_subscribers("alerts.fire") is False
+    assert t_red.has_subscribers("alerts.fire") is False
+    await t_ipc.stop()

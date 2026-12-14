@@ -114,15 +114,17 @@ async def test_symbolic_cognition_adapter() -> None:
         cognitive_state_summary={
             "belief": "Screwdriver on workbench",
             "spatial_location": "workbench_cam (depth 0.8m)",
-            "query": "Where is the tool?",
+            "ev_001": {"verified": True},
         },
         evidence_refs=["ev_001"],
+        constraints=["belief == Screwdriver on workbench"],
     )
 
     thought = await adapter.reason(req)
-    assert thought.confidence == 0.98
+    assert 0.5 <= thought.confidence <= 0.95
     assert thought.tokens_used == 0
-    assert "Grounded belief validated" in thought.conclusion
+    assert thought.evidence_produced == ["sym_ev_001"]
+    assert "Grounded belief checked" in thought.conclusion
 
     await adapter.shutdown()
 
