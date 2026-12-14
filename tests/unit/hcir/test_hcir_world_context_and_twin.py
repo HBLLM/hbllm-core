@@ -85,7 +85,8 @@ def test_interpreter_and_belief_graph():
     assert any(p.variable == "temp_celsius_status" for p in causal_preds)
 
     world_theory = interpreter.to_world_theory(snapshot)
-    assert len(world_theory.goal_predicates) == 3
+    assert len(world_theory.causal_predicates) == 3
+    assert len(world_theory.goal_predicates) == 0
 
     # WorldBeliefGraph exports
     belief_preds = belief_graph.export_causal_predicates()

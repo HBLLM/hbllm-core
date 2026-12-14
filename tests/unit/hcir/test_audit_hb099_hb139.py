@@ -407,3 +407,244 @@ def test_hb131_transitive_reduction_preserves_cyclic_reachability_and_validates_
     orig_reach = {(u, v) for u, v in transitive_closure(g_cyc) if u != v}
     red_reach = {(u, v) for u, v in transitive_closure(g_red) if u != v}
     assert red_reach == orig_reach
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Wave E: HB-132, HB-133, HB-134, HB-135, HB-136, HB-137, HB-138, HB-139
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_hb132_world_state_snapshot_and_digital_twin_isolation() -> None:
+    """HB-132: WorldStateSnapshot deep-freezes telemetry/arrays; DigitalTwin rejects cognitive sources & aliasing."""
+    import numpy as np
+
+    from hbllm.hcir.world.digital_twin import DigitalTwinRegistry
+    from hbllm.hcir.world.world_state_snapshot import (
+        StateDifferenceComputer,
+        TemporalStateBuffer,
+        WorldStateSnapshot,
+    )
+
+    arr = np.array([[1, 2], [3, 4]], dtype=np.int32)
+    nested = {"inner": [1, 2]}
+    snap1 = WorldStateSnapshot(
+        world_id="w1",
+        variables={"nested": nested, "grid": arr},
+        entity_states={"pump": "active"},
+    )
+    nested["inner"].append(999)
+    arr[0, 0] = 999
+    snap2 = WorldStateSnapshot(
+        world_id="w1",
+        variables={"nested": {"inner": [1, 2]}, "grid": np.array([[1, 2], [3, 4]], dtype=np.int32)},
+        entity_states={"pump": "active"},
+    )
+    assert snap1.state_hash == snap2.state_hash
+    assert snap1.full_state_hash == snap2.full_state_hash
+    with pytest.raises(TypeError):
+        snap1.variables["nested"] = {}  # type: ignore[index]
+    with pytest.raises(ValueError):
+        snap1.variables["grid"][0, 0] = 5
+
+    # Absent vs explicit None key distinction
+    s_empty = WorldStateSnapshot(world_id="w1", variables={})
+    s_null = WorldStateSnapshot(world_id="w1", variables={"k": None})
+    diff = StateDifferenceComputer.compute_difference(s_empty, s_null)
+    assert diff.is_identical is False
+    assert diff.changed_variables["k"] == ("<absent>", None)
+
+    with pytest.raises(ValueError):
+        TemporalStateBuffer(capacity=0)
+
+    twin = DigitalTwinRegistry(world_id="w_twin")
+    with pytest.raises(ValueError, match="non-empirical cognitive source"):
+        twin.sync_sensor_telemetry("temp", 99.0, source="prediction")
+    with pytest.raises(ValueError, match="finite"):
+        twin.sync_sensor_telemetry("temp", float("nan"), source="sensor_1")
+
+    twin.sync_sensor_telemetry("nested", {"x": [1]}, source="sensor_board_1")
+    got = twin.get_variable("nested")
+    got["x"].append(999)
+    assert twin.get_variable("nested") == {"x": [1]}
+
+
+def test_hb133_hb134_axioms_evidence_polarity_and_governed_set_atomicity() -> None:
+    """HB-133 & HB-134: Negated text never escalates to TERMINAL_REWARD; GovernedSetView intercepts all ops atomically."""
+    from hbllm.hcir.world.causal.axioms import GovernedSetView, OntologyEvidenceRank, parse_evidence
+
+    for bad_ev in ("terminal_failure", "no reward", "unsuccessful", "not_lethal", "unverified", ""):
+        rank, _ = parse_evidence(bad_ev)
+        assert rank == OntologyEvidenceRank.UNVERIFIED
+
+    assert parse_evidence("heuristic")[0] == OntologyEvidenceRank.HEURISTIC
+    assert parse_evidence(True)[0] == OntologyEvidenceRank.UNVERIFIED
+    assert parse_evidence(999999)[0] == OntologyEvidenceRank.UNVERIFIED
+    assert parse_evidence({"rank": -5})[0] == OntologyEvidenceRank.UNVERIFIED
+    assert parse_evidence("terminal_success")[0] == OntologyEvidenceRank.TERMINAL_REWARD
+
+    seen_adds: list[int] = []
+    seen_discards: list[int] = []
+
+    def _on_add(item: int) -> None:
+        if item == 99:
+            raise PermissionError("blocked add")
+        seen_adds.append(item)
+
+    def _on_discard(item: int) -> None:
+        if item == 1:
+            raise PermissionError("blocked discard")
+        seen_discards.append(item)
+
+    gs = GovernedSetView([1, 2], on_add=_on_add, on_discard=_on_discard)
+    gs |= {3}
+    assert 3 in gs and seen_adds == [3]
+
+    # Rejected callback leaves set untouched (no mutate-before-callback)
+    with pytest.raises(PermissionError, match="blocked add"):
+        gs |= {99}
+    assert 99 not in gs
+
+    with pytest.raises(PermissionError, match="blocked discard"):
+        gs.discard(1)
+    assert 1 in gs
+
+    gs.remove(2)
+    assert seen_discards == [2]
+    # Popping element blocked by _on_discard leaves set untouched
+    with pytest.raises(PermissionError, match="blocked discard"):
+        gs.pop()
+    assert 1 in gs and 3 in gs
+    gs_free = GovernedSetView([10], on_discard=_on_discard)
+    assert gs_free.pop() == 10 and 10 in seen_discards
+
+
+def test_hb135_hb136_predicates_trivalent_not_and_lossless_roundtrip() -> None:
+    """HB-135 & HB-136: Missing values evaluate UNKNOWN (NOT(UNKNOWN) -> False); round-trip preserves confidence & status."""
+    from hbllm.hcir.world.causal.predicates import CausalPredicate, LogicOperator, TruthValue
+
+    pred_not = CausalPredicate(
+        logic_op=LogicOperator.NOT,
+        children=[CausalPredicate(variable="safe", operator="==", value=False)],
+    )
+    assert pred_not.evaluate_trivalent({}) is TruthValue.UNKNOWN
+    assert pred_not.evaluate({}) is False
+    assert pred_not.evaluate({"safe": False}) is False
+    assert pred_not.evaluate({"safe": True}) is True
+
+    # Empty NOT must raise ValueError rather than evaluating True
+    with pytest.raises(ValueError, match="exactly 1 child"):
+        CausalPredicate(logic_op=LogicOperator.NOT, children=[]).evaluate({})
+
+    # Type-safe equality & bool vs numeric guard
+    assert (
+        CausalPredicate(variable="mass", operator="<", value=5.0).evaluate({"mass": True}) is False
+    )
+    assert (
+        CausalPredicate(variable="count", operator="==", value=5).evaluate({"count": "5"}) is False
+    )
+    assert (
+        CausalPredicate(variable="count", operator="==", value=5).evaluate({"count": 5.0}) is True
+    )
+
+    # Roundtrip preserves falsification state, confidence, and evidence metadata
+    orig = CausalPredicate(
+        variable="switch",
+        operator="==",
+        value=True,
+        causal_status="FALSIFIED",
+        confidence=0.15,
+        metadata={"evidence": "trial_42"},
+    )
+    restored = CausalPredicate.from_dict(orig.to_dict())
+    assert restored.causal_status == "FALSIFIED"
+    assert restored.confidence == pytest.approx(0.15)
+    assert restored.metadata == {"evidence": "trial_42"}
+
+
+def test_hb137_predictive_reality_honest_confidence_and_real_disagreement() -> None:
+    """HB-137: Unseen actions receive low calibrated confidence; divergent ensemble predictors report real disagreement."""
+    from hbllm.hcir.world.predictive_reality import PredictiveRealityModel
+    from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
+
+    model = PredictiveRealityModel()
+    snap = WorldStateSnapshot(world_id="w_pred", variables={"temp": 25.0})
+
+    unseen = model.predict(snap, "never_seen_action", transition_kb=None)
+    assert 0.0 < unseen.confidence < 0.5
+    assert unseen.calibrated_confidence < 0.5
+    assert unseen.predicted_state["prediction_status"] == "unknown_unseen"
+
+    report = model.disagreement_analyzer.analyze_disagreement(
+        {
+            "predictor_a": ({"predicted_effects": ["cool"], "lethal_prob": 0.0}, 0.9),
+            "predictor_b": ({"predicted_effects": ["explode"], "lethal_prob": 0.95}, 0.1),
+        }
+    )
+    assert report.high_disagreement is True
+    assert report.max_divergence > 0.35
+    assert report.disagreement_index > 0.35
+    assert set(report.conflicting_predictors) == {"predictor_a", "predictor_b"}
+
+
+def test_hb138_world_state_interpreter_validates_nan_unknown_and_exports_confidence() -> None:
+    """HB-138: Non-finite/unknown telemetry never gets nominal 0.95 confidence; exports preserve confidence & go to causal_predicates."""
+    from hbllm.hcir.world.world_state_interpreter import WorldStateInterpreter
+    from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
+
+    snap = WorldStateSnapshot(
+        world_id="w_interp",
+        variables={
+            "sensor_nan": float("nan"),
+            "mystery_gauge": 42.0,
+            "bool_vib": True,
+        },
+    )
+    interp = WorldStateInterpreter()
+    hyps = {h.subject: h for h in interp.interpret_snapshot(snap)}
+
+    assert hyps["sensor_nan"].value == "non_finite_reading"
+    assert hyps["sensor_nan"].confidence == 0.0
+    assert hyps["mystery_gauge"].value == "unknown_variable"
+    assert hyps["mystery_gauge"].confidence < 0.5
+    assert hyps["bool_vib"].predicate == "state"
+
+    preds = interp.export_causal_predicates(snap)
+    nan_pred = next(p for p in preds if p.variable.startswith("sensor_nan_"))
+    assert nan_pred.confidence == 0.0
+    assert nan_pred.evaluate({"sensor_nan_sensor_fault": "non_finite_reading"}) is True
+
+    theory = interp.to_world_theory(snap)
+    assert len(theory.causal_predicates) == 3
+    assert len(theory.goal_predicates) == 0
+
+
+def test_hb139_theory_protects_lethal_features_from_unverified_candidates_and_persists_ontology() -> (
+    None
+):
+    """HB-139: Unverified candidate goals cannot clear lethal classification; full ontology persists & hydrates."""
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+    from hbllm.hcir.world.causal.predicates import CausalPredicate
+    from hbllm.hcir.world.causal.theory import HCIRSymbolicWorldTheory
+
+    theory = HCIRSymbolicWorldTheory(world_id="w_ont")
+    theory.lethal_features.add(3)
+
+    accepted = theory.induce_candidate_goal(3, evidence="hypothesis")
+    assert accepted is False
+    assert 3 in theory.lethal_features
+    assert 3 not in theory.goal_features
+
+    theory.induce_goal(8, evidence="terminal_success")
+    theory.barrier_features.add(5)
+    theory.record_causal_predicate(CausalPredicate(variable="door", operator="==", value="open"))
+
+    ws = HCIRWorkspaceState(tenant_id="t_ont")
+    committed = theory.sync_to_workspace(ws)
+    assert committed > 0
+
+    hydrated = HCIRSymbolicWorldTheory(world_id="w_ont")
+    hydrated.hydrate_from_workspace(ws)
+    assert 3 in hydrated.lethal_features
+    assert 8 in hydrated.goal_features
+    assert 5 in hydrated.barrier_features
+    assert len(hydrated.causal_predicates) == 1
