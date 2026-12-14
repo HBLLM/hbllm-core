@@ -10,11 +10,17 @@ import pytest
 from hbllm.hcir.adapters.hcir_bus_bridge import HCIRBusBridge
 from hbllm.hcir.cognitive_event_log import CognitiveEventLog
 from hbllm.hcir.cognitive_journal import CognitiveJournal
-from hbllm.hcir.graph import GoalNode, HCIRNodeType, ObservationNode
+from hbllm.hcir.graph import GoalNode, HCIREdge, HCIRNodeType, ObservationNode
+from hbllm.hcir.nodes import HCIREdgeType
 from hbllm.hcir.query import GraphQuery
 from hbllm.hcir.semantic_normalizer import SemanticNormalizer
 from hbllm.hcir.stores import InMemoryEventStore
-from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.transactions import (
+    HCIRTransaction,
+    TransactionOp,
+    TransactionOperation,
+    TransactionStatus,
+)
 from hbllm.hcir.workspace_tiers import (
     TaskFrame,
     TieredWorkspace,
@@ -426,3 +432,157 @@ class TestHCIRBusBridge:
         assert len(events) == 1
         assert events[0].tenant_id == "tenant_42"
         assert events[0].author == "memory_node"
+
+
+class TestTieredTransferSafetyLA01LA02:
+    """LA-01 / LA-02 regression tests for same-tier moves and before-image compensation."""
+
+    def test_la01_same_tier_and_invalid_direction_rejected_without_mutation(self) -> None:
+        tiered = TieredWorkspace()
+        _seed_node(tiered.brain, GoalNode(id="g_same", description="Same tier goal"))
+        _seed_node(tiered.brain, GoalNode(id="g_neighbor", description="Neighbor"))
+        tiered.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge=HCIREdge(
+                        id="e_same",
+                        sources=["g_same"],
+                        targets=["g_neighbor"],
+                        edge_type=HCIREdgeType.SUPPORTS,
+                    ),
+                )
+            ],
+            author="test",
+        )
+        _seed_node(tiered.persistent, GoalNode(id="g_persist", description="Persistent goal"))
+        _seed_node(tiered.meta, GoalNode(id="g_meta", description="Meta goal"))
+
+        pre_brain_ver = tiered.brain.current_version
+        pre_brain_ev = tiered.brain.event_store.event_count
+        pre_persist_ver = tiered.persistent.current_version
+        pre_meta_ver = tiered.meta.current_version
+
+        # Same-tier demotions (including LA-01 primary reproduction BRAIN -> BRAIN) must reject
+        assert tiered.demote("g_same", WorkspaceTier.BRAIN, WorkspaceTier.BRAIN) is False
+        assert (
+            tiered.demote("g_persist", WorkspaceTier.PERSISTENT, WorkspaceTier.PERSISTENT) is False
+        )
+        assert tiered.demote("g_meta", WorkspaceTier.META, WorkspaceTier.META) is False
+
+        # Upward demotions must reject
+        assert tiered.demote("g_same", WorkspaceTier.BRAIN, WorkspaceTier.PERSISTENT) is False
+        assert tiered.demote("g_same", WorkspaceTier.BRAIN, WorkspaceTier.META) is False
+        assert tiered.demote("g_persist", WorkspaceTier.PERSISTENT, WorkspaceTier.META) is False
+
+        # Same-tier / downward promotions must reject
+        assert tiered.promote("g_same", WorkspaceTier.BRAIN, WorkspaceTier.BRAIN) is False
+        assert tiered.promote("g_persist", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) is False
+        assert tiered.promote_batch(["g_same"], WorkspaceTier.BRAIN, WorkspaceTier.BRAIN) == 0
+        assert (
+            tiered.promote_batch(["g_persist"], WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) == 0
+        )
+
+        # Complete pre/post state equivalence
+        brain_node = tiered.brain.get_node("g_same")
+        assert brain_node is not None
+        assert getattr(brain_node, "description", None) == "Same tier goal"
+        assert tiered.brain.get_edge("e_same") is not None
+        assert tiered.brain.current_version == pre_brain_ver
+        assert tiered.brain.event_store.event_count == pre_brain_ev
+        assert tiered.persistent.get_node("g_persist") is not None
+        assert tiered.persistent.current_version == pre_persist_ver
+        assert tiered.meta.get_node("g_meta") is not None
+        assert tiered.meta.current_version == pre_meta_ver
+
+    def test_la02_failed_demotion_preserves_preexisting_destination_and_edges(self) -> None:
+        tiered = TieredWorkspace()
+        _seed_node(tiered.persistent, GoalNode(id="g1", description="Persistent newer"))
+        _seed_node(tiered.brain, GoalNode(id="g1", description="Brain original"))
+        _seed_node(tiered.brain, GoalNode(id="g_other", description="Other"))
+        tiered.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge=HCIREdge(
+                        id="e_out",
+                        sources=["g1"],
+                        targets=["g_other"],
+                        edge_type=HCIREdgeType.SUPPORTS,
+                    ),
+                ),
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge=HCIREdge(
+                        id="e_in",
+                        sources=["g_other"],
+                        targets=["g1"],
+                        edge_type=HCIREdgeType.SUPPORTS,
+                    ),
+                ),
+            ],
+            author="test",
+        )
+
+        orig_commit = tiered.persistent.commit_operations
+
+        def reject_remove(ops: list[TransactionOperation], **kwargs: Any) -> HCIRTransaction:
+            if any(op.op == TransactionOp.REMOVE_NODE for op in ops):
+                return HCIRTransaction(
+                    operations=ops,
+                    author=kwargs.get("author", "test"),
+                    status=TransactionStatus.REJECTED,
+                )
+            return orig_commit(ops, **kwargs)
+
+        tiered.persistent.commit_operations = reject_remove  # type: ignore[method-assign]
+        assert tiered.demote("g1", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) is False
+
+        restored = tiered.brain.get_node("g1")
+        assert restored is not None
+        assert getattr(restored, "description", None) == "Brain original"
+        assert tiered.brain.get_edge("e_out") is not None
+        assert tiered.brain.get_edge("e_in") is not None
+        assert tiered.persistent.get_node("g1") is not None
+        assert not tiered.unresolved_transfers
+
+    def test_la02_source_exception_restores_destination_before_image_and_reraises(self) -> None:
+        tiered = TieredWorkspace()
+        _seed_node(tiered.persistent, GoalNode(id="g_exc", description="From persistent"))
+        _seed_node(tiered.brain, GoalNode(id="g_exc", description="Prior brain"))
+
+        def boom(*args: Any, **kwargs: Any) -> HCIRTransaction:
+            raise OSError("persistent store IO failure")
+
+        tiered.persistent.commit_operations = boom  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="persistent store IO failure"):
+            tiered.demote("g_exc", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+
+        brain_node = tiered.brain.get_node("g_exc")
+        assert brain_node is not None
+        assert getattr(brain_node, "description", None) == "Prior brain"
+        assert not tiered.unresolved_transfers
+
+    def test_la02_intervening_dest_write_or_comp_failure_records_unresolved(self) -> None:
+        tiered = TieredWorkspace()
+        _seed_node(tiered.persistent, GoalNode(id="g_race", description="From persistent"))
+
+        def concurrent_write_and_reject(
+            ops: list[TransactionOperation], **kwargs: Any
+        ) -> HCIRTransaction:
+            _seed_node(tiered.brain, GoalNode(id="g_race", description="Intervening winner"))
+            return HCIRTransaction(
+                operations=ops,
+                author=kwargs.get("author", "test"),
+                status=TransactionStatus.REJECTED,
+            )
+
+        tiered.persistent.commit_operations = concurrent_write_and_reject  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="modified concurrently"):
+            tiered.demote("g_race", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+
+        winner = tiered.brain.get_node("g_race")
+        assert winner is not None
+        assert getattr(winner, "description", None) == "Intervening winner"
+        assert len(tiered.unresolved_transfers) == 1
+        assert tiered.unresolved_transfers[0].reason == "intervening_write_on_destination"

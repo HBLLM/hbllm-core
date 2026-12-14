@@ -47,7 +47,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
-from hbllm.persistence.sqlite_profiles import open_connection
+from hbllm.persistence.sqlite_profiles import SQLiteProfile, open_connection
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,12 @@ _BACKUP_DIR_NAME = "backups"
 # Files to include in backup (glob patterns)
 _DB_PATTERNS = ["*.db"]
 _EXTRA_PATTERNS = ["*.json", "*.yaml", "*.yml"]
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_BACKUP_SNAPSHOT_PROFILE = SQLiteProfile(
+    journal_mode="DELETE",
+    synchronous="NORMAL",
+)
 
 
 class BackupManifest:
@@ -151,40 +157,30 @@ class BackupManager:
         if not archive_path.is_relative_to(self.backup_dir.resolve()):
             raise ValueError(f"Backup archive path escapes backup directory: {archive_path}")
 
-        # Collect files to backup
-        file_paths = []
-
-        for pattern in _DB_PATTERNS + _EXTRA_PATTERNS:
-            for path in self.data_dir.glob(pattern):
-                if path.is_file():
-                    file_paths.append(path)
-
-        # Also backup training subdirectory if it exists
-        training_dir = self.data_dir / "training"
-        if training_dir.is_dir():
-            for path in training_dir.rglob("*"):
-                if path.is_file():
-                    file_paths.append(path)
-
-        tenant_files = sorted(self.data_dir.glob("tenants/*/persistent.db"))
-        if not file_paths and not tenant_files:
+        file_paths = self._collect_backup_files()
+        if not file_paths:
             raise FileNotFoundError(f"No files found to back up in {self.data_dir}")
 
-        self._checkpoint_databases(file_paths)
-        # Stage online SQLite backups so WAL-backed tenant data and its
-        # manifest checksum both describe the same committed snapshot.
+        # Stage online SQLite snapshots (and immutable copies of non-SQLite files)
+        # BEFORE computing checksums or writing the tar archive so concurrent
+        # writers cannot invalidate manifests or produce torn database pages.
         with tempfile.TemporaryDirectory(dir=self.backup_dir) as tmp:
             staging = Path(tmp)
-            sources = {path.relative_to(self.data_dir): path for path in file_paths}
-            for path in tenant_files:
+            sources: dict[Path, Path] = {}
+            for path in file_paths:
                 relative = path.relative_to(self.data_dir)
                 snapshot = staging / relative
                 snapshot.parent.mkdir(parents=True, exist_ok=True)
-                with (
-                    closing(open_connection(str(path))) as source,
-                    closing(open_connection(str(snapshot))) as destination,
-                ):
-                    source.backup(destination)
+                if self._is_sqlite_file(path):
+                    with (
+                        closing(open_connection(str(path))) as source,
+                        closing(
+                            open_connection(str(snapshot), profile=_BACKUP_SNAPSHOT_PROFILE)
+                        ) as destination,
+                    ):
+                        source.backup(destination)
+                else:
+                    shutil.copy2(path, snapshot)
                 sources[relative] = snapshot
 
             files_info = [
@@ -231,7 +227,11 @@ class BackupManager:
         return archive_path
 
     def restore(
-        self, backup_path: str | Path, target_dir: str | Path | None = None
+        self,
+        backup_path: str | Path,
+        target_dir: str | Path | None = None,
+        *,
+        allow_legacy_no_manifest: bool = False,
     ) -> BackupManifest:
         """
         Restore from a backup archive after validating manifest and file integrity.
@@ -239,6 +239,7 @@ class BackupManager:
         Args:
             backup_path: Path to .tar.gz backup
             target_dir: Where to restore (defaults to original data_dir)
+            allow_legacy_no_manifest: Opt in to restoring legacy archives lacking manifest.json
 
         Returns:
             The backup manifest
@@ -253,10 +254,21 @@ class BackupManager:
             tmp_root = Path(tmpdir).resolve()
             self._safe_extract_tar(backup_path, tmp_root)
 
-            manifest, errors, verified_rel_paths = self._validate_extracted_backup(tmp_root)
-            if manifest is None or errors:
-                detail = "; ".join(errors) if errors else "Missing or invalid manifest.json"
-                raise ValueError(f"Backup integrity verification failed: {detail}")
+            manifest_path = tmp_root / "manifest.json"
+            if not manifest_path.exists() and not manifest_path.is_symlink():
+                if not allow_legacy_no_manifest:
+                    raise ValueError(
+                        "Backup integrity verification failed: No manifest found "
+                        "(pass allow_legacy_no_manifest=True to restore a legacy archive)"
+                    )
+                manifest, verified_rel_paths = self._build_legacy_manifest(
+                    backup_path, tmp_root, restore_dir
+                )
+            else:
+                manifest, errors, verified_rel_paths = self._validate_extracted_backup(tmp_root)
+                if manifest is None or errors:
+                    detail = "; ".join(errors) if errors else "Missing or invalid manifest.json"
+                    raise ValueError(f"Backup integrity verification failed: {detail}")
 
             restore_dir.mkdir(parents=True, exist_ok=True)
             # Validate all destination paths before mutating destination directory
@@ -272,6 +284,7 @@ class BackupManager:
                 rollback_root = Path(rollback_tmp)
                 saved_originals: list[tuple[Path, Path]] = []
                 created_targets: list[Path] = []
+                staged_dest: Path | None = None
                 try:
                     for src, dest in planned_copies:
                         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -288,19 +301,32 @@ class BackupManager:
                             for suffix in ("-wal", "-shm"):
                                 sidecar = Path(f"{dest}{suffix}")
                                 if sidecar.exists():
+                                    rel_sidecar = sidecar.relative_to(restore_dir)
+                                    saved_sidecar = rollback_root / rel_sidecar
+                                    saved_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                                    shutil.copy2(str(sidecar), str(saved_sidecar))
+                                    saved_originals.append((saved_sidecar, sidecar))
                                     sidecar.unlink()
 
                         staged_dest = dest.with_name(f".{dest.name}.restore_tmp_{os.getpid()}")
                         shutil.copy2(str(src), str(staged_dest))
                         staged_dest.replace(dest)
+                        staged_dest = None
                         restored += 1
                 except Exception:
+                    if staged_dest is not None and staged_dest.exists():
+                        staged_dest.unlink(missing_ok=True)
                     for created in created_targets:
                         if created.exists():
                             created.unlink(missing_ok=True)
                     for saved_copy, dest in saved_originals:
                         if saved_copy.exists():
-                            shutil.copy2(str(saved_copy), str(dest))
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            rollback_stage = dest.with_name(
+                                f".{dest.name}.rollback_tmp_{os.getpid()}"
+                            )
+                            shutil.copy2(str(saved_copy), str(rollback_stage))
+                            rollback_stage.replace(dest)
                     raise
 
         logger.info("Restored %d files from %s → %s", restored, backup_path.name, restore_dir)
@@ -530,6 +556,78 @@ class BackupManager:
 
     # ── Helpers ───────────────────────────────────────────────────────────
 
+    def _collect_backup_files(self) -> list[Path]:
+        """Collect all backup-eligible database, tenant, training, and config files."""
+        collected: dict[Path, Path] = {}
+
+        def _record(candidate: Path) -> None:
+            if not candidate.is_file() or candidate.is_symlink():
+                return
+            if candidate.name.endswith(_SQLITE_SIDECAR_SUFFIXES):
+                return
+            rel = candidate.relative_to(self.data_dir)
+            collected.setdefault(rel, candidate)
+
+        for pattern in _DB_PATTERNS + _EXTRA_PATTERNS:
+            for path in self.data_dir.glob(pattern):
+                _record(path)
+
+        training_dir = self.data_dir / "training"
+        if training_dir.is_dir():
+            for path in training_dir.rglob("*"):
+                _record(path)
+
+        tenants_dir = self.data_dir / "tenants"
+        if tenants_dir.is_dir():
+            for pattern in _DB_PATTERNS + _EXTRA_PATTERNS:
+                for path in tenants_dir.glob(f"**/{pattern}"):
+                    _record(path)
+
+        return [collected[rel] for rel in sorted(collected.keys(), key=lambda p: p.as_posix())]
+
+    @staticmethod
+    def _is_sqlite_file(path: Path) -> bool:
+        """Return True when *path* is a SQLite database file based on magic header."""
+        if path.suffix != ".db" or not path.is_file():
+            return False
+        with open(path, "rb") as fh:
+            header = fh.read(len(_SQLITE_HEADER))
+        return header == _SQLITE_HEADER
+
+    def _build_legacy_manifest(
+        self, backup_path: Path, tmp_root: Path, restore_dir: Path
+    ) -> tuple[BackupManifest, list[Path]]:
+        """Build a manifest for legacy archives explicitly restored without manifest.json."""
+        rel_paths = sorted(
+            (
+                item.relative_to(tmp_root)
+                for item in tmp_root.rglob("*")
+                if item.is_file() and not item.is_symlink()
+            ),
+            key=lambda p: p.as_posix(),
+        )
+        if not rel_paths:
+            raise ValueError(
+                "Backup integrity verification failed: Legacy archive contains no files"
+            )
+        files_info = [
+            {
+                "name": rel.as_posix(),
+                "size": (tmp_root / rel).stat().st_size,
+                "checksum": self._file_checksum(tmp_root / rel),
+            }
+            for rel in rel_paths
+        ]
+        manifest = BackupManifest(
+            backup_id=f"legacy_{backup_path.stem}",
+            created_at=datetime.now().isoformat(),
+            data_dir=str(restore_dir),
+            files=files_info,
+            total_size=sum(cast(int, item["size"]) for item in files_info),
+            checksum=self._aggregate_manifest_checksum(files_info),
+        )
+        return manifest, rel_paths
+
     def _file_checksum(self, path: Path) -> str:
         """Calculate SHA256 checksum of a file."""
         sha = hashlib.sha256()
@@ -577,19 +675,27 @@ class BackupManager:
 
     def _safe_extract_tar(self, archive_path: Path, dest_dir: Path) -> None:
         """Safely extract regular files from a gzipped tar archive into dest_dir."""
+        dest_resolved = dest_dir.resolve()
+        seen_file_paths: set[Path] = set()
         with tarfile.open(archive_path, "r:gz") as tar:
             members = tar.getmembers()
             safe_members: list[tarfile.TarInfo] = []
             for member in members:
                 if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                     raise ValueError(f"Disallowed tar member type for '{member.name}'")
-                clean_name = (
-                    member.name.lstrip("./") if member.name.startswith("./") else member.name
-                )
+                clean_name = member.name
+                while clean_name.startswith("./"):
+                    clean_name = clean_name[2:]
                 if not clean_name or clean_name == ".":
                     continue
-                self._validate_relative_member_path(clean_name, dest_dir)
-                if member.isdir() or member.isreg():
+                target_path = self._validate_relative_member_path(clean_name, dest_resolved)
+                if member.isreg():
+                    rel = target_path.relative_to(dest_resolved)
+                    if rel in seen_file_paths:
+                        raise ValueError(f"Duplicate tar member path for '{member.name}'")
+                    seen_file_paths.add(rel)
+                    safe_members.append(member)
+                elif member.isdir():
                     safe_members.append(member)
                 else:
                     raise ValueError(f"Unsupported tar member type for '{member.name}'")
@@ -611,6 +717,9 @@ class BackupManager:
                 manifest = BackupManifest.from_dict(json.load(f))
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return None, [f"Invalid manifest: {exc}"], []
+
+        if not isinstance(manifest.files, list):
+            return None, ["Invalid manifest: 'files' must be a list"], []
 
         errors: list[str] = []
         declared_rel_paths: list[Path] = []
@@ -644,9 +753,16 @@ class BackupManager:
                 errors.append(f"Missing: {raw_name}")
                 continue
             expected_size = file_info.get("size")
-            if expected_size is not None and file_path.stat().st_size != int(expected_size):
-                errors.append(f"Size mismatch: {raw_name}")
-            elif self._file_checksum(file_path) != file_info["checksum"]:
+            if expected_size is not None:
+                try:
+                    expected_int = int(expected_size)
+                except (TypeError, ValueError):
+                    errors.append(f"Invalid size for manifest entry: {raw_name}")
+                    continue
+                if file_path.stat().st_size != expected_int:
+                    errors.append(f"Size mismatch: {raw_name}")
+                    continue
+            if self._file_checksum(file_path) != file_info["checksum"]:
                 errors.append(f"Checksum mismatch: {raw_name}")
 
         if manifest.checksum:
@@ -691,7 +807,11 @@ class BackupManager:
         """Get backup system statistics."""
         backups = list(self.backup_dir.glob("backup_*.tar.gz"))
         total_size = sum(b.stat().st_size for b in backups)
-        db_files = list(self.data_dir.glob("*.db"))
+        db_files = [
+            p
+            for p in list(self.data_dir.glob("*.db")) + list(self.data_dir.glob("tenants/**/*.db"))
+            if p.is_file() and not p.is_symlink() and not p.name.endswith(_SQLITE_SIDECAR_SUFFIXES)
+        ]
         db_size = sum(f.stat().st_size for f in db_files)
         return {
             "data_dir": str(self.data_dir),

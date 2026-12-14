@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 
 from hbllm.hcir.graph import (
     GoalNode,
+    HCIREdge,
     HCIRNode,
     HCIRNodeType,
     NodeLifecycle,
@@ -41,7 +42,7 @@ from hbllm.hcir.graph import (
 )
 from hbllm.hcir.query import GraphQuery, QueryResult
 from hbllm.hcir.snapshot import Snapshot
-from hbllm.hcir.stores import IEventStore, InMemoryEventStore
+from hbllm.hcir.stores import EventType, IEventStore, InMemoryEventStore
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import BranchMode, SecurityLevel
 from hbllm.hcir.workspace import HCIRWorkspaceState
@@ -57,6 +58,28 @@ logger = logging.getLogger(__name__)
 from hbllm.hcir.tier_types import WorkspaceTier
 
 __all_tier__ = WorkspaceTier  # re-export (canonical home: hbllm.hcir.tier_types)
+
+_TIER_RANK: dict[WorkspaceTier, int] = {
+    WorkspaceTier.WORKING: 0,
+    WorkspaceTier.BRAIN: 1,
+    WorkspaceTier.PERSISTENT: 2,
+    WorkspaceTier.META: 3,
+}
+
+
+@dataclass(frozen=True)
+class UnresolvedTierTransfer:
+    """Record of a cross-tier move whose partial failure or conflict requires recovery."""
+
+    node_id: str
+    from_tier: WorkspaceTier
+    to_tier: WorkspaceTier
+    dest_tx_id: str
+    dest_before_version: int
+    dest_after_version: int
+    had_previous_dest: bool
+    reason: str
+    timestamp: float
 
 
 def _is_protected_system_prior(node: Any) -> bool:
@@ -485,11 +508,21 @@ class TieredWorkspace:
         self._default_working_frame: TaskFrame | None = None
         self._system_grant: Any | None = None
         self._authority_registry: Any | None = None
+        self._unresolved_transfers: list[UnresolvedTierTransfer] = []
 
     @property
     def system_grant(self) -> Any | None:
         """Kernel-issued system-scope commit grant (None until attach_authorities)."""
         return self._system_grant
+
+    @property
+    def unresolved_transfers(self) -> tuple[UnresolvedTierTransfer, ...]:
+        """Read-only log of unresolved cross-tier transfer conflicts/failures."""
+        return tuple(self._unresolved_transfers)
+
+    def clear_unresolved_transfers(self) -> None:
+        """Clear recorded unresolved tier transfer entries after reconciliation."""
+        self._unresolved_transfers.clear()
 
     def get_retention_policy(self, tier: WorkspaceTier) -> TierRetentionPolicy:
         """Return the active retention and capacity policy for ``tier``."""
@@ -650,14 +683,23 @@ class TieredWorkspace:
         Returns:
             True if the node was promoted successfully.
         """
-        source_node = self._find_node_in_tier(node_id, from_tier)
-        if source_node is None:
-            logger.warning("promote: node %s not found in %s", node_id, from_tier)
+        if from_tier == to_tier or _TIER_RANK[from_tier] >= _TIER_RANK[to_tier]:
+            logger.warning("promote: invalid tier direction %s -> %s", from_tier, to_tier)
             return False
 
         dest_ws = self.get_tier(to_tier)
         if dest_ws is None:
             logger.warning("promote: invalid destination tier %s", to_tier)
+            return False
+
+        source_ws = self.get_tier(from_tier)
+        if source_ws is not None and (source_ws is dest_ws or source_ws.graph is dest_ws.graph):
+            logger.warning("promote: source and destination share workspace/graph")
+            return False
+
+        source_node = self._find_node_in_tier(node_id, from_tier)
+        if source_node is None:
+            logger.warning("promote: node %s not found in %s", node_id, from_tier)
             return False
 
         # Copy the node to the destination tier
@@ -697,9 +739,16 @@ class TieredWorkspace:
         """Promote multiple nodes in chunked atomic transactions, skipping unchanged entries."""
         if not node_ids:
             return 0
+        if from_tier == to_tier or _TIER_RANK[from_tier] >= _TIER_RANK[to_tier]:
+            logger.warning("promote_batch: invalid tier direction %s -> %s", from_tier, to_tier)
+            return 0
         dest_ws = self.get_tier(to_tier)
         if dest_ws is None:
             logger.warning("promote_batch: invalid destination tier %s", to_tier)
+            return 0
+        source_ws = self.get_tier(from_tier)
+        if source_ws is not None and (source_ws is dest_ws or source_ws.graph is dest_ws.graph):
+            logger.warning("promote_batch: source and destination share workspace/graph")
             return 0
 
         seen: set[str] = set()
@@ -750,21 +799,47 @@ class TieredWorkspace:
         from_tier: WorkspaceTier,
         to_tier: WorkspaceTier,
     ) -> bool:
-        """Demote a node from one tier to a lower tier.
+        """Demote a node from one tier to a strictly lower tier.
 
-        The node is moved — removed from source, added to destination.
+        The node is moved — removed from source, added to destination — with
+        before-image preservation and version-fenced compensation on failure.
         """
+        if from_tier == to_tier or _TIER_RANK[from_tier] <= _TIER_RANK[to_tier]:
+            logger.warning("demote: invalid tier direction %s -> %s", from_tier, to_tier)
+            return False
+
         source_ws = self.get_tier(from_tier)
         if source_ws is None:
+            return False
+
+        dest_ws = self.get_tier(to_tier)
+        if dest_ws is None:
+            return False
+
+        if source_ws is dest_ws or source_ws.graph is dest_ws.graph:
+            logger.warning("demote: source and destination resolve to the same workspace")
             return False
 
         node = source_ws.get_node(node_id)
         if node is None:
             return False
 
-        dest_ws = self.get_tier(to_tier)
-        if dest_ws is None:
-            return False
+        # Capture full destination before-image before mutating destination.
+        dest_before_node = dest_ws.get_node(node_id)
+        dest_before_dump = (
+            dest_before_node.model_copy(deep=True).model_dump()
+            if dest_before_node is not None
+            else None
+        )
+        seen_edges: dict[str, HCIREdge] = {}
+        for edge in dest_ws.graph.edges_from(node_id):
+            seen_edges[edge.id] = edge
+        for edge in dest_ws.graph.edges_to(node_id):
+            seen_edges[edge.id] = edge
+        dest_before_edges = [
+            edge.model_copy(deep=True).model_dump() for edge in seen_edges.values()
+        ]
+        dest_before_version = dest_ws.current_version
 
         # Move: add to destination first, then remove from source (each atomic per tier)
         author = f"demotion:{from_tier}→{to_tier}"
@@ -782,24 +857,170 @@ class TieredWorkspace:
         )
         if not moved.is_committed:
             return False
-        removed = source_ws.commit_operations(
-            [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
-            author=author,
-            grant=self.system_grant,
-        )
-        if not removed.is_committed:
-            logger.warning(
-                "Demote source removal failed for node %s (%s -> %s); compensating destination",
-                node_id,
-                from_tier,
-                to_tier,
-            )
-            comp = dest_ws.commit_operations(
+        dest_after_version = dest_ws.current_version
+
+        source_exc: Exception | None = None
+        removed = None
+        try:
+            removed = source_ws.commit_operations(
                 [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
-                author=f"{author}:compensate",
+                author=author,
                 grant=self.system_grant,
             )
+        except Exception as exc:
+            source_exc = exc
+
+        if source_exc is None and removed is not None and removed.is_committed:
+            logger.info("Demoted node %s from %s to %s", node_id, from_tier, to_tier)
+            return True
+
+        logger.warning(
+            "Demote source removal failed for node %s (%s -> %s); compensating destination",
+            node_id,
+            from_tier,
+            to_tier,
+        )
+        with dest_ws.transaction_manager._lock:
+            if dest_ws.current_version != dest_after_version:
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason="intervening_write_on_destination",
+                    timestamp=time.time(),
+                )
+                self._unresolved_transfers.append(entry)
+                dest_ws.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_REJECTED,
+                    {
+                        "unresolved_tier_transfer": True,
+                        "node_id": node_id,
+                        "from_tier": str(from_tier),
+                        "to_tier": str(to_tier),
+                        "dest_tx_id": str(moved.tx_id),
+                        "expected_version": dest_after_version,
+                        "actual_version": dest_ws.current_version,
+                        "reason": entry.reason,
+                    },
+                    author=f"{author}:compensate",
+                )
+                logger.error(
+                    "TieredWorkspace.demote compensation aborted for node %s (%s -> %s): "
+                    "intervening destination write (expected v%d, found v%d)",
+                    node_id,
+                    from_tier,
+                    to_tier,
+                    dest_after_version,
+                    dest_ws.current_version,
+                )
+                msg = (
+                    f"TieredWorkspace.demote compensation conflict for node {node_id} "
+                    f"({from_tier} -> {to_tier}): destination modified concurrently"
+                )
+                if source_exc is not None:
+                    raise RuntimeError(msg) from source_exc
+                raise RuntimeError(msg)
+
+            if dest_before_dump is not None:
+                comp_ops: list[TransactionOperation] = [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=node_id,
+                        node_data=dest_before_dump,
+                    )
+                ]
+                for edge_dump in dest_before_edges:
+                    edge_id = str(edge_dump.get("id", ""))
+                    if edge_id and dest_ws.get_edge(edge_id) is None:
+                        comp_ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge_id=edge_id,
+                                edge_data=edge_dump,
+                            )
+                        )
+            else:
+                comp_ops = [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)]
+
+            comp_meta = {
+                "tier_transfer": "demote_compensate",
+                "from": str(from_tier),
+                "to": str(to_tier),
+                "restored_previous_dest": dest_before_dump is not None,
+            }
+            try:
+                comp = dest_ws.commit_operations(
+                    comp_ops,
+                    author=f"{author}:compensate",
+                    grant=self.system_grant,
+                    metadata=comp_meta,
+                )
+            except Exception as comp_exc:
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=f"compensation_exception:{type(comp_exc).__name__}",
+                    timestamp=time.time(),
+                )
+                self._unresolved_transfers.append(entry)
+                dest_ws.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_REJECTED,
+                    {
+                        "unresolved_tier_transfer": True,
+                        "node_id": node_id,
+                        "from_tier": str(from_tier),
+                        "to_tier": str(to_tier),
+                        "dest_tx_id": str(moved.tx_id),
+                        "reason": entry.reason,
+                    },
+                    author=f"{author}:compensate",
+                )
+                logger.error(
+                    "TieredWorkspace.demote compensation raised for node %s (%s -> %s): %s",
+                    node_id,
+                    from_tier,
+                    to_tier,
+                    comp_exc,
+                )
+                raise RuntimeError(
+                    f"TieredWorkspace.demote compensation failed for node {node_id} "
+                    f"({from_tier} -> {to_tier}): {comp_exc}"
+                ) from comp_exc
+
             if not comp.is_committed:
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=f"compensation_status:{comp.status}",
+                    timestamp=time.time(),
+                )
+                self._unresolved_transfers.append(entry)
+                dest_ws.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_REJECTED,
+                    {
+                        "unresolved_tier_transfer": True,
+                        "node_id": node_id,
+                        "from_tier": str(from_tier),
+                        "to_tier": str(to_tier),
+                        "dest_tx_id": str(moved.tx_id),
+                        "reason": entry.reason,
+                    },
+                    author=f"{author}:compensate",
+                )
                 logger.error(
                     "TieredWorkspace.demote compensation failed for node %s (%s -> %s): %s",
                     node_id,
@@ -811,10 +1032,22 @@ class TieredWorkspace:
                     f"TieredWorkspace.demote compensation failed for node {node_id} "
                     f"({from_tier} -> {to_tier}): {comp.status}"
                 )
-            return False
 
-        logger.info("Demoted node %s from %s to %s", node_id, from_tier, to_tier)
-        return True
+            dest_ws.snapshot_manager.record_kernel_event(
+                EventType.TRANSACTION_COMPENSATED,
+                {
+                    "node_id": node_id,
+                    "from_tier": str(from_tier),
+                    "to_tier": str(to_tier),
+                    "dest_tx_id": str(moved.tx_id),
+                    "restored_previous_dest": dest_before_dump is not None,
+                },
+                author=f"{author}:compensate",
+            )
+
+        if source_exc is not None:
+            raise source_exc
+        return False
 
     # ── Cross-Tier Queries ───────────────────────────────────────────
 
