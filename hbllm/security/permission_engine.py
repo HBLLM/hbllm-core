@@ -49,6 +49,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import time
 import uuid
@@ -105,7 +106,15 @@ class PermissionGrant:
     def is_expired(self) -> bool:
         if self.expires_at == 0:
             return False
-        return time.time() > self.expires_at
+        return time.time() >= self.expires_at
+
+
+@dataclass(frozen=True)
+class _CachedGrant:
+    """In-memory cached grant carrying its expiry timestamp and status."""
+
+    status: GrantStatus
+    expires_at: float = 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -148,8 +157,9 @@ class PermissionEngine:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._default_policy = default_policy
 
-        # In-memory cache for fast lookups: (tenant_id, principal, scope) -> GrantStatus
-        self._cache: dict[tuple[str, str, str], GrantStatus] = {}
+        # In-memory cache for fast lookups: (tenant_id, principal, scope) -> _CachedGrant
+        self._cache: dict[tuple[str, str, str], _CachedGrant] = {}
+        self._cache_revision: int = -1
 
         # Audit ring buffer (last 200 checks)
         self._audit: list[PermissionAuditEntry] = []
@@ -185,6 +195,15 @@ class PermissionEngine:
                     context TEXT DEFAULT ''
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS permission_meta (
+                    key TEXT PRIMARY KEY,
+                    value INTEGER NOT NULL
+                )
+            """)
+            conn.execute(
+                "INSERT OR IGNORE INTO permission_meta (key, value) VALUES ('revision', 0)"
+            )
             conn.commit()
 
         # Warm cache
@@ -212,12 +231,16 @@ class PermissionEngine:
         Returns:
             True if the action is allowed.
         """
-        # Check cache first
+        self._sync_cache_if_stale()
         cache_key = (tenant_id, principal, scope)
         cached = self._cache.get(cache_key)
 
         if cached is not None:
-            allowed = cached == GrantStatus.GRANTED
+            if cached.expires_at > 0 and time.time() >= cached.expires_at:
+                self._cache.pop(cache_key, None)
+                allowed = False
+            else:
+                allowed = cached.status == GrantStatus.GRANTED
         else:
             # Check DB
             grant = await self._get_grant(principal, scope, tenant_id)
@@ -228,7 +251,7 @@ class PermissionEngine:
                 allowed = False
             else:
                 allowed = grant.status == GrantStatus.GRANTED
-                self._cache[cache_key] = grant.status
+                self._cache[cache_key] = _CachedGrant(grant.status, grant.expires_at)
 
         # Audit
         result = "allowed" if allowed else "denied"
@@ -246,14 +269,15 @@ class PermissionEngine:
         return allowed
 
     def is_allowed(self, principal: str, scope: str, *, tenant_id: str = "default") -> bool:
-        """Synchronous check (uses cache only).
-
-        For use in hot paths where async overhead is unacceptable.
-        """
+        """Synchronous check (uses cache synchronized against SQLite authority revision)."""
+        self._sync_cache_if_stale()
         cache_key = (tenant_id, principal, scope)
         cached = self._cache.get(cache_key)
         if cached is not None:
-            return cached == GrantStatus.GRANTED
+            if cached.expires_at > 0 and time.time() >= cached.expires_at:
+                self._cache.pop(cache_key, None)
+                return False
+            return cached.status == GrantStatus.GRANTED
         return self._default_policy == DefaultPolicy.ALLOW
 
     # ── Grant / Revoke ───────────────────────────────────────────────────
@@ -281,10 +305,18 @@ class PermissionEngine:
         Returns:
             Number of permissions granted.
         """
+        if (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, (int, float))
+            or not math.isfinite(float(ttl_seconds))
+            or float(ttl_seconds) < 0.0
+        ):
+            raise ValueError(f"Invalid ttl_seconds: {ttl_seconds!r}")
         now = time.time()
-        expires = now + ttl_seconds if ttl_seconds > 0 else 0
+        expires = now + float(ttl_seconds) if float(ttl_seconds) > 0.0 else 0.0
 
         count = 0
+        staged: list[tuple[tuple[str, str, str], _CachedGrant]] = []
         with sqlite3.connect(str(self._db_path)) as conn:
             for scope in scopes:
                 grant_id = str(uuid.uuid4())[:12]
@@ -297,9 +329,15 @@ class PermissionEngine:
                     """,
                     (grant_id, principal, scope, granted_by, reason, now, expires, tenant_id),
                 )
-                self._cache[(tenant_id, principal, scope)] = GrantStatus.GRANTED
+                staged.append(
+                    ((tenant_id, principal, scope), _CachedGrant(GrantStatus.GRANTED, expires))
+                )
                 count += 1
+            new_rev = self._bump_revision(conn)
             conn.commit()
+        for cache_key, entry in staged:
+            self._cache[cache_key] = entry
+        self._cache_revision = new_rev
 
         logger.info(
             "Granted %d permissions to '%s' [tenant=%s]: %s",
@@ -321,6 +359,7 @@ class PermissionEngine:
         """Explicitly deny permissions to a principal."""
         now = time.time()
         count = 0
+        staged: list[tuple[tuple[str, str, str], _CachedGrant]] = []
 
         with sqlite3.connect(str(self._db_path)) as conn:
             for scope in scopes:
@@ -334,9 +373,15 @@ class PermissionEngine:
                     """,
                     (grant_id, principal, scope, reason, now, tenant_id),
                 )
-                self._cache[(tenant_id, principal, scope)] = GrantStatus.DENIED
+                staged.append(
+                    ((tenant_id, principal, scope), _CachedGrant(GrantStatus.DENIED, 0.0))
+                )
                 count += 1
+            new_rev = self._bump_revision(conn)
             conn.commit()
+        for cache_key, entry in staged:
+            self._cache[cache_key] = entry
+        self._cache_revision = new_rev
 
         logger.info(
             "Denied %d permissions for '%s' [tenant=%s]: %s", count, principal, tenant_id, scopes
@@ -362,10 +407,12 @@ class PermissionEngine:
                 """,
                 (principal, scope, tenant_id),
             )
+            new_rev = self._bump_revision(conn)
             conn.commit()
             removed = cursor.rowcount > 0
 
         self._cache.pop((tenant_id, principal, scope), None)
+        self._cache_revision = new_rev
 
         if removed:
             logger.info(
@@ -380,6 +427,7 @@ class PermissionEngine:
                 "DELETE FROM permission_grants WHERE principal = ? AND tenant_id = ?",
                 (principal, tenant_id),
             )
+            new_rev = self._bump_revision(conn)
             conn.commit()
             count = cursor.rowcount
 
@@ -387,6 +435,7 @@ class PermissionEngine:
         self._cache = {
             k: v for k, v in self._cache.items() if not (k[0] == tenant_id and k[1] == principal)
         }
+        self._cache_revision = new_rev
 
         logger.info("Revoked all %d permissions from '%s' [tenant=%s]", count, principal, tenant_id)
         return count
@@ -480,17 +529,71 @@ class PermissionEngine:
             tenant_id=row["tenant_id"],
         )
 
-    async def _warm_cache(self) -> None:
-        """Load all grants into memory cache."""
+    def _read_db_revision(self, conn: sqlite3.Connection) -> int:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS permission_meta (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("INSERT OR IGNORE INTO permission_meta (key, value) VALUES ('revision', 0)")
+        row = conn.execute("SELECT value FROM permission_meta WHERE key = 'revision'").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _bump_revision(self, conn: sqlite3.Connection) -> int:
+        self._read_db_revision(conn)
+        conn.execute("UPDATE permission_meta SET value = value + 1 WHERE key = 'revision'")
+        row = conn.execute("SELECT value FROM permission_meta WHERE key = 'revision'").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _warm_cache_sync(self) -> None:
+        """Load non-expired grants and authority revision into memory cache."""
+        if not self._db_path.exists():
+            return
         with sqlite3.connect(str(self._db_path)) as conn:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_grants'"
+            ).fetchone()
+            if table_exists is None:
+                return
+            rev = self._read_db_revision(conn)
             rows = conn.execute(
-                "SELECT tenant_id, principal, scope, status FROM permission_grants"
+                "SELECT tenant_id, principal, scope, status, expires_at FROM permission_grants"
             ).fetchall()
 
-        for tenant_id, principal, scope, status in rows:
-            self._cache[(tenant_id, principal, scope)] = GrantStatus(status)
+        now = time.time()
+        rebuilt: dict[tuple[str, str, str], _CachedGrant] = {}
+        for tenant_id, principal, scope, status, raw_expires in rows:
+            expires_at = float(raw_expires or 0.0)
+            if expires_at > 0.0 and now >= expires_at:
+                continue
+            rebuilt[(tenant_id, principal, scope)] = _CachedGrant(GrantStatus(status), expires_at)
 
-        logger.debug("Warmed permission cache with %d entries", len(self._cache))
+        self._cache = rebuilt
+        self._cache_revision = rev
+        logger.debug("Warmed permission cache with %d entries (rev=%d)", len(self._cache), rev)
+
+    def _sync_cache_if_stale(self) -> None:
+        if not self._db_path.exists():
+            return
+        with sqlite3.connect(str(self._db_path)) as conn:
+            meta_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_meta'"
+            ).fetchone()
+            if meta_exists is None:
+                return
+            row = conn.execute(
+                "SELECT value FROM permission_meta WHERE key = 'revision'"
+            ).fetchone()
+            db_rev = int(row[0]) if row is not None else 0
+        if db_rev != self._cache_revision:
+            self._warm_cache_sync()
+
+    async def _warm_cache(self) -> None:
+        """Load all grants into memory cache."""
+        self._warm_cache_sync()
 
     def _record_audit(self, principal: str, scope: str, result: str, context: str) -> None:
         """Record an audit entry (in-memory ring buffer)."""

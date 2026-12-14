@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 try:
     from prometheus_client import (  # type: ignore
         REGISTRY,
+        CollectorRegistry,
         Counter,
         Gauge,
         Histogram,
@@ -45,10 +46,15 @@ class MetricsCollector:
     """
 
     _instance: MetricsCollector | None = None
-    _lock = threading.Lock()
+    _lock = threading.RLock()
 
-    def __init__(self) -> None:
+    def __init__(self, registry: Any | None = None) -> None:
         self._backend: str = "unknown"
+        self._registry: Any = (
+            registry if registry is not None else (REGISTRY if HAS_PROMETHEUS else None)
+        )
+        self._prom_collectors: list[Any] = []
+        self._closed: bool = False
         # In-memory storage
         self._mem_counters: dict[str, float] = defaultdict(float)
         self._mem_histograms: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=1000))
@@ -97,90 +103,155 @@ class MetricsCollector:
 
     @classmethod
     def reset(cls) -> None:
-        """Reset singleton (for testing)."""
-        cls._instance = None
+        """Reset singleton and release registered Prometheus collectors (for testing)."""
+        with cls._lock:
+            inst = cls._instance
+            cls._instance = None
+        if inst is not None:
+            inst.close()
+
+    def close(self) -> None:
+        """Unregister owned Prometheus collectors from their registry idempotently."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            registry = self._registry
+            collectors = list(self._prom_collectors)
+            self._prom_collectors.clear()
+        if HAS_PROMETHEUS and registry is not None:
+            for coll in collectors:
+                try:
+                    registry.unregister(coll)
+                except KeyError:
+                    pass
+
+    @staticmethod
+    def _unregister_metric_name(registry: Any, metric_name: str) -> None:
+        names_map = getattr(registry, "_names_to_collectors", None)
+        if not isinstance(names_map, dict):
+            return
+        candidates = [
+            names_map.get(metric_name),
+            names_map.get(f"{metric_name}_total"),
+            names_map.get(f"{metric_name}_info"),
+        ]
+        seen: set[int] = set()
+        for existing in candidates:
+            if existing is None or id(existing) in seen:
+                continue
+            seen.add(id(existing))
+            try:
+                registry.unregister(existing)
+            except KeyError:
+                pass
+
+    def _register_collector(self, factory: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            self._unregister_metric_name(self._registry, name)
+            coll = factory(name, *args, registry=self._registry, **kwargs)
+            self._prom_collectors.append(coll)
+            return coll
 
     # ─── Prometheus Backend ───────────────────────────────────────────────
 
     def _init_prometheus(self) -> None:
         self._backend = "prometheus"
+        if self._registry is None:
+            self._registry = CollectorRegistry()
 
-        self._requests_total = Counter(
+        self._requests_total = self._register_collector(
+            Counter,
             "hbllm_requests_total",
             "Total requests processed",
             ["topic", "tenant_id", "status"],
         )
-        self._messages_total = Counter(
+        self._messages_total = self._register_collector(
+            Counter,
             "hbllm_messages_total",
             "Total messages published on the bus",
             ["topic", "message_type"],
         )
-        self._errors_total = Counter(
+        self._errors_total = self._register_collector(
+            Counter,
             "hbllm_errors_total",
             "Total errors by node",
             ["node_id", "error_type"],
         )
-        self._request_duration = Histogram(
+        self._request_duration = self._register_collector(
+            Histogram,
             "hbllm_request_duration_seconds",
             "Request processing duration",
             ["stage"],
             buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
         )
-        self._node_latency = Histogram(
+        self._node_latency = self._register_collector(
+            Histogram,
             "hbllm_node_latency_seconds",
             "Per-node processing latency",
             ["node_id"],
             buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0),
         )
-        self._active_nodes = Gauge(
+        self._active_nodes = self._register_collector(
+            Gauge,
             "hbllm_active_nodes",
             "Number of active nodes",
         )
-        self._healthy_nodes = Gauge(
+        self._healthy_nodes = self._register_collector(
+            Gauge,
             "hbllm_healthy_nodes",
             "Number of healthy nodes",
         )
-        self._active_requests = Gauge(
+        self._active_requests = self._register_collector(
+            Gauge,
             "hbllm_active_requests",
             "Currently in-flight requests",
         )
-        self._snn_potentials = Gauge(
+        self._snn_potentials = self._register_collector(
+            Gauge,
             "hbllm_snn_potentials",
             "Active membrane potentials of SNN neurons",
             ["neuron_id"],
         )
-        self._snn_spikes_total = Counter(
+        self._snn_spikes_total = self._register_collector(
+            Counter,
             "hbllm_snn_spikes_total",
             "Total SNN spikes fired by neuron",
             ["neuron_id"],
         )
-        self._dev_learning_duration = Histogram(
+        self._dev_learning_duration = self._register_collector(
+            Histogram,
             "hbllm_developmental_learning_duration_seconds",
             "Developmental learning stage execution latency",
             ["stage"],
             buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0),
         )
-        self._dev_hypotheses_total = Counter(
+        self._dev_hypotheses_total = self._register_collector(
+            Counter,
             "hbllm_developmental_hypotheses_total",
             "Total developmental causal hypotheses generated, falsified, or confirmed",
             ["outcome"],
         )
-        self._dev_concepts_total = Counter(
+        self._dev_concepts_total = self._register_collector(
+            Counter,
             "hbllm_developmental_concepts_total",
             "Total developmental concepts acquired by domain",
             ["domain"],
         )
-        self._dev_interventions_total = Counter(
+        self._dev_interventions_total = self._register_collector(
+            Counter,
             "hbllm_developmental_interventions_total",
             "Total developmental interventions executed",
             ["action_type", "result"],
         )
-        self._dev_entropy = Gauge(
+        self._dev_entropy = self._register_collector(
+            Gauge,
             "hbllm_developmental_entropy",
             "Current entropy of developmental belief distributions",
             ["system"],
         )
-        self._info = Info(
+        self._info = self._register_collector(
+            Info,
             "hbllm_build",
             "Build information",
         )
@@ -389,7 +460,8 @@ class MetricsCollector:
     def get_metrics_text(self) -> str:
         """Generate Prometheus-format metrics text."""
         if HAS_PROMETHEUS:
-            return str(generate_latest(REGISTRY).decode())
+            target_reg = self._registry if self._registry is not None else REGISTRY
+            return str(generate_latest(target_reg).decode())
         else:
             lines: list[str] = []
             for key, val in sorted(self._mem_counters.items()):
