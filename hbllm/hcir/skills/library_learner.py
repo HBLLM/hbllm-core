@@ -210,6 +210,7 @@ class WakeTraceRecord:
     epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED
     non_executable: bool = False
     human_reward: float | None = None
+    receipt_key: str | None = None
 
 
 @dataclass
@@ -600,6 +601,7 @@ class LibraryLearner:
         epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED,
         non_executable: bool = False,
         human_reward: float | None = None,
+        receipt_key: str | None = None,
     ) -> None:
         """Buffer a wake-phase instruction stream for offline anti-unification."""
         if not success or len(stream.instructions) < 2:
@@ -614,6 +616,17 @@ class LibraryLearner:
                 epistemic_modality,
             )
             return
+        clean_receipt_key = receipt_key.strip() if isinstance(receipt_key, str) else None
+        if clean_receipt_key:
+            if clean_receipt_key in self._seen_receipt_ids or any(
+                wt.receipt_key == clean_receipt_key for wt in self.wake_traces
+            ):
+                return
+            if len(self._seen_receipt_order) >= self._max_seen_receipts:
+                evicted = self._seen_receipt_order.popleft()
+                self._seen_receipt_ids.discard(evicted)
+            self._seen_receipt_ids.add(clean_receipt_key)
+            self._seen_receipt_order.append(clean_receipt_key)
         caps = list(capabilities_used) or [
             str(ins.params["capability"])
             for ins in stream.instructions
@@ -632,6 +645,7 @@ class LibraryLearner:
                 epistemic_modality=epistemic_modality,
                 non_executable=non_executable,
                 human_reward=human_reward,
+                receipt_key=clean_receipt_key,
             )
         )
 

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import threading
+import time
 import uuid
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,7 @@ from typing import Any
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.receipt import ExecutionReceipt, ExecutionReceiptLookup
+from hbllm.hcir.skills.library_learner import LibraryLearner
 from hbllm.hcir.types import EpistemicModality, Provenance
 from hbllm.persistence.sqlite_profiles import open_connection
 
@@ -174,7 +179,7 @@ def _verify_option_execution_receipt(
     )
     if not (sem_match or full_match):
         return False
-    if option.action_sequence and "motor.interact" not in receipt.capabilities_used:
+    if not option.action_sequence or "motor.interact" not in receipt.capabilities_used:
         return False
     if expected_outcome is None:
         return False
@@ -185,18 +190,29 @@ def _verify_option_execution_receipt(
 
 
 class _SQLiteOptionReceiptDedup:
-    """Two-phase durable SQLite dedup store preventing option replay and crash-induced drops."""
+    """Two-phase leased SQLite dedup store preventing concurrent steals and crash drops."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, default_lease_ttl_s: float = 30.0) -> None:
+        if (
+            isinstance(default_lease_ttl_s, bool)
+            or not isinstance(default_lease_ttl_s, (int, float))
+            or not math.isfinite(float(default_lease_ttl_s))
+            or float(default_lease_ttl_s) <= 0.0
+        ):
+            raise ValueError(f"Invalid default_lease_ttl_s: {default_lease_ttl_s!r}")
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        self._default_lease_ttl_s = float(default_lease_ttl_s)
+        with closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS option_receipt_dedup (
                     receipt_key TEXT PRIMARY KEY,
                     status TEXT NOT NULL DEFAULT 'committed',
-                    owner_id TEXT NOT NULL DEFAULT ''
+                    owner_id TEXT NOT NULL DEFAULT '',
+                    reserved_at REAL NOT NULL DEFAULT 0.0,
+                    lease_expires_at REAL NOT NULL DEFAULT 0.0,
+                    fence_token INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -211,79 +227,196 @@ class _SQLiteOptionReceiptDedup:
                 conn.execute(
                     "ALTER TABLE option_receipt_dedup ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
                 )
+            if "reserved_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE option_receipt_dedup ADD COLUMN reserved_at REAL NOT NULL DEFAULT 0.0"
+                )
+            if "lease_expires_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE option_receipt_dedup ADD COLUMN lease_expires_at REAL NOT NULL DEFAULT 0.0"
+                )
+            if "fence_token" not in cols:
+                conn.execute(
+                    "ALTER TABLE option_receipt_dedup ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0"
+                )
 
     def _connect(self) -> Any:
         return open_connection(self._db_path, profile="event_log", isolation_level=None)
 
-    def reserve(self, receipt_key: str, owner_id: str) -> bool:
-        """Reserve an uncommitted receipt slot or reclaim a stale prior-owner reservation."""
-        with self._connect() as conn:
+    def _resolve_ttl(self, lease_ttl_s: float | None) -> float:
+        ttl = self._default_lease_ttl_s if lease_ttl_s is None else float(lease_ttl_s)
+        if isinstance(lease_ttl_s, bool) or not math.isfinite(ttl) or ttl <= 0.0:
+            raise ValueError(f"Invalid lease_ttl_s: {lease_ttl_s!r}")
+        return ttl
+
+    def reserve_fenced(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        *,
+        lease_ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> int | None:
+        """Acquire an exclusive leased reservation and return a monotonic fence token.
+
+        Active unexpired leases CANNOT be stolen by another owner. Only missing rows or
+        explicitly expired leases can be claimed/reclaimed.
+        """
+        ttl = self._resolve_ttl(lease_ttl_s)
+        ts = time.time() if now is None else float(now)
+        expires_at = ts + ttl
+        with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(
-                    "SELECT status, owner_id FROM option_receipt_dedup WHERE receipt_key = ?",
+                    "SELECT status, owner_id, lease_expires_at, fence_token "
+                    "FROM option_receipt_dedup WHERE receipt_key = ?",
                     (receipt_key,),
                 ).fetchone()
                 if row is None:
                     conn.execute(
-                        "INSERT INTO option_receipt_dedup (receipt_key, status, owner_id) "
-                        "VALUES (?, 'reserved', ?)",
+                        "INSERT INTO option_receipt_dedup "
+                        "(receipt_key, status, owner_id, reserved_at, lease_expires_at, fence_token) "
+                        "VALUES (?, 'reserved', ?, ?, ?, 1)",
+                        (receipt_key, owner_id, ts, expires_at),
+                    )
+                    conn.execute("COMMIT")
+                    return 1
+                status = str(row[0])
+                existing_expires = float(row[2] or 0.0)
+                if status == "committed":
+                    conn.execute("COMMIT")
+                    return None
+                if status == "reserved" and existing_expires > ts:
+                    conn.execute("COMMIT")
+                    return None
+                next_token = int(row[3] or 0) + 1
+                cur = conn.execute(
+                    "UPDATE option_receipt_dedup "
+                    "SET owner_id = ?, reserved_at = ?, lease_expires_at = ?, fence_token = ? "
+                    "WHERE receipt_key = ? AND status = 'reserved' AND lease_expires_at <= ?",
+                    (owner_id, ts, expires_at, next_token, receipt_key, ts),
+                )
+                conn.execute("COMMIT")
+                return next_token if cur.rowcount == 1 else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reserve(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        *,
+        lease_ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Reserve an uncommitted receipt slot or reclaim only an expired lease."""
+        return (
+            self.reserve_fenced(receipt_key, owner_id, lease_ttl_s=lease_ttl_s, now=now) is not None
+        )
+
+    def commit(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        *,
+        fence_token: int | None = None,
+    ) -> bool:
+        """Finalize a reserved receipt iff caller still owns the matching reservation/token."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if fence_token is not None:
+                    cur = conn.execute(
+                        "UPDATE option_receipt_dedup "
+                        "SET status = 'committed', lease_expires_at = 0.0 "
+                        "WHERE receipt_key = ? AND status = 'reserved' "
+                        "AND owner_id = ? AND fence_token = ?",
+                        (receipt_key, owner_id, int(fence_token)),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE option_receipt_dedup "
+                        "SET status = 'committed', lease_expires_at = 0.0 "
+                        "WHERE receipt_key = ? AND status = 'reserved' AND owner_id = ?",
                         (receipt_key, owner_id),
+                    )
+                conn.execute("COMMIT")
+                return bool(cur.rowcount == 1)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def release_reservation(
+        self,
+        receipt_key: str,
+        owner_id: str,
+        *,
+        fence_token: int | None = None,
+    ) -> bool:
+        """Release an uncommitted reservation iff caller still owns the matching token."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if fence_token is not None:
+                    cur = conn.execute(
+                        "DELETE FROM option_receipt_dedup "
+                        "WHERE receipt_key = ? AND status = 'reserved' "
+                        "AND owner_id = ? AND fence_token = ?",
+                        (receipt_key, owner_id, int(fence_token)),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM option_receipt_dedup "
+                        "WHERE receipt_key = ? AND status = 'reserved' AND owner_id = ?",
+                        (receipt_key, owner_id),
+                    )
+                conn.execute("COMMIT")
+                return bool(cur.rowcount == 1)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim(self, receipt_key: str, *, now: float | None = None) -> bool:
+        """Atomically claim a receipt as committed iff unclaimed or lease-expired."""
+        ts = time.time() if now is None else float(now)
+        owner = f"direct:{uuid.uuid4().hex}"
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status, lease_expires_at, fence_token "
+                    "FROM option_receipt_dedup WHERE receipt_key = ?",
+                    (receipt_key,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO option_receipt_dedup "
+                        "(receipt_key, status, owner_id, reserved_at, lease_expires_at, fence_token) "
+                        "VALUES (?, 'committed', ?, ?, 0.0, 1)",
+                        (receipt_key, owner, ts),
                     )
                     conn.execute("COMMIT")
                     return True
-                status, existing_owner = str(row[0]), str(row[1])
-                if status == "committed" or existing_owner == owner_id:
+                status = str(row[0])
+                existing_expires = float(row[1] or 0.0)
+                if status != "reserved" or existing_expires > ts:
                     conn.execute("COMMIT")
                     return False
-                conn.execute(
-                    "UPDATE option_receipt_dedup SET owner_id = ? "
-                    "WHERE receipt_key = ? AND status = 'reserved'",
-                    (owner_id, receipt_key),
+                next_token = int(row[2] or 0) + 1
+                cur = conn.execute(
+                    "UPDATE option_receipt_dedup "
+                    "SET status = 'committed', owner_id = ?, reserved_at = ?, "
+                    "lease_expires_at = 0.0, fence_token = ? "
+                    "WHERE receipt_key = ? AND status = 'reserved' AND lease_expires_at <= ?",
+                    (owner, ts, next_token, receipt_key, ts),
                 )
                 conn.execute("COMMIT")
-                return True
+                return bool(cur.rowcount == 1)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-
-    def commit(self, receipt_key: str, owner_id: str) -> None:
-        """Finalize a reserved receipt after durable learner assimilation succeeded."""
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE option_receipt_dedup SET status = 'committed' "
-                    "WHERE receipt_key = ? AND owner_id = ?",
-                    (receipt_key, owner_id),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-    def release_reservation(self, receipt_key: str, owner_id: str) -> None:
-        """Release an uncommitted reservation when learner consumption failed."""
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "DELETE FROM option_receipt_dedup "
-                    "WHERE receipt_key = ? AND status = 'reserved' AND owner_id = ?",
-                    (receipt_key, owner_id),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-    def claim(self, receipt_key: str) -> bool:
-        """Atomically reserve and commit for legacy single-step callers."""
-        owner = f"direct:{uuid.uuid4().hex}"
-        if not self.reserve(receipt_key, owner):
-            return False
-        self.commit(receipt_key, owner)
-        return True
 
 
 class SymbolicOptionDiscovery:
@@ -295,15 +428,20 @@ class SymbolicOptionDiscovery:
         receipt_lookup: ExecutionReceiptLookup | None = None,
         recorded_receipt_keys: set[str] | None = None,
         dedup_db_path: str | Path | None = None,
+        reservation_ttl_s: float = 30.0,
     ) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
         self._receipt_lookup: ExecutionReceiptLookup | None = receipt_lookup
         self._instance_id: str = uuid.uuid4().hex
+        self._lock = threading.Lock()
+        self._in_flight_receipt_keys: set[str] = set()
         self._recorded_receipt_keys: set[str] = (
             recorded_receipt_keys if recorded_receipt_keys is not None else set()
         )
         self._dedup_store: _SQLiteOptionReceiptDedup | None = (
-            _SQLiteOptionReceiptDedup(dedup_db_path) if dedup_db_path is not None else None
+            _SQLiteOptionReceiptDedup(dedup_db_path, default_lease_ttl_s=reservation_ttl_s)
+            if dedup_db_path is not None
+            else None
         )
 
     def register_sequence(
@@ -382,30 +520,64 @@ class SymbolicOptionDiscovery:
         assert isinstance(lookup, ExecutionReceiptLookup)
         issued_rec = lookup.get_issued_record(verified_receipt.execution_id)
         bound_tenant = issued_rec[1] if issued_rec is not None else tenant_id
+        if tenant_id is not None and bound_tenant is not None and tenant_id != bound_tenant:
+            return
         receipt_key = (
             f"{verified_receipt.execution_id}:{verified_receipt.compute_certificate_hash()}"
         )
-        if receipt_key in self._recorded_receipt_keys:
-            return
-        if self._dedup_store is not None:
-            if not self._dedup_store.reserve(receipt_key, self._instance_id):
+        with self._lock:
+            if (
+                receipt_key in self._recorded_receipt_keys
+                or receipt_key in self._in_flight_receipt_keys
+            ):
                 return
+            self._in_flight_receipt_keys.add(receipt_key)
+        owner_token = f"{self._instance_id}:{uuid.uuid4().hex}"
+        fence_token: int | None = None
         try:
-            learner.record_stream(
-                stream,
-                success=True,
-                tenant_id=bound_tenant,
-                domain="option_discovery",
-                capabilities_used=verified_receipt.capabilities_used,
-                epistemic_modality=EpistemicModality.OBSERVED,
-            )
-        except BaseException:
             if self._dedup_store is not None:
-                self._dedup_store.release_reservation(receipt_key, self._instance_id)
-            raise
-        if self._dedup_store is not None:
-            self._dedup_store.commit(receipt_key, self._instance_id)
-        self._recorded_receipt_keys.add(receipt_key)
+                fence_token = self._dedup_store.reserve_fenced(receipt_key, owner_token)
+                if fence_token is None:
+                    return
+            try:
+                if isinstance(learner, LibraryLearner):
+                    learner.record_stream(
+                        stream,
+                        success=True,
+                        tenant_id=bound_tenant,
+                        domain="option_discovery",
+                        capabilities_used=verified_receipt.capabilities_used,
+                        epistemic_modality=EpistemicModality.OBSERVED,
+                        receipt_key=receipt_key,
+                    )
+                else:
+                    learner.record_stream(
+                        stream,
+                        success=True,
+                        tenant_id=bound_tenant,
+                        domain="option_discovery",
+                        capabilities_used=verified_receipt.capabilities_used,
+                        epistemic_modality=EpistemicModality.OBSERVED,
+                    )
+            except BaseException:
+                if self._dedup_store is not None:
+                    self._dedup_store.release_reservation(
+                        receipt_key, owner_token, fence_token=fence_token
+                    )
+                raise
+            if self._dedup_store is not None:
+                committed = self._dedup_store.commit(
+                    receipt_key, owner_token, fence_token=fence_token
+                )
+                if not committed:
+                    raise RuntimeError(
+                        f"Lost exclusive receipt reservation before commit for {receipt_key}"
+                    )
+            with self._lock:
+                self._recorded_receipt_keys.add(receipt_key)
+        finally:
+            with self._lock:
+                self._in_flight_receipt_keys.discard(receipt_key)
 
 
 OptionDiscoveryEngine = SymbolicOptionDiscovery

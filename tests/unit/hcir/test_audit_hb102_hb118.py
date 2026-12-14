@@ -73,6 +73,72 @@ async def test_hb102_permission_engine_expiry_cross_process_revoke_and_failed_wr
     assert await eng1.check("plug_c", "fs_write", tenant_id="t1") is False
     assert eng1.is_allowed("plug_c", "fs_write", tenant_id="t1") is False
 
+    # HB-102 residual 1: Cross-process revoke + local unrelated write must NOT certify stale cache
+    eng_a = PermissionEngine(data_dir=str(tmp_path / "cross"), default_policy=DefaultPolicy.DENY)
+    eng_b = PermissionEngine(data_dir=str(tmp_path / "cross"), default_policy=DefaultPolicy.DENY)
+    await eng_a.init_db()
+    await eng_b.init_db()
+    await eng_a.grant("p_scope", ["exec"], tenant_id="t1", ttl_seconds=60.0)
+    assert eng_a.is_allowed("p_scope", "exec", tenant_id="t1") is True
+    assert await eng_b.revoke("p_scope", "exec", tenant_id="t1") is True
+    # Mutate unrelated grant Q in A without checking P first
+    await eng_a.grant("q_other", ["read"], tenant_id="t1", ttl_seconds=60.0)
+    assert await eng_a.check("p_scope", "exec", tenant_id="t1") is False
+    assert eng_a.is_allowed("p_scope", "exec", tenant_id="t1") is False
+
+    # Same check for external deny() followed by unrelated grant/revoke in A
+    await eng_a.grant("r_scope", ["write"], tenant_id="t1", ttl_seconds=60.0)
+    assert eng_a.is_allowed("r_scope", "write", tenant_id="t1") is True
+    await eng_b.deny("r_scope", ["write"], tenant_id="t1")
+    await eng_a.grant("q2_other", ["read"], tenant_id="t1", ttl_seconds=60.0)
+    assert await eng_a.check("r_scope", "write", tenant_id="t1") is False
+    assert eng_a.is_allowed("r_scope", "write", tenant_id="t1") is False
+
+    # HB-102 residual 2: Expired grant under DefaultPolicy.ALLOW stays denied across repeated calls & cold restart
+    allow_dir = tmp_path / "allow_policy"
+    eng_allow = PermissionEngine(data_dir=str(allow_dir), default_policy=DefaultPolicy.ALLOW)
+    await eng_allow.init_db()
+    await eng_allow.grant("temp_plug", ["net"], tenant_id="t1", ttl_seconds=0.04)
+    assert eng_allow.is_allowed("temp_plug", "net", tenant_id="t1") is True
+    await asyncio.sleep(0.07)
+    for _ in range(3):
+        assert eng_allow.is_allowed("temp_plug", "net", tenant_id="t1") is False
+        assert await eng_allow.check("temp_plug", "net", tenant_id="t1") is False
+
+    eng_allow_cold = PermissionEngine(data_dir=str(allow_dir), default_policy=DefaultPolicy.ALLOW)
+    await eng_allow_cold.init_db()
+    assert eng_allow_cold.is_allowed("temp_plug", "net", tenant_id="t1") is False
+    assert await eng_allow_cold.check("temp_plug", "net", tenant_id="t1") is False
+
+    # Legacy DB missing permission_meta still enforces explicit DENY under DefaultPolicy.ALLOW
+    legacy_dir = tmp_path / "legacy_no_meta"
+    legacy_dir.mkdir(parents=True)
+    lconn = sqlite3.connect(str(legacy_dir / "permissions.db"))
+    lconn.execute(
+        """
+        CREATE TABLE permission_grants (
+            id TEXT PRIMARY KEY,
+            principal TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'granted',
+            granted_by TEXT DEFAULT 'system',
+            reason TEXT DEFAULT '',
+            granted_at REAL NOT NULL,
+            expires_at REAL DEFAULT 0,
+            tenant_id TEXT DEFAULT 'default',
+            UNIQUE(principal, scope, tenant_id)
+        )
+        """
+    )
+    lconn.execute(
+        "INSERT INTO permission_grants VALUES ('id1', 'legacy_p', 'shell', 'denied', 'user', '', 1.0, 0.0, 'default')"
+    )
+    lconn.commit()
+    lconn.close()
+    eng_legacy = PermissionEngine(data_dir=str(legacy_dir), default_policy=DefaultPolicy.ALLOW)
+    assert eng_legacy.is_allowed("legacy_p", "shell") is False
+    assert await eng_legacy.check("legacy_p", "shell") is False
+
 
 def test_hb106_brain_state_legacy_migration_composite_pk_and_quarantine(tmp_path: Path) -> None:
     """HB-106: legacy kv_store rebuilds with composite PK, quarantines ambiguous rows, rejects bad tenants."""

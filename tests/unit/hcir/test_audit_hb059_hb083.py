@@ -3011,15 +3011,46 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
     )
     assert len(learner.wake_traces) == 1
 
-    # Simulated crash after reserve (without commit) is recovered by restarted discovery instance
+    # HB-071: Live unexpired reservation CANNOT be stolen; expired lease IS reclaimed & stale commit rejected
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
     dedup_crash_db = tmp_path / "opt_crash.db"
-    raw_store = _SQLiteOptionReceiptDedup(dedup_crash_db)
+    raw_store = _SQLiteOptionReceiptDedup(dedup_crash_db, default_lease_ttl_s=0.05)
     rkey = f"{rcpt.execution_id}:{rcpt.compute_certificate_hash()}"
-    assert raw_store.reserve(rkey, "crashed-worker") is True
+    tok_live = raw_store.reserve_fenced(rkey, "active-worker", lease_ttl_s=2.0)
+    assert tok_live is not None
+    # Active unexpired lease blocks competing reclaim
+    assert raw_store.reserve(rkey, "stealing-worker", lease_ttl_s=2.0) is False
+
+    learner_blocked = LibraryLearner()
+    eng_competing = SymbolicOptionDiscovery(
+        dedup_db_path=dedup_crash_db,
+        receipt_lookup=services.receipt_lookup,
+        reservation_ttl_s=0.05,
+    )
+    eng_competing.emit_to_library_learner(
+        opt,
+        learner_blocked,
+        verified_receipt=rcpt,
+        expected_scope="tenant_opt:world_9",
+        expected_outcome=expected_out,
+    )
+    assert len(learner_blocked.wake_traces) == 0
+
+    # Once lease expires, restarted discovery reclaims exclusively and stale owner's commit/release is fenced out
+    dedup_expired_db = tmp_path / "opt_expired.db"
+    expired_store = _SQLiteOptionReceiptDedup(dedup_expired_db, default_lease_ttl_s=0.03)
+    crashed_tok = expired_store.reserve_fenced(rkey, "crashed-worker", lease_ttl_s=0.02)
+    assert crashed_tok is not None
+    time.sleep(0.05)
 
     learner2 = LibraryLearner()
     eng_recovered = SymbolicOptionDiscovery(
-        dedup_db_path=dedup_crash_db, receipt_lookup=services.receipt_lookup
+        dedup_db_path=dedup_expired_db,
+        receipt_lookup=services.receipt_lookup,
+        reservation_ttl_s=1.0,
     )
     eng_recovered.emit_to_library_learner(
         opt,
@@ -3029,10 +3060,14 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
         expected_outcome=expected_out,
     )
     assert len(learner2.wake_traces) == 1
+    assert expired_store.commit(rkey, "crashed-worker", fence_token=crashed_tok) is False
+    assert (
+        expired_store.release_reservation(rkey, "crashed-worker", fence_token=crashed_tok) is False
+    )
 
     # Committed receipt stays deduplicated across restart
     eng_after_commit = SymbolicOptionDiscovery(
-        dedup_db_path=dedup_crash_db, receipt_lookup=services.receipt_lookup
+        dedup_db_path=dedup_expired_db, receipt_lookup=services.receipt_lookup
     )
     eng_after_commit.emit_to_library_learner(
         opt,
@@ -3042,3 +3077,56 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
         expected_outcome=expected_out,
     )
     assert len(learner2.wake_traces) == 1
+
+    # Two independent discovery objects racing via barrier apply learning strictly once
+    barrier_db = tmp_path / "opt_barrier.db"
+    shared_learner = LibraryLearner()
+
+    class _BarrierLearner(LibraryLearner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def record_stream(self, *args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            time.sleep(0.03)
+            return super().record_stream(*args, **kwargs)
+
+    barrier_learner = _BarrierLearner()
+    eng_a = SymbolicOptionDiscovery(
+        dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=5.0
+    )
+    eng_b = SymbolicOptionDiscovery(
+        dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=5.0
+    )
+    start_barrier = threading.Barrier(2)
+
+    def _race(eng: SymbolicOptionDiscovery) -> None:
+        start_barrier.wait(timeout=5.0)
+        eng.emit_to_library_learner(
+            opt,
+            barrier_learner,
+            verified_receipt=rcpt,
+            expected_scope="tenant_opt:world_9",
+            expected_outcome=expected_out,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_race, eng_a), pool.submit(_race, eng_b)]
+        for f in futs:
+            f.result(timeout=5.0)
+    assert barrier_learner.calls == 1
+    assert len(barrier_learner.wake_traces) == 1
+    assert len(shared_learner.wake_traces) == 0
+
+    # Empty action_sequence never earns verified ACTIVE status
+    empty_opt = opt.__class__(option_id="empty_opt", action_sequence=())
+    assert (
+        empty_opt.to_skill_node(
+            verified_receipt=rcpt,
+            receipt_lookup=services.receipt_lookup,
+            expected_scope="tenant_opt:world_9",
+            expected_outcome=expected_out,
+        ).lifecycle
+        == NodeLifecycle.OBSERVED
+    )

@@ -816,18 +816,54 @@ async def test_hb123_hb124_hb125_hb126_network_resilience_ownership_and_transpor
     from hbllm.network.transports.inprocess import InProcessTransport
     from hbllm.network.transports.redis import RedisTransport
 
-    # HB-123: Unowned / duplicate releases cannot decrement active worker capacity
+    # HB-123: Reservation-token bound ownership, ABA protection, and monotonic generation fencing
     router = CognitionRouter()
-    router.register_worker("w1", ["reasoning"], capacity=1)
+    reg_w1 = router.register_worker("w1", ["reasoning"], capacity=1)
+    assert reg_w1.generation == 1
     t1 = CognitionTask(task_id="t1", domain="reasoning")
     assigned = router.route(t1)
     assert assigned is not None and assigned.current_load == 1
-    assert router.release("w1", "unrelated_task_id") is False
+    assert t1.reservation_token is not None and t1.assigned_generation == 1
+    tok1 = t1.reservation_token
+    # Returned worker is a detached snapshot (mutating it does not alter router state)
+    assigned.current_load = 0
+    assert router._workers["w1"].current_load == 1
+    assert router.release("w1", "unrelated_task_id", tok1) is False
+    assert router.release("w1", "t1", "wrong_token") is False
     assert router._workers["w1"].current_load == 1
     assert router.route(CognitionTask(task_id="t2", domain="reasoning")) is None
-    assert router.release("w1", "t1", success=True) is True
+    assert router.release("w1", "t1", tok1, success=True) is True
     assert router._workers["w1"].current_load == 0
-    assert router.release("w1", "t1") is False  # Idempotent: duplicate release ignored
+    assert router.release("w1", "t1", tok1) is False  # Idempotent: duplicate release ignored
+
+    # ABA test: replace w1, reuse task_id='t1', stale tok1 cannot settle new gen-2 reservation
+    t_old = CognitionTask(task_id="t_aba", domain="reasoning")
+    assert router.route(t_old) is not None
+    stale_tok = t_old.reservation_token
+    assert stale_tok is not None
+    router.register_worker("w1", ["reasoning"], capacity=1)
+    assert router._workers["w1"].generation == 2
+    t_new = CognitionTask(task_id="t_aba", domain="reasoning")
+    assert router.route(t_new) is not None
+    assert t_new.reservation_token is not None and t_new.reservation_token != stale_tok
+    perf_before = dict(router._workers["w1"].performance)
+    assert router.release("w1", "t_aba", stale_tok, success=False) is False
+    assert router._workers["w1"].current_load == 1
+    assert router._workers["w1"].performance == perf_before
+    assert router.release("w1", "t_aba", t_new.reservation_token, success=True) is True
+    assert router._workers["w1"].current_load == 0
+
+    # Deregister + re-register never reuses generation 2, and stale heartbeat is fenced
+    router.deregister_worker("w1")
+    w1_gen3 = router.register_worker("w1", ["reasoning"], capacity=1)
+    assert w1_gen3.generation == 3
+    router._workers["w1"].is_healthy = False
+    assert router.heartbeat("w1", generation=1) is False
+    assert router._workers["w1"].is_healthy is False
+    assert router.heartbeat("w1", generation=3) is True
+    assert router._workers["w1"].is_healthy is True
+    # History entries redact live tokens
+    assert all(hist.reservation_token is None for hist in router._task_history)
 
     # HB-124: Cancelled HALF_OPEN probe does not strand recovery slot
     cb = CircuitBreaker("n1", failure_threshold=1, recovery_timeout=0.005, half_open_max_calls=1)
@@ -966,3 +1002,29 @@ async def test_hb123_hb124_hb125_hb126_network_resilience_ownership_and_transpor
     assert t_ipc.has_subscribers("alerts.fire") is False
     assert t_red.has_subscribers("alerts.fire") is False
     await t_ipc.stop()
+
+
+def test_hb123_high_concurrency_capacity_and_reservation_token_safety() -> None:
+    """HB-123: 16 threads routing/releasing never oversubscribe worker capacity or duplicate task IDs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hbllm.network.cognition_router import CognitionRouter, CognitionTask
+
+    router = CognitionRouter()
+    router.register_worker("w_conc", ["reasoning"], capacity=3)
+
+    def _worker(tid: int) -> None:
+        task = CognitionTask(task_id=f"conc_{tid}", domain="reasoning")
+        w = router.route(task)
+        status = router.get_cluster_status()
+        assert status["active_tasks"] <= 3
+        if w is not None and task.reservation_token is not None:
+            assert (
+                router.release("w_conc", task.task_id, task.reservation_token, success=True) is True
+            )
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for fut in [pool.submit(_worker, i) for i in range(80)]:
+            fut.result(timeout=5.0)
+    assert router._workers["w_conc"].current_load == 0
+    assert router.get_cluster_status()["active_tasks"] == 0
