@@ -50,6 +50,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import tarfile
 import tempfile
@@ -59,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from hbllm.hbpkg.installer import SkillInstaller
-from hbllm.hbpkg.manifest import HBPkgManifest
+from hbllm.hbpkg.manifest import HBPkgManifest, is_safe_package_name
 from hbllm.hbpkg.parser import SkillParser
 
 logger = logging.getLogger(__name__)
@@ -154,14 +155,26 @@ class Packager:
         if errors:
             raise ValueError(f"Manifest validation failed: {'; '.join(errors)}")
 
-        # Build archive name
+        # Build archive name & enforce output containment
         archive_name = f"{manifest.name}-{manifest.version}{self.ARCHIVE_EXTENSION}"
-        out_dir = output_dir or Path.cwd()
-        archive_path = out_dir / archive_name
+        out_dir = (output_dir or Path.cwd()).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = self._ensure_within_root(out_dir, out_dir / archive_name)
+        src_root = source_dir.resolve()
+        for root_str, dirnames, filenames in os.walk(src_root, followlinks=False):
+            root_p = Path(root_str)
+            for entry_name in (*dirnames, *filenames):
+                entry = root_p / entry_name
+                if entry.is_symlink():
+                    resolved_target = entry.resolve()
+                    if not resolved_target.is_relative_to(src_root):
+                        raise ValueError(
+                            f"Symlink '{entry}' escapes source package root '{src_root}'"
+                        )
 
         # Create tar.gz
         with tarfile.open(str(archive_path), "w:gz") as tar:
-            tar.add(str(source_dir), arcname=manifest.name)
+            tar.add(str(src_root), arcname=manifest.name)
 
         logger.info("Packed %s → %s", source_dir, archive_path)
         return archive_path
@@ -178,118 +191,172 @@ class Packager:
             PackageInstallResult with details.
         """
         start_time = time.monotonic()
-
-        # If archive, unpack first
-        if source.suffix == self.ARCHIVE_EXTENSION or (
-            source.is_file() and tarfile.is_tarfile(str(source))
-        ):
-            pkg_dir = await self._unpack_archive(source)
-        elif source.is_dir():
-            pkg_dir = source
-        else:
-            return PackageInstallResult(
-                name=source.name,
-                version="",
-                success=False,
-                message=f"Source is neither a directory nor a .hbpkg archive: {source}",
-            )
-
-        # Load manifest
-        manifest_path = pkg_dir / self.MANIFEST_FILENAME
-        if not manifest_path.exists():
-            # Try looking one level deeper (archive root might be a subdirectory)
-            subdirs = [d for d in pkg_dir.iterdir() if d.is_dir()]
-            for sub in subdirs:
-                if (sub / self.MANIFEST_FILENAME).exists():
-                    pkg_dir = sub
-                    manifest_path = sub / self.MANIFEST_FILENAME
-                    break
-
-        if not manifest_path.exists():
-            return PackageInstallResult(
-                name=source.name,
-                version="",
-                success=False,
-                message=f"No {self.MANIFEST_FILENAME} found in package",
-            )
+        unpacked_tmp_dir: Path | None = None
 
         try:
-            manifest = HBPkgManifest.from_yaml(manifest_path)
-        except Exception as e:
-            return PackageInstallResult(
-                name=source.name,
-                version="",
-                success=False,
-                message=f"Failed to parse manifest: {e}",
-            )
+            if not source.exists():
+                return PackageInstallResult(
+                    name=source.name,
+                    version="",
+                    success=False,
+                    message=f"Package source not found: {source}",
+                )
 
-        # Validate manifest
-        errors = manifest.validate()
-        if errors:
-            return PackageInstallResult(
-                name=manifest.name,
-                version=manifest.version,
-                success=False,
-                message=f"Manifest validation failed: {'; '.join(errors)}",
-            )
+            # If archive, unpack first into a staging temporary directory
+            if source.is_file() and (
+                source.suffix == self.ARCHIVE_EXTENSION or tarfile.is_tarfile(str(source))
+            ):
+                unpacked_tmp_dir = await self._unpack_archive(source)
+                pkg_dir = unpacked_tmp_dir
+            elif source.is_dir() and source.suffix != self.ARCHIVE_EXTENSION:
+                pkg_dir = source
+            else:
+                return PackageInstallResult(
+                    name=source.name,
+                    version="",
+                    success=False,
+                    message=f"Source is neither a directory nor a .hbpkg archive: {source}",
+                )
 
-        warnings: list[str] = []
+            pkg_root = pkg_dir.resolve()
+            # Load manifest
+            manifest_path = pkg_root / self.MANIFEST_FILENAME
+            if not manifest_path.exists():
+                # Try looking one level deeper (archive root might be a subdirectory)
+                subdirs = [d for d in pkg_root.iterdir() if d.is_dir() and not d.is_symlink()]
+                for sub in subdirs:
+                    if (sub / self.MANIFEST_FILENAME).exists():
+                        pkg_root = sub.resolve()
+                        manifest_path = pkg_root / self.MANIFEST_FILENAME
+                        break
 
-        # Check permissions
-        if self._permission_engine:
-            denied = self._check_permissions(manifest)
-            if denied:
+            if not manifest_path.exists():
+                return PackageInstallResult(
+                    name=source.name,
+                    version="",
+                    success=False,
+                    message=f"No {self.MANIFEST_FILENAME} found in package",
+                )
+
+            try:
+                manifest = HBPkgManifest.from_yaml(manifest_path)
+            except Exception as e:
+                return PackageInstallResult(
+                    name=source.name,
+                    version="",
+                    success=False,
+                    message=f"Failed to parse manifest: {e}",
+                )
+
+            # Validate manifest (includes package name and asset-path confinement rules)
+            errors = manifest.validate()
+            if errors:
                 return PackageInstallResult(
                     name=manifest.name,
                     version=manifest.version,
                     success=False,
-                    message=f"Permissions denied: {', '.join(denied)}",
+                    message=f"Manifest validation failed: {'; '.join(errors)}",
                 )
 
-        # Install skills
-        skills_count = 0
-        skills_dir = pkg_dir / manifest.skills_dir
-        if skills_dir.is_dir():
-            batch = await self._skill_installer.install_directory(skills_dir)
-            skills_count = batch.success_count
-            if batch.error_count > 0:
-                for r in batch.results:
-                    if r.is_error:
-                        warnings.append(f"Skill '{r.name}': {r.message}")
+            # Verify every declared asset path resolves inside pkg_root and destination inside install_dir
+            try:
+                for dir_attr in (
+                    "skills_dir",
+                    "knowledge_dir",
+                    "actions_dir",
+                    "models_dir",
+                    "prompts_dir",
+                    "policies_dir",
+                    "config_dir",
+                ):
+                    rel_sub = getattr(manifest, dir_attr)
+                    self._ensure_within_root(pkg_root, pkg_root / rel_sub, allow_equal=True)
+                install_root = self._install_dir.resolve()
+                install_dest = self._ensure_within_root(install_root, install_root / manifest.name)
+            except ValueError as exc:
+                return PackageInstallResult(
+                    name=manifest.name,
+                    version=manifest.version,
+                    success=False,
+                    message=f"Path confinement check failed: {exc}",
+                )
 
-        # Register capabilities from manifest
-        caps_count = 0
-        if self._capability_registry and manifest.capabilities:
-            caps_count = await self._register_capabilities(manifest)
+            warnings: list[str] = []
 
-        # Copy to install directory for persistence
-        install_dest = self._install_dir / manifest.name
-        if pkg_dir != install_dest:
-            if install_dest.exists():
-                shutil.rmtree(install_dest)
-            shutil.copytree(pkg_dir, install_dest)
+            # Check permissions (fail-closed)
+            if self._permission_engine:
+                denied = self._check_permissions(manifest)
+                if denied:
+                    return PackageInstallResult(
+                        name=manifest.name,
+                        version=manifest.version,
+                        success=False,
+                        message=f"Permissions denied: {', '.join(denied)}",
+                    )
 
-        elapsed = (time.monotonic() - start_time) * 1000
+            # Copy to install directory atomically (preserving prior package if copy fails)
+            self._install_dir.mkdir(parents=True, exist_ok=True)
+            if pkg_root != install_dest:
+                with tempfile.TemporaryDirectory(dir=self._install_dir, prefix=".stage-") as st_dir:
+                    staged_pkg = Path(st_dir) / manifest.name
+                    shutil.copytree(pkg_root, staged_pkg, symlinks=False)
+                    backup_dest: Path | None = None
+                    if install_dest.exists():
+                        backup_dest = Path(st_dir) / ".prev_pkg"
+                        shutil.move(str(install_dest), str(backup_dest))
+                    try:
+                        shutil.move(str(staged_pkg), str(install_dest))
+                    except Exception:
+                        if (
+                            backup_dest is not None
+                            and backup_dest.exists()
+                            and not install_dest.exists()
+                        ):
+                            shutil.move(str(backup_dest), str(install_dest))
+                        raise
 
-        logger.info(
-            "Installed package '%s' v%s (%d skills, %d capabilities, %.0fms)",
-            manifest.name,
-            manifest.version,
-            skills_count,
-            caps_count,
-            elapsed,
-        )
+            # Install skills from confined skills_dir
+            skills_count = 0
+            skills_dir = self._ensure_within_root(
+                pkg_root, pkg_root / manifest.skills_dir, allow_equal=True
+            )
+            if skills_dir.is_dir():
+                batch = await self._skill_installer.install_directory(skills_dir)
+                skills_count = batch.success_count
+                if batch.error_count > 0:
+                    for r in batch.results:
+                        if r.is_error:
+                            warnings.append(f"Skill '{r.name}': {r.message}")
 
-        return PackageInstallResult(
-            name=manifest.name,
-            version=manifest.version,
-            success=True,
-            message=f"Package '{manifest.name}' installed successfully",
-            skills_installed=skills_count,
-            capabilities_registered=caps_count,
-            warnings=warnings,
-            install_time_ms=elapsed,
-        )
+            # Register capabilities from manifest
+            caps_count = 0
+            if self._capability_registry and manifest.capabilities:
+                caps_count = await self._register_capabilities(manifest)
+
+            elapsed = (time.monotonic() - start_time) * 1000
+
+            logger.info(
+                "Installed package '%s' v%s (%d skills, %d capabilities, %.0fms)",
+                manifest.name,
+                manifest.version,
+                skills_count,
+                caps_count,
+                elapsed,
+            )
+
+            return PackageInstallResult(
+                name=manifest.name,
+                version=manifest.version,
+                success=True,
+                message=f"Package '{manifest.name}' installed successfully",
+                skills_installed=skills_count,
+                capabilities_registered=caps_count,
+                warnings=warnings,
+                install_time_ms=elapsed,
+            )
+        finally:
+            if unpacked_tmp_dir is not None and unpacked_tmp_dir.exists():
+                shutil.rmtree(unpacked_tmp_dir, ignore_errors=True)
 
     # ── Uninstall ────────────────────────────────────────────────────────
 
@@ -301,8 +368,14 @@ class Packager:
 
         Returns:
             True if the package was found and removed.
+
+        Raises:
+            ValueError: If package_name violates identifier or root containment rules.
         """
-        pkg_dir = self._install_dir / package_name
+        if not is_safe_package_name(package_name):
+            raise ValueError(f"Invalid package name for uninstall: {package_name!r}")
+        install_root = self._install_dir.resolve()
+        pkg_dir = self._ensure_within_root(install_root, install_root / package_name)
         if not pkg_dir.exists():
             logger.warning("Package '%s' not found in %s", package_name, self._install_dir)
             return False
@@ -358,27 +431,66 @@ class Packager:
 
     # ── Helpers ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _ensure_within_root(base: Path, target: Path, *, allow_equal: bool = False) -> Path:
+        """Ensure a target path resolves strictly inside base (no traversal or escaping symlinks)."""
+        base_resolved = base.resolve()
+        # Reject any symlink component inside base before resolving final destination
+        cur = target
+        while cur != base_resolved and cur != cur.parent:
+            if cur.is_symlink() and not cur.resolve().is_relative_to(base_resolved):
+                raise ValueError(f"Symlink '{cur}' escapes package root '{base_resolved}'")
+            cur = cur.parent
+        target_resolved = target.resolve()
+        if not target_resolved.is_relative_to(base_resolved):
+            raise ValueError(f"Path '{target}' escapes package root '{base_resolved}'")
+        if not allow_equal and target_resolved == base_resolved:
+            raise ValueError(f"Path '{target}' must not resolve to root '{base_resolved}'")
+        return target_resolved
+
     async def _unpack_archive(self, archive_path: Path) -> Path:
-        """Unpack a .hbpkg archive to a temporary directory."""
+        """Unpack a .hbpkg archive safely to a temporary directory."""
         tmp_dir = Path(tempfile.mkdtemp(prefix="hbpkg-"))
-        with tarfile.open(str(archive_path), "r:gz") as tar:
-            if hasattr(tarfile, "data_filter"):
-                tar.extractall(str(tmp_dir), filter="data")
-            else:
-                tar.extractall(str(tmp_dir))  # nosec B202
+        tmp_resolved = tmp_dir.resolve()
+        try:
+            with tarfile.open(str(archive_path), "r:gz") as tar:
+                safe_members: list[tarfile.TarInfo] = []
+                for member in tar.getmembers():
+                    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                        raise ValueError(f"Disallowed archive entry type: '{member.name}'")
+                    if not member.name or "\x00" in member.name:
+                        raise ValueError(f"Invalid archive entry name: {member.name!r}")
+                    m_path = Path(member.name)
+                    if m_path.is_absolute() or m_path.drive or ".." in m_path.parts:
+                        raise ValueError(f"Path traversal in archive entry: '{member.name}'")
+                    resolved = (tmp_resolved / m_path).resolve()
+                    if not resolved.is_relative_to(tmp_resolved):
+                        raise ValueError(f"Archive entry escapes temp root: '{member.name}'")
+                    if member.isdir() or member.isreg():
+                        safe_members.append(member)
+                    else:
+                        raise ValueError(f"Unsupported archive entry type: '{member.name}'")
+
+                if hasattr(tarfile, "data_filter"):
+                    tar.extractall(str(tmp_dir), members=safe_members, filter="data")
+                else:
+                    tar.extractall(str(tmp_dir), members=safe_members)  # nosec B202
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
         logger.debug("Unpacked %s → %s", archive_path, tmp_dir)
         return tmp_dir
 
     def _check_permissions(self, manifest: HBPkgManifest) -> list[str]:
-        """Check if the requested permissions can be granted.
-
-        Returns a list of denied permission names.
-        """
+        """Check if the requested permissions can be granted (fail-closed)."""
+        if not manifest.permissions:
+            return []
+        if not self._permission_engine or not hasattr(self._permission_engine, "is_allowed"):
+            return list(manifest.permissions)
         denied: list[str] = []
         for perm in manifest.permissions:
-            if self._permission_engine and hasattr(self._permission_engine, "is_allowed"):
-                if not self._permission_engine.is_allowed(manifest.name, perm):
-                    denied.append(perm)
+            if not self._permission_engine.is_allowed(manifest.name, perm):
+                denied.append(perm)
         return denied
 
     async def _register_capabilities(self, manifest: HBPkgManifest) -> int:

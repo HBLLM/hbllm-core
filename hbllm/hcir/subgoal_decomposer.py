@@ -329,6 +329,7 @@ class HierarchicalGoalDecomposer:
                     step_size=step_size,
                     transition_kb=transition_kb,
                     grid=grid,
+                    standoff_goal=True,
                 )
                 if s_path and len(s_path) <= resource_budget and len(s_path) < min_s_len:
                     min_s_len = len(s_path)
@@ -388,6 +389,7 @@ class HierarchicalGoalDecomposer:
                     step_size=step_size,
                     transition_kb=transition_kb,
                     grid=grid,
+                    standoff_goal=True,
                 )
                 if (
                     c_path

@@ -388,8 +388,9 @@ impl PartialOrd for AStarNode {
 }
 
 /// Computes the optimal geodesic collision-free path on a 2D grid via accelerated A*.
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (height, width, start, goal, barriers, step_size=None, max_iterations=None))]
+#[pyo3(signature = (height, width, start, goal, barriers, step_size=None, max_iterations=None, allow_partial=None, standoff_goal=None))]
 pub fn fast_geodesic_astar(
     height: usize,
     width: usize,
@@ -398,6 +399,8 @@ pub fn fast_geodesic_astar(
     barriers: Vec<(usize, usize)>,
     step_size: Option<usize>,
     max_iterations: Option<usize>,
+    allow_partial: Option<bool>,
+    standoff_goal: Option<bool>,
 ) -> Vec<(usize, usize)> {
     if height == 0 || width == 0 {
         return Vec::new();
@@ -407,19 +410,47 @@ pub fn fast_geodesic_astar(
     if sr >= height || sc >= width || gr >= height || gc >= width {
         return Vec::new();
     }
-    if start == goal {
-        return vec![start];
-    }
+
+    let partial_ok = allow_partial.unwrap_or(false);
+    let standoff = standoff_goal.unwrap_or(false);
+    let step = step_size.unwrap_or(1).max(1);
+    let max_iter = max_iterations.unwrap_or(3500);
 
     let mut is_barrier = vec![false; height * width];
     for (r, c) in barriers {
-        if r < height && c < width && (r, c) != goal {
+        if r < height && c < width {
             is_barrier[r * width + c] = true;
         }
     }
 
-    let step = step_size.unwrap_or(1).max(1);
-    let max_iter = max_iterations.unwrap_or(3500);
+    let start_idx = sr * width + sc;
+    if is_barrier[start_idx] {
+        return Vec::new();
+    }
+    if start == goal {
+        return vec![start];
+    }
+
+    let goal_idx = gr * width + gc;
+    if !standoff && is_barrier[goal_idx] && !partial_ok {
+        return Vec::new();
+    }
+
+    let is_reached = |r: usize, c: usize| -> bool {
+        if (r, c) == goal && !is_barrier[goal_idx] {
+            return true;
+        }
+        if standoff && is_barrier[goal_idx] {
+            let dr = r.abs_diff(gr);
+            let dc = c.abs_diff(gc);
+            return dr + dc <= step;
+        }
+        false
+    };
+
+    if is_reached(sr, sc) {
+        return vec![start];
+    }
 
     let heuristic = |r: usize, c: usize| -> f64 {
         let dr = (gr as f64) - (r as f64);
@@ -431,7 +462,6 @@ pub fn fast_geodesic_astar(
     let mut came_from = vec![usize::MAX; height * width];
     let mut heap = BinaryHeap::new();
 
-    let start_idx = sr * width + sc;
     g_score[start_idx] = 0.0;
     heap.push(AStarNode {
         cost: 0.0,
@@ -452,14 +482,20 @@ pub fn fast_geodesic_astar(
         (0, step as i32),
     ];
 
+    let h_i = height as i32;
+    let w_i = width as i32;
+
     while let Some(current) = heap.pop() {
+        let curr_idx = current.r * width + current.c;
+        if current.cost > g_score[curr_idx] {
+            continue;
+        }
         iters += 1;
         if iters > max_iter {
             break;
         }
 
-        let curr_idx = current.r * width + current.c;
-        if (current.r, current.c) == goal {
+        if is_reached(current.r, current.c) {
             let mut path = Vec::new();
             let mut curr = curr_idx;
             path.push((curr / width, curr % width));
@@ -478,23 +514,36 @@ pub fn fast_geodesic_astar(
             best_c = current.c;
         }
 
-        if current.cost > g_score[curr_idx] {
-            continue;
-        }
-
         for &(dr, dc) in &deltas {
             let nr_i = (current.r as i32) + dr;
             let nc_i = (current.c as i32) + dc;
-            if nr_i < 0 || nr_i >= (height as i32) || nc_i < 0 || nc_i >= (width as i32) {
+            if nr_i < 0 || nr_i >= h_i || nc_i < 0 || nc_i >= w_i {
                 continue;
             }
+            // Verify every swept intermediate cell when step > 1
+            let sgn_r = dr.signum();
+            let sgn_c = dc.signum();
+            let mut swept_ok = true;
+            for k in 1..=(step as i32) {
+                let sr_i = (current.r as i32) + sgn_r * k;
+                let sc_i = (current.c as i32) + sgn_c * k;
+                if sr_i < 0 || sr_i >= h_i || sc_i < 0 || sc_i >= w_i {
+                    swept_ok = false;
+                    break;
+                }
+                let sidx = (sr_i as usize) * width + (sc_i as usize);
+                if is_barrier[sidx] {
+                    swept_ok = false;
+                    break;
+                }
+            }
+            if !swept_ok {
+                continue;
+            }
+
             let nr = nr_i as usize;
             let nc = nc_i as usize;
             let nidx = nr * width + nc;
-
-            if is_barrier[nidx] {
-                continue;
-            }
 
             let tentative_g = current.cost + (step as f64);
             if tentative_g < g_score[nidx] {
@@ -511,6 +560,10 @@ pub fn fast_geodesic_astar(
         }
     }
 
+    if !partial_ok {
+        return Vec::new();
+    }
+
     let mut path = Vec::new();
     let mut curr = best_r * width + best_c;
     path.push((best_r, best_c));
@@ -520,6 +573,51 @@ pub fn fast_geodesic_astar(
     }
     path.reverse();
     path
+}
+
+#[cfg(test)]
+mod geodesic_tests {
+    use super::fast_geodesic_astar;
+
+    #[test]
+    fn test_fast_geodesic_rejects_blocked_goal_and_swept_barrier() {
+        assert!(fast_geodesic_astar(
+            3,
+            3,
+            (0, 0),
+            (0, 2),
+            vec![(0, 2)],
+            Some(1),
+            None,
+            None,
+            None
+        )
+        .is_empty());
+        assert!(fast_geodesic_astar(
+            1,
+            3,
+            (0, 0),
+            (0, 2),
+            vec![(0, 1)],
+            Some(2),
+            None,
+            None,
+            None
+        )
+        .is_empty());
+        let standoff = fast_geodesic_astar(
+            3,
+            3,
+            (0, 0),
+            (0, 2),
+            vec![(0, 2)],
+            Some(1),
+            None,
+            None,
+            Some(true),
+        );
+        assert_eq!(standoff, vec![(0, 0), (0, 1)]);
+    }
 }
 
 /// Fold `(event_type, data_json)` pairs into serialized `(nodes_json, edges_json)` arrays.

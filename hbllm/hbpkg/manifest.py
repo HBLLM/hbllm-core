@@ -45,10 +45,38 @@ Usage::
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+
+_SAFE_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$")
+
+
+def is_safe_package_name(name: str) -> bool:
+    """Validate that a package name is a non-empty safe identifier without traversal segments."""
+    return (
+        isinstance(name, str)
+        and bool(_SAFE_PACKAGE_NAME_RE.fullmatch(name))
+        and ".." not in name
+        and name not in (".", "..")
+    )
+
+
+def _is_safe_relative_subpath(raw: str) -> bool:
+    """Validate that an asset directory or hook path stays relative without traversal."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return False
+    if "\\" in raw or raw.startswith("/"):
+        return False
+    posix = PurePosixPath(raw)
+    win = PureWindowsPath(raw)
+    if posix.is_absolute() or win.is_absolute() or bool(win.drive):
+        return False
+    return ".." not in posix.parts and all(part != ".." for part in posix.parts)
+
 
 logger = logging.getLogger(__name__)
 
@@ -282,31 +310,46 @@ class HBPkgManifest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HBPkgManifest:
         """Create from a parsed YAML/JSON dict."""
-        if not data.get("name"):
+        if not isinstance(data, dict):
+            raise ValueError("hbpkg.yaml manifest must be a mapping")
+        raw_name = data.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
             raise ValueError("hbpkg.yaml missing required field: 'name'")
 
-        capabilities = [CapabilityDeclaration.from_dict(c) for c in data.get("capabilities", [])]
+        raw_caps = data.get("capabilities") or []
+        if not isinstance(raw_caps, list):
+            raise ValueError("hbpkg.yaml 'capabilities' must be a list")
+        capabilities = [CapabilityDeclaration.from_dict(c) for c in raw_caps]
+
+        raw_version = data.get("version", "0.1.0")
+        version_str = "0.1.0" if raw_version is None else str(raw_version)
+
+        def _req_str(key: str, default: str) -> str:
+            val = data.get(key, default)
+            return default if val is None else str(val)
 
         return cls(
-            name=data["name"],
-            version=data.get("version", "0.1.0"),
-            description=data.get("description", ""),
-            author=data.get("author", ""),
-            license=data.get("license", "MIT"),
-            manifest_version=data.get("manifest_version", 3),
-            skills_dir=data.get("skills_dir", "skills"),
-            knowledge_dir=data.get("knowledge_dir", "knowledge"),
-            actions_dir=data.get("actions_dir", "actions"),
-            models_dir=data.get("models_dir", "models"),
-            prompts_dir=data.get("prompts_dir", "prompts"),
-            policies_dir=data.get("policies_dir", "policies"),
-            config_dir=data.get("config_dir", "config"),
+            name=raw_name,
+            version=version_str,
+            description=_req_str("description", ""),
+            author=_req_str("author", ""),
+            license=_req_str("license", "MIT"),
+            manifest_version=int(data.get("manifest_version", 3) or 3),
+            skills_dir=_req_str("skills_dir", "skills"),
+            knowledge_dir=_req_str("knowledge_dir", "knowledge"),
+            actions_dir=_req_str("actions_dir", "actions"),
+            models_dir=_req_str("models_dir", "models"),
+            prompts_dir=_req_str("prompts_dir", "prompts"),
+            policies_dir=_req_str("policies_dir", "policies"),
+            config_dir=_req_str("config_dir", "config"),
             capabilities=capabilities,
-            permissions=data.get("permissions", []),
-            compatible_profiles=data.get("compatible_profiles", ["full", "lite"]),
-            dependencies=data.get("dependencies", []),
+            permissions=[str(p) for p in (data.get("permissions") or [])],
+            compatible_profiles=[
+                str(p) for p in (data.get("compatible_profiles") or ["full", "lite"])
+            ],
+            dependencies=list(data.get("dependencies") or []),
             hooks=LifecycleHooks.from_dict(data.get("hooks")),
-            tags=data.get("tags", []),
+            tags=[str(t) for t in (data.get("tags") or [])],
         )
 
     @classmethod
@@ -369,8 +412,37 @@ class HBPkgManifest:
         errors: list[str] = []
         if not self.name:
             errors.append("Package name is required")
+        elif not is_safe_package_name(self.name):
+            errors.append(
+                f"Invalid package name '{self.name}': must be a safe identifier without path separators or '..'"
+            )
         if not self.version:
             errors.append("Package version is required")
+        elif not _SAFE_VERSION_RE.fullmatch(self.version) or ".." in self.version:
+            errors.append(f"Invalid package version '{self.version}'")
+
+        for field_name in (
+            "skills_dir",
+            "knowledge_dir",
+            "actions_dir",
+            "models_dir",
+            "prompts_dir",
+            "policies_dir",
+            "config_dir",
+        ):
+            rel = getattr(self, field_name)
+            if not _is_safe_relative_subpath(rel):
+                errors.append(
+                    f"Unsafe asset directory for '{field_name}': '{rel}' must stay inside package root"
+                )
+
+        for hook_name in ("on_install", "on_activate", "on_deactivate", "on_uninstall"):
+            hook_val = getattr(self.hooks, hook_name, None)
+            if hook_val is not None and hook_val != "" and not _is_safe_relative_subpath(hook_val):
+                errors.append(
+                    f"Unsafe hook path for '{hook_name}': '{hook_val}' must stay inside package root"
+                )
+
         for cap in self.capabilities:
             if not cap.name:
                 errors.append("Capability declaration missing 'name'")

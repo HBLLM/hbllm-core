@@ -303,7 +303,7 @@ def benchmark_astar_geodesic(
             blocked_nodes=set(barriers),
             grid_shape=(height, width),
             step_size=1,
-            footprint_offsets=[(0, 0), (0, 0)],  # bypass single-offset fast path
+            use_native=False,
         )
     py_ms = (time.perf_counter() - t0) / iterations * 1000.0
 
