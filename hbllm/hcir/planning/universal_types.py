@@ -7,7 +7,9 @@ import atexit
 import concurrent.futures
 import hashlib
 import json
+import logging
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
@@ -23,6 +25,8 @@ from hbllm.hcir.graph import (
 )
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.types import Provenance
+
+logger = logging.getLogger(__name__)
 
 _EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
 _EXECUTOR_LOCK = threading.Lock()
@@ -75,8 +79,9 @@ def _run_vm_stream_raw_sync(
     workspace: Any | None = None,
     services: Any | None = None,
     initial_registers: Mapping[str, Any] | None = None,
+    timeout_s: float = 5.0,
 ) -> Any:
-    """Execute an `InstructionStream` on the Layer-0 `HCIRInterpreter` VM and return raw result."""
+    """Execute an `InstructionStream` on the Layer-0 `HCIRInterpreter` VM with cancellation."""
     if workspace is None or services is None:
         return None
     from hbllm.hcir.workspace_tiers import TieredWorkspace
@@ -90,11 +95,60 @@ def _run_vm_stream_raw_sync(
         except Exception:
             interp_services = services
     interp = HCIRInterpreter(workspace=ws, services=interp_services)
+    eff_timeout = max(0.01, float(timeout_s))
+    deadline = time.monotonic() + eff_timeout
+    cancel_event = threading.Event()
+    state_lock = threading.Lock()
+    active_task: dict[str, Any] = {"loop": None, "task": None}
 
     async def _run() -> Any:
-        return await interp.execute(stream, initial_registers=initial_registers)
+        if cancel_event.is_set():
+            return None
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        with state_lock:
+            active_task["loop"] = loop
+            active_task["task"] = task
+        return await asyncio.wait_for(
+            interp.execute(
+                stream,
+                initial_registers=initial_registers,
+                deadline_monotonic=deadline,
+                cancel_event=cancel_event,
+            ),
+            timeout=max(0.01, deadline - time.monotonic()),
+        )
 
-    return _get_worker_executor().submit(_run_coro_on_worker, _run).result(timeout=5.0)
+    future = _get_worker_executor().submit(_run_coro_on_worker, _run)
+    try:
+        return future.result(timeout=eff_timeout + 0.1)
+    except (TimeoutError, concurrent.futures.TimeoutError):
+        cancel_event.set()
+        future.cancel()
+        with state_lock:
+            loop = active_task.get("loop")
+            task = active_task.get("task")
+        if loop is not None and task is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError as cancel_exc:
+                logger.debug("Worker loop already stopped during cancellation: %s", cancel_exc)
+        quiescent = False
+        try:
+            future.result(timeout=0.5)
+            quiescent = True
+        except concurrent.futures.CancelledError:
+            quiescent = True
+        except BaseException as wait_exc:
+            if future.done():
+                quiescent = True
+            logger.debug("Timed-out VM worker task exited with: %s", type(wait_exc).__name__)
+        if not quiescent:
+            raise TimeoutError(
+                f"VM synchronous stream timed out after {eff_timeout:.2f}s "
+                "(indeterminate: worker not quiescent, late commits fenced)"
+            ) from None
+        raise TimeoutError(f"VM synchronous stream timed out after {eff_timeout:.2f}s") from None
 
 
 def execute_instruction_stream_sync(
@@ -103,12 +157,17 @@ def execute_instruction_stream_sync(
     workspace: Any | None = None,
     services: Any | None = None,
     initial_registers: Mapping[str, Any] | None = None,
+    timeout_s: float = 5.0,
 ) -> dict[str, Any] | None:
     """Execute an `InstructionStream` on the Layer-0 `HCIRInterpreter` VM synchronously."""
     res = _run_vm_stream_raw_sync(
-        stream, workspace=workspace, services=services, initial_registers=initial_registers
+        stream,
+        workspace=workspace,
+        services=services,
+        initial_registers=initial_registers,
+        timeout_s=timeout_s,
     )
-    if res is None:
+    if res is None or not getattr(res, "success", False):
         return None
     events = getattr(res, "events", None) or ()
     for evt in events:
@@ -132,7 +191,7 @@ def execute_skill_stream_dispatches_sync(
     res = _run_vm_stream_raw_sync(
         stream, workspace=workspace, services=services, initial_registers=initial_registers
     )
-    if res is None or not getattr(res, "success", True):
+    if res is None or not getattr(res, "success", False):
         return [], None
     dispatches: list[dict[str, Any]] = []
     ret_val: dict[str, Any] | None = None

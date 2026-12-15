@@ -247,7 +247,9 @@ async def test_track5_sparse_wta_associative_index_and_vm_call() -> None:
     )
     res = await interp.execute(call_stream)
     assert res.success is True
-    assert (id(ws), ws.current_version) in interp._skill_assoc_index
+    expected_key = (id(ws), ws.tenant_id, ((id(ws), ws.current_version),))
+    assert expected_key in interp._skill_assoc_index
+    assert interp._skill_assoc_index[expected_key].size == 500
 
 
 def test_spiking_reflex_arc_context_lifted_hazard_generalization() -> None:

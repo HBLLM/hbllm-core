@@ -10,7 +10,7 @@ import pytest
 
 from hbllm.hcir.abi import ExecutionMetrics
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
-from hbllm.hcir.graph import GoalNode, PhysicalEntityNode, SkillNode
+from hbllm.hcir.graph import GoalNode, NodeLifecycle, PhysicalEntityNode, SkillNode
 from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.learning_loop import SkillCompiler
@@ -209,7 +209,37 @@ class TestPersistentHomoiconicSkillRoundTrip:
         decl_opt = opt.to_declarative_skill()
         assert type(decl_opt) is DeclarativeNeuroSymbolicSkill
         assert decl_opt.__class__.__name__ == "DeclarativeNeuroSymbolicSkill"
-        opt_skill_node = opt.to_skill_node()
+        candidate_opt_node = opt.to_skill_node()
+        assert candidate_opt_node.lifecycle == NodeLifecycle.OBSERVED
+        assert candidate_opt_node.bytecode_stream is not None
+        opt_stream = InstructionStream.model_validate(candidate_opt_node.bytecode_stream)
+
+        # Execute the option via a real HCIRInterpreter on live branch to obtain authoritative receipt
+        ws_exec = TieredWorkspace(persistent_store=SQLiteEventStore(tmp_path / "m2_opt_exec.db"))
+        services_exec = KernelServices.create_default(
+            ws_exec.working_state, tiered_workspace=ws_exec
+        )
+        ws_exec.working_state.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_NODE,
+                    node_data=GoalNode(id="g_opt", description="reach bottleneck").model_dump(),
+                )
+            ],
+            author="scene",
+        )
+        interp_exec = HCIRInterpreter(
+            ws_exec.working_state, services_exec, syscall_allowlist=SyscallAllowlist(strict=True)
+        )
+        exec_res, opt_receipt = await interp_exec.execute_with_receipt(opt_stream)
+        assert exec_res.success is True
+        opt_skill_node = opt.to_skill_node(
+            verified_receipt=opt_receipt,
+            receipt_lookup=services_exec.receipt_lookup,
+            expected_scope=opt_receipt.outputs["scope_key"],
+            expected_outcome=opt_receipt.outputs["return_value"],
+        )
+        assert opt_skill_node.lifecycle == NodeLifecycle.ACTIVE
 
         # 2. SkillCompiler compiles receipt to homoiconic SkillNode with bytecode_stream
         receipt = ExecutionReceipt(
@@ -220,7 +250,18 @@ class TestPersistentHomoiconicSkillRoundTrip:
             metrics=ExecutionMetrics(tokens_consumed=25),
         )
         compiled_skill = SkillCompiler().compile_receipt_to_skill(
-            receipt, skill_name="compiled_touch"
+            receipt,
+            skill_name="compiled_touch",
+            source_stream=InstructionStream(
+                author="agent",
+                instructions=[
+                    Instruction(
+                        opcode=Opcode.UNIFY,
+                        params={"pattern": {"id": "?target"}, "bind": "$r0"},
+                    ),
+                    Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+                ],
+            ),
         )
 
         # 3. SkillInductionEngine produces parameterized SkillNode + DeclarativeNeuroSymbolicSkill conversion
@@ -331,7 +372,9 @@ class TestPersistentHomoiconicSkillRoundTrip:
         regs = res.events[0]["registers"]
         assert regs["$r0"] == "portal_1"
         assert regs["$r1"] == "portal_1"
-        assert regs["$r2"] == [2, 4]
+        assert isinstance(regs["$r2"], dict)
+        assert regs["$r2"]["ok"] is True
+        assert regs["$r2"]["action_id"] == "NAVIGATE_TO"
         assert regs["$r3"] == "portal_1"
         store2.close()
 

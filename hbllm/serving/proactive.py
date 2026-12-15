@@ -15,14 +15,17 @@ Bus Topics:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.network.bus import MessageBus, Subscription
 from hbllm.network.messages import Message, MessageType
+from hbllm.security.tenant_guard import TenantContext
 from hbllm.serving.notifications import (
     NotificationCategory,
     NotificationGateway,
@@ -89,25 +92,61 @@ class ProactiveEvent:
 class SSEChannel:
     """Server-Sent Events channel for real-time proactive push.
 
-    Each tenant gets their own asyncio.Queue for push delivery.
-    FastAPI/Starlette SSE endpoints drain from these queues.
+    Each subscribed client receives its own bounded ``asyncio.Queue`` fan-out
+    so disconnect or slow consumption by one subscriber never disrupts peers.
     """
 
     def __init__(self, max_queue_size: int = 100) -> None:
         self._queues: dict[str, asyncio.Queue[ProactiveEvent]] = {}
+        self._subscribers: dict[str, dict[str, asyncio.Queue[ProactiveEvent]]] = {}
         self._max_queue_size = max_queue_size
 
+    def subscribe(self, tenant_id: str) -> tuple[str, asyncio.Queue[ProactiveEvent]]:
+        """Register an owned per-connection queue for *tenant_id*."""
+        sub_id = uuid.uuid4().hex
+        queue: asyncio.Queue[ProactiveEvent] = asyncio.Queue(maxsize=self._max_queue_size)
+        self._subscribers.setdefault(tenant_id, {})[sub_id] = queue
+        return sub_id, queue
+
+    def unsubscribe(self, tenant_id: str, subscriber_id: str) -> None:
+        """Remove ONLY *subscriber_id* without disrupting sibling subscribers."""
+        subs = self._subscribers.get(tenant_id)
+        if not subs:
+            return
+        subs.pop(subscriber_id, None)
+        if not subs:
+            self._subscribers.pop(tenant_id, None)
+
     def get_queue(self, tenant_id: str) -> asyncio.Queue[ProactiveEvent]:
-        """Get or create the SSE queue for a tenant."""
+        """Get or create the legacy per-tenant SSE queue."""
         if tenant_id not in self._queues:
             self._queues[tenant_id] = asyncio.Queue(maxsize=self._max_queue_size)
         return self._queues[tenant_id]
 
     async def push(self, event: ProactiveEvent) -> bool:
-        """Push an event to the tenant's SSE queue.
+        """Fan out *event* to all active per-subscriber queues for ``event.tenant_id``."""
+        subs = self._subscribers.get(event.tenant_id)
+        if subs:
+            delivered_any = False
+            for sub_id, q in list(subs.items()):
+                try:
+                    q.put_nowait(event)
+                    delivered_any = True
+                except asyncio.QueueFull:
+                    logger.warning(
+                        "SSE subscriber queue full for tenant '%s' (sub=%s), dropping event: %s",
+                        event.tenant_id,
+                        sub_id,
+                        event.title,
+                    )
+            legacy_q = self._queues.get(event.tenant_id)
+            if legacy_q is not None:
+                try:
+                    legacy_q.put_nowait(event)
+                except asyncio.QueueFull:
+                    pass
+            return delivered_any
 
-        Returns False if the queue is full (event dropped).
-        """
         queue = self.get_queue(event.tenant_id)
         try:
             queue.put_nowait(event)
@@ -121,14 +160,17 @@ class SSEChannel:
             return False
 
     async def stream(self, tenant_id: str) -> AsyncIterator[ProactiveEvent]:
-        """Async iterator for SSE streaming. Used by API endpoints."""
-        queue = self.get_queue(tenant_id)
-        while True:
-            event = await queue.get()
-            yield event
+        """Async iterator with per-subscriber queue ownership."""
+        sub_id, queue = self.subscribe(tenant_id)
+        try:
+            while True:
+                event = await queue.get()
+                yield event
+        finally:
+            self.unsubscribe(tenant_id, sub_id)
 
     def remove_tenant(self, tenant_id: str) -> None:
-        """Remove a tenant's queue (on disconnect)."""
+        """Remove a tenant's legacy queue (does not evict active named subscribers)."""
         self._queues.pop(tenant_id, None)
 
 
@@ -208,15 +250,21 @@ class ProactiveProcessor:
         )
 
     async def _handle_cognitive_action(self, msg: Message) -> None:
-        """Handle a cognitive action from AutonomyCore."""
+        """Handle a cognitive action from AutonomyCore within authenticated tenant scope."""
         self._events_received += 1
 
-        payload = msg.payload
-        tier = payload.get("tier", "tier1_reflex")
-        category = payload.get("category", "background")
-        source = payload.get("source", "unknown")
-        event_id = payload.get("event_id", "")
-        original_payload = payload.get("original_payload", {})
+        tenant_id = msg.tenant_id.strip() if isinstance(msg.tenant_id, str) else ""
+        if not tenant_id:
+            logger.warning("Rejected cognitive action missing authenticated tenant_id")
+            return
+
+        payload = msg.payload if isinstance(msg.payload, dict) else {}
+        tier = str(payload.get("tier", "tier1_reflex"))
+        category = str(payload.get("category", "background"))
+        source = str(payload.get("source", "unknown"))
+        event_id = str(payload.get("event_id", ""))
+        raw_orig = payload.get("original_payload")
+        original_payload = raw_orig if isinstance(raw_orig, dict) else {}
 
         # Determine if this needs LLM enrichment
         needs_enrichment = self._enrich_via_llm and tier in (
@@ -226,12 +274,31 @@ class ProactiveProcessor:
 
         # Build the proactive event
         title = self._generate_title(source, category, original_payload)
-        body = original_payload.get("content", original_payload.get("text", ""))
+        body = str(original_payload.get("content", original_payload.get("text", "")) or "")
+
+        raw_user = getattr(msg, "user_id", None) or payload.get("user_id")
+        principal = (
+            str(raw_user).strip() if isinstance(raw_user, str) and raw_user.strip() else None
+        )
+        raw_session = getattr(msg, "session_id", None)
+        session_id = (
+            raw_session.strip()
+            if isinstance(raw_session, str)
+            and raw_session.strip()
+            and raw_session.strip() != "default"
+            else f"proactive:{tenant_id}:{event_id or uuid.uuid4().hex[:12]}"
+        )
 
         if needs_enrichment and self.pipeline:
-            body = await self._enrich_with_llm(body, source, category)
-
-        tenant_id = msg.tenant_id or "default"
+            body = await self._enrich_with_llm(
+                body,
+                source,
+                category,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                principal=principal,
+                purpose=f"proactive_enrichment:{category}",
+            )
 
         event = ProactiveEvent(
             tenant_id=tenant_id,
@@ -241,7 +308,7 @@ class ProactiveProcessor:
             category=_CATEGORY_MAP.get(category, NotificationCategory.INSIGHT),
             source_event_id=event_id,
             correlation_id=msg.correlation_id or "",
-            metadata={"source": source, "tier": tier},
+            metadata={"source": source, "tier": tier, "session_id": session_id},
         )
 
         await self._deliver(event)
@@ -250,21 +317,47 @@ class ProactiveProcessor:
         """Handle a direct push notification (bypass enrichment)."""
         self._events_received += 1
 
-        payload = msg.payload
+        tenant_id = msg.tenant_id.strip() if isinstance(msg.tenant_id, str) else ""
+        if not tenant_id:
+            logger.warning("Rejected direct push missing authenticated tenant_id")
+            return
+
+        payload = msg.payload if isinstance(msg.payload, dict) else {}
+        try:
+            priority = NotificationPriority(str(payload.get("priority", "info")))
+        except ValueError:
+            priority = NotificationPriority.INFO
+        try:
+            category = NotificationCategory(str(payload.get("category", "system")))
+        except ValueError:
+            category = NotificationCategory.SYSTEM
+
         event = ProactiveEvent(
-            tenant_id=msg.tenant_id or "default",
-            title=payload.get("title", "Notification"),
-            body=payload.get("body", ""),
-            priority=NotificationPriority(payload.get("priority", "info")),
-            category=NotificationCategory(payload.get("category", "system")),
-            metadata=payload.get("metadata", {}),
+            tenant_id=tenant_id,
+            title=str(payload.get("title", "Notification")),
+            body=str(payload.get("body", "")),
+            priority=priority,
+            category=category,
+            correlation_id=msg.correlation_id or "",
+            metadata=dict(payload.get("metadata", {}) or {}),
         )
 
         await self._deliver(event)
 
-    async def _enrich_with_llm(self, text: str, source: str, category: str) -> str:
-        """Enrich a proactive message with LLM context."""
-        if not self.pipeline or not text:
+    async def _enrich_with_llm(
+        self,
+        text: str,
+        source: str,
+        category: str,
+        *,
+        tenant_id: str,
+        session_id: str,
+        principal: str | None = None,
+        purpose: str = "proactive_enrichment",
+    ) -> str:
+        """Enrich a proactive message strictly inside the caller's tenant and session context."""
+        cleaned_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+        if not self.pipeline or not text or not cleaned_tenant or cleaned_tenant == "system":
             return text
 
         try:
@@ -273,14 +366,28 @@ class ProactiveProcessor:
                 f"(category: {category}). Summarize this concisely for the user "
                 f"as a brief notification (1-2 sentences max):\n\n{text}"
             )
-            result = await asyncio.wait_for(
-                self.pipeline.process(
-                    text=prompt,
-                    tenant_id="system",
-                    session_id="proactive",
-                ),
-                timeout=self._enrichment_timeout,
-            )
+            call_kwargs: dict[str, Any] = {
+                "text": prompt,
+                "tenant_id": cleaned_tenant,
+                "session_id": session_id,
+            }
+            try:
+                sig = inspect.signature(self.pipeline.process)
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if principal is not None and ("user_id" in sig.parameters or has_varkw):
+                    call_kwargs["user_id"] = principal
+                if "purpose" in sig.parameters or has_varkw:
+                    call_kwargs["purpose"] = purpose
+            except (TypeError, ValueError):
+                pass
+
+            with TenantContext(tenant_id=cleaned_tenant, user_id=principal):
+                result = await asyncio.wait_for(
+                    self.pipeline.process(**call_kwargs),
+                    timeout=self._enrichment_timeout,
+                )
             if not result.error and result.text:
                 self._events_enriched += 1
                 return result.text
@@ -295,8 +402,6 @@ class ProactiveProcessor:
 
     async def _deliver(self, event: ProactiveEvent) -> None:
         """Deliver a proactive event through all channels."""
-        self._events_delivered += 1
-
         # 1. NotificationGateway (persistent)
         self.gateway.push(
             tenant_id=event.tenant_id,
@@ -317,9 +422,12 @@ class ProactiveProcessor:
                 source_node_id="proactive_processor",
                 topic="proactive.output",
                 tenant_id=event.tenant_id,
+                correlation_id=event.correlation_id or None,
                 payload=event.to_dict(),
             )
             await self._bus.publish("proactive.output", broadcast)
+
+        self._events_delivered += 1
 
     def _generate_title(self, source: str, category: str, payload: dict[str, Any]) -> str:
         """Generate a human-readable title from event metadata."""

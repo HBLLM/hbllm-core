@@ -24,16 +24,19 @@ Usage::
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from hbllm.hcir.graph import (
     GoalNode,
+    HCIREdge,
     HCIRNode,
     HCIRNodeType,
     NodeLifecycle,
@@ -41,7 +44,7 @@ from hbllm.hcir.graph import (
 )
 from hbllm.hcir.query import GraphQuery, QueryResult
 from hbllm.hcir.snapshot import Snapshot
-from hbllm.hcir.stores import IEventStore, InMemoryEventStore
+from hbllm.hcir.stores import EventType, IEventStore, InMemoryEventStore
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import BranchMode, SecurityLevel
 from hbllm.hcir.workspace import HCIRWorkspaceState
@@ -54,9 +57,27 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+from hbllm.hcir.tier_transfer import (
+    TierTransferIntent,
+    UnresolvedTierTransfer,
+    _acquire_tier_locks,
+    _is_durable_event_store,
+    _node_state_digest,
+    _store_touched_node_after,
+    assert_no_aliased_sqlite_stores,
+    confirm_dest_transfer_evidence,
+    has_source_remove_evidence,
+)
 from hbllm.hcir.tier_types import WorkspaceTier
 
 __all_tier__ = WorkspaceTier  # re-export (canonical home: hbllm.hcir.tier_types)
+
+_TIER_RANK: dict[WorkspaceTier, int] = {
+    WorkspaceTier.WORKING: 0,
+    WorkspaceTier.BRAIN: 1,
+    WorkspaceTier.PERSISTENT: 2,
+    WorkspaceTier.META: 3,
+}
 
 
 def _is_protected_system_prior(node: Any) -> bool:
@@ -204,23 +225,69 @@ class InterruptionCheckpoint(BaseModel):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+class WorkingFrameCapacityError(RuntimeError):
+    """Raised when WorkingWorkspace is at capacity with active frames under reject policy."""
+
+    def __init__(self, max_frames: int, active_frame_ids: Sequence[str]) -> None:
+        self.max_frames = max_frames
+        self.active_frame_ids = tuple(active_frame_ids)
+        super().__init__(
+            f"WorkingWorkspace at full capacity ({max_frames}) with {len(self.active_frame_ids)} active frames"
+        )
+
+
 class WorkingWorkspace:
     """Working tier: manages a collection of active task frames and hierarchical goal interruptions.
 
     Each frame scopes scratch reasoning to a specific goal.
     Frames persist across conversational turns and are closed when
-    the goal completes, topics change, or eviction is needed.
+    the goal completes, topics change, or explicit eviction policy permits.
     """
 
-    def __init__(self, max_frames: int = 10, tenant_id: str | None = None) -> None:
+    def __init__(
+        self,
+        max_frames: int = 10,
+        tenant_id: str | None = None,
+        *,
+        capacity_policy: Literal["reject", "archive_evict", "evict_oldest_active"] = "reject",
+        on_evict: Callable[[TaskFrame], None] | None = None,
+    ) -> None:
+        if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 1:
+            raise ValueError(f"max_frames must be int >= 1, got {max_frames!r}")
+        if capacity_policy not in ("reject", "archive_evict", "evict_oldest_active"):
+            raise ValueError(f"Invalid capacity_policy: {capacity_policy!r}")
         self._frames: dict[str, TaskFrame] = {}
+        self._archived_frames: dict[str, TaskFrame] = {}
         self._max_frames = max_frames
         self._tenant_id = tenant_id
+        self._capacity_policy = capacity_policy
+        self._on_evict = on_evict
         self._interruption_stack: list[InterruptionCheckpoint] = []
         # Set by TieredWorkspace.attach_authorities (WP6.4) — when present, new
         # frames spawn a TransactionManager from this template sharing the
         # kernel verification pipeline and event bus.
         self._tm_template: Any | None = None
+
+    @property
+    def archived_frames(self) -> dict[str, TaskFrame]:
+        """Return recoverable archived active frames displaced under ``archive_evict`` policy."""
+        return dict(self._archived_frames)
+
+    def recover_frame(self, frame_id: str) -> TaskFrame | None:
+        """Restore a previously archived frame when capacity is available."""
+        archived = self._archived_frames.get(frame_id)
+        if archived is None:
+            return None
+        while len(self._frames) >= self._max_frames:
+            if not self._evict_oldest_inactive():
+                raise WorkingFrameCapacityError(
+                    self._max_frames, [f.frame_id for f in self.active_frames]
+                )
+        self._archived_frames.pop(frame_id)
+        archived.status = "active"
+        archived.closed_at = None
+        self._frames[archived.frame_id] = archived
+        return archived
 
     @property
     def interruption_stack(self) -> list[InterruptionCheckpoint]:
@@ -246,7 +313,7 @@ class WorkingWorkspace:
         parent_frame = self._frames.get(parent_frame_id)
         parent_goal = parent_frame.goal_id if parent_frame else "unknown_goal"
 
-        interrupt_frame = self.create_frame(interrupt_goal_id)
+        interrupt_frame = self.create_frame(interrupt_goal_id, protected_frame_id=parent_frame_id)
 
         checkpoint = InterruptionCheckpoint(
             parent_goal_id=parent_goal,
@@ -325,20 +392,38 @@ class WorkingWorkspace:
         """Return all frames (active and closed)."""
         return list(self._frames.values())
 
-    def create_frame(self, goal_id: str) -> TaskFrame:
+    def create_frame(
+        self,
+        goal_id: str,
+        *,
+        protected_frame_id: str | None = None,
+    ) -> TaskFrame:
         """Create a new task frame for a goal.
 
-        If the maximum number of frames is exceeded, the oldest
-        inactive frame is evicted.
+        Evicts oldest inactive frames first. If only active frames remain,
+        follows ``self._capacity_policy`` (default ``"reject"`` raises
+        ``WorkingFrameCapacityError``; ``"archive_evict"`` archives the oldest
+        unprotected active frame for recovery and notifies ``on_evict``;
+        ``"evict_oldest_active"`` closes/removes the oldest unprotected active
+        frame and notifies ``on_evict``).
         """
-        # Evict oldest inactive frames if needed
         while len(self._frames) >= self._max_frames:
-            evicted = self._evict_oldest_inactive()
-            if not evicted:
-                # No inactive frames to evict — evict oldest active
-                evicted = self._evict_oldest_active()
-                if not evicted:
-                    break  # Can't evict anything
+            if self._evict_oldest_inactive():
+                continue
+            if self._capacity_policy == "reject":
+                raise WorkingFrameCapacityError(
+                    self._max_frames, [f.frame_id for f in self.active_frames]
+                )
+            if self._capacity_policy == "archive_evict":
+                if not self._archive_oldest_active(protected_frame_id=protected_frame_id):
+                    raise WorkingFrameCapacityError(
+                        self._max_frames, [f.frame_id for f in self.active_frames]
+                    )
+                continue
+            if not self._evict_oldest_active(protected_frame_id=protected_frame_id):
+                raise WorkingFrameCapacityError(
+                    self._max_frames, [f.frame_id for f in self.active_frames]
+                )
 
         frame = TaskFrame(goal_id=goal_id, tenant_id=self._tenant_id)
         self._frames[frame.frame_id] = frame
@@ -406,14 +491,43 @@ class WorkingWorkspace:
         del self._frames[oldest.frame_id]
         return True
 
-    def _evict_oldest_active(self) -> bool:
-        """Evict the oldest active frame. Returns True if evicted."""
-        active = self.active_frames
-        if not active:
+    def _archive_oldest_active(self, *, protected_frame_id: str | None = None) -> bool:
+        """Archive an unprotected active frame for later recovery and notify callback."""
+        candidates = [
+            f
+            for f in self.active_frames
+            if protected_frame_id is None or f.frame_id != protected_frame_id
+        ]
+        if not candidates:
             return False
-        oldest = min(active, key=lambda f: f.created_at)
+        oldest = min(candidates, key=lambda f: f.created_at)
+        oldest.status = "suspended"
+        del self._frames[oldest.frame_id]
+        self._archived_frames[oldest.frame_id] = oldest
+        logger.warning(
+            "WorkingWorkspace archived active frame %s (goal=%s) at capacity=%d",
+            oldest.frame_id,
+            oldest.goal_id,
+            self._max_frames,
+        )
+        if self._on_evict is not None:
+            self._on_evict(oldest)
+        return True
+
+    def _evict_oldest_active(self, *, protected_frame_id: str | None = None) -> bool:
+        """Evict the oldest unprotected active frame and notify callback."""
+        candidates = [
+            f
+            for f in self.active_frames
+            if protected_frame_id is None or f.frame_id != protected_frame_id
+        ]
+        if not candidates:
+            return False
+        oldest = min(candidates, key=lambda f: f.created_at)
         oldest.close("evicted")
         del self._frames[oldest.frame_id]
+        if self._on_evict is not None:
+            self._on_evict(oldest)
         return True
 
 
@@ -450,6 +564,8 @@ class TieredWorkspace:
         snapshot_interval: int = 1000,
         tier_policies: dict[WorkspaceTier, TierRetentionPolicy] | None = None,
         tenant_id: str | None = None,
+        brain_store: IEventStore | None = None,
+        meta_store: IEventStore | None = None,
     ) -> None:
         self.tenant_id: str | None = tenant_id
         self._tier_policies: dict[WorkspaceTier, TierRetentionPolicy] = {
@@ -458,6 +574,7 @@ class TieredWorkspace:
         }
         self.working = WorkingWorkspace(tenant_id=tenant_id)
         self.brain = HCIRWorkspaceState(
+            event_store=brain_store or InMemoryEventStore(),
             branch_mode=BranchMode.LIVE,
             branch_name="brain",
             tier=WorkspaceTier.BRAIN,
@@ -473,6 +590,7 @@ class TieredWorkspace:
             tenant_id=tenant_id,
         )
         self.meta = HCIRWorkspaceState(
+            event_store=meta_store or InMemoryEventStore(),
             branch_mode=BranchMode.LIVE,
             branch_name="meta",
             tier=WorkspaceTier.META,
@@ -485,11 +603,383 @@ class TieredWorkspace:
         self._default_working_frame: TaskFrame | None = None
         self._system_grant: Any | None = None
         self._authority_registry: Any | None = None
+        self._transfer_lock = threading.RLock()
+        self._unresolved_transfers: list[UnresolvedTierTransfer] = []
+        self._pending_transfers: dict[str, TierTransferIntent] = {}
+        self._hydrate_transfer_ledger()
 
     @property
     def system_grant(self) -> Any | None:
         """Kernel-issued system-scope commit grant (None until attach_authorities)."""
         return self._system_grant
+
+    @property
+    def unresolved_transfers(self) -> tuple[UnresolvedTierTransfer, ...]:
+        """Read-only log of unresolved cross-tier transfer conflicts/failures."""
+        with self._transfer_lock:
+            return tuple(self._unresolved_transfers)
+
+    @property
+    def pending_transfers(self) -> tuple[TierTransferIntent, ...]:
+        """Read-only view of interrupted cross-tier transfers recovered from ledger."""
+        with self._transfer_lock:
+            return tuple(self._pending_transfers.values())
+
+    def clear_unresolved_transfers(self) -> None:
+        """Clear recorded unresolved tier transfer entries after reconciliation."""
+        with self._transfer_lock:
+            entries = list(self._unresolved_transfers)
+            self._unresolved_transfers.clear()
+        for entry in entries:
+            if entry.transfer_id:
+                self._emit_transfer_ledger_event(
+                    EventType.TRANSACTION_COMPENSATED,
+                    {
+                        "tier_transfer_ledger": True,
+                        "transfer_id": entry.transfer_id,
+                        "phase": "cleared",
+                        "node_id": entry.node_id,
+                        "from_tier": str(entry.from_tier),
+                        "to_tier": str(entry.to_tier),
+                    },
+                    author="tiered_workspace:reconcile",
+                )
+
+    def _has_durable_store(self) -> bool:
+        store = self.persistent.event_store
+        return store is not None and not isinstance(store, InMemoryEventStore)
+
+    def _emit_transfer_ledger_event(
+        self,
+        event_type: EventType,
+        payload: dict[str, Any],
+        *,
+        author: str,
+        extra_ws: HCIRWorkspaceState | None = None,
+        required: bool = False,
+    ) -> None:
+        """Append transfer-intent state transition to persistent ledger (fail-closed on durable/required failure)."""
+        targets: list[HCIRWorkspaceState] = [self.persistent]
+        if extra_ws is not None and extra_ws is not self.persistent:
+            targets.append(extra_ws)
+        must_succeed = bool(required or self._has_durable_store())
+        for idx, ws in enumerate(targets):
+            try:
+                store = ws.event_store
+                batch_fn = getattr(store, "batch", None)
+                batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
+                with batch_cm:
+                    ws.snapshot_manager.record_kernel_event(
+                        event_type, dict(payload), author=author
+                    )
+            except Exception as exc:
+                logger.warning("Failed to record tier transfer ledger event: %s", exc)
+                if idx == 0 and must_succeed:
+                    raise RuntimeError(
+                        f"Durable tier transfer ledger write failed for {payload.get('transfer_id')}: {exc}"
+                    ) from exc
+
+    _has_source_remove_evidence = staticmethod(has_source_remove_evidence)
+    _confirm_dest_transfer_evidence = staticmethod(confirm_dest_transfer_evidence)
+
+    def _hydrate_transfer_ledger(self) -> None:
+        """Reconstruct unresolved and interrupted cross-tier transfers from durable event store."""
+        store = self.persistent.event_store
+        if store is None:
+            return
+        try:
+            events = store.get_events(
+                event_types=[
+                    EventType.TRANSACTION_COMMITTED,
+                    EventType.TRANSACTION_REJECTED,
+                    EventType.TRANSACTION_COMPENSATED,
+                ]
+            )
+        except Exception as exc:
+            logger.warning("Could not hydrate tier transfer ledger: %s", exc)
+            return
+
+        by_id: dict[str, dict[str, Any]] = {}
+        for ev in events:
+            data = ev.data if isinstance(ev.data, dict) else {}
+            if not data.get("tier_transfer_ledger"):
+                continue
+            tid = str(data.get("transfer_id", "") or "")
+            if not tid:
+                continue
+            cur = by_id.setdefault(tid, {})
+            cur.update(data)
+            cur["last_timestamp"] = float(ev.timestamp)
+
+        terminal_phases = {"committed", "compensated", "cleared", "resolved"}
+        unresolved: list[UnresolvedTierTransfer] = []
+        pending: dict[str, TierTransferIntent] = {}
+        for tid, state in by_id.items():
+            phase = str(state.get("phase", ""))
+            if phase in terminal_phases:
+                continue
+            try:
+                from_tier = WorkspaceTier(str(state["from_tier"]))
+                to_tier = WorkspaceTier(str(state["to_tier"]))
+            except (KeyError, ValueError):
+                continue
+            node_id = str(state.get("node_id", ""))
+            if not node_id:
+                continue
+            ts = float(state.get("last_timestamp", time.time()))
+            if phase == "unresolved":
+                unresolved.append(
+                    UnresolvedTierTransfer(
+                        node_id=node_id,
+                        from_tier=from_tier,
+                        to_tier=to_tier,
+                        dest_tx_id=str(state.get("dest_tx_id", "")),
+                        dest_before_version=int(state.get("dest_before_version", 0)),
+                        dest_after_version=int(state.get("dest_after_version", 0)),
+                        had_previous_dest=bool(state.get("had_previous_dest", False)),
+                        reason=str(state.get("reason", "unresolved")),
+                        timestamp=ts,
+                        transfer_id=tid,
+                        src_digest=str(state.get("src_digest", "")),
+                    )
+                )
+            elif phase in ("dest_committed", "intent_started"):
+                edges_raw = state.get("dest_before_edges") or []
+                pending[tid] = TierTransferIntent(
+                    transfer_id=tid,
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    phase=phase,
+                    src_digest=str(state.get("src_digest", "")),
+                    dest_tx_id=str(state.get("dest_tx_id", "")),
+                    dest_before_version=int(state.get("dest_before_version", 0)),
+                    dest_after_version=int(state.get("dest_after_version", 0)),
+                    dest_before_dump=state.get("dest_before_dump"),
+                    dest_before_edges=tuple(edges_raw),
+                    had_previous_dest=bool(state.get("had_previous_dest", False)),
+                    timestamp=ts,
+                    src_seq=int(state.get("src_seq", 0)),
+                )
+        with self._transfer_lock:
+            self._unresolved_transfers = unresolved
+            self._pending_transfers = pending
+
+    def reconcile_pending_transfers(self) -> int:
+        """Complete or safely compensate durable interrupted transfers after restart.
+
+        Never removes a valid source copy unless destination content, digest, and
+        revision ownership are verified. Records an UnresolvedTierTransfer when state
+        is diverged or unverified.
+        """
+        with self._transfer_lock:
+            pending_items = list(self._pending_transfers.values())
+        reconciled = 0
+        for intent in pending_items:
+            source_ws = self.get_tier(intent.from_tier)
+            dest_ws = self.get_tier(intent.to_tier)
+            if source_ws is None or dest_ws is None:
+                continue
+            author = f"demotion:{intent.from_tier}→{intent.to_tier}:reconcile"
+            assert_no_aliased_sqlite_stores(source_ws, dest_ws)
+            with _acquire_tier_locks(source_ws, dest_ws):
+                src_node = source_ws.get_node(intent.node_id)
+                dest_node = dest_ws.get_node(intent.node_id)
+                dest_verified = self._confirm_dest_transfer_evidence(dest_ws, intent)
+
+                if src_node is None:
+                    if dest_verified:
+                        self._emit_transfer_ledger_event(
+                            EventType.TRANSACTION_COMMITTED,
+                            {
+                                "tier_transfer_ledger": True,
+                                "transfer_id": intent.transfer_id,
+                                "phase": "committed",
+                                "node_id": intent.node_id,
+                                "from_tier": str(intent.from_tier),
+                                "to_tier": str(intent.to_tier),
+                            },
+                            author=author,
+                            extra_ws=dest_ws,
+                        )
+                        with self._transfer_lock:
+                            self._pending_transfers.pop(intent.transfer_id, None)
+                        reconciled += 1
+                    else:
+                        self._record_unresolved_transfer(
+                            dest_ws=dest_ws,
+                            entry=UnresolvedTierTransfer(
+                                node_id=intent.node_id,
+                                from_tier=intent.from_tier,
+                                to_tier=intent.to_tier,
+                                dest_tx_id=intent.dest_tx_id,
+                                dest_before_version=intent.dest_before_version,
+                                dest_after_version=intent.dest_after_version,
+                                had_previous_dest=intent.had_previous_dest,
+                                reason="reconcile_source_absent_dest_unverified",
+                                timestamp=time.time(),
+                                transfer_id=intent.transfer_id,
+                                src_digest=intent.src_digest,
+                            ),
+                            author=author,
+                        )
+                    continue
+
+                # Source STILL exists: if interrupted at intent_started before destination mutated, close cleanly
+                if intent.phase == "intent_started" and not dest_verified:
+                    dest_matches_before = (dest_node is None and not intent.had_previous_dest) or (
+                        dest_node is not None
+                        and intent.dest_before_dump is not None
+                        and _node_state_digest(dest_node)
+                        == _node_state_digest(intent.dest_before_dump)
+                    )
+                    if dest_matches_before:
+                        self._emit_transfer_ledger_event(
+                            EventType.TRANSACTION_COMPENSATED,
+                            {
+                                "tier_transfer_ledger": True,
+                                "transfer_id": intent.transfer_id,
+                                "phase": "compensated",
+                                "node_id": intent.node_id,
+                                "from_tier": str(intent.from_tier),
+                                "to_tier": str(intent.to_tier),
+                                "note": "crashed_before_dest_commit",
+                            },
+                            author=author,
+                            extra_ws=dest_ws,
+                        )
+                        with self._transfer_lock:
+                            self._pending_transfers.pop(intent.transfer_id, None)
+                        reconciled += 1
+                        continue
+
+                if not dest_verified:
+                    # Destination missing or diverged: NEVER delete valid source copy!
+                    self._record_unresolved_transfer(
+                        dest_ws=dest_ws,
+                        entry=UnresolvedTierTransfer(
+                            node_id=intent.node_id,
+                            from_tier=intent.from_tier,
+                            to_tier=intent.to_tier,
+                            dest_tx_id=intent.dest_tx_id,
+                            dest_before_version=intent.dest_before_version,
+                            dest_after_version=intent.dest_after_version,
+                            had_previous_dest=intent.had_previous_dest,
+                            reason="reconcile_dest_missing_or_diverged",
+                            timestamp=time.time(),
+                            transfer_id=intent.transfer_id,
+                            src_digest=intent.src_digest,
+                        ),
+                        author=author,
+                    )
+                    continue
+
+                source_raced_in_store = intent.src_seq > 0 and _store_touched_node_after(
+                    source_ws.event_store,
+                    intent.node_id,
+                    after_seq=intent.src_seq,
+                    exclude_transfer_id=intent.transfer_id,
+                )
+                if _node_state_digest(src_node) != intent.src_digest or source_raced_in_store:
+                    # Source changed concurrently after transfer started: preserve newer source!
+                    self._record_unresolved_transfer(
+                        dest_ws=dest_ws,
+                        entry=UnresolvedTierTransfer(
+                            node_id=intent.node_id,
+                            from_tier=intent.from_tier,
+                            to_tier=intent.to_tier,
+                            dest_tx_id=intent.dest_tx_id,
+                            dest_before_version=intent.dest_before_version,
+                            dest_after_version=intent.dest_after_version,
+                            had_previous_dest=intent.had_previous_dest,
+                            reason="reconcile_source_modified_after_staging",
+                            timestamp=time.time(),
+                            transfer_id=intent.transfer_id,
+                            src_digest=intent.src_digest,
+                        ),
+                        author=author,
+                    )
+                    continue
+
+                reconcile_precond_reason: list[str] = []
+
+                def _reconcile_atomic_precondition() -> None:
+                    src_store = source_ws.event_store
+                    src_sync = getattr(src_store, "_sync_tail_from_db", None)
+                    if callable(src_sync):
+                        src_sync(force=True)
+                    dest_store = dest_ws.event_store
+                    dest_sync = getattr(dest_store, "_sync_tail_from_db", None)
+                    if callable(dest_sync):
+                        dest_sync(force=True)
+                    if (
+                        intent.src_seq > 0
+                        and _store_touched_node_after(
+                            src_store,
+                            intent.node_id,
+                            after_seq=intent.src_seq,
+                            exclude_transfer_id=intent.transfer_id,
+                        )
+                    ) or _node_state_digest(src_node) != intent.src_digest:
+                        reconcile_precond_reason.append("reconcile_source_modified_after_staging")
+                        raise RuntimeError("cas_precondition_failed:source_modified_after_staging")
+                    if not self._confirm_dest_transfer_evidence(dest_ws, intent):
+                        reconcile_precond_reason.append("reconcile_dest_missing_or_diverged")
+                        raise RuntimeError("cas_precondition_failed:dest_missing_or_diverged")
+
+                dest_fence = (
+                    dest_ws.event_store
+                    if dest_ws.event_store is not source_ws.event_store
+                    else None
+                )
+                removed = source_ws.commit_operations(
+                    [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=intent.node_id)],
+                    author=author,
+                    grant=self.system_grant,
+                    metadata={
+                        "tier_transfer": "demote_source_remove",
+                        "transfer_id": intent.transfer_id,
+                        "expected_digest": intent.src_digest,
+                    },
+                    storage_precondition=_reconcile_atomic_precondition,
+                    external_fence_store=dest_fence,
+                )
+                if removed.is_committed:
+                    self._emit_transfer_ledger_event(
+                        EventType.TRANSACTION_COMMITTED,
+                        {
+                            "tier_transfer_ledger": True,
+                            "transfer_id": intent.transfer_id,
+                            "phase": "committed",
+                            "node_id": intent.node_id,
+                            "from_tier": str(intent.from_tier),
+                            "to_tier": str(intent.to_tier),
+                        },
+                        author=author,
+                        extra_ws=dest_ws,
+                    )
+                    with self._transfer_lock:
+                        self._pending_transfers.pop(intent.transfer_id, None)
+                    reconciled += 1
+                elif reconcile_precond_reason:
+                    self._record_unresolved_transfer(
+                        dest_ws=dest_ws,
+                        entry=UnresolvedTierTransfer(
+                            node_id=intent.node_id,
+                            from_tier=intent.from_tier,
+                            to_tier=intent.to_tier,
+                            dest_tx_id=intent.dest_tx_id,
+                            dest_before_version=intent.dest_before_version,
+                            dest_after_version=intent.dest_after_version,
+                            had_previous_dest=intent.had_previous_dest,
+                            reason=reconcile_precond_reason[0],
+                            timestamp=time.time(),
+                            transfer_id=intent.transfer_id,
+                            src_digest=intent.src_digest,
+                        ),
+                        author=author,
+                    )
+        return reconciled
 
     def get_retention_policy(self, tier: WorkspaceTier) -> TierRetentionPolicy:
         """Return the active retention and capacity policy for ``tier``."""
@@ -650,9 +1140,8 @@ class TieredWorkspace:
         Returns:
             True if the node was promoted successfully.
         """
-        source_node = self._find_node_in_tier(node_id, from_tier)
-        if source_node is None:
-            logger.warning("promote: node %s not found in %s", node_id, from_tier)
+        if from_tier == to_tier or _TIER_RANK[from_tier] >= _TIER_RANK[to_tier]:
+            logger.warning("promote: invalid tier direction %s -> %s", from_tier, to_tier)
             return False
 
         dest_ws = self.get_tier(to_tier)
@@ -660,23 +1149,34 @@ class TieredWorkspace:
             logger.warning("promote: invalid destination tier %s", to_tier)
             return False
 
-        # Copy the node to the destination tier
-        promoted = source_node.model_copy(deep=True)
-        result = dest_ws.commit_operations(
-            [
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=promoted.id,
-                    node_data=promoted.model_dump(),
-                )
-            ],
-            author=f"promotion:{from_tier}→{to_tier}",
-            grant=self.system_grant,
-            metadata={"tier_transfer": "promote", "from": str(from_tier), "to": str(to_tier)},
-        )
-        if not result.is_committed:
-            logger.warning("promote: transaction rejected for node %s → %s", node_id, to_tier)
+        source_ws = self.get_tier(from_tier)
+        if source_ws is not None and (source_ws is dest_ws or source_ws.graph is dest_ws.graph):
+            logger.warning("promote: source and destination share workspace/graph")
             return False
+
+        lock_targets = [dest_ws] + ([source_ws] if source_ws is not None else [])
+        with _acquire_tier_locks(*lock_targets):
+            source_node = self._find_node_in_tier(node_id, from_tier)
+            if source_node is None:
+                logger.warning("promote: node %s not found in %s", node_id, from_tier)
+                return False
+
+            promoted = source_node.model_copy(deep=True)
+            result = dest_ws.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=promoted.id,
+                        node_data=promoted.model_dump(),
+                    )
+                ],
+                author=f"promotion:{from_tier}→{to_tier}",
+                grant=self.system_grant,
+                metadata={"tier_transfer": "promote", "from": str(from_tier), "to": str(to_tier)},
+            )
+            if not result.is_committed:
+                logger.warning("promote: transaction rejected for node %s → %s", node_id, to_tier)
+                return False
 
         logger.info(
             "Promoted node %s from %s to %s",
@@ -697,124 +1197,582 @@ class TieredWorkspace:
         """Promote multiple nodes in chunked atomic transactions, skipping unchanged entries."""
         if not node_ids:
             return 0
+        if from_tier == to_tier or _TIER_RANK[from_tier] >= _TIER_RANK[to_tier]:
+            logger.warning("promote_batch: invalid tier direction %s -> %s", from_tier, to_tier)
+            return 0
         dest_ws = self.get_tier(to_tier)
         if dest_ws is None:
             logger.warning("promote_batch: invalid destination tier %s", to_tier)
             return 0
-
-        seen: set[str] = set()
-        ops: list[TransactionOperation] = []
-        for node_id in node_ids:
-            if node_id in seen:
-                continue
-            seen.add(node_id)
-            source_node = self._find_node_in_tier(node_id, from_tier)
-            if source_node is None:
-                continue
-            promoted_dump = source_node.model_copy(deep=True).model_dump()
-            existing = dest_ws.get_node(source_node.id)
-            if existing is not None and existing.model_dump() == promoted_dump:
-                continue
-            ops.append(
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=source_node.id,
-                    node_data=promoted_dump,
-                )
-            )
-        if not ops:
+        source_ws = self.get_tier(from_tier)
+        if source_ws is not None and (source_ws is dest_ws or source_ws.graph is dest_ws.graph):
+            logger.warning("promote_batch: source and destination share workspace/graph")
             return 0
 
-        promoted_count = 0
-        chunk_lim = max(1, int(batch_size))
-        grant = self.system_grant
-        author = f"promotion:{from_tier}→{to_tier}"
-        meta = {"tier_transfer": "promote", "from": str(from_tier), "to": str(to_tier)}
-        for i in range(0, len(ops), chunk_lim):
-            chunk = ops[i : i + chunk_lim]
-            result = dest_ws.commit_operations(chunk, author=author, grant=grant, metadata=meta)
-            if result.is_committed:
-                promoted_count += len(chunk)
-            else:
-                logger.warning(
-                    "promote_batch: chunk rejected (%d ops) %s → %s",
-                    len(chunk),
-                    from_tier,
-                    to_tier,
+        lock_targets = [dest_ws] + ([source_ws] if source_ws is not None else [])
+        with _acquire_tier_locks(*lock_targets):
+            seen: set[str] = set()
+            ops: list[TransactionOperation] = []
+            for node_id in node_ids:
+                if node_id in seen:
+                    continue
+                seen.add(node_id)
+                source_node = self._find_node_in_tier(node_id, from_tier)
+                if source_node is None:
+                    continue
+                promoted_dump = source_node.model_copy(deep=True).model_dump()
+                existing = dest_ws.get_node(source_node.id)
+                if existing is not None and existing.model_dump() == promoted_dump:
+                    continue
+                ops.append(
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=source_node.id,
+                        node_data=promoted_dump,
+                    )
                 )
-        return promoted_count
+            if not ops:
+                return 0
+
+            promoted_count = 0
+            chunk_lim = max(1, int(batch_size))
+            grant = self.system_grant
+            author = f"promotion:{from_tier}→{to_tier}"
+            meta = {"tier_transfer": "promote", "from": str(from_tier), "to": str(to_tier)}
+            for i in range(0, len(ops), chunk_lim):
+                chunk = ops[i : i + chunk_lim]
+                result = dest_ws.commit_operations(chunk, author=author, grant=grant, metadata=meta)
+                if result.is_committed:
+                    promoted_count += len(chunk)
+                else:
+                    logger.warning(
+                        "promote_batch: chunk rejected (%d ops) %s → %s",
+                        len(chunk),
+                        from_tier,
+                        to_tier,
+                    )
+            return promoted_count
+
+    def _record_unresolved_transfer(
+        self,
+        *,
+        dest_ws: HCIRWorkspaceState,
+        entry: UnresolvedTierTransfer,
+        author: str,
+        extra_data: dict[str, Any] | None = None,
+    ) -> None:
+        with self._transfer_lock:
+            self._unresolved_transfers.append(entry)
+            self._pending_transfers.pop(entry.transfer_id, None)
+        payload: dict[str, Any] = {
+            "tier_transfer_ledger": True,
+            "unresolved_tier_transfer": True,
+            "transfer_id": entry.transfer_id,
+            "phase": "unresolved",
+            "node_id": entry.node_id,
+            "from_tier": str(entry.from_tier),
+            "to_tier": str(entry.to_tier),
+            "dest_tx_id": entry.dest_tx_id,
+            "dest_before_version": entry.dest_before_version,
+            "dest_after_version": entry.dest_after_version,
+            "had_previous_dest": entry.had_previous_dest,
+            "src_digest": entry.src_digest,
+            "reason": entry.reason,
+        }
+        if extra_data:
+            payload.update(extra_data)
+        self._emit_transfer_ledger_event(
+            EventType.TRANSACTION_REJECTED,
+            payload,
+            author=f"{author}:compensate",
+            extra_ws=dest_ws,
+        )
 
     def demote(
         self,
         node_id: str,
         from_tier: WorkspaceTier,
         to_tier: WorkspaceTier,
+        *,
+        allow_volatile_demotion: bool = False,
     ) -> bool:
-        """Demote a node from one tier to a lower tier.
+        """Demote a node from one tier to a strictly lower tier.
 
-        The node is moved — removed from source, added to destination.
+        Acquires source and destination transaction locks around before-image
+        capture, destination commit, post-commit version capture, source CAS
+        verification/removal, durable transfer intent logging, and fenced
+        compensation on partial failure. Refuses durable-to-volatile destructive
+        transfers by default so canonical transient tiers cannot drop the last durable copy.
         """
-        source_ws = self.get_tier(from_tier)
-        if source_ws is None:
+        if from_tier == to_tier or _TIER_RANK[from_tier] <= _TIER_RANK[to_tier]:
+            logger.warning("demote: invalid tier direction %s -> %s", from_tier, to_tier)
             return False
 
-        node = source_ws.get_node(node_id)
-        if node is None:
+        source_ws = self.get_tier(from_tier)
+        if source_ws is None:
             return False
 
         dest_ws = self.get_tier(to_tier)
         if dest_ws is None:
             return False
 
-        # Move: add to destination first, then remove from source (each atomic per tier)
-        author = f"demotion:{from_tier}→{to_tier}"
-        moved = dest_ws.commit_operations(
-            [
-                TransactionOperation(
-                    op=TransactionOp.UPSERT_NODE,
-                    node_id=node_id,
-                    node_data=node.model_copy(deep=True).model_dump(),
-                )
-            ],
-            author=author,
-            grant=self.system_grant,
-            metadata={"tier_transfer": "demote", "from": str(from_tier), "to": str(to_tier)},
-        )
-        if not moved.is_committed:
+        if source_ws is dest_ws or source_ws.graph is dest_ws.graph:
+            logger.warning("demote: source and destination resolve to the same workspace")
             return False
-        removed = source_ws.commit_operations(
-            [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
-            author=author,
-            grant=self.system_grant,
-        )
-        if not removed.is_committed:
+
+        assert_no_aliased_sqlite_stores(source_ws, dest_ws)
+
+        if (
+            not allow_volatile_demotion
+            and _is_durable_event_store(source_ws.event_store)
+            and not _is_durable_event_store(dest_ws.event_store)
+        ):
+            logger.warning(
+                "demote: refusing durable->volatile transfer of node %s (%s -> %s) "
+                "without durable destination store",
+                node_id,
+                from_tier,
+                to_tier,
+            )
+            return False
+
+        author = f"demotion:{from_tier}→{to_tier}"
+        transfer_id = f"xfer_{uuid.uuid4().hex[:12]}"
+
+        with _acquire_tier_locks(source_ws, dest_ws):
+            node = source_ws.get_node(node_id)
+            if node is None:
+                return False
+
+            src_seq_initial = (
+                source_ws.event_store.latest_sequence() if source_ws.event_store is not None else 0
+            )
+            src_snapshot = node.model_copy(deep=True)
+            src_digest = _node_state_digest(src_snapshot)
+            src_dump = src_snapshot.model_dump()
+
+            dest_before_node = dest_ws.get_node(node_id)
+            dest_before_dump = (
+                dest_before_node.model_copy(deep=True).model_dump()
+                if dest_before_node is not None
+                else None
+            )
+            seen_edges: dict[str, HCIREdge] = {}
+            for edge in dest_ws.graph.edges_from(node_id):
+                seen_edges[edge.id] = edge
+            for edge in dest_ws.graph.edges_to(node_id):
+                seen_edges[edge.id] = edge
+            dest_before_edges = [
+                edge.model_copy(deep=True).model_dump() for edge in seen_edges.values()
+            ]
+            dest_before_version = dest_ws.current_version
+
+            self._emit_transfer_ledger_event(
+                EventType.TRANSACTION_COMMITTED,
+                {
+                    "tier_transfer_ledger": True,
+                    "transfer_id": transfer_id,
+                    "phase": "intent_started",
+                    "node_id": node_id,
+                    "from_tier": str(from_tier),
+                    "to_tier": str(to_tier),
+                    "src_digest": src_digest,
+                    "src_seq": src_seq_initial,
+                    "dest_before_version": dest_before_version,
+                    "dest_before_dump": dest_before_dump,
+                    "dest_before_edges": dest_before_edges,
+                    "had_previous_dest": dest_before_dump is not None,
+                },
+                author=author,
+                extra_ws=dest_ws,
+                required=True,
+            )
+
+            moved = dest_ws.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=node_id,
+                        node_data=src_dump,
+                    )
+                ],
+                author=author,
+                grant=self.system_grant,
+                metadata={
+                    "tier_transfer": "demote",
+                    "transfer_id": transfer_id,
+                    "from": str(from_tier),
+                    "to": str(to_tier),
+                },
+            )
+            if not moved.is_committed:
+                self._emit_transfer_ledger_event(
+                    EventType.TRANSACTION_REJECTED,
+                    {
+                        "tier_transfer_ledger": True,
+                        "transfer_id": transfer_id,
+                        "phase": "compensated",
+                        "node_id": node_id,
+                        "from_tier": str(from_tier),
+                        "to_tier": str(to_tier),
+                        "reason": "destination_commit_rejected",
+                    },
+                    author=author,
+                    extra_ws=dest_ws,
+                )
+                return False
+
+            dest_after_version = int(
+                getattr(moved, "result_version", None) or dest_ws.current_version
+            )
+            dest_seq_after = (
+                dest_ws.event_store.latest_sequence() if dest_ws.event_store is not None else 0
+            )
+            self._emit_transfer_ledger_event(
+                EventType.TRANSACTION_COMMITTED,
+                {
+                    "tier_transfer_ledger": True,
+                    "transfer_id": transfer_id,
+                    "phase": "dest_committed",
+                    "node_id": node_id,
+                    "from_tier": str(from_tier),
+                    "to_tier": str(to_tier),
+                    "src_digest": src_digest,
+                    "dest_tx_id": str(moved.tx_id),
+                    "dest_before_version": dest_before_version,
+                    "dest_after_version": dest_after_version,
+                    "had_previous_dest": dest_before_dump is not None,
+                },
+                author=author,
+                extra_ws=dest_ws,
+            )
+
+            # Condition source removal on exact copied source snapshot AND zero external store races
+            current_source = source_ws.get_node(node_id)
+            source_store_raced = _store_touched_node_after(
+                source_ws.event_store,
+                node_id,
+                after_seq=src_seq_initial,
+                exclude_transfer_id=transfer_id,
+            )
+            dest_store_raced = _store_touched_node_after(
+                dest_ws.event_store,
+                node_id,
+                after_seq=dest_seq_after,
+                exclude_transfer_id=transfer_id,
+            )
+            source_cas_ok = (
+                current_source is not None
+                and _node_state_digest(current_source) == src_digest
+                and not source_store_raced
+            )
+            source_exc: Exception | None = None
+            removed = None
+            cas_conflict = False
+            src_seq_before = (
+                source_ws.event_store.latest_sequence() if source_ws.event_store is not None else 0
+            )
+            dest_precond_intent = TierTransferIntent(
+                transfer_id=transfer_id,
+                node_id=node_id,
+                from_tier=from_tier,
+                to_tier=to_tier,
+                phase="dest_committed",
+                src_digest=src_digest,
+                dest_tx_id=str(moved.tx_id),
+                dest_before_version=dest_before_version,
+                dest_after_version=dest_after_version,
+                had_previous_dest=dest_before_dump is not None,
+                src_seq=src_seq_initial,
+            )
+            precond_failures: list[str] = []
+
+            def _demote_atomic_precondition() -> None:
+                src_store = source_ws.event_store
+                src_sync = getattr(src_store, "_sync_tail_from_db", None)
+                if callable(src_sync):
+                    src_sync(force=True)
+                dest_store = dest_ws.event_store
+                dest_sync = getattr(dest_store, "_sync_tail_from_db", None)
+                if callable(dest_sync):
+                    dest_sync(force=True)
+                live_src = source_ws.get_node(node_id)
+                if (
+                    live_src is None
+                    or _node_state_digest(live_src) != src_digest
+                    or _store_touched_node_after(
+                        src_store,
+                        node_id,
+                        after_seq=src_seq_initial,
+                        exclude_transfer_id=transfer_id,
+                    )
+                ):
+                    precond_failures.append("source_raced")
+                    raise RuntimeError("cas_precondition_failed:source_raced")
+                if _store_touched_node_after(
+                    dest_store,
+                    node_id,
+                    after_seq=dest_seq_after,
+                    exclude_transfer_id=transfer_id,
+                ) or not self._confirm_dest_transfer_evidence(dest_ws, dest_precond_intent):
+                    precond_failures.append("dest_raced")
+                    raise RuntimeError("cas_precondition_failed:dest_raced")
+
+            if not source_cas_ok or dest_store_raced:
+                cas_conflict = True
+                if dest_store_raced:
+                    entry = UnresolvedTierTransfer(
+                        node_id=node_id,
+                        from_tier=from_tier,
+                        to_tier=to_tier,
+                        dest_tx_id=str(moved.tx_id),
+                        dest_before_version=dest_before_version,
+                        dest_after_version=dest_after_version,
+                        had_previous_dest=dest_before_dump is not None,
+                        reason="intervening_write_on_destination",
+                        timestamp=time.time(),
+                        transfer_id=transfer_id,
+                        src_digest=src_digest,
+                    )
+                    self._record_unresolved_transfer(dest_ws=dest_ws, entry=entry, author=author)
+                    raise RuntimeError(
+                        f"TieredWorkspace.demote destination modified concurrently after dest_committed for {node_id}"
+                    )
+            else:
+                try:
+                    dest_fence = (
+                        dest_ws.event_store
+                        if dest_ws.event_store is not source_ws.event_store
+                        else None
+                    )
+                    removed = source_ws.commit_operations(
+                        [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
+                        author=author,
+                        grant=self.system_grant,
+                        metadata={
+                            "tier_transfer": "demote_source_remove",
+                            "transfer_id": transfer_id,
+                            "expected_digest": src_digest,
+                        },
+                        storage_precondition=_demote_atomic_precondition,
+                        external_fence_store=dest_fence,
+                    )
+                    if precond_failures:
+                        if "source_raced" in precond_failures:
+                            cas_conflict = True
+                        if "dest_raced" in precond_failures:
+                            dest_store_raced = True
+                except Exception as exc:
+                    source_exc = exc
+
+            if source_exc is None and removed is not None and removed.is_committed:
+                self._emit_transfer_ledger_event(
+                    EventType.TRANSACTION_COMMITTED,
+                    {
+                        "tier_transfer_ledger": True,
+                        "transfer_id": transfer_id,
+                        "phase": "committed",
+                        "node_id": node_id,
+                        "from_tier": str(from_tier),
+                        "to_tier": str(to_tier),
+                        "dest_tx_id": str(moved.tx_id),
+                    },
+                    author=author,
+                    extra_ws=dest_ws,
+                )
+                logger.info("Demoted node %s from %s to %s", node_id, from_tier, to_tier)
+                return True
+
+            # Require BOTH absence AND durable NODE_REMOVED event evidence before accepting source delete!
+            if source_exc is not None and source_ws.get_node(node_id) is None:
+                dest_current = dest_ws.get_node(node_id)
+                durable_removed = self._has_source_remove_evidence(
+                    source_ws, node_id, after_seq=src_seq_before, transfer_id=transfer_id
+                )
+                if (
+                    durable_removed
+                    and dest_current is not None
+                    and _node_state_digest(dest_current) == src_digest
+                ):
+                    self._emit_transfer_ledger_event(
+                        EventType.TRANSACTION_COMMITTED,
+                        {
+                            "tier_transfer_ledger": True,
+                            "transfer_id": transfer_id,
+                            "phase": "committed",
+                            "node_id": node_id,
+                            "from_tier": str(from_tier),
+                            "to_tier": str(to_tier),
+                            "dest_tx_id": str(moved.tx_id),
+                            "note": f"source_durable_before_exc:{type(source_exc).__name__}",
+                        },
+                        author=author,
+                        extra_ws=dest_ws,
+                    )
+                    logger.warning(
+                        "Demote source removal durably succeeded before post-commit exception %s "
+                        "for node %s (%s -> %s); keeping destination copy",
+                        type(source_exc).__name__,
+                        node_id,
+                        from_tier,
+                        to_tier,
+                    )
+                    return True
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=f"ambiguous_source_post_commit:{type(source_exc).__name__}",
+                    timestamp=time.time(),
+                    transfer_id=transfer_id,
+                    src_digest=src_digest,
+                )
+                self._record_unresolved_transfer(dest_ws=dest_ws, entry=entry, author=author)
+                raise RuntimeError(
+                    f"TieredWorkspace.demote source removal outcome ambiguous for node {node_id} "
+                    f"({from_tier} -> {to_tier})"
+                ) from source_exc
+
             logger.warning(
                 "Demote source removal failed for node %s (%s -> %s); compensating destination",
                 node_id,
                 from_tier,
                 to_tier,
             )
-            comp = dest_ws.commit_operations(
-                [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
-                author=f"{author}:compensate",
-                grant=self.system_grant,
-            )
-            if not comp.is_committed:
-                logger.error(
-                    "TieredWorkspace.demote compensation failed for node %s (%s -> %s): %s",
-                    node_id,
-                    from_tier,
-                    to_tier,
-                    comp.status,
+            if dest_ws.current_version != dest_after_version or dest_store_raced:
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=(
+                        "source_cas_conflict_and_dest_modified"
+                        if cas_conflict
+                        else "intervening_write_on_destination"
+                    ),
+                    timestamp=time.time(),
+                    transfer_id=transfer_id,
+                    src_digest=src_digest,
                 )
+                self._record_unresolved_transfer(
+                    dest_ws=dest_ws,
+                    entry=entry,
+                    author=author,
+                    extra_data={
+                        "expected_version": dest_after_version,
+                        "actual_version": dest_ws.current_version,
+                    },
+                )
+                msg = (
+                    f"TieredWorkspace.demote compensation conflict for node {node_id} "
+                    f"({from_tier} -> {to_tier}): destination modified concurrently"
+                )
+                if source_exc is not None:
+                    raise RuntimeError(msg) from source_exc
+                raise RuntimeError(msg)
+
+            if dest_before_dump is not None:
+                comp_ops: list[TransactionOperation] = [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=node_id,
+                        node_data=dest_before_dump,
+                    )
+                ]
+                for edge_dump in dest_before_edges:
+                    edge_id = str(edge_dump.get("id", ""))
+                    if edge_id and dest_ws.get_edge(edge_id) is None:
+                        comp_ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.ADD_EDGE,
+                                edge_id=edge_id,
+                                edge_data=edge_dump,
+                            )
+                        )
+            else:
+                comp_ops = [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)]
+
+            comp_meta = {
+                "tier_transfer": "demote_compensate",
+                "transfer_id": transfer_id,
+                "from": str(from_tier),
+                "to": str(to_tier),
+                "restored_previous_dest": dest_before_dump is not None,
+            }
+            try:
+                comp = dest_ws.commit_operations(
+                    comp_ops,
+                    author=f"{author}:compensate",
+                    grant=self.system_grant,
+                    metadata=comp_meta,
+                )
+            except Exception as comp_exc:
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=f"compensation_exception:{type(comp_exc).__name__}",
+                    timestamp=time.time(),
+                    transfer_id=transfer_id,
+                    src_digest=src_digest,
+                )
+                self._record_unresolved_transfer(dest_ws=dest_ws, entry=entry, author=author)
+                raise RuntimeError(
+                    f"TieredWorkspace.demote compensation failed for node {node_id} "
+                    f"({from_tier} -> {to_tier}): {comp_exc}"
+                ) from comp_exc
+
+            if not comp.is_committed:
+                entry = UnresolvedTierTransfer(
+                    node_id=node_id,
+                    from_tier=from_tier,
+                    to_tier=to_tier,
+                    dest_tx_id=str(moved.tx_id),
+                    dest_before_version=dest_before_version,
+                    dest_after_version=dest_after_version,
+                    had_previous_dest=dest_before_dump is not None,
+                    reason=f"compensation_status:{comp.status}",
+                    timestamp=time.time(),
+                    transfer_id=transfer_id,
+                    src_digest=src_digest,
+                )
+                self._record_unresolved_transfer(dest_ws=dest_ws, entry=entry, author=author)
                 raise RuntimeError(
                     f"TieredWorkspace.demote compensation failed for node {node_id} "
                     f"({from_tier} -> {to_tier}): {comp.status}"
                 )
-            return False
 
-        logger.info("Demoted node %s from %s to %s", node_id, from_tier, to_tier)
-        return True
+            self._emit_transfer_ledger_event(
+                EventType.TRANSACTION_COMPENSATED,
+                {
+                    "tier_transfer_ledger": True,
+                    "transfer_id": transfer_id,
+                    "phase": "compensated",
+                    "node_id": node_id,
+                    "from_tier": str(from_tier),
+                    "to_tier": str(to_tier),
+                    "dest_tx_id": str(moved.tx_id),
+                    "restored_previous_dest": dest_before_dump is not None,
+                    "cas_conflict": cas_conflict,
+                },
+                author=f"{author}:compensate",
+                extra_ws=dest_ws,
+            )
+
+            if source_exc is not None:
+                raise source_exc
+            return False
 
     # ── Cross-Tier Queries ───────────────────────────────────────────
 
@@ -823,47 +1781,61 @@ class TieredWorkspace:
         query: GraphQuery,
         tiers: list[WorkspaceTier] | None = None,
     ) -> QueryResult:
-        """Execute a query across multiple workspace tiers.
+        """Execute a deterministic bounded query across multiple workspace tiers.
 
-        Results are merged with persistent results first,
-        then brain, then working frames.
-
-        Args:
-            query: The graph query to execute.
-            tiers: Which tiers to search (default: all).
-
-        Returns:
-            Combined QueryResult from all specified tiers.
+        Results are merged in tier precedence order (``PERSISTENT``, then ``BRAIN``,
+        then active ``WORKING`` frames, then ``META``), deduplicating by ``node.id``,
+        enforcing a single global ``query.limit``, and reporting exact truncation.
         """
-        search_tiers = tiers or [
-            WorkspaceTier.PERSISTENT,
-            WorkspaceTier.BRAIN,
-            WorkspaceTier.WORKING,
-            WorkspaceTier.META,
-        ]
+        if isinstance(query.limit, bool) or not isinstance(query.limit, int) or query.limit < 0:
+            raise ValueError(f"GraphQuery limit must be a non-negative int, got {query.limit!r}")
 
+        if tiers is None:
+            search_tiers = [
+                WorkspaceTier.PERSISTENT,
+                WorkspaceTier.BRAIN,
+                WorkspaceTier.WORKING,
+                WorkspaceTier.META,
+            ]
+        else:
+            search_tiers = list(dict.fromkeys(tiers))
+
+        if not search_tiers:
+            return QueryResult(nodes=[], total_matches=0, truncated=False)
+
+        sub_query = replace(query, limit=query.limit + 1)
         all_nodes: list[HCIRNode] = []
         seen_ids: set[str] = set()
+        truncated = False
 
         for tier in search_tiers:
-            if tier == WorkspaceTier.WORKING:
-                # Search all active task frames
-                for frame in self.working.active_frames:
-                    result = frame.workspace.query(query)
-                    for node in result.nodes:
-                        if node.id not in seen_ids:
-                            all_nodes.append(node)
-                            seen_ids.add(node.id)
-            else:
-                ws = self.get_tier(tier)
-                if ws is not None:
-                    result = ws.query(query)
-                    for node in result.nodes:
-                        if node.id not in seen_ids:
-                            all_nodes.append(node)
-                            seen_ids.add(node.id)
+            workspaces = (
+                [frame.workspace for frame in self.working.active_frames]
+                if tier == WorkspaceTier.WORKING
+                else [ws]
+                if (ws := self.get_tier(tier)) is not None
+                else []
+            )
+            for workspace in workspaces:
+                result = workspace.query(sub_query)
+                for node in result.nodes:
+                    if node.id in seen_ids:
+                        continue
+                    if len(all_nodes) >= query.limit:
+                        truncated = True
+                        break
+                    all_nodes.append(node)
+                    seen_ids.add(node.id)
+                if truncated:
+                    break
+            if truncated:
+                break
 
-        return QueryResult(nodes=all_nodes, total_matches=len(all_nodes))
+        return QueryResult(
+            nodes=all_nodes,
+            total_matches=len(all_nodes),
+            truncated=truncated,
+        )
 
     # ── Lifecycle ────────────────────────────────────────────────────
 

@@ -25,11 +25,13 @@ class TrustChain:
         owner_identity: NodeIdentity | None = None,
         *,
         pinned_owner_public_key_b64: str | None = None,
+        require_pinned_owner: bool = False,
     ):
         self._owner_identity = owner_identity
         self._pinned_owner_public_key_b64 = pinned_owner_public_key_b64 or (
             owner_identity.public_key_b64 if owner_identity is not None else None
         )
+        self._require_pinned_owner = require_pinned_owner
 
     @property
     def has_owner(self) -> bool:
@@ -75,7 +77,7 @@ class TrustChain:
                 return False
             effective_owner_key = self._pinned_owner_public_key_b64
         else:
-            if not owner_public_key_b64:
+            if self._require_pinned_owner or not owner_public_key_b64:
                 return False
             effective_owner_key = owner_public_key_b64
 

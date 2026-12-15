@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections import deque
 from collections.abc import Sequence
@@ -32,6 +33,8 @@ from hbllm.hcir.stores.span_store import ISpanStore, VerbatimSpan
 from hbllm.hcir.tier_types import WorkspaceTier
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
+
+logger = logging.getLogger(__name__)
 
 try:
     from hbllm_knowledge_graph import (  # type: ignore[import-not-found]
@@ -1028,6 +1031,37 @@ class HierarchicalCorpusIndex:
         pending_nodes: list[TransactionOperation] = []
         pending_edges: list[TransactionOperation] = []
         pending_graph_edges: list[EdgeBatchItem] = []
+        committed_tx_ids: list[str] = []
+
+        def _rollback_committed_batches() -> None:
+            if target_ws is None:
+                committed_tx_ids.clear()
+                return
+            tm = getattr(target_ws, "transaction_manager", None)
+            if tm is None:
+                committed_tx_ids.clear()
+                return
+            failed_txs: list[str] = []
+            for tx_id in reversed(committed_tx_ids):
+                try:
+                    rb_res = tm.rollback(tx_id, reason="hierarchical_index_rollback")
+                    if rb_res is None or getattr(rb_res, "is_committed", False) is not True:
+                        failed_txs.append(tx_id)
+                        logger.error(
+                            "HierarchicalCorpusIndex rollback of tx %s did not commit (status=%s)",
+                            tx_id,
+                            getattr(rb_res, "status", "none"),
+                        )
+                except Exception as rb_exc:
+                    failed_txs.append(tx_id)
+                    logger.warning(
+                        "HierarchicalCorpusIndex rollback of tx %s failed: %s", tx_id, rb_exc
+                    )
+            if failed_txs:
+                mark_q = getattr(tm, "mark_quarantined", None)
+                if callable(mark_q):
+                    mark_q(f"HierarchicalCorpusIndex incomplete rollback for tx(s): {failed_txs}")
+            committed_tx_ids.clear()
 
         def _flush_tx() -> None:
             if target_ws is None:
@@ -1044,14 +1078,18 @@ class HierarchicalCorpusIndex:
                         author="hierarchical_index",
                         tenant_id=tenant_id,
                     )
-                    if not getattr(res_nodes, "is_committed", True):
+                    if getattr(res_nodes, "is_committed", False) is not True:
                         raise RuntimeError(
                             f"HierarchicalCorpusIndex node commit rejected: {getattr(res_nodes, 'status', 'rejected')}"
                         )
+                    tx_id = str(getattr(res_nodes, "id", "") or "")
+                    if tx_id:
+                        committed_tx_ids.append(tx_id)
                 except BaseException:
                     for op in pending_nodes:
                         if op.node_id:
                             committed_node_ids.discard(op.node_id)
+                    _rollback_committed_batches()
                     self.remove_document(tenant_id, doc_id)
                     raise
                 pending_nodes.clear()
@@ -1062,11 +1100,15 @@ class HierarchicalCorpusIndex:
                         author="hierarchical_index",
                         tenant_id=tenant_id,
                     )
-                    if not getattr(res_edges, "is_committed", True):
+                    if getattr(res_edges, "is_committed", False) is not True:
                         raise RuntimeError(
                             f"HierarchicalCorpusIndex edge commit rejected: {getattr(res_edges, 'status', 'rejected')}"
                         )
+                    tx_id = str(getattr(res_edges, "id", "") or "")
+                    if tx_id:
+                        committed_tx_ids.append(tx_id)
                 except BaseException:
+                    _rollback_committed_batches()
                     self.remove_document(tenant_id, doc_id)
                     raise
                 pending_edges.clear()

@@ -232,7 +232,7 @@ async def test_device_presence_and_handoff_endpoints(monkeypatch: pytest.MonkeyP
     assert "client_devices" in data
     assert "client_count" in data
 
-    # 2. Register mobile device
+    # 2. Register mobile device with bound active session
     res = client.post(
         "/v1/devices/presence/register",
         json={
@@ -240,6 +240,7 @@ async def test_device_presence_and_handoff_endpoints(monkeypatch: pytest.MonkeyP
             "tenant_id": "tenant-test",
             "device_type": "mobile",
             "capabilities": ["touch", "camera", "gps"],
+            "current_session_id": "sess-xyz",
         },
     )
     assert res.status_code == 200

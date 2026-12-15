@@ -173,3 +173,104 @@ class TestWorkspaceSnapshots:
         snap = ws.create_snapshot()
         assert snap.version == v1 + 1
         assert ws.current_version == v1 + 1
+
+
+class TestQueryBoundaryAndDeterminismLA04:
+    """LA-04 regression tests for nonpositive limits, exact capacity vs truncation, and seed determinism."""
+
+    def test_la04_node_and_edge_limits_and_truncation(self) -> None:
+        from hbllm.hcir.query import EdgeQuery
+
+        ws = HCIRWorkspaceState()
+        for idx in range(3):
+            ws.add_node(GoalNode(id=f"g_{idx}", description=f"Goal {idx}"))
+        ws.add_edge(
+            HCIREdge(
+                id="e_2",
+                sources=["g_0"],
+                targets=["g_2"],
+                edge_type=HCIREdgeType.SUPPORTS,
+            )
+        )
+        ws.add_edge(
+            HCIREdge(
+                id="e_1",
+                sources=["g_0"],
+                targets=["g_1"],
+                edge_type=HCIREdgeType.SUPPORTS,
+            )
+        )
+
+        # Negative limits rejected cleanly at construction and query time
+        with pytest.raises(ValueError, match="non-negative"):
+            GraphQuery(limit=-1)
+        with pytest.raises(ValueError, match="non-negative"):
+            EdgeQuery(limit=-2)
+        q_mut = GraphQuery(limit=1)
+        q_mut.limit = -1
+        with pytest.raises(ValueError, match="non-negative"):
+            ws.query(q_mut)
+
+        # limit=0 returns 0 results, truncated iff matches exist
+        n0_match = ws.query(GraphQuery(node_type=HCIRNodeType.GOAL, limit=0))
+        assert n0_match.nodes == [] and n0_match.total_matches == 0 and n0_match.truncated is True
+        n0_empty = ws.query(GraphQuery(node_type=HCIRNodeType.FACT, limit=0))
+        assert n0_empty.nodes == [] and n0_empty.total_matches == 0 and n0_empty.truncated is False
+
+        e0_match = ws._query_engine.query_edges(EdgeQuery(source_id="g_0", limit=0))
+        assert e0_match.edges == [] and e0_match.total_matches == 0 and e0_match.truncated is True
+        e0_empty = ws._query_engine.query_edges(EdgeQuery(source_id="missing", limit=0))
+        assert e0_empty.edges == [] and e0_empty.total_matches == 0 and e0_empty.truncated is False
+
+        # Exact capacity (N matches at limit=N) is NOT truncated
+        n_exact = ws.query(GraphQuery(node_type=HCIRNodeType.GOAL, limit=3))
+        assert [n.id for n in n_exact.nodes] == ["g_0", "g_1", "g_2"]
+        assert n_exact.total_matches == 3
+        assert n_exact.truncated is False
+
+        e_exact = ws._query_engine.query_edges(EdgeQuery(source_id="g_0", limit=2))
+        assert [e.id for e in e_exact.edges] == ["e_1", "e_2"]
+        assert e_exact.total_matches == 2
+        assert e_exact.truncated is False
+
+        # limit + 1 (3 matches at limit=2; 2 edges at limit=1) sets truncated=True
+        n_trunc = ws.query(GraphQuery(node_type=HCIRNodeType.GOAL, limit=2))
+        assert [n.id for n in n_trunc.nodes] == ["g_0", "g_1"]
+        assert n_trunc.total_matches == 2
+        assert n_trunc.truncated is True
+
+        e_trunc = ws._query_engine.query_edges(EdgeQuery(source_id="g_0", limit=1))
+        assert [e.id for e in e_trunc.edges] == ["e_1"]
+        assert e_trunc.total_matches == 1
+        assert e_trunc.truncated is True
+
+    def test_la04_hash_seed_determinism(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        script = (
+            "import json; "
+            "from hbllm.hcir.graph import GoalNode, HCIREdge, HCIREdgeType, HCIRNodeType; "
+            "from hbllm.hcir.query import EdgeQuery, GraphQuery; "
+            "from hbllm.hcir.workspace import HCIRWorkspaceState; "
+            "ws = HCIRWorkspaceState(); "
+            "[ws.add_node(GoalNode(id=f'z_{i}', description='d')) for i in range(8)]; "
+            "[ws.add_edge(HCIREdge(id=f'ed_{i}', sources=['z_0'], targets=[f'z_{i}'], "
+            "edge_type=HCIREdgeType.SUPPORTS)) for i in range(1, 6)]; "
+            "nr = ws.query(GraphQuery(node_type=HCIRNodeType.GOAL, limit=4)); "
+            "er = ws._query_engine.query_edges(EdgeQuery(source_id='z_0', limit=3)); "
+            "print(json.dumps({'nodes': [n.id for n in nr.nodes], 'edges': [e.id for e in er.edges]}))"
+        )
+        outputs: list[str] = []
+        for seed in ("1", "42", "99999"):
+            env = dict(os.environ, PYTHONHASHSEED=seed)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            outputs.append(proc.stdout.strip())
+        assert len(set(outputs)) == 1

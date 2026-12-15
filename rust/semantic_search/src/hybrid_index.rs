@@ -53,11 +53,12 @@ type BatchSpanItem = (
 struct TenantIndex {
     spans: Vec<SpanRecord>,
     id_to_slot: HashMap<String, usize>,
-    doc_slots: HashMap<String, Vec<usize>>,
+    doc_slots: HashMap<String, HashSet<usize>>,
     postings: HashMap<String, HashMap<usize, usize>>,
     symbol_postings: HashMap<String, HashSet<usize>>,
     doc_freqs: HashMap<String, usize>,
     section_paths: HashMap<String, Vec<String>>,
+    free_slots: Vec<usize>,
     active_count: usize,
     total_doc_len: usize,
 }
@@ -139,6 +140,13 @@ impl TenantIndex {
         self.active_count = self.active_count.saturating_sub(1);
         self.total_doc_len = self.total_doc_len.saturating_sub(rec.doc_len);
         self.id_to_slot.remove(&rec.span_id);
+        self.section_paths.remove(&rec.span_id);
+        if let Some(slots) = self.doc_slots.get_mut(&rec.doc_id) {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.doc_slots.remove(&rec.doc_id);
+            }
+        }
 
         for term in rec.tf.keys() {
             if let Some(p) = self.postings.get_mut(term) {
@@ -162,6 +170,10 @@ impl TenantIndex {
                 }
             }
         }
+        rec.span_id.clear();
+        rec.span_id.shrink_to_fit();
+        rec.doc_id.clear();
+        rec.doc_id.shrink_to_fit();
         rec.text_raw.clear();
         rec.text_raw.shrink_to_fit();
         rec.text_lower.clear();
@@ -178,6 +190,51 @@ impl TenantIndex {
         rec.dense_vec.shrink_to_fit();
         rec.dense_norm = 0.0;
         rec.doc_len = 0;
+        self.free_slots.push(slot);
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.spans.len() <= 1024 || self.active_count.saturating_mul(4) >= self.spans.len() {
+            return;
+        }
+        let old_spans = std::mem::take(&mut self.spans);
+        self.id_to_slot.clear();
+        self.doc_slots.clear();
+        self.postings.clear();
+        self.symbol_postings.clear();
+        self.free_slots.clear();
+        self.spans = Vec::with_capacity(self.active_count);
+
+        for rec in old_spans {
+            if !rec.active {
+                continue;
+            }
+            let new_slot = self.spans.len();
+            self.id_to_slot.insert(rec.span_id.clone(), new_slot);
+            self.doc_slots
+                .entry(rec.doc_id.clone())
+                .or_default()
+                .insert(new_slot);
+            for (term, &count) in &rec.tf {
+                self.postings
+                    .entry(term.clone())
+                    .or_default()
+                    .insert(new_slot, count);
+            }
+            for sym in &rec.sym_keys {
+                self.symbol_postings
+                    .entry(sym.clone())
+                    .or_default()
+                    .insert(new_slot);
+            }
+            self.spans.push(rec);
+        }
+        self.id_to_slot.shrink_to_fit();
+        self.doc_slots.shrink_to_fit();
+        self.postings.shrink_to_fit();
+        self.symbol_postings.shrink_to_fit();
+        self.doc_freqs.shrink_to_fit();
+        self.section_paths.shrink_to_fit();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -189,9 +246,16 @@ impl TenantIndex {
         text: String,
         symbols: Vec<String>,
         dense_vec: Vec<f64>,
+        section_path: Option<Vec<String>>,
     ) {
         if let Some(&old_slot) = self.id_to_slot.get(&span_id) {
             self.remove_slot(old_slot);
+        }
+
+        if let Some(sec) = section_path {
+            if !sec.is_empty() {
+                self.section_paths.insert(span_id.clone(), sec);
+            }
         }
 
         let tokens = tokenize_lower(&text);
@@ -206,8 +270,7 @@ impl TenantIndex {
         let text_lower = text.to_lowercase();
         let dense_norm = l2_norm(&dense_vec);
 
-        let slot = self.spans.len();
-        self.spans.push(SpanRecord {
+        let record = SpanRecord {
             span_id: span_id.clone(),
             doc_id: doc_id.clone(),
             ordinal,
@@ -221,10 +284,19 @@ impl TenantIndex {
             dense_vec,
             dense_norm,
             active: true,
-        });
+        };
+
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            self.spans[reused] = record;
+            reused
+        } else {
+            let s = self.spans.len();
+            self.spans.push(record);
+            s
+        };
 
         self.id_to_slot.insert(span_id, slot);
-        self.doc_slots.entry(doc_id).or_default().push(slot);
+        self.doc_slots.entry(doc_id).or_default().insert(slot);
         self.active_count += 1;
         self.total_doc_len += doc_len;
 
@@ -235,6 +307,7 @@ impl TenantIndex {
         for sym in sym_keys {
             self.symbol_postings.entry(sym).or_default().insert(slot);
         }
+        self.maybe_compact();
     }
 
     fn remove_document(&mut self, doc_id: &str) -> usize {
@@ -248,6 +321,7 @@ impl TenantIndex {
                 removed += 1;
             }
         }
+        self.maybe_compact();
         removed
     }
 
@@ -550,14 +624,15 @@ impl NativeHybridSpanIndex {
         section_path: Option<Vec<String>>,
     ) {
         let idx = self.tenants.entry(tenant_id).or_default();
-        if let Some(sec) = section_path {
-            if sec.is_empty() {
-                idx.section_paths.remove(&span_id);
-            } else {
-                idx.section_paths.insert(span_id.clone(), sec);
-            }
-        }
-        idx.upsert(span_id, doc_id, ordinal, text, symbols, dense_vec);
+        idx.upsert(
+            span_id,
+            doc_id,
+            ordinal,
+            text,
+            symbols,
+            dense_vec,
+            section_path,
+        );
     }
 
     /// Upsert an entire batch of spans across tenants in a single PyO3 call.
@@ -565,14 +640,15 @@ impl NativeHybridSpanIndex {
         let count = items.len();
         for (tenant_id, span_id, doc_id, ordinal, text, symbols, dense_vec, section_path) in items {
             let idx = self.tenants.entry(tenant_id).or_default();
-            if let Some(sec) = section_path {
-                if sec.is_empty() {
-                    idx.section_paths.remove(&span_id);
-                } else {
-                    idx.section_paths.insert(span_id.clone(), sec);
-                }
-            }
-            idx.upsert(span_id, doc_id, ordinal, text, symbols, dense_vec);
+            idx.upsert(
+                span_id,
+                doc_id,
+                ordinal,
+                text,
+                symbols,
+                dense_vec,
+                section_path,
+            );
         }
         count
     }
@@ -592,6 +668,7 @@ impl NativeHybridSpanIndex {
         };
         if let Some(&slot) = t.id_to_slot.get(span_id) {
             t.remove_slot(slot);
+            t.maybe_compact();
             return true;
         }
         false
@@ -634,55 +711,57 @@ impl NativeHybridSpanIndex {
 
     /// Persist all active tenant spans into an atomic compressed `.hbhs` snapshot file.
     fn save_snapshot(&self, path: &str) -> PyResult<usize> {
-        let mut sorted_tenants: Vec<(&str, &TenantIndex)> =
-            self.tenants.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mut sorted_tenants: Vec<(&str, &TenantIndex)> = self
+            .tenants
+            .iter()
+            .filter(|(_, t)| t.active_count > 0)
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
         sorted_tenants.sort_by_key(|(k, _)| *k);
 
-        let payload: Vec<(&str, Vec<crate::snapshot_io::SnapshotSpan>)> = sorted_tenants
-            .into_iter()
-            .filter(|(_, t)| t.active_count > 0)
-            .map(|(tenant_id, t)| {
-                let spans = t
-                    .spans
-                    .iter()
-                    .filter(|s| s.active)
-                    .map(|s| {
-                        let mut symbols: Vec<String> = s.symbols_exact.iter().cloned().collect();
-                        symbols.sort();
-                        let section_path =
-                            t.section_paths.get(&s.span_id).cloned().unwrap_or_default();
-                        crate::snapshot_io::SnapshotSpan {
-                            span_id: s.span_id.clone(),
-                            doc_id: s.doc_id.clone(),
-                            ordinal: s.ordinal,
-                            text: s.text_raw.clone(),
-                            symbols,
-                            section_path,
-                            dense_vec: s.dense_vec.clone(),
-                        }
-                    })
-                    .collect();
-                (tenant_id, spans)
-            })
-            .collect();
-
-        crate::snapshot_io::write_index_snapshot(std::path::Path::new(path), &payload)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+        let empty_sec: Vec<String> = Vec::new();
+        let tenant_count = sorted_tenants.len();
+        let streamed_tenants = sorted_tenants.into_iter().map(|(tenant_id, t)| {
+            let empty_ref = &empty_sec;
+            let iter = t.spans.iter().filter(|s| s.active).map(move |s| {
+                let mut symbols: Vec<&str> = s.symbols_exact.iter().map(String::as_str).collect();
+                symbols.sort_unstable();
+                let sec: &[String] = t
+                    .section_paths
+                    .get(&s.span_id)
+                    .map_or(empty_ref.as_slice(), Vec::as_slice);
+                crate::snapshot_io::SnapshotSpanRef {
+                    span_id: s.span_id.as_str(),
+                    doc_id: s.doc_id.as_str(),
+                    ordinal: s.ordinal,
+                    text: s.text_raw.as_str(),
+                    symbols,
+                    section_path: sec,
+                    dense_vec: s.dense_vec.as_slice(),
+                }
+            });
+            (tenant_id, t.active_count, iter)
+        });
+        crate::snapshot_io::write_index_snapshot_streaming(
+            std::path::Path::new(path),
+            tenant_count,
+            streamed_tenants,
+        )
+        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 
     /// Replace index state from an existing compressed `.hbhs` snapshot file.
     fn load_snapshot(&mut self, path: &str) -> PyResult<usize> {
-        let loaded = crate::snapshot_io::read_index_snapshot(std::path::Path::new(path))
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        self.tenants.clear();
-        let mut total: usize = 0;
-        for (tenant_id, spans) in loaded {
-            let idx = self.tenants.entry(tenant_id).or_default();
-            for s in spans {
-                total += 1;
-                if !s.section_path.is_empty() {
-                    idx.section_paths.insert(s.span_id.clone(), s.section_path);
-                }
+        let mut next_tenants: HashMap<String, TenantIndex> = HashMap::new();
+        let total = crate::snapshot_io::read_index_snapshot_streaming(
+            std::path::Path::new(path),
+            |tid, s| {
+                let idx = next_tenants.entry(tid.to_string()).or_default();
+                let sec = if s.section_path.is_empty() {
+                    None
+                } else {
+                    Some(s.section_path)
+                };
                 idx.upsert(
                     s.span_id,
                     s.doc_id,
@@ -690,9 +769,12 @@ impl NativeHybridSpanIndex {
                     s.text,
                     s.symbols,
                     s.dense_vec,
+                    sec,
                 );
-            }
-        }
+            },
+        )
+        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        self.tenants = next_tenants;
         Ok(total)
     }
 
@@ -799,5 +881,134 @@ mod tests {
             .is_empty());
         assert_eq!(idx.remove_document("t1", "d1"), 1);
         assert_eq!(idx.span_count("t1"), 0);
+        // LA-05: document removal must purge section_paths too
+        assert!(idx.get_section_path("t1", "s0").is_empty());
+    }
+
+    #[test]
+    fn test_la05_la12_section_path_cleanup_slot_reuse_and_compaction() {
+        let mut idx = NativeHybridSpanIndex::new();
+        idx.upsert_span(
+            "t1".into(),
+            "s1".into(),
+            "d1".into(),
+            0,
+            "alpha".into(),
+            vec![],
+            vec![],
+            Some(vec!["sec_a".into()]),
+        );
+        assert_eq!(idx.get_section_path("t1", "s1"), vec!["sec_a".to_string()]);
+
+        // Replace with None clears stale section_path
+        idx.upsert_span(
+            "t1".into(),
+            "s1".into(),
+            "d1".into(),
+            0,
+            "beta".into(),
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(idx.get_section_path("t1", "s1").is_empty());
+
+        // Batch upsert with empty section path clears existing path
+        idx.upsert_spans_batch(vec![(
+            "t1".into(),
+            "s1".into(),
+            "d1".into(),
+            0,
+            "gamma".into(),
+            vec![],
+            vec![],
+            Some(vec!["sec_b".into()]),
+        )]);
+        assert_eq!(idx.get_section_path("t1", "s1"), vec!["sec_b".to_string()]);
+        idx.upsert_spans_batch(vec![(
+            "t1".into(),
+            "s1".into(),
+            "d1".into(),
+            0,
+            "delta".into(),
+            vec![],
+            vec![],
+            Some(vec![]),
+        )]);
+        assert!(idx.get_section_path("t1", "s1").is_empty());
+
+        // Remove span cleans section_paths and allows clean ID reuse
+        idx.upsert_span(
+            "t1".into(),
+            "s_rm".into(),
+            "d2".into(),
+            0,
+            "remove me".into(),
+            vec![],
+            vec![],
+            Some(vec!["stale".into()]),
+        );
+        assert!(idx.remove_span("t1", "s_rm"));
+        assert!(idx.get_section_path("t1", "s_rm").is_empty());
+        idx.upsert_span(
+            "t1".into(),
+            "s_rm".into(),
+            "d2".into(),
+            0,
+            "reused without section".into(),
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(idx.get_section_path("t1", "s_rm").is_empty());
+
+        // LA-12: 500x repeated replacement of the same span_id stays bounded in slot count
+        for i in 0..500usize {
+            idx.upsert_span(
+                "t1".into(),
+                "hot_span".into(),
+                "d_hot".into(),
+                0,
+                format!("iteration_{i}"),
+                vec![format!("sym_{i}")],
+                vec![],
+                Some(vec![format!("s_{i}")]),
+            );
+        }
+        let t1 = idx.tenants.get("t1").unwrap();
+        assert!(
+            t1.spans.len() <= 5,
+            "slots grew unboundedly: {}",
+            t1.spans.len()
+        );
+        assert_eq!(t1.doc_slots.get("d_hot").map(HashSet::len), Some(1));
+
+        // Bulk insert + bulk remove triggers compaction cleanly while preserving live queries
+        for i in 0..1200usize {
+            idx.upsert_span(
+                "t2".into(),
+                format!("sp_{i}"),
+                format!("doc_{i}"),
+                0,
+                format!("token_{i} common_term"),
+                vec![],
+                vec![],
+                None,
+            );
+        }
+        for i in 0..1150usize {
+            assert!(idx.remove_span("t2", &format!("sp_{i}")));
+        }
+        let t2 = idx.tenants.get("t2").unwrap();
+        assert_eq!(t2.active_count, 50);
+        // Compaction fired when active dropped below 1200 / 4 = 300, shrinking 1200 -> 299 slots
+        assert!(
+            t2.spans.len() <= 300,
+            "expected compacted spans <= 300, got {}",
+            t2.spans.len()
+        );
+        let hits = idx.query("t2", "token_1199", 5, None, None, None);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0, "sp_1199");
     }
 }

@@ -18,10 +18,12 @@ Skip list:
 from __future__ import annotations
 
 import logging
+import math
 import os
+import threading
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -106,15 +108,19 @@ class InMemoryRateLimitBackend:
     def __init__(self) -> None:
         self._buckets: dict[str, _TenantBucket] = {}
         self._last_retry_after: float = 0.0
+        self._lock = threading.Lock()
 
     def try_consume(self, tenant_id: str, rpm: float, burst: float) -> bool:
-        if tenant_id not in self._buckets:
-            self._buckets[tenant_id] = _TenantBucket(rpm=rpm, burst=burst)
-        bucket = self._buckets[tenant_id]
-        result = bucket.try_consume()
-        if not result:
-            self._last_retry_after = bucket.retry_after
-        return result
+        with self._lock:
+            if tenant_id not in self._buckets:
+                self._buckets[tenant_id] = _TenantBucket(rpm=rpm, burst=burst)
+            bucket = self._buckets[tenant_id]
+            bucket.rpm = rpm
+            bucket.burst = burst
+            result = bucket.try_consume()
+            if not result:
+                self._last_retry_after = bucket.retry_after
+            return result
 
     @property
     def retry_after(self) -> float:
@@ -123,18 +129,65 @@ class InMemoryRateLimitBackend:
 
 # ── Redis Backend (Multi-Replica) ────────────────────────────────────────────
 
+_REDIS_TOKEN_BUCKET_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local rpm = tonumber(ARGV[2])
+local burst = tonumber(ARGV[3])
+local ttl_sec = tonumber(ARGV[4])
+local rate = rpm / 60.0
+
+local data = redis.call('HMGET', key, 'tokens', 'ts')
+local tokens = tonumber(data[1])
+local last_ts = tonumber(data[2])
+
+if tokens == nil or last_ts == nil then
+    tokens = burst
+    last_ts = now
+else
+    local elapsed = math.max(0, now - last_ts)
+    tokens = math.min(burst, tokens + elapsed * rate)
+    last_ts = now
+end
+
+if tokens >= 1.0 then
+    tokens = tokens - 1.0
+    redis.call('HMSET', key, 'tokens', tostring(tokens), 'ts', tostring(last_ts))
+    redis.call('EXPIRE', key, ttl_sec)
+    return {1, 0}
+end
+
+redis.call('HMSET', key, 'tokens', tostring(tokens), 'ts', tostring(last_ts))
+redis.call('EXPIRE', key, ttl_sec)
+local retry_ms = math.ceil(((1.0 - tokens) / rate) * 1000.0)
+return {0, math.max(1, retry_ms)}
+"""
+
 
 class RedisRateLimitBackend:
-    """Redis-backed sliding window rate limiter for multi-replica deployments.
+    """Redis-backed atomic token-bucket rate limiter with explicit failure policy."""
 
-    Uses a simple INCR + EXPIRE pattern with a 60-second window.
-    Each tenant gets a key ``rl:{tenant_id}`` that counts requests
-    in the current minute window. Atomic and cluster-safe.
-    """
-
-    def __init__(self, redis_url: str) -> None:
+    def __init__(
+        self,
+        redis_url: str,
+        *,
+        failure_policy: Literal["fail_closed", "degraded_local"] = "fail_closed",
+        degraded_scale: float = 0.5,
+    ) -> None:
+        if failure_policy not in {"fail_closed", "degraded_local"}:
+            raise ValueError(f"Unsupported rate-limit failure_policy: {failure_policy!r}")
+        if (
+            isinstance(degraded_scale, bool)
+            or not isinstance(degraded_scale, (int, float))
+            or not math.isfinite(float(degraded_scale))
+            or not (0.0 < float(degraded_scale) <= 1.0)
+        ):
+            raise ValueError(f"degraded_scale must be in (0, 1], got {degraded_scale!r}")
         self._redis_url = redis_url
         self._redis: Any = None
+        self._failure_policy: Literal["fail_closed", "degraded_local"] = failure_policy
+        self._degraded_scale = float(degraded_scale)
+        self._degraded_backend = InMemoryRateLimitBackend()
         self._last_retry_after: float = 1.0
 
     def _get_redis(self) -> Any:
@@ -150,30 +203,31 @@ class RedisRateLimitBackend:
         return self._redis
 
     def try_consume(self, tenant_id: str, rpm: float, burst: float) -> bool:
-        """Consume one token using Redis INCR with 60s sliding window."""
+        """Atomically consume one token with sustained RPM refill and burst ceiling."""
+        if not math.isfinite(rpm) or not math.isfinite(burst) or rpm <= 0.0 or burst < 1.0:
+            self._last_retry_after = 60.0
+            return False
         try:
             r = self._get_redis()
-            key = f"rl:{tenant_id}"
-
-            # Atomic increment
-            count = r.incr(key)
-
-            # Set expiry on first request in window
-            if count == 1:
-                r.expire(key, 60)
-
-            # Check against limit (use burst as the cap for the window)
-            if count > int(burst):
-                ttl = r.ttl(key)
-                self._last_retry_after = max(1.0, float(ttl)) if ttl > 0 else 1.0
-                return False
-
-            return True
-
+            key = f"rl:tb:{tenant_id}"
+            ttl_sec = max(60, int(math.ceil((burst / (rpm / 60.0)) * 2.0)))
+            raw_res = r.eval(_REDIS_TOKEN_BUCKET_LUA, 1, key, time.time(), rpm, burst, ttl_sec)
+            allowed = int(raw_res[0]) == 1
+            retry_ms = int(raw_res[1])
+            self._last_retry_after = 0.0 if allowed else max(0.001, retry_ms / 1000.0)
+            return allowed
         except Exception as e:
-            # Redis failure: fail-open (allow request) and log
-            logger.warning("[RateLimit] Redis error, failing open: %s", e)
-            return True
+            logger.error("[RateLimit] Redis backend error (policy=%s): %s", self._failure_policy, e)
+            if self._failure_policy == "degraded_local":
+                scaled_rpm = max(1.0, rpm * self._degraded_scale)
+                scaled_burst = max(1.0, burst * self._degraded_scale)
+                ok = self._degraded_backend.try_consume(tenant_id, scaled_rpm, scaled_burst)
+                self._last_retry_after = (
+                    max(1.0, self._degraded_backend.retry_after) if not ok else 0.0
+                )
+                return ok
+            self._last_retry_after = 5.0
+            return False
 
     @property
     def retry_after(self) -> float:
@@ -185,24 +239,25 @@ class RedisRateLimitBackend:
 
 def _create_backend(
     redis_url: str | None = None,
+    *,
+    failure_policy: Literal["fail_closed", "degraded_local"] = "fail_closed",
 ) -> InMemoryRateLimitBackend | RedisRateLimitBackend:
-    """Create the appropriate rate limit backend.
-
-    Uses Redis if ``redis_url`` is provided or ``HBLLM_REDIS_URL`` env var is set
-    and the system is running in multi-replica mode (``HBLLM_BUS_BACKEND=redis``).
-    Falls back to in-memory otherwise.
-    """
+    """Create the appropriate rate limit backend."""
     url = redis_url or os.environ.get("HBLLM_REDIS_URL", "")
     bus_backend = os.environ.get("HBLLM_BUS_BACKEND", "")
 
-    if url and bus_backend == "redis":
+    if url and (bus_backend == "redis" or redis_url is not None):
+        backend = RedisRateLimitBackend(url, failure_policy=failure_policy)
         try:
-            backend = RedisRateLimitBackend(url)
-            backend._get_redis()  # Verify connection
+            backend._get_redis()
             logger.info("[RateLimit] Using Redis backend at %s", url.split("@")[-1])
-            return backend
         except Exception as e:
-            logger.warning("[RateLimit] Redis unavailable (%s), falling back to in-memory", e)
+            logger.warning(
+                "[RateLimit] Redis initially unavailable (%s); policy=%s active",
+                e,
+                failure_policy,
+            )
+        return backend
 
     logger.info("[RateLimit] Using in-memory backend (single-instance)")
     return InMemoryRateLimitBackend()
@@ -230,6 +285,7 @@ class HTTPRateLimitMiddleware(BaseHTTPMiddleware):
         burst_multiplier: float = 1.5,
         tenant_limits: dict[str, float] | None = None,
         redis_url: str | None = None,
+        failure_policy: Literal["fail_closed", "degraded_local"] = "fail_closed",
     ) -> None:
         """
         Args:
@@ -238,12 +294,13 @@ class HTTPRateLimitMiddleware(BaseHTTPMiddleware):
             burst_multiplier: Burst allowance multiplier over RPM.
             tenant_limits: Optional per-tenant RPM overrides.
             redis_url: Optional Redis URL for multi-replica rate limiting.
+            failure_policy: Behavior when Redis backend errors ('fail_closed' or 'degraded_local').
         """
         super().__init__(app)
         self.default_rpm = default_rpm
         self.burst_multiplier = burst_multiplier
         self.tenant_limits = tenant_limits or {}
-        self._backend = _create_backend(redis_url)
+        self._backend = _create_backend(redis_url, failure_policy=failure_policy)
 
         # Keep legacy _buckets reference for test backward compatibility
         if isinstance(self._backend, InMemoryRateLimitBackend):

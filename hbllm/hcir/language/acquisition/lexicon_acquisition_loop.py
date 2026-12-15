@@ -175,6 +175,11 @@ class LexiconAcquisitionLoop:
     ) -> list[LexicalEvidence]:
         """Explicit negative teacher feedback: 'No, that is not an <incorrect_target>'."""
         hyp_set = self._lexicon.get_or_create_hypothesis_set(token, language=language)
+        correct_hyp_set = (
+            self._lexicon.get_or_create_hypothesis_set(correct_token, language=language)
+            if correct_token and correct_token != token
+            else None
+        )
         ev_list = self._ostensive.teach_negative_correction(
             token=token,
             incorrect_target=incorrect_target,
@@ -183,6 +188,7 @@ class LexiconAcquisitionLoop:
             correct_target=correct_target,
             language=language,
             timestamp=timestamp,
+            correct_hypothesis_set=correct_hyp_set,
         )
         self._event_log.extend(ev_list)
         return ev_list

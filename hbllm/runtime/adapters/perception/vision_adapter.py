@@ -53,11 +53,11 @@ class VisionPerceptionAdapter:
 
     @property
     def capability(self) -> ProviderCapability:
-        """Declarative capability manifest for SigLIP vision perception."""
+        """Declarative capability manifest for SigLIP visual embedding perception."""
         return ProviderCapability(
             provider_id=self._provider_id,
             provider_type="perception",
-            capabilities=["visual_embedding", "detect_concepts", "classify_image"],
+            capabilities=["visual_embedding"],
             modalities=["visual"],
             latency_profile="low",
             quality_profile="high",
@@ -68,31 +68,32 @@ class VisionPerceptionAdapter:
         )
 
     async def initialize(self) -> None:
-        """Initialize resources (lazy loading happens on first encode or explicit init)."""
+        """Delegate initialization to underlying provider when available."""
+        init_fn = getattr(self._provider, "initialize", None)
+        if callable(init_fn):
+            await init_fn()
         logger.info("Initializing VisionPerceptionAdapter (model=%s)", self._model_name)
 
     async def shutdown(self) -> None:
-        """Release vision model resources."""
-        self._provider._model = None
-        self._provider._processor = None
+        """Release vision model resources via provider shutdown lifecycle."""
+        shutdown_fn = getattr(self._provider, "shutdown", None)
+        if callable(shutdown_fn):
+            await shutdown_fn()
+        else:
+            self._provider._model = None
+            self._provider._processor = None
         logger.info("Shutdown VisionPerceptionAdapter (%s)", self._provider_id)
 
     async def observe(self, input_data: Any) -> list[VisualAssessment]:
-        """Produce typed visual observations from input image data.
-
-        Args:
-            input_data: Image data (PIL Image, numpy array, bytes, or file path).
-
-        Returns:
-            List containing VisualAssessment with computed visual embedding.
-        """
+        """Produce typed visual observations from input image data without fabricated rankings."""
         try:
             embedding = await self._provider.encode(input_data)
+            actual_engine = getattr(embedding, "model_id", "") or self._model_name
             evidence = VisualEvidence(
                 embedding=embedding,
                 provenance=Provenance(
                     created_by=self._provider_id,
-                    engine=self._model_name,
+                    engine=actual_engine,
                     source_type="observed",
                 ),
                 image_hash=getattr(embedding, "image_hash", ""),
@@ -101,13 +102,11 @@ class VisionPerceptionAdapter:
             assessment = VisualAssessment(
                 evidence=evidence,
                 candidate_concepts=[],
-                ranking=CandidateRanking(
-                    best_score=1.0, second_score=0.0, margin=1.0, ambiguity=0.0
-                ),
+                ranking=CandidateRanking.from_scores([]),
                 epistemic_profile=EpistemicEvidenceProfile(
-                    label_provenance=0.5,
-                    perceptual_similarity=0.9,
-                    evidence_strength=0.85,
+                    label_provenance=0.0,
+                    perceptual_similarity=0.0,
+                    evidence_strength=0.0,
                     source_reliability=0.95,
                 ),
             )

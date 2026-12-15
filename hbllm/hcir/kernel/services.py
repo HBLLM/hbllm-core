@@ -25,6 +25,7 @@ from hbllm.hcir.kernel.runtime_state import RuntimeState
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.telemetry import KernelTelemetry
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
+from hbllm.hcir.receipt import ExecutionReceiptLedger, ExecutionReceiptLookup
 from hbllm.hcir.stores import IEventStore
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
@@ -226,6 +227,16 @@ class KernelServices:
     intervention_service: Any | None = None
     feedback_assimilator: Any | None = None
     personalization_service: Any | None = None
+    learner_ledger_db_path: Path | None = None
+    dedup_db_path: Path | None = None
+    durable_learning_required: bool = False
+    durable_learning_available: bool = False
+    receipt_ledger: ExecutionReceiptLedger = field(default_factory=ExecutionReceiptLedger)
+
+    @property
+    def receipt_lookup(self) -> ExecutionReceiptLookup:
+        """Read-only capability view over interpreter-issued execution receipts."""
+        return self.receipt_ledger.as_read_only()
 
     # Extension point for future services
     extensions: MutableMapping[str, Any] = field(default_factory=dict)
@@ -289,6 +300,9 @@ class KernelServices:
         enable_sandboxed_workspace_tools: bool = False,
         workspace_sandbox_root: Path | str | None = None,
         allowed_executables: Sequence[str] | None = None,
+        learning_db_dir: Path | str | None = None,
+        durable_learning_required: bool = False,
+        durable_learning_available: bool | None = None,
     ) -> KernelServices:
         """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry."""
         from hbllm.hcir.capabilities.memory_capabilities import (
@@ -342,10 +356,53 @@ class KernelServices:
             if isinstance(stage, (ScopeVerifier, ConstitutionalVerifier)):
                 stage.authority_registry = registry
         event_bus = KernelEventBus()
+        receipt_ledger = ExecutionReceiptLedger()
         tx_mgr = TransactionManager(workspace, verification_stages=pipeline, event_bus=event_bus)
         sandbox_mgr = CapabilitySandboxManager()
         resolver = CapabilityResolver(sandbox_manager=sandbox_mgr)
-        world_k = WorldKernel(workspace)
+        effective_tenant = getattr(tiered_workspace, "tenant_id", None) or getattr(
+            workspace, "tenant_id", None
+        )
+        dedup_db_path: Path | None = None
+        learner_ledger_db_path: Path | None = None
+        base_learning_dir: Path | None = None
+        if learning_db_dir is not None:
+            base_learning_dir = Path(learning_db_dir)
+        elif span_store_db_path is not None:
+            base_learning_dir = Path(span_store_db_path).parent
+
+        if base_learning_dir is not None:
+            from hbllm.hcir.kernel.tenant_paths import (
+                assert_no_unmigrated_legacy_learning_dir,
+                tenant_learning_scope_dir,
+            )
+
+            if effective_tenant:
+                tid_str = str(effective_tenant)
+                assert_no_unmigrated_legacy_learning_dir(base_learning_dir, tid_str)
+                scope_dir = tenant_learning_scope_dir(base_learning_dir, tid_str)
+            else:
+                scope_dir = base_learning_dir
+            dedup_db_path = scope_dir / "option_dedup.db"
+            learner_ledger_db_path = scope_dir / "library_learner_inbox.db"
+            eff_durable_required = True
+            eff_durable_avail = (
+                True if durable_learning_available is None else bool(durable_learning_available)
+            )
+        else:
+            eff_durable_required = bool(durable_learning_required)
+            eff_durable_avail = (
+                False if durable_learning_available is None else bool(durable_learning_available)
+            )
+
+        world_k = WorldKernel(
+            workspace,
+            receipt_lookup=receipt_ledger.as_read_only(),
+            dedup_db_path=dedup_db_path,
+            tenant_id=effective_tenant,
+            durable_learning_required=eff_durable_required,
+            durable_learning_available=eff_durable_avail,
+        )
 
         least_privilege_in_memory = CapabilityPermissions(
             allow_filesystem=False,
@@ -698,4 +755,9 @@ class KernelServices:
             intervention_service=intervention_svc,
             feedback_assimilator=feedback_svc,
             personalization_service=personalization_svc,
+            learner_ledger_db_path=learner_ledger_db_path,
+            dedup_db_path=dedup_db_path,
+            durable_learning_required=eff_durable_required,
+            durable_learning_available=eff_durable_avail,
+            receipt_ledger=receipt_ledger,
         )

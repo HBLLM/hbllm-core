@@ -268,6 +268,7 @@ async def register_client_device(
         tenant_id=str(tenant_id),
         device_type=payload.get("device_type", "unknown"),
         capabilities=payload.get("capabilities", []),
+        current_session_id=payload.get("current_session_id"),
         push_token=payload.get("push_token"),
         metadata=payload.get("metadata", {}),
     )
@@ -288,7 +289,10 @@ async def client_device_heartbeat(
     if bridge is None:
         raise HTTPException(status_code=503, detail="DeviceBridge not initialized")
 
-    bridge.heartbeat(device_id)
+    tenant_id = require_authenticated_tenant(request)
+    ok = bridge.heartbeat(device_id, tenant_id=str(tenant_id))
+    if ok is False:
+        raise HTTPException(status_code=404, detail="Device not found")
     return {"status": "ok", "device_id": device_id}
 
 
@@ -313,10 +317,12 @@ async def handoff_client_session(
             status_code=400, detail="Missing required 'session_id', 'from_device', or 'to_device'"
         )
 
+    tenant_id = require_authenticated_tenant(request)
     success = await bridge.handoff_session(
         session_id=str(session_id),
         from_device=str(from_device),
         to_device=str(to_device),
+        tenant_id=str(tenant_id),
     )
     if not success:
         raise HTTPException(

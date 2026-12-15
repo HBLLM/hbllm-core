@@ -15,6 +15,7 @@ Bus Topics:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -162,8 +163,13 @@ class NotificationGateway:
         self,
         max_per_tenant: int = 500,
         default_backend: DeliveryBackend | None = None,
+        *,
+        max_delivery_attempts: int = 3,
     ) -> None:
+        if max_delivery_attempts < 1:
+            raise ValueError(f"max_delivery_attempts must be >= 1, got {max_delivery_attempts}")
         self._max_per_tenant = max_per_tenant
+        self._max_delivery_attempts = max_delivery_attempts
         self._default_backend = default_backend or InMemoryNotificationBackend()
         # Per-tenant notification queues
         self._queues: dict[str, deque[Notification]] = {}
@@ -171,6 +177,11 @@ class NotificationGateway:
         self._callbacks: dict[str, list[Callable[[Notification], Any]]] = {}
         # Per-tenant custom backends
         self._backends: dict[str, DeliveryBackend] = {}
+        # Concurrency & delivery state
+        self._delivery_locks: dict[str, asyncio.Lock] = {}
+        self._in_flight: set[str] = set()
+        self._delivery_attempts: dict[str, int] = {}
+        self._dead_letters: dict[str, list[Notification]] = {}
 
         logger.info("NotificationGateway initialized (max_per_tenant=%d)", max_per_tenant)
 
@@ -214,8 +225,8 @@ class NotificationGateway:
             len(queue),
         )
 
-        # Fire real-time callbacks
-        for callback in self._callbacks.get(tenant_id, []):
+        # Fire real-time callbacks against a snapshot so mutations inside callbacks don't break iteration
+        for callback in list(self._callbacks.get(tenant_id, ())):
             try:
                 callback(notification)
             except Exception as e:
@@ -230,7 +241,9 @@ class NotificationGateway:
         limit: int = 50,
     ) -> list[Notification]:
         """Get unread notifications for a tenant, newest first."""
-        queue = self._get_queue(tenant_id)
+        queue = self._queues.get(tenant_id)
+        if not queue:
+            return []
         results = []
         for n in reversed(queue):
             if n.is_read:
@@ -249,7 +262,9 @@ class NotificationGateway:
         include_read: bool = False,
     ) -> list[Notification]:
         """Get all notifications for a tenant, newest first."""
-        queue = self._get_queue(tenant_id)
+        queue = self._queues.get(tenant_id)
+        if not queue:
+            return []
         results = []
         for n in reversed(queue):
             if not include_read and n.is_read:
@@ -261,7 +276,9 @@ class NotificationGateway:
 
     def mark_read(self, tenant_id: str, notification_id: str) -> bool:
         """Mark a single notification as read."""
-        queue = self._get_queue(tenant_id)
+        queue = self._queues.get(tenant_id)
+        if not queue:
+            return False
         for n in queue:
             if n.id == notification_id:
                 n.read_at = time.time()
@@ -270,7 +287,9 @@ class NotificationGateway:
 
     def mark_all_read(self, tenant_id: str) -> int:
         """Mark all unread notifications as read. Returns count marked."""
-        queue = self._get_queue(tenant_id)
+        queue = self._queues.get(tenant_id)
+        if not queue:
+            return 0
         count = 0
         now = time.time()
         for n in queue:
@@ -281,7 +300,9 @@ class NotificationGateway:
 
     def unread_count(self, tenant_id: str) -> int:
         """Count of unread notifications for a tenant."""
-        queue = self._get_queue(tenant_id)
+        queue = self._queues.get(tenant_id)
+        if not queue:
+            return 0
         return sum(1 for n in queue if not n.is_read)
 
     def on_notification(self, tenant_id: str, callback: Callable[[Notification], Any]) -> None:
@@ -303,16 +324,57 @@ class NotificationGateway:
         self._backends[tenant_id] = backend
 
     async def deliver_pending(self, tenant_id: str) -> int:
-        """Deliver all undelivered notifications via the configured backend."""
-        queue = self._get_queue(tenant_id)
+        """Deliver a safe snapshot of undelivered notifications with serialized ownership."""
+        if tenant_id not in self._queues:
+            return 0
+        lock = self._delivery_locks.setdefault(tenant_id, asyncio.Lock())
         backend = self._backends.get(tenant_id, self._default_backend)
         delivered = 0
-        for n in queue:
-            if not n.delivered:
-                success = await backend.deliver(n)
-                if success:
-                    delivered += 1
+        async with lock:
+            snapshot = [
+                n
+                for n in list(self._queues.get(tenant_id, ()))
+                if not n.delivered
+                and n.id not in self._in_flight
+                and self._delivery_attempts.get(n.id, 0) < self._max_delivery_attempts
+            ]
+            for n in snapshot:
+                self._in_flight.add(n.id)
+                attempts = self._delivery_attempts.get(n.id, 0) + 1
+                self._delivery_attempts[n.id] = attempts
+                try:
+                    success = await backend.deliver(n)
+                    if success is True:
+                        n.delivered = True
+                        delivered += 1
+                    else:
+                        logger.warning(
+                            "Notification delivery did not confirm ack (id=%s, attempt=%d/%d)",
+                            n.id,
+                            attempts,
+                            self._max_delivery_attempts,
+                        )
+                        if attempts >= self._max_delivery_attempts:
+                            self._dead_letters.setdefault(tenant_id, []).append(n)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Notification delivery raised error (id=%s, attempt=%d/%d): %s",
+                        n.id,
+                        attempts,
+                        self._max_delivery_attempts,
+                        exc,
+                    )
+                    if attempts >= self._max_delivery_attempts:
+                        self._dead_letters.setdefault(tenant_id, []).append(n)
+                finally:
+                    self._in_flight.discard(n.id)
         return delivered
+
+    def get_dead_letters(self, tenant_id: str) -> list[Notification]:
+        """Return notifications that exhausted delivery attempts for *tenant_id*."""
+        return list(self._dead_letters.get(tenant_id, ()))
 
     def clear(self, tenant_id: str) -> None:
         """Clear all notifications for a tenant."""

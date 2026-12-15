@@ -15,7 +15,12 @@ from collections import defaultdict
 from datetime import timezone
 from typing import Any
 
-from hbllm.network.bus import MessageHandler, Subscription
+from hbllm.network.bus import (
+    MessageHandler,
+    PendingRequest,
+    Subscription,
+    resolve_pending_request,
+)
 from hbllm.network.messages import Message
 from hbllm.network.transports.base import Transport, TransportState
 
@@ -38,11 +43,12 @@ class InProcessTransport(Transport):
     ) -> None:
         super().__init__(transport_id=transport_id, transport_type="inprocess")
         self._subscriptions: dict[str, list[Subscription]] = defaultdict(list)
-        self._pending_requests: dict[str, asyncio.Future[Message]] = {}
+        self._pending_requests: dict[str, PendingRequest] = {}
+        eff_queue_size = max(1, int(queue_size))
         self._queue: asyncio.PriorityQueue[tuple[int, float, str, Message]] = asyncio.PriorityQueue(
-            maxsize=queue_size
+            maxsize=eff_queue_size
         )
-        self._queue_size = queue_size
+        self._queue_size = eff_queue_size
         self._running = False
         self._dispatch_task: asyncio.Task[None] | None = None
         self._sub_counter = 0
@@ -67,9 +73,9 @@ class InProcessTransport(Transport):
         self._state = TransportState.STOPPED
 
         # Cancel pending requests
-        for future in self._pending_requests.values():
-            if not future.done():
-                future.cancel()
+        for pending in self._pending_requests.values():
+            if not pending.future.done():
+                pending.future.cancel()
         self._pending_requests.clear()
 
         # Cancel active handler tasks
@@ -122,9 +128,22 @@ class InProcessTransport(Transport):
         await self._queue.put((priority_key, float(self._msg_counter), topic, message))
 
     async def send_request(self, topic: str, message: Message, timeout: float = 30.0) -> Message:
-        """Send a request and wait for a correlated response."""
+        """Send a request and wait for a tenant/responder-verified correlated response."""
+        if not self._running:
+            raise RuntimeError(f"InProcessTransport '{self.transport_id}' is not running")
+        if message.id in self._pending_requests:
+            raise ValueError(f"Duplicate live pending request ID: {message.id}")
+
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        self._pending_requests[message.id] = future
+        reservation = PendingRequest(
+            future=future,
+            tenant_id=message.tenant_id or None,
+            expected_responder=message.target_node_id or None,
+            request_topic=topic,
+            requester_node_id=message.source_node_id or None,
+            admitted=True,
+        )
+        self._pending_requests[message.id] = reservation
         await self.send(topic, message)
 
         try:
@@ -135,7 +154,8 @@ class InProcessTransport(Transport):
                 f"InProcess request {message.id} to '{topic}' timed out after {timeout}s"
             )
         finally:
-            self._pending_requests.pop(message.id, None)
+            if self._pending_requests.get(message.id) is reservation:
+                self._pending_requests.pop(message.id, None)
 
     async def subscribe(
         self, topic: str, handler: MessageHandler, tenant_id: str | None = None
@@ -154,13 +174,18 @@ class InProcessTransport(Transport):
     async def unsubscribe(self, subscription: Subscription) -> None:
         """Remove a subscription."""
         subscription.cancel()
-        subs = self._subscriptions[subscription.topic]
+        subs = self._subscriptions.get(subscription.topic, [])
         if subscription in subs:
             subs.remove(subscription)
+        if not subs and subscription.topic in self._subscriptions:
+            self._subscriptions.pop(subscription.topic, None)
 
     def has_subscribers(self, topic: str) -> bool:
-        """Check if a topic has any active subscribers."""
-        return bool(self._subscriptions.get(topic))
+        """Check if a topic has any active matching subscribers (including wildcards)."""
+        for match_topic in self._get_matching_topics(topic):
+            if any(sub.active for sub in self._subscriptions.get(match_topic, [])):
+                return True
+        return False
 
     async def _dispatch_loop(self) -> None:
         """Main loop: dequeue messages by priority and dispatch."""
@@ -169,23 +194,27 @@ class InProcessTransport(Transport):
                 priority_key, _counter, topic, message = await asyncio.wait_for(
                     self._queue.get(), timeout=0.1
                 )
-            except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+            except (TimeoutError, asyncio.TimeoutError):
                 continue
+            except asyncio.CancelledError:
+                break
 
-            # TTL enforcement
+            # TTL enforcement (preserve existing timezone offset when aware)
             if message.ttl_seconds is not None:
-                age = time.time() - message.timestamp.replace(tzinfo=timezone.utc).timestamp()
+                msg_ts = (
+                    message.timestamp.replace(tzinfo=timezone.utc)
+                    if message.timestamp.tzinfo is None
+                    else message.timestamp.astimezone(timezone.utc)
+                )
+                age = time.time() - msg_ts.timestamp()
                 if age > message.ttl_seconds:
                     self.metrics.record_drop()
                     continue
 
             self.metrics.record_receive()
 
-            # Check for pending request correlation
-            if message.correlation_id and message.correlation_id in self._pending_requests:
-                pending_f = self._pending_requests.pop(message.correlation_id)
-                if not pending_f.done():
-                    pending_f.set_result(message)
+            # Check for validated pending request correlation
+            if resolve_pending_request(self._pending_requests, message):
                 continue
 
             # Dispatch to subscribers
@@ -196,11 +225,11 @@ class InProcessTransport(Transport):
         matching = self._get_matching_topics(topic)
 
         for match_topic in matching:
-            for sub in self._subscriptions.get(match_topic, []):
+            for sub in list(self._subscriptions.get(match_topic, [])):
                 if not sub.active:
                     continue
-                # Tenant isolation
-                if sub.tenant_id and message.tenant_id and sub.tenant_id != message.tenant_id:
+                # Strict tenant isolation: scoped subscribers never receive unscoped/cross-tenant msgs
+                if sub.tenant_id and message.tenant_id != sub.tenant_id:
                     continue
 
                 async def _run(s: Subscription = sub, t: str = topic, m: Message = message) -> None:
@@ -216,6 +245,10 @@ class InProcessTransport(Transport):
                             if response is not None:
                                 if response.correlation_id is None:
                                     response.correlation_id = m.id
+                                if not response.target_node_id and m.source_node_id:
+                                    response.target_node_id = m.source_node_id
+                                if not response.tenant_id and m.tenant_id:
+                                    response.tenant_id = m.tenant_id
                                 await self.send(response.topic, response)
                         except Exception:
                             self.metrics.record_error()
@@ -226,13 +259,15 @@ class InProcessTransport(Transport):
                 task.add_done_callback(self._active_tasks.discard)
 
     def _get_matching_topics(self, topic: str) -> list[str]:
-        """Match exact topics and wildcards (e.g. 'action.*')."""
+        """Match exact topics and dot-delimited wildcards (e.g. 'action.*')."""
         matches = []
         for registered in self._subscriptions:
             if registered == topic:
                 matches.append(registered)
             elif registered.endswith(".*"):
-                prefix = registered[:-2]
+                prefix = registered[
+                    :-1
+                ]  # keep trailing '.' so 'action.*' matches 'action.x' not 'action_evil'
                 if topic.startswith(prefix):
                     matches.append(registered)
             elif registered == "*":

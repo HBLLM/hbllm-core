@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from hbllm.perception.providers.audio_types import SpeechResult, TemporalSpan
@@ -114,25 +116,30 @@ async def test_symbolic_cognition_adapter() -> None:
         cognitive_state_summary={
             "belief": "Screwdriver on workbench",
             "spatial_location": "workbench_cam (depth 0.8m)",
-            "query": "Where is the tool?",
+            "ev_001": {
+                "verified": True,
+                "proposition": "belief",
+                "value": "Screwdriver on workbench",
+            },
         },
         evidence_refs=["ev_001"],
+        constraints=["belief == Screwdriver on workbench"],
     )
 
     thought = await adapter.reason(req)
-    assert thought.confidence == 0.98
+    assert 0.5 <= thought.confidence <= 0.95
     assert thought.tokens_used == 0
-    assert "Grounded belief validated" in thought.conclusion
+    assert thought.evidence_produced == ["sym_ev_001"]
+    assert "Grounded belief checked" in thought.conclusion
 
     await adapter.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_tts_action_adapter() -> None:
-    adapter = TTSActionAdapter()
-    await adapter.initialize()
-
-    assert adapter.capability.supports_capability("speak")
+    unwired = TTSActionAdapter()
+    await unwired.initialize()
+    assert unwired.capability.supports_capability("speak")
 
     intent = ActionIntent(
         action_type="speak",
@@ -141,20 +148,37 @@ async def test_tts_action_adapter() -> None:
         safety_constraints=["max_chars=100"],
     )
 
+    unwired_res = await unwired.execute(intent)
+    assert unwired_res.success is False
+    assert unwired_res.execution_status == "unavailable"
+    assert unwired_res.side_effects_observed == []
+    assert len(unwired.speech_history) == 0
+
+    spoken: list[str] = []
+
+    def _synth(text: str, _intent: ActionIntent) -> dict[str, Any]:
+        spoken.append(text)
+        return {"executed": True, "status": "executed", "actual_effect": f"Spoke '{text}'"}
+
+    adapter = TTSActionAdapter(synthesizer=_synth)
+    await adapter.initialize()
     result = await adapter.execute(intent)
     assert result.success is True
+    assert result.execution_status == "executed"
+    assert result.simulated is False
     assert "Task completed" in result.actual_effect
     assert len(adapter.speech_history) == 1
+    assert spoken == ["Task completed successfully."]
 
+    await unwired.shutdown()
     await adapter.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_system_action_adapter() -> None:
-    adapter = SystemActionAdapter()
-    await adapter.initialize()
-
-    assert adapter.capability.supports_capability("notify")
+    unwired = SystemActionAdapter()
+    await unwired.initialize()
+    assert unwired.capability.supports_capability("notify")
 
     intent = ActionIntent(
         action_type="notify",
@@ -163,8 +187,22 @@ async def test_system_action_adapter() -> None:
         authorization="user",
     )
 
+    unwired_res = await unwired.execute(intent)
+    assert unwired_res.success is False
+    assert unwired_res.execution_status == "unavailable"
+    assert unwired_res.side_effects_observed == []
+
+    adapter = SystemActionAdapter(
+        executor=lambda req: {
+            "executed": True,
+            "status": "executed",
+            "actual_effect": f"Executed {req.action_type} on {req.target}",
+        }
+    )
     result = await adapter.execute(intent)
     assert result.success is True
+    assert result.execution_status == "executed"
+    assert result.simulated is False
     assert "Executed notify" in result.actual_effect
 
     # Unauthorized dangerous action test
@@ -176,6 +214,8 @@ async def test_system_action_adapter() -> None:
     )
     unauth_res = await adapter.execute(unauth_intent)
     assert unauth_res.success is False
+    assert unauth_res.execution_status == "failed"
     assert "Unauthorized" in unauth_res.error
 
+    await unwired.shutdown()
     await adapter.shutdown()

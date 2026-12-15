@@ -52,32 +52,47 @@ class SimpleTemporalNetwork:
     def __init__(self) -> None:
         self.nodes: list[str] = ["__origin__"]
         self.edges: list[tuple[str, str, float]] = []
+        self._infeasible: bool = False
 
     def add_window(self, node: str, earliest: float, latest: float) -> None:
         """Constrain ``earliest <= t(node) - t(__origin__) <= latest``."""
+        e = float(earliest)
+        l_bound = float(latest)
+        if not math.isfinite(e) or math.isnan(l_bound) or e > l_bound + 1e-9:
+            self._infeasible = True
+            return
         if node not in self.nodes:
             self.nodes.append(node)
-        self.edges.append(("__origin__", node, float(latest)))
-        self.edges.append((node, "__origin__", -float(earliest)))
+        self.edges.append(("__origin__", node, l_bound))
+        self.edges.append((node, "__origin__", -e))
 
     def add_precedence(
         self, src: str, dst: str, min_lag: float, max_lag: float = float("inf")
     ) -> None:
         """Constrain ``min_lag <= t(dst) - t(src) <= max_lag``."""
+        ml = float(min_lag)
+        mxl = float(max_lag)
+        if not math.isfinite(ml) or math.isnan(mxl) or ml > mxl + 1e-9:
+            self._infeasible = True
+            return
         for n in (src, dst):
             if n not in self.nodes:
                 self.nodes.append(n)
-        self.edges.append((dst, src, -float(min_lag)))
-        if math.isfinite(max_lag):
-            self.edges.append((src, dst, float(max_lag)))
+        self.edges.append((dst, src, -ml))
+        if math.isfinite(mxl):
+            self.edges.append((src, dst, mxl))
 
     def solve_windows(self) -> dict[str, tuple[float, float]] | None:
         """Return consistent ``{node: (earliest, latest)}`` or ``None`` if infeasible."""
+        if self._infeasible:
+            return None
         n = len(self.nodes)
         idx = {name: i for i, name in enumerate(self.nodes)}
         dist = np.full((n, n), float("inf"), dtype=float)
         np.fill_diagonal(dist, 0.0)
         for u, v, w in self.edges:
+            if math.isnan(w):
+                return None
             ui, vi = idx[u], idx[v]
             if w < dist[ui, vi]:
                 dist[ui, vi] = w
@@ -101,12 +116,30 @@ class SimpleTemporalNetwork:
                 continue
             earliest = -dist[i, 0] if math.isfinite(dist[i, 0]) else 0.0
             latest = dist[0, i] if math.isfinite(dist[0, i]) else float("inf")
+            if math.isnan(earliest) or math.isnan(latest) or earliest > latest + 1e-9:
+                return None
             out[name] = (float(earliest), float(latest))
         return out
 
 
 class TemporalResourceScheduler:
     """Domain-blind hybrid STN + MILP assignment + LP continuous resource flow optimizer."""
+
+    @staticmethod
+    def _parse_finite_pos(raw_pos: Any) -> tuple[float, float] | None:
+        if (
+            not isinstance(raw_pos, Sequence)
+            or isinstance(raw_pos, (str, bytes))
+            or len(raw_pos) < 2
+        ):
+            return None
+        try:
+            x, y = float(raw_pos[0]), float(raw_pos[1])
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        return (x, y)
 
     @staticmethod
     def _parse_scheduling(
@@ -116,20 +149,35 @@ class TemporalResourceScheduler:
         raw_tasks = raw.get("tasks")
         if not isinstance(raw_units, Sequence) or not isinstance(raw_tasks, Sequence):
             return None
-        now = float(raw.get("time_now", 0.0))
+        raw_now = raw.get("time_now", 0.0)
+        if isinstance(raw_now, bool):
+            return None
+        try:
+            now = float(raw_now)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(now):
+            return None
         completed = {str(x) for x in (raw.get("completed_tasks") or ())}
 
         units: list[WorkerUnitSpec] = []
         for u in raw_units:
             if not isinstance(u, Mapping) or "unit_id" not in u:
                 continue
-            rp = u.get("pos") or (0.0, 0.0)
+            pos = TemporalResourceScheduler._parse_finite_pos(u.get("pos", (0.0, 0.0)))
+            try:
+                cap = float(u.get("capacity", 1.0))
+                avail = float(u.get("available_at", now))
+            except (TypeError, ValueError):
+                return None
+            if pos is None or not math.isfinite(cap) or cap < 0.0 or not math.isfinite(avail):
+                return None
             units.append(
                 WorkerUnitSpec(
                     unit_id=str(u["unit_id"]),
-                    capacity=float(u.get("capacity", 1.0)),
-                    available_at=float(u.get("available_at", now)),
-                    pos=(float(rp[0]), float(rp[1])),
+                    capacity=cap,
+                    available_at=avail,
+                    pos=pos,
                 )
             )
 
@@ -140,44 +188,80 @@ class TemporalResourceScheduler:
             tid = str(t["task_id"])
             if tid in completed:
                 continue
-            rp = t.get("pos") or (0.0, 0.0)
+            pos = TemporalResourceScheduler._parse_finite_pos(t.get("pos", (0.0, 0.0)))
+            try:
+                demand = float(t.get("demand", 0.0))
+                duration = float(t.get("duration", 1.0))
+                earliest = float(t.get("earliest", now))
+                deadline = float(t.get("deadline", float("inf")))
+                utility = float(t.get("utility", 1.0))
+            except (TypeError, ValueError):
+                return None
+            if (
+                pos is None
+                or not math.isfinite(demand)
+                or demand < 0.0
+                or not math.isfinite(duration)
+                or duration < 0.0
+                or not math.isfinite(earliest)
+                or math.isnan(deadline)
+                or not math.isfinite(utility)
+            ):
+                return None
             preds = tuple(str(p) for p in (t.get("predecessors") or ()))
             tasks.append(
                 TemporalTaskSpec(
                     task_id=tid,
-                    demand=float(t.get("demand", 0.0)),
-                    duration=float(t.get("duration", 1.0)),
-                    earliest=float(t.get("earliest", now)),
-                    deadline=float(t.get("deadline", float("inf"))),
-                    utility=float(t.get("utility", 1.0)),
+                    demand=demand,
+                    duration=duration,
+                    earliest=earliest,
+                    deadline=deadline,
+                    utility=utility,
                     predecessors=preds,
-                    pos=(float(rp[0]), float(rp[1])),
+                    pos=pos,
                 )
             )
         return now, units, tasks, completed
 
     def solve_assignment(self, raw_spec: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Compute slack-aware MILP assignment ``{unit_id: task_id}`` respecting STN deadlines."""
+        """Compute slack-aware MILP assignment ``{unit_id: task_id}`` respecting STN feasibility."""
         parsed = self._parse_scheduling(raw_spec)
         if parsed is None:
             return None
         now, units, tasks, completed = parsed
         if not units or not tasks:
             return None
+        raw_speed = raw_spec.get("travel_speed", 1.0)
+        if isinstance(raw_speed, bool):
+            return None
+        try:
+            speed = float(raw_speed)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(speed) or speed <= 0.0:
+            return None
 
-        # 1. Propagate STN windows over remaining tasks
+        # 1. Propagate STN windows over remaining tasks using predecessor duration & latest start
+        tasks_by_id = {t.task_id: t for t in tasks}
         stn = SimpleTemporalNetwork()
         for t in tasks:
-            stn.add_window(t.task_id, max(now, t.earliest), t.deadline)
+            latest_start = (t.deadline - t.duration) if math.isfinite(t.deadline) else float("inf")
+            stn.add_window(t.task_id, max(now, t.earliest), latest_start)
             for pred in t.predecessors:
-                if pred not in completed:
-                    stn.add_precedence(pred, t.task_id, t.duration)
+                if pred in completed:
+                    continue
+                pred_spec = tasks_by_id.get(pred)
+                if pred_spec is None:
+                    return {"assignments": {}, "status": "infeasible_stn"}
+                stn.add_precedence(pred, t.task_id, pred_spec.duration)
         windows = stn.solve_windows()
+        if windows is None:
+            return {"assignments": {}, "status": "infeasible_stn"}
 
         # Filter immediately executable tasks (predecessors completed)
         ready_tasks = [t for t in tasks if all(p in completed for p in t.predecessors)]
         if not ready_tasks:
-            return None
+            return {"assignments": {}, "status": "blocked_by_predecessors"}
 
         # Only consider units currently free at `now`
         idle_units = [u for u in units if u.available_at <= now + 1e-6]
@@ -186,7 +270,6 @@ class TemporalResourceScheduler:
 
         n_u = len(idle_units)
         n_t = len(ready_tasks)
-        speed = max(0.1, float(raw_spec.get("travel_speed", 1.0)))
 
         # Build binary assignment variables x_{u, t} in {0, 1}
         n_vars = n_u * n_t
@@ -197,19 +280,21 @@ class TemporalResourceScheduler:
             for ti, task in enumerate(ready_tasks):
                 v_idx = ui * n_t + ti
                 travel = math.hypot(task.pos[0] - unit.pos[0], task.pos[1] - unit.pos[1]) / speed
-                eta = max(now + travel, task.earliest)
+                win_earliest, win_latest = windows[task.task_id]
+                eta = max(now + travel, task.earliest, win_earliest)
                 finish = eta + task.duration
-                if task.demand > unit.capacity + 1e-6 or finish > task.deadline + 1e-6:
+                if (
+                    not math.isfinite(eta)
+                    or not math.isfinite(finish)
+                    or task.demand > unit.capacity + 1e-6
+                    or eta > win_latest + 1e-6
+                    or finish > task.deadline + 1e-6
+                ):
                     ub[v_idx] = 0.0
                     c_obj[v_idx] = 1e6
                     continue
-                slack = (
-                    max(0.5, (windows[task.task_id][1] - eta))
-                    if windows and task.task_id in windows
-                    else 10.0
-                )
+                slack = max(0.5, win_latest - eta) if math.isfinite(win_latest) else 10.0
                 urgency = 2.0 / max(1.0, slack)
-                # Minimize negative utility + travel time so MILP maximizes net value & urgency
                 c_obj[v_idx] = travel * 0.25 - (task.utility + urgency)
 
         if not np.any(ub > 0.5):
@@ -247,10 +332,16 @@ class TemporalResourceScheduler:
             for ti, task in enumerate(ready_tasks):
                 if res.x[ui * n_t + ti] > 0.5:
                     assignments[unit.unit_id] = task.task_id
+        if not assignments:
+            status = "unassigned"
+        elif len(assignments) < len(ready_tasks):
+            status = "partial"
+        else:
+            status = "optimal"
         return {
             "assignments": assignments,
             "objective": float(res.fun),
-            "status": "optimal",
+            "status": status,
         }
 
     @staticmethod
@@ -263,23 +354,38 @@ class TemporalResourceScheduler:
         if c_vec is None or A_eq is None or b_eq is None:
             return None
 
-        c_arr = np.asarray(c_vec, dtype=float).ravel()
-        A_arr = np.asarray(A_eq, dtype=float)
-        b_arr = np.asarray(b_eq, dtype=float).ravel()
-        A_ub_raw = raw_flow.get("A_ub")
-        b_ub_raw = raw_flow.get("b_ub")
-        A_ub = np.asarray(A_ub_raw, dtype=float) if A_ub_raw is not None else None
-        b_ub = np.asarray(b_ub_raw, dtype=float).ravel() if b_ub_raw is not None else None
+        try:
+            c_arr = np.asarray(c_vec, dtype=float).ravel()
+            A_arr = np.asarray(A_eq, dtype=float)
+            b_arr = np.asarray(b_eq, dtype=float).ravel()
+            A_ub_raw = raw_flow.get("A_ub")
+            b_ub_raw = raw_flow.get("b_ub")
+            A_ub = np.asarray(A_ub_raw, dtype=float) if A_ub_raw is not None else None
+            b_ub = np.asarray(b_ub_raw, dtype=float).ravel() if b_ub_raw is not None else None
+        except (TypeError, ValueError):
+            return None
 
-        res = linprog(
-            c=c_arr,
-            A_ub=A_ub,
-            b_ub=b_ub,
-            A_eq=A_arr,
-            b_eq=b_arr,
-            bounds=bounds if bounds is not None else (0.0, None),
-            method="highs",
-        )
+        if not (
+            np.all(np.isfinite(c_arr)) and np.all(np.isfinite(A_arr)) and np.all(np.isfinite(b_arr))
+        ):
+            return None
+        if A_ub is not None and not np.all(np.isfinite(A_ub)):
+            return None
+        if b_ub is not None and not np.all(np.isfinite(b_ub)):
+            return None
+
+        try:
+            res = linprog(
+                c=c_arr,
+                A_ub=A_ub,
+                b_ub=b_ub,
+                A_eq=A_arr,
+                b_eq=b_arr,
+                bounds=bounds if bounds is not None else (0.0, None),
+                method="highs",
+            )
+        except ValueError:
+            return None
         if not res.success or res.x is None:
             return None
         return {

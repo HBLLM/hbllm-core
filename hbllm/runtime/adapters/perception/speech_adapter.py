@@ -43,27 +43,35 @@ class SpeechPerceptionAdapter:
         model_size: str = "base",
         target_sample_rate: int = 16000,
         underlying_provider: MoonshineSpeechProvider | None = None,
+        *,
+        allow_cloud_fallback: bool = False,
     ) -> None:
         self._provider_id = provider_id
         self._model_size = model_size
+        self._allow_cloud_fallback = bool(allow_cloud_fallback)
         self._provider = underlying_provider or MoonshineSpeechProvider(
             model_size=model_size,
             target_sample_rate=target_sample_rate,
+            allow_cloud_fallback=self._allow_cloud_fallback,
         )
+        if underlying_provider is not None and hasattr(
+            underlying_provider, "_allow_cloud_fallback"
+        ):
+            underlying_provider._allow_cloud_fallback = self._allow_cloud_fallback
 
     @property
     def capability(self) -> ProviderCapability:
-        """Declarative capability manifest for speech transcription."""
+        """Declarative capability manifest reflecting local-only vs cloud egress accurately."""
         return ProviderCapability(
             provider_id=self._provider_id,
             provider_type="perception",
-            capabilities=["transcribe_speech", "detect_language", "speaker_identification"],
+            capabilities=["transcribe_speech"],
             modalities=["audio"],
             latency_profile="low",
             quality_profile="high",
             memory_requirement_mb=350,
             hardware_requirements=["cpu"],
-            requires_network=False,
+            requires_network=self._allow_cloud_fallback,
         )
 
     async def initialize(self) -> None:
@@ -77,23 +85,36 @@ class SpeechPerceptionAdapter:
         logger.info("Shutdown SpeechPerceptionAdapter (%s)", self._provider_id)
 
     async def observe(self, input_data: Any) -> list[SpeechEvidence]:
-        """Produce typed speech observations from audio input.
-
-        Args:
-            input_data: Audio data (bytes, numpy array, or file path).
-
-        Returns:
-            List containing SpeechEvidence.
-        """
+        """Produce typed speech observations from audio input with exact backend provenance."""
         try:
             result = await self._provider.transcribe(input_data)
+            if not result.transcript or result.confidence <= 0.0:
+                return []
+
+            backend = str(getattr(self._provider, "_last_backend", "") or "")
+            if backend == "nvidia_cloud" and not self._allow_cloud_fallback:
+                raise PermissionError("Cloud ASR fallback blocked by local-only adapter policy")
+
+            actual_provider = backend or str(
+                getattr(self._provider, "provider_id", self._provider_id)
+            )
+            model_label = (
+                "whisper-large-v3-cloud"
+                if backend == "nvidia_cloud"
+                else (
+                    f"whisper-{self._model_size}"
+                    if backend == "whisper"
+                    else f"moonshine-{self._model_size}"
+                )
+            )
+
             obs = AcousticObservation(
                 temporal=result.temporal
                 if result.temporal
                 else TemporalSpan(start_time=time.time()),
                 provenance=Provenance(
                     created_by=self._provider_id,
-                    engine=f"moonshine-{self._model_size}",
+                    engine=model_label,
                     source_type="observed",
                 ),
             )
@@ -107,8 +128,8 @@ class SpeechPerceptionAdapter:
                 paralinguistic=result.paralinguistic,
                 is_partial=False,
                 provider_provenance=ProviderProvenance(
-                    provider="moonshine",
-                    model=f"moonshine-{self._model_size}",
+                    provider=actual_provider,
+                    model=model_label,
                     version="1.0",
                 ),
             )

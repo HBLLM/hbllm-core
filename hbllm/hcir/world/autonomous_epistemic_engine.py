@@ -130,7 +130,19 @@ class AutonomousEpistemicEngine:
         self._causal_discovery = BaseCausalDiscoveryEngine()
         self.surprise_engine = SurpriseEngine()
         self.eligibility_tracker = SpikingEligibilityTracker()
-        self.library_learner = LibraryLearner(tiered_workspace=tiered_workspace)
+        try:
+            learner_db_path = services.learner_ledger_db_path if services is not None else None
+        except AttributeError:
+            learner_db_path = None
+        try:
+            bound_tenant = tiered_workspace.tenant_id if tiered_workspace is not None else None
+        except AttributeError:
+            bound_tenant = None
+        self.library_learner = LibraryLearner(
+            tiered_workspace=tiered_workspace,
+            tenant_id=bound_tenant,
+            ledger_db_path=learner_db_path,
+        )
         self.episodic_cortex: Any | None = None
         self.hydrated_constraints: dict[str, dict[str, Any]] = {}
         self._causal_obs_window: deque[dict[str, Any]] = deque(maxlen=24)

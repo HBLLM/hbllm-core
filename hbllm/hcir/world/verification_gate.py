@@ -7,9 +7,13 @@ being promoted into reality belief stores or dispatched to execution layers.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -35,6 +39,33 @@ class RiskLevel(StrEnum):
     MEDIUM = "MEDIUM"
     HIGH = "HIGH"
     CRITICAL = "CRITICAL"
+
+
+_RISK_RANK: dict[RiskLevel, int] = {
+    RiskLevel.LOW: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.HIGH: 2,
+    RiskLevel.CRITICAL: 3,
+}
+
+
+def _parse_risk_level(value: RiskLevel | str) -> RiskLevel | None:
+    if isinstance(value, RiskLevel):
+        return value
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().upper()
+    for member in RiskLevel:
+        if member.value == normalized:
+            return member
+    return None
+
+
+def _is_valid_probability(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    val = float(value)
+    return math.isfinite(val) and 0.0 <= val <= 1.0
 
 
 @dataclass(frozen=True)
@@ -73,38 +104,106 @@ class VerificationGate:
         risk_level: RiskLevel | str = RiskLevel.LOW,
     ) -> VerificationResult:
         """Evaluate prediction promotion under formal constitutional safety criteria."""
+        if (
+            isinstance(self.min_confirmations, bool)
+            or not isinstance(self.min_confirmations, int)
+            or self.min_confirmations < 0
+        ):
+            reason = f"invalid gate min_confirmations threshold: {self.min_confirmations!r}"
+            logger.info("VerificationGate rejected: %s", reason)
+            return VerificationResult(
+                status=VerificationStatus.REJECTED_CONFIRMATIONS,
+                is_approved=False,
+                confidence=0.0,
+                confirmations=0,
+                reason=reason,
+            )
+
+        if (
+            isinstance(confirmations, bool)
+            or not isinstance(confirmations, int)
+            or confirmations < 0
+        ):
+            reason = f"invalid confirmations count: {confirmations!r}"
+            logger.info("VerificationGate rejected: %s", reason)
+            return VerificationResult(
+                status=VerificationStatus.REJECTED_CONFIRMATIONS,
+                is_approved=False,
+                confidence=0.0,
+                confirmations=0,
+                reason=reason,
+            )
+
         if confirmations < self.min_confirmations:
             reason = f"confirmations {confirmations} < required {self.min_confirmations}"
             logger.info("VerificationGate rejected: %s", reason)
             return VerificationResult(
                 status=VerificationStatus.REJECTED_CONFIRMATIONS,
                 is_approved=False,
-                confidence=confidence,
+                confidence=float(confidence) if _is_valid_probability(confidence) else 0.0,
                 confirmations=confirmations,
                 reason=reason,
             )
 
-        if confidence < self.min_confidence:
-            reason = f"confidence {confidence:.2f} < required {self.min_confidence:.2f}"
+        if not _is_valid_probability(self.min_confidence) or not _is_valid_probability(confidence):
+            reason = f"invalid or non-finite confidence {confidence!r} (threshold {self.min_confidence!r})"
             logger.info("VerificationGate rejected: %s", reason)
             return VerificationResult(
                 status=VerificationStatus.REJECTED_CONFIDENCE,
                 is_approved=False,
-                confidence=confidence,
+                confidence=0.0,
+                confirmations=confirmations,
+                reason=reason,
+            )
+
+        conf_val = float(confidence)
+        min_conf_val = float(self.min_confidence)
+        if conf_val < min_conf_val:
+            reason = f"confidence {conf_val:.2f} < required {min_conf_val:.2f}"
+            logger.info("VerificationGate rejected: %s", reason)
+            return VerificationResult(
+                status=VerificationStatus.REJECTED_CONFIDENCE,
+                is_approved=False,
+                confidence=conf_val,
+                confirmations=confirmations,
+                reason=reason,
+            )
+
+        parsed_max_risk = _parse_risk_level(self.max_risk_level)
+        parsed_risk = _parse_risk_level(risk_level)
+        if parsed_max_risk is None or parsed_risk is None:
+            reason = f"invalid risk level {risk_level!r} or ceiling {self.max_risk_level!r}"
+            logger.info("VerificationGate rejected: %s", reason)
+            return VerificationResult(
+                status=VerificationStatus.REJECTED_RISK,
+                is_approved=False,
+                confidence=conf_val,
+                confirmations=confirmations,
+                reason=reason,
+            )
+
+        if _RISK_RANK[parsed_risk] > _RISK_RANK[parsed_max_risk]:
+            reason = f"risk {parsed_risk.value} exceeds max allowed {parsed_max_risk.value}"
+            logger.info("VerificationGate rejected: %s", reason)
+            return VerificationResult(
+                status=VerificationStatus.REJECTED_RISK,
+                is_approved=False,
+                confidence=conf_val,
                 confirmations=confirmations,
                 reason=reason,
             )
 
         reason = "All promotion safety criteria satisfied."
         logger.info(
-            "VerificationGate APPROVED promotion: confirmations=%d, confidence=%.2f",
+            "VerificationGate APPROVED promotion: confirmations=%d, confidence=%.2f, risk=%s",
             confirmations,
-            confidence,
+            conf_val,
+            parsed_risk.value,
         )
         return VerificationResult(
             status=VerificationStatus.APPROVED,
             is_approved=True,
-            confidence=confidence,
+            confidence=conf_val,
             confirmations=confirmations,
             reason=reason,
         )
@@ -113,7 +212,7 @@ class VerificationGate:
         self,
         confirmations: int,
         confidence: float,
-        risk_level: str = "LOW",
+        risk_level: RiskLevel | str = "LOW",
     ) -> bool:
         """Return True if prediction meets all verification gate safety criteria."""
         return self.evaluate_verification(confirmations, confidence, risk_level).is_approved
@@ -280,8 +379,14 @@ class VerificationGate:
         """W160: Final prediction validation asserting confidence safety threshold before action dispatch."""
         if prediction is None:
             return False, "null_prediction"
-        if confidence < min_confidence:
-            return False, f"insufficient_confidence_{confidence:.2f}_below_{min_confidence:.2f}"
+        if not _is_valid_probability(confidence):
+            return False, f"invalid_confidence_{confidence!r}"
+        if not _is_valid_probability(min_confidence):
+            return False, f"invalid_min_confidence_{min_confidence!r}"
+        conf_val = float(confidence)
+        min_val = float(min_confidence)
+        if conf_val < min_val:
+            return False, f"insufficient_confidence_{conf_val:.2f}_below_{min_val:.2f}"
         return True, "validated"
 
 
@@ -321,16 +426,46 @@ class ModelProvenanceTracker:
         parent_version_id: str | None = None,
         author_faculty: str = "HCIR_COGNITIVE_CORE",
         description: str = "",
-        checkpoint_hash: str = "hash_0",
+        checkpoint_hash: str | None = None,
+        artifact_state: Any | None = None,
     ) -> ModelVersionRecord:
         """Register a new world-model version in the provenance DAG."""
+        if not isinstance(version_id, str) or not version_id.strip():
+            raise ValueError("version_id must be a non-empty string")
+        if version_id in self.versions:
+            raise ValueError(f"Model version '{version_id}' is already registered")
+        if parent_version_id is not None:
+            if parent_version_id == version_id:
+                raise ValueError(f"Model version '{version_id}' cannot be its own parent")
+            if parent_version_id not in self.versions:
+                raise ValueError(f"Unknown parent_version_id '{parent_version_id}'")
+
+        timestamp_iso = datetime.now(UTC).isoformat()
+        resolved_hash = (checkpoint_hash or "").strip()
+        if not resolved_hash:
+            digest_payload = {
+                "version_id": version_id,
+                "parent_version_id": parent_version_id,
+                "author_faculty": author_faculty,
+                "description": description,
+                "timestamp_iso": timestamp_iso,
+                "artifact_state": artifact_state,
+            }
+            canonical = json.dumps(
+                digest_payload, sort_keys=True, separators=(",", ":"), default=str
+            )
+            resolved_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+        if self.active_version_id and self.active_version_id in self.versions:
+            self.versions[self.active_version_id].is_active = False
+
         record = ModelVersionRecord(
             version_id=version_id,
             parent_version_id=parent_version_id,
             author_faculty=author_faculty,
-            timestamp_iso="2026-10-10T00:00:00Z",
+            timestamp_iso=timestamp_iso,
             description=description,
-            checkpoint_hash=checkpoint_hash,
+            checkpoint_hash=resolved_hash,
             is_active=True,
         )
         self.versions[version_id] = record
@@ -340,8 +475,13 @@ class ModelProvenanceTracker:
     def get_lineage(self, version_id: str) -> list[str]:
         """Trace lineage path from the given version back to root ancestor."""
         lineage: list[str] = []
+        visited: set[str] = set()
         curr: str | None = version_id
-        while curr is not None:
+        max_steps = len(self.versions) + 1
+        while curr is not None and len(lineage) < max_steps:
+            if curr in visited:
+                raise ValueError(f"Cycle detected in model provenance lineage at '{curr}'")
+            visited.add(curr)
             lineage.append(curr)
             curr = self.versions[curr].parent_version_id if curr in self.versions else None
         return lineage

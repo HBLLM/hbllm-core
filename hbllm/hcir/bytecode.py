@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -65,6 +66,42 @@ class Instruction(BaseModel):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _canonicalize_json_value(val: Any) -> Any:
+    """Validate and canonicalize instruction stream values without lossy ``default=str`` coercion."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite float {val!r} is forbidden in InstructionStream hash")
+        return val
+    if isinstance(val, Enum):
+        return _canonicalize_json_value(val.value)
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_json_value(v) for v in val]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"Non-string dict key {k!r} is forbidden in canonical InstructionStream payload"
+                )
+            out[k] = _canonicalize_json_value(v)
+        return out
+    if hasattr(val, "model_dump"):
+        return _canonicalize_json_value(val.model_dump())
+    raise TypeError(f"Unsupported type {type(val).__name__} in canonical InstructionStream payload")
+
+
+def _strict_json_dumps(obj: Any) -> str:
+    return json.dumps(
+        _canonicalize_json_value(obj),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
 def _canonical_instructions(
     instructions: list[Instruction], *, include_cost: bool = False
 ) -> list[dict[str, Any]]:
@@ -98,28 +135,30 @@ class InstructionStream(BaseModel):
     def append(self, instruction: Instruction) -> None:
         self.instructions.append(instruction)
 
-    def compute_hash(self) -> str:
-        """Compute canonical deterministic SHA256 checksum including cost estimates."""
-        payload = json.dumps(
+    def compute_full_hash(self) -> str:
+        """Compute full 256-bit (64-hex) canonical SHA256 checksum including cost estimates."""
+        payload = _strict_json_dumps(
             {
                 "version": "v2",
                 "author": self.author,
                 "description": self.description,
                 "instructions": _canonical_instructions(self.instructions, include_cost=True),
-            },
-            sort_keys=True,
-            default=str,
+            }
         )
-        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def compute_hash(self) -> str:
+        """Compute 16-hex SHA256 checksum prefix including cost estimates."""
+        return self.compute_full_hash()[:16]
+
+    def compute_semantic_full_hash(self) -> str:
+        """Compute full 256-bit (64-hex) SHA256 checksum of instructions only."""
+        payload = _strict_json_dumps(_canonical_instructions(self.instructions))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def semantic_hash(self) -> str:
-        """Compute SHA256 checksum of instructions only (independent of id/author)."""
-        payload = json.dumps(
-            _canonical_instructions(self.instructions),
-            sort_keys=True,
-            default=str,
-        )
-        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+        """Compute 16-hex SHA256 checksum prefix of instructions only."""
+        return self.compute_semantic_full_hash()[:16]
 
     def semantic_digest(self) -> str:
         """Compute canonical BLAKE3 semantic identity digest (independent of id/author)."""

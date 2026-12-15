@@ -40,6 +40,8 @@ class RelationalOperatorInducer:
             tuple[str | int, str], dict[tuple[int, ...], dict[int, Counter[int]]]
         ] = {}
         self._global_value_map: dict[tuple[str | int, str], dict[int, Counter[int]]] = {}
+        self._no_effect_counts: dict[tuple[str | int, str], int] = {}
+        self._seen_trials: dict[tuple[str | int, str], set[str]] = {}
 
     def reset_episode(self, *, retain_knowledge: bool = True, is_same_context: bool = True) -> None:
         """Clear relational operator schemas on context change or full reset."""
@@ -49,6 +51,8 @@ class RelationalOperatorInducer:
             self._applicable_counts.clear()
             self._value_cycle.clear()
             self._global_value_map.clear()
+            self._no_effect_counts.clear()
+            self._seen_trials.clear()
 
     def observe_transition(
         self,
@@ -58,18 +62,21 @@ class RelationalOperatorInducer:
         control_group: str | None,
         var_anchor: str | None,
         curr_vars: Mapping[str, int],
+        trial_id: str | None = None,
     ) -> bool:
-        """Observe one transition over ``state_vars`` and update lifted relational counts."""
+        """Observe one transition over ``state_vars`` including null/contradictory trials."""
         if not prev_vars or not curr_vars or not control_group:
             return False
         changed_keys = [
             k for k in prev_vars if k in curr_vars and int(prev_vars[k]) != int(curr_vars[k])
         ]
-        if not (1 <= len(changed_keys) <= 24):
+        if len(changed_keys) > 24:
             return False
 
         anchor_idx = parse_var_index(var_anchor) if var_anchor else None
         if anchor_idx is None:
+            if not changed_keys:
+                return False
             parsed_changed = [idx for k in changed_keys if (idx := parse_var_index(k)) is not None]
             if not parsed_changed:
                 return False
@@ -81,6 +88,12 @@ class RelationalOperatorInducer:
             )
 
         grp_key = (action_id, str(control_group))
+        cleaned_trial = trial_id.strip() if isinstance(trial_id, str) and trial_id.strip() else None
+        if cleaned_trial is not None:
+            seen_set = self._seen_trials.get(grp_key)
+            if seen_set is not None and cleaned_trial in seen_set:
+                return False
+
         if grp_key not in self._sample_counts and len(self._sample_counts) >= _MAX_GROUPS:
             old_k = next(iter(self._sample_counts))
             self._sample_counts.pop(old_k, None)
@@ -88,6 +101,11 @@ class RelationalOperatorInducer:
             self._applicable_counts.pop(old_k, None)
             self._value_cycle.pop(old_k, None)
             self._global_value_map.pop(old_k, None)
+            self._no_effect_counts.pop(old_k, None)
+            self._seen_trials.pop(old_k, None)
+
+        if cleaned_trial is not None:
+            self._seen_trials.setdefault(grp_key, set()).add(cleaned_trial)
 
         dims = len(anchor_idx)
         updated = False
@@ -96,29 +114,46 @@ class RelationalOperatorInducer:
         vc = self._value_cycle.setdefault(grp_key, {})
         gvm = self._global_value_map.setdefault(grp_key, {})
 
+        self._sample_counts[grp_key] = self._sample_counts.get(grp_key, 0) + 1
+        if not changed_keys:
+            self._no_effect_counts[grp_key] = self._no_effect_counts.get(grp_key, 0) + 1
+
+        changed_offsets: set[tuple[int, ...]] = set()
         for k in changed_keys:
             k_idx = parse_var_index(k)
             if k_idx is None or len(k_idx) != dims:
                 continue
             off = tuple(c - a for c, a in zip(k_idx, anchor_idx, strict=True))
             sc[off] = sc.get(off, 0) + 1
+            changed_offsets.add(off)
+            updated = True
+
+        for k in prev_vars:
+            if k not in curr_vars:
+                continue
+            k_idx = parse_var_index(k)
+            if k_idx is None or len(k_idx) != dims:
+                continue
+            off = tuple(c - a for c, a in zip(k_idx, anchor_idx, strict=True))
+            ac[off] = ac.get(off, 0) + 1
             old_v = int(prev_vars[k])
             new_v = int(curr_vars[k])
             vc.setdefault(off, {}).setdefault(old_v, Counter())[new_v] += 1
-            gvm.setdefault(old_v, Counter())[new_v] += 1
-            updated = True
-
-        if updated:
-            self._sample_counts[grp_key] = self._sample_counts.get(grp_key, 0) + 1
-            for k in prev_vars:
-                if k not in curr_vars:
-                    continue
-                k_idx = parse_var_index(k)
-                if k_idx is None or len(k_idx) != dims:
-                    continue
-                off = tuple(c - a for c, a in zip(k_idx, anchor_idx, strict=True))
-                ac[off] = ac.get(off, 0) + 1
+            if off in changed_offsets or off in sc:
+                gvm.setdefault(old_v, Counter())[new_v] += 1
         return updated
+
+    def get_operator_confidence(
+        self,
+        action_id: str | int,
+        control_group: str,
+        offset: tuple[int, ...],
+    ) -> float:
+        """Return empirical effect ratio ``changes / applicable_observations`` for an offset."""
+        grp_key = (action_id, str(control_group))
+        cnt = self._stencil_counts.get(grp_key, {}).get(offset, 0)
+        denom = max(cnt, self._applicable_counts.get(grp_key, {}).get(offset, 0))
+        return float(cnt) / float(denom) if denom > 0 else 0.0
 
     def predict_operator_for_anchor(
         self,
@@ -128,7 +163,7 @@ class RelationalOperatorInducer:
         var_anchor: str | None,
         state_var_keys: Iterable[str],
     ) -> dict[str, dict[int, int]] | None:
-        """Synthesize grounded ``{var_key: {old: new}}`` transitions for an unseen anchor."""
+        """Synthesize grounded ``{var_key: {old: new}}`` transitions when empirical confidence >= 0.65."""
         if not control_group or not var_anchor:
             return None
         grp_key = (action_id, str(control_group))
@@ -152,7 +187,21 @@ class RelationalOperatorInducer:
         ac = self._applicable_counts.get(grp_key, {})
         vc = self._value_cycle.get(grp_key, {})
         gvm = self._global_value_map.get(grp_key, {})
-        g_flat: dict[int, int] = {ov: cnts.most_common(1)[0][0] for ov, cnts in gvm.items() if cnts}
+
+        def _confident_target(cnts: Counter[int], ov: int) -> int | None:
+            total = sum(cnts.values())
+            if total <= 0:
+                return None
+            top_val, top_cnt = cnts.most_common(1)[0]
+            if top_val == ov or (float(top_cnt) / float(total)) < 0.65:
+                return None
+            return top_val
+
+        g_flat: dict[int, int] = {}
+        for ov, cnts in gvm.items():
+            picked = _confident_target(cnts, ov)
+            if picked is not None:
+                g_flat[ov] = picked
 
         synthesized: dict[str, dict[int, int]] = {}
         for off, cnt in sc.items():
@@ -165,8 +214,14 @@ class RelationalOperatorInducer:
                 continue
             off_map = dict(g_flat)
             for ov, cnts in vc.get(off, {}).items():
-                if cnts:
-                    off_map[ov] = cnts.most_common(1)[0][0]
+                total = sum(cnts.values())
+                if total <= 0:
+                    continue
+                top_val, top_cnt = cnts.most_common(1)[0]
+                if top_val == ov or (float(top_cnt) / float(total)) < 0.65:
+                    off_map.pop(ov, None)
+                else:
+                    off_map[ov] = top_val
             if off_map:
                 synthesized[target_key] = off_map
         return synthesized or None

@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+class TruthValue(StrEnum):
+    """Kleene three-valued truth for distinguishing missing evidence from proven falsehood."""
+
+    TRUE = "true"
+    FALSE = "false"
+    UNKNOWN = "unknown"
+
+
+_MAX_PREDICATE_DEPTH = 64
+_ALLOWED_CAUSAL_STATUSES = frozenset(
+    {"HYPOTHESISED", "TESTED", "CONFIRMED", "FALSIFIED", "REVOKED"}
+)
+_ALLOWED_ATOMIC_OPS = frozenset({"==", "!=", "in", "contains", "<", "<=", ">", ">="})
 
 
 class BeliefTransitionType(str, Enum):
@@ -69,99 +86,184 @@ class CausalPredicate:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def is_composite(self) -> bool:
-        """True if predicate represents a compound boolean expression."""
-        return self.logic_op is not None and bool(self.children)
+        """True if predicate declares a logical operator."""
+        return self.logic_op is not None
 
     def is_relational(self) -> bool:
         """True if predicate represents an inter-entity relational edge."""
         return bool(self.relation)
+
+    @staticmethod
+    def _values_equal(lhs: Any, rhs: Any) -> bool:
+        """Type-safe equality distinguishing bools from ints and strings from numbers."""
+        if isinstance(lhs, bool) or isinstance(rhs, bool):
+            return type(lhs) is type(rhs) and lhs == rhs
+        if isinstance(lhs, (int, float)) and isinstance(rhs, (int, float)):
+            if not (math.isfinite(float(lhs)) and math.isfinite(float(rhs))):
+                return False
+            return float(lhs) == float(rhs)
+        if type(lhs) is not type(rhs):
+            return False
+        return bool(lhs == rhs)
+
+    @classmethod
+    def _member_in(cls, needle: Any, haystack: Any) -> bool:
+        if isinstance(haystack, (list, tuple, set, frozenset)):
+            return any(cls._values_equal(needle, item) for item in haystack)
+        if isinstance(haystack, str) and isinstance(needle, str):
+            return bool(needle) and needle in haystack
+        return False
+
+    def evaluate_trivalent(
+        self,
+        features: dict[str, Any],
+        context: dict[str, Any] | None = None,
+        *,
+        _depth: int = 0,
+        _seen: set[int] | None = None,
+    ) -> TruthValue:
+        """Three-valued Kleene evaluation returning TRUE, FALSE, or UNKNOWN."""
+        if _depth > _MAX_PREDICATE_DEPTH:
+            raise ValueError("CausalPredicate evaluation exceeded maximum recursion depth")
+        visited = _seen if _seen is not None else set()
+        self_id = id(self)
+        if self_id in visited:
+            raise ValueError("Cycle detected in CausalPredicate children")
+        visited.add(self_id)
+        try:
+            # 1. Composite boolean evaluation
+            if self.logic_op is not None:
+                if not isinstance(self.logic_op, LogicOperator):
+                    raise ValueError(f"Unsupported logic_op: {self.logic_op!r}")
+                if self.logic_op == LogicOperator.NOT:
+                    if len(self.children) != 1:
+                        raise ValueError(
+                            f"LogicOperator.NOT requires exactly 1 child, got {len(self.children)}"
+                        )
+                    child_tv = self.children[0].evaluate_trivalent(
+                        features, context, _depth=_depth + 1, _seen=visited
+                    )
+                    if child_tv is TruthValue.TRUE:
+                        return TruthValue.FALSE
+                    if child_tv is TruthValue.FALSE:
+                        return TruthValue.TRUE
+                    return TruthValue.UNKNOWN
+                if self.logic_op == LogicOperator.AND:
+                    if not self.children:
+                        raise ValueError("LogicOperator.AND requires at least 1 child")
+                    has_unknown = False
+                    for child in self.children:
+                        tv = child.evaluate_trivalent(
+                            features, context, _depth=_depth + 1, _seen=visited
+                        )
+                        if tv is TruthValue.FALSE:
+                            return TruthValue.FALSE
+                        if tv is TruthValue.UNKNOWN:
+                            has_unknown = True
+                    return TruthValue.UNKNOWN if has_unknown else TruthValue.TRUE
+                if self.logic_op == LogicOperator.OR:
+                    if not self.children:
+                        raise ValueError("LogicOperator.OR requires at least 1 child")
+                    has_unknown = False
+                    for child in self.children:
+                        tv = child.evaluate_trivalent(
+                            features, context, _depth=_depth + 1, _seen=visited
+                        )
+                        if tv is TruthValue.TRUE:
+                            return TruthValue.TRUE
+                        if tv is TruthValue.UNKNOWN:
+                            has_unknown = True
+                    return TruthValue.UNKNOWN if has_unknown else TruthValue.FALSE
+                raise ValueError(f"Unsupported logic_op: {self.logic_op!r}")
+
+            # 2. Relational evaluation (or atomic fallback if variable is set without relation in context)
+            if self.is_relational():
+                rel_vals: list[Any] = []
+                if self.relation in features and features[self.relation] is not None:
+                    rel_vals.append(features[self.relation])
+                elif context:
+                    if self.relation in context and context[self.relation] is not None:
+                        rel_vals.append(context[self.relation])
+                    elif "relations" in context:
+                        relations = context["relations"]
+                        if isinstance(relations, dict) and self.relation in relations:
+                            if relations[self.relation] is not None:
+                                rel_vals.append(relations[self.relation])
+                        elif isinstance(relations, list):
+                            for item in relations:
+                                if (
+                                    isinstance(item, (tuple, list))
+                                    and len(item) == 2
+                                    and item[0] == self.relation
+                                    and item[1] is not None
+                                ):
+                                    rel_vals.append(item[1])
+                if not rel_vals:
+                    # Only fall back to variable if it wasn't missing relation metadata
+                    return TruthValue.UNKNOWN
+
+                target = self.target_entity if self.target_entity != "" else self.value
+                if self.operator == "==":
+                    ok = any(self._values_equal(rv, target) for rv in rel_vals)
+                    return TruthValue.TRUE if ok else TruthValue.FALSE
+                if self.operator == "!=":
+                    ok = all(not self._values_equal(rv, target) for rv in rel_vals)
+                    return TruthValue.TRUE if ok else TruthValue.FALSE
+                if self.operator == "in":
+                    ok = any(self._member_in(rv, target) for rv in rel_vals)
+                    return TruthValue.TRUE if ok else TruthValue.FALSE
+                if self.operator == "contains":
+                    ok = any(self._member_in(target, rv) for rv in rel_vals)
+                    return TruthValue.TRUE if ok else TruthValue.FALSE
+                return TruthValue.UNKNOWN
+
+            # 3. Atomic attribute evaluation
+            if self.operator not in _ALLOWED_ATOMIC_OPS:
+                raise ValueError(f"Unsupported CausalPredicate operator: {self.operator!r}")
+            if self.variable not in features:
+                return TruthValue.UNKNOWN
+            val = features[self.variable]
+            if val is None:
+                return TruthValue.UNKNOWN
+            if self.operator == "==":
+                return TruthValue.TRUE if self._values_equal(val, self.value) else TruthValue.FALSE
+            if self.operator == "!=":
+                return TruthValue.FALSE if self._values_equal(val, self.value) else TruthValue.TRUE
+            if self.operator == "in":
+                return TruthValue.TRUE if self._member_in(val, self.value) else TruthValue.FALSE
+            if self.operator == "contains":
+                return TruthValue.TRUE if self._member_in(self.value, val) else TruthValue.FALSE
+
+            if (
+                isinstance(val, bool)
+                or isinstance(self.value, bool)
+                or not isinstance(val, (int, float))
+                or not isinstance(self.value, (int, float))
+            ):
+                return TruthValue.FALSE
+            fval = float(val)
+            fthresh = float(self.value)
+            if not (math.isfinite(fval) and math.isfinite(fthresh)):
+                return TruthValue.UNKNOWN
+            if self.operator == "<":
+                return TruthValue.TRUE if fval < fthresh else TruthValue.FALSE
+            if self.operator == "<=":
+                return TruthValue.TRUE if fval <= fthresh else TruthValue.FALSE
+            if self.operator == ">":
+                return TruthValue.TRUE if fval > fthresh else TruthValue.FALSE
+            if self.operator == ">=":
+                return TruthValue.TRUE if fval >= fthresh else TruthValue.FALSE
+            return TruthValue.UNKNOWN
+        finally:
+            visited.discard(self_id)
 
     def evaluate(
         self,
         features: dict[str, Any],
         context: dict[str, Any] | None = None,
     ) -> bool:
-        """Recursively evaluate predicate against features and optional context."""
-        # 1. Composite boolean evaluation
-        if self.logic_op == LogicOperator.AND:
-            if not self.children:
-                return True
-            return all(c.evaluate(features, context) for c in self.children)
-        elif self.logic_op == LogicOperator.OR:
-            if not self.children:
-                return False
-            return any(c.evaluate(features, context) for c in self.children)
-        elif self.logic_op == LogicOperator.NOT:
-            if not self.children:
-                return True
-            return not self.children[0].evaluate(features, context)
-
-        # 2. Relational evaluation
-        if self.is_relational():
-            rel_val = features.get(self.relation)
-            if rel_val is None and context:
-                rel_val = context.get(self.relation)
-                if rel_val is None and "relations" in context:
-                    relations = context["relations"]
-                    if isinstance(relations, dict):
-                        rel_val = relations.get(self.relation)
-                    elif isinstance(relations, list):
-                        for item in relations:
-                            if (
-                                isinstance(item, (tuple, list))
-                                and len(item) == 2
-                                and item[0] == self.relation
-                            ):
-                                rel_val = item[1]
-                                break
-            if rel_val is None:
-                return False
-
-            target = self.target_entity if self.target_entity != "" else self.value
-            if self.operator == "==":
-                return str(rel_val) == str(target)
-            elif self.operator == "!=":
-                return str(rel_val) != str(target)
-            elif self.operator == "in":
-                if isinstance(rel_val, (list, set, tuple)):
-                    return target in rel_val
-                return str(target) in str(rel_val)
-            elif self.operator == "contains":
-                if isinstance(rel_val, (list, set, tuple)):
-                    return target in rel_val
-                return str(target) in str(rel_val)
-            return False
-
-        # 3. Atomic attribute evaluation
-        val = features.get(self.variable)
-        if val is None:
-            return False
-        if self.operator == "==":
-            return str(val) == str(self.value)
-        elif self.operator == "!=":
-            return str(val) != str(self.value)
-        elif self.operator == "in":
-            if isinstance(self.value, (list, set, tuple)):
-                return val in self.value
-            return str(val) in str(self.value)
-        elif self.operator == "contains":
-            if isinstance(val, (list, set, tuple)):
-                return self.value in val
-            return str(self.value) in str(val)
-        try:
-            fval = float(val)
-            fthresh = float(self.value)
-            if self.operator == "<":
-                return fval < fthresh
-            elif self.operator == "<=":
-                return fval <= fthresh
-            elif self.operator == ">":
-                return fval > fthresh
-            elif self.operator == ">=":
-                return fval >= fthresh
-        except (ValueError, TypeError):
-            return False
-        return False
+        """Fail-closed boolean view of Kleene evaluation: True only when proven TRUE."""
+        return self.evaluate_trivalent(features, context) is TruthValue.TRUE
 
     def describe(self) -> str:
         """Generate human-readable and formal logical description."""
@@ -186,30 +288,72 @@ class CausalPredicate:
         return f"{self.variable} {self.operator} {self.value}"
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize predicate tree to dictionary."""
+        """Serialize predicate tree to a versioned dictionary preserving epistemic metadata."""
         return {
+            "schema_version": 2,
             "variable": self.variable,
             "operator": self.operator,
-            "value": self.value,
+            "value": copy.deepcopy(self.value),
             "relation": self.relation,
             "target_entity": self.target_entity,
             "logic_op": self.logic_op.value if self.logic_op else None,
             "children": [c.to_dict() for c in self.children],
+            "causal_status": self.causal_status,
+            "confidence": float(self.confidence),
+            "metadata": copy.deepcopy(self.metadata),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> CausalPredicate:
-        """Deserialize dictionary into predicate tree."""
-        lop = LogicOperator(data["logic_op"]) if data.get("logic_op") else None
-        children = [cls.from_dict(c) for c in data.get("children", [])]
+    def from_dict(cls, data: dict[str, Any], *, _depth: int = 0) -> CausalPredicate:
+        """Deserialize dictionary into predicate tree preserving falsification & confidence state."""
+        if _depth > _MAX_PREDICATE_DEPTH:
+            raise ValueError("CausalPredicate payload exceeded maximum nesting depth")
+        if not isinstance(data, dict):
+            raise ValueError(f"CausalPredicate payload must be a dict, got {type(data).__name__}")
+
+        raw_lop = data.get("logic_op")
+        lop = LogicOperator(raw_lop) if raw_lop is not None else None
+
+        raw_children = data.get("children", [])
+        if raw_children is None or not isinstance(raw_children, list):
+            raise ValueError("CausalPredicate 'children' must be a list")
+        children = [cls.from_dict(c, _depth=_depth + 1) for c in raw_children]
+
+        raw_op = data.get("operator", "==")
+        if not isinstance(raw_op, str) or raw_op not in _ALLOWED_ATOMIC_OPS:
+            raise ValueError(f"Invalid CausalPredicate operator: {raw_op!r}")
+
+        is_v2 = "schema_version" in data and int(data["schema_version"]) >= 2
+        if "confidence" in data and data["confidence"] is not None:
+            raw_conf = data["confidence"]
+            if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+                raise ValueError(f"Invalid confidence type: {type(raw_conf).__name__}")
+            confidence = float(raw_conf)
+            if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+                raise ValueError(f"Confidence out of [0.0, 1.0] bounds: {confidence}")
+        else:
+            # Unversioned legacy payloads without explicit confidence do not auto-upgrade to 1.0
+            confidence = 0.5 if not is_v2 else 1.0
+
+        causal_status = data.get("causal_status", "HYPOTHESISED")
+        if not isinstance(causal_status, str) or causal_status not in _ALLOWED_CAUSAL_STATUSES:
+            raise ValueError(f"Invalid causal_status: {causal_status!r}")
+
+        raw_meta = data.get("metadata", {})
+        if raw_meta is None or not isinstance(raw_meta, dict):
+            raise ValueError("CausalPredicate 'metadata' must be a dict")
+
         return cls(
-            variable=data.get("variable", ""),
-            operator=data.get("operator", "=="),
-            value=data.get("value"),
-            relation=data.get("relation", ""),
-            target_entity=data.get("target_entity", ""),
+            variable=str(data.get("variable", "")),
+            operator=raw_op,
+            value=copy.deepcopy(data.get("value")),
+            relation=str(data.get("relation", "")),
+            target_entity=str(data.get("target_entity", "")),
             logic_op=lop,
             children=children,
+            causal_status=causal_status,
+            confidence=confidence,
+            metadata=copy.deepcopy(raw_meta),
         )
 
 

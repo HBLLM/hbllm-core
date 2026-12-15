@@ -2,25 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from dataclasses import replace as dc_replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from hbllm.hcir.abi import ExecutionMetrics, ExecutionResult
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import CognitiveCategory, HCIRNodeType, NodeLifecycle
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
+from hbllm.hcir.nodes import (
+    compute_executable_skill_closure,
+    skill_dependency_ids,
+    skill_revision,
+)
 from hbllm.hcir.query import GraphQuery
+from hbllm.hcir.receipt import ExecutionReceiptLookup
 from hbllm.hcir.registers import (
     REGISTER_NAMES,
     CallFrame,
     CallStack,
     RegisterFile,
     VMRuntimeError,
+    is_register_ref,
     is_symbolic_var,
     normalize_var_name,
     resolve_operands,
@@ -351,7 +361,7 @@ async def sys_merge(
     if workspace.get_branch(branch_name) is None:
         return {"error": f"Branch '{branch_name}' not found"}
     ops = workspace.diff_branch(branch_name)
-    merged = workspace.merge_branch(
+    merged, tx_id = workspace.merge_branch_with_result(
         branch_name,
         transaction_manager=services.transaction_manager,
         author=ins.params.get("author", "merge"),
@@ -361,11 +371,19 @@ async def sys_merge(
             "error": f"Merge of branch '{branch_name}' rejected by transaction pipeline",
             "branch": branch_name,
             "merged_count": 0,
+            "committed": False,
+            "tx_id": tx_id,
         }
     workspace.snapshot_manager.record_kernel_event(
         EventType.SIMULATION_FINISHED, {"branch": branch_name, "merged_count": len(ops)}
     )
-    return {"merged": True, "branch": branch_name, "merged_count": len(ops)}
+    return {
+        "merged": True,
+        "branch": branch_name,
+        "merged_count": len(ops),
+        "committed": True,
+        "tx_id": tx_id,
+    }
 
 
 async def sys_rollback(
@@ -626,6 +644,31 @@ def _bind_output(frame: CallFrame, bind_spec: Any, value: Any) -> None:
                 frame.registers.set(dst_slot, value[src_key])
 
 
+class _ExecutionCommitFence:
+    """Commit-authority fence that cancels before commit and records own TX IDs at commit boundary."""
+
+    def __init__(
+        self,
+        delegate: TransactionManager,
+        own_committed_tx_ids: list[str],
+        cancel_event: threading.Event | None,
+    ) -> None:
+        self._delegate = delegate
+        self._own_committed_tx_ids = own_committed_tx_ids
+        self._cancel_event = cancel_event
+
+    def commit(self, transaction: HCIRTransaction) -> HCIRTransaction:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise VMRuntimeError("VM execution fenced by cancellation token before commit")
+        res = self._delegate.commit(transaction)
+        if getattr(res, "is_committed", False) and res.id not in self._own_committed_tx_ids:
+            self._own_committed_tx_ids.append(res.id)
+        return res
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
 class HCIRInterpreter:
     """Register-unification virtual machine for HCIR ISA v2 instruction streams."""
 
@@ -654,7 +697,19 @@ class HCIRInterpreter:
         self._branch_tx_managers: dict[str, TransactionManager] = {}
         # B7: per-workspace executable-node index, invalidated by workspace version.
         self._exec_node_index: dict[int, tuple[int, list[Any]]] = {}
-        self._skill_assoc_index: dict[tuple[int, int], SpikingAssociativeIndex] = {}
+        self._callable_closure_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._receipt_ledger = services.receipt_ledger
+        self._skill_assoc_index: dict[tuple[Any, ...], SpikingAssociativeIndex] = {}
+
+    @property
+    def receipt_lookup(self) -> ExecutionReceiptLookup:
+        """Read-only authority view of kernel-issued execution receipts."""
+        return self._receipt_ledger.as_read_only()
+
+    @property
+    def issued_receipt_digests(self) -> Mapping[str, str]:
+        """Read-only digest mapping view of kernel-issued receipts."""
+        return self._receipt_ledger.digests_view
 
     def _target_context(
         self, ins: Instruction, frame: CallFrame
@@ -728,26 +783,66 @@ class HCIRInterpreter:
             str(node.id),
         )
 
+    def _resolved_callable_map(
+        self, workspaces: list[HCIRWorkspaceState], tenant: str | None
+    ) -> dict[str, Any]:
+        """Compute dependency-closed executable callables across workspace tiers."""
+        cache_key = (tenant, tuple((id(ws), ws.current_version) for ws in workspaces))
+        cached = self._callable_closure_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        winners: dict[str, tuple[tuple[float, int, int], Any]] = {}
+        for ws_rank, ws in enumerate(workspaces):
+            for node in ws.graph.nodes.values():
+                if not _node_visible_for_tenant(node, tenant):
+                    continue
+                prov = getattr(node, "provenance", None)
+                ts = float(getattr(prov, "timestamp", 0.0) or 0.0)
+                prec = (ts, skill_revision(node), -ws_rank)
+                prev = winners.get(node.id)
+                if prev is None or prec >= prev[0]:
+                    winners[node.id] = (prec, node)
+
+        archived_ids: set[str] = set()
+        exec_candidates: dict[str, Any] = {}
+        for nid, (_, node) in winners.items():
+            lc = getattr(node, "lifecycle", None)
+            if lc in (NodeLifecycle.ARCHIVED, NodeLifecycle.FORGOTTEN, NodeLifecycle.OBSERVED):
+                archived_ids.add(nid)
+                continue
+            if getattr(node, "bytecode_stream", None) is not None:
+                exec_candidates[nid] = node
+
+        builtin_l1_ids = {
+            dep
+            for node in exec_candidates.values()
+            for dep in skill_dependency_ids(node)
+            if dep.startswith("skill_plan_l1_") and dep not in archived_ids
+        }
+        closed, _ = compute_executable_skill_closure(
+            exec_candidates,
+            builtin_ids=builtin_l1_ids,
+            archived_ids=archived_ids,
+        )
+        if len(self._callable_closure_cache) >= 64:
+            self._callable_closure_cache.clear()
+        self._callable_closure_cache[cache_key] = closed
+        return closed
+
     def _resolve_callable(
         self, params: Mapping[str, Any], active_ws: HCIRWorkspaceState, frame: CallFrame
     ) -> tuple[Any | None, dict[str, Any]]:
         workspaces = self._candidate_workspaces(active_ws)
+        valid_callables = self._resolved_callable_map(workspaces, active_ws.tenant_id)
         if skill_id := params.get("skill_id"):
-            tenant = active_ws.tenant_id
-            for ws in workspaces:
-                node = ws.get_node(str(skill_id))
-                if (
-                    node is not None
-                    and getattr(node, "bytecode_stream", None) is not None
-                    and _node_visible_for_tenant(node, tenant)
-                ):
-                    return node, {}
-            return None, {}
+            node = valid_callables.get(str(skill_id))
+            return (node, {}) if node is not None else (None, {})
         if skill_name := params.get("skill_name"):
+            target_name = str(skill_name)
             matches = [
                 n
-                for n in self._iter_executable_nodes(workspaces)
-                if str(skill_name)
+                for n in valid_callables.values()
+                if target_name
                 in {
                     getattr(n, "name", ""),
                     getattr(n, "skill_name", ""),
@@ -763,11 +858,15 @@ class HCIRInterpreter:
             use_fuzzy = bool(params.get("fuzzy", self._enable_fuzzy_reasoning))
             profile_id = str(params.get("profile_id", "product"))
             min_deg = float(params.get("min_degree", 0.01))
-            exec_nodes = list(self._iter_executable_nodes(workspaces))
+            exec_nodes = list(valid_callables.values())
             candidate_nodes: list[Any] = exec_nodes
             fallback_nodes: list[Any] = []
             if len(exec_nodes) >= 24:
-                cache_key = (id(active_ws), active_ws.current_version)
+                cache_key: tuple[Any, ...] = (
+                    id(active_ws),
+                    active_ws.tenant_id,
+                    tuple((id(ws), ws.current_version) for ws in workspaces),
+                )
                 assoc = self._skill_assoc_index.get(cache_key)
                 if assoc is None or assoc.size != len(exec_nodes):
                     assoc = SpikingAssociativeIndex()
@@ -916,14 +1015,40 @@ class HCIRInterpreter:
             ),
         )
 
-    def _rollback_own_commits(self, tx_ids: list[str]) -> None:
-        """Atomic-stream cleanup: revert this execution's main-manager commits newest-first."""
+    def _rollback_own_commits(
+        self, tx_ids: list[str]
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        """Atomic-stream cleanup: revert this execution's main-manager commits newest-first.
+
+        Returns ``(compensation_records, failed_compensations)`` recording only
+        verified committed compensations as successful.
+        """
         tm = self._services.transaction_manager
+        compensation_records: list[dict[str, str]] = []
+        failed_compensations: list[dict[str, str]] = []
         for tx_id in reversed(tx_ids):
             try:
-                tm.rollback(tx_id, reason="stream_atomic_rollback")
-            except Exception:
-                logger.warning("atomic rollback of tx %s failed", tx_id)
+                rb_res = tm.rollback(tx_id, reason="stream_atomic_rollback")
+                if rb_res is not None and getattr(rb_res, "is_committed", False) is True:
+                    compensation_records.append(
+                        {"original_tx_id": tx_id, "compensation_tx_id": str(rb_res.id)}
+                    )
+                else:
+                    status_str = str(getattr(rb_res, "status", "none"))
+                    reason_msg = f"rollback of tx {tx_id} did not commit (status={status_str})"
+                    failed_compensations.append({"original_tx_id": tx_id, "reason": reason_msg})
+                    logger.error("atomic %s", reason_msg)
+                    mark_q = getattr(tm, "mark_quarantined", None)
+                    if callable(mark_q):
+                        mark_q(reason_msg)
+            except Exception as exc:
+                reason_msg = f"atomic rollback of tx {tx_id} raised: {exc}"
+                failed_compensations.append({"original_tx_id": tx_id, "reason": reason_msg})
+                logger.warning("atomic rollback of tx %s failed: %s", tx_id, exc)
+                mark_q = getattr(tm, "mark_quarantined", None)
+                if callable(mark_q):
+                    mark_q(reason_msg)
+        return compensation_records, failed_compensations
 
     async def execute(
         self,
@@ -933,6 +1058,8 @@ class HCIRInterpreter:
         initial_bindings: Mapping[str, Any] | None = None,
         step_hook: StepHook | None = None,
         atomic: bool = True,
+        deadline_monotonic: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ExecutionResult:
         """Execute an entire ISA v2 instruction stream cleanly within fuel and depth bounds.
 
@@ -944,8 +1071,20 @@ class HCIRInterpreter:
         results, annotations, executed_capabilities = [], [], []
         attempted_capabilities: list[str] = []
         failed_capabilities: list[str] = []
+        capability_calls: list[dict[str, Any]] = []
         own_committed_tx_ids: list[str] = []
         own_rejected_txs: list[dict[str, Any]] = []
+        fenced_main_services = dc_replace(
+            self._services,
+            transaction_manager=cast(
+                Any,
+                _ExecutionCommitFence(
+                    self._services.transaction_manager,
+                    own_committed_tx_ids,
+                    cancel_event,
+                ),
+            ),
+        )
         stack = CallStack(max_depth=self._max_call_depth, max_fuel=self._max_fuel)
         root_frame = CallFrame(
             callee_id=stream.id,
@@ -956,9 +1095,49 @@ class HCIRInterpreter:
         stack.push(root_frame)
         last_result: Any = None
         return_value: Any = None
+        compensated_tx_ids: list[str] = []
+        compensation_records: list[dict[str, str]] = []
+        failed_compensations: list[dict[str, str]] = []
+
+        def _apply_rollback() -> None:
+            nonlocal compensated_tx_ids, compensation_records, failed_compensations
+            comp_recs, failed_recs = self._rollback_own_commits(own_committed_tx_ids)
+            compensation_records = comp_recs
+            compensated_tx_ids = [r["original_tx_id"] for r in comp_recs]
+            failed_compensations = failed_recs
+            for fc in failed_recs:
+                annotations.append(
+                    TransactionAnnotation(
+                        author="interpreter",
+                        assertion=f"Compensation failure: {fc['reason']}",
+                        severity="error",
+                    )
+                )
+
+        def _terminal_event(event_type: str) -> dict[str, Any]:
+            return {
+                "type": event_type,
+                "results": results,
+                "return_value": return_value,
+                "registers": root_frame.registers.snapshot(),
+                "capabilities_used": list(executed_capabilities),
+                "capabilities_attempted": list(attempted_capabilities),
+                "capabilities_failed": list(failed_capabilities),
+                "capability_calls": copy.deepcopy(capability_calls),
+                "committed_tx_ids": list(own_committed_tx_ids),
+                "rejected_txs": list(own_rejected_txs),
+                "compensated_tx_ids": list(compensated_tx_ids),
+                "compensation_records": copy.deepcopy(compensation_records),
+                "failed_compensations": copy.deepcopy(failed_compensations),
+                "reconciliation_required": bool(failed_compensations),
+            }
 
         try:
             while not stack.is_empty:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise VMRuntimeError("VM execution fenced by cancellation token")
+                if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+                    raise VMRuntimeError("VM execution deadline exceeded")
                 frame = stack.current
                 if frame.pc >= len(frame.stream.instructions):
                     stack.pop()
@@ -1111,6 +1290,19 @@ class HCIRInterpreter:
                             "depth": stack.depth,
                         }
                 elif eff_ins.opcode == Opcode.RETURN:
+                    orig_yield = raw_ins.params.get("yield", raw_ins.params.get("value"))
+                    yield_items = (
+                        orig_yield if isinstance(orig_yield, (list, tuple)) else [orig_yield]
+                    )
+                    for item in yield_items:
+                        if (
+                            isinstance(item, str)
+                            and is_register_ref(item)
+                            and not frame.registers.is_bound(item)
+                        ):
+                            raise VMRuntimeError(
+                                f"RETURN yields unbound register reference: {item}"
+                            )
                     raw_yield = eff_ins.params.get("yield", eff_ins.params.get("value"))
                     yield_val = (
                         raw_yield[0]
@@ -1125,25 +1317,41 @@ class HCIRInterpreter:
                         _bind_output(stack.current, popped.return_bind, yield_val)
                     result = {"returned": True, "yield": raw_yield, "value": yield_val}
                 else:
-                    last_tx_before = (
-                        self._services.transaction_manager.committed_log[-1].id
-                        if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
-                        and active_services.transaction_manager
-                        is self._services.transaction_manager
-                        and self._services.transaction_manager.committed_log
-                        else None
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise VMRuntimeError("VM execution fenced by cancellation token")
+                    is_main_target = (
+                        active_services.transaction_manager is self._services.transaction_manager
+                    )
+                    dispatch_services = (
+                        fenced_main_services
+                        if (is_main_target or eff_ins.opcode == Opcode.MERGE)
+                        else active_services
                     )
                     if (
                         eff_ins.opcode == Opcode.EXECUTE
                         and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
                     ):
                         result = await sys_execute(
-                            eff_ins, active_ws, active_services, allowlist=self._allowlist
+                            eff_ins, active_ws, dispatch_services, allowlist=self._allowlist
                         )
                     else:
                         result = await self._dispatcher.dispatch(
-                            eff_ins, active_ws, active_services
+                            eff_ins, active_ws, dispatch_services
                         )
+                    # Record commit ownership directly from the result / commit boundary
+                    # BEFORE raising on cancellation so atomic cleanup never misses an
+                    # in-flight committed transaction.
+                    if is_main_target or eff_ins.opcode == Opcode.MERGE:
+                        res_tx_id = result.get("tx_id")
+                        if (
+                            isinstance(res_tx_id, str)
+                            and res_tx_id
+                            and result.get("committed") is True
+                            and res_tx_id not in own_committed_tx_ids
+                        ):
+                            own_committed_tx_ids.append(res_tx_id)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise VMRuntimeError("VM execution fenced by cancellation token")
                     if eff_ins.opcode in (Opcode.MERGE, Opcode.ROLLBACK) and (
                         result.get("merged") or result.get("branch_dropped")
                     ):
@@ -1152,46 +1360,38 @@ class HCIRInterpreter:
                         )
                     if (
                         eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
-                        and active_services.transaction_manager
-                        is self._services.transaction_manager
+                        and is_main_target
+                        and result.get("committed") is False
                     ):
-                        tm_main = self._services.transaction_manager
-                        new_ids: list[str] = []
-                        for tx in reversed(tm_main.committed_log):
-                            if tx.id == last_tx_before:
-                                break
-                            new_ids.append(tx.id)
-                        own_committed_tx_ids.extend(reversed(new_ids))
-                        if result.get("committed") is False:
-                            err_msg = str(
-                                result.get(
-                                    "error",
-                                    f"Instruction {step_counter} ({raw_ins.opcode}) transaction rejected by pipeline",
-                                )
+                        err_msg = str(
+                            result.get(
+                                "error",
+                                f"Instruction {step_counter} ({raw_ins.opcode}) transaction rejected by pipeline",
                             )
-                            own_rejected_txs.append(
-                                {
-                                    "id": result.get("tx_id"),
-                                    "reason": err_msg,
-                                }
+                        )
+                        own_rejected_txs.append(
+                            {
+                                "id": result.get("tx_id"),
+                                "reason": err_msg,
+                            }
+                        )
+                        annotations.append(
+                            TransactionAnnotation(
+                                author="interpreter",
+                                assertion=err_msg,
+                                severity="error",
                             )
-                            annotations.append(
-                                TransactionAnnotation(
-                                    author="interpreter",
-                                    assertion=err_msg,
-                                    severity="error",
-                                )
+                        )
+                        results.append(result)
+                        if atomic:
+                            _apply_rollback()
+                            return self._fail_result(
+                                err_msg,
+                                start_time,
+                                total_tokens,
+                                annotations,
+                                [_terminal_event("stream_aborted")],
                             )
-                            results.append(result)
-                            if atomic:
-                                self._rollback_own_commits(own_committed_tx_ids)
-                                return self._fail_result(
-                                    err_msg,
-                                    start_time,
-                                    total_tokens,
-                                    annotations,
-                                    [{"type": "stream_aborted", "results": results}],
-                                )
                     if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
                         cap_name = str(eff_ins.params["capability"])
                         attempted_capabilities.append(cap_name)
@@ -1199,6 +1399,17 @@ class HCIRInterpreter:
                             failed_capabilities.append(cap_name)
                         else:
                             executed_capabilities.append(cap_name)
+                        capability_calls.append(
+                            {
+                                "capability": cap_name,
+                                "params": copy.deepcopy(eff_ins.params.get("params") or {}),
+                                "outcome": (
+                                    {"error": result["error"]}
+                                    if "error" in result
+                                    else copy.deepcopy(result.get("result"))
+                                ),
+                            }
+                        )
                     if "error" not in result and "bind" in eff_ins.params:
                         bind_val = (
                             result.get("matches")
@@ -1236,13 +1447,13 @@ class HCIRInterpreter:
                     and result.get("state_matches_snapshot") is False
                 ):
                     if atomic:
-                        self._rollback_own_commits(own_committed_tx_ids)
+                        _apply_rollback()
                     return self._fail_result(
                         str(result.get("error", "Rollback hash mismatch")),
                         start_time,
                         total_tokens,
                         annotations,
-                        [{"type": "stream_aborted", "results": results}],
+                        [_terminal_event("stream_aborted")],
                     )
                 if (
                     step_hook is not None
@@ -1250,6 +1461,10 @@ class HCIRInterpreter:
                 ):
                     break
                 step_counter += 1
+        except asyncio.CancelledError:
+            if atomic:
+                _apply_rollback()
+            raise
         except (VMRuntimeError, Exception) as exc:
             logger.error("VM step %d failed: %s", step_counter, exc)
             annotations.append(
@@ -1260,70 +1475,106 @@ class HCIRInterpreter:
                 )
             )
             if atomic:
-                self._rollback_own_commits(own_committed_tx_ids)
-            return self._fail_result(str(exc), start_time, total_tokens, annotations)
+                _apply_rollback()
+            return self._fail_result(
+                str(exc),
+                start_time,
+                total_tokens,
+                annotations,
+                [_terminal_event("stream_aborted")],
+            )
 
         errors = [a.assertion for a in annotations if a.severity == "error"]
         if errors and atomic:
-            self._rollback_own_commits(own_committed_tx_ids)
+            _apply_rollback()
+            errors = [a.assertion for a in annotations if a.severity == "error"]
         return ExecutionResult(
             success=not errors,
             error=errors[0] if errors else None,
             errors=errors,
             annotations=annotations,
-            events=[
-                {
-                    "type": "stream_completed",
-                    "results": results,
-                    "return_value": return_value,
-                    "registers": root_frame.registers.snapshot(),
-                    "capabilities_used": executed_capabilities,
-                    "capabilities_attempted": attempted_capabilities,
-                    "capabilities_failed": failed_capabilities,
-                    "committed_tx_ids": list(own_committed_tx_ids),
-                    "rejected_txs": list(own_rejected_txs),
-                }
-            ],
+            events=[_terminal_event("stream_completed")],
             metrics=ExecutionMetrics(
                 elapsed_ms=int((time.monotonic() - start_time) * 1000), tokens_consumed=total_tokens
             ),
         )
 
     async def execute_with_receipt(
-        self, stream: InstructionStream, process_id: str = "", thread_id: str = ""
+        self,
+        stream: InstructionStream,
+        process_id: str = "",
+        thread_id: str = "",
+        *,
+        scope_key: str | None = None,
     ) -> tuple[ExecutionResult, Any]:
         """Execute an instruction stream and return an ExecutionReceipt."""
         from hbllm.hcir.receipt import ExecutionReceipt
 
         input_ver = self._workspace.snapshot_manager.current_version
+        input_state_hash = self._workspace.graph.content_hash()
         res = await self.execute(stream)
         evt0 = res.events[0] if res.events else {}
         tx_committed_ids = list(evt0.get("committed_tx_ids", []))
         rejected_txs = list(evt0.get("rejected_txs", []))
+        compensated_tx_ids = list(evt0.get("compensated_tx_ids", []))
+        comp_records = list(evt0.get("compensation_records", []))
+        failed_comp = list(evt0.get("failed_compensations", []))
         caps = list(evt0.get("capabilities_used", []))
         caps_attempted = list(evt0.get("capabilities_attempted", []))
         caps_failed = list(evt0.get("capabilities_failed", []))
+        cap_calls = list(evt0.get("capability_calls", []))
+        resolved_tenant = (self._workspace.tenant_id or "default").strip() or "default"
+        resolved_scope = (
+            scope_key.strip()
+            if isinstance(scope_key, str) and scope_key.strip()
+            else str(evt0.get("scope_key", "") or "").strip()
+        ) or f"{resolved_tenant}:{self._workspace.branch_name}"
+        outputs_payload: dict[str, Any] = (
+            {
+                "results": evt0.get("results", []),
+                "return_value": evt0.get("return_value"),
+                "registers": evt0.get("registers", {}),
+                "branch_mode": str(self._workspace.branch_mode.value),
+                "tenant_id": resolved_tenant,
+                "scope_key": resolved_scope,
+            }
+            if evt0
+            else {
+                "branch_mode": str(self._workspace.branch_mode.value),
+                "tenant_id": resolved_tenant,
+                "scope_key": resolved_scope,
+            }
+        )
         receipt = ExecutionReceipt(
             process_id=process_id,
             thread_id=thread_id,
             author=stream.author,
             instruction_stream_hash=stream.compute_hash(),
+            instruction_stream_full_hash=stream.compute_full_hash(),
+            semantic_stream_hash=stream.compute_semantic_full_hash(),
             input_snapshot_version=input_ver,
             final_snapshot_version=self._workspace.snapshot_manager.current_version,
+            input_state_hash=input_state_hash,
+            final_state_hash=self._workspace.graph.content_hash(),
             transactions_committed=tx_committed_ids,
             transactions_rejected=rejected_txs,
+            compensated_transactions=compensated_tx_ids,
+            compensation_records=comp_records,
+            failed_compensations=failed_comp,
             capabilities_used=caps,
             capabilities_attempted=caps_attempted,
             capabilities_failed=caps_failed,
+            capability_calls=cap_calls,
             metrics=res.metrics,
-            outputs={
-                "results": evt0.get("results", []),
-                "return_value": evt0.get("return_value"),
-                "registers": evt0.get("registers", {}),
-            }
-            if evt0
-            else {},
+            outputs=outputs_payload,
             success=res.success,
             error=res.error,
+        )
+        digest = receipt.seal()
+        self._receipt_ledger.record_issued(
+            receipt,
+            digest=digest,
+            tenant_id=resolved_tenant,
+            scope_key=resolved_scope,
         )
         return res, receipt

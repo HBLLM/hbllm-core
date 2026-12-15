@@ -108,7 +108,8 @@ class ReasoningOps:
                     Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="eval_done"
                 ),
                 _ins(Opcode.ASSERT, 5, node_data=eval_node, bind="$r2"),
-                _ret("$r2", label="eval_done"),
+                _ret("$r2"),
+                _ret("$r0", label="eval_done"),
             ],
         )
 
@@ -188,7 +189,8 @@ class LearningOps:
                 _ins(Opcode.QUERY, 10, text_contains=episode_id, node_type="episode", bind="$r0"),
                 _ins(Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="no_ep"),
                 _ins(Opcode.ASSERT, 10, node_data=skill_data, bind="$r1"),
-                _ret("$r1", label="no_ep"),
+                _ret("$r1"),
+                _ret("$r0", label="no_ep"),
             ],
         )
 
@@ -211,7 +213,8 @@ class LearningOps:
                 _ins(Opcode.QUERY, 20, node_type=query_node_type, category="memory", bind="$r0"),
                 _ins(Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="done"),
                 _ins(Opcode.ASSERT, 15, node_data=concept_data, bind="$r1"),
-                _ret("$r1", label="done"),
+                _ret("$r1"),
+                _ret("$r0", label="done"),
             ],
         )
 

@@ -43,11 +43,21 @@ class BrainState:
         latest = state.latest_checkpoint()
     """
 
-    def __init__(self, path: str = "./brain_state.db"):
+    def __init__(
+        self,
+        path: str = "./brain_state.db",
+        *,
+        legacy_owner_tenant: str | None = None,
+    ):
         self.path = os.path.expanduser(path)
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         from hbllm.persistence.sqlite_profiles import open_connection
 
+        self._legacy_owner_tenant: str | None = (
+            legacy_owner_tenant.strip()
+            if isinstance(legacy_owner_tenant, str) and legacy_owner_tenant.strip()
+            else None
+        )
         self._conn = open_connection(self.path, profile="default", timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         self._init_tables()
@@ -104,6 +114,20 @@ class BrainState:
                 duration_ms REAL DEFAULT 0,
                 created_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kv_store_quarantine (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                legacy_key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                reason TEXT NOT NULL,
+                quarantined_at REAL NOT NULL
+            );
         """)
 
         # Phase 2: Migrate legacy tables that predate multi-tenant columns
@@ -121,7 +145,7 @@ class BrainState:
         self._conn.commit()
 
     def _migrate_columns(self) -> None:
-        """Add tenant_id/user_id/device_id columns to legacy tables missing them."""
+        """Add missing multi-tenant columns and atomically rebuild legacy unscoped kv_store."""
         _ALLOWED_TABLES = frozenset({"kv_store", "messages", "checkpoints", "tool_logs"})
         migrations = {
             "kv_store": ["tenant_id", "user_id", "device_id"],
@@ -132,6 +156,8 @@ class BrainState:
         _ALLOWED_COLS = frozenset({"tenant_id", "user_id", "device_id"})
         for table, columns in migrations.items():
             assert table in _ALLOWED_TABLES, f"Unsafe table name in migration: {table}"
+            if table == "kv_store":
+                continue
             existing = {
                 row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
@@ -141,6 +167,114 @@ class BrainState:
                     self._conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {col} TEXT DEFAULT ''"  # noqa: S608
                     )
+        self._migrate_kv_store_table()
+
+    def _migrate_kv_store_table(self) -> None:
+        """Rebuild legacy kv_store with composite (tenant_id, user_id, device_id, key) PK."""
+        info_rows = self._conn.execute("PRAGMA table_info(kv_store)").fetchall()
+        col_names = {row[1] for row in info_rows}
+        pk_cols = [row[1] for row in sorted((r for r in info_rows if r[5] > 0), key=lambda r: r[5])]
+        target_pk = ["tenant_id", "user_id", "device_id", "key"]
+        if pk_cols == target_pk:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (2, time.time()),
+            )
+            return
+
+        self._conn.commit()
+        now = time.time()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                CREATE TABLE kv_store_v2 (
+                    tenant_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, user_id, device_id, key)
+                )
+                """
+            )
+            has_tenant = "tenant_id" in col_names
+            has_user = "user_id" in col_names
+            has_device = "device_id" in col_names
+            rows = self._conn.execute(
+                f"SELECT {', '.join([col for col in ('tenant_id' if has_tenant else None, 'user_id' if has_user else None, 'device_id' if has_device else None, 'key', 'value', 'updated_at') if col is not None])} FROM kv_store"  # noqa: S608
+            ).fetchall()
+            for row in rows:
+                rdict = dict(row)
+                raw_tenant = rdict.get("tenant_id", "") if has_tenant else ""
+                resolved_tenant = (
+                    raw_tenant.strip()
+                    if isinstance(raw_tenant, str) and raw_tenant.strip()
+                    else (self._legacy_owner_tenant or "")
+                )
+                legacy_key = str(rdict["key"])
+                raw_val = str(rdict["value"])
+                updated_at = float(rdict.get("updated_at") or now)
+                if not resolved_tenant:
+                    self._conn.execute(
+                        "INSERT INTO kv_store_quarantine "
+                        "(legacy_key, value, updated_at, reason, quarantined_at) VALUES (?, ?, ?, ?, ?)",
+                        (legacy_key, raw_val, updated_at, "ambiguous_legacy_owner", now),
+                    )
+                    continue
+                resolved_user = str(rdict.get("user_id", "") or "") if has_user else ""
+                resolved_device = str(rdict.get("device_id", "") or "") if has_device else ""
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO kv_store_v2 "
+                    "(tenant_id, user_id, device_id, key, value, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        resolved_tenant,
+                        resolved_user,
+                        resolved_device,
+                        legacy_key,
+                        raw_val,
+                        updated_at,
+                    ),
+                )
+            self._conn.execute("DROP TABLE kv_store")
+            self._conn.execute("ALTER TABLE kv_store_v2 RENAME TO kv_store")
+            post_info = self._conn.execute("PRAGMA table_info(kv_store)").fetchall()
+            post_pk = [
+                row[1] for row in sorted((r for r in post_info if r[5] > 0), key=lambda r: r[5])
+            ]
+            if post_pk != target_pk:
+                raise RuntimeError(f"kv_store migration failed PK verification: {post_pk}")
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (2, now),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def _validate_tenant_id(tenant_id: str) -> str:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("BrainState requires a non-empty tenant_id")
+        return tenant_id.strip()
+
+    def schema_version(self) -> int:
+        """Return highest applied BrainState schema version."""
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def get_quarantined_kv(self) -> list[dict[str, Any]]:
+        """Return legacy kv_store rows quarantined due to ambiguous tenant ownership."""
+        rows = self._conn.execute(
+            "SELECT id, legacy_key, value, updated_at, reason, quarantined_at "
+            "FROM kv_store_quarantine ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ── Key-Value Store ───────────────────────────────────────────────────
 
@@ -154,9 +288,10 @@ class BrainState:
         device_id: str = "",
     ) -> None:
         """Save a value to the key-value store."""
+        scoped_tenant = self._validate_tenant_id(tenant_id)
         self._conn.execute(
             "INSERT OR REPLACE INTO kv_store (tenant_id, user_id, device_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (tenant_id, user_id, device_id, key, json.dumps(value), time.time()),
+            (scoped_tenant, user_id, device_id, key, json.dumps(value), time.time()),
         )
         self._conn.commit()
 
@@ -170,9 +305,10 @@ class BrainState:
         device_id: str = "",
     ) -> Any:
         """Load a value from the key-value store."""
+        scoped_tenant = self._validate_tenant_id(tenant_id)
         row = self._conn.execute(
             "SELECT value FROM kv_store WHERE tenant_id = ? AND user_id = ? AND device_id = ? AND key = ?",
-            (tenant_id, user_id, device_id, key),
+            (scoped_tenant, user_id, device_id, key),
         ).fetchone()
         if row:
             return json.loads(row[0])
@@ -183,9 +319,10 @@ class BrainState:
         self, key: str, tenant_id: str = "default", user_id: str = "", device_id: str = ""
     ) -> None:
         """Delete a key from the store."""
+        scoped_tenant = self._validate_tenant_id(tenant_id)
         self._conn.execute(
             "DELETE FROM kv_store WHERE tenant_id = ? AND user_id = ? AND device_id = ? AND key = ?",
-            (tenant_id, user_id, device_id, key),
+            (scoped_tenant, user_id, device_id, key),
         )
         self._conn.commit()
 

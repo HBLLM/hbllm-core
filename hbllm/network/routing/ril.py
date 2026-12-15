@@ -59,7 +59,9 @@ class RoutingIntelligenceLayer:
     def __init__(self, node_id: str = "local") -> None:
         self.node_id = node_id
         self._transports: dict[str, Transport] = {}
+        self._transport_priorities: dict[str, int] = {}
         self._transport_priority: list[str] = []  # Ordered by preference
+        self._composite_subscriptions: dict[str, list[tuple[Transport, Subscription]]] = {}
         self._interceptors: list[Callable[[Message], Coroutine[Any, Any, Message | None]]] = []
         self._running = False
 
@@ -80,30 +82,29 @@ class RoutingIntelligenceLayer:
     # ── Transport Management ──────────────────────────────────────────
 
     def register_transport(self, transport: Transport, priority: int = 0) -> None:
-        """
-        Register a transport with the RIL.
-
-        Args:
-            transport: The transport instance.
-            priority: Lower = higher preference. InProcess should be 0,
-                      Redis 10, WebSocket 20, WebRTC 5 (for local peers).
-        """
-        self._transports[transport.transport_id] = transport
-        # Re-sort priority list
-        self._transport_priority.append(transport.transport_id)
+        """Register or update a transport with explicit priority (lower = higher preference)."""
+        tid = transport.transport_id
+        self._transports[tid] = transport
+        self._transport_priorities[tid] = int(priority)
+        if tid not in self._transport_priority:
+            self._transport_priority.append(tid)
         self._transport_priority.sort(
-            key=lambda tid: self._get_transport_score(tid),
-            reverse=True,
+            key=lambda id_: (
+                self._transport_priorities.get(id_, 0),
+                -self._get_transport_score(id_),
+            )
         )
         logger.info(
-            "RIL registered transport '%s' (type=%s)",
-            transport.transport_id,
+            "RIL registered transport '%s' (type=%s, priority=%d)",
+            tid,
             transport.transport_type,
+            priority,
         )
 
     def deregister_transport(self, transport_id: str) -> None:
         """Remove a transport from the RIL."""
         self._transports.pop(transport_id, None)
+        self._transport_priorities.pop(transport_id, None)
         if transport_id in self._transport_priority:
             self._transport_priority.remove(transport_id)
         logger.info("RIL deregistered transport '%s'", transport_id)
@@ -129,8 +130,9 @@ class RoutingIntelligenceLayer:
         )
 
     async def stop(self) -> None:
-        """Stop all transports."""
+        """Stop all transports and clear composite subscription handles."""
         self._running = False
+        self._composite_subscriptions.clear()
         for transport in self._transports.values():
             try:
                 await transport.stop()
@@ -147,14 +149,26 @@ class RoutingIntelligenceLayer:
         """Add a proactive message interceptor."""
         self._interceptors.append(interceptor)
 
-    async def publish(self, topic: str, message: Message) -> None:
-        """
-        Route a message to the best available transport.
+    def _prepare_context(self, message: Message) -> tuple[Message, ExecutionContext] | None:
+        """Copy message payload before attaching/advancing ExecutionContext with TTL & loop guards."""
+        raw_ctx = (
+            message.payload.get("_execution_context") if isinstance(message.payload, dict) else None
+        )
+        if isinstance(raw_ctx, dict):
+            try:
+                ctx = ExecutionContext.model_validate(raw_ctx)
+            except Exception:
+                ctx = ExecutionContext(origin_node=self.node_id, origin_transport="ril")
+        else:
+            ctx = ExecutionContext(origin_node=self.node_id, origin_transport="ril")
 
-        Routing decision (Phase 1 — deterministic):
-        1. If InProcess transport has subscribers for the topic → use it.
-        2. Otherwise, use the first connected transport.
-        """
+        if ctx.is_expired or ctx.has_visited_node(self.node_id):
+            return None
+        msg_copy = message.model_copy(deep=True)
+        return msg_copy, ctx
+
+    async def publish(self, topic: str, message: Message) -> None:
+        """Route a message to the best available transport with fallback."""
         if not self._running:
             logger.warning("RIL not running, dropping message %s", message.id)
             return
@@ -170,38 +184,35 @@ class RoutingIntelligenceLayer:
                 logger.error("RIL interceptor failed: %s", e)
                 return
 
-        # Create execution context
-        ctx = ExecutionContext(
-            origin_node=self.node_id,
-            origin_transport="ril",
-        )
+        prepared = self._prepare_context(message)
+        if prepared is None:
+            logger.warning(
+                "RIL dropped message %s due to ExecutionContext TTL/loop guard", message.id
+            )
+            return
+        msg_out, ctx = prepared
 
-        # Select transport
-        selected = self._select_transport(topic, message, ctx)
+        selected = self._select_transport(topic, msg_out, ctx)
         if selected is None:
             logger.warning(
                 "RIL: no transport available for topic '%s', message %s dropped",
                 topic,
-                message.id,
+                msg_out.id,
             )
             return
 
         ctx.selected_transport = selected.transport_id
         ctx.routing_score = self._get_transport_score(selected.transport_id)
-
-        # Record hop
         ctx.add_hop(
             transport_id=selected.transport_id,
             transport_type=selected.transport_type,
             node_id=self.node_id,
         )
-
-        # Store context in message metadata for traceability
-        message.payload.setdefault("_execution_context", ctx.model_dump())
+        msg_out.payload["_execution_context"] = ctx.model_dump()
 
         start = time.monotonic()
         try:
-            await selected.send(topic, message)
+            await selected.send(topic, msg_out)
             latency = (time.monotonic() - start) * 1000
             logger.debug(
                 "RIL routed '%s' via %s (%.1fms)",
@@ -216,32 +227,26 @@ class RoutingIntelligenceLayer:
                 topic,
                 e,
             )
-            # Attempt fallback
-            await self._fallback_send(topic, message, ctx, exclude=selected.transport_id)
+            await self._fallback_send(topic, msg_out, ctx, exclude=selected.transport_id)
 
     async def request(self, topic: str, message: Message, timeout: float = 90.0) -> Message:
-        """
-        Route a request to the best transport and wait for a response.
-        """
+        """Route a request to the best transport and wait for a response."""
         if not self._running:
             raise RuntimeError("RIL is not running")
 
-        # Run interceptors
+        # Run interceptors (keep explicit block error clear without double-wrapping)
         for interceptor in self._interceptors:
-            try:
-                result = await interceptor(message)
-                if result is None:
-                    raise RuntimeError("Message blocked by interceptor")
-                message = result
-            except Exception as e:
-                raise RuntimeError(f"RIL interceptor failed: {e}") from e
+            result = await interceptor(message)
+            if result is None:
+                raise RuntimeError("Message blocked by interceptor")
+            message = result
 
-        # Select transport
-        ctx = ExecutionContext(
-            origin_node=self.node_id,
-            origin_transport="ril",
-        )
-        selected = self._select_transport(topic, message, ctx)
+        prepared = self._prepare_context(message)
+        if prepared is None:
+            raise RuntimeError(f"ExecutionContext loop/TTL expired for request '{message.id}'")
+        msg_out, ctx = prepared
+
+        selected = self._select_transport(topic, msg_out, ctx)
         if selected is None:
             raise RuntimeError(f"No transport available for topic '{topic}'")
 
@@ -251,31 +256,73 @@ class RoutingIntelligenceLayer:
             transport_type=selected.transport_type,
             node_id=self.node_id,
         )
-
-        message.payload.setdefault("_execution_context", ctx.model_dump())
-        return await selected.send_request(topic, message, timeout=timeout)
+        msg_out.payload["_execution_context"] = ctx.model_dump()
+        try:
+            return await selected.send_request(topic, msg_out, timeout=timeout)
+        except Exception as primary_err:
+            for tid in self._transport_priority:
+                if tid == selected.transport_id or tid in ctx.fallback_path:
+                    continue
+                alt = self._transports.get(tid)
+                if alt and alt.state in (TransportState.CONNECTED, TransportState.DEGRADED):
+                    try:
+                        ctx.record_fallback(selected.transport_id, str(primary_err))
+                        msg_out.payload["_execution_context"] = ctx.model_dump()
+                        return await alt.send_request(topic, msg_out, timeout=timeout)
+                    except Exception:
+                        continue
+            raise
 
     async def subscribe(
         self, topic: str, handler: MessageHandler, tenant_id: str | None = None
     ) -> Subscription:
-        """
-        Subscribe to a topic. Subscribes on ALL transports that support it.
-        This ensures messages arriving from any transport are handled.
-        """
-        subscriptions: list[Subscription] = []
-        for transport in self._transports.values():
-            if hasattr(transport, "subscribe"):
-                sub = await transport.subscribe(topic, handler, tenant_id=tenant_id)
-                subscriptions.append(sub)
+        """Subscribe across ALL registered transports and return a composite handle owning every subscription."""
+        attached: list[tuple[Transport, Subscription]] = []
+        try:
+            for transport in self._transports.values():
+                if hasattr(transport, "subscribe"):
+                    sub = await transport.subscribe(topic, handler, tenant_id=tenant_id)
+                    attached.append((transport, sub))
+        except Exception:
+            for tr, sub in attached:
+                if hasattr(tr, "unsubscribe"):
+                    try:
+                        await tr.unsubscribe(sub)
+                    except Exception as rollback_err:
+                        logger.debug(
+                            "[Ril] Subscribe rollback failed on '%s': %s",
+                            tr.transport_id,
+                            rollback_err,
+                        )
+            raise
 
-        # Return the first subscription as the handle
-        # (in practice, nodes only need one handle to unsubscribe)
-        if subscriptions:
-            return subscriptions[0]
-        raise RuntimeError(f"No transport supports subscriptions for topic '{topic}'")
+        if not attached:
+            raise RuntimeError(f"No transport supports subscriptions for topic '{topic}'")
+
+        composite = Subscription(
+            topic=topic,
+            handler=handler,
+            sub_id=f"ril-sub-{attached[0][1].id}",
+            tenant_id=tenant_id,
+        )
+        self._composite_subscriptions[composite.id] = attached
+        return composite
 
     async def unsubscribe(self, subscription: Subscription) -> None:
-        """Unsubscribe from a topic on all transports."""
+        """Idempotently unsubscribe across EVERY transport bound to this composite handle."""
+        subscription.cancel()
+        bound = self._composite_subscriptions.pop(subscription.id, None)
+        if bound is not None:
+            for transport, inner_sub in bound:
+                if hasattr(transport, "unsubscribe"):
+                    try:
+                        await transport.unsubscribe(inner_sub)
+                    except Exception as e:
+                        logger.debug(
+                            "[Ril] Unsubscribe error on '%s': %s", transport.transport_id, e
+                        )
+            return
+
         for transport in self._transports.values():
             if hasattr(transport, "unsubscribe"):
                 try:
@@ -323,14 +370,17 @@ class RoutingIntelligenceLayer:
 
         # ── Score-based selection ──
         best: Transport | None = None
-        best_score = -1.0
+        best_score = float("-inf")
 
-        for transport in self._transports.values():
-            if transport.state not in (TransportState.CONNECTED, TransportState.DEGRADED):
+        for tid in self._transport_priority:
+            transport = self._transports.get(tid)
+            if transport is None or transport.state not in (
+                TransportState.CONNECTED,
+                TransportState.DEGRADED,
+            ):
                 continue
 
             score = self._score_transport(transport, topic)
-
             if score > best_score:
                 best_score = score
                 best = transport
@@ -338,20 +388,7 @@ class RoutingIntelligenceLayer:
         return best
 
     def _score_transport(self, transport: Transport, topic: str) -> float:
-        """
-        Compute a routing score for a transport.
-
-        Scoring formula:
-          score = capability_match + latency_score + reliability_score
-                  + type_bonus - load_penalty
-
-        Weights:
-          - Local subscribers bonus: +100 (strong local preference)
-          - Low latency bonus: up to +50 (inversely proportional to latency)
-          - Reliability bonus: up to +30 (based on error rate)
-          - Type bonus: inprocess=+20, webrtc=+15, redis=+10, websocket=+5
-          - Load penalty: up to -25 (from NodeState load_score)
-        """
+        """Compute routing score incorporating subscribers, latency, reliability, type, priority, and load."""
         score = 0.0
         metrics = transport.get_metrics()
 
@@ -360,11 +397,9 @@ class RoutingIntelligenceLayer:
             score += 100.0
 
         # ── Latency score ──
-        # Lower latency = higher score. Cap at 50 points.
         if metrics.avg_latency_ms > 0:
-            latency_score = max(0, 50.0 - metrics.avg_latency_ms)
+            latency_score = max(0.0, 50.0 - metrics.avg_latency_ms)
         else:
-            # No data yet — assume fast for local, moderate for others
             latency_score = 50.0 if transport.transport_type == "inprocess" else 25.0
         score += latency_score
 
@@ -372,7 +407,7 @@ class RoutingIntelligenceLayer:
         reliability = 1.0 - metrics.error_rate
         score += reliability * 30.0
 
-        # ── Transport type bonus ──
+        # ── Transport type & explicit registration priority ──
         type_bonuses = {
             "inprocess": 20.0,
             "webrtc": 15.0,
@@ -380,11 +415,10 @@ class RoutingIntelligenceLayer:
             "websocket": 5.0,
         }
         score += type_bonuses.get(transport.transport_type, 0.0)
+        score -= float(self._transport_priorities.get(transport.transport_id, 0))
 
-        # ── Load penalty (Phase 2: NodeState integration) ──
-        if self._node_state:
-            # Penalize routing through an overloaded node.
-            # Max penalty: -25 when load_score = 1.0
+        # ── Load penalty applies only to local inprocess routing ──
+        if self._node_state and transport.transport_type == "inprocess":
             score -= self._node_state.load_score * 25.0
 
         return score
@@ -404,12 +438,15 @@ class RoutingIntelligenceLayer:
         exclude: str,
     ) -> None:
         """Attempt to send via an alternative transport."""
-        for transport in self._transports.values():
-            if transport.transport_id == exclude:
+        for tid in self._transport_priority:
+            transport = self._transports.get(tid)
+            if transport is None or transport.transport_id == exclude or tid in ctx.fallback_path:
                 continue
             if transport.state not in (TransportState.CONNECTED, TransportState.DEGRADED):
                 continue
             try:
+                ctx.record_fallback(exclude, "primary transport send failure")
+                message.payload["_execution_context"] = ctx.model_dump()
                 await transport.send(topic, message)
                 logger.info(
                     "RIL fallback succeeded via '%s' for topic '%s'",

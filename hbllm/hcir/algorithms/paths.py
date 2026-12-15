@@ -3,7 +3,8 @@ from __future__ import annotations
 """Pure Path Traversal and Distance Algorithms (WP5)."""
 
 import heapq
-from collections import deque
+import math
+from collections import defaultdict, deque
 from typing import Any
 
 from hbllm.hcir.algorithms.protocol import native_of
@@ -34,6 +35,29 @@ def bfs_path(graph: Any, start: str, end: str, max_depth: int = 10) -> list[str]
     return []
 
 
+def _extract_edge_weight(edge: Any, weight_attr: str) -> float:
+    """Extract and validate a finite non-negative edge weight."""
+    raw: Any
+    if isinstance(edge, dict):
+        raw = edge.get(weight_attr, 1.0)
+    else:
+        raw = getattr(edge, weight_attr, None)
+        if raw is None and hasattr(edge, "properties") and isinstance(edge.properties, dict):
+            raw = edge.properties.get(weight_attr, 1.0)
+        elif raw is None:
+            raw = 1.0
+    if raw is None:
+        raw = 1.0
+    if isinstance(raw, bool):
+        raise ValueError(f"Edge weight '{weight_attr}' must be numeric, got bool")
+    w = float(raw)
+    if not math.isfinite(w) or w < 0.0:
+        raise ValueError(
+            f"Edge weight '{weight_attr}' must be finite and non-negative, got {raw!r}"
+        )
+    return w
+
+
 def dijkstra(
     graph: Any,
     start: str,
@@ -43,7 +67,7 @@ def dijkstra(
     """Compute single-source shortest paths using Dijkstra's algorithm."""
     dist: dict[str, float] = {start: 0.0}
     prev: dict[str, str] = {}
-    pq = [(0.0, start)]
+    pq: list[tuple[float, str]] = [(0.0, start)]
     visited: set[str] = set()
 
     while pq:
@@ -57,10 +81,10 @@ def dijkstra(
         edges = graph.edges_from(u) if hasattr(graph, "edges_from") else []
         for e in edges:
             targets = e.targets if hasattr(e, "targets") else e.get("targets", [])
-            w = float(
-                getattr(e, weight_attr, e.get(weight_attr, 1.0) if isinstance(e, dict) else 1.0)
-            )
+            w = _extract_edge_weight(e, weight_attr)
             for v in targets:
+                if v in visited:
+                    continue
                 new_d = d + w
                 if new_d < dist.get(v, float("inf")):
                     dist[v] = new_d
@@ -286,6 +310,202 @@ def find_eulerian_path_or_circuit(
     return True, path_edges
 
 
+def _solve_directed_chinese_postman(
+    directed_edges: list[tuple[str, str, float]],
+) -> tuple[float, list[tuple[str, str]]]:
+    """Solve directed Chinese Postman Problem with strong-connectivity and min-cost flow balancing."""
+    if not directed_edges:
+        return 0.0, []
+
+    in_deg: dict[str, int] = defaultdict(int)
+    out_deg: dict[str, int] = defaultdict(int)
+    min_edge_cost: dict[tuple[str, str], float] = {}
+    fwd_adj: dict[str, set[str]] = defaultdict(set)
+    rev_adj: dict[str, set[str]] = defaultdict(set)
+    base_cost = 0.0
+
+    for u, v, w in directed_edges:
+        if isinstance(w, bool) or not math.isfinite(w) or w < 0.0:
+            raise ValueError(f"CPP edge weights must be finite and non-negative, got {w!r}")
+        base_cost += w
+        out_deg[u] += 1
+        in_deg[v] += 1
+        fwd_adj[u].add(v)
+        rev_adj[v].add(u)
+        if (u, v) not in min_edge_cost or w < min_edge_cost[(u, v)]:
+            min_edge_cost[(u, v)] = w
+
+    active_nodes = sorted({u for u, _, _ in directed_edges} | {v for _, v, _ in directed_edges})
+    root = active_nodes[0]
+
+    def _bfs(start: str, adj_map: dict[str, set[str]]) -> set[str]:
+        seen = {start}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            for nxt in adj_map.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        return seen
+
+    # A closed covering walk exists iff the subgraph induced by active edges is strongly connected
+    if len(_bfs(root, fwd_adj)) != len(active_nodes) or len(_bfs(root, rev_adj)) != len(
+        active_nodes
+    ):
+        return float("inf"), []
+
+    deficit = {v: in_deg[v] - out_deg[v] for v in active_nodes}
+    demand = [v for v in active_nodes if deficit[v] > 0]
+    supply = [v for v in active_nodes if deficit[v] < 0]
+
+    augmented_edges: list[tuple[str, str]] = [(u, v) for u, v, _ in directed_edges]
+    added_cost = 0.0
+
+    if demand or supply:
+        sp_adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
+        for (u, v), cost_uv in sorted(min_edge_cost.items()):
+            sp_adj[u].append((v, cost_uv))
+
+        pair_paths: dict[tuple[str, str], tuple[float, list[tuple[str, str]]]] = {}
+        for d in demand:
+            d_dist: dict[str, float] = {d: 0.0}
+            d_prev: dict[str, str] = {}
+            pq: list[tuple[float, str]] = [(0.0, d)]
+            seen_d: set[str] = set()
+            while pq:
+                cur_d, u = heapq.heappop(pq)
+                if u in seen_d:
+                    continue
+                seen_d.add(u)
+                for nxt, w in sp_adj.get(u, ()):
+                    if nxt in seen_d:
+                        continue
+                    cand = cur_d + w
+                    if cand < d_dist.get(nxt, float("inf")):
+                        d_dist[nxt] = cand
+                        d_prev[nxt] = u
+                        heapq.heappush(pq, (cand, nxt))
+            for s in supply:
+                if s not in d_dist:
+                    return float("inf"), []
+                path_edges: list[tuple[str, str]] = []
+                cur = s
+                while cur != d:
+                    p = d_prev[cur]
+                    path_edges.append((p, cur))
+                    cur = p
+                path_edges.reverse()
+                pair_paths[(d, s)] = (d_dist[s], path_edges)
+
+        # Solve min-cost flow on bipartite network (SRC -> demand -> supply -> SNK) via SPFA
+        n_d = len(demand)
+        n_s = len(supply)
+        src_idx = 0
+        snk_idx = 1 + n_d + n_s
+        n_flow_nodes = snk_idx + 1
+        # Residual graph: list of [to, cap, cost, rev_idx, flow_sent]
+        flow_adj: list[list[list[Any]]] = [[] for _ in range(n_flow_nodes)]
+
+        def _add_flow_edge(u: int, v: int, cap: int, cost: float) -> None:
+            flow_adj[u].append([v, cap, cost, len(flow_adj[v]), 0])
+            flow_adj[v].append([u, 0, -cost, len(flow_adj[u]) - 1, 0])
+
+        total_required = sum(deficit[d] for d in demand)
+        for i, d in enumerate(demand):
+            _add_flow_edge(src_idx, 1 + i, deficit[d], 0.0)
+        bipartite_edge_refs: list[tuple[str, str, list[Any]]] = []
+        for i, d in enumerate(demand):
+            for j, s in enumerate(supply):
+                sp_cost, _ = pair_paths[(d, s)]
+                edge_ref = [
+                    1 + n_d + j,
+                    min(deficit[d], -deficit[s]),
+                    sp_cost,
+                    len(flow_adj[1 + n_d + j]),
+                    0,
+                ]
+                flow_adj[1 + i].append(edge_ref)
+                flow_adj[1 + n_d + j].append([1 + i, 0, -sp_cost, len(flow_adj[1 + i]) - 1, 0])
+                bipartite_edge_refs.append((d, s, edge_ref))
+        for j, s in enumerate(supply):
+            _add_flow_edge(1 + n_d + j, snk_idx, -deficit[s], 0.0)
+
+        sent = 0
+        inf = float("inf")
+        while sent < total_required:
+            dist_f = [inf] * n_flow_nodes
+            par_v = [-1] * n_flow_nodes
+            par_e = [-1] * n_flow_nodes
+            in_q = [False] * n_flow_nodes
+            dist_f[src_idx] = 0.0
+            q_spfa: deque[int] = deque([src_idx])
+            in_q[src_idx] = True
+            while q_spfa:
+                u_f = q_spfa.popleft()
+                in_q[u_f] = False
+                for e_idx, edge_rec in enumerate(flow_adj[u_f]):
+                    v_f, cap, cost_f, _, _ = edge_rec
+                    if cap > 0 and dist_f[u_f] + cost_f < dist_f[v_f] - 1e-12:
+                        dist_f[v_f] = dist_f[u_f] + cost_f
+                        par_v[v_f] = u_f
+                        par_e[v_f] = e_idx
+                        if not in_q[v_f]:
+                            q_spfa.append(v_f)
+                            in_q[v_f] = True
+            if dist_f[snk_idx] == inf:
+                return float("inf"), []
+            aug = total_required - sent
+            cur_v = snk_idx
+            while cur_v != src_idx:
+                p_v = par_v[cur_v]
+                aug = min(aug, int(flow_adj[p_v][par_e[cur_v]][1]))
+                cur_v = p_v
+            cur_v = snk_idx
+            while cur_v != src_idx:
+                p_v = par_v[cur_v]
+                e_rec = flow_adj[p_v][par_e[cur_v]]
+                rev_i = int(e_rec[3])
+                e_rec[1] -= aug
+                e_rec[4] += aug
+                flow_adj[cur_v][rev_i][1] += aug
+                flow_adj[cur_v][rev_i][4] -= aug
+                cur_v = p_v
+            sent += aug
+
+        for d, s, edge_rec in bipartite_edge_refs:
+            units = int(edge_rec[4])
+            if units > 0:
+                sp_cost, path_edges = pair_paths[(d, s)]
+                for _ in range(units):
+                    augmented_edges.extend(path_edges)
+                    added_cost += sp_cost
+
+    adj_aug: dict[str, list[str]] = defaultdict(list)
+    for u, v in sorted(augmented_edges, reverse=True):
+        adj_aug[u].append(v)
+
+    curr_path = [active_nodes[0]]
+    circuit: list[str] = []
+    while curr_path:
+        curr = curr_path[-1]
+        if adj_aug[curr]:
+            curr_path.append(adj_aug[curr].pop())
+        else:
+            circuit.append(curr_path.pop())
+    circuit.reverse()
+    tour = [(circuit[i], circuit[i + 1]) for i in range(len(circuit) - 1)]
+
+    # Validate continuity, closure, and full coverage of all edges
+    if len(tour) != len(augmented_edges) or not tour or tour[0][0] != tour[-1][1]:
+        return float("inf"), []
+    for idx in range(len(tour) - 1):
+        if tour[idx][1] != tour[idx + 1][0]:
+            return float("inf"), []
+
+    return float(base_cost + added_cost), tour
+
+
 def chinese_postman_tour(
     graph: Any,
     weight_attr: str = "weight",
@@ -297,17 +517,16 @@ def chinese_postman_tour(
     """
     native = native_of(graph)
     if native is not None:
-        return native.chinese_postman_tour()
-    from collections import defaultdict
+        return native.chinese_postman_tour(weight_attribute=weight_attr)
 
     if hasattr(graph, "all_nodes"):
-        all_nodes = sorted([n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()])
+        node_set = {n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()}
     elif hasattr(graph, "_nodes"):
-        all_nodes = sorted(list(graph.nodes.keys()))
+        node_set = set(graph.nodes.keys())
     else:
-        all_nodes = sorted(list(getattr(graph, "nodes", [])))
+        node_set = set(getattr(graph, "nodes", []))
 
-    if not all_nodes:
+    if not node_set:
         return 0.0, []
 
     all_edges = (
@@ -316,110 +535,13 @@ def chinese_postman_tour(
 
     directed_edges: list[tuple[str, str, float]] = []
     for edge in all_edges:
-        w = max(
-            0.1,
-            float(
-                getattr(
-                    edge,
-                    weight_attr,
-                    edge.get(weight_attr, 1.0) if isinstance(edge, dict) else 1.0,
-                )
-            ),
-        )
+        w = _extract_edge_weight(edge, weight_attr)
         sources = edge.sources if hasattr(edge, "sources") else edge.get("sources", [])
         targets = edge.targets if hasattr(edge, "targets") else edge.get("targets", [])
         for s in sources:
-            if s in all_nodes:
+            if s in node_set:
                 for t in targets:
-                    if t in all_nodes:
+                    if t in node_set:
                         directed_edges.append((s, t, w))
 
-    if not directed_edges:
-        return 0.0, []
-
-    is_eul, eul_path = find_eulerian_path_or_circuit(graph)
-    if is_eul and eul_path and eul_path[0][0] == eul_path[-1][1]:
-        edge_weight_map: dict[tuple[str, str], float] = defaultdict(lambda: 1.0)
-        for u, v, w in directed_edges:
-            edge_weight_map[(u, v)] = w
-        total_w = sum(edge_weight_map.get((u, v), 1.0) for u, v in eul_path)
-        return float(total_w), eul_path
-
-    in_deg: dict[str, int] = defaultdict(int)
-    out_deg: dict[str, int] = defaultdict(int)
-    adj_dist: dict[tuple[str, str], float] = {}
-
-    for u, v, w in directed_edges:
-        out_deg[u] += 1
-        in_deg[v] += 1
-        if (u, v) not in adj_dist or w < adj_dist[(u, v)]:
-            adj_dist[(u, v)] = w
-
-    active_nodes = sorted(
-        list({u for u, v, _ in directed_edges} | {v for u, v, _ in directed_edges})
-    )
-
-    dist: dict[tuple[str, str], float] = {}
-    nxt_hop: dict[tuple[str, str], str] = {}
-    for u in active_nodes:
-        for v in active_nodes:
-            if u == v:
-                dist[(u, v)] = 0.0
-            elif (u, v) in adj_dist:
-                dist[(u, v)] = adj_dist[(u, v)]
-                nxt_hop[(u, v)] = v
-            else:
-                dist[(u, v)] = float("inf")
-
-    for k in active_nodes:
-        for i in active_nodes:
-            for j in active_nodes:
-                if dist[(i, k)] + dist[(k, j)] < dist[(i, j)]:
-                    dist[(i, j)] = dist[(i, k)] + dist[(k, j)]
-                    nxt_hop[(i, j)] = nxt_hop.get((i, k), k)
-
-    deficit = {v: in_deg[v] - out_deg[v] for v in active_nodes}
-    demand = [v for v in active_nodes if deficit[v] > 0]
-    supply = [v for v in active_nodes if deficit[v] < 0]
-
-    augmented_edges: list[tuple[str, str]] = [(u, v) for u, v, _ in directed_edges]
-    added_cost = 0.0
-
-    for d in demand:
-        needed = deficit[d]
-        while needed > 0 and supply:
-            s = min(supply, key=lambda sup: dist.get((d, sup), float("inf")))
-            d_s_dist = dist.get((d, s), float("inf"))
-            if d_s_dist == float("inf"):
-                break
-            curr = d
-            while curr != s and (curr, s) in nxt_hop:
-                nxt = nxt_hop[(curr, s)]
-                augmented_edges.append((curr, nxt))
-                added_cost += adj_dist.get((curr, nxt), 1.0)
-                curr = nxt
-            needed -= 1
-            deficit[s] += 1
-            if deficit[s] >= 0:
-                supply.remove(s)
-
-    adj_aug: dict[str, list[str]] = defaultdict(list)
-    for u, v in sorted(augmented_edges, reverse=True):
-        adj_aug[u].append(v)
-
-    start_node = active_nodes[0]
-    curr_path = [start_node]
-    circuit: list[str] = []
-
-    while curr_path:
-        curr = curr_path[-1]
-        if adj_aug[curr]:
-            nxt = adj_aug[curr].pop()
-            curr_path.append(nxt)
-        else:
-            circuit.append(curr_path.pop())
-
-    circuit.reverse()
-    tour = [(circuit[i], circuit[i + 1]) for i in range(len(circuit) - 1)]
-    total_weight = sum(adj_dist.get((u, v), 1.0) for u, v, _ in directed_edges) + added_cost
-    return float(total_weight), tour
+    return _solve_directed_chinese_postman(directed_edges)

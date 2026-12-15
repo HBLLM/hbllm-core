@@ -24,9 +24,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
@@ -123,8 +121,8 @@ def validate_csrf_token(token: str, session_id: str, max_age: int = 3600) -> boo
 # ─── Body Size Limit Middleware ──────────────────────────────────────────────
 
 
-class BodySizeLimitMiddleware(BaseHTTPMiddleware):
-    """Reject requests with bodies exceeding size limits."""
+class BodySizeLimitMiddleware:
+    """Pure ASGI middleware enforcing cumulative streaming body caps independent of Content-Length."""
 
     def __init__(
         self,
@@ -132,58 +130,135 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
         chat_limit: int = MAX_CHAT_BODY,
         upload_limit: int = MAX_UPLOAD_BODY,
         default_limit: int = MAX_DEFAULT_BODY,
-    ):
-        super().__init__(app)
+    ) -> None:
+        self.app = app
         self.chat_limit = chat_limit
         self.upload_limit = upload_limit
         self.default_limit = default_limit
 
-    async def dispatch(self, request: Request, call_next: Any) -> Response:
-        content_length = request.headers.get("content-length")
-        path = request.url.path
-
+    def _limit_for_path(self, path: str) -> int:
         if "/upload" in path or "/knowledge" in path:
-            limit = self.upload_limit
-        elif "/chat" in path:
-            limit = self.chat_limit
-        else:
-            limit = self.default_limit
+            return self.upload_limit
+        if "/chat" in path:
+            return self.chat_limit
+        return self.default_limit
 
-        if content_length:
-            try:
-                size = int(content_length)
-            except (ValueError, TypeError):
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": "Invalid Content-Length header"},
-                )
-            if size > limit:
-                logger.warning("Body size %d exceeds limit %d for %s", size, limit, path)
-                return JSONResponse(
-                    status_code=413,
-                    content={
-                        "error": "Request body too large",
-                        "max_bytes": limit,
-                        "received_bytes": size,
-                    },
-                )
-        elif request.method in ("POST", "PUT", "PATCH"):
-            # No Content-Length header — read actual body to enforce limits
-            body = await request.body()
-            if len(body) > limit:
+    @staticmethod
+    def _parse_content_length(headers: list[tuple[bytes, bytes]]) -> tuple[int | None, str | None]:
+        values: list[int] = []
+        for name, raw_val in headers:
+            if name.lower() != b"content-length":
+                continue
+            text = raw_val.decode("latin-1").strip()
+            if not text or not text.isdigit():
+                return None, "Invalid Content-Length header"
+            values.append(int(text))
+        if not values:
+            return None, None
+        if len(set(values)) > 1:
+            return None, "Conflicting Content-Length headers"
+        return values[0], None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        limit = self._limit_for_path(path)
+        declared_length, cl_error = self._parse_content_length(scope.get("headers") or [])
+        if cl_error is not None:
+            resp = JSONResponse(status_code=400, content={"error": cl_error})
+            await resp(scope, receive, send)
+            return
+
+        if declared_length is not None and declared_length > limit:
+            logger.warning("Body size %d exceeds limit %d for %s", declared_length, limit, path)
+            resp = JSONResponse(
+                status_code=413,
+                content={
+                    "error": "Request body too large",
+                    "max_bytes": limit,
+                    "received_bytes": declared_length,
+                },
+            )
+            await resp(scope, receive, send)
+            return
+
+        method = str(scope.get("method") or "GET").upper()
+        if declared_length is None and method not in ("POST", "PUT", "PATCH", "DELETE"):
+            await self.app(scope, receive, send)
+            return
+
+        total_bytes = 0
+        chunks: list[bytes] = []
+        while True:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                return
+            if msg_type != "http.request":
+                continue
+            chunk = message.get("body", b"") or b""
+            total_bytes += len(chunk)
+            if total_bytes > limit:
                 logger.warning(
-                    "Body size %d exceeds limit %d for %s (no CL header)", len(body), limit, path
+                    "Streaming body size %d exceeds limit %d for %s", total_bytes, limit, path
                 )
-                return JSONResponse(
+                resp = JSONResponse(
                     status_code=413,
                     content={
                         "error": "Request body too large",
                         "max_bytes": limit,
-                        "received_bytes": len(body),
+                        "received_bytes": total_bytes,
                     },
                 )
+                await resp(scope, receive, send)
+                return
+            if declared_length is not None and total_bytes > declared_length:
+                resp = JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "Content-Length mismatch",
+                        "declared_bytes": declared_length,
+                        "received_bytes": total_bytes,
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+            if chunk:
+                chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
 
-        return await call_next(request)
+        if declared_length is not None and total_bytes != declared_length:
+            resp = JSONResponse(
+                status_code=400,
+                content={
+                    "error": "Content-Length mismatch",
+                    "declared_bytes": declared_length,
+                    "received_bytes": total_bytes,
+                },
+            )
+            await resp(scope, receive, send)
+            return
+
+        replay_idx = 0
+        sent_empty = False
+
+        async def _replay_receive() -> dict[str, Any]:
+            nonlocal replay_idx, sent_empty
+            if replay_idx < len(chunks):
+                body = chunks[replay_idx]
+                more = replay_idx < (len(chunks) - 1)
+                replay_idx += 1
+                return {"type": "http.request", "body": body, "more_body": more}
+            if not chunks and not sent_empty:
+                sent_empty = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return await receive()
+
+        await self.app(scope, _replay_receive, send)
 
 
 # ─── Auth Rate Limiting ─────────────────────────────────────────────────────

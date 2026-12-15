@@ -209,11 +209,17 @@ async def _boot_brain(
     except ImportError:
         logger.warning("aiortc not installed. WebRTC perception plane disabled.")
 
-    # Initialize FederatedMailbox
+    # Initialize FederatedMailbox with durable replay ledger
     try:
         from hbllm.network.federation.mailbox import FederatedMailbox
 
-        mailbox = FederatedMailbox(bus=bus, embedder=None)
+        replay_db_path = pathlib.Path(os.getenv("HBLLM_DATA_DIR", "data")) / "federation_replay.db"
+        mailbox = FederatedMailbox(
+            bus=bus,
+            embedder=None,
+            replay_db_path=replay_db_path,
+            require_durable_replay=True,
+        )
         _state["federated_mailbox"] = mailbox
         logger.info("🔒 Zero-Trust Federated Mailbox initialized successfully.")
     except Exception as e:
@@ -914,28 +920,50 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
             detail="Turn unresolved by Pure-HCIR and no brain bus configured",
         )
 
-    token_queue: asyncio.Queue[str | None] = asyncio.Queue()
+    stream_done = object()
+    stream_interrupted = object()
+    token_queue: asyncio.Queue[object] = asyncio.Queue()
+    fragments_emitted = False
+    stream_terminal = False
 
     async def fragment_handler(msg: Message) -> None:
         """Handle real-time fragment events from ExpressionStream."""
-        if msg.correlation_id == correlation_id:
-            text = msg.payload.get("text", "")
-            if text:
-                await token_queue.put(text)
+        nonlocal fragments_emitted
+        if stream_terminal or msg.correlation_id != correlation_id:
+            return
+        text = msg.payload.get("text", "")
+        if text:
+            fragments_emitted = True
+            await token_queue.put(text)
 
     async def output_handler(msg: Message) -> None:
-        """Handle final complete output — signals stream end."""
-        if msg.correlation_id == correlation_id:
-            text = msg.payload.get("text", "")
-            # If no fragments were streamed, emit the full text as fallback
-            if token_queue.empty() and text:
-                await token_queue.put(text)
-            await token_queue.put(None)  # Signal completion
+        """Handle final complete output — emit full text only when no fragments streamed."""
+        nonlocal stream_terminal
+        if stream_terminal or msg.correlation_id != correlation_id:
+            return
+        stream_terminal = True
+        text = msg.payload.get("text", "")
+        if not fragments_emitted and text:
+            await token_queue.put(text)
+        await token_queue.put(stream_done)
 
     async def interrupt_handler(msg: Message) -> None:
-        """Handle barge-in interruption — terminate stream immediately."""
-        # Signal the SSE stream to end with an interruption marker
-        await token_queue.put("__INTERRUPTED__")
+        """Handle barge-in interruption scoped to correlation_id or explicit tenant/session broadcast."""
+        nonlocal stream_terminal
+        if stream_terminal:
+            return
+        is_direct = msg.correlation_id == correlation_id
+        is_scoped_broadcast = (
+            msg.correlation_id is None
+            and isinstance(msg.payload, dict)
+            and bool(msg.payload.get("broadcast", False))
+            and (msg.tenant_id is None or msg.tenant_id == request.tenant_id)
+            and (msg.session_id is None or msg.session_id == request.session_id)
+        )
+        if not (is_direct or is_scoped_broadcast):
+            return
+        stream_terminal = True
+        await token_queue.put(stream_interrupted)
 
     stream_subs = [
         await bus.subscribe("sensory.output.fragment", fragment_handler),
@@ -1004,14 +1032,14 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
                     yield f"data: {_json.dumps({'token': '', 'done': True, 'error': 'timeout'})}\n\n"
                     break
 
-                if chunk is None:
+                if chunk is stream_done or chunk is None:
                     yield f"data: {_json.dumps({'token': '', 'done': True, 'correlation_id': correlation_id})}\n\n"
                     break
-                elif chunk == "__INTERRUPTED__":
+                elif chunk is stream_interrupted:
                     yield f"data: {_json.dumps({'token': '', 'done': True, 'interrupted': True, 'correlation_id': correlation_id})}\n\n"
                     break
                 else:
-                    yield f"data: {_json.dumps({'token': chunk, 'done': False})}\n\n"
+                    yield f"data: {_json.dumps({'token': str(chunk), 'done': False})}\n\n"
         except asyncio.CancelledError:
             pass
         finally:

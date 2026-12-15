@@ -108,7 +108,8 @@ class Message(BaseModel):
     correlation_id: str | None = None  # Links request → response
     ttl_seconds: float | None = None  # Time-to-live
     is_security_cleared: bool = False  # Set by proactive interceptors
-    signature: str | None = None  # Ed25519 signature of (id + type + payload_json)
+    signature_version: str = "2"  # Signature envelope version
+    signature: str | None = None  # Ed25519 signature over canonical envelope
     vector_clock: dict[str, int] | None = None  # For causality tracking
 
     def create_response(
@@ -133,20 +134,45 @@ class Message(BaseModel):
             correlation_id=self.id,
             ttl_seconds=None,
             is_security_cleared=False,
+            signature_version="2",
             signature=None,
             vector_clock=None,
         )
 
     @property
-    def signable_data(self) -> bytes:
-        """
-        Deterministic string for signing/verification.
-        Combines ID, Type, Source, and sorted Payload JSON.
-        """
+    def legacy_signable_data_v1(self) -> bytes:
+        """Legacy v1 signature base (ID, Type, Source, Payload only)."""
         payload_str = json.dumps(self.payload, sort_keys=True, separators=(",", ":"))
-
         data = f"{self.id}|{self.type}|{self.source_node_id}|{payload_str}"
         return data.encode("utf-8")
+
+    @property
+    def signable_data(self) -> bytes:
+        """Canonical v2 signing base covering routing, identity, freshness, and payload.
+
+        Explicitly excludes ``signature`` and server-only ``is_security_cleared``.
+        """
+        if self.signature_version == "1":
+            return self.legacy_signable_data_v1
+        envelope = {
+            "v": self.signature_version,
+            "id": self.id,
+            "type": str(self.type),
+            "source_node_id": self.source_node_id,
+            "target_node_id": self.target_node_id,
+            "tenant_id": self.tenant_id,
+            "user_id": self.user_id,
+            "device_id": self.device_id,
+            "session_id": self.session_id,
+            "topic": self.topic,
+            "priority": int(self.priority),
+            "timestamp": self.timestamp.isoformat(),
+            "correlation_id": self.correlation_id,
+            "ttl_seconds": self.ttl_seconds,
+            "payload": self.payload,
+            "vector_clock": self.vector_clock,
+        }
+        return json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     def create_error(self, error: str, code: str = "UNKNOWN") -> Message:
         """Create an error response."""
@@ -166,6 +192,7 @@ class Message(BaseModel):
             correlation_id=self.id,
             ttl_seconds=None,
             is_security_cleared=False,
+            signature_version="2",
             signature=None,
             vector_clock=None,
         )

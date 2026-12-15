@@ -31,6 +31,8 @@ Design note (from roadmap):
 from __future__ import annotations
 
 import hashlib
+import json
+import struct
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -173,6 +175,12 @@ class FrozenGraphView:
     is unaffected.
     """
 
+    _nodes: dict[str, HCIRNode]
+    _edges: dict[str, HCIREdge]
+    _snapshot_sequence: int
+    _content_hash: str
+    _frozen: bool
+
     def __init__(
         self,
         nodes: dict[str, HCIRNode],
@@ -180,14 +188,24 @@ class FrozenGraphView:
         snapshot_sequence: int = 0,
     ) -> None:
         # Deep-copy via Pydantic serialization for true immutability
-        self._nodes: dict[str, HCIRNode] = {
-            nid: node.model_copy(deep=True) for nid, node in nodes.items()
-        }
-        self._edges: dict[str, HCIREdge] = {
-            eid: edge.model_copy(deep=True) for eid, edge in edges.items()
-        }
-        self._snapshot_sequence = snapshot_sequence
-        self._content_hash = self._compute_hash()
+        object.__setattr__(
+            self,
+            "_nodes",
+            {nid: node.model_copy(deep=True) for nid, node in nodes.items()},
+        )
+        object.__setattr__(
+            self,
+            "_edges",
+            {eid: edge.model_copy(deep=True) for eid, edge in edges.items()},
+        )
+        object.__setattr__(self, "_snapshot_sequence", snapshot_sequence)
+        object.__setattr__(self, "_content_hash", self._compute_hash())
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_frozen", False):
+            raise AttributeError("FrozenGraphView is immutable")
+        super().__setattr__(name, value)
 
     @classmethod
     def from_graph(
@@ -213,14 +231,18 @@ class FrozenGraphView:
                 for nid, node in ((nid, graph.get_node(nid)) for nid in node_ids)
                 if node is not None
             }
-            # Include edges where both endpoints are in the view
+            # Include edges ONLY where every source and target endpoint is inside the view
             relevant_edge_ids: set[str] = set()
             for nid in node_ids:
                 for edge in graph.edges_from(nid):
-                    if all(t in node_ids for t in edge.targets):
+                    if all(s in node_ids for s in edge.sources) and all(
+                        t in node_ids for t in edge.targets
+                    ):
                         relevant_edge_ids.add(edge.id)
                 for edge in graph.edges_to(nid):
-                    if all(s in node_ids for s in edge.sources):
+                    if all(s in node_ids for s in edge.sources) and all(
+                        t in node_ids for t in edge.targets
+                    ):
                         relevant_edge_ids.add(edge.id)
             edges = {
                 eid: edge
@@ -234,17 +256,40 @@ class FrozenGraphView:
         return cls(nodes, edges, snapshot_sequence)
 
     def _compute_hash(self) -> str:
-        """Content-addressable hash of the graph state."""
-        # Sort by ID for deterministic ordering
-        node_data = sorted((nid, n.model_dump_json()) for nid, n in self._nodes.items())
-        edge_data = sorted((eid, e.model_dump_json()) for eid, e in self._edges.items())
+        """Canonical, length-prefixed content-addressable hash of the graph state."""
+        node_data = sorted(
+            (
+                nid,
+                json.dumps(
+                    n.model_dump(mode="json"),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+            )
+            for nid, n in self._nodes.items()
+        )
+        edge_data = sorted(
+            (
+                eid,
+                json.dumps(
+                    e.model_dump(mode="json"),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+            )
+            for eid, e in self._edges.items()
+        )
         hasher = hashlib.sha256()
-        for nid, data in node_data:
-            hasher.update(nid.encode())
-            hasher.update(data.encode())
-        for eid, data in edge_data:
-            hasher.update(eid.encode())
-            hasher.update(data.encode())
+        for tag, items in ((b"NODE", node_data), (b"EDGE", edge_data)):
+            hasher.update(tag)
+            hasher.update(struct.pack(">I", len(items)))
+            for item_id, payload in items:
+                id_bytes = item_id.encode("utf-8")
+                hasher.update(struct.pack(">II", len(id_bytes), len(payload)))
+                hasher.update(id_bytes)
+                hasher.update(payload)
         return hasher.hexdigest()
 
     # ── Read-only accessors ──────────────────────────────────────────
@@ -293,10 +338,10 @@ class FrozenGraphView:
         return sum(1 for n in self._nodes.values() if n.node_type == node_type)
 
     def iter_nodes_by_type(self, node_type: HCIRNodeType):
-        """Iterate over nodes of the given type without deep-copying."""
+        """Iterate over deep-copied nodes of the given type to prevent nested state mutation."""
         for n in self._nodes.values():
             if n.node_type == node_type:
-                yield n
+                yield n.model_copy(deep=True)
 
     def nodes_by_type(self, node_type: HCIRNodeType) -> list[HCIRNode]:
         """Return deep-copied nodes of the given type."""

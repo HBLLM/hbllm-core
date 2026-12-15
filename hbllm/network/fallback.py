@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
-from hbllm.network.circuit_breaker import CircuitBreakerRegistry
+from hbllm.network.circuit_breaker import CircuitBreakerRegistry, CircuitState
 from hbllm.network.registry import ServiceRegistry
 
 logger = logging.getLogger(__name__)
@@ -70,52 +70,59 @@ class FallbackManager:
         degraded_messages: dict[str, str] | None = None,
     ) -> None:
         """Register a fallback chain for a capability."""
+        clean_chain = list(chain)
+        if not clean_chain:
+            raise ValueError(f"Fallback chain for '{capability}' cannot be empty")
         self._chains[capability] = FallbackChainConfig(
             capability=capability,
-            chain=chain,
-            degraded_messages=degraded_messages or {},
+            chain=clean_chain,
+            degraded_messages=dict(degraded_messages or {}),
         )
-        logger.info("Registered fallback chain for '%s': %s", capability, chain)
+        logger.info("Registered fallback chain for '%s': %s", capability, clean_chain)
 
-    async def resolve(self, capability: str) -> FallbackResult | None:
-        """
-        Resolve a capability to an available node, trying the fallback chain.
+    def _is_breaker_admissible(self, node_id: str, *, consume_probe: bool) -> bool:
+        breaker = self._circuit_breakers.get(node_id)
+        if consume_probe:
+            return breaker.can_execute()
+        return breaker.state != CircuitState.OPEN
 
-        Returns None if no node in the chain is available.
-        """
+    async def _resolve_internal(
+        self, capability: str, *, consume_probe: bool
+    ) -> FallbackResult | None:
         chain_config = self._chains.get(capability)
         if not chain_config:
-            # No chain configured — try direct discovery
+            # No chain configured — enforce same circuit-breaker admission across healthy nodes
             nodes = await self._registry.discover(capability=capability, healthy_only=True)
-            if nodes:
+            primary_id = nodes[0].node_id if nodes else None
+            for idx, node_info in enumerate(nodes):
+                if not self._is_breaker_admissible(node_info.node_id, consume_probe=consume_probe):
+                    continue
+                is_fb = idx > 0
                 return FallbackResult(
-                    target_node_id=nodes[0].node_id,
-                    is_fallback=False,
-                    primary_node_id=None,
-                    degraded_message=None,
-                    chain_position=0,
+                    target_node_id=node_info.node_id,
+                    is_fallback=is_fb,
+                    primary_node_id=primary_id if is_fb else None,
+                    degraded_message=(
+                        f"⚠️ Primary {capability} node unavailable — using alternate node"
+                        if is_fb
+                        else None
+                    ),
+                    chain_position=idx,
                 )
             return None
 
         primary_node_id: str | None = None
-
         for position, cap in enumerate(chain_config.chain):
-            # Find healthy nodes with this capability
             nodes = await self._registry.discover(capability=cap, healthy_only=True)
+            if position == 0 and nodes and primary_node_id is None:
+                primary_node_id = nodes[0].node_id
 
             for node_info in nodes:
-                # Check circuit breaker
-                breaker = self._circuit_breakers.get(node_info.node_id)
-                if not breaker.can_execute():
+                if not self._is_breaker_admissible(node_info.node_id, consume_probe=consume_probe):
                     continue
-
-                # Track the primary (first in chain)
-                if position == 0:
-                    primary_node_id = node_info.node_id
 
                 is_fallback = position > 0
                 degraded_msg = None
-
                 if is_fallback:
                     degraded_msg = (
                         chain_config.degraded_messages.get(capability)
@@ -126,7 +133,7 @@ class FallbackManager:
                 return FallbackResult(
                     target_node_id=node_info.node_id,
                     is_fallback=is_fallback,
-                    primary_node_id=primary_node_id,
+                    primary_node_id=primary_node_id if is_fallback else node_info.node_id,
                     degraded_message=degraded_msg,
                     chain_position=position,
                 )
@@ -134,16 +141,16 @@ class FallbackManager:
         logger.warning("No available node found in fallback chain for '%s'", capability)
         return None
 
-    async def get_system_status(self) -> dict[str, dict[str, str]]:
-        """
-        Get the status of all capabilities and their fallback state.
+    async def resolve(self, capability: str) -> FallbackResult | None:
+        """Resolve a capability to an available node while enforcing circuit breakers."""
+        return await self._resolve_internal(capability, consume_probe=True)
 
-        Returns a dict of capability → {status, active_node, message}.
-        """
+    async def get_system_status(self) -> dict[str, dict[str, str]]:
+        """Inspect capability and fallback status without mutating circuit probe budgets."""
         status: dict[str, dict[str, str]] = {}
 
-        for capability, chain_config in self._chains.items():
-            result = await self.resolve(capability)
+        for capability in self._chains:
+            result = await self._resolve_internal(capability, consume_probe=False)
             if result is None:
                 status[capability] = {
                     "status": "offline",

@@ -242,8 +242,11 @@ def test_hf_trainer_fictional_modality_blocks_world_facts_and_executable_skills(
         sys_obj.close()
 
 
-def test_hf_presets_and_multi_dataset_curriculum_adapters() -> None:
+def test_hf_presets_and_multi_dataset_curriculum_adapters(tmp_path: Path, monkeypatch: Any) -> None:
     """Preset configs and OpenStax/SciQ/GSM8K/Wikipedia/MATH adapters run hermetically."""
+    iso_home = tmp_path / "home"
+    iso_home.mkdir()
+    monkeypatch.setenv("HOME", str(iso_home))
     for name in DEFAULT_CURRICULUM_PRESETS:
         assert name in HF_DATASET_PRESETS
         cfg = config_from_preset(name, max_docs=5)
@@ -563,3 +566,26 @@ def test_rust_parallel_proposition_batch_extraction() -> None:
         "is_a",
         "enzyme",
     ) in triples
+
+
+def test_gpu_batch_encoder_mocked_torch_fallback(monkeypatch: Any) -> None:
+    """When torch is mocked (CI without real torch), GPUBatchDenseEncoder falls back deterministically."""
+    import sys
+    from unittest.mock import MagicMock
+
+    from plugins.hbllm_hf_trainer import GPUBatchDenseEncoder, detect_hardware_profile
+
+    monkeypatch.setitem(sys.modules, "torch", MagicMock())
+    hw = detect_hardware_profile()
+    assert hw.gpu_backend == "cpu"
+
+    enc = GPUBatchDenseEncoder(dim=64)
+    vecs = enc.encode_spans_batch(
+        [
+            "Photosynthesis converts solar energy in chloroplasts.",
+            "Mitochondria synthesize ATP during cellular respiration.",
+        ]
+    )
+    assert len(vecs) == 2
+    assert len(vecs[0]) == 64
+    assert abs(sum(x * x for x in vecs[0]) - 1.0) < 1e-4

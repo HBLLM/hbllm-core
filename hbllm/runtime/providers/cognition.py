@@ -24,9 +24,10 @@ The provider should not determine the cognitive interface.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+import math
+from typing import Any, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from hbllm.runtime.providers.capability import ProviderCapability
 
@@ -41,30 +42,23 @@ class CognitionRequest(BaseModel):
     Encapsulates everything a cognition provider needs to reason,
     independent of the underlying implementation (LLM, VLM,
     symbolic, mathematical).
-
-    Attributes:
-        intent: What cognitive operation is being requested
-            (``"evaluate_scene"``, ``"plan_action"``, ``"classify"``,
-            ``"explain_evidence"``).
-        cognitive_state_summary: Relevant HCIR state projection
-            (key facts, active beliefs, current context).
-        evidence_refs: Evidence node IDs to reason about.
-        constraints: Active constraints or rules that must be respected.
-        goals: Active goal descriptions (from HCIR GoalNodes).
-        latency_budget_ms: Maximum acceptable latency.
-        reasoning_budget_tokens: Maximum reasoning tokens to spend.
-        output_schema: Optional expected output structure for
-            structured generation.
     """
 
     intent: str = ""
-    cognitive_state_summary: dict = Field(default_factory=dict)
+    cognitive_state_summary: dict[str, Any] = Field(default_factory=dict)
     evidence_refs: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     goals: list[str] = Field(default_factory=list)
-    latency_budget_ms: int = 3000
-    reasoning_budget_tokens: int = 2048
-    output_schema: dict | None = None
+    latency_budget_ms: int = Field(default=3000, ge=0)
+    reasoning_budget_tokens: int = Field(default=2048, ge=0)
+    output_schema: dict[str, Any] | None = None
+
+    @field_validator("latency_budget_ms", "reasoning_budget_tokens", mode="before")
+    @classmethod
+    def _reject_bool_budgets(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Budget field must be an int, not bool")
+        return v
 
 
 class ThoughtResult(BaseModel):
@@ -73,24 +67,31 @@ class ThoughtResult(BaseModel):
     Captures the conclusion, confidence, reasoning trace, and
     resource usage — regardless of whether the provider was a
     local LLM, VLM, symbolic reasoner, or cloud API.
-
-    Attributes:
-        conclusion: The primary output/answer.
-        confidence: Self-assessed confidence ``[0.0, 1.0]``.
-        reasoning_trace: Step-by-step reasoning chain (if available).
-        evidence_produced: IDs of new evidence nodes produced.
-        tokens_used: Total tokens consumed (0 for non-LLM providers).
-        latency_ms: Wall-clock latency in milliseconds.
-        provider_id: Which provider produced this result.
     """
 
     conclusion: str = ""
-    confidence: float = 0.5
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     reasoning_trace: list[str] = Field(default_factory=list)
     evidence_produced: list[str] = Field(default_factory=list)
-    tokens_used: int = 0
-    latency_ms: float = 0.0
+    tokens_used: int = Field(default=0, ge=0)
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     provider_id: str = ""
+
+    @field_validator("tokens_used", mode="before")
+    @classmethod
+    def _reject_bool_tokens(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("tokens_used must be an int, not bool")
+        return v
+
+    @field_validator("confidence", "latency_ms", mode="before")
+    @classmethod
+    def _validate_finite_float(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Metric field must be float, not bool")
+        if isinstance(v, (int, float)) and not math.isfinite(float(v)):
+            raise ValueError(f"Metric field must be finite, got {v}")
+        return v
 
 
 # ═══════════════════════════════════════════════════════════════════════════

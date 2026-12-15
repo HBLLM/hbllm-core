@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -46,14 +47,24 @@ class WorldPredictionError:
         )
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
+        if isinstance(self.error_variance, bool) or not math.isfinite(float(self.error_variance)):
+            raise ValueError(f"Non-finite error_variance: {self.error_variance!r}")
+        if isinstance(self.weight_delta, bool) or not math.isfinite(float(self.weight_delta)):
+            raise ValueError(f"Non-finite weight_delta: {self.weight_delta!r}")
         node = PredictionErrorNode(
             id=f"error_{self.error_id}",
+            prediction_id=self.prediction_id,
+            predicted_value=dict(self.expected_state),
+            observed_value=dict(self.actual_state),
+            delta=float(self.weight_delta),
+            error_magnitude=float(self.error_variance),
+            suspected_cause=self.typology.value,
             properties={
                 "error_id": self.error_id,
                 "prediction_id": self.prediction_id,
                 "prediction_source": self.prediction_source,
                 "typology": self.typology.value,
-                "error_variance": self.error_variance,
+                "error_variance": float(self.error_variance),
                 "expected_state": dict(self.expected_state),
                 "actual_state": dict(self.actual_state),
             },

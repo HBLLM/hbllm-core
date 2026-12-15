@@ -37,6 +37,21 @@ class BranchMode(StrEnum):
         return None
 
 
+def _validate_scope_component(name: str, value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"WorldModelScope.{name} must be str, got {type(value).__name__}")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"WorldModelScope.{name} must be non-empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"WorldModelScope.{name} contains control characters")
+    return cleaned
+
+
+def _escape_scope_component(value: str) -> str:
+    return value.replace("%", "%25").replace(":", "%3A")
+
+
 @dataclass(frozen=True)
 class WorldModelScope:
     """Multi-tenant isolation scope for world models and predictor weights."""
@@ -47,9 +62,31 @@ class WorldModelScope:
     domain: str = "general"
     prediction_type: str = "state_transition"
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "tenant_id", _validate_scope_component("tenant_id", self.tenant_id)
+        )
+        object.__setattr__(self, "world_id", _validate_scope_component("world_id", self.world_id))
+        object.__setattr__(
+            self, "device_class", _validate_scope_component("device_class", self.device_class)
+        )
+        object.__setattr__(self, "domain", _validate_scope_component("domain", self.domain))
+        object.__setattr__(
+            self,
+            "prediction_type",
+            _validate_scope_component("prediction_type", self.prediction_type),
+        )
+
     def to_key(self) -> str:
-        """Construct deterministic lookup key for predictor weight management."""
-        return f"{self.tenant_id}:{self.world_id}:{self.device_class}:{self.domain}:{self.prediction_type}"
+        """Construct collision-free deterministic lookup key for predictor weight management."""
+        parts = (
+            self.tenant_id,
+            self.world_id,
+            self.device_class,
+            self.domain,
+            self.prediction_type,
+        )
+        return ":".join(_escape_scope_component(p) for p in parts)
 
     def to_causal_predicate(self) -> CausalPredicate:
         """Export world model scope as a declarative causal predicate."""

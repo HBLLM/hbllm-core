@@ -1,9 +1,71 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
 from hbllm.hcir.grounding.contracts.enums import EvidenceRelation, ModalitySource
+
+
+def resolve_and_validate_likelihood_ratio(
+    calibrated_posterior: float,
+    relation: EvidenceRelation,
+    explicit_lr: float | None = None,
+) -> float:
+    """Single coherent validation & derivation rule for Bayesian likelihood ratios.
+
+    Ensures identical directional semantics at ingestion, calibration, and fusion:
+    - ``NEUTRAL``: ``lr == 1.0``
+    - ``REFUTES``: ``0 < lr <= 1.0``; if derived, ``calibrated_posterior >= 0.5`` is required
+      so weak refutation probabilities never silently flip into supporting odds ``> 1.0``.
+    - ``SUPPORTS``: ``lr > 0``; an explicit ``lr`` cannot contradict ``calibrated_posterior >= 0.5``.
+    """
+    if (
+        isinstance(calibrated_posterior, bool)
+        or not isinstance(calibrated_posterior, (int, float))
+        or not math.isfinite(float(calibrated_posterior))
+        or not (0.0 <= float(calibrated_posterior) <= 1.0)
+    ):
+        raise ValueError(
+            f"calibrated_likelihood must be in range [0.0, 1.0] (finite), got {calibrated_posterior!r}"
+        )
+    eff_posterior = float(calibrated_posterior)
+
+    if explicit_lr is not None:
+        if (
+            isinstance(explicit_lr, bool)
+            or not isinstance(explicit_lr, (int, float))
+            or not math.isfinite(float(explicit_lr))
+            or float(explicit_lr) <= 0.0
+        ):
+            raise ValueError(f"likelihood_ratio must be finite and > 0, got {explicit_lr!r}")
+        lr_val = float(explicit_lr)
+        if relation == EvidenceRelation.SUPPORTS and eff_posterior >= 0.5 and lr_val < 1.0:
+            raise ValueError(
+                f"SUPPORTS evidence with calibrated_likelihood >= 0.5 cannot have likelihood_ratio < 1.0 (got {lr_val!r})"
+            )
+        if relation == EvidenceRelation.REFUTES and lr_val > 1.0:
+            raise ValueError(
+                f"REFUTES evidence cannot have likelihood_ratio > 1.0 (got {lr_val!r})"
+            )
+        if relation == EvidenceRelation.NEUTRAL and not math.isclose(
+            lr_val, 1.0, rel_tol=1e-6, abs_tol=1e-6
+        ):
+            raise ValueError(f"NEUTRAL evidence must have likelihood_ratio == 1.0 (got {lr_val!r})")
+        return lr_val
+
+    if relation == EvidenceRelation.NEUTRAL:
+        return 1.0
+    if relation == EvidenceRelation.REFUTES:
+        if eff_posterior < 0.5:
+            raise ValueError(
+                f"REFUTES evidence requires calibrated_likelihood >= 0.5 (or explicit likelihood_ratio <= 1.0), got {eff_posterior!r}"
+            )
+        p_clamped = max(0.5, min(0.999, eff_posterior))
+        return (1.0 - p_clamped) / p_clamped
+
+    p_clamped = max(0.001, min(0.999, eff_posterior))
+    return p_clamped / (1.0 - p_clamped)
 
 
 @dataclass(frozen=True)
@@ -56,20 +118,18 @@ class EvidenceRecord:
             ("calibrated_likelihood", self.calibrated_likelihood),
             ("evidence_strength", self.evidence_strength),
         ]:
-            if not (0.0 <= val <= 1.0):
-                raise ValueError(f"{name} must be in range [0.0, 1.0], got {val}")
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or not (0.0 <= float(val) <= 1.0)
+            ):
+                raise ValueError(f"{name} must be in range [0.0, 1.0] (finite), got {val!r}")
 
-        # Compute likelihood ratio if not provided
-        if self.likelihood_ratio is None:
-            p_clamped = max(0.001, min(0.999, eff_posterior))
-            base_lr = p_clamped / (1.0 - p_clamped)
-            if self.relation == EvidenceRelation.REFUTES:
-                eff_lr = 1.0 / base_lr
-            elif self.relation == EvidenceRelation.NEUTRAL:
-                eff_lr = 1.0
-            else:
-                eff_lr = base_lr
-            object.__setattr__(self, "likelihood_ratio", eff_lr)
+        eff_lr = resolve_and_validate_likelihood_ratio(
+            eff_posterior, self.relation, self.likelihood_ratio
+        )
+        object.__setattr__(self, "likelihood_ratio", eff_lr)
 
         if self.timestamp <= 0.0:
             object.__setattr__(self, "timestamp", time.time())

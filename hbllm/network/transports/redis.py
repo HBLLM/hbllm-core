@@ -17,7 +17,12 @@ from collections import defaultdict
 from datetime import timezone
 from typing import Any
 
-from hbllm.network.bus import MessageHandler, Subscription
+from hbllm.network.bus import (
+    MessageHandler,
+    PendingRequest,
+    Subscription,
+    resolve_pending_request,
+)
 from hbllm.network.messages import Message
 from hbllm.network.transports.base import Transport, TransportState
 
@@ -47,7 +52,7 @@ class RedisTransport(Transport):
         self.pubsub: Any | None = None
 
         self._subscriptions: dict[str, list[Subscription]] = defaultdict(list)
-        self._pending_requests: dict[str, asyncio.Future[Message]] = {}
+        self._pending_requests: dict[str, PendingRequest] = {}
         self._running = False
         self._dispatch_task: asyncio.Task[None] | None = None
         self._sub_counter = 0
@@ -86,14 +91,27 @@ class RedisTransport(Transport):
         logger.info("RedisTransport '%s' connected to %s", self.transport_id, self.redis_url)
 
     async def stop(self) -> None:
-        """Stop the transport and clean up."""
+        """Stop the transport, cancel pending tasks/requests, and clear subscriptions."""
         self._running = False
         self._state = TransportState.STOPPED
 
-        for future in self._pending_requests.values():
-            if not future.done():
-                future.cancel()
+        for pending in self._pending_requests.values():
+            if not pending.future.done():
+                pending.future.cancel()
         self._pending_requests.clear()
+
+        for task in list(self._active_tasks):
+            if not task.done():
+                task.cancel()
+        if self._active_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*self._active_tasks, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
+        self._active_tasks.clear()
 
         if self._dispatch_task and not self._dispatch_task.done():
             self._dispatch_task.cancel()
@@ -102,6 +120,7 @@ class RedisTransport(Transport):
             except asyncio.CancelledError:
                 pass
 
+        self._subscriptions.clear()
         if self.pubsub:
             await self.pubsub.close()
         if self.client:
@@ -126,26 +145,37 @@ class RedisTransport(Transport):
         await self.client.publish(topic, wire)
         self.metrics.record_send(len(wire))
 
-        # Fast-path: resolve local pending requests immediately
-        if message.correlation_id and message.correlation_id in self._pending_requests:
-            future = self._pending_requests.pop(message.correlation_id)
-            if not future.done():
-                future.set_result(message)
+        # Fast-path: resolve validated local pending requests
+        resolve_pending_request(self._pending_requests, message, delivery_topic=topic)
 
     async def send_request(self, topic: str, message: Message, timeout: float = 30.0) -> Message:
-        """Send a request and wait for a correlated response."""
+        """Send a request and wait for a tenant/responder-verified correlated response."""
+        if not self._running or not self.client:
+            raise RuntimeError(f"RedisTransport '{self.transport_id}' is not running")
+        if message.id in self._pending_requests:
+            raise ValueError(f"Duplicate live pending request ID: {message.id}")
+
         future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        self._pending_requests[message.id] = future
-        await self.send(topic, message)
+        reservation = PendingRequest(
+            future=future,
+            tenant_id=message.tenant_id or None,
+            expected_responder=message.target_node_id or None,
+            request_topic=topic,
+            requester_node_id=message.source_node_id or None,
+            admitted=True,
+        )
+        self._pending_requests[message.id] = reservation
 
         try:
-            response = await asyncio.wait_for(future, timeout=timeout)
-            return response
+            await self.send(topic, message)
+            return await asyncio.wait_for(future, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):
-            self._pending_requests.pop(message.id, None)
             raise TimeoutError(
                 f"Redis request {message.id} to '{topic}' timed out after {timeout}s"
             )
+        finally:
+            if self._pending_requests.get(message.id) is reservation:
+                self._pending_requests.pop(message.id, None)
 
     async def subscribe(
         self, topic: str, handler: MessageHandler, tenant_id: str | None = None
@@ -165,10 +195,17 @@ class RedisTransport(Transport):
         """Remove a local subscription."""
         subscription.cancel()
         subs = self._subscriptions.get(subscription.topic, [])
-        self._subscriptions[subscription.topic] = [s for s in subs if s.id != subscription.id]
+        remaining = [s for s in subs if s.id != subscription.id]
+        if remaining:
+            self._subscriptions[subscription.topic] = remaining
+        else:
+            self._subscriptions.pop(subscription.topic, None)
 
     def has_subscribers(self, topic: str) -> bool:
-        return len(self._subscriptions.get(topic, [])) > 0
+        for match_topic in self._get_matching_topics(topic):
+            if any(sub.active for sub in self._subscriptions.get(match_topic, [])):
+                return True
+        return False
 
     async def ping(self) -> bool:
         """Health check — ping Redis."""
@@ -201,13 +238,19 @@ class RedisTransport(Transport):
                     topic = msg_dict["channel"]
                     raw_data = msg_dict["data"]
 
-                    # HMAC verification
-                    if self.auth_secret and "|" in raw_data:
+                    # Fail-closed HMAC verification: unsigned or malformed frames dropped when auth_secret set
+                    if self.auth_secret:
+                        if not isinstance(raw_data, str) or "|" not in raw_data:
+                            self.metrics.record_drop()
+                            continue
                         sig, payload_json = raw_data.split("|", 1)
                         if not self._verify(payload_json, sig):
                             self.metrics.record_drop()
                             continue
                     else:
+                        if not isinstance(raw_data, str):
+                            self.metrics.record_drop()
+                            continue
                         payload_json = raw_data
 
                     try:
@@ -216,29 +259,44 @@ class RedisTransport(Transport):
                         logger.error("RedisTransport failed to parse message: %s", e)
                         continue
 
-                    # TTL enforcement
-                    if message.ttl_seconds is not None:
-                        age = (
-                            time.time() - message.timestamp.replace(tzinfo=timezone.utc).timestamp()
+                    # Strip remote security claims and enforce channel == topic parity
+                    message.is_security_cleared = False
+                    if message.topic != topic:
+                        self.metrics.record_drop()
+                        logger.warning(
+                            "RedisTransport dropped topic-mismatched frame (channel=%r, msg.topic=%r)",
+                            topic,
+                            message.topic,
                         )
+                        continue
+
+                    # TTL enforcement (preserve non-UTC aware tz offsets)
+                    if message.ttl_seconds is not None:
+                        msg_ts = (
+                            message.timestamp.replace(tzinfo=timezone.utc)
+                            if message.timestamp.tzinfo is None
+                            else message.timestamp.astimezone(timezone.utc)
+                        )
+                        age = time.time() - msg_ts.timestamp()
                         if age > message.ttl_seconds:
                             self.metrics.record_drop()
                             continue
 
                     self.metrics.record_receive(len(payload_json))
 
-                    # Resolve pending requests
-                    if message.correlation_id and message.correlation_id in self._pending_requests:
-                        future = self._pending_requests.pop(message.correlation_id)
-                        if not future.done():
-                            future.set_result(message)
+                    # Resolve validated pending requests
+                    if resolve_pending_request(
+                        self._pending_requests, message, delivery_topic=topic
+                    ):
                         continue
 
                     # Dispatch to local subscribers
                     await self._dispatch_to_subscribers(topic, message)
 
-            except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+            except (TimeoutError, asyncio.TimeoutError):
                 continue
+            except asyncio.CancelledError:
+                break
             except Exception as e:
                 if "ConnectionError" in str(e.__class__):
                     self.metrics.reconnections += 1
@@ -248,8 +306,8 @@ class RedisTransport(Transport):
                     backoff = min(backoff * 2, max_backoff)
                     try:
                         await self._reconnect()
-                    except Exception as e:
-                        logger.error("Redis reconnection failed.")
+                    except Exception as rec_err:
+                        logger.error("Redis reconnection failed: %s", rec_err)
                 else:
                     logger.error("RedisTransport dispatch error: %s", e)
 
@@ -276,10 +334,10 @@ class RedisTransport(Transport):
         matching = self._get_matching_topics(topic)
 
         for match_topic in matching:
-            for sub in self._subscriptions.get(match_topic, []):
+            for sub in list(self._subscriptions.get(match_topic, [])):
                 if not sub.active:
                     continue
-                if sub.tenant_id and message.tenant_id and sub.tenant_id != message.tenant_id:
+                if sub.tenant_id and message.tenant_id != sub.tenant_id:
                     continue
 
                 async def _run(s: Subscription = sub, t: str = topic, m: Message = message) -> None:
@@ -294,6 +352,10 @@ class RedisTransport(Transport):
                         if response is not None:
                             if response.correlation_id is None:
                                 response.correlation_id = m.id
+                            if not response.target_node_id and m.source_node_id:
+                                response.target_node_id = m.source_node_id
+                            if not response.tenant_id and m.tenant_id:
+                                response.tenant_id = m.tenant_id
                             await self.send(response.topic, response)
                     except Exception:
                         self.metrics.record_error()
@@ -304,13 +366,13 @@ class RedisTransport(Transport):
                 task.add_done_callback(self._active_tasks.discard)
 
     def _get_matching_topics(self, topic: str) -> list[str]:
-        """Match exact topics and wildcards."""
+        """Match exact topics and dot-delimited wildcards."""
         matches = []
         for registered in self._subscriptions:
             if registered == topic:
                 matches.append(registered)
             elif registered.endswith(".*"):
-                prefix = registered[:-2]
+                prefix = registered[:-1]
                 if topic.startswith(prefix):
                     matches.append(registered)
             elif registered == "*":

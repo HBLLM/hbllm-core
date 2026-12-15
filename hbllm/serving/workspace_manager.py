@@ -49,6 +49,7 @@ import logging
 import sqlite3
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -188,7 +189,7 @@ class WorkspaceManager:
 
     async def init_db(self) -> None:
         """Create the workspaces table if it doesn't exist."""
-        with open_connection(str(self._db_path)) as conn:
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS workspaces (
                     id TEXT PRIMARY KEY,
@@ -222,11 +223,25 @@ class WorkspaceManager:
             """)
             conn.commit()
 
-        # Load active workspaces into memory
-        with open_connection(str(self._db_path)) as conn:
-            rows = conn.execute("SELECT tenant_id, workspace_id FROM active_workspaces").fetchall()
-            for tenant_id, workspace_id in rows:
-                self._active_workspace[tenant_id] = workspace_id
+        # Load verified active workspaces into memory and purge stale/cross-tenant mappings
+        with closing(open_connection(str(self._db_path))) as conn:
+            rows = conn.execute(
+                """
+                SELECT a.tenant_id, a.workspace_id, w.tenant_id, w.state
+                FROM active_workspaces a
+                LEFT JOIN workspaces w ON w.id = a.workspace_id
+                """
+            ).fetchall()
+            stale_tenants: list[str] = []
+            for row_tenant_id, workspace_id, ws_tenant_id, ws_state in rows:
+                if ws_tenant_id == row_tenant_id and ws_state == WorkspaceState.ACTIVE.value:
+                    self._active_workspace[row_tenant_id] = workspace_id
+                else:
+                    stale_tenants.append(row_tenant_id)
+            if stale_tenants:
+                for t_id in stale_tenants:
+                    conn.execute("DELETE FROM active_workspaces WHERE tenant_id = ?", (t_id,))
+                conn.commit()
 
         logger.info("WorkspaceManager initialized (db=%s)", self._db_path)
 
@@ -283,7 +298,7 @@ class WorkspaceManager:
             metadata=metadata or {},
         )
 
-        with open_connection(str(self._db_path)) as conn:
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.execute(
                 """
                 INSERT INTO workspaces
@@ -317,19 +332,22 @@ class WorkspaceManager:
         logger.info("Created workspace '%s' (%s) for tenant '%s'", name, ws.id[:8], tenant_id)
         return ws
 
-    async def get(self, workspace_id: str) -> WorkspaceInfo | None:
-        """Get a workspace by ID."""
-        with open_connection(str(self._db_path)) as conn:
+    async def get(self, workspace_id: str, *, tenant_id: str | None = None) -> WorkspaceInfo | None:
+        """Get a workspace by ID, optionally enforcing tenant ownership."""
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
 
         if row is None:
             return None
-        return self._row_to_info(row)
+        ws = self._row_to_info(row)
+        if tenant_id is not None and ws.tenant_id != tenant_id:
+            return None
+        return ws
 
     async def find_by_name(self, tenant_id: str, name: str) -> WorkspaceInfo | None:
         """Find a workspace by tenant and name."""
-        with open_connection(str(self._db_path)) as conn:
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT * FROM workspaces WHERE tenant_id = ? AND name = ? AND state != 'deleted'",
@@ -360,7 +378,7 @@ class WorkspaceManager:
             states.append("archived")
 
         placeholders = ",".join("?" for _ in states)
-        with open_connection(str(self._db_path)) as conn:
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 f"""
@@ -377,6 +395,7 @@ class WorkspaceManager:
         self,
         workspace_id: str,
         *,
+        tenant_id: str | None = None,
         name: str | None = None,
         description: str | None = None,
         icon: str | None = None,
@@ -395,8 +414,17 @@ class WorkspaceManager:
         ws = await self.get(workspace_id)
         if ws is None:
             return None
+        if tenant_id is not None and ws.tenant_id != tenant_id:
+            raise PermissionError(
+                f"Tenant '{tenant_id}' is not authorized to update workspace '{workspace_id}'"
+            )
+        if ws.state == WorkspaceState.DELETED:
+            raise ValueError(f"Cannot update deleted workspace '{workspace_id}'")
 
-        if name is not None:
+        if name is not None and name != ws.name:
+            existing = await self.find_by_name(ws.tenant_id, name)
+            if existing is not None and existing.id != workspace_id:
+                raise ValueError(f"Workspace '{name}' already exists for tenant '{ws.tenant_id}'")
             ws.name = name
         if description is not None:
             ws.description = description
@@ -413,7 +441,7 @@ class WorkspaceManager:
 
         ws.updated_at = time.time()
 
-        with open_connection(str(self._db_path)) as conn:
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.execute(
                 """
                 UPDATE workspaces SET
@@ -438,27 +466,53 @@ class WorkspaceManager:
 
         return ws
 
-    async def archive(self, workspace_id: str) -> bool:
-        """Archive a workspace (soft delete)."""
-        with open_connection(str(self._db_path)) as conn:
+    async def archive(self, workspace_id: str, *, tenant_id: str | None = None) -> bool:
+        """Archive a workspace (soft delete) and evict any active workspace binding."""
+        if tenant_id is not None:
+            ws = await self.get(workspace_id)
+            if ws is not None and ws.tenant_id != tenant_id:
+                raise PermissionError(
+                    f"Tenant '{tenant_id}' is not authorized to archive workspace '{workspace_id}'"
+                )
+        with closing(open_connection(str(self._db_path))) as conn:
             cursor = conn.execute(
-                "UPDATE workspaces SET state = 'archived', updated_at = ? WHERE id = ?",
+                "UPDATE workspaces SET state = 'archived', updated_at = ? WHERE id = ? AND state != 'deleted'",
                 (time.time(), workspace_id),
             )
+            conn.execute(
+                "DELETE FROM active_workspaces WHERE workspace_id = ?",
+                (workspace_id,),
+            )
             conn.commit()
+            for t_id, active_id in list(self._active_workspace.items()):
+                if active_id == workspace_id:
+                    del self._active_workspace[t_id]
             if cursor.rowcount > 0:
                 logger.info("Archived workspace %s", workspace_id[:8])
                 return True
         return False
 
-    async def delete(self, workspace_id: str) -> bool:
-        """Permanently mark a workspace as deleted."""
-        with open_connection(str(self._db_path)) as conn:
+    async def delete(self, workspace_id: str, *, tenant_id: str | None = None) -> bool:
+        """Permanently mark a workspace as deleted and evict any active workspace binding."""
+        if tenant_id is not None:
+            ws = await self.get(workspace_id)
+            if ws is not None and ws.tenant_id != tenant_id:
+                raise PermissionError(
+                    f"Tenant '{tenant_id}' is not authorized to delete workspace '{workspace_id}'"
+                )
+        with closing(open_connection(str(self._db_path))) as conn:
             cursor = conn.execute(
                 "UPDATE workspaces SET state = 'deleted', updated_at = ? WHERE id = ?",
                 (time.time(), workspace_id),
             )
+            conn.execute(
+                "DELETE FROM active_workspaces WHERE workspace_id = ?",
+                (workspace_id,),
+            )
             conn.commit()
+            for t_id, active_id in list(self._active_workspace.items()):
+                if active_id == workspace_id:
+                    del self._active_workspace[t_id]
             if cursor.rowcount > 0:
                 logger.info("Deleted workspace %s", workspace_id[:8])
                 return True
@@ -474,19 +528,26 @@ class WorkspaceManager:
             workspace_id: Workspace to activate.
 
         Raises:
-            ValueError: If the workspace doesn't exist.
+            ValueError: If the workspace doesn't exist or is not active.
+            PermissionError: If the workspace belongs to another tenant.
         """
         ws = await self.get(workspace_id)
         if ws is None:
             raise ValueError(f"Workspace '{workspace_id}' not found")
+        if ws.tenant_id != tenant_id:
+            raise PermissionError(
+                f"Workspace '{workspace_id}' belongs to tenant '{ws.tenant_id}', not '{tenant_id}'"
+            )
+        if ws.state != WorkspaceState.ACTIVE:
+            raise ValueError(
+                f"Workspace '{workspace_id}' is {ws.state.value} and cannot be activated"
+            )
 
-        self._active_workspace[tenant_id] = workspace_id
-
-        # Update last_accessed_at
-        with open_connection(str(self._db_path)) as conn:
+        # Persist DB binding first so cache matches durable state
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.execute(
-                "UPDATE workspaces SET last_accessed_at = ? WHERE id = ?",
-                (time.time(), workspace_id),
+                "UPDATE workspaces SET last_accessed_at = ? WHERE id = ? AND tenant_id = ?",
+                (time.time(), workspace_id, tenant_id),
             )
             conn.execute(
                 """
@@ -496,6 +557,8 @@ class WorkspaceManager:
                 (tenant_id, workspace_id),
             )
             conn.commit()
+
+        self._active_workspace[tenant_id] = workspace_id
 
         logger.info(
             "Switched active workspace for tenant '%s' to '%s' (%s)",
@@ -507,16 +570,37 @@ class WorkspaceManager:
     async def get_active(self, tenant_id: str) -> WorkspaceInfo | None:
         """Get the active workspace for a tenant.
 
-        Returns None if no workspace is active. The Gateway uses this
-        to inject workspace_id into ConversationSession.
+        Returns None if no workspace is active or the workspace is no longer active/owned.
         """
         workspace_id = self._active_workspace.get(tenant_id)
         if workspace_id is None:
+            with closing(open_connection(str(self._db_path))) as conn:
+                row = conn.execute(
+                    "SELECT workspace_id FROM active_workspaces WHERE tenant_id = ?",
+                    (tenant_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                workspace_id = str(row[0])
+
+        ws = await self.get(workspace_id)
+        if ws is None or ws.tenant_id != tenant_id or ws.state != WorkspaceState.ACTIVE:
+            self._active_workspace.pop(tenant_id, None)
+            with closing(open_connection(str(self._db_path))) as conn:
+                conn.execute("DELETE FROM active_workspaces WHERE tenant_id = ?", (tenant_id,))
+                conn.commit()
             return None
-        return await self.get(workspace_id)
+
+        self._active_workspace[tenant_id] = workspace_id
+        return ws
 
     async def get_active_id(self, tenant_id: str) -> str:
         """Get the active workspace ID, defaulting to 'default'."""
+        ws = await self.get_active(tenant_id)
+        return ws.id if ws is not None else "default"
+
+    def get_current_workspace_id(self, tenant_id: str) -> str:
+        """Synchronously resolve the active workspace ID for a tenant, defaulting to 'default'."""
         return self._active_workspace.get(tenant_id, "default")
 
     # ── Statistics ───────────────────────────────────────────────────────
@@ -526,6 +610,8 @@ class WorkspaceManager:
         workspace_id: str,
         field: str,
         amount: int = 1,
+        *,
+        tenant_id: str | None = None,
     ) -> None:
         """Increment a workspace statistic counter.
 
@@ -533,11 +619,21 @@ class WorkspaceManager:
             workspace_id: Workspace to update.
             field: One of 'project_count', 'memory_count', 'chat_count'.
             amount: Amount to increment by.
+            tenant_id: Optional tenant ownership guard.
         """
         if field not in ("project_count", "memory_count", "chat_count"):
             raise ValueError(f"Invalid stat field: {field}")
 
-        with open_connection(str(self._db_path)) as conn:
+        if tenant_id is not None:
+            ws = await self.get(workspace_id)
+            if ws is None:
+                return
+            if ws.tenant_id != tenant_id:
+                raise PermissionError(
+                    f"Tenant '{tenant_id}' is not authorized to update workspace '{workspace_id}'"
+                )
+
+        with closing(open_connection(str(self._db_path))) as conn:
             conn.execute(
                 f"UPDATE workspaces SET {field} = {field} + ? WHERE id = ?",
                 (amount, workspace_id),

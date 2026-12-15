@@ -32,6 +32,8 @@ Architecture::
 from __future__ import annotations
 
 import logging
+import math
+import time
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -169,102 +171,133 @@ class CognitiveBudgetEngine:
         hcir_state: CognitiveGraph,
         registry: ProviderRegistry,
         latency_budget_ms: int | None = None,
+        *,
+        local_only: bool = False,
     ) -> CognitiveDispatchPlan:
-        """Create a cognitive dispatch plan for a task.
+        """Create a locality-aware, aggregate-budget-bounded cognitive dispatch plan."""
+        raw_budget = (
+            self._default_latency_budget_ms if latency_budget_ms is None else latency_budget_ms
+        )
+        if (
+            isinstance(raw_budget, bool)
+            or not isinstance(raw_budget, (int, float))
+            or not math.isfinite(float(raw_budget))
+            or int(raw_budget) <= 0
+        ):
+            return CognitiveDispatchPlan(
+                steps=[],
+                evidence_requirements=[],
+                fallback_sequence=[],
+                budget_tokens=0,
+                budget_latency_ms=0,
+                stopping_condition="timeout",
+                rationale="Abstained: zero, negative, or non-finite latency budget",
+            )
 
-        Evaluates available evidence, provider capabilities, and
-        cost/quality tradeoffs to produce the optimal execution plan.
+        total_budget_ms = int(raw_budget)
+        remaining_budget_ms = total_budget_ms
+        now = time.time()
 
-        Args:
-            task_intent: Natural language description of what needs
-                to be accomplished.
-            hcir_state: Current cognitive graph state.
-            registry: Provider registry for capability discovery.
-            latency_budget_ms: Maximum latency budget (overrides default).
+        # Inspect HCIR state for fresh observations/evidence within recency window
+        fresh_refs: list[str] = []
+        for node in hcir_state.all_nodes():
+            nt = str(getattr(node, "node_type", ""))
+            if "observation" in nt or nt == "evidence":
+                created_at = getattr(getattr(node, "provenance", None), "created_at", None)
+                ts_val = (
+                    float(created_at)
+                    if isinstance(created_at, (int, float)) and not isinstance(created_at, bool)
+                    else now
+                )
+                if (now - ts_val) <= self._evidence_recency_s:
+                    fresh_refs.append(str(node.id))
 
-        Returns:
-            CognitiveDispatchPlan with steps, fallbacks, and
-            stopping conditions.
-        """
-        budget_ms = latency_budget_ms or self._default_latency_budget_ms
         steps: list[DispatchStep] = []
+        evidence_requirements: list[str] = []
         fallbacks: list[str] = []
         rationale_parts: list[str] = []
 
-        # ── Step 1: Check if local cognition can handle it ──────────
-        local_cognition = registry.find_capability("text_reasoning")
-        if local_cognition:
-            local_cap = registry.get_capability(
-                registry.all_provider_ids()[0]
-                if not local_cognition
-                else next(
-                    pid
-                    for pid in registry.all_provider_ids()
-                    if registry.get_capability(pid).supports_capability("text_reasoning")
-                )
-            )
-            steps.append(
-                DispatchStep(
-                    provider_id=local_cap.provider_id,
-                    operation="text_reasoning",
-                    expected_output="conclusion",
-                    timeout_ms=min(budget_ms, 2000),
-                )
-            )
-            rationale_parts.append(f"Local reasoning via {local_cap.provider_id}")
-
-        # ── Step 2: Build perception steps if needed ────────────────
-        perception_providers = registry.find_by_type("perception")
-        if perception_providers:
-            for pprov in perception_providers[:2]:  # Limit to 2
-                pcap = registry.get_capability(
-                    next(
-                        pid
-                        for pid in registry.all_provider_ids()
-                        if registry.get_provider(pid) is pprov
+        # Decide whether fresh evidence already covers perceptual context for task_intent
+        if not fresh_refs:
+            evidence_requirements.append(f"fresh_perceptual_evidence:{task_intent[:64]}")
+            perception_entries = registry.find_entries_by_type("perception")
+            if local_only:
+                perception_entries = [e for e in perception_entries if not e[2].requires_network]
+            for pid, _pprov, pcap in perception_entries[:2]:
+                if remaining_budget_ms <= 0:
+                    break
+                alloc = min(remaining_budget_ms, max(1, total_budget_ms // 4), 1000)
+                if alloc <= 0:
+                    break
+                remaining_budget_ms -= alloc
+                steps.append(
+                    DispatchStep(
+                        provider_id=pid,
+                        operation=pcap.capabilities[0] if pcap.capabilities else "observe",
+                        input_evidence_refs=[],
+                        expected_output="perceptual_evidence",
+                        timeout_ms=alloc,
                     )
                 )
-                steps.insert(
-                    0,  # Perception before reasoning
-                    DispatchStep(
-                        provider_id=pcap.provider_id,
-                        operation=pcap.capabilities[0] if pcap.capabilities else "observe",
-                        expected_output="perceptual_evidence",
-                        timeout_ms=min(budget_ms // 3, 1000),
-                    ),
+                rationale_parts.append(
+                    f"{'Local' if not pcap.requires_network else 'Remote'} perception via {pid}"
                 )
-                rationale_parts.append(f"Perception via {pcap.provider_id}")
 
-        # ── Step 3: Build fallback chain ────────────────────────────
-        vlm_providers = registry.find_capability("visual_question_answering")
-        for vprov in vlm_providers:
-            vcap = registry.get_capability(
-                next(
-                    pid
-                    for pid in registry.all_provider_ids()
-                    if registry.get_provider(pid) is vprov
+        # Select primary cognition step honoring local_only & shared remaining budget
+        cognition_entries = registry.find_entries_by_capability("text_reasoning")
+        if not cognition_entries:
+            cognition_entries = registry.find_entries_by_capability("symbolic_reasoning")
+        if local_only:
+            cognition_entries = [e for e in cognition_entries if not e[2].requires_network]
+
+        # Prefer local providers first whenever available, only classifying network providers as Remote/Cloud
+        cognition_entries.sort(key=lambda e: (1 if e[2].requires_network else 0, e[0]))
+
+        primary_pid: str | None = None
+        if cognition_entries and remaining_budget_ms > 0:
+            pid, _prov, primary_cap = cognition_entries[0]
+            primary_pid = pid
+            op_name = (
+                "text_reasoning"
+                if "text_reasoning" in primary_cap.capabilities
+                else (primary_cap.capabilities[0] if primary_cap.capabilities else "reason")
+            )
+            alloc = min(remaining_budget_ms, 2000)
+            remaining_budget_ms -= alloc
+            steps.append(
+                DispatchStep(
+                    provider_id=pid,
+                    operation=op_name,
+                    input_evidence_refs=list(fresh_refs),
+                    expected_output="conclusion",
+                    timeout_ms=alloc,
                 )
             )
-            fallbacks.append(vcap.provider_id)
+            locality_label = "Remote/network" if primary_cap.requires_network else "Local"
+            rationale_parts.append(f"{locality_label} reasoning via {pid}")
 
-        cloud_providers = registry.find_capability("text_reasoning")
-        for cprov in cloud_providers:
-            ccap = registry.get_capability(
-                next(
-                    pid
-                    for pid in registry.all_provider_ids()
-                    if registry.get_provider(pid) is cprov
-                )
-            )
-            if ccap.requires_network and ccap.provider_id not in fallbacks:
-                fallbacks.append(ccap.provider_id)
+        # Build fallback sequence (never duplicate primary; exclude network providers under local_only)
+        vlm_entries = registry.find_entries_by_capability("visual_question_answering")
+        for pid, _prov, vcap in vlm_entries:
+            if local_only and vcap.requires_network:
+                continue
+            if pid != primary_pid and pid not in fallbacks:
+                fallbacks.append(pid)
+
+        for pid, _prov, ccap in cognition_entries[1:]:
+            if local_only and ccap.requires_network:
+                continue
+            if pid != primary_pid and pid not in fallbacks:
+                fallbacks.append(pid)
 
         return CognitiveDispatchPlan(
             steps=steps,
-            evidence_requirements=[],
+            evidence_requirements=evidence_requirements,
             fallback_sequence=fallbacks,
             budget_tokens=self._default_token_budget,
-            budget_latency_ms=budget_ms,
+            budget_latency_ms=total_budget_ms,
             stopping_condition="sufficient_confidence",
-            rationale=" → ".join(rationale_parts) if rationale_parts else "No providers available",
+            rationale=" → ".join(rationale_parts)
+            if rationale_parts
+            else "No eligible providers available within locality/latency policy",
         )

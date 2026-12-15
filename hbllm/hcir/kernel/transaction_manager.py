@@ -22,8 +22,9 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from hbllm.hcir.graph import (
@@ -178,6 +179,7 @@ class TransactionManager:
         event_bus: KernelEventBus | None = None,
         max_log_size: int = 10_000,
         unsafe_allow_unverified: bool = False,
+        require_context: bool = False,
     ) -> None:
         self._workspace = workspace
         self._verification_stages: list[IVerificationStage]
@@ -219,6 +221,7 @@ class TransactionManager:
         self._event_queue: list[KernelEvent] = []
         self._quarantined: bool = False
         self._quarantine_reason: str | None = None
+        self._require_context: bool = require_context
         attach = getattr(workspace, "attach_transaction_manager", None)
         if callable(attach):
             attach(self)
@@ -246,6 +249,7 @@ class TransactionManager:
         *,
         verification_stages: list[IVerificationStage] | None = None,
         suppress_events: bool = False,
+        require_context: bool | None = None,
     ) -> TransactionManager:
         """Create a sibling commit authority for a related workspace
         (simulation branch, replay, or tier workspace) sharing this
@@ -260,6 +264,7 @@ class TransactionManager:
             validator=self._validator,
             event_bus=None if suppress_events else self._event_bus,
             unsafe_allow_unverified=self.unverified,
+            require_context=self._require_context if require_context is None else require_context,
         )
 
     @property
@@ -270,6 +275,11 @@ class TransactionManager:
     @property
     def quarantine_reason(self) -> str | None:
         return self._quarantine_reason
+
+    def mark_quarantined(self, reason: str) -> None:
+        """Mark manager quarantined because compensation/rollback failed or state is ambiguous."""
+        self._quarantined = True
+        self._quarantine_reason = reason
 
     def clear_quarantine(self) -> None:
         """Clear quarantine after durable state reconciliation."""
@@ -314,6 +324,9 @@ class TransactionManager:
         self,
         transaction: HCIRTransaction,
         context: Any = None,
+        *,
+        storage_precondition: Callable[[], None] | None = None,
+        external_fence_store: Any = None,
     ) -> HCIRTransaction:
         """Process a transaction through the verification pipeline and commit.
 
@@ -325,7 +338,13 @@ class TransactionManager:
             depth = getattr(self._local, "commit_depth", 0)
             self._local.commit_depth = depth + 1
             try:
-                result = self._commit(transaction, context, self._verification_stages)
+                result = self._commit(
+                    transaction,
+                    context,
+                    self._verification_stages,
+                    storage_precondition=storage_precondition,
+                    external_fence_store=external_fence_store,
+                )
             finally:
                 self._local.commit_depth = depth
         if getattr(self._local, "commit_depth", 0) == 0:
@@ -375,6 +394,8 @@ class TransactionManager:
         stages: list[IVerificationStage],
         *,
         normalize: bool = True,
+        storage_precondition: Callable[[], None] | None = None,
+        external_fence_store: Any = None,
     ) -> HCIRTransaction:
         # Invariant #1: don't re-process committed/rejected transactions
         if transaction.status in (TransactionStatus.COMMITTED, TransactionStatus.REJECTED):
@@ -420,28 +441,110 @@ class TransactionManager:
 
         transaction.status = TransactionStatus.VALIDATED
 
-        # Apply operations atomically inside ONE store batch: the SQLite
-        # commit on ``with`` exit is the single durable commit point.  Any
-        # failure — apply, snapshot, event recording, or the commit itself —
-        # reverts the live mutation and marks the transaction REJECTED.
+        # Apply operations atomically inside ONE store batch (plus optional external
+        # destination write fence acquired in canonical DB-path order to prevent ABBA
+        # deadlocks and held until AFTER the primary store durably commits). Any
+        # failure before primary commit reverts live mutations cleanly and releases locks.
+        def _store_lock_key(store: Any) -> tuple[bool, str]:
+            raw = getattr(store, "_db_path", None) or getattr(store, "db_path", None)
+            if raw is not None:
+                return (True, str(Path(raw).resolve()))
+            return (False, f"mem:{id(store)}")
+
         event_store = getattr(self._workspace, "_event_store", None)
         batch_fn = getattr(event_store, "batch", None)
+        ext_store = (
+            external_fence_store
+            if (external_fence_store is not None and external_fence_store is not event_store)
+            else None
+        )
+        if ext_store is not None and event_store is not None:
+            is_f_src, key_src = _store_lock_key(event_store)
+            is_f_ext, key_ext = _store_lock_key(ext_store)
+            if is_f_src and is_f_ext and key_src == key_ext:
+                raise RuntimeError(
+                    "Distinct SQLite event store instances alias the same database file; "
+                    "cross-tier write fencing is unsupported for aliased connections"
+                )
+        fence_fn = getattr(ext_store, "write_fence", None) if ext_store is not None else None
         batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
+        fence_cm = fence_fn() if callable(fence_fn) else nullcontext()
+        acquire_fence_first = bool(
+            callable(batch_fn)
+            and callable(fence_fn)
+            and _store_lock_key(ext_store) < _store_lock_key(event_store)
+        )
         undo_entries: list[dict[str, Any]] = []
         snap: Any = None
+        entered_batch = False
+        entered_fence = False
+        batch_committed = False
         try:
-            with batch_cm:
-                self._apply_operations(transaction, undo_entries)
-                snap = self._workspace.create_snapshot(publish=False)
-                self._workspace.snapshot_manager.record_kernel_event(
-                    EventType.TRANSACTION_COMMITTED,
+            if acquire_fence_first:
+                fence_cm.__enter__()
+                entered_fence = True
+                batch_cm.__enter__()
+                entered_batch = True
+            else:
+                batch_cm.__enter__()
+                entered_batch = True
+                fence_cm.__enter__()
+                entered_fence = True
+
+            if storage_precondition is not None:
+                storage_precondition()
+            self._apply_operations(transaction, undo_entries)
+            snap = self._workspace.create_snapshot(publish=False)
+            commit_event_data: dict[str, Any] = {
+                "tx_id": transaction.id,
+                "author": transaction.author,
+                "op_count": transaction.operation_count,
+            }
+            if transaction.metadata:
+                commit_event_data["metadata"] = dict(transaction.metadata)
+            if len(transaction.operations) <= 64 or (
+                isinstance(transaction.metadata, dict) and transaction.metadata.get("tier_transfer")
+            ):
+                commit_event_data["node_ids"] = [
+                    op.node_id for op in transaction.operations if op.node_id
+                ]
+                commit_event_data["operations"] = [
                     {
-                        "tx_id": transaction.id,
-                        "author": transaction.author,
-                        "op_count": transaction.operation_count,
-                    },
-                )
+                        "op": str(op.op),
+                        **({"node_id": op.node_id} if op.node_id else {}),
+                        **({"edge_id": op.edge_id} if op.edge_id else {}),
+                    }
+                    for op in transaction.operations
+                ]
+            self._workspace.snapshot_manager.record_kernel_event(
+                EventType.TRANSACTION_COMMITTED,
+                commit_event_data,
+            )
+
+            # Commit primary store FIRST while external fence still protects destination;
+            # only after primary commit is durable on disk do we release the fence.
+            entered_batch = False
+            batch_cm.__exit__(None, None, None)
+            batch_committed = True
+            entered_fence = False
+            fence_cm.__exit__(None, None, None)
         except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            if entered_batch:
+                entered_batch = False
+                try:
+                    batch_cm.__exit__(*exc_info)
+                except BaseException as cleanup_exc:
+                    logger.error("Failed closing primary store batch on abort: %s", cleanup_exc)
+            if entered_fence:
+                entered_fence = False
+                try:
+                    fence_cm.__exit__(*exc_info)
+                except BaseException as cleanup_exc:
+                    logger.error("Failed releasing external write fence on abort: %s", cleanup_exc)
+            if batch_committed:
+                self._undo_logs.pop(transaction.id, None)
+                raise
             revert_ok = True
             if undo_entries:
                 revert_ok = self._revert_in_flight(
@@ -568,6 +671,15 @@ class TransactionManager:
     def _validate_context(self, transaction: HCIRTransaction, context: Any) -> bool:
         """Enforce tenant, branch, and authority-chain consistency when context is supplied."""
         if context is None:
+            if self._require_context:
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion="Explicit transaction context is required by policy",
+                        severity="error",
+                    )
+                )
+                return False
             return True
         from hbllm.hcir.context import HCIRExecutionContext
         from hbllm.hcir.kernel.transaction_envelope import KernelTransactionEnvelope
@@ -610,6 +722,15 @@ class TransactionManager:
                 return False
         elif isinstance(context, HCIRExecutionContext):
             exec_ctx = context
+        else:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="IdentityBridge",
+                    assertion=f"Unsupported transaction context type: {type(context).__name__}",
+                    severity="error",
+                )
+            )
+            return False
 
         if exec_ctx is not None:
             ctx_tenant = exec_ctx.tenant_scope.tenant_id

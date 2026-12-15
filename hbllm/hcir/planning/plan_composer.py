@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
+from hbllm.hcir.nodes import compute_executable_skill_closure, skill_revision
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
 
@@ -30,6 +32,18 @@ _CONTEXT_KEY_ORDER: tuple[str, ...] = (
     "has_non_ego_active",
 )
 _MAX_COMPOSITE_SKILLS = 32
+_EXECUTABLE_COMPOSER_LIFECYCLES: frozenset[NodeLifecycle] = frozenset(
+    {NodeLifecycle.ACTIVE, NodeLifecycle.VALIDATED}
+)
+
+
+def _composer_skill_revision_key(skill: SkillNode) -> tuple[float, int, int, float]:
+    return (
+        float(skill.provenance.timestamp),
+        skill_revision(skill),
+        int(skill.invocation_count),
+        float(skill.alpha_success),
+    )
 
 
 @dataclass(frozen=True)
@@ -452,27 +466,116 @@ class CompositionalPlanEngine:
             return False
         return all((spec := self._specs.get(str(p))) is not None and spec.tier == 2 for p in chain)
 
-    def hydrate_composite_skill(self, skill: SkillNode) -> bool:
+    def remove_skill(self, skill_id: str) -> set[str]:
+        """Remove a skill and transitively invalidate dependent composite/subgoal skills."""
+        removed: set[str] = set()
+        pending: list[str] = [skill_id]
+        while pending:
+            target = pending.pop()
+            if target in removed:
+                continue
+            removed.add(target)
+            self.composite_skills.pop(target, None)
+            if self._active_composite_id == target:
+                self._active_composite_id = None
+                self._active_stage_idx = 0
+                self._active_stage_stalls = 0
+            if self._last_selected_composite_id == target:
+                self._last_selected_composite_id = None
+            for eff in list(self.subgoal_skills):
+                sub_sk = self.subgoal_skills[eff]
+                props = sub_sk.properties if isinstance(sub_sk.properties, Mapping) else {}
+                deps = {
+                    str(d)
+                    for d in (
+                        list(props.get("child_skill_ids") or ())
+                        + list(props.get("composed_from") or ())
+                    )
+                }
+                if sub_sk.id == target or (deps & removed):
+                    self.subgoal_skills.pop(eff, None)
+                    if sub_sk.id not in removed:
+                        pending.append(sub_sk.id)
+            for comp_id, comp_sk in list(self.composite_skills.items()):
+                props = comp_sk.properties if isinstance(comp_sk.properties, Mapping) else {}
+                deps = {
+                    str(d)
+                    for d in (
+                        list(props.get("child_skill_ids") or ())
+                        + list(props.get("composed_from") or ())
+                    )
+                }
+                if deps & removed:
+                    pending.append(comp_id)
+        return removed
+
+    def builtin_micro_skill_ids(self) -> frozenset[str]:
+        """Return the IDs of all built-in Level-1 micro-plan skills."""
+        return frozenset(sk.id for sk in self.micro_skills.values())
+
+    def reconcile_with_executable_skills(
+        self,
+        executable_skills: Mapping[str, SkillNode],
+        *,
+        archived_ids: AbstractSet[str] = frozenset(),
+    ) -> None:
+        """Drop composer composite/subgoal skills whose dependency closure is broken."""
+        pool: dict[str, SkillNode] = {
+            sid: sk
+            for sid, sk in executable_skills.items()
+            if sk.lifecycle in _EXECUTABLE_COMPOSER_LIFECYCLES and sid not in archived_ids
+        }
+        for cid, comp_sk in self.composite_skills.items():
+            if comp_sk.lifecycle in _EXECUTABLE_COMPOSER_LIFECYCLES and cid not in archived_ids:
+                pool.setdefault(cid, comp_sk)
+        for sub_sk in self.subgoal_skills.values():
+            if (
+                sub_sk.lifecycle in _EXECUTABLE_COMPOSER_LIFECYCLES
+                and sub_sk.id not in archived_ids
+            ):
+                pool.setdefault(sub_sk.id, sub_sk)
+
+        closed, _ = compute_executable_skill_closure(
+            pool,
+            builtin_ids=self.builtin_micro_skill_ids(),
+            archived_ids=archived_ids,
+        )
+        for cid in list(self.composite_skills):
+            if cid not in closed:
+                self.composite_skills.pop(cid, None)
+        if self._active_composite_id and self._active_composite_id not in self.composite_skills:
+            self._active_composite_id = None
+            self._active_stage_idx = 0
+            self._active_stage_stalls = 0
+        if (
+            self._last_selected_composite_id
+            and self._last_selected_composite_id not in self.composite_skills
+        ):
+            self._last_selected_composite_id = None
+        for eff in list(self.subgoal_skills):
+            if self.subgoal_skills[eff].id not in closed:
+                self.subgoal_skills.pop(eff, None)
+
+    def hydrate_composite_skill(self, skill: SkillNode, *, force: bool = False) -> bool:
         """Merge a persisted composite planning `SkillNode` from workspace storage."""
+        if skill.lifecycle not in _EXECUTABLE_COMPOSER_LIFECYCLES:
+            return False
         if "plan_composite_skill" not in (skill.tags or ()):
             return False
         chain = (skill.properties or {}).get("plan_chain")
         if not isinstance(chain, list) or not self._is_valid_tier2_chain(chain):
             return False
         existing = self.composite_skills.get(skill.id)
-        if existing is not None and (
-            existing.invocation_count > skill.invocation_count
-            or (
-                existing.invocation_count == skill.invocation_count
-                and existing.alpha_success >= skill.alpha_success
-            )
-        ):
-            return False
+        if not force and existing is not None:
+            if _composer_skill_revision_key(existing) >= _composer_skill_revision_key(skill):
+                return False
         self.composite_skills[skill.id] = skill
         return True
 
-    def hydrate_subgoal_skill(self, skill: SkillNode) -> bool:
+    def hydrate_subgoal_skill(self, skill: SkillNode, *, force: bool = False) -> bool:
         """Merge a persisted mid-episode subgoal milestone `SkillNode` from workspace storage."""
+        if skill.lifecycle not in _EXECUTABLE_COMPOSER_LIFECYCLES:
+            return False
         if "plan_subgoal_skill" not in (skill.tags or ()):
             return False
         props = skill.properties or {}
@@ -483,8 +586,9 @@ class CompositionalPlanEngine:
         if not all((spec := self._specs.get(str(p))) is not None and spec.tier == 2 for p in chain):
             return False
         existing = self.subgoal_skills.get(eff)
-        if existing is not None and existing.alpha_success >= skill.alpha_success:
-            return False
+        if not force and existing is not None:
+            if _composer_skill_revision_key(existing) >= _composer_skill_revision_key(skill):
+                return False
         self.subgoal_skills[eff] = skill
         return True
 

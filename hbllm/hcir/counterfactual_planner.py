@@ -560,7 +560,11 @@ class CounterfactualPlanner:
                     author=author,
                 )
                 step_utility = self._compute_action_utility(
-                    action, prediction, res.success, goal=goal
+                    action,
+                    prediction,
+                    res.success,
+                    goal=goal,
+                    graph=self._workspace.graph,
                 )
 
                 # Check if outcome is terminal
@@ -621,7 +625,12 @@ class CounterfactualPlanner:
                         next_p = self._world_kernel.predict(
                             action=cand, confidence=0.85, author=author
                         )
-                        u = self._compute_action_utility(cand, next_p, True)
+                        u = self._compute_action_utility(
+                            cand,
+                            next_p,
+                            True,
+                            graph=self._workspace.graph,
+                        )
                         if u > best_next:
                             best_next = u
                     if best_next <= 0.005:
@@ -764,11 +773,55 @@ class CounterfactualPlanner:
         return causal_actions + regular_actions
 
     @staticmethod
+    def _infer_geometric_spatial_outcome(
+        graph: Any | None,
+        action: ActionNode,
+    ) -> dict[str, Any] | None:
+        if graph is None or not getattr(action, "properties", None):
+            return None
+        props = action.properties
+        if "delta_r" not in props or "delta_c" not in props:
+            return None
+        try:
+            dr = float(props["delta_r"])
+            dc = float(props["delta_c"])
+        except (TypeError, ValueError):
+            return None
+        avatar_pos: list[Any] | tuple[Any, ...] | None = None
+        goal_pos: list[Any] | tuple[Any, ...] | None = None
+        for node in graph.all_nodes():
+            nprops = getattr(node, "properties", None)
+            if not isinstance(nprops, dict):
+                continue
+            pos = nprops.get("position")
+            if not isinstance(pos, (list, tuple)) or len(pos) < 2:
+                continue
+            if nprops.get("is_avatar"):
+                avatar_pos = pos
+            if nprops.get("is_goal"):
+                goal_pos = pos
+        if avatar_pos is None or goal_pos is None:
+            return None
+        d0 = abs(float(avatar_pos[0]) - float(goal_pos[0])) + abs(
+            float(avatar_pos[1]) - float(goal_pos[1])
+        )
+        d1 = abs(float(avatar_pos[0]) + dr - float(goal_pos[0])) + abs(
+            float(avatar_pos[1]) + dc - float(goal_pos[1])
+        )
+        return {
+            "deadlock": False,
+            "collision": False,
+            "goal_reached": d1 == 0.0,
+            "progress": d0 - d1,
+        }
+
+    @staticmethod
     def _compute_action_utility(
         action: ActionNode,
         prediction: Any,
         success: bool,
         goal: GoalNode | None = None,
+        graph: Any | None = None,
     ) -> float:
         """Compute utility score from action cost, prediction confidence, spatial outcomes, modality, and causal progress."""
         base_utility = (
@@ -821,9 +874,11 @@ class CounterfactualPlanner:
             ):
                 spatial_outcome = predicted_state["predicted_state"].get("spatial_outcome")
 
-        # Prefer explicit action-specified spatial outcome if present
+        # Prefer explicit action-specified spatial outcome, then geometric delta progress
         if act_spatial is not None:
             spatial_outcome = act_spatial
+        elif spatial_outcome is None:
+            spatial_outcome = CounterfactualPlanner._infer_geometric_spatial_outcome(graph, action)
 
         if spatial_outcome and isinstance(spatial_outcome, dict):
             deadlock = spatial_outcome.get("deadlock", False)
@@ -838,7 +893,7 @@ class CounterfactualPlanner:
             elif goal_reached:
                 return base_utility + 10.0
             else:
-                progress_boost = max(-0.5, min(2.0, progress * 0.5))
+                progress_boost = max(-0.5, min(2.0, float(progress) * 0.8))
                 return base_utility + progress_boost
 
         return base_utility

@@ -938,13 +938,25 @@ def _lift_benchmark_observation(obs: Any, lifter_state: dict[str, Any]) -> Any:
         f: pos for f, _, pos, _, _ in comps if feat_counts[f] == 1
     }
     prev_pos: dict[int, tuple[int, int]] = lifter_state.setdefault("prev_pos", {})
+    motion_axes: dict[int, set[str]] = lifter_state.setdefault("motion_axes", {})
+    for f, pos in singletons.items():
+        if f in prev_pos and prev_pos[f] != pos:
+            axes = motion_axes.setdefault(f, set())
+            if pos[0] != prev_pos[f][0]:
+                axes.add("r")
+            if pos[1] != prev_pos[f][1]:
+                axes.add("c")
     locked_mover = lifter_state.get("mover")
     mover = locked_mover
     if mover is None or (mover not in singletons and getattr(obs, "terminal", None) is None):
         moved_singletons = [
             f for f, pos in singletons.items() if f in prev_pos and prev_pos[f] != pos
         ]
-        if len(moved_singletons) == 1:
+        two_axis_movers = [f for f in singletons if len(motion_axes.get(f, ())) >= 2]
+        if len(two_axis_movers) == 1:
+            mover = two_axis_movers[0]
+            lifter_state["mover"] = mover
+        elif len(moved_singletons) == 1 and len(motion_axes) <= 1:
             mover = moved_singletons[0]
             lifter_state["mover"] = mover
     lifter_state["prev_pos"] = dict(singletons)

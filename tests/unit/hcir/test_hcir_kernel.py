@@ -280,8 +280,9 @@ class TestKernelInstructionScheduler:
         sched.register_process(proc)
         sched.enqueue("p1", "t1", salience=0.9)
         sched.enqueue("p1", "t2", salience=0.5)
-        sched.dispatch()
-        sched.complete("p1", "t1")
+        e1 = sched.dispatch()
+        assert e1 is not None
+        assert sched.complete("p1", "t1", generation=e1.generation) is True
         entry = sched.dispatch()
         assert entry is not None
         assert entry.thread_id == "t2"
@@ -293,9 +294,10 @@ class TestKernelInstructionScheduler:
         proc.add_thread(thread)
         sched.register_process(proc)
         sched.enqueue("p1", "t1", salience=0.9)
-        sched.dispatch()
+        e1 = sched.dispatch()
+        assert e1 is not None
         assert thread.state == ProcessState.RUNNING
-        sched.complete("p1", "t1")
+        assert sched.complete("p1", "t1", generation=e1.generation) is True
         assert thread.state == ProcessState.COMPLETED
 
     def test_process_completes_when_all_threads_done(self):
@@ -304,8 +306,9 @@ class TestKernelInstructionScheduler:
         proc.add_thread(CognitiveThread(thread_id="t1"))
         sched.register_process(proc)
         sched.enqueue("p1", "t1", salience=0.9)
-        sched.dispatch()
-        sched.complete("p1", "t1")
+        e1 = sched.dispatch()
+        assert e1 is not None
+        assert sched.complete("p1", "t1", generation=e1.generation) is True
         assert proc.state == ProcessState.COMPLETED
 
 

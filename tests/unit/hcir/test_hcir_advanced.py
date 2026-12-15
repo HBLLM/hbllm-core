@@ -274,6 +274,7 @@ class TestStdlib:
             "BRANCH",
             "ASSERT",
             "RETURN",
+            "RETURN",
         ]
 
     def test_planning_decompose(self):
@@ -298,6 +299,7 @@ class TestStdlib:
             "BRANCH",
             "ASSERT",
             "RETURN",
+            "RETURN",
         ]
 
     def test_learning_consolidate(self):
@@ -306,6 +308,7 @@ class TestStdlib:
             "QUERY",
             "BRANCH",
             "ASSERT",
+            "RETURN",
             "RETURN",
         ]
 

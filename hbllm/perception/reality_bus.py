@@ -12,9 +12,12 @@ Key concepts:
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
+import math
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -46,23 +49,24 @@ class PerceptionEvent:
 
     # Identity
     event_id: str = field(default_factory=lambda: f"evt_{uuid.uuid4().hex[:12]}")
-    entity_id: str = "unknown"  # What entity does this describe? (e.g. 'user_1', 'display_0')
+    entity_id: str = "unknown"
+    tenant_id: str = "default"
 
     # Classification
-    event_type: str = ""  # e.g., "activity", "schedule", "motion"
-    sub_type: str = ""  # e.g., "window_focus", "meeting_start"
+    event_type: str = ""
+    sub_type: str = ""
     modality: PerceptionModality = PerceptionModality.APP
     origin: EventOrigin = EventOrigin.EXTERNAL
 
     # Confidence & Truth
-    confidence: float = 1.0  # 0.0 to 1.0 (how sure are we this happened?)
-    source_trust: float = 1.0  # 0.0 to 1.0 (how reliable is the sensor?)
-    priority_hint: int = 0  # 0 (low) to 100 (critical)
+    confidence: float = 1.0  # 0.0 to 1.0
+    source_trust: float = 1.0  # 0.0 to 1.0
+    priority_hint: int = 0
 
     # Ordering
     event_timestamp: float = field(default_factory=time.time)
     ingest_timestamp: float = 0.0
-    logical_clock: int = 0  # Assigned by RealityEventBus
+    logical_clock: int = 0
 
     # Payload
     payload: dict[str, Any] = field(default_factory=dict)
@@ -70,10 +74,47 @@ class PerceptionEvent:
     # Multimodal Embedding
     embedding: list[float] | None = None
 
+    def snapshot(self) -> PerceptionEvent:
+        """Return an isolated deep copy safe against subscriber mutation."""
+        return copy.deepcopy(self)
+
+    def validate(self) -> None:
+        if not isinstance(self.event_id, str) or not self.event_id.strip():
+            raise ValueError("PerceptionEvent.event_id must be a non-empty string")
+        for fname, val in (
+            ("confidence", self.confidence),
+            ("source_trust", self.source_trust),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+            ):
+                raise ValueError(f"PerceptionEvent.{fname} must be finite, got {val!r}")
+            if not (0.0 <= float(val) <= 1.0):
+                raise ValueError(f"PerceptionEvent.{fname} must be in [0.0, 1.0], got {val!r}")
+        if (
+            isinstance(self.event_timestamp, bool)
+            or not isinstance(self.event_timestamp, (int, float))
+            or not math.isfinite(float(self.event_timestamp))
+        ):
+            raise ValueError(
+                f"PerceptionEvent.event_timestamp must be finite, got {self.event_timestamp!r}"
+            )
+        if self.embedding is not None:
+            for item in self.embedding:
+                if (
+                    isinstance(item, bool)
+                    or not isinstance(item, (int, float))
+                    or not math.isfinite(float(item))
+                ):
+                    raise ValueError("PerceptionEvent.embedding contains non-finite value")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "event_id": self.event_id,
             "entity_id": self.entity_id,
+            "tenant_id": self.tenant_id,
             "event_type": self.event_type,
             "sub_type": self.sub_type,
             "modality": self.modality.value,
@@ -84,15 +125,17 @@ class PerceptionEvent:
             "event_timestamp": self.event_timestamp,
             "ingest_timestamp": self.ingest_timestamp,
             "logical_clock": self.logical_clock,
-            "payload": self.payload,
-            "embedding": self.embedding,
+            "payload": copy.deepcopy(self.payload),
+            "embedding": list(self.embedding) if self.embedding is not None else None,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PerceptionEvent:
+        raw_emb = d.get("embedding")
         return cls(
             event_id=d["event_id"],
             entity_id=d.get("entity_id", "unknown"),
+            tenant_id=d.get("tenant_id", "default"),
             event_type=d.get("event_type", ""),
             sub_type=d.get("sub_type", ""),
             modality=PerceptionModality(d.get("modality", "app")),
@@ -104,23 +147,35 @@ class PerceptionEvent:
             ingest_timestamp=d.get("ingest_timestamp", 0.0),
             logical_clock=d.get("logical_clock", 0),
             payload=d.get("payload", {}),
-            embedding=d.get("embedding"),
+            embedding=list(raw_emb) if raw_emb is not None else None,
         )
 
 
 class RealityEventBus:
-    """Ingestion pipeline for physical and digital reality events.
+    """Supervised, ordered ingestion pipeline for reality events with loop & isolation guards."""
 
-    This acts as the sensory cortex. It accepts raw events from adapters,
-    assigns logical clocks and ingest timestamps, and routes them to
-    subscribers (typically the EventNormalizer).
-    """
-
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_pending_tasks: int = 256,
+        autonomy_window_s: float = 2.0,
+        max_autonomy_events_per_key: int = 4,
+    ) -> None:
         self._subscribers: list[Callable[[PerceptionEvent], Any]] = []
         self._pre_subscribers: list[Callable[[PerceptionEvent], Any]] = []
         self._logical_clock: int = 0
         self._lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._max_pending_tasks = max(1, int(max_pending_tasks))
+        self._autonomy_window_s = float(autonomy_window_s)
+        self._max_autonomy_events_per_key = max(1, int(max_autonomy_events_per_key))
+        self._autonomy_history: dict[tuple[str, str, str, str], deque[float]] = {}
+        self.suppressed_autonomy_events: int = 0
+        self.dropped_backpressure_tasks: int = 0
+
+    def set_initial_clock(self, clock: int) -> None:
+        """Advance initial logical clock after log recovery (never rewinds backward)."""
+        self._logical_clock = max(self._logical_clock, int(clock))
 
     def subscribe(self, callback: Callable[[PerceptionEvent], Any]) -> None:
         """Subscribe to the raw reality stream."""
@@ -142,28 +197,87 @@ class RealityEventBus:
         if callback in self._pre_subscribers:
             self._pre_subscribers.remove(callback)
 
-    async def ingest(self, event: PerceptionEvent) -> None:
-        """Ingest a new raw event from a sensor/adapter."""
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._background_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("Error in RealityEventBus async subscriber: %s", exc)
+
+    def _is_autonomy_feedback_burst(self, event: PerceptionEvent, now: float) -> bool:
+        if event.origin != EventOrigin.AUTONOMY:
+            return False
+        key = (event.tenant_id, event.entity_id, event.event_type, event.sub_type)
+        q = self._autonomy_history.setdefault(key, deque())
+        while q and (now - q[0]) > self._autonomy_window_s:
+            q.popleft()
+        if len(q) >= self._max_autonomy_events_per_key:
+            self.suppressed_autonomy_events += 1
+            return True
+        q.append(now)
+        return False
+
+    async def ingest(self, event: PerceptionEvent) -> bool:
+        """Validate, clock-stamp, snapshot, and dispatch an incoming perception event.
+
+        Returns False if suppressed as an AUTONOMY feedback burst.
+        Raises on validation errors or required pre-subscriber rejection.
+        """
+        event.validate()
         async with self._lock:
+            now = time.time()
+            if self._is_autonomy_feedback_burst(event, now):
+                logger.warning(
+                    "Suppressed AUTONOMY feedback loop burst: %s/%s:%s",
+                    event.tenant_id,
+                    event.event_type,
+                    event.sub_type,
+                )
+                return False
+
             self._logical_clock += 1
             event.logical_clock = self._logical_clock
-            event.ingest_timestamp = time.time()
+            event.ingest_timestamp = now
 
-        # Call pre-subscribers synchronously
-        for pre_sub in self._pre_subscribers:
-            try:
-                pre_sub(event)
-            except Exception as e:
-                logger.error("Error in RealityEventBus pre-subscriber: %s", e)
+            pre_subs = list(self._pre_subscribers)
+            subs = list(self._subscribers)
 
-        # Fire and forget to subscribers (to avoid blocking ingestion)
-        for sub in self._subscribers:
-            try:
-                res = sub(event)
+            for pre_sub in pre_subs:
+                res = pre_sub(event.snapshot())
                 if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
-            except Exception as e:
-                logger.error("Error in RealityEventBus subscriber: %s", e)
+                    await res
+
+            for sub in subs:
+                try:
+                    res = sub(event.snapshot())
+                    if asyncio.iscoroutine(res):
+                        if len(self._background_tasks) >= self._max_pending_tasks:
+                            res.close()
+                            self.dropped_backpressure_tasks += 1
+                            logger.warning(
+                                "RealityEventBus pending task limit (%d) reached; dropped async dispatch",
+                                self._max_pending_tasks,
+                            )
+                            continue
+                        task = asyncio.create_task(res)
+                        self._background_tasks.add(task)
+                        task.add_done_callback(self._on_task_done)
+                except Exception as exc:
+                    logger.error("Error in RealityEventBus subscriber: %s", exc)
+        return True
+
+    async def drain(self, timeout: float | None = 5.0) -> None:
+        """Await pending supervised async subscriber tasks cleanly."""
+        pending = list(self._background_tasks)
+        if not pending:
+            return
+        if timeout is None:
+            await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=timeout,
+            )
 
     def get_current_clock(self) -> int:
         return self._logical_clock

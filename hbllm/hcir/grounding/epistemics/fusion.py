@@ -3,7 +3,27 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+from hbllm.hcir.grounding.contracts.evidence import (
+    EvidenceRecord,
+    resolve_and_validate_likelihood_ratio,
+)
+
+
+def _validated_likelihood_ratio(record: EvidenceRecord) -> float:
+    """Validate finite, strictly positive, polarity-consistent likelihood ratio."""
+    strength = record.evidence_strength
+    if (
+        isinstance(strength, bool)
+        or not isinstance(strength, (int, float))
+        or not math.isfinite(float(strength))
+        or not (0.0 <= float(strength) <= 1.0)
+    ):
+        raise ValueError(f"Invalid evidence_strength on {record.evidence_id!r}: {strength!r}")
+
+    lr_val = resolve_and_validate_likelihood_ratio(
+        record.calibrated_likelihood, record.relation, record.likelihood_ratio
+    )
+    return max(0.001, min(1000.0, lr_val))
 
 
 @dataclass(frozen=True)
@@ -51,11 +71,14 @@ class DependencyGroupEvidenceFusion:
         prior_clamped = max(0.001, min(0.999, prior))
         log_odds = math.log(prior_clamped / (1.0 - prior_clamped))
 
-        # 1. Cluster by dependency group
+        # 1. Cluster by dependency group after upfront validation
         groups: dict[str, list[EvidenceRecord]] = {}
-        for record in evidence_records:
+        validated_lrs: dict[int, float] = {}
+        for idx, record in enumerate(evidence_records):
+            validated_lrs[idx] = _validated_likelihood_ratio(record)
             groups.setdefault(record.dependency_group, []).append(record)
 
+        lr_by_id = {id(record): validated_lrs[idx] for idx, record in enumerate(evidence_records)}
         group_summaries: dict[str, dict[str, float]] = {}
         one_minus_strength_product = 1.0
 
@@ -64,24 +87,7 @@ class DependencyGroupEvidenceFusion:
             total_weight = sum(r.evidence_strength for r in records)
             if total_weight > 0.0:
                 weighted_log_lr = (
-                    sum(
-                        math.log(
-                            max(
-                                0.001,
-                                min(
-                                    1000.0,
-                                    r.likelihood_ratio
-                                    if r.likelihood_ratio is not None
-                                    else (
-                                        max(0.001, min(0.999, r.calibrated_likelihood))
-                                        / (1.0 - max(0.001, min(0.999, r.calibrated_likelihood)))
-                                    ),
-                                ),
-                            )
-                        )
-                        * r.evidence_strength
-                        for r in records
-                    )
+                    sum(math.log(lr_by_id[id(r)]) * r.evidence_strength for r in records)
                     / total_weight
                 )
                 group_lr = math.exp(weighted_log_lr)

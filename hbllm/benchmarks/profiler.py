@@ -254,17 +254,32 @@ async def profile_startup() -> BenchmarkReport:
 # ── Pipeline Latency ─────────────────────────────────────────────────────────
 
 
-async def profile_pipeline() -> BenchmarkReport:
-    """End-to-end message flow latency: publish → subscribe → callback."""
+async def profile_pipeline(
+    message_count: int = 1000,
+    timeout_seconds: float = 5.0,
+    bus: Any | None = None,
+) -> BenchmarkReport:
+    """End-to-end message flow latency: publish → subscribe → callback with delivery gates."""
     import statistics
 
     from hbllm.network.bus import InProcessBus
     from hbllm.network.messages import Message, MessageType
 
+    if isinstance(message_count, bool) or not isinstance(message_count, int) or message_count < 1:
+        raise ValueError(f"message_count must be int >= 1, got {message_count!r}")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or timeout_seconds <= 0.0
+    ):
+        raise ValueError(f"timeout_seconds must be float > 0, got {timeout_seconds!r}")
+
     report = BenchmarkReport(suite="profile_pipeline")
 
-    bus = InProcessBus()
-    await bus.start()
+    owns_bus = bus is None
+    active_bus = bus if bus is not None else InProcessBus()
+    if owns_bus:
+        await active_bus.start()
 
     latencies: list[float] = []
     received = asyncio.Event()
@@ -272,43 +287,81 @@ async def profile_pipeline() -> BenchmarkReport:
     async def measure(msg: Message) -> None:
         sent_at = msg.payload.get("sent_at", 0)
         latencies.append(time.perf_counter() - sent_at)
-        if len(latencies) >= 1000:
+        if len(latencies) >= message_count:
             received.set()
 
-    await bus.subscribe("pipeline.perf", measure)
-
-    for _ in range(1000):
-        msg = Message(
-            type=MessageType.EVENT,
-            source_node_id="profiler",
-            topic="pipeline.perf",
-            payload={"sent_at": time.perf_counter()},
-        )
-        await bus.publish("pipeline.perf", msg)
+    sub = await active_bus.subscribe("pipeline.perf", measure)
 
     try:
-        await asyncio.wait_for(received.wait(), timeout=5.0)
-    except (TimeoutError, asyncio.TimeoutError):
-        pass
+        for _ in range(message_count):
+            msg = Message(
+                type=MessageType.EVENT,
+                source_node_id="profiler",
+                topic="pipeline.perf",
+                payload={"sent_at": time.perf_counter()},
+            )
+            await active_bus.publish("pipeline.perf", msg)
 
-    if latencies:
-        latencies_ms = [l * 1000 for l in latencies]
-        latencies_ms.sort()
+        timed_out = False
+        try:
+            await asyncio.wait_for(received.wait(), timeout=float(timeout_seconds))
+        except (TimeoutError, asyncio.TimeoutError):
+            timed_out = True
+    finally:
+        await active_bus.unsubscribe(sub)
+        if owns_bus:
+            await active_bus.stop()
 
+    received_count = len(latencies)
+    dropped_count = max(0, message_count - received_count)
+    complete = (received_count == message_count) and (not timed_out)
+    completeness_pct = round((received_count / message_count) * 100.0, 2)
+
+    report.add(
+        BenchmarkResult(
+            name="Pipeline Delivery Completeness",
+            metric="pipeline_completeness",
+            value=completeness_pct,
+            unit="%",
+            metadata={
+                "sent": message_count,
+                "received": received_count,
+                "dropped": dropped_count,
+                "timed_out": timed_out,
+                "complete": complete,
+                "eligible_for_gate": complete,
+            },
+        )
+    )
+
+    if complete and latencies:
+        latencies_ms = sorted(lat * 1000.0 for lat in latencies)
+        p99_idx = min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.99))
+
+        gate_meta = {
+            "sent": message_count,
+            "received": received_count,
+            "dropped": 0,
+            "timed_out": False,
+            "complete": True,
+            "eligible_for_gate": True,
+        }
         report.add(
             BenchmarkResult(
                 name="Pipeline p50",
                 metric="pipeline_p50",
                 value=round(latencies_ms[len(latencies_ms) // 2], 4),
                 unit="ms",
+                metadata=dict(gate_meta),
             )
         )
         report.add(
             BenchmarkResult(
                 name="Pipeline p99",
                 metric="pipeline_p99",
-                value=round(latencies_ms[int(len(latencies_ms) * 0.99)], 4),
+                value=round(latencies_ms[p99_idx], 4),
                 unit="ms",
+                metadata=dict(gate_meta),
             )
         )
         report.add(
@@ -317,18 +370,19 @@ async def profile_pipeline() -> BenchmarkReport:
                 metric="pipeline_mean",
                 value=round(statistics.mean(latencies_ms), 4),
                 unit="ms",
+                metadata=dict(gate_meta),
             )
         )
         report.add(
             BenchmarkResult(
                 name="Pipeline stdev",
                 metric="pipeline_stdev",
-                value=round(statistics.stdev(latencies_ms), 4) if len(latencies_ms) > 1 else 0,
+                value=round(statistics.stdev(latencies_ms), 4) if len(latencies_ms) > 1 else 0.0,
                 unit="ms",
+                metadata=dict(gate_meta),
             )
         )
 
-    await bus.stop()
     return report
 
 

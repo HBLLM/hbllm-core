@@ -408,13 +408,9 @@ class NativeGraphAdapter:
         return order
 
     def transitive_reduction(self) -> NativeGraphAdapter:
-        """Compute the transitive reduction of the directed graph (DAG).
+        """Compute the minimal reachability-preserving reduction of the directed graph."""
+        from hbllm.hcir.algorithms.spans_and_trees import compute_transitive_reduction_pairs
 
-        Returns a new NativeGraphAdapter with identical nodes and the minimal edge set
-        preserving the reachability relation (Aho, Garey, & Ullman 1972).
-        For every directed edge u -> v, if an alternative path of length >= 2 exists,
-        the edge u -> v is redundant and pruned.
-        """
         reduced = self.snapshot()
         all_node_ids = {
             nid
@@ -422,44 +418,24 @@ class NativeGraphAdapter:
             if nid not in self._removed_nodes
         }
 
-        # Build adjacency mapping: u -> list of (edge_id, target_v)
-        adj: dict[str, list[tuple[str, str]]] = {nid: [] for nid in all_node_ids}
-        for nid in all_node_ids:
+        edge_pairs: list[tuple[str, str]] = []
+        edge_map: dict[tuple[str, str], str] = {}
+        all_edge_ids: set[str] = set()
+        for nid in sorted(all_node_ids):
             for edge in self.edges_from(nid):
                 eid = edge.get("id", "")
+                if eid:
+                    all_edge_ids.add(eid)
                 for tgt in edge.get("targets", []):
                     if tgt in all_node_ids:
-                        adj[nid].append((eid, tgt))
+                        pair = (nid, tgt)
+                        edge_pairs.append(pair)
+                        if pair not in edge_map and eid:
+                            edge_map[pair] = eid
 
-        # Check reachability avoiding the direct edge
-        redundant_edge_ids: set[str] = set()
-
-        for u in all_node_ids:
-            for direct_eid, v in adj[u]:
-                visited: set[str] = {u}
-                queue: deque[str] = deque()
-                found_alternate_path = False
-
-                for other_eid, w in adj[u]:
-                    if (other_eid, w) != (direct_eid, v) and w not in visited:
-                        visited.add(w)
-                        queue.append(w)
-
-                while queue:
-                    curr = queue.popleft()
-                    if curr == v:
-                        found_alternate_path = True
-                        break
-                    for _, next_node in adj.get(curr, []):
-                        if next_node not in visited:
-                            visited.add(next_node)
-                            queue.append(next_node)
-
-                if found_alternate_path:
-                    redundant_edge_ids.add(direct_eid)
-
-        # Remove redundant edges from the reduced adapter
-        for reid in redundant_edge_ids:
+        surviving = compute_transitive_reduction_pairs(all_node_ids, edge_pairs)
+        keep_eids = {edge_map[pair] for pair in surviving if pair in edge_map}
+        for reid in all_edge_ids - keep_eids:
             reduced.remove_edge(reid)
 
         return reduced
@@ -1162,14 +1138,16 @@ class NativeGraphAdapter:
         self,
         weight_attribute: str = "weight",
     ) -> tuple[float, list[tuple[str, str]]]:
-        """Compute minimum-weight edge-covering tour traversing every edge at least once (CPP).
+        """Compute minimum-weight edge-covering tour traversing every edge at least once (CPP)."""
+        from hbllm.hcir.algorithms.paths import (
+            _extract_edge_weight,
+            _solve_directed_chinese_postman,
+        )
 
-        Returns:
-            Tuple of (total_tour_weight, tour_edge_sequence).
-        """
         all_nodes = self.all_node_ids()
         if not all_nodes:
             return 0.0, []
+        node_set = set(all_nodes)
 
         collected_edges: list[dict[str, Any]] = []
         if self._native is not None:
@@ -1180,105 +1158,14 @@ class NativeGraphAdapter:
 
         directed_edges: list[tuple[str, str, float]] = []
         for edge in collected_edges:
-            w = max(0.1, float(edge.get(weight_attribute, 1.0)))
+            w = _extract_edge_weight(edge, weight_attribute)
             for s in edge.get("sources", []):
-                if s in all_nodes:
+                if s in node_set:
                     for t in edge.get("targets", []):
-                        if t in all_nodes:
+                        if t in node_set:
                             directed_edges.append((s, t, w))
 
-        if not directed_edges:
-            return 0.0, []
-
-        # First check if already Eulerian
-        is_eul, eul_path = self.find_eulerian_path_or_circuit()
-        if is_eul and eul_path and eul_path[0][0] == eul_path[-1][1]:
-            edge_weight_map: dict[tuple[str, str], float] = defaultdict(lambda: 1.0)
-            for u, v, w in directed_edges:
-                edge_weight_map[(u, v)] = w
-            total_w = sum(edge_weight_map.get((u, v), 1.0) for u, v in eul_path)
-            return float(total_w), eul_path
-
-        # Degree balancing via shortest path augmentations
-        in_deg: dict[str, int] = defaultdict(int)
-        out_deg: dict[str, int] = defaultdict(int)
-        adj_dist: dict[tuple[str, str], float] = {}
-
-        for u, v, w in directed_edges:
-            out_deg[u] += 1
-            in_deg[v] += 1
-            if (u, v) not in adj_dist or w < adj_dist[(u, v)]:
-                adj_dist[(u, v)] = w
-
-        active_nodes = sorted(
-            list({u for u, v, _ in directed_edges} | {v for u, v, _ in directed_edges})
-        )
-
-        # Compute all-pairs shortest paths using Floyd-Warshall
-        dist: dict[tuple[str, str], float] = {}
-        nxt_hop: dict[tuple[str, str], str] = {}
-        for u in active_nodes:
-            for v in active_nodes:
-                if u == v:
-                    dist[(u, v)] = 0.0
-                elif (u, v) in adj_dist:
-                    dist[(u, v)] = adj_dist[(u, v)]
-                    nxt_hop[(u, v)] = v
-                else:
-                    dist[(u, v)] = float("inf")
-
-        for k in active_nodes:
-            for i in active_nodes:
-                for j in active_nodes:
-                    if dist[(i, k)] + dist[(k, j)] < dist[(i, j)]:
-                        dist[(i, j)] = dist[(i, k)] + dist[(k, j)]
-                        nxt_hop[(i, j)] = nxt_hop.get((i, k), k)
-
-        deficit = {v: in_deg[v] - out_deg[v] for v in active_nodes}
-        demand = [v for v in active_nodes if deficit[v] > 0]
-        supply = [v for v in active_nodes if deficit[v] < 0]
-
-        augmented_edges: list[tuple[str, str]] = [(u, v) for u, v, _ in directed_edges]
-        added_cost = 0.0
-
-        for d in demand:
-            needed = deficit[d]
-            while needed > 0 and supply:
-                s = min(supply, key=lambda sup: dist.get((d, sup), float("inf")))
-                d_s_dist = dist.get((d, s), float("inf"))
-                if d_s_dist == float("inf"):
-                    break
-                curr = d
-                while curr != s and (curr, s) in nxt_hop:
-                    nxt = nxt_hop[(curr, s)]
-                    augmented_edges.append((curr, nxt))
-                    added_cost += adj_dist.get((curr, nxt), 1.0)
-                    curr = nxt
-                needed -= 1
-                deficit[s] += 1
-                if deficit[s] >= 0:
-                    supply.remove(s)
-
-        adj_aug: dict[str, list[str]] = defaultdict(list)
-        for u, v in sorted(augmented_edges, reverse=True):
-            adj_aug[u].append(v)
-
-        start_node = active_nodes[0]
-        curr_path = [start_node]
-        circuit: list[str] = []
-
-        while curr_path:
-            curr = curr_path[-1]
-            if adj_aug[curr]:
-                nxt = adj_aug[curr].pop()
-                curr_path.append(nxt)
-            else:
-                circuit.append(curr_path.pop())
-
-        circuit.reverse()
-        tour = [(circuit[i], circuit[i + 1]) for i in range(len(circuit) - 1)]
-        total_weight = sum(adj_dist.get((u, v), 1.0) for u, v, _ in directed_edges) + added_cost
-        return float(total_weight), tour
+        return _solve_directed_chinese_postman(directed_edges)
 
     def minimum_dominating_set(
         self,

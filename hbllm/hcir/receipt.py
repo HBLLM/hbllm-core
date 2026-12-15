@@ -29,8 +29,10 @@ import json
 import math
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from hbllm.hcir.abi import ExecutionMetrics
@@ -49,10 +51,14 @@ def _canonicalize_receipt_value(val: Any) -> Any:
     if isinstance(val, (list, tuple)):
         return [_canonicalize_receipt_value(v) for v in val]
     if isinstance(val, dict):
-        return {
-            str(k): _canonicalize_receipt_value(v)
-            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
-        }
+        out: dict[str, Any] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"Non-string dict key {k!r} is forbidden in canonical receipt payload"
+                )
+            out[k] = _canonicalize_receipt_value(v)
+        return out
     if hasattr(val, "model_dump"):
         return _canonicalize_receipt_value(val.model_dump())
     raise TypeError(f"Unsupported type {type(val).__name__} in canonical receipt payload")
@@ -76,25 +82,33 @@ class ExecutionReceipt:
     thread_id: str = ""
     author: str = ""
     instruction_stream_hash: str = ""
+    instruction_stream_full_hash: str = ""
+    semantic_stream_hash: str = ""
     input_snapshot_version: int = 0
     final_snapshot_version: int = 0
+    input_state_hash: str = ""
+    final_state_hash: str = ""
     transactions_committed: list[str] = field(default_factory=list)
     transactions_rejected: list[dict[str, str]] = field(default_factory=list)
+    compensated_transactions: list[str] = field(default_factory=list)
+    compensation_records: list[dict[str, str]] = field(default_factory=list)
+    failed_compensations: list[dict[str, str]] = field(default_factory=list)
     capabilities_used: list[str] = field(default_factory=list)
     capabilities_attempted: list[str] = field(default_factory=list)
     capabilities_failed: list[str] = field(default_factory=list)
+    capability_calls: list[dict[str, Any]] = field(default_factory=list)
     metrics: ExecutionMetrics = field(default_factory=ExecutionMetrics)
     verification_results: list[VerificationStageSummary] = field(default_factory=list)
     outputs: dict[str, Any] = field(default_factory=dict)
     success: bool = True
     error: str | None = None
     timestamp: float = field(default_factory=time.time)
-    receipt_version: str = "2"
+    receipt_version: str = "3"
     _sealed_hash: str | None = field(default=None, init=False, repr=False, compare=False)
 
-    def _canonical_payload_dict(self) -> dict[str, Any]:
+    def _canonical_v2_payload_dict(self) -> dict[str, Any]:
         return {
-            "receipt_version": self.receipt_version,
+            "receipt_version": "2",
             "execution_id": self.execution_id,
             "process_id": self.process_id,
             "thread_id": self.thread_id,
@@ -127,8 +141,34 @@ class ExecutionReceipt:
             "timestamp": _canonicalize_receipt_value(self.timestamp),
         }
 
+    def _canonical_v3_payload_dict(self) -> dict[str, Any]:
+        base = self._canonical_v2_payload_dict()
+        base.update(
+            {
+                "receipt_version": "3",
+                "stream_full_hash": self.instruction_stream_full_hash,
+                "semantic_stream_hash": self.semantic_stream_hash,
+                "input_state_hash": self.input_state_hash,
+                "final_state_hash": self.final_state_hash,
+                "compensated_txs": list(self.compensated_transactions),
+                "compensation_records": _canonicalize_receipt_value(self.compensation_records),
+                "failed_compensations": _canonicalize_receipt_value(self.failed_compensations),
+                "capability_calls": _canonicalize_receipt_value(self.capability_calls),
+            }
+        )
+        return base
+
+    def _canonical_payload_dict(self) -> dict[str, Any]:
+        if self.receipt_version == "2":
+            return self._canonical_v2_payload_dict()
+        if self.receipt_version == "3":
+            return self._canonical_v3_payload_dict()
+        raise ValueError(f"Unsupported receipt_version {self.receipt_version!r}")
+
     def compute_certificate_hash(self) -> str:
-        """Compute full 256-bit (64-hex) canonical SHA-256 digest of the receipt."""
+        """Compute canonical digest of the receipt under its declared ``receipt_version``."""
+        if self.receipt_version == "1":
+            return self.compute_legacy_v1_hash()
         payload = json.dumps(
             self._canonical_payload_dict(),
             sort_keys=True,
@@ -167,9 +207,11 @@ class ExecutionReceipt:
         target = expected_hash if expected_hash is not None else self._sealed_hash
         if not target:
             return False
-        if self.receipt_version == "1" and len(target) == 16:
-            return self.compute_legacy_v1_hash() == target
-        return self.compute_certificate_hash() == target
+        if self.receipt_version == "1":
+            return len(target) == 16 and self.compute_legacy_v1_hash() == target
+        if self.receipt_version in ("2", "3"):
+            return len(target) == 64 and self.compute_certificate_hash() == target
+        return False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to an independent deep-copied dictionary."""
@@ -180,13 +222,21 @@ class ExecutionReceipt:
             "thread_id": self.thread_id,
             "author": self.author,
             "instruction_stream_hash": self.instruction_stream_hash,
+            "instruction_stream_full_hash": self.instruction_stream_full_hash,
+            "semantic_stream_hash": self.semantic_stream_hash,
             "input_snapshot_version": self.input_snapshot_version,
             "final_snapshot_version": self.final_snapshot_version,
+            "input_state_hash": self.input_state_hash,
+            "final_state_hash": self.final_state_hash,
             "transactions_committed": list(self.transactions_committed),
             "transactions_rejected": copy.deepcopy(self.transactions_rejected),
+            "compensated_transactions": list(self.compensated_transactions),
+            "compensation_records": copy.deepcopy(self.compensation_records),
+            "failed_compensations": copy.deepcopy(self.failed_compensations),
             "capabilities_used": list(self.capabilities_used),
             "capabilities_attempted": list(self.capabilities_attempted),
             "capabilities_failed": list(self.capabilities_failed),
+            "capability_calls": copy.deepcopy(self.capability_calls),
             "metrics": {
                 "elapsed_ms": self.metrics.elapsed_ms,
                 "tokens_consumed": self.metrics.tokens_consumed,
@@ -242,3 +292,99 @@ class ReceiptStore:
     @property
     def count(self) -> int:
         return len(self._receipts)
+
+
+_LEDGER_LOOKUP_TOKEN = object()
+
+
+class ExecutionReceiptLookup:
+    """Kernel-minted read-only authority lookup over interpreter-issued receipts."""
+
+    __slots__ = ("_ledger",)
+
+    def __init__(self, ledger: ExecutionReceiptLedger, *, _token: object | None = None) -> None:
+        if _token is not _LEDGER_LOOKUP_TOKEN:
+            raise TypeError(
+                "ExecutionReceiptLookup cannot be forged directly; obtain via KernelServices.receipt_lookup"
+            )
+        self._ledger = ledger
+
+    def verify_issued(self, receipt: ExecutionReceipt) -> bool:
+        """Return True iff *receipt* was issued by the kernel ledger and its seal matches."""
+        if not isinstance(receipt, ExecutionReceipt) or not receipt.execution_id.strip():
+            return False
+        record = self._ledger._records.get(receipt.execution_id)
+        if record is None:
+            return False
+        return receipt.verify_certificate_hash(record[0])
+
+    def get_issued_record(self, execution_id: str) -> tuple[str, str, str] | None:
+        """Return immutable ``(digest, tenant_id, scope_key)`` tuple if issued."""
+        return self._ledger._records.get(execution_id)
+
+    def get_digest(self, execution_id: str) -> str | None:
+        """Return sealed certificate digest if *execution_id* was issued."""
+        record = self._ledger._records.get(execution_id)
+        return record[0] if record is not None else None
+
+    def __contains__(self, execution_id: object) -> bool:
+        return isinstance(execution_id, str) and execution_id in self._ledger._records
+
+    def __len__(self) -> int:
+        return len(self._ledger._records)
+
+
+class ExecutionReceiptLedger:
+    """Authoritative append-only kernel ledger of interpreter-issued ExecutionReceipts."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, tuple[str, str, str]] = {}
+        self._digests: dict[str, str] = {}
+
+    def record_issued(
+        self,
+        receipt: ExecutionReceipt,
+        *,
+        digest: str,
+        tenant_id: str,
+        scope_key: str,
+    ) -> None:
+        """Record an interpreter-sealed receipt with immutable tenant and scope metadata."""
+        exec_id = receipt.execution_id.strip() if isinstance(receipt.execution_id, str) else ""
+        cleaned_digest = digest.strip() if isinstance(digest, str) else ""
+        cleaned_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+        cleaned_scope = scope_key.strip() if isinstance(scope_key, str) else ""
+        if not exec_id or not cleaned_digest or not cleaned_tenant or not cleaned_scope:
+            raise ValueError(
+                "ExecutionReceiptLedger.record_issued requires non-empty execution_id, digest, tenant_id, and scope_key"
+            )
+        if not receipt.verify_certificate_hash(cleaned_digest):
+            raise ValueError(
+                "ExecutionReceipt failed canonical digest verification at ledger admission"
+            )
+        entry = (cleaned_digest, cleaned_tenant, cleaned_scope)
+        existing = self._records.get(exec_id)
+        if existing is not None:
+            if existing == entry:
+                return
+            raise ValueError(f"Conflicting receipt ledger entry for execution_id {exec_id!r}")
+        self._records[exec_id] = entry
+        self._digests[exec_id] = cleaned_digest
+
+    def as_read_only(self) -> ExecutionReceiptLookup:
+        """Mint a non-forgeable read-only lookup capability over this ledger."""
+        return ExecutionReceiptLookup(self, _token=_LEDGER_LOOKUP_TOKEN)
+
+    @property
+    def digests_view(self) -> Mapping[str, str]:
+        """Read-only digest mapping view for backward-compatible inspection."""
+        return MappingProxyType(self._digests)
+
+
+__all__ = [
+    "ExecutionReceipt",
+    "ExecutionReceiptLedger",
+    "ExecutionReceiptLookup",
+    "ReceiptStore",
+    "VerificationStageSummary",
+]

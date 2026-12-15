@@ -167,6 +167,7 @@ class TestTransactionSyncProtocol:
                 )
             ],
         )
+        tx.status = "committed"
 
         envelope = self.sync_a.export_transaction(tx)
         success = self.sync_b.import_transaction(envelope, self.target_ws)
@@ -192,6 +193,7 @@ class TestTransactionSyncProtocol:
                 )
             ],
         )
+        tx.status = "committed"
         envelope = self.sync_a.export_transaction(tx)
 
         # Import twice
@@ -203,6 +205,7 @@ class TestTransactionSyncProtocol:
 
     def test_signature_verification_failure(self) -> None:
         tx = HCIRTransaction(author="test", operations=[])
+        tx.status = "committed"
         envelope = self.sync_a.export_transaction(tx)
         envelope.signature = "tampered_signature"
 
@@ -234,6 +237,7 @@ class TestTransactionSyncProtocol:
                 ),
             ],
         )
+        tx.status = "committed"
         envelope = self.sync_a.export_transaction(tx)
         success = self.sync_b.import_transaction(envelope, self.target_ws)
         assert success is True

@@ -136,6 +136,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
         self.action_schemas: dict[str | int, ActionSchema] = {}
         self.rules: dict[str, SymbolicTransitionRule] = {}
         self.consolidated_skills: dict[str, SkillNode] = {}
+        self.candidate_skills: dict[str, SkillNode] = {}
+        self.invalidated_skills: dict[str, SkillNode] = {}
+        self._hydrated_skill_ids: set[str] = set()
         self.goals: dict[str, GoalSpec] = {}
         self.seeded_memories: dict[str, str] = {}
         self.memory_beliefs: dict[str, BeliefNode] = {}
@@ -2514,6 +2517,9 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             self._affordance_map.clear()
             self.rules.clear()
             self.consolidated_skills.clear()
+            self.candidate_skills.clear()
+            self.invalidated_skills.clear()
+            self._hydrated_skill_ids.clear()
             self.memory_beliefs.clear()
             self.memory_constraints.clear()
             self.experience_ledger.clear()

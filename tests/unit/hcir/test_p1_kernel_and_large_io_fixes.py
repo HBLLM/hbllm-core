@@ -273,13 +273,27 @@ def test_native_graph_adapter_removal_and_hash_parity(monkeypatch: pytest.Monkey
 
 def test_tenant_filtered_workspace_hydration() -> None:
     """UniversalSymbolicPlanner and HCIRSymbolicWorldTheory skip foreign-tenant nodes during hydration."""
-    from hbllm.hcir.graph import LearnedRuleNode, SkillNode
+    from hbllm.hcir.graph import LearnedRuleNode, NodeLifecycle, SkillNode
     from hbllm.hcir.planning.universal import UniversalSymbolicPlanner
     from hbllm.hcir.world.causal.theory import HCIRSymbolicWorldTheory
 
     ws = HCIRWorkspaceState(tenant_id="tenant_a")
-    ws.graph.add_node(SkillNode(id="skill_a", skill_name="a", scope=Scope(tenant_id="tenant_a")))
-    ws.graph.add_node(SkillNode(id="skill_b", skill_name="b", scope=Scope(tenant_id="tenant_b")))
+    ws.graph.add_node(
+        SkillNode(
+            id="skill_a",
+            skill_name="a",
+            lifecycle=NodeLifecycle.ACTIVE,
+            scope=Scope(tenant_id="tenant_a"),
+        )
+    )
+    ws.graph.add_node(
+        SkillNode(
+            id="skill_b",
+            skill_name="b",
+            lifecycle=NodeLifecycle.ACTIVE,
+            scope=Scope(tenant_id="tenant_b"),
+        )
+    )
     ws.graph.add_node(ConceptNode(id="c_a", label="ca", scope=Scope(tenant_id="tenant_a")))
     ws.graph.add_node(ConceptNode(id="c_b", label="cb", scope=Scope(tenant_id="tenant_b")))
     ws.graph.add_node(

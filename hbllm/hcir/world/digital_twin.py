@@ -7,7 +7,9 @@ Proposals pass through TransactionManager or are lifted to declarative CausalPre
 
 from __future__ import annotations
 
+import copy
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +17,24 @@ from typing import Any
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
 from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
+
+_FORBIDDEN_COGNITIVE_SOURCES = frozenset(
+    {
+        "prediction",
+        "predicted",
+        "belief",
+        "inference",
+        "inferred",
+        "cognitive",
+        "hypothesis",
+        "hypothesised",
+        "hypothesized",
+        "simulation",
+        "simulated",
+        "hallucination",
+        "counterfactual",
+    }
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +114,18 @@ class DigitalTwinRegistry:
 
         Only empirical hardware or verified sensor telemetry may invoke this method.
         """
-        self._variables[variable_name] = value
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("DigitalTwin telemetry source must be a non-empty string")
+        src_norm = source.strip().lower()
+        src_head = src_norm.split(":", 1)[0]
+        if src_norm in _FORBIDDEN_COGNITIVE_SOURCES or src_head in _FORBIDDEN_COGNITIVE_SOURCES:
+            raise ValueError(
+                f"DigitalTwinRegistry rejects non-empirical cognitive source {source!r}"
+            )
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"DigitalTwin telemetry '{variable_name}' must be finite, got {value}")
+
+        self._variables[variable_name] = copy.deepcopy(value)
         self._environment.last_updated = time.time()
         logger.debug(
             "DigitalTwin [%s] synced sensor variable '%s' = %s (source=%s)",
@@ -107,14 +138,21 @@ class DigitalTwinRegistry:
     def register_entity(
         self, entity_id: str, entity_name: str, status: str = "active"
     ) -> PhysicalEntity:
-        """Register or update a physical entity digital twin."""
+        """Register or update a physical entity digital twin, preserving existing telemetry."""
+        existing = self._entities.get(entity_id)
+        if existing is not None:
+            existing.entity_name = entity_name
+            existing.status = status
+            existing.last_updated = time.time()
+            return existing
         entity = PhysicalEntity(entity_id=entity_id, entity_name=entity_name, status=status)
         self._entities[entity_id] = entity
         return entity
 
     def get_variable(self, variable_name: str) -> Any | None:
-        """Retrieve current value of an empirical variable."""
-        return self._variables.get(variable_name)
+        """Retrieve a defensive copy of the current value of an empirical variable."""
+        val = self._variables.get(variable_name)
+        return copy.deepcopy(val) if val is not None else None
 
     def get_entity(self, entity_id: str) -> PhysicalEntity | None:
         """Retrieve physical entity by ID."""
@@ -123,10 +161,14 @@ class DigitalTwinRegistry:
     def create_snapshot(self) -> WorldStateSnapshot:
         """Create an immutable snapshot of current empirical digital twin state."""
         entity_states = {e_id: e.status for e_id, e in self._entities.items()}
-        variables = dict(self._variables)
+        variables = {k: copy.deepcopy(v) for k, v in self._variables.items()}
         if self._entities and "spatial_entities" not in variables:
             variables["spatial_entities"] = {
-                e_id: {"name": e.entity_name, "status": e.status, **e.telemetry}
+                e_id: {
+                    "name": e.entity_name,
+                    "status": e.status,
+                    **copy.deepcopy(e.telemetry),
+                }
                 for e_id, e in self._entities.items()
             }
         return WorldStateSnapshot(
@@ -140,6 +182,8 @@ class DigitalTwinRegistry:
         """Export empirical variables and entities as declarative causal predicates."""
         preds: list[CausalPredicate] = []
         for var_name, var_val in self._variables.items():
+            if isinstance(var_val, float) and not math.isfinite(var_val):
+                continue
             if isinstance(var_val, (int, float, str, bool)):
                 preds.append(
                     CausalPredicate(

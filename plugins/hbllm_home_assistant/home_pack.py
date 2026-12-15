@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,14 +33,35 @@ HOME_DOMAIN_CAPABILITY_MAP: dict[str, str] = {
 }
 
 
-def capability_for_ha_service(domain: str, service: str, *, loud: bool = False) -> str:
+def capability_for_ha_service(
+    domain: str,
+    service: str,
+    *,
+    loud: bool = False,
+    service_data: Mapping[str, Any] | None = None,
+) -> str:
     """Map a Home Assistant `(domain, service)` pair onto ADR 009 capability syntax."""
     dom = domain.strip().lower()
     svc = service.strip().lower()
     if svc == "emergency_open" or (dom == "cover" and "emergency" in svc):
         return "home.door.egress"
+    effective_loud = bool(loud)
+    if dom == "media_player" and not effective_loud:
+        if svc in ("volume_up", "set_volume"):
+            effective_loud = True
+        if isinstance(service_data, Mapping):
+            raw_vol = service_data.get("volume_level")
+            if (
+                isinstance(raw_vol, (int, float))
+                and not isinstance(raw_vol, bool)
+                and float(raw_vol) >= 0.7
+            ):
+                effective_loud = True
+            sound_mode = str(service_data.get("sound_mode", "") or "").lower()
+            if any(tok in sound_mode for tok in ("loud", "party", "max")):
+                effective_loud = True
     prefix = HOME_DOMAIN_CAPABILITY_MAP.get(dom, f"home.{dom}")
-    if dom == "media_player" and loud:
+    if dom == "media_player" and effective_loud:
         return f"{prefix}.loud_{svc}"
     return f"{prefix}.{svc}"
 

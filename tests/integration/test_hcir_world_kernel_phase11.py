@@ -89,14 +89,55 @@ class TestPhase11PredictiveWorldKernel:
         assert best_action.utility_score > 0.0
 
     def test_verification_gate_and_promotion(self):
+        from hbllm.hcir.world.prediction_promotion import ObservedPredictionEvidence
+        from hbllm.hcir.world.world_context import WorldModelScope
+
         gate = VerificationGate(min_confirmations=2, min_confidence=0.80)
         promotion = PredictionPromotion(verification_gate=gate)
+        scope = WorldModelScope(tenant_id="t_k11", world_id="w_k11")
+        obs_1 = ObservedPredictionEvidence(
+            observation_id="obs_1",
+            prediction_id="pred_cool_1",
+            observed_outcome="temperature_lowered",
+            trial_id="t1",
+            scope_key=scope.to_key(),
+        )
+        obs_2 = ObservedPredictionEvidence(
+            observation_id="obs_2",
+            prediction_id="pred_cool_1",
+            observed_outcome="temperature_lowered",
+            trial_id="t2",
+            scope_key=scope.to_key(),
+        )
+        promotion.register_observation(obs_1)
+        promotion.register_observation(obs_2)
+
+        # Insufficient confirmations must be rejected by VerificationGate
+        assert (
+            promotion.evaluate_and_promote(
+                prediction_id="pred_cool_1",
+                action_intent="engage_secondary_cooling",
+                observed_outcome="temperature_lowered",
+                predicted_outcome="temperature_lowered",
+                confidence=0.89,
+                confirmations=1,
+                scope=scope,
+                evidence_ids=["obs_1"],
+                observations=[obs_1],
+            )
+            is None
+        )
 
         receipt = promotion.evaluate_and_promote(
             prediction_id="pred_cool_1",
             action_intent="engage_secondary_cooling",
             observed_outcome="temperature_lowered",
+            predicted_outcome="temperature_lowered",
             confidence=0.89,
+            confirmations=2,
+            scope=scope,
+            evidence_ids=["obs_1", "obs_2"],
+            observations=[obs_1, obs_2],
         )
 
         assert receipt is not None
