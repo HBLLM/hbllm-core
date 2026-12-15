@@ -639,13 +639,25 @@ class TestTieredTransferSafetyLA01LA02:
         kept = tiered2.brain.get_node("g_dur_exc")
         assert kept is not None and getattr(kept, "description", None) == "Move safely"
 
-        # 3. Unresolved transfer & interrupted 'dest_committed' intent survive restart via persistent store
+        # 3. Unresolved transfer & interrupted 'dest_committed' intent survive restart via shared durable stores
         from hbllm.hcir.workspace_tiers import _node_state_digest
 
-        tiered_crash = TieredWorkspace(persistent_store=store)
+        brain_store_3 = InMemoryEventStore()
+        tiered_crash = TieredWorkspace(persistent_store=store, brain_store=brain_store_3)
         rec_node = GoalNode(id="g_rec", description="Interrupted demote")
         _seed_node(tiered_crash.persistent, rec_node)
-        _seed_node(tiered_crash.brain, rec_node)
+        rec_tx = tiered_crash.brain.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=rec_node.id,
+                    node_data=rec_node.model_dump(),
+                )
+            ],
+            author="test",
+            metadata={"tier_transfer": "demote", "transfer_id": "xfer_restart_1"},
+        )
+        assert rec_tx.is_committed
         rec_digest = _node_state_digest(rec_node)
         tiered_crash.persistent.snapshot_manager.record_kernel_event(
             EventType.TRANSACTION_COMMITTED,
@@ -657,16 +669,15 @@ class TestTieredTransferSafetyLA01LA02:
                 "from_tier": str(WorkspaceTier.PERSISTENT),
                 "to_tier": str(WorkspaceTier.BRAIN),
                 "src_digest": rec_digest,
-                "dest_tx_id": "tx_crash_dest",
+                "dest_tx_id": str(rec_tx.id),
                 "dest_after_version": 0,
             },
             author="test",
         )
-        tiered_restarted = TieredWorkspace(persistent_store=store)
+        tiered_restarted = TieredWorkspace(persistent_store=store, brain_store=brain_store_3)
         assert any(p.transfer_id == "xfer_restart_1" for p in tiered_restarted.pending_transfers)
-        # Re-hydrate persistent & brain nodes as in durable snapshot restore and reconcile
+        # Re-hydrate persistent node and reconcile against exact dest_tx_id proof in brain_store_3
         _seed_node(tiered_restarted.persistent, rec_node)
-        _seed_node(tiered_restarted.brain, rec_node)
         assert tiered_restarted.reconcile_pending_transfers() >= 1
         assert tiered_restarted.persistent.get_node("g_rec") is None
         assert not any(
@@ -803,6 +814,285 @@ class TestTieredTransferSafetyLA01LA02:
             assert t_b.persistent.get_node("g_wal_fail") is not None
         finally:
             store_b.close()
+
+    def test_la02_negative_ownership_absent_store_read_error_and_unrelated_remove(
+        self, tmp_path: Path
+    ) -> None:
+        """LA-02: Fail closed when dest_tx_id missing, event store absent/failing, same-content overwrite, or remove lacks transfer_id."""
+        from hbllm.hcir.stores import EventType
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+        from hbllm.hcir.workspace_tiers import TierTransferIntent, _node_state_digest
+
+        p_db = tmp_path / "p_neg.db"
+        b_db = tmp_path / "b_neg.db"
+        sp = SQLiteEventStore(p_db)
+        sb = SQLiteEventStore(b_db)
+        try:
+            tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            node = GoalNode(id="g_neg", description="Exact tx proof needed")
+            _seed_node(tw.persistent, node)
+            digest = _node_state_digest(node)
+
+            # 1. Same-content unrelated commit in brain WITHOUT intended dest_tx_id -> MUST fail closed
+            unrelated_tx = tw.brain.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=node.id,
+                        node_data=node.model_dump(),
+                    )
+                ],
+                author="unrelated_writer",
+            )
+            assert unrelated_tx.is_committed
+            tw.persistent.snapshot_manager.record_kernel_event(
+                EventType.TRANSACTION_COMMITTED,
+                {
+                    "tier_transfer_ledger": True,
+                    "transfer_id": "xfer_expected_missing",
+                    "phase": "dest_committed",
+                    "node_id": "g_neg",
+                    "from_tier": str(WorkspaceTier.PERSISTENT),
+                    "to_tier": str(WorkspaceTier.BRAIN),
+                    "src_digest": digest,
+                    "dest_tx_id": "tx_never_committed_here",
+                    "dest_after_version": 0,
+                },
+                author="test",
+            )
+            sp.close()
+            sb.close()
+            sp = SQLiteEventStore(p_db)
+            sb = SQLiteEventStore(b_db)
+            tw_re = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            assert tw_re.reconcile_pending_transfers() == 0
+            assert tw_re.persistent.get_node("g_neg") is not None
+            assert any(
+                u.transfer_id == "xfer_expected_missing"
+                and u.reason == "reconcile_dest_missing_or_diverged"
+                for u in tw_re.unresolved_transfers
+            )
+
+            # 2. Positive tx commit in dest followed by unrelated same-content overwrite -> MUST fail closed
+            intent_ok = TierTransferIntent(
+                transfer_id="xfer_overwritten",
+                node_id="g_ow",
+                from_tier=WorkspaceTier.PERSISTENT,
+                to_tier=WorkspaceTier.BRAIN,
+                phase="dest_committed",
+                src_digest=_node_state_digest(GoalNode(id="g_ow", description="Overwrite check")),
+                dest_tx_id="tx_ow_expected",
+                dest_after_version=0,
+            )
+            ow_node = GoalNode(id="g_ow", description="Overwrite check")
+            tx_match = tw_re.brain.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=ow_node.id,
+                        node_data=ow_node.model_dump(),
+                    )
+                ],
+                author="demotion:test",
+                metadata={"tier_transfer": "demote", "transfer_id": "xfer_overwritten"},
+            )
+            intent_ok = TierTransferIntent(
+                transfer_id="xfer_overwritten",
+                node_id="g_ow",
+                from_tier=WorkspaceTier.PERSISTENT,
+                to_tier=WorkspaceTier.BRAIN,
+                phase="dest_committed",
+                src_digest=_node_state_digest(ow_node),
+                dest_tx_id=str(tx_match.id),
+                dest_after_version=tw_re.brain.current_version,
+            )
+            assert TieredWorkspace._confirm_dest_transfer_evidence(tw_re.brain, intent_ok) is True
+
+            # Absent event_store -> False
+            orig_store = tw_re.brain._event_store
+            tw_re.brain._event_store = None  # type: ignore[assignment]
+            assert TieredWorkspace._confirm_dest_transfer_evidence(tw_re.brain, intent_ok) is False
+            tw_re.brain._event_store = orig_store
+
+            # Event store get_events raising -> False
+            orig_get = tw_re.brain.event_store.get_events  # type: ignore[union-attr]
+
+            def _boom(*_a: Any, **_k: Any) -> Any:
+                raise OSError("corrupt event log")
+
+            tw_re.brain.event_store.get_events = _boom  # type: ignore[method-assign,union-attr]
+            assert TieredWorkspace._confirm_dest_transfer_evidence(tw_re.brain, intent_ok) is False
+            tw_re.brain.event_store.get_events = orig_get  # type: ignore[method-assign,union-attr]
+
+            # Later same-content overwrite invalidates exact ownership
+            tx_later = tw_re.brain.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=ow_node.id,
+                        node_data=ow_node.model_dump(),
+                    )
+                ],
+                author="unrelated_overwriter",
+            )
+            assert tx_later.is_committed and tx_later.id != tx_match.id
+            assert TieredWorkspace._confirm_dest_transfer_evidence(tw_re.brain, intent_ok) is False
+
+            # 3. _has_source_remove_evidence rejects bare remove without matching transfer_id
+            _seed_node(tw_re.persistent, GoalNode(id="g_src_rm", description="Remove guard"))
+            seq_before = tw_re.persistent.event_store.latest_sequence()
+            tw_re.persistent.commit_operations(
+                [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="g_src_rm")],
+                author="unrelated_remover",
+            )
+            assert (
+                TieredWorkspace._has_source_remove_evidence(
+                    tw_re.persistent,
+                    "g_src_rm",
+                    after_seq=seq_before,
+                    transfer_id="xfer_specific_id",
+                )
+                is False
+            )
+        finally:
+            sp.close()
+            sb.close()
+
+    def test_la02_real_multiprocess_sqlite_crash_boundaries_and_concurrent_writer(
+        self, tmp_path: Path
+    ) -> None:
+        """LA-02 real OS process crashes (os._exit) at each durable boundary across SQLite stores."""
+        import subprocess
+        import sys
+        import textwrap
+
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+
+        # Scenario A: Process 1 writes intent_started to SQLite WAL and crashes via os._exit(1) before touching dest
+        p_db_a = tmp_path / "mp_p_a.db"
+        b_db_a = tmp_path / "mp_b_a.db"
+        script_a = textwrap.dedent(
+            f"""
+            import os
+            from hbllm.hcir.graph import GoalNode
+            from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+            from hbllm.hcir.workspace_tiers import TieredWorkspace, WorkspaceTier
+
+            sp = SQLiteEventStore({str(p_db_a)!r})
+            sb = SQLiteEventStore({str(b_db_a)!r})
+            tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            node = GoalNode(id="g_mp_a", description="Crash after intent_started")
+            tw.persistent.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump())], author="seed")
+            orig_commit = tw.brain.commit_operations
+            def _crash_before_dest(*args, **kwargs):
+                sp.close()
+                sb.close()
+                os._exit(42)
+            tw.brain.commit_operations = _crash_before_dest
+            tw.demote("g_mp_a", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            """
+        )
+        proc_a = subprocess.run([sys.executable, "-c", script_a], capture_output=True, text=True)
+        assert proc_a.returncode == 42
+        sp_a = SQLiteEventStore(p_db_a)
+        sb_a = SQLiteEventStore(b_db_a)
+        try:
+            tw_a = TieredWorkspace(persistent_store=sp_a, brain_store=sb_a)
+            assert tw_a.persistent.get_node("g_mp_a") is not None
+            assert tw_a.brain.get_node("g_mp_a") is None
+            assert len(tw_a.pending_transfers) == 1
+            assert tw_a.reconcile_pending_transfers() == 1
+            assert tw_a.persistent.get_node("g_mp_a") is not None
+            assert not tw_a.pending_transfers and not tw_a.unresolved_transfers
+        finally:
+            sp_a.close()
+            sb_a.close()
+
+        # Scenario B: Process 1 commits dest + dest_committed ledger and crashes via os._exit(43) before source removal
+        p_db_b = tmp_path / "mp_p_b.db"
+        b_db_b = tmp_path / "mp_b_b.db"
+        script_b = textwrap.dedent(
+            f"""
+            import os
+            from hbllm.hcir.graph import GoalNode
+            from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+            from hbllm.hcir.workspace_tiers import TieredWorkspace, WorkspaceTier
+
+            sp = SQLiteEventStore({str(p_db_b)!r})
+            sb = SQLiteEventStore({str(b_db_b)!r})
+            tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            node = GoalNode(id="g_mp_b", description="Crash after dest_committed")
+            tw.persistent.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump())], author="seed")
+            def _crash_before_src_remove(*args, **kwargs):
+                sp.close()
+                sb.close()
+                os._exit(43)
+            tw.persistent.commit_operations = _crash_before_src_remove
+            tw.demote("g_mp_b", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            """
+        )
+        proc_b = subprocess.run([sys.executable, "-c", script_b], capture_output=True, text=True)
+        assert proc_b.returncode == 43
+        sp_b = SQLiteEventStore(p_db_b)
+        sb_b = SQLiteEventStore(b_db_b)
+        try:
+            tw_b = TieredWorkspace(persistent_store=sp_b, brain_store=sb_b)
+            assert tw_b.persistent.get_node("g_mp_b") is not None
+            assert tw_b.brain.get_node("g_mp_b") is not None
+            assert len(tw_b.pending_transfers) == 1
+            assert tw_b.reconcile_pending_transfers() == 1
+            assert tw_b.persistent.get_node("g_mp_b") is None
+            assert tw_b.brain.get_node("g_mp_b") is not None
+            assert not tw_b.pending_transfers and not tw_b.unresolved_transfers
+        finally:
+            sp_b.close()
+            sb_b.close()
+
+        # Scenario C: Process 1 crashes after dest_committed, Process 2 performs concurrent same-content overwrite on dest,
+        # then Recovery Process 3 MUST detect superseding write and preserve valid source
+        p_db_c = tmp_path / "mp_p_c.db"
+        b_db_c = tmp_path / "mp_b_c.db"
+        script_c1 = (
+            script_b.replace("mp_p_b.db", "mp_p_c.db")
+            .replace("mp_b_b.db", "mp_b_c.db")
+            .replace("g_mp_b", "g_mp_c")
+        )
+        proc_c1 = subprocess.run([sys.executable, "-c", script_c1], capture_output=True, text=True)
+        assert proc_c1.returncode == 43
+        script_c2 = textwrap.dedent(
+            f"""
+            from hbllm.hcir.graph import GoalNode
+            from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+            from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+            sp = SQLiteEventStore({str(p_db_c)!r})
+            sb = SQLiteEventStore({str(b_db_c)!r})
+            tw2 = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            node = GoalNode(id="g_mp_c", description="Crash after dest_committed")
+            tx2 = tw2.brain.commit_operations([TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump())], author="concurrent_writer")
+            assert tx2.is_committed
+            sp.close()
+            sb.close()
+            """
+        )
+        proc_c2 = subprocess.run([sys.executable, "-c", script_c2], capture_output=True, text=True)
+        assert proc_c2.returncode == 0, proc_c2.stderr
+        sp_c = SQLiteEventStore(p_db_c)
+        sb_c = SQLiteEventStore(b_db_c)
+        try:
+            tw_c = TieredWorkspace(persistent_store=sp_c, brain_store=sb_c)
+            assert tw_c.reconcile_pending_transfers() == 0
+            assert tw_c.persistent.get_node("g_mp_c") is not None
+            assert any(
+                u.node_id == "g_mp_c" and u.reason == "reconcile_dest_missing_or_diverged"
+                for u in tw_c.unresolved_transfers
+            )
+        finally:
+            sp_c.close()
+            sb_c.close()
 
 
 class TestCrossTierQueryBoundariesLA03:

@@ -383,6 +383,9 @@ def test_hb084_strict_positive_ack_blocks_ambiguous_strings_and_nonbool_effects(
         {"success": True, "actual_effect": []},
         {"success": True, "actual_effect": ["item"]},
         {"success": True, "status": "queued", "actual_effect": "queued for later"},
+        {"ok": True, "actual_effect": "queued without completion status"},
+        {"status": "cancelled", "actual_effect": "stopped"},
+        {"cancelled": True, "actual_effect": "stopped"},
     ):
         res_sys = asyncio.run(
             SystemActionAdapter(executor=lambda _i, _v=ambiguous: _v).execute(
@@ -409,6 +412,212 @@ def test_hb084_strict_positive_ack_blocks_ambiguous_strings_and_nonbool_effects(
         )
         assert res_auth.success is False
         assert res_auth.execution_status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_hb084_canonical_gateway_provider_receipt_learning_pipeline(
+    tmp_path: Path,
+) -> None:
+    """HB-084 E2E qualification: gateway -> ActionProvider -> receipt -> learning across 6 outcomes."""
+    from hbllm.hcir.bytecode import InstructionStream
+    from hbllm.hcir.graph import GoalNode
+    from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
+    from hbllm.hcir.grounding.actions.renderers import DialogueRenderer
+    from hbllm.hcir.grounding.contracts.actions import SymbolicActionIntent
+    from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
+    from hbllm.hcir.grounding.contracts.references import GroundedEntityRef
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
+    from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
+    from hbllm.runtime.providers.action import ExecutionStatus
+
+    ws = TieredWorkspace(tenant_id="t_hb084_pipe")
+    services = KernelServices.create_default(
+        ws.working_state,
+        tiered_workspace=ws,
+        learning_db_dir=tmp_path / "hb084_learn",
+    )
+    ws.working_state.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=GoalNode(
+                    id="g_hb084_pipe",
+                    description="inform user",
+                    scope=Scope(tenant_id="t_hb084_pipe"),
+                ).model_dump(),
+            )
+        ],
+        author="test",
+    )
+    learner = LibraryLearner(ledger_db_path=tmp_path / "hb084_learn" / "learner.db")
+    opt_eng = SymbolicOptionDiscovery(
+        dedup_db_path=tmp_path / "hb084_learn" / "dedup.db",
+        receipt_lookup=services.receipt_lookup,
+        durable_learning_required=True,
+        durable_learning_available=True,
+    )
+    opt = opt_eng.induce_option(
+        bottleneck="notify_user", subgoal_sequence=("prepare", "inform"), option_id="opt_inform_ok"
+    )
+    gateway = ActionValidationGateway()
+    renderer = DialogueRenderer()
+    world_state = {"tracked_entities": {"e_user": {"confidence": 0.99}}}
+    interp = HCIRInterpreter(
+        ws.working_state, services, syscall_allowlist=SyscallAllowlist(strict=True)
+    )
+
+    async def _run_pipeline_case(
+        case_id: str, adapter: SystemActionAdapter, post_obs: dict[str, Any]
+    ) -> tuple[ExecutionStatus, str, bool]:
+        s_intent = SymbolicActionIntent(
+            intent_id=f"intent_{case_id}",
+            action_type="INFORM",
+            target_ref=GroundedEntityRef("e_user"),
+            parameters={"template": "Notify {user_name}"},
+            expected_outcomes=("informed == True",),
+        )
+        payload = renderer.render(s_intent, context={"user_name": "Alice"})
+        val = gateway.validate_action(s_intent, payload, world_state)
+        assert val.is_authorized is True
+        rec = gateway.dispatch_action(s_intent, payload, val)
+
+        prov_res = await adapter.execute(
+            ActionIntent(
+                action_type="notify",
+                target="e_user",
+                parameters=dict(payload.payload_data),
+                authorization="user",
+                max_duration_ms=25,
+            )
+        )
+        rep = gateway.report_execution(
+            rec,
+            success=prov_res.success,
+            actuator_message=prov_res.error,
+        )
+        if rep.state != ActionLifecycleState.EXECUTION_REPORTED:
+            return prov_res.execution_status, rep.state.value, False
+        verified_rec = gateway.verify_outcome(rep, s_intent, post_obs)
+        if (
+            prov_res.execution_status != ExecutionStatus.EXECUTED
+            or not verified_rec.outcome_verified
+        ):
+            return prov_res.execution_status, verified_rec.state.value, False
+
+        stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+        res, rcpt = await interp.execute_with_receipt(stream, scope_key="t_hb084_pipe:w1")
+        assert res.success is True
+        out = opt_eng.emit_to_library_learner(
+            opt,
+            learner,
+            verified_receipt=rcpt,
+            expected_scope="t_hb084_pipe:w1",
+            expected_outcome=rcpt.outputs["return_value"],
+        )
+        return prov_res.execution_status, verified_rec.state.value, bool(out.accepted)
+
+    # 1. Explicit completion -> COMPLETED + receipt + learned skill
+    st1, gw1, learned1 = await _run_pipeline_case(
+        "completed",
+        SystemActionAdapter(
+            executor=lambda _i: {
+                "executed": True,
+                "status": "executed",
+                "actual_effect": "informed_user",
+            }
+        ),
+        {"e_user": {"informed": True}},
+    )
+    assert st1 == ExecutionStatus.EXECUTED and gw1 == ActionLifecycleState.COMPLETED.value
+    assert learned1 is True
+    assert len(learner.wake_traces) == 1
+
+    # 2. Queue admission (both queued status and bare ok=True without completion status) -> UNKNOWN, NO learning
+    for q_idx, q_payload in enumerate(
+        (
+            {"success": True, "status": "queued", "actual_effect": "queued"},
+            {"ok": True, "actual_effect": "queued_without_status"},
+        )
+    ):
+        st_q, gw_q, learned_q = await _run_pipeline_case(
+            f"queued_{q_idx}",
+            SystemActionAdapter(executor=lambda _i, p=q_payload: p),
+            {"e_user": {"informed": True}},
+        )
+        assert st_q == ExecutionStatus.UNKNOWN
+        assert gw_q == ActionLifecycleState.FAILED.value
+        assert learned_q is False
+
+    # 3. Simulation -> SIMULATED, NO learning
+    st_sim, gw_sim, learned_sim = await _run_pipeline_case(
+        "sim",
+        SystemActionAdapter(allow_simulation=True),
+        {"e_user": {"informed": True}},
+    )
+    assert st_sim == ExecutionStatus.SIMULATED
+    assert gw_sim == ActionLifecycleState.FAILED.value
+    assert learned_sim is False
+
+    # 4. Failure -> FAILED, NO learning
+    st_fail, gw_fail, learned_fail = await _run_pipeline_case(
+        "fail",
+        SystemActionAdapter(
+            executor=lambda _i: {"executed": False, "status": "failed", "error": "down"}
+        ),
+        {"e_user": {"informed": True}},
+    )
+    assert st_fail == ExecutionStatus.FAILED
+    assert gw_fail == ActionLifecycleState.FAILED.value
+    assert learned_fail is False
+
+    # 5. Unknown timeout -> UNKNOWN, NO learning
+    async def _slow_timeout(_i: ActionIntent) -> dict[str, Any]:
+        await asyncio.sleep(0.08)
+        return {"executed": True, "status": "executed", "actual_effect": "late"}
+
+    st_to, gw_to, learned_to = await _run_pipeline_case(
+        "timeout",
+        SystemActionAdapter(executor=_slow_timeout),
+        {"e_user": {"informed": True}},
+    )
+    assert st_to == ExecutionStatus.UNKNOWN
+    assert gw_to == ActionLifecycleState.FAILED.value
+    assert learned_to is False
+
+    # 6a. Explicit cancelled status -> FAILED, NO learning
+    st_can, gw_can, learned_can = await _run_pipeline_case(
+        "cancelled",
+        SystemActionAdapter(
+            executor=lambda _i: {"status": "cancelled", "actual_effect": "aborted"}
+        ),
+        {"e_user": {"informed": True}},
+    )
+    assert st_can == ExecutionStatus.FAILED
+    assert gw_can == ActionLifecycleState.FAILED.value
+    assert learned_can is False
+
+    # 6b. Async task cancellation propagates cleanly without forging success/learning
+    async def _cancel_exec(_i: ActionIntent) -> dict[str, Any]:
+        await asyncio.sleep(0.2)
+        return {"executed": True, "status": "executed", "actual_effect": "never"}
+
+    task = asyncio.create_task(
+        SystemActionAdapter(executor=_cancel_exec).execute(
+            ActionIntent(
+                action_type="notify", target="e_user", authorization="user", max_duration_ms=500
+            )
+        )
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(learner.wake_traces) == 1
 
 
 # ── HB-085 & HB-086: ProviderRegistry + CognitiveBudgetEngine ────────────────

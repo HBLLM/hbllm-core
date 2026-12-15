@@ -159,6 +159,9 @@ _NEGATIVE_WORDS = frozenset(
         "blocked",
         "unauthorized",
         "not executed",
+        "cancelled",
+        "canceled",
+        "aborted",
         "timeout",
         "timed out",
     }
@@ -243,7 +246,20 @@ def parse_positive_backend_acknowledgement(
             out.get("executed") is False
             or out.get("success") is False
             or out.get("ok") is False
-            or raw_status in ("failed", "error", "denied", "unavailable", "rejected")
+            or out.get("cancelled") is True
+            or out.get("canceled") is True
+            or out.get("aborted") is True
+            or raw_status
+            in (
+                "failed",
+                "error",
+                "denied",
+                "unavailable",
+                "rejected",
+                "cancelled",
+                "canceled",
+                "aborted",
+            )
         )
         non_completed = raw_status in _NON_COMPLETED_STATUSES
 
@@ -285,9 +301,7 @@ def parse_positive_backend_acknowledgement(
                 f"{adapter_label} reported non-completed/unknown status '{raw_status}'",
             )
         if not has_positive_flag or raw_status not in (
-            "",
             "executed",
-            "ok",
             "succeeded",
             "completed",
         ):
@@ -295,7 +309,7 @@ def parse_positive_backend_acknowledgement(
                 ExecutionStatus.UNKNOWN,
                 False,
                 "",
-                f"{adapter_label} mapping lacked explicit positive executed confirmation",
+                f"{adapter_label} mapping lacked explicit positive executed status",
             )
         raw_effect: Any = None
         for effect_key in ("actual_effect", "effect", "output"):

@@ -442,13 +442,28 @@ class TransactionManager:
             with batch_cm:
                 self._apply_operations(transaction, undo_entries)
                 snap = self._workspace.create_snapshot(publish=False)
+                commit_event_data: dict[str, Any] = {
+                    "tx_id": transaction.id,
+                    "author": transaction.author,
+                    "op_count": transaction.operation_count,
+                }
+                if transaction.metadata:
+                    commit_event_data["metadata"] = dict(transaction.metadata)
+                if len(transaction.operations) <= 64:
+                    commit_event_data["node_ids"] = [
+                        op.node_id for op in transaction.operations if op.node_id
+                    ]
+                    commit_event_data["operations"] = [
+                        {
+                            "op": str(op.op),
+                            **({"node_id": op.node_id} if op.node_id else {}),
+                            **({"edge_id": op.edge_id} if op.edge_id else {}),
+                        }
+                        for op in transaction.operations
+                    ]
                 self._workspace.snapshot_manager.record_kernel_event(
                     EventType.TRANSACTION_COMMITTED,
-                    {
-                        "tx_id": transaction.id,
-                        "author": transaction.author,
-                        "op_count": transaction.operation_count,
-                    },
+                    commit_event_data,
                 )
         except BaseException as exc:
             revert_ok = True

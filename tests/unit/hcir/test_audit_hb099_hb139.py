@@ -1043,6 +1043,194 @@ async def test_hb119_exact_claim_operator_value_and_polarity_counterexamples() -
     )
     assert spoofed_res.confidence == 0.0
 
+    # 6. HB-119 residual Boolean operator/polarity/value consistency & refutation checks
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"operator": "!=", "value": True, "supports": True}, "==", True
+        )
+        is False
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"operator": "!=", "value": True, "supports": True}, "bool", True
+        )
+        is False
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"polarity": True, "operator": "!=", "value": True, "supports": True}, "bool", True
+        )
+        is False
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"polarity": True, "operator": "==", "value": False, "supports": True}, "==", True
+        )
+        is False
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"polarity": True, "value": 1, "supports": True}, "==", True
+        )
+        is False
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"polarity": True, "supports": True}, "==", True
+        )
+        is True
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"polarity": True, "supports": True}, "bool", True
+        )
+        is True
+    )
+    assert (
+        SymbolicCognitionAdapter._evidence_matches_constraint(
+            {"operator": "==", "value": True, "supports": False}, "==", True
+        )
+        is True
+    )
+
+    bool_adapter = SymbolicCognitionAdapter(
+        evidence_store={
+            "ev_neq_true": {
+                "proposition": "active",
+                "operator": "!=",
+                "value": True,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_inverse_false": {
+                "proposition": "active",
+                "operator": "==",
+                "value": False,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_inconsistent_pol_op": {
+                "proposition": "active",
+                "polarity": True,
+                "operator": "!=",
+                "value": True,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_inconsistent_no_val": {
+                "proposition": "active",
+                "polarity": True,
+                "operator": "!=",
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_int_not_bool": {
+                "proposition": "active",
+                "operator": "==",
+                "value": 1,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_valid_atom": {
+                "proposition": "active",
+                "polarity": True,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_match_refute": {
+                "proposition": "active",
+                "operator": "==",
+                "value": True,
+                "supports": False,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_valid_multi": {
+                "proposition": "active",
+                "operator": "==",
+                "value": True,
+                "polarity": True,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+        }
+    )
+
+    # Contradictory, inverse false, malformed, and coerced int must NEVER give support/uplift
+    for bad_ref in (
+        "ev_neq_true",
+        "ev_inverse_false",
+        "ev_inconsistent_pol_op",
+        "ev_inconsistent_no_val",
+        "ev_int_not_bool",
+    ):
+        res_bad = await bool_adapter.reason(
+            CognitionRequest(
+                intent="verify",
+                cognitive_state_summary={"active": True, "tenant_id": "t1", "scope": "s1"},
+                constraints=["active == true"],
+                evidence_refs=[bad_ref],
+            )
+        )
+        assert res_bad.confidence == 0.0, f"{bad_ref} leaked confidence {res_bad.confidence}"
+        assert res_bad.evidence_produced == []
+
+    # Inconsistent claim rejected even without constraints
+    res_no_constraint_bad = await bool_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"proposition": "active", "tenant_id": "t1", "scope": "s1"},
+            evidence_refs=["ev_inconsistent_pol_op"],
+        )
+    )
+    assert res_no_constraint_bad.confidence == 0.0
+    assert res_no_constraint_bad.evidence_produced == []
+
+    # Valid positive Boolean atom supports both `active == true` and `active`
+    for c_list in (["active == true"], ["active"]):
+        res_atom = await bool_adapter.reason(
+            CognitionRequest(
+                intent="verify",
+                cognitive_state_summary={"active": True, "tenant_id": "t1", "scope": "s1"},
+                constraints=c_list,
+                evidence_refs=["ev_valid_atom"],
+            )
+        )
+        assert 0.5 <= res_atom.confidence <= 0.95
+        assert res_atom.evidence_produced == ["sym_ev_valid_atom"]
+
+    # Matching refutation yields contradicted and zero confidence
+    res_refute = await bool_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"active": True, "tenant_id": "t1", "scope": "s1"},
+            constraints=["active == true"],
+            evidence_refs=["ev_match_refute"],
+        )
+    )
+    assert res_refute.confidence == 0.0
+    assert res_refute.evidence_produced == []
+    assert res_refute.conclusion.startswith("contradicted")
+
+    # Multiple constraints + exact typed equality check (`active == true`, `active != false`)
+    res_multi_bool = await bool_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"active": True, "tenant_id": "t1", "scope": "s1"},
+            constraints=["active == true", "active != false"],
+            evidence_refs=["ev_valid_multi"],
+        )
+    )
+    assert 0.5 <= res_multi_bool.confidence <= 0.95
+    assert res_multi_bool.evidence_produced == ["sym_ev_valid_multi"]
+
 
 @pytest.mark.asyncio
 async def test_hb120_hb121_hb122_perception_adapters_honest_ranking_provenance_and_egress(

@@ -3642,3 +3642,97 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
         assert "postgres" in pg_out.reason.lower() or "durable" in pg_out.reason.lower()
     finally:
         sys_pg.close()
+
+
+def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
+    """HB-071: Real independent OS worker processes sharing tenant SQLite ledger survive abrupt termination."""
+    import subprocess
+    import sys
+    import textwrap
+
+    mem_dir = tmp_path / "mp_hb071_mem"
+    script_w1 = textwrap.dedent(
+        f"""
+        import asyncio
+        import os
+        from hbllm.hcir.bytecode import InstructionStream
+        from hbllm.hcir.graph import GoalNode
+        from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+        from hbllm.hcir.types import Scope
+        from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+        sys1 = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_mp71",
+                tenant_id="tenant_mp/71",
+                memory_dir={str(mem_dir)!r},
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+        sys1.workspace.commit_operations(
+            [TransactionOperation(op=TransactionOp.ADD_NODE, node_data=GoalNode(id="g_mp71", description="g", scope=Scope(tenant_id="tenant_mp/71")).model_dump())],
+            author="test",
+        )
+        wk = sys1.services.world_kernel
+        opt = wk.option_discovery.induce_option(bottleneck="mp_gate", subgoal_sequence=("s1", "s2"), option_id="opt_mp71")
+        interp = HCIRInterpreter(sys1.workspace, sys1.services, syscall_allowlist=SyscallAllowlist(strict=True))
+        stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+        res, rcpt = asyncio.run(interp.execute_with_receipt(stream, scope_key="tenant_mp/71:w_mp71"))
+        assert res.success is True
+        rkey = f"{{rcpt.execution_id}}:{{rcpt.compute_certificate_hash()}}"
+        tok = wk.option_discovery._dedup_store.reserve_fenced(rkey, "worker-1", lease_ttl_s=0.01)
+        assert tok is not None
+        assert wk.option_discovery._dedup_store.stage_outbox(
+            rkey,
+            option_id=opt.option_id,
+            tenant_id="tenant_mp/71",
+            trial_id=rcpt.execution_id,
+            stream_json=stream.model_dump_json(),
+            capabilities_json='["cognitive.query"]',
+            domain="option_discovery",
+            owner_id="worker-1",
+            fence_token=tok,
+        )
+        os._exit(41)
+        """
+    )
+    p1 = subprocess.run([sys.executable, "-c", script_w1], capture_output=True, text=True)
+    assert p1.returncode == 41, p1.stderr
+
+    # Worker 2 starts in an independent OS process with expired lease and recovers cleanly
+    script_w2 = textwrap.dedent(
+        f"""
+        import time
+        from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+        time.sleep(0.05)
+        sys2 = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_mp71",
+                tenant_id="tenant_mp/71",
+                memory_dir={str(mem_dir)!r},
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+        try:
+            wk = sys2.services.world_kernel
+            pending = wk.option_discovery._dedup_store.pending_outbox_entries()
+            print("TRACE_COUNT:", len(sys2.engine.library_learner.wake_traces))
+            print("PENDING_COUNT:", len(pending))
+        finally:
+            sys2.close()
+        """
+    )
+    p2 = subprocess.run([sys.executable, "-c", script_w2], capture_output=True, text=True)
+    assert p2.returncode == 0, p2.stderr
+    assert "TRACE_COUNT: 1" in p2.stdout
+    assert "PENDING_COUNT: 0" in p2.stdout
+
+    # Worker 3 restarts again -> idempotent: still exactly 1 trace, 0 duplicates, 0 pending
+    p3 = subprocess.run([sys.executable, "-c", script_w2], capture_output=True, text=True)
+    assert p3.returncode == 0, p3.stderr
+    assert "TRACE_COUNT: 1" in p3.stdout
+    assert "PENDING_COUNT: 0" in p3.stdout

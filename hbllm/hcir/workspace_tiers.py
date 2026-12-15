@@ -621,6 +621,8 @@ class TieredWorkspace:
         snapshot_interval: int = 1000,
         tier_policies: dict[WorkspaceTier, TierRetentionPolicy] | None = None,
         tenant_id: str | None = None,
+        brain_store: IEventStore | None = None,
+        meta_store: IEventStore | None = None,
     ) -> None:
         self.tenant_id: str | None = tenant_id
         self._tier_policies: dict[WorkspaceTier, TierRetentionPolicy] = {
@@ -629,6 +631,7 @@ class TieredWorkspace:
         }
         self.working = WorkingWorkspace(tenant_id=tenant_id)
         self.brain = HCIRWorkspaceState(
+            event_store=brain_store or InMemoryEventStore(),
             branch_mode=BranchMode.LIVE,
             branch_name="brain",
             tier=WorkspaceTier.BRAIN,
@@ -644,6 +647,7 @@ class TieredWorkspace:
             tenant_id=tenant_id,
         )
         self.meta = HCIRWorkspaceState(
+            event_store=meta_store or InMemoryEventStore(),
             branch_mode=BranchMode.LIVE,
             branch_name="meta",
             tier=WorkspaceTier.META,
@@ -734,7 +738,7 @@ class TieredWorkspace:
         after_seq: int,
         transfer_id: str | None = None,
     ) -> bool:
-        """Confirm durable NODE_REMOVED evidence exists in source event log after `after_seq`."""
+        """Confirm durable NODE_REMOVED + matching transfer transaction commit after `after_seq`."""
         store = source_ws.event_store
         if store is None:
             return False
@@ -745,24 +749,41 @@ class TieredWorkspace:
             )
         except Exception:
             return False
+        removed_seq: int | None = None
         for ev in events:
             data = ev.data if isinstance(ev.data, dict) else {}
             if ev.event_type == EventType.NODE_REMOVED and str(data.get("node_id", "")) == node_id:
+                if not transfer_id:
+                    return True
                 meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
                 ev_xfer = str(meta.get("transfer_id", "") or data.get("transfer_id", "") or "")
-                if transfer_id and ev_xfer and ev_xfer != transfer_id:
-                    continue
-                return True
-            if ev.event_type == EventType.TRANSACTION_COMMITTED:
+                if ev_xfer == transfer_id:
+                    return True
+                removed_seq = ev.sequence
+            elif ev.event_type == EventType.TRANSACTION_COMMITTED:
                 meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
                 ev_xfer = str(meta.get("transfer_id", "") or data.get("transfer_id", "") or "")
-                if transfer_id and ev_xfer and ev_xfer != transfer_id:
-                    continue
-                if any(
-                    str(op.get("op", "")) == "remove_node" and str(op.get("node_id", "")) == node_id
-                    for op in (data.get("operations") or ())
+                ops = data.get("operations") or ()
+                op_matched = any(
+                    str(op.get("op", "")) in ("remove_node", str(TransactionOp.REMOVE_NODE))
+                    and str(op.get("node_id", "")) == node_id
+                    for op in ops
                     if isinstance(op, dict)
-                ):
+                )
+                node_id_matched = node_id in (data.get("node_ids") or ())
+                node_removed_in_tx = op_matched or (
+                    removed_seq is not None and removed_seq < ev.sequence
+                )
+                if transfer_id:
+                    if ev_xfer != transfer_id:
+                        continue
+                    if (
+                        op_matched
+                        or (node_id_matched and removed_seq is not None)
+                        or node_removed_in_tx
+                    ):
+                        return True
+                elif op_matched:
                     return True
         return False
 
@@ -770,33 +791,87 @@ class TieredWorkspace:
     def _confirm_dest_transfer_evidence(
         dest_ws: HCIRWorkspaceState, intent: TierTransferIntent
     ) -> bool:
-        """Prove destination node exists, matches copied digest, and agrees with transfer revision/tx."""
+        """Prove destination node exists, matches digest, and has exact durable transfer tx ownership.
+
+        Fails closed if event store is absent, event log read fails, intended ``dest_tx_id``
+        or ``transfer_id`` commit proof is missing, or any subsequent commit modified ``node_id``.
+        """
         dest_node = dest_ws.get_node(intent.node_id)
         if dest_node is None or not intent.src_digest:
             return False
+        if not intent.dest_tx_id or not intent.transfer_id:
+            return False
         if _node_state_digest(dest_node) != intent.src_digest:
             return False
-        if intent.dest_after_version > 0 and dest_ws.current_version < intent.dest_after_version:
-            return False
-        if intent.dest_before_version > 0 and dest_ws.current_version <= intent.dest_before_version:
-            if intent.dest_after_version <= 0:
-                return False
         store = dest_ws.event_store
-        if store is not None:
-            try:
-                events = store.get_events(event_types=[EventType.TRANSACTION_COMMITTED])
-            except Exception:
-                events = []
-            for ev in events:
-                data = ev.data if isinstance(ev.data, dict) else {}
+        if store is None:
+            return False
+        try:
+            events = store.get_events(
+                event_types=[
+                    EventType.TRANSACTION_COMMITTED,
+                    EventType.NODE_ADDED,
+                    EventType.NODE_MODIFIED,
+                    EventType.NODE_REMOVED,
+                ]
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not read destination event store for transfer %s: %s",
+                intent.transfer_id,
+                exc,
+            )
+            return False
+
+        matched_tx_seq: int | None = None
+        for ev in events:
+            data = ev.data if isinstance(ev.data, dict) else {}
+            if ev.event_type != EventType.TRANSACTION_COMMITTED:
+                continue
+            if data.get("tier_transfer_ledger"):
                 if (
-                    data.get("tier_transfer_ledger")
-                    and str(data.get("node_id", "")) == intent.node_id
+                    str(data.get("node_id", "")) == intent.node_id
                     and str(data.get("transfer_id", "")) not in ("", intent.transfer_id)
                     and str(data.get("phase", "")) == "dest_committed"
+                    and int(data.get("dest_after_version", 0)) > intent.dest_after_version
                 ):
-                    # Later overwriting transfer touched this destination node
-                    if int(data.get("dest_after_version", 0)) > intent.dest_after_version:
+                    return False
+                continue
+            if str(data.get("tx_id", "")) == intent.dest_tx_id:
+                meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                ev_xfer = str(meta.get("transfer_id", "") or data.get("transfer_id", "") or "")
+                if ev_xfer and ev_xfer != intent.transfer_id:
+                    continue
+                node_ids = data.get("node_ids")
+                if isinstance(node_ids, (list, tuple, set)) and intent.node_id not in node_ids:
+                    continue
+                matched_tx_seq = ev.sequence
+
+        if matched_tx_seq is None:
+            return False
+
+        for ev in events:
+            if ev.sequence <= matched_tx_seq:
+                continue
+            data = ev.data if isinstance(ev.data, dict) else {}
+            if ev.event_type in (
+                EventType.NODE_ADDED,
+                EventType.NODE_MODIFIED,
+                EventType.NODE_REMOVED,
+            ):
+                if str(data.get("node_id", "")) == intent.node_id:
+                    return False
+            elif ev.event_type == EventType.TRANSACTION_COMMITTED:
+                if data.get("tier_transfer_ledger"):
+                    if (
+                        str(data.get("node_id", "")) == intent.node_id
+                        and str(data.get("transfer_id", "")) not in ("", intent.transfer_id)
+                        and str(data.get("phase", "")) == "dest_committed"
+                    ):
+                        return False
+                elif str(data.get("tx_id", "")) != intent.dest_tx_id:
+                    node_ids = data.get("node_ids")
+                    if isinstance(node_ids, (list, tuple, set)) and intent.node_id in node_ids:
                         return False
         return True
 

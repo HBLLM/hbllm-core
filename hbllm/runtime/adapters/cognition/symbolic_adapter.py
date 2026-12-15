@@ -191,52 +191,98 @@ class SymbolicCognitionAdapter:
         return claims, parsed_constraints
 
     @classmethod
+    def _normalize_evidence_claim(
+        cls, val: dict[str, Any]
+    ) -> tuple[bool, str | None, bool, Any, bool, bool | None]:
+        """Validate and normalize operator, value, and polarity fields on an evidence dict.
+
+        Returns ``(valid, eff_op, has_val, ev_val, has_pol, ev_pol)``.
+        Fails closed (``valid=False``) on unsupported operators, operator-without-value,
+        non-finite numeric values, unparseable polarity, or contradictory components.
+        """
+        raw_op = val.get("operator")
+        if raw_op is not None:
+            if not isinstance(raw_op, str):
+                return False, None, False, None, False, None
+            ev_op: str | None = raw_op.strip()
+            if ev_op not in ("==", "!="):
+                return False, None, False, None, False, None
+            if "value" not in val:
+                return False, None, False, None, False, None
+        else:
+            ev_op = None
+
+        has_val = "value" in val
+        ev_val = val.get("value")
+        if has_val and isinstance(ev_val, float) and not math.isfinite(ev_val):
+            return False, None, False, None, False, None
+
+        eff_op = ev_op if ev_op is not None else ("==" if has_val else None)
+
+        has_pol = "polarity" in val
+        ev_pol: bool | None = None
+        if has_pol:
+            raw_pol = val["polarity"]
+            if isinstance(raw_pol, bool):
+                ev_pol = raw_pol
+            elif isinstance(raw_pol, str):
+                norm_pol = raw_pol.strip().lower()
+                if norm_pol in ("true", "1", "yes", "on"):
+                    ev_pol = True
+                elif norm_pol in ("false", "0", "no", "off"):
+                    ev_pol = False
+                else:
+                    return False, None, False, None, False, None
+            else:
+                return False, None, False, None, False, None
+
+        if has_pol and has_val:
+            if isinstance(ev_val, bool):
+                expected_pol = ev_val if eff_op == "==" else (not ev_val)
+                if ev_pol is not expected_pol:
+                    return False, None, False, None, False, None
+            else:
+                if eff_op == "==" and ev_pol is False:
+                    return False, None, False, None, False, None
+                if eff_op == "!=" and ev_pol is True:
+                    return False, None, False, None, False, None
+
+        return True, eff_op, has_val, ev_val, has_pol, ev_pol
+
+    @classmethod
     def _evidence_matches_constraint(
         cls,
         val: dict[str, Any],
         c_op: str,
         c_exp: Any,
     ) -> bool:
-        """Strictly validate evidence value, operator, and polarity against a constraint."""
-        ev_op = val.get("operator")
+        """Strictly validate normalized evidence operator, value, and polarity against a constraint."""
+        valid, eff_op, has_val, ev_val, has_pol, ev_pol = cls._normalize_evidence_claim(val)
+        if not valid or (not has_val and not has_pol):
+            return False
+
+        # Boolean constraints (`x == True/False`, `x`, `not x`)
+        if c_op == "bool" or (c_op == "==" and isinstance(c_exp, bool)):
+            if has_val:
+                if eff_op != "==" or not isinstance(ev_val, bool):
+                    return False
+                return ev_val is bool(c_exp)
+            return has_pol and ev_pol is bool(c_exp)
+
         if c_op == "==":
-            if isinstance(c_exp, bool):
-                if "polarity" in val:
-                    ev_pol = cls._coerce_bool(val["polarity"])
-                    if ev_pol is None or ev_pol is not c_exp:
-                        return False
-                    if "value" in val and not cls._typed_equals(val["value"], c_exp):
-                        return False
-                    return True
-                if "value" in val:
-                    return cls._typed_equals(val["value"], c_exp)
+            if not has_val or eff_op != "==":
                 return False
-            if "value" not in val:
-                return False
-            if ev_op is not None and str(ev_op).strip() != "==":
-                return False
-            return cls._typed_equals(val["value"], c_exp)
+            return cls._typed_equals(ev_val, c_exp)
 
         if c_op == "!=":
-            if ev_op is not None and str(ev_op).strip() == "!=":
-                return "value" in val and cls._typed_equals(val["value"], c_exp)
-            if "value" not in val:
-                return False
-            if ev_op is not None and str(ev_op).strip() != "==":
-                return False
-            # Observed equality value must satisfy != c_exp (e.g. value=1 contradicts x != 1)
-            return not cls._typed_equals(val["value"], c_exp)
+            if eff_op == "!=":
+                return has_val and cls._typed_equals(ev_val, c_exp)
+            if has_val:
+                return not cls._typed_equals(ev_val, c_exp)
+            if isinstance(c_exp, bool) and has_pol:
+                return ev_pol is (not c_exp)
+            return False
 
-        # c_op == "bool"
-        if "polarity" in val:
-            ev_pol = cls._coerce_bool(val["polarity"])
-            if ev_pol is None or ev_pol is not c_exp:
-                return False
-            if "value" in val and isinstance(val["value"], bool) and val["value"] is not c_exp:
-                return False
-            return True
-        if "value" in val and isinstance(val["value"], bool):
-            return val["value"] is c_exp
         return False
 
     @classmethod
@@ -340,6 +386,10 @@ class SymbolicCognitionAdapter:
             return "irrelevant"
         ev_prop = raw_prop.strip().lower()
         if not claims or ev_prop not in claims:
+            return "irrelevant"
+
+        claim_valid, *_ = cls._normalize_evidence_claim(val)
+        if not claim_valid:
             return "irrelevant"
 
         if ev_prop in parsed_constraints:
