@@ -37,6 +37,7 @@ class TTSActionAdapter:
         allow_simulation: bool = False,
         authority_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
         precondition_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
+        allow_legacy_string_ack: bool = False,
     ) -> None:
         self._provider_id = provider_id
         self._backend = backend
@@ -45,6 +46,7 @@ class TTSActionAdapter:
         self._allow_simulation = bool(allow_simulation) and not bool(require_backend)
         self._authority_verifier = authority_verifier
         self._precondition_verifier = precondition_verifier
+        self._allow_legacy_string_ack = bool(allow_legacy_string_ack)
         self.speech_history: list[str] = []
 
     @property
@@ -99,11 +101,14 @@ class TTSActionAdapter:
                 )
             try:
                 pre_out = self._precondition_verifier(intent)
-                pre_ok, pre_reason = (
-                    (bool(pre_out[0]), str(pre_out[1]))
-                    if isinstance(pre_out, tuple)
-                    else (bool(pre_out), "")
-                )
+                if pre_out is True:
+                    pre_ok, pre_reason = True, ""
+                elif isinstance(pre_out, tuple) and len(pre_out) >= 1 and pre_out[0] is True:
+                    pre_ok, pre_reason = True, ""
+                elif isinstance(pre_out, tuple) and len(pre_out) >= 2:
+                    pre_ok, pre_reason = False, str(pre_out[1])
+                else:
+                    pre_ok, pre_reason = False, "precondition verifier did not return strict True"
             except Exception as exc:
                 pre_ok, pre_reason = False, str(exc)
             if not pre_ok:
@@ -241,7 +246,9 @@ class TTSActionAdapter:
             )
 
         status, simulated_flag, effect, ack_err = parse_positive_backend_acknowledgement(
-            out, adapter_label="TTS synthesizer backend"
+            out,
+            adapter_label="TTS synthesizer backend",
+            allow_legacy_string_ack=self._allow_legacy_string_ack,
         )
         if status != ExecutionStatus.EXECUTED:
             return ExecutionResult(

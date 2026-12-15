@@ -3432,3 +3432,213 @@ async def test_hb071_canonical_persistent_boot_volatile_rejection_and_replay(
         )
     finally:
         sys2.close()
+
+
+@pytest.mark.asyncio
+async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_collision(
+    tmp_path: Path,
+) -> None:
+    """HB-071 counterexamples: running B recovers A's persisted trace across fence change, tenant paths unique, & pg fails closed."""
+    from hbllm.hcir.bytecode import InstructionStream
+    from hbllm.hcir.graph import GoalNode
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.skills.library_learner import LibraryLearner, StreamRecordOutcome
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+    from hbllm.hcir.world.option_discovery import SymbolicOptionDiscovery
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    learner_db = tmp_path / "shared_inbox.db"
+    dedup_db = tmp_path / "shared_dedup.db"
+
+    # Start two independent learners BEFORE either has accepted anything!
+    learner_a = LibraryLearner(ledger_db_path=learner_db, tenant_id="t_hb071")
+    learner_b = LibraryLearner(ledger_db_path=learner_db, tenant_id="t_hb071")
+
+    sys_boot = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_race",
+            tenant_id="t_hb071",
+            memory_dir=tmp_path / "w_race_dir",
+            load_core_priors=False,
+        )
+    )
+    try:
+        sys_boot.workspace.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_NODE,
+                    node_data=GoalNode(
+                        id="g_hb071_race",
+                        description="goal",
+                        scope=Scope(tenant_id="t_hb071"),
+                    ).model_dump(),
+                )
+            ],
+            author="test",
+        )
+        eng_a = SymbolicOptionDiscovery(
+            dedup_db_path=dedup_db,
+            receipt_lookup=sys_boot.services.receipt_lookup,
+            reservation_ttl_s=0.02,
+            tenant_id="t_hb071",
+        )
+        opt = eng_a.induce_option(
+            bottleneck="lock_1",
+            subgoal_sequence=("check", "unlock"),
+            option_id="opt_race_92ed",
+        )
+        opt_stream = InstructionStream.model_validate(opt.to_skill_node().bytecode_stream)
+        interp = HCIRInterpreter(
+            sys_boot.workspace, sys_boot.services, syscall_allowlist=SyscallAllowlist(strict=True)
+        )
+        res, rcpt = await interp.execute_with_receipt(opt_stream, scope_key="t_hb071:world_1")
+        assert res.success is True
+        rkey = f"{rcpt.execution_id}:{rcpt.compute_certificate_hash()}"
+
+        # Worker A reserves with fence 1, stages outbox, persists inbox on A, then crashes BEFORE commit!
+        assert eng_a._dedup_store is not None
+        f1 = eng_a._dedup_store.reserve_fenced(rkey, "worker-a", lease_ttl_s=0.02)
+        assert f1 == 1
+        assert eng_a._dedup_store.stage_outbox(
+            rkey,
+            option_id=opt.option_id,
+            tenant_id="t_hb071",
+            trial_id=rcpt.execution_id,
+            stream_json=opt_stream.model_dump_json(),
+            capabilities_json='["cognitive.query"]',
+            domain="option_discovery",
+            owner_id="worker-a",
+            fence_token=f1,
+        )
+        out_a = learner_a.record_stream(
+            opt_stream,
+            tenant_id="t_hb071",
+            receipt_key=rkey,
+            trial_id=rcpt.execution_id,
+            fence_token=f1,
+        )
+        assert out_a.accepted is True and out_a.durable_persisted is True
+
+        import time as _t
+
+        _t.sleep(0.05)
+
+        # Already-running worker B recovers with fence 2 WITHOUT re-instantiating B!
+        eng_b = SymbolicOptionDiscovery(
+            dedup_db_path=dedup_db,
+            receipt_lookup=sys_boot.services.receipt_lookup,
+            reservation_ttl_s=5.0,
+            tenant_id="t_hb071",
+        )
+        recovered = eng_b.recover_pending_outbox(learner_b, tenant_id="t_hb071")
+        assert len(recovered) == 1
+        assert recovered[0].accepted is True
+        assert eng_b._dedup_store is not None
+        assert eng_b._dedup_store.pending_outbox_entries() == []
+        assert len(learner_b.wake_traces) == 1
+
+        # Missing trial_id / fence_token or forged custom durable_persisted must be rejected
+        class _ForgedAckLearner:
+            def __init__(self, ret: StreamRecordOutcome) -> None:
+                self._ret = ret
+
+            def record_stream(self, stream: Any, **kwargs: Any) -> StreamRecordOutcome:
+                return self._ret
+
+        res2, rcpt2 = await interp.execute_with_receipt(opt_stream, scope_key="t_hb071:world_1")
+        assert res2.success is True
+        expected_out2 = rcpt2.outputs["return_value"]
+        missing_trial = eng_b.emit_to_library_learner(
+            opt,
+            _ForgedAckLearner(
+                StreamRecordOutcome(
+                    disposition="accepted",
+                    accepted=True,
+                    trace_id="wt_fake",
+                    receipt_key=f"{rcpt2.execution_id}:{rcpt2.compute_certificate_hash()}",
+                    trial_id=None,
+                    fence_token=1,
+                    durable_persisted=True,
+                )
+            ),
+            verified_receipt=rcpt2,
+            expected_scope="t_hb071:world_1",
+            expected_outcome=expected_out2,
+        )
+        assert missing_trial.accepted is False
+
+        # Collision-free tenant path encoding ('a/b' vs 'a_b')
+        sys_slash = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_col",
+                tenant_id="a/b",
+                memory_dir=tmp_path / "col_dir",
+                load_core_priors=False,
+            )
+        )
+        sys_under = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_col",
+                tenant_id="a_b",
+                memory_dir=tmp_path / "col_dir",
+                load_core_priors=False,
+            )
+        )
+        try:
+            assert sys_slash.services.dedup_db_path is not None
+            assert sys_under.services.dedup_db_path is not None
+            assert sys_slash.services.dedup_db_path != sys_under.services.dedup_db_path
+        finally:
+            sys_slash.close()
+            sys_under.close()
+    finally:
+        sys_boot.close()
+
+    # Postgres mode without SQLite span/learning path fails closed for durable receipt promotion
+    from tests.unit.hcir.test_postgres_stores import _SQLiteAsPgConn
+
+    pg_conn = _SQLiteAsPgConn()
+    sys_pg = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_pg_failclosed",
+            tenant_id="t_pg",
+            memory_dir=None,
+            enable_grounding=False,
+            load_core_priors=False,
+            postgres_connection=pg_conn,
+        )
+    )
+    try:
+        assert sys_pg.services.world_kernel is not None
+        sys_pg.workspace.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_NODE,
+                    node_data=GoalNode(
+                        id="g_pg_fc", description="goal", scope=Scope(tenant_id="t_pg")
+                    ).model_dump(),
+                )
+            ],
+            author="test",
+        )
+        opt_pg = sys_pg.services.world_kernel.option_discovery.induce_option(
+            bottleneck="pg_gate", subgoal_sequence=("a", "b"), option_id="opt_pg_fc"
+        )
+        interp_pg = HCIRInterpreter(
+            sys_pg.workspace, sys_pg.services, syscall_allowlist=SyscallAllowlist(strict=True)
+        )
+        p_stream = InstructionStream.model_validate(opt_pg.to_skill_node().bytecode_stream)
+        pres, prcpt = await interp_pg.execute_with_receipt(p_stream, scope_key="t_pg:w1")
+        assert pres.success is True
+        pg_out = sys_pg.services.world_kernel.option_discovery.emit_to_library_learner(
+            opt_pg,
+            sys_pg.engine.library_learner,
+            verified_receipt=prcpt,
+            expected_scope="t_pg:w1",
+            expected_outcome=prcpt.outputs["return_value"],
+        )
+        assert pg_out.accepted is False
+        assert "postgres" in pg_out.reason.lower() or "durable" in pg_out.reason.lower()
+    finally:
+        sys_pg.close()

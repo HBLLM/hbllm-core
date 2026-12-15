@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from hbllm.perception.providers.audio_types import SpeechResult, TemporalSpan
@@ -154,9 +156,9 @@ async def test_tts_action_adapter() -> None:
 
     spoken: list[str] = []
 
-    def _synth(text: str, _intent: ActionIntent) -> str:
+    def _synth(text: str, _intent: ActionIntent) -> dict[str, Any]:
         spoken.append(text)
-        return f"Spoke '{text}'"
+        return {"executed": True, "status": "executed", "actual_effect": f"Spoke '{text}'"}
 
     adapter = TTSActionAdapter(synthesizer=_synth)
     await adapter.initialize()
@@ -191,7 +193,11 @@ async def test_system_action_adapter() -> None:
     assert unwired_res.side_effects_observed == []
 
     adapter = SystemActionAdapter(
-        executor=lambda req: f"Executed {req.action_type} on {req.target}"
+        executor=lambda req: {
+            "executed": True,
+            "status": "executed",
+            "actual_effect": f"Executed {req.action_type} on {req.target}",
+        }
     )
     result = await adapter.execute(intent)
     assert result.success is True

@@ -68,6 +68,8 @@ class WorldKernel:
         receipt_lookup: ExecutionReceiptLookup | None = None,
         dedup_db_path: str | Path | None = None,
         tenant_id: str | None = None,
+        durable_learning_required: bool = False,
+        durable_learning_available: bool = False,
     ) -> None:
         self._workspace = workspace
         branch = getattr(workspace, "branch_name", "main")
@@ -85,6 +87,8 @@ class WorldKernel:
             receipt_lookup=receipt_lookup,
             dedup_db_path=dedup_db_path,
             tenant_id=tenant_id,
+            durable_learning_required=durable_learning_required,
+            durable_learning_available=durable_learning_available,
         )
         self.transition_kb = TransitionKnowledgeBase()
         self._epistemic_engine: Any | None = None

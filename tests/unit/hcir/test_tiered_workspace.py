@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -726,6 +727,82 @@ class TestTieredTransferSafetyLA01LA02:
         assert t_int_restarted.reconcile_pending_transfers() == 1
         assert t_int_restarted.persistent.get_node("g_int") is not None
         assert not t_int_restarted.pending_transfers
+
+    def test_la02_sqlite_cross_instance_crash_and_exact_tx_qualification(
+        self, tmp_path: Path
+    ) -> None:
+        """LA-02 qualification: independent TieredWorkspace instances over SQLiteEventStore preserve exact transfer tx identity."""
+        from hbllm.hcir.stores import EventType
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+        from hbllm.hcir.workspace_tiers import _node_state_digest
+
+        db_path = tmp_path / "la02_shared.db"
+        store_a = SQLiteEventStore(db_path)
+        t_a = TieredWorkspace(persistent_store=store_a)
+        node = GoalNode(id="g_sq", description="Durable SQLite node")
+        _seed_node(t_a.persistent, node)
+        digest = _node_state_digest(node)
+
+        # Simulate destination commit occurring under tx_real, followed by unrelated node replacement with SAME content in dest
+        t_a.persistent.snapshot_manager.record_kernel_event(
+            EventType.TRANSACTION_COMMITTED,
+            {
+                "tier_transfer_ledger": True,
+                "transfer_id": "xfer_sq_1",
+                "phase": "dest_committed",
+                "node_id": "g_sq",
+                "from_tier": str(WorkspaceTier.PERSISTENT),
+                "to_tier": str(WorkspaceTier.BRAIN),
+                "src_digest": digest,
+                "dest_tx_id": "tx_expected_dest",
+                "dest_after_version": 1,
+            },
+            author="test",
+        )
+        store_a.close()
+
+        store_b = SQLiteEventStore(db_path)
+        t_b = TieredWorkspace(persistent_store=store_b)
+        try:
+            _seed_node(t_b.persistent, node)
+            _seed_node(t_b.brain, node)
+            # Superseding transfer touches brain at version 2 -> stale xfer_sq_1 MUST NOT delete source
+            t_b.brain.snapshot_manager.record_kernel_event(
+                EventType.TRANSACTION_COMMITTED,
+                {
+                    "tier_transfer_ledger": True,
+                    "transfer_id": "xfer_sq_2",
+                    "phase": "dest_committed",
+                    "node_id": "g_sq",
+                    "from_tier": str(WorkspaceTier.PERSISTENT),
+                    "to_tier": str(WorkspaceTier.BRAIN),
+                    "dest_after_version": 2,
+                },
+                author="test",
+            )
+            assert any(p.transfer_id == "xfer_sq_1" for p in t_b.pending_transfers)
+            assert t_b.reconcile_pending_transfers() == 0
+            assert t_b.persistent.get_node("g_sq") is not None
+            assert any(
+                u.transfer_id == "xfer_sq_1" and u.reason == "reconcile_dest_missing_or_diverged"
+                for u in t_b.unresolved_transfers
+            )
+
+            # Failing durable write-ahead intent_started aborts BEFORE mutating destination!
+            _seed_node(t_b.persistent, GoalNode(id="g_wal_fail", description="Must stay put"))
+            orig_rec = t_b.persistent.snapshot_manager.record_kernel_event
+
+            def _fail_append(*args: Any, **kwargs: Any) -> None:
+                raise OSError("disk full on WAL intent")
+
+            t_b.persistent.snapshot_manager.record_kernel_event = _fail_append  # type: ignore[method-assign]
+            with pytest.raises(RuntimeError, match="Durable tier transfer ledger write failed"):
+                t_b.demote("g_wal_fail", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            t_b.persistent.snapshot_manager.record_kernel_event = orig_rec  # type: ignore[method-assign]
+            assert t_b.brain.get_node("g_wal_fail") is None
+            assert t_b.persistent.get_node("g_wal_fail") is not None
+        finally:
+            store_b.close()
 
 
 class TestCrossTierQueryBoundariesLA03:

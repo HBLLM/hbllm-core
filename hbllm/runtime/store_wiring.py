@@ -6,6 +6,46 @@ from pathlib import Path
 from typing import Any
 
 
+def resolve_learning_storage(
+    memory_dir: Path | str | None | object,
+    *,
+    default_dir_marker: object,
+    world_id: str,
+    postgres_dsn: str | None,
+    postgres_connection: Any | None,
+) -> tuple[Path | None, bool, bool]:
+    """Resolve persistent learning directory independently of span storage.
+
+    Returns ``(learning_dir, durable_learning_required, durable_learning_available)``.
+    In PostgreSQL deployments, receipt-backed durable learning fails closed unless
+    dedicated shared durable learning storage is configured (avoiding unshared local SQLite).
+    """
+    use_postgres = postgres_connection is not None or bool(postgres_dsn and postgres_dsn.strip())
+    if use_postgres:
+        return None, True, False
+    if memory_dir is default_dir_marker:
+        return Path.home() / ".hbllm" / "worlds" / world_id, True, True
+    if memory_dir is not None:
+        return Path(str(memory_dir)), True, True
+    return None, False, False
+
+
+def learning_storage_kwargs(cfg: Any, default_dir_marker: object) -> dict[str, Any]:
+    """Return compact `KernelServices.create_default` kwargs for learning durability."""
+    learning_dir, req, avail = resolve_learning_storage(
+        cfg.memory_dir,
+        default_dir_marker=default_dir_marker,
+        world_id=cfg.world_id,
+        postgres_dsn=cfg.postgres_dsn,
+        postgres_connection=cfg.postgres_connection,
+    )
+    return {
+        "learning_db_dir": learning_dir,
+        "durable_learning_required": req,
+        "durable_learning_available": avail,
+    }
+
+
 def open_runtime_stores(
     memory_dir: Path | str | None | object,
     *,

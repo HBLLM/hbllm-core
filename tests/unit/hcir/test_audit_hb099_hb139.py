@@ -941,6 +941,110 @@ async def test_hb119_hb127_cognition_contracts_and_symbolic_adapter_evaluation()
 
 
 @pytest.mark.asyncio
+async def test_hb119_exact_claim_operator_value_and_polarity_counterexamples() -> None:
+    """HB-119 counterexamples: inequality contradiction, missing value/polarity, & multi-constraint conflicts."""
+    from hbllm.runtime.adapters.cognition.symbolic_adapter import SymbolicCognitionAdapter
+    from hbllm.runtime.providers.cognition import CognitionRequest
+
+    # 1. Inequality constraint x != 1 with observed value 1 must NOT be classified as supporting!
+    ineq_adapter = SymbolicCognitionAdapter(
+        evidence_store={
+            "ev_eq1": {
+                "proposition": "x",
+                "value": 1,
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_no_val": {
+                "proposition": "x",
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+            "ev_flag_no_pol": {
+                "proposition": "active",
+                "supports": True,
+                "tenant_id": "t1",
+                "scope": "s1",
+            },
+        }
+    )
+
+    res_ineq_contra = await ineq_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"x": 2, "tenant_id": "t1", "scope": "s1"},
+            constraints=["x != 1"],
+            evidence_refs=["ev_eq1"],
+        )
+    )
+    assert res_ineq_contra.confidence == 0.0
+    assert res_ineq_contra.evidence_produced == []
+
+    # 2. Missing value for value-comparison constraint (x == 2) cannot be treated as support
+    res_missing_val = await ineq_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"x": 2, "tenant_id": "t1", "scope": "s1"},
+            constraints=["x == 2"],
+            evidence_refs=["ev_no_val"],
+        )
+    )
+    assert res_missing_val.confidence == 0.0
+    assert res_missing_val.evidence_produced == []
+
+    # 3. Boolean negated constraint ('not active') with missing polarity/value cannot support
+    res_missing_pol = await ineq_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"active": False, "tenant_id": "t1", "scope": "s1"},
+            constraints=["not active"],
+            evidence_refs=["ev_flag_no_pol"],
+        )
+    )
+    assert res_missing_pol.confidence == 0.0
+    assert res_missing_pol.evidence_produced == []
+
+    # 4. Multiple constraints for same subject (x != 1 and x == 2) with ev_eq1 (value=1) fails closed
+    res_multi = await ineq_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"x": 2, "tenant_id": "t1", "scope": "s1"},
+            constraints=["x != 1", "x == 2"],
+            evidence_refs=["ev_eq1"],
+        )
+    )
+    assert res_multi.confidence == 0.0
+    assert res_multi.evidence_produced == []
+
+    # 5. Authenticated adapter tenant/scope rejects spoofed caller summary tenant mismatch
+    auth_adapter = SymbolicCognitionAdapter(
+        evidence_store={
+            "ev_good": {
+                "proposition": "x",
+                "operator": "==",
+                "value": 2,
+                "supports": True,
+                "tenant_id": "real_tenant",
+                "scope": "real_scope",
+            }
+        },
+        trusted_tenant_id="real_tenant",
+        trusted_scope="real_scope",
+    )
+    spoofed_res = await auth_adapter.reason(
+        CognitionRequest(
+            intent="verify",
+            cognitive_state_summary={"x": 2, "tenant_id": "other_tenant", "scope": "real_scope"},
+            constraints=["x == 2"],
+            evidence_refs=["ev_good"],
+        )
+    )
+    assert spoofed_res.confidence == 0.0
+
+
+@pytest.mark.asyncio
 async def test_hb120_hb121_hb122_perception_adapters_honest_ranking_provenance_and_egress(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

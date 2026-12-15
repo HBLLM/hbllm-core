@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import math
+import sqlite3
 import threading
 import time
 import uuid
@@ -682,10 +684,14 @@ class SymbolicOptionDiscovery:
         dedup_db_path: str | Path | None = None,
         reservation_ttl_s: float = 30.0,
         tenant_id: str | None = None,
+        durable_learning_required: bool = False,
+        durable_learning_available: bool = False,
     ) -> None:
         self.discovered_options: dict[str, DiscoveredOption] = {}
         self._receipt_lookup: ExecutionReceiptLookup | None = receipt_lookup
         self._tenant_id: str | None = tenant_id
+        self._durable_learning_required: bool = bool(durable_learning_required)
+        self._durable_learning_available: bool = bool(durable_learning_available)
         self._instance_id: str = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._in_flight_receipt_keys: set[str] = set()
@@ -735,22 +741,24 @@ class SymbolicOptionDiscovery:
         receipt_key: str,
         trial_id: str,
         fence_token: int | None,
+        expected_stream_digest: str,
         require_durable: bool,
+        learner: Any | None = None,
     ) -> StreamRecordOutcome:
-        """Verify learner acknowledgement matches exact receipt, trial, fence, and durability."""
+        """Verify learner acknowledgement binds exact receipt, trial, digest, fence, and durability."""
         if not outcome.accepted or outcome.disposition not in ("accepted", "already_accepted"):
             return outcome
-        if outcome.receipt_key != receipt_key:
+        if not outcome.trace_id or outcome.receipt_key != receipt_key:
             return StreamRecordOutcome(
                 disposition="rejected",
                 accepted=False,
-                reason=f"mismatched_ack_receipt_key:{outcome.receipt_key!r}",
+                reason=f"mismatched_ack_receipt_or_trace:{outcome.receipt_key!r}",
                 trace_id=outcome.trace_id,
                 receipt_key=receipt_key,
                 trial_id=trial_id,
                 fence_token=fence_token,
             )
-        if outcome.trial_id is not None and outcome.trial_id != trial_id:
+        if not outcome.trial_id or outcome.trial_id != trial_id:
             return StreamRecordOutcome(
                 disposition="rejected",
                 accepted=False,
@@ -760,30 +768,74 @@ class SymbolicOptionDiscovery:
                 trial_id=trial_id,
                 fence_token=fence_token,
             )
-        if (
-            fence_token is not None
-            and outcome.fence_token is not None
-            and outcome.fence_token != fence_token
-        ):
+        if outcome.stream_digest != expected_stream_digest:
             return StreamRecordOutcome(
                 disposition="rejected",
                 accepted=False,
-                reason=f"mismatched_ack_fence_token:{outcome.fence_token!r}",
+                reason="mismatched_ack_stream_digest",
                 trace_id=outcome.trace_id,
                 receipt_key=receipt_key,
                 trial_id=trial_id,
                 fence_token=fence_token,
             )
-        if require_durable and not outcome.durable_persisted:
-            return StreamRecordOutcome(
-                disposition="rejected",
-                accepted=False,
-                reason="volatile_learner_with_durable_outbox",
-                trace_id=outcome.trace_id,
-                receipt_key=receipt_key,
-                trial_id=trial_id,
-                fence_token=fence_token,
-            )
+        if fence_token is not None:
+            if (
+                outcome.fence_token is None
+                or isinstance(outcome.fence_token, bool)
+                or not isinstance(outcome.fence_token, int)
+                or outcome.fence_token <= 0
+            ):
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason=f"missing_or_invalid_ack_fence_token:{outcome.fence_token!r}",
+                    trace_id=outcome.trace_id,
+                    receipt_key=receipt_key,
+                    trial_id=trial_id,
+                    fence_token=fence_token,
+                )
+            if outcome.disposition == "accepted" and outcome.fence_token != fence_token:
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason=f"mismatched_ack_fence_token:{outcome.fence_token!r}",
+                    trace_id=outcome.trace_id,
+                    receipt_key=receipt_key,
+                    trial_id=trial_id,
+                    fence_token=fence_token,
+                )
+            # Reconciled already_accepted rows retain immutable historical acceptance fence <= current recovery lease
+            if outcome.disposition == "already_accepted" and outcome.fence_token > fence_token:
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason=f"future_ack_fence_token:{outcome.fence_token!r}",
+                    trace_id=outcome.trace_id,
+                    receipt_key=receipt_key,
+                    trial_id=trial_id,
+                    fence_token=fence_token,
+                )
+        if require_durable:
+            if not outcome.durable_persisted:
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason="volatile_learner_with_durable_outbox",
+                    trace_id=outcome.trace_id,
+                    receipt_key=receipt_key,
+                    trial_id=trial_id,
+                    fence_token=fence_token,
+                )
+            if learner is not None and not isinstance(learner, LibraryLearner):
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason="unverified_custom_durable_claim",
+                    trace_id=outcome.trace_id,
+                    receipt_key=receipt_key,
+                    trial_id=trial_id,
+                    fence_token=fence_token,
+                )
         return outcome
 
     def _query_learner_status(
@@ -794,6 +846,7 @@ class SymbolicOptionDiscovery:
         tenant_id: str | None,
         trial_id: str,
         fence_token: int | None,
+        expected_stream_digest: str,
     ) -> StreamRecordOutcome | None:
         try:
             query_fn = learner.query_receipt_status
@@ -803,6 +856,15 @@ class SymbolicOptionDiscovery:
             return None
         try:
             res = query_fn(receipt_key, tenant_id=tenant_id)
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            return StreamRecordOutcome(
+                disposition="unknown",
+                accepted=False,
+                reason=f"sink_query_io_error:{type(exc).__name__}",
+                receipt_key=receipt_key,
+                trial_id=trial_id,
+                fence_token=fence_token,
+            )
         except Exception:
             return None
         if isinstance(res, StreamRecordOutcome):
@@ -811,7 +873,9 @@ class SymbolicOptionDiscovery:
                 receipt_key=receipt_key,
                 trial_id=trial_id,
                 fence_token=fence_token,
+                expected_stream_digest=expected_stream_digest,
                 require_durable=self._dedup_store is not None,
+                learner=learner,
             )
         return None
 
@@ -827,6 +891,7 @@ class SymbolicOptionDiscovery:
         trial_id: str,
         fence_token: int | None,
         fence_checker: Callable[[], bool] | None,
+        expected_stream_digest: str,
     ) -> StreamRecordOutcome:
         """Pass verified handoff metadata and require typed exact-bound acknowledgement."""
         kwargs: dict[str, Any] = {
@@ -840,48 +905,57 @@ class SymbolicOptionDiscovery:
             "fence_token": fence_token,
             "fence_checker": fence_checker,
         }
-        if isinstance(learner, LibraryLearner):
-            return self._validate_learner_outcome(
-                learner.record_stream(stream, **kwargs),
-                receipt_key=receipt_key,
-                trial_id=trial_id,
-                fence_token=fence_token,
-                require_durable=self._dedup_store is not None,
-            )
         try:
-            sig = inspect.signature(learner.record_stream)
-            accepts_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            if not accepts_var_kw:
-                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
-        except (TypeError, ValueError):
-            pass
-        raw = learner.record_stream(stream, **kwargs)
-        if isinstance(raw, StreamRecordOutcome):
-            return self._validate_learner_outcome(
-                raw,
-                receipt_key=receipt_key,
-                trial_id=trial_id,
-                fence_token=fence_token,
-                require_durable=self._dedup_store is not None,
-            )
-        if raw is False:
+            if isinstance(learner, LibraryLearner):
+                raw_outcome = learner.record_stream(stream, **kwargs)
+            else:
+                try:
+                    sig = inspect.signature(learner.record_stream)
+                    accepts_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                    if not accepts_var_kw:
+                        kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+                except (TypeError, ValueError):
+                    pass
+                raw = learner.record_stream(stream, **kwargs)
+                if isinstance(raw, StreamRecordOutcome):
+                    raw_outcome = raw
+                elif raw is False:
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="custom_rejected",
+                        receipt_key=receipt_key,
+                        trial_id=trial_id,
+                        fence_token=fence_token,
+                    )
+                else:
+                    return StreamRecordOutcome(
+                        disposition="unknown",
+                        accepted=False,
+                        reason="untyped_or_unacknowledged_return",
+                        receipt_key=receipt_key,
+                        trial_id=trial_id,
+                        fence_token=fence_token,
+                    )
+        except (OSError, sqlite3.Error) as exc:
             return StreamRecordOutcome(
-                disposition="rejected",
+                disposition="unknown",
                 accepted=False,
-                reason="custom_rejected",
+                reason=f"sink_write_io_error:{type(exc).__name__}",
                 receipt_key=receipt_key,
                 trial_id=trial_id,
                 fence_token=fence_token,
             )
-        return StreamRecordOutcome(
-            disposition="unknown",
-            accepted=False,
-            reason="untyped_or_unacknowledged_return",
+        return self._validate_learner_outcome(
+            raw_outcome,
             receipt_key=receipt_key,
             trial_id=trial_id,
             fence_token=fence_token,
+            expected_stream_digest=expected_stream_digest,
+            require_durable=self._dedup_store is not None,
+            learner=learner,
         )
 
     def emit_to_library_learner(
@@ -961,6 +1035,16 @@ class SymbolicOptionDiscovery:
             f"{verified_receipt.execution_id}:{verified_receipt.compute_certificate_hash()}"
         )
         resolved_trial = trial_id or verified_receipt.execution_id
+        if self._durable_learning_required and not self._durable_learning_available:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="durable_learning_unavailable_for_postgres_deployment",
+                receipt_key=receipt_key,
+                trial_id=resolved_trial,
+            )
+        stream_json_str = stream.model_dump_json()
+        expected_stream_digest = hashlib.sha256(stream_json_str.encode()).hexdigest()
         with self._lock:
             if (
                 receipt_key in self._recorded_receipt_keys
@@ -1030,6 +1114,7 @@ class SymbolicOptionDiscovery:
                     trial_id=resolved_trial,
                     fence_token=fence_token,
                     fence_checker=_check_fence,
+                    expected_stream_digest=expected_stream_digest,
                 )
             except BaseException:
                 if self._dedup_store is not None:
@@ -1045,6 +1130,7 @@ class SymbolicOptionDiscovery:
                     tenant_id=bound_tenant,
                     trial_id=resolved_trial,
                     fence_token=fence_token,
+                    expected_stream_digest=expected_stream_digest,
                 )
                 if queried is not None and queried.accepted:
                     outcome = queried
@@ -1124,13 +1210,15 @@ class SymbolicOptionDiscovery:
             fence_token = self._dedup_store.reserve_fenced(receipt_key, owner_token)
             if fence_token is None:
                 continue
-            stream = InstructionStream.model_validate_json(str(entry["stream_json"]))
+            stream_raw = str(entry["stream_json"])
+            stream = InstructionStream.model_validate_json(stream_raw)
+            expected_digest = hashlib.sha256(stream.model_dump_json().encode()).hexdigest()
             restaged = self._dedup_store.stage_outbox(
                 receipt_key,
                 option_id=str(entry["option_id"]),
                 tenant_id=str(entry_tenant or ""),
                 trial_id=trial_id,
-                stream_json=str(entry["stream_json"]),
+                stream_json=stream_raw,
                 capabilities_json=json.dumps(list(entry["capabilities_used"])),
                 domain=str(entry["domain"] or "option_discovery"),
                 owner_id=owner_token,
@@ -1167,6 +1255,7 @@ class SymbolicOptionDiscovery:
                     tenant_id=entry_tenant,
                     trial_id=trial_id,
                     fence_token=fence_token,
+                    expected_stream_digest=expected_digest,
                 )
                 if queried is not None and queried.accepted:
                     outcome = queried
@@ -1183,6 +1272,7 @@ class SymbolicOptionDiscovery:
                         trial_id=trial_id,
                         fence_token=fence_token,
                         fence_checker=_check_fence,
+                        expected_stream_digest=expected_digest,
                     )
                 except BaseException:
                     self._dedup_store.release_reservation(

@@ -39,12 +39,14 @@ class SystemActionAdapter:
         allow_simulation: bool = False,
         authority_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
         precondition_verifier: Callable[[ActionIntent], bool | tuple[bool, str]] | None = None,
+        allow_legacy_string_ack: bool = False,
     ) -> None:
         self._provider_id = provider_id
         self._executor = executor
         self._allow_simulation = bool(allow_simulation)
         self._authority_verifier = authority_verifier
         self._precondition_verifier = precondition_verifier
+        self._allow_legacy_string_ack = bool(allow_legacy_string_ack)
         self.executed_commands: list[dict[str, Any]] = []
 
     @property
@@ -114,11 +116,14 @@ class SystemActionAdapter:
                 )
             try:
                 pre_out = self._precondition_verifier(intent)
-                pre_ok, pre_reason = (
-                    (bool(pre_out[0]), str(pre_out[1]))
-                    if isinstance(pre_out, tuple)
-                    else (bool(pre_out), "")
-                )
+                if pre_out is True:
+                    pre_ok, pre_reason = True, ""
+                elif isinstance(pre_out, tuple) and len(pre_out) >= 1 and pre_out[0] is True:
+                    pre_ok, pre_reason = True, ""
+                elif isinstance(pre_out, tuple) and len(pre_out) >= 2:
+                    pre_ok, pre_reason = False, str(pre_out[1])
+                else:
+                    pre_ok, pre_reason = False, "precondition verifier did not return strict True"
             except Exception as exc:
                 pre_ok, pre_reason = False, str(exc)
             if not pre_ok:
@@ -147,6 +152,32 @@ class SystemActionAdapter:
                 duration_ms=(time.perf_counter() - start_time) * 1000.0,
                 provider_id=self._provider_id,
             )
+
+        if self._authority_verifier is not None:
+            try:
+                auth_out = self._authority_verifier(intent)
+                if auth_out is True:
+                    auth_ok, auth_reason = True, ""
+                elif isinstance(auth_out, tuple) and len(auth_out) >= 1 and auth_out[0] is True:
+                    auth_ok, auth_reason = True, ""
+                elif isinstance(auth_out, tuple) and len(auth_out) >= 2:
+                    auth_ok, auth_reason = False, str(auth_out[1])
+                else:
+                    auth_ok, auth_reason = False, "authority verifier did not return strict True"
+            except Exception as exc:
+                auth_ok, auth_reason = False, str(exc)
+            if not auth_ok:
+                return ExecutionResult(
+                    success=False,
+                    action_type=intent.action_type,
+                    execution_status=ExecutionStatus.FAILED,
+                    error=(
+                        f"Authority verification denied '{intent.action_type}'"
+                        f"{': ' + auth_reason if auth_reason else ''}"
+                    ),
+                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
 
         if self._executor is None:
             if not is_privileged and self._allow_simulation:
@@ -191,28 +222,6 @@ class SystemActionAdapter:
                 provider_id=self._provider_id,
             )
 
-        if self._authority_verifier is not None:
-            try:
-                auth_out = self._authority_verifier(intent)
-                if isinstance(auth_out, tuple):
-                    auth_ok, auth_reason = bool(auth_out[0]), str(auth_out[1])
-                else:
-                    auth_ok, auth_reason = bool(auth_out), ""
-            except Exception as exc:
-                auth_ok, auth_reason = False, str(exc)
-            if not auth_ok:
-                return ExecutionResult(
-                    success=False,
-                    action_type=intent.action_type,
-                    execution_status=ExecutionStatus.FAILED,
-                    error=(
-                        f"Authority verification denied '{intent.action_type}'"
-                        f"{': ' + auth_reason if auth_reason else ''}"
-                    ),
-                    duration_ms=(time.perf_counter() - start_time) * 1000.0,
-                    provider_id=self._provider_id,
-                )
-
         try:
             out = self._executor(intent)
             if asyncio.iscoroutine(out):
@@ -245,7 +254,9 @@ class SystemActionAdapter:
             )
 
         status, simulated_flag, observed_effect, ack_err = parse_positive_backend_acknowledgement(
-            out, adapter_label="System executor"
+            out,
+            adapter_label="System executor",
+            allow_legacy_string_ack=self._allow_legacy_string_ack,
         )
         if status != ExecutionStatus.EXECUTED:
             return ExecutionResult(

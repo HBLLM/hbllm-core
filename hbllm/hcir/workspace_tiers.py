@@ -728,7 +728,11 @@ class TieredWorkspace:
 
     @staticmethod
     def _has_source_remove_evidence(
-        source_ws: HCIRWorkspaceState, node_id: str, *, after_seq: int
+        source_ws: HCIRWorkspaceState,
+        node_id: str,
+        *,
+        after_seq: int,
+        transfer_id: str | None = None,
     ) -> bool:
         """Confirm durable NODE_REMOVED evidence exists in source event log after `after_seq`."""
         store = source_ws.event_store
@@ -744,8 +748,16 @@ class TieredWorkspace:
         for ev in events:
             data = ev.data if isinstance(ev.data, dict) else {}
             if ev.event_type == EventType.NODE_REMOVED and str(data.get("node_id", "")) == node_id:
+                meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                ev_xfer = str(meta.get("transfer_id", "") or data.get("transfer_id", "") or "")
+                if transfer_id and ev_xfer and ev_xfer != transfer_id:
+                    continue
                 return True
             if ev.event_type == EventType.TRANSACTION_COMMITTED:
+                meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                ev_xfer = str(meta.get("transfer_id", "") or data.get("transfer_id", "") or "")
+                if transfer_id and ev_xfer and ev_xfer != transfer_id:
+                    continue
                 if any(
                     str(op.get("op", "")) == "remove_node" and str(op.get("node_id", "")) == node_id
                     for op in (data.get("operations") or ())
@@ -758,7 +770,7 @@ class TieredWorkspace:
     def _confirm_dest_transfer_evidence(
         dest_ws: HCIRWorkspaceState, intent: TierTransferIntent
     ) -> bool:
-        """Prove destination node exists, matches copied digest, and agrees with transfer revision."""
+        """Prove destination node exists, matches copied digest, and agrees with transfer revision/tx."""
         dest_node = dest_ws.get_node(intent.node_id)
         if dest_node is None or not intent.src_digest:
             return False
@@ -769,6 +781,23 @@ class TieredWorkspace:
         if intent.dest_before_version > 0 and dest_ws.current_version <= intent.dest_before_version:
             if intent.dest_after_version <= 0:
                 return False
+        store = dest_ws.event_store
+        if store is not None:
+            try:
+                events = store.get_events(event_types=[EventType.TRANSACTION_COMMITTED])
+            except Exception:
+                events = []
+            for ev in events:
+                data = ev.data if isinstance(ev.data, dict) else {}
+                if (
+                    data.get("tier_transfer_ledger")
+                    and str(data.get("node_id", "")) == intent.node_id
+                    and str(data.get("transfer_id", "")) not in ("", intent.transfer_id)
+                    and str(data.get("phase", "")) == "dest_committed"
+                ):
+                    # Later overwriting transfer touched this destination node
+                    if int(data.get("dest_after_version", 0)) > intent.dest_after_version:
+                        return False
         return True
 
     def _hydrate_transfer_ledger(self) -> None:
@@ -1496,7 +1525,7 @@ class TieredWorkspace:
             if source_exc is not None and source_ws.get_node(node_id) is None:
                 dest_current = dest_ws.get_node(node_id)
                 durable_removed = self._has_source_remove_evidence(
-                    source_ws, node_id, after_seq=src_seq_before
+                    source_ws, node_id, after_seq=src_seq_before, transfer_id=transfer_id
                 )
                 if (
                     durable_removed

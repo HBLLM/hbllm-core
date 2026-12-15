@@ -138,9 +138,30 @@ def test_hb084_system_action_adapter_privileges_and_executor() -> None:
     # With injected executor & admin auth, privileged action succeeds honestly
     calls: list[str] = []
 
-    def _exec(intent: ActionIntent) -> str:
+    def _exec(intent: ActionIntent) -> dict[str, Any]:
         calls.append(intent.target)
-        return "deleted"
+        return {"executed": True, "status": "executed", "actual_effect": "deleted"}
+
+    # Legacy string protocol opt-in accepts verified protocol strings while blocking denied/queued
+    legacy_wired = SystemActionAdapter(
+        executor=lambda _i: "deleted_legacy", allow_legacy_string_ack=True
+    )
+    assert (
+        asyncio.run(
+            legacy_wired.execute(
+                ActionIntent(action_type="notify", target="u", authorization="user")
+            )
+        ).execution_status
+        == "executed"
+    )
+    assert (
+        asyncio.run(
+            SystemActionAdapter(
+                executor=lambda _i: "permission denied: u", allow_legacy_string_ack=True
+            ).execute(ActionIntent(action_type="notify", target="u", authorization="user"))
+        ).success
+        is False
+    )
 
     # Privileged action WITHOUT bound authority_verifier is denied even if label says admin
     unverified_priv = SystemActionAdapter(executor=_exec)
@@ -300,9 +321,9 @@ def test_hb084_tts_adapter_validates_constraints_and_backend() -> None:
     # Wired synthesizer backend executes honestly and rejects False / None / failing outputs
     spoken: list[str] = []
 
-    def _synth(txt: str, _i: ActionIntent) -> str:
+    def _synth(txt: str, _i: ActionIntent) -> dict[str, Any]:
         spoken.append(txt)
-        return f"Audio: {txt}"
+        return {"executed": True, "status": "executed", "actual_effect": f"Audio: {txt}"}
 
     wired_tts = TTSActionAdapter(synthesizer=_synth)
     real_res = asyncio.run(
@@ -348,6 +369,46 @@ def test_hb084_tts_adapter_validates_constraints_and_backend() -> None:
     )
     assert strict_res.success is False
     assert strict_res.execution_status == "unavailable"
+
+
+def test_hb084_strict_positive_ack_blocks_ambiguous_strings_and_nonbool_effects() -> None:
+    """HB-084 counterexamples: ambiguous strings, queued status, boolean/list effects, & truthy auth strings rejected."""
+    for ambiguous in (
+        "permission denied: /tmp/x",
+        "queued",
+        "not executed",
+        "pending",
+        "accepted",
+        {"success": True, "actual_effect": False},
+        {"success": True, "actual_effect": []},
+        {"success": True, "actual_effect": ["item"]},
+        {"success": True, "status": "queued", "actual_effect": "queued for later"},
+    ):
+        res_sys = asyncio.run(
+            SystemActionAdapter(executor=lambda _i, _v=ambiguous: _v).execute(
+                ActionIntent(action_type="notify", target="dashboard", authorization="user")
+            )
+        )
+        assert res_sys.success is False
+        assert res_sys.execution_status != "executed"
+        assert res_sys.side_effects_observed == []
+
+    # Arbitrary truthy non-bool authority response ('yes', 1) must be rejected (strict is True required)
+    for bad_auth in ("yes", 1, ["admin"]):
+        res_auth = asyncio.run(
+            SystemActionAdapter(
+                executor=lambda _i: {
+                    "executed": True,
+                    "status": "executed",
+                    "actual_effect": "deleted",
+                },
+                authority_verifier=lambda _i, _a=bad_auth: _a,  # type: ignore[arg-type,return-value]
+            ).execute(
+                ActionIntent(action_type="delete_file", target="/tmp/x", authorization="admin")
+            )
+        )
+        assert res_auth.success is False
+        assert res_auth.execution_status == "failed"
 
 
 # ── HB-085 & HB-086: ProviderRegistry + CognitiveBudgetEngine ────────────────

@@ -25,6 +25,7 @@ from hbllm.runtime.store_wiring import (
     count_consolidated_skills,
     flush_persistent_stores,
     hydrate_and_recover_runtime,
+    learning_storage_kwargs,
     open_runtime_stores,
     summarize_skill_inventory,
 )
@@ -222,6 +223,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             commit_authority_registry=authority_registry,
             span_store=pg_span_store,
             span_store_db_path=span_store_db_path,
+            **learning_storage_kwargs(cfg, _DEFAULT_DIR_MARKER),
         )
         services.commit_authority_registry = authority_registry
 

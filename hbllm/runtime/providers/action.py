@@ -143,13 +143,40 @@ class ExecutionResult(BaseModel):
         return self
 
 
+_NON_COMPLETED_STATUSES = frozenset(
+    {"queued", "pending", "accepted", "scheduled", "deferred", "submitted", "in_progress"}
+)
+_NEGATIVE_WORDS = frozenset(
+    {
+        "false",
+        "failed",
+        "failure",
+        "error",
+        "denied",
+        "unavailable",
+        "rejected",
+        "refused",
+        "blocked",
+        "unauthorized",
+        "not executed",
+        "timeout",
+        "timed out",
+    }
+)
+
+
 def parse_positive_backend_acknowledgement(
-    out: Any, *, adapter_label: str
+    out: Any,
+    *,
+    adapter_label: str,
+    allow_legacy_string_ack: bool = False,
 ) -> tuple[ExecutionStatus, bool, str, str]:
-    """Validate backend return value under a strict positive-acknowledgement contract.
+    """Validate backend return value under a strict typed positive-acknowledgement contract.
 
     Returns ``(execution_status, simulated, actual_effect, error_message)``.
-    Never manufactures synthetic observed effect text when a backend omits confirmation.
+    Ambiguous free-form strings default to ``UNKNOWN`` unless ``allow_legacy_string_ack``
+    is explicitly opted in by a trusted protocol wrapper, and known negative/non-completed
+    tokens (e.g. ``queued``, ``not executed``, ``permission denied``) are never accepted.
     """
     from collections.abc import Mapping
 
@@ -169,13 +196,6 @@ def parse_positive_backend_acknowledgement(
         if not cleaned:
             return ExecutionStatus.UNKNOWN, False, "", f"{adapter_label} returned empty string"
         low = cleaned.lower()
-        if low in ("false", "failed", "error", "denied", "unavailable", "rejected"):
-            return (
-                ExecutionStatus.FAILED,
-                False,
-                "",
-                f"{adapter_label} reported failure string '{cleaned}'",
-            )
         if low == "unknown":
             return ExecutionStatus.UNKNOWN, False, "", f"{adapter_label} returned unknown status"
         if low == "simulated" or low.startswith("simulated:"):
@@ -185,23 +205,47 @@ def parse_positive_backend_acknowledgement(
                 cleaned,
                 f"{adapter_label} reported simulated outcome",
             )
+        if any(tok in low for tok in _NEGATIVE_WORDS):
+            return (
+                ExecutionStatus.FAILED,
+                False,
+                "",
+                f"{adapter_label} reported failure string '{cleaned}'",
+            )
+        if low in _NON_COMPLETED_STATUSES or any(
+            low.startswith(st + ":") or low.startswith(st + " ") for st in _NON_COMPLETED_STATUSES
+        ):
+            return (
+                ExecutionStatus.UNKNOWN,
+                False,
+                "",
+                f"{adapter_label} returned non-completed status string '{cleaned}'",
+            )
+        if not allow_legacy_string_ack:
+            return (
+                ExecutionStatus.UNKNOWN,
+                False,
+                "",
+                f"{adapter_label} returned untyped string without structured positive acknowledgement",
+            )
         return ExecutionStatus.EXECUTED, False, cleaned, ""
 
     if isinstance(out, Mapping):
         raw_status = str(out.get("status", "")).strip().lower()
+        is_simulated = out.get("simulated") is True or raw_status == "simulated"
         has_positive_flag = (
-            out.get("success") is True
+            out.get("executed") is True
+            or out.get("success") is True
             or out.get("ok") is True
-            or out.get("executed") is True
-            or raw_status in ("executed", "ok", "succeeded", "completed")
+            or raw_status in ("executed", "succeeded", "completed")
         )
         has_negative_flag = (
-            out.get("success") is False
+            out.get("executed") is False
+            or out.get("success") is False
             or out.get("ok") is False
-            or out.get("executed") is False
             or raw_status in ("failed", "error", "denied", "unavailable", "rejected")
         )
-        is_simulated = out.get("simulated") is True or raw_status == "simulated"
+        non_completed = raw_status in _NON_COMPLETED_STATUSES
 
         if has_positive_flag and has_negative_flag:
             return (
@@ -218,7 +262,10 @@ def parse_positive_backend_acknowledgement(
                     "",
                     f"{adapter_label} returned contradictory simulated and positive flags",
                 )
-            sim_effect = str(out.get("actual_effect") or out.get("effect") or "simulated").strip()
+            sim_raw = out.get("actual_effect", out.get("effect", "simulated"))
+            sim_effect = (
+                sim_raw.strip() if isinstance(sim_raw, str) and sim_raw.strip() else "simulated"
+            )
             return (
                 ExecutionStatus.SIMULATED,
                 True,
@@ -230,34 +277,39 @@ def parse_positive_backend_acknowledgement(
                 out.get("error") or out.get("reason") or raw_status or "backend_failed"
             )
             return ExecutionStatus.FAILED, False, "", f"{adapter_label} failed: {err_detail}"
-        if raw_status == "unknown":
+        if raw_status == "unknown" or non_completed:
             return (
                 ExecutionStatus.UNKNOWN,
                 False,
                 "",
-                f"{adapter_label} reported unknown execution status",
+                f"{adapter_label} reported non-completed/unknown status '{raw_status}'",
             )
-        if not has_positive_flag:
+        if not has_positive_flag or raw_status not in (
+            "",
+            "executed",
+            "ok",
+            "succeeded",
+            "completed",
+        ):
             return (
                 ExecutionStatus.UNKNOWN,
                 False,
                 "",
-                f"{adapter_label} mapping lacked positive confirmation flag",
+                f"{adapter_label} mapping lacked explicit positive executed confirmation",
             )
-        raw_effect = (
-            out.get("actual_effect")
-            if out.get("actual_effect") is not None
-            else out.get("effect", out.get("output"))
-        )
-        effect_str = str(raw_effect).strip() if raw_effect is not None else ""
-        if not effect_str:
+        raw_effect: Any = None
+        for effect_key in ("actual_effect", "effect", "output"):
+            if effect_key in out:
+                raw_effect = out[effect_key]
+                break
+        if not isinstance(raw_effect, str) or not raw_effect.strip():
             return (
                 ExecutionStatus.UNKNOWN,
                 False,
                 "",
-                f"{adapter_label} positive acknowledgement lacked observed effect",
+                f"{adapter_label} positive acknowledgement lacked string actual_effect",
             )
-        return ExecutionStatus.EXECUTED, False, effect_str, ""
+        return ExecutionStatus.EXECUTED, False, raw_effect.strip(), ""
 
     return (
         ExecutionStatus.UNKNOWN,

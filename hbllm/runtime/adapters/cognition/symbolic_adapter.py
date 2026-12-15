@@ -31,10 +31,14 @@ class SymbolicCognitionAdapter:
         evidence_store: dict[str, Any] | None = None,
         *,
         require_freshness: bool = False,
+        trusted_tenant_id: str | None = None,
+        trusted_scope: str | None = None,
     ) -> None:
         self._provider_id = provider_id
         self._evidence_store: dict[str, Any] = dict(evidence_store or {})
         self._require_freshness = bool(require_freshness)
+        self._trusted_tenant_id = trusted_tenant_id
+        self._trusted_scope = trusted_scope
 
     @property
     def capability(self) -> ProviderCapability:
@@ -166,17 +170,17 @@ class SymbolicCognitionAdapter:
         cls,
         request: CognitionRequest,
         state: dict[str, Any],
-    ) -> tuple[set[str], dict[str, tuple[str, Any]]]:
-        """Extract exact canonical claim propositions and parsed constraint bindings."""
+    ) -> tuple[set[str], dict[str, list[tuple[str, Any]]]]:
+        """Extract exact canonical claim propositions and ALL parsed constraints per claim."""
         claims: set[str] = set()
-        parsed_constraints: dict[str, tuple[str, Any]] = {}
+        parsed_constraints: dict[str, list[tuple[str, Any]]] = {}
         for raw_c in request.constraints:
             parsed = cls._parse_constraint(raw_c)
             if parsed is not None:
                 var, op, exp = parsed
                 norm_var = var.strip().lower()
                 claims.add(norm_var)
-                parsed_constraints[norm_var] = (op, exp)
+                parsed_constraints.setdefault(norm_var, []).append((op, exp))
         if isinstance(state.get("proposition"), str) and state["proposition"].strip():
             claims.add(state["proposition"].strip().lower())
         if isinstance(state.get("claim"), str) and state["claim"].strip():
@@ -185,6 +189,55 @@ class SymbolicCognitionAdapter:
             if isinstance(g, str) and g.strip():
                 claims.add(g.strip().lower())
         return claims, parsed_constraints
+
+    @classmethod
+    def _evidence_matches_constraint(
+        cls,
+        val: dict[str, Any],
+        c_op: str,
+        c_exp: Any,
+    ) -> bool:
+        """Strictly validate evidence value, operator, and polarity against a constraint."""
+        ev_op = val.get("operator")
+        if c_op == "==":
+            if isinstance(c_exp, bool):
+                if "polarity" in val:
+                    ev_pol = cls._coerce_bool(val["polarity"])
+                    if ev_pol is None or ev_pol is not c_exp:
+                        return False
+                    if "value" in val and not cls._typed_equals(val["value"], c_exp):
+                        return False
+                    return True
+                if "value" in val:
+                    return cls._typed_equals(val["value"], c_exp)
+                return False
+            if "value" not in val:
+                return False
+            if ev_op is not None and str(ev_op).strip() != "==":
+                return False
+            return cls._typed_equals(val["value"], c_exp)
+
+        if c_op == "!=":
+            if ev_op is not None and str(ev_op).strip() == "!=":
+                return "value" in val and cls._typed_equals(val["value"], c_exp)
+            if "value" not in val:
+                return False
+            if ev_op is not None and str(ev_op).strip() != "==":
+                return False
+            # Observed equality value must satisfy != c_exp (e.g. value=1 contradicts x != 1)
+            return not cls._typed_equals(val["value"], c_exp)
+
+        # c_op == "bool"
+        if "polarity" in val:
+            ev_pol = cls._coerce_bool(val["polarity"])
+            if ev_pol is None or ev_pol is not c_exp:
+                return False
+            if "value" in val and isinstance(val["value"], bool) and val["value"] is not c_exp:
+                return False
+            return True
+        if "value" in val and isinstance(val["value"], bool):
+            return val["value"] is c_exp
+        return False
 
     @classmethod
     def _classify_evidence(
@@ -290,16 +343,8 @@ class SymbolicCognitionAdapter:
             return "irrelevant"
 
         if ev_prop in parsed_constraints:
-            c_op, c_exp = parsed_constraints[ev_prop]
-            if "value" in val and c_op == "==" and not cls._typed_equals(val["value"], c_exp):
-                return "irrelevant"
-            if "polarity" in val:
-                ev_pol = cls._coerce_bool(val["polarity"])
-                if ev_pol is None:
-                    return "irrelevant"
-                if c_op == "bool" and ev_pol is not c_exp:
-                    return "irrelevant"
-                if c_op == "==" and isinstance(c_exp, bool) and ev_pol is not c_exp:
+            for c_op, c_exp in parsed_constraints[ev_prop]:
+                if not cls._evidence_matches_constraint(val, c_op, c_exp):
                     return "irrelevant"
 
         # 6. Classify polarity ONLY after relevance, scope, freshness, and claim binding succeed
@@ -339,6 +384,31 @@ class SymbolicCognitionAdapter:
 
         state = request.cognitive_state_summary
         trace: list[str] = [f"Symbolic evaluation for intent: {request.intent or '<empty>'}"]
+
+        if self._trusted_tenant_id is not None:
+            req_tid = state.get("tenant_id")
+            if req_tid is not None and str(req_tid) != self._trusted_tenant_id:
+                return ThoughtResult(
+                    conclusion="unauthorized: caller tenant mismatch",
+                    confidence=0.0,
+                    reasoning_trace=[*trace, "Rejected caller tenant_id vs authenticated tenant"],
+                    evidence_produced=[],
+                    tokens_used=0,
+                    latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
+        if self._trusted_scope is not None:
+            req_sc = state.get("scope")
+            if req_sc is not None and str(req_sc) != self._trusted_scope:
+                return ThoughtResult(
+                    conclusion="unauthorized: caller scope mismatch",
+                    confidence=0.0,
+                    reasoning_trace=[*trace, "Rejected caller scope vs authenticated scope"],
+                    evidence_produced=[],
+                    tokens_used=0,
+                    latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                    provider_id=self._provider_id,
+                )
 
         # 1. Verify deduplicated evidence references exist AND support (not refute) conclusion
         authoritative_evidence = dict(self._evidence_store)
