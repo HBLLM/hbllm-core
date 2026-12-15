@@ -3395,7 +3395,7 @@ async def test_hb071_canonical_persistent_boot_volatile_rejection_and_replay(
         res2, rcpt2 = await interp.execute_with_receipt(opt_stream, scope_key="tenant_boot:world_1")
         assert res2.success is True
         rkey2 = f"{rcpt2.execution_id}:{rcpt2.compute_certificate_hash()}"
-        tok2 = opt_eng._dedup_store.reserve_fenced(rkey2, "crashed-proc", lease_ttl_s=0.01)
+        tok2 = opt_eng._dedup_store.reserve_fenced(rkey2, "crashed-proc", lease_ttl_s=0.1)
         assert tok2 is not None
         assert opt_eng._dedup_store.stage_outbox(
             rkey2,
@@ -3410,7 +3410,7 @@ async def test_hb071_canonical_persistent_boot_volatile_rejection_and_replay(
         )
         import time as _t
 
-        _t.sleep(0.03)
+        _t.sleep(0.15)
     finally:
         sys1.close()
 
@@ -3682,7 +3682,7 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
         res, rcpt = asyncio.run(interp.execute_with_receipt(stream, scope_key="tenant_mp/71:w_mp71"))
         assert res.success is True
         rkey = f"{{rcpt.execution_id}}:{{rcpt.compute_certificate_hash()}}"
-        tok = wk.option_discovery._dedup_store.reserve_fenced(rkey, "worker-1", lease_ttl_s=0.01)
+        tok = wk.option_discovery._dedup_store.reserve_fenced(rkey, "worker-1", lease_ttl_s=0.1)
         assert tok is not None
         assert wk.option_discovery._dedup_store.stage_outbox(
             rkey,
@@ -3698,7 +3698,9 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
         os._exit(41)
         """
     )
-    p1 = subprocess.run([sys.executable, "-c", script_w1], capture_output=True, text=True)
+    p1 = subprocess.run(
+        [sys.executable, "-c", script_w1], capture_output=True, text=True, timeout=30
+    )
     assert p1.returncode == 41, p1.stderr
 
     # Worker 2 starts in an independent OS process with expired lease and recovers cleanly
@@ -3707,7 +3709,7 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
         import time
         from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
-        time.sleep(0.05)
+        time.sleep(0.15)
         sys2 = build_cognitive_system(
             CognitiveSystemConfig(
                 world_id="w_mp71",
@@ -3726,13 +3728,205 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
             sys2.close()
         """
     )
-    p2 = subprocess.run([sys.executable, "-c", script_w2], capture_output=True, text=True)
+    p2 = subprocess.run(
+        [sys.executable, "-c", script_w2], capture_output=True, text=True, timeout=30
+    )
     assert p2.returncode == 0, p2.stderr
     assert "TRACE_COUNT: 1" in p2.stdout
     assert "PENDING_COUNT: 0" in p2.stdout
 
     # Worker 3 restarts again -> idempotent: still exactly 1 trace, 0 duplicates, 0 pending
-    p3 = subprocess.run([sys.executable, "-c", script_w2], capture_output=True, text=True)
+    p3 = subprocess.run(
+        [sys.executable, "-c", script_w2], capture_output=True, text=True, timeout=30
+    )
     assert p3.returncode == 0, p3.stderr
     assert "TRACE_COUNT: 1" in p3.stdout
     assert "PENDING_COUNT: 0" in p3.stdout
+
+
+@pytest.mark.asyncio
+async def test_hb071_legacy_tenant_ledger_migration_quarantine_and_boot_guard(
+    tmp_path: Path,
+) -> None:
+    """R1 (HB-071): fail closed on unmigrated legacy tenant DBs, migrate idempotently with backup/rollback, & quarantine colliding names."""
+    import shutil
+
+    from hbllm.hcir.bytecode import InstructionStream
+    from hbllm.hcir.graph import GoalNode
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
+    from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+    from hbllm.runtime.store_wiring import (
+        legacy_sanitized_tenant_name,
+        migrate_legacy_tenant_learning_ledgers,
+        tenant_learning_scope_dir,
+    )
+
+    mem_dir = tmp_path / "r1_upgrade_mem"
+    tenant_id = "org/alpha"
+    legacy_dir = mem_dir / "tenants" / legacy_sanitized_tenant_name(tenant_id)
+    assert legacy_dir.name == "org_alpha"
+
+    # 1. Seed a real system under new layout first to obtain valid DB schemas + accepted & staged receipts
+    seed_base = tmp_path / "seed_src"
+    sys_seed = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="w_r1",
+            tenant_id=tenant_id,
+            memory_dir=seed_base,
+            enable_grounding=False,
+            load_core_priors=False,
+        )
+    )
+    try:
+        sys_seed.workspace.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.ADD_NODE,
+                    node_data=GoalNode(
+                        id="g_r1", description="goal", scope=Scope(tenant_id=tenant_id)
+                    ).model_dump(),
+                )
+            ],
+            author="test",
+        )
+        wk = sys_seed.services.world_kernel
+        assert wk is not None
+        interp = HCIRInterpreter(
+            sys_seed.workspace, sys_seed.services, syscall_allowlist=SyscallAllowlist(strict=True)
+        )
+        opt_acc = wk.option_discovery.induce_option(
+            bottleneck="r1_acc", subgoal_sequence=("a", "b"), option_id="opt_r1_acc"
+        )
+        s_acc = InstructionStream.model_validate(opt_acc.to_skill_node().bytecode_stream)
+        _, rcpt_acc = await interp.execute_with_receipt(s_acc, scope_key=f"{tenant_id}:w_r1")
+        out_acc = wk.option_discovery.emit_to_library_learner(
+            opt_acc,
+            sys_seed.engine.library_learner,
+            verified_receipt=rcpt_acc,
+            expected_scope=f"{tenant_id}:w_r1",
+            expected_outcome=rcpt_acc.outputs["return_value"],
+        )
+        assert out_acc.accepted is True
+
+        opt_stg = wk.option_discovery.induce_option(
+            bottleneck="r1_stg", subgoal_sequence=("c", "d"), option_id="opt_r1_stg"
+        )
+        s_stg = InstructionStream.model_validate(opt_stg.to_skill_node().bytecode_stream)
+        _, rcpt_stg = await interp.execute_with_receipt(s_stg, scope_key=f"{tenant_id}:w_r1")
+        rkey_stg = f"{rcpt_stg.execution_id}:{rcpt_stg.compute_certificate_hash()}"
+        tok_stg = wk.option_discovery._dedup_store.reserve_fenced(
+            rkey_stg, "legacy-proc", lease_ttl_s=0.05
+        )
+        assert tok_stg is not None
+        assert wk.option_discovery._dedup_store.stage_outbox(
+            rkey_stg,
+            option_id=opt_stg.option_id,
+            tenant_id=tenant_id,
+            trial_id=rcpt_stg.execution_id,
+            stream_json=s_stg.model_dump_json(),
+            capabilities_json='["cognitive.query"]',
+            domain="option_discovery",
+            owner_id="legacy-proc",
+            fence_token=tok_stg,
+        )
+    finally:
+        sys_seed.close()
+
+    new_seed_dir = tenant_learning_scope_dir(seed_base, tenant_id)
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    for fn in ("option_dedup.db", "library_learner_inbox.db"):
+        shutil.copy2(new_seed_dir / fn, legacy_dir / fn)
+
+    import time as _t
+
+    _t.sleep(0.08)
+
+    # 2. Boot MUST fail closed before migration instead of silently opening empty ledgers
+    with pytest.raises(RuntimeError, match="Unmigrated legacy tenant learning directory"):
+        build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_r1",
+                tenant_id=tenant_id,
+                memory_dir=mem_dir,
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+
+    # 3. Injected failure between copy & activation preserves legacy untouched and cleans staging
+    def _inject_fail(phase: str) -> None:
+        if phase == "after_verify":
+            raise OSError("injected power loss before activation")
+
+    with pytest.raises(OSError, match="injected power loss"):
+        migrate_legacy_tenant_learning_ledgers(
+            mem_dir, authorized_tenants=[tenant_id], phase_hook=_inject_fail
+        )
+    assert legacy_dir.is_dir()
+    assert not tenant_learning_scope_dir(mem_dir, tenant_id).exists()
+    with pytest.raises(RuntimeError, match="Unmigrated legacy tenant learning directory"):
+        build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_r1",
+                tenant_id=tenant_id,
+                memory_dir=mem_dir,
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+
+    # 4. Run clean offline migration -> recovers once and stays idempotent across 2 restarts
+    mig_res = migrate_legacy_tenant_learning_ledgers(mem_dir, authorized_tenants=[tenant_id])
+    assert mig_res["migrated"] == [tenant_id]
+    assert migrate_legacy_tenant_learning_ledgers(mem_dir, authorized_tenants=[tenant_id])[
+        "skipped"
+    ] == [tenant_id]
+
+    for run_idx in range(2):
+        sys_up = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_r1",
+                tenant_id=tenant_id,
+                memory_dir=mem_dir,
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+        try:
+            assert len(sys_up.engine.library_learner.wake_traces) == 2
+            wk_up = sys_up.services.world_kernel
+            assert wk_up is not None and wk_up.option_discovery._dedup_store is not None
+            assert wk_up.option_discovery._dedup_store.pending_outbox_entries() == []
+            # Previously accepted receipt stays deduplicated across upgrade + restarts
+            if run_idx == 1:
+                rkey_acc = f"{rcpt_acc.execution_id}:{rcpt_acc.compute_certificate_hash()}"
+                assert wk_up.option_discovery._dedup_store.reserve_fenced(rkey_acc, "w2") is None
+        finally:
+            sys_up.close()
+
+    # 5. Ambiguous colliding tenant names ('team/b' & 'team_b' both -> 'team_b') MUST quarantine
+    col_dir = tmp_path / "r1_collision"
+    ambig_legacy = col_dir / "tenants" / "team_b"
+    ambig_legacy.mkdir(parents=True, exist_ok=True)
+    # Create ambiguous inbox without tenant_id attribution (or colliding mapping)
+    amb_learner = LibraryLearner(ledger_db_path=ambig_legacy / "library_learner_inbox.db")
+    assert amb_learner is not None
+    col_res = migrate_legacy_tenant_learning_ledgers(
+        col_dir, authorized_tenants=["team/b", "team_b"]
+    )
+    assert col_res["quarantined"] == ["team_b"]
+    assert col_res["migrated"] == []
+    for cand in ("team/b", "team_b"):
+        with pytest.raises(RuntimeError, match="Quarantined ambiguous"):
+            build_cognitive_system(
+                CognitiveSystemConfig(
+                    world_id="w_col",
+                    tenant_id=cand,
+                    memory_dir=col_dir,
+                    enable_grounding=False,
+                    load_core_priors=False,
+                )
+            )

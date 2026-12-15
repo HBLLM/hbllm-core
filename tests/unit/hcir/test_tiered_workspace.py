@@ -773,7 +773,9 @@ class TestTieredTransferSafetyLA01LA02:
         store_a.close()
 
         store_b = SQLiteEventStore(db_path)
-        t_b = TieredWorkspace(persistent_store=store_b)
+        brain_db_b = tmp_path / "la02_brain_b.db"
+        b_store_b = SQLiteEventStore(brain_db_b)
+        t_b = TieredWorkspace(persistent_store=store_b, brain_store=b_store_b)
         try:
             _seed_node(t_b.persistent, node)
             _seed_node(t_b.brain, node)
@@ -814,6 +816,7 @@ class TestTieredTransferSafetyLA01LA02:
             assert t_b.persistent.get_node("g_wal_fail") is not None
         finally:
             store_b.close()
+            b_store_b.close()
 
     def test_la02_negative_ownership_absent_store_read_error_and_unrelated_remove(
         self, tmp_path: Path
@@ -938,12 +941,28 @@ class TestTieredTransferSafetyLA01LA02:
             assert tx_later.is_committed and tx_later.id != tx_match.id
             assert TieredWorkspace._confirm_dest_transfer_evidence(tw_re.brain, intent_ok) is False
 
-            # 3. _has_source_remove_evidence rejects bare remove without matching transfer_id
+            # 3. _has_source_remove_evidence rejects bare remove & temporal earlier-remove pairing
             _seed_node(tw_re.persistent, GoalNode(id="g_src_rm", description="Remove guard"))
             seq_before = tw_re.persistent.event_store.latest_sequence()
             tw_re.persistent.commit_operations(
                 [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="g_src_rm")],
                 author="unrelated_remover",
+            )
+            # Even if a later matching transfer commit touches a DIFFERENT op/node, unrelated earlier remove is REJECTED
+            _seed_node(tw_re.persistent, GoalNode(id="g_other_op", description="Other"))
+            tw_re.persistent.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id="g_other_op",
+                        node_data=GoalNode(id="g_other_op", description="Other2").model_dump(),
+                    )
+                ],
+                author="demotion:test",
+                metadata={
+                    "tier_transfer": "demote_source_remove",
+                    "transfer_id": "xfer_specific_id",
+                },
             )
             assert (
                 TieredWorkspace._has_source_remove_evidence(
@@ -954,9 +973,247 @@ class TestTieredTransferSafetyLA01LA02:
                 )
                 is False
             )
+
+            # 4. R2 unconditional dest proof rejects matching tx_id when metadata, node_ids, or write op is missing/wrong
+            seed_ow = ow_node.model_dump()
+            for bad_case, bad_evt in (
+                (
+                    "missing_meta",
+                    {
+                        "tx_id": "tx_r2_no_meta",
+                        "node_ids": ["g_ow"],
+                        "operations": [{"op": "upsert_node", "node_id": "g_ow"}],
+                    },
+                ),
+                (
+                    "missing_node_ids",
+                    {
+                        "tx_id": "tx_r2_no_nids",
+                        "metadata": {"transfer_id": "xfer_r2_no_nids"},
+                        "operations": [{"op": "upsert_node", "node_id": "g_ow"}],
+                    },
+                ),
+                (
+                    "missing_ops",
+                    {
+                        "tx_id": "tx_r2_no_ops",
+                        "metadata": {"transfer_id": "xfer_r2_no_ops"},
+                        "node_ids": ["g_ow"],
+                    },
+                ),
+                (
+                    "wrong_op",
+                    {
+                        "tx_id": "tx_r2_wrong_op",
+                        "metadata": {"transfer_id": "xfer_r2_wrong_op"},
+                        "node_ids": ["g_ow"],
+                        "operations": [{"op": "remove_node", "node_id": "g_ow"}],
+                    },
+                ),
+            ):
+                tw_re.brain.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_COMMITTED, bad_evt, author="test"
+                )
+                assert seed_ow is not None
+                bad_intent = TierTransferIntent(
+                    transfer_id=str(
+                        (bad_evt.get("metadata") or {}).get("transfer_id", "xfer_missing_meta")
+                    ),  # type: ignore[union-attr]
+                    node_id="g_ow",
+                    from_tier=WorkspaceTier.PERSISTENT,
+                    to_tier=WorkspaceTier.BRAIN,
+                    phase="dest_committed",
+                    src_digest=_node_state_digest(ow_node),
+                    dest_tx_id=str(bad_evt["tx_id"]),
+                    dest_after_version=0,
+                )
+                assert (
+                    TieredWorkspace._confirm_dest_transfer_evidence(tw_re.brain, bad_intent)
+                    is False
+                ), f"{bad_case} unexpectedly confirmed"
+
+            # 5. Legacy intent_started restart safely preserves source without deletion
+            _seed_node(tw_re.persistent, GoalNode(id="g_legacy_int", description="Legacy preserve"))
+            tw_re.persistent.snapshot_manager.record_kernel_event(
+                EventType.TRANSACTION_COMMITTED,
+                {
+                    "tier_transfer_ledger": True,
+                    "transfer_id": "xfer_legacy_int",
+                    "phase": "intent_started",
+                    "node_id": "g_legacy_int",
+                    "from_tier": str(WorkspaceTier.PERSISTENT),
+                    "to_tier": str(WorkspaceTier.BRAIN),
+                    "src_digest": _node_state_digest(
+                        GoalNode(id="g_legacy_int", description="Legacy preserve")
+                    ),
+                    "had_previous_dest": True,
+                },
+                author="legacy",
+            )
+            sp.close()
+            sb.close()
+            sp = SQLiteEventStore(p_db)
+            sb = SQLiteEventStore(b_db)
+            tw_leg = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            assert tw_leg.reconcile_pending_transfers() == 0
+            assert tw_leg.persistent.get_node("g_legacy_int") is not None
         finally:
             sp.close()
             sb.close()
+
+    def test_la02_bootstrap_persistent_to_volatile_refusal_and_simultaneous_competing_writer(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 (LA-02): canonical bootstrap durable->volatile demote refuses data loss & concurrent writer preserves newer state."""
+        import subprocess
+        import sys
+        import textwrap
+        import threading
+
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+        from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+        # 1. Canonical bootstrap durable persistent -> volatile brain demote MUST refuse deletion
+        boot_dir = tmp_path / "boot_durable_guard"
+        script_boot = textwrap.dedent(
+            f"""
+            import os
+            from hbllm.hcir.graph import GoalNode
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+            from hbllm.hcir.types import Scope
+            from hbllm.hcir.workspace_tiers import WorkspaceTier
+            from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+            sys1 = build_cognitive_system(
+                CognitiveSystemConfig(
+                    world_id="w_la02_guard",
+                    tenant_id="t_guard",
+                    memory_dir={str(boot_dir)!r},
+                    enable_grounding=False,
+                    load_core_priors=False,
+                )
+            )
+            tw = sys1.tiered_workspace
+            assert tw is not None
+            node = GoalNode(
+                id="g_keep_durable",
+                description="Must survive crash",
+                scope=Scope(tenant_id="t_guard"),
+            )
+            tx_seed = tw.persistent.commit_operations(
+                [TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump())],
+                author="seed",
+                grant=tw.system_grant,
+            )
+            assert tx_seed.is_committed, tx_seed.annotations
+            # Volatile brain cannot take last durable copy!
+            assert tw.demote("g_keep_durable", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) is False
+            assert tw.persistent.get_node("g_keep_durable") is not None
+            os._exit(0)
+            """
+        )
+        res_guard = subprocess.run(
+            [sys.executable, "-c", script_boot], capture_output=True, text=True, timeout=30
+        )
+        assert res_guard.returncode == 0, res_guard.stderr
+        sys_re = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="w_la02_guard",
+                tenant_id="t_guard",
+                memory_dir=boot_dir,
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+        try:
+            assert sys_re.tiered_workspace is not None
+            assert sys_re.tiered_workspace.persistent.get_node("g_keep_durable") is not None
+        finally:
+            sys_re.close()
+
+        # 2. Simultaneous competing writer OS process racing between dest verification and source removal
+        p_db = tmp_path / "sim_p.db"
+        b_db = tmp_path / "sim_b.db"
+        sp1 = SQLiteEventStore(p_db)
+        sb1 = SQLiteEventStore(b_db)
+        try:
+            tw1 = TieredWorkspace(persistent_store=sp1, brain_store=sb1)
+            node_orig = GoalNode(id="g_sim_race", description="Initial durable value")
+            _seed_node(tw1.persistent, node_orig)
+
+            entered_remove_window = threading.Event()
+            competitor_done = threading.Event()
+            competitor_errors: list[str] = []
+
+            # Fire separate OS process right after tw1 commits dest & before tw1 checks CAS for source removal
+            orig_dest_commit = tw1.brain.commit_operations
+
+            def _concurrent_race_hook(
+                ops: list[TransactionOperation], **kwargs: Any
+            ) -> HCIRTransaction:
+                res = orig_dest_commit(ops, **kwargs)
+                entered_remove_window.set()
+                competitor_done.wait(timeout=15.0)
+                return res
+
+            def _competing_writer() -> None:
+                try:
+                    assert entered_remove_window.wait(timeout=10.0)
+                    comp_script = textwrap.dedent(
+                        f"""
+                        from hbllm.hcir.graph import GoalNode
+                        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+                        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+                        sp2 = SQLiteEventStore({str(p_db)!r})
+                        sb2 = SQLiteEventStore({str(b_db)!r})
+                        try:
+                            tw2 = TieredWorkspace(persistent_store=sp2, brain_store=sb2)
+                            newer = GoalNode(id="g_sim_race", description="Newer competing write")
+                            tx_new = tw2.persistent.commit_operations(
+                                [TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=newer.id, node_data=newer.model_dump())],
+                                author="competing_writer",
+                            )
+                            assert tx_new.is_committed, tx_new.annotations
+                        finally:
+                            sp2.close()
+                            sb2.close()
+                        """
+                    )
+                    res_c = subprocess.run(
+                        [sys.executable, "-c", comp_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if res_c.returncode != 0:
+                        competitor_errors.append(res_c.stderr)
+                finally:
+                    competitor_done.set()
+
+            tw1.brain.commit_operations = _concurrent_race_hook  # type: ignore[method-assign]
+            t_comp = threading.Thread(target=_competing_writer, daemon=True)
+            t_comp.start()
+            ok = tw1.demote("g_sim_race", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            t_comp.join(timeout=15.0)
+            assert not competitor_errors, competitor_errors
+            assert ok is False
+
+            # Re-opened persistent store MUST still retain 'Newer competing write' intact!
+            sp3 = SQLiteEventStore(p_db)
+            sb3 = SQLiteEventStore(b_db)
+            try:
+                tw_check = TieredWorkspace(persistent_store=sp3, brain_store=sb3)
+                latest_node = tw_check.persistent.get_node("g_sim_race")
+                assert latest_node is not None
+                assert getattr(latest_node, "description", None) == "Newer competing write"
+            finally:
+                sp3.close()
+                sb3.close()
+        finally:
+            sp1.close()
+            sb1.close()
 
     def test_la02_real_multiprocess_sqlite_crash_boundaries_and_concurrent_writer(
         self, tmp_path: Path

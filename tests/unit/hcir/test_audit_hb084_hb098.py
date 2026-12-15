@@ -418,7 +418,12 @@ def test_hb084_strict_positive_ack_blocks_ambiguous_strings_and_nonbool_effects(
 async def test_hb084_canonical_gateway_provider_receipt_learning_pipeline(
     tmp_path: Path,
 ) -> None:
-    """HB-084 E2E qualification: gateway -> ActionProvider -> receipt -> learning across 6 outcomes."""
+    """HB-084 component-composition & contract qualification (System + TTS providers across 6 outcomes).
+
+    Note: no unified wired runtime path connects ActionValidationGateway -> ActionProvider ->
+    ExecutionReceiptLedger -> LibraryLearner automatically; this verifies the component contracts
+    without claiming end-to-end wired runtime automation.
+    """
     from hbllm.hcir.bytecode import InstructionStream
     from hbllm.hcir.graph import GoalNode
     from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
@@ -617,6 +622,50 @@ async def test_hb084_canonical_gateway_provider_receipt_learning_pipeline(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+    # 7. TTSActionAdapter contract across completion, queued admission, simulation, failure, timeout, and cancellation
+    tts_ok = TTSActionAdapter(
+        synthesizer=lambda txt, _i: {
+            "executed": True,
+            "status": "executed",
+            "actual_effect": f"Audio:{txt}",
+        }
+    )
+    tts_res_ok = await tts_ok.execute(
+        ActionIntent(action_type="speak", target="speaker_0", parameters={"text": "ready"})
+    )
+    assert tts_res_ok.execution_status == ExecutionStatus.EXECUTED and tts_res_ok.success is True
+
+    tts_queued = await TTSActionAdapter(
+        synthesizer=lambda _t, _i: {"ok": True, "actual_effect": "queued_audio"}
+    ).execute(ActionIntent(action_type="speak", target="speaker_0", parameters={"text": "q"}))
+    assert tts_queued.execution_status == ExecutionStatus.UNKNOWN and tts_queued.success is False
+
+    tts_sim = await TTSActionAdapter(allow_simulation=True).execute(
+        ActionIntent(action_type="speak", target="speaker_0", parameters={"text": "sim"})
+    )
+    assert tts_sim.execution_status == ExecutionStatus.SIMULATED and tts_sim.success is False
+
+    tts_fail = await TTSActionAdapter(
+        synthesizer=lambda _t, _i: {"executed": False, "status": "failed", "error": "muted"}
+    ).execute(ActionIntent(action_type="speak", target="speaker_0", parameters={"text": "f"}))
+    assert tts_fail.execution_status == ExecutionStatus.FAILED and tts_fail.success is False
+
+    async def _tts_slow(_t: str, _i: ActionIntent) -> dict[str, Any]:
+        await asyncio.sleep(0.06)
+        return {"executed": True, "status": "executed", "actual_effect": "late"}
+
+    tts_to = await TTSActionAdapter(synthesizer=_tts_slow).execute(
+        ActionIntent(
+            action_type="speak", target="speaker_0", parameters={"text": "to"}, max_duration_ms=5
+        )
+    )
+    assert tts_to.execution_status == ExecutionStatus.UNKNOWN and tts_to.success is False
+
+    tts_can = await TTSActionAdapter(
+        synthesizer=lambda _t, _i: {"status": "cancelled", "actual_effect": "aborted"}
+    ).execute(ActionIntent(action_type="speak", target="speaker_0", parameters={"text": "can"}))
+    assert tts_can.execution_status == ExecutionStatus.FAILED and tts_can.success is False
     assert len(learner.wake_traces) == 1
 
 

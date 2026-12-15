@@ -295,10 +295,32 @@ class SQLiteEventStore(IEventStore):
 
     # ── IEventStore interface ────────────────────────────────────────
 
+    def _sync_tail_from_db(self) -> None:
+        """Refresh sequence, chain hash, and count from SQLite when idle outside a batch."""
+        if self._batch_depth != 0:
+            return
+        row = self._conn.execute(
+            "SELECT sequence, content_hash FROM hcir_events ORDER BY sequence DESC, id DESC LIMIT 1"
+        ).fetchone()
+        if row:
+            db_seq = int(row["sequence"])
+            db_hash = str(row["content_hash"])
+            if db_seq != self._sequence or db_hash != self._last_hash:
+                self._sequence = db_seq
+                self._last_hash = db_hash
+                self._event_count = int(
+                    self._conn.execute("SELECT COUNT(*) FROM hcir_events").fetchone()[0]
+                )
+        elif self._sequence != 0 or self._event_count != 0:
+            self._sequence = 0
+            self._last_hash = ""
+            self._event_count = 0
+
     @contextmanager
     def batch(self) -> Iterator[None]:
         """Coalesce all appends/updates inside a block into one SQLite commit."""
         if self._batch_depth == 0:
+            self._sync_tail_from_db()
             self._batch_saved_state = (self._last_hash, self._sequence, self._event_count)
         self._batch_depth += 1
         try:
@@ -584,6 +606,8 @@ class SQLiteEventStore(IEventStore):
         )
 
     def latest_sequence(self) -> int:
+        if self._batch_depth == 0:
+            self._sync_tail_from_db()
         return self._sequence
 
     def clear(self) -> None:

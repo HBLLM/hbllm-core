@@ -2,8 +2,271 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
+import shutil
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+
+
+def legacy_sanitized_tenant_name(tenant_id: str) -> str:
+    """Return the pre-f12538b sanitized directory name for ``tenant_id``."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(tenant_id))
+
+
+def tenant_learning_scope_dir(base_learning_dir: Path, tenant_id: str) -> Path:
+    """Return the collision-free tenant-scoped learning ledger directory."""
+    tid_str = str(tenant_id)
+    encoded = quote(tid_str, safe="-_.~")
+    digest8 = hashlib.sha256(tid_str.encode("utf-8")).hexdigest()[:8]
+    return Path(base_learning_dir) / "tenants" / f"{encoded}__{digest8}"
+
+
+def assert_no_unmigrated_legacy_learning_dir(base_learning_dir: Path, tenant_id: str) -> None:
+    """Fail closed at boot if an unmigrated legacy tenant directory or partial staging exists."""
+    tenants_root = Path(base_learning_dir) / "tenants"
+    if not tenants_root.exists():
+        return
+    scope_dir = tenant_learning_scope_dir(base_learning_dir, tenant_id)
+    staging_dir = tenants_root / f".staging_{scope_dir.name}"
+    if staging_dir.exists():
+        raise RuntimeError(
+            f"Incomplete tenant learning migration staging '{staging_dir}' detected for '{tenant_id}'; "
+            "complete or roll back offline migration before boot."
+        )
+    legacy_name = legacy_sanitized_tenant_name(tenant_id)
+    legacy_dir = tenants_root / legacy_name
+    quarantine_dir = tenants_root / "_quarantine" / legacy_name
+    if quarantine_dir.exists():
+        raise RuntimeError(
+            f"Quarantined ambiguous legacy tenant directory '{quarantine_dir}' affects '{tenant_id}'; "
+            "operator resolution required before boot."
+        )
+    if legacy_dir != scope_dir and legacy_dir.is_dir():
+        has_db = any(
+            (legacy_dir / fname).exists()
+            for fname in ("option_dedup.db", "library_learner_inbox.db")
+        )
+        if has_db:
+            raise RuntimeError(
+                f"Unmigrated legacy tenant learning directory '{legacy_dir}' detected for '{tenant_id}'; "
+                "run offline tenant-authoritative migration before boot."
+            )
+
+
+def _inspect_learning_db_counts(
+    db_path: Path, tables: tuple[str, ...]
+) -> tuple[dict[str, int], set[str]]:
+    """Inspect SQLite integrity, row counts, and distinct tenant_id values using sanctioned profile opener."""
+    from hbllm.persistence.sqlite_profiles import open_connection
+
+    counts: dict[str, int] = {}
+    tenants_found: set[str] = set()
+    with closing(open_connection(str(db_path), profile="default")) as conn:
+        ic = conn.execute("PRAGMA integrity_check").fetchone()
+        if not ic or str(ic[0]).lower() != "ok":
+            raise RuntimeError(f"SQLite integrity check failed for {db_path}: {ic}")
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        for tbl in tables:
+            if tbl not in existing_tables:
+                continue
+            counts[tbl] = int(conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0])
+            cols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+            if "tenant_id" in cols:
+                for row in conn.execute(
+                    f'SELECT DISTINCT tenant_id FROM "{tbl}" WHERE tenant_id != ""'
+                ).fetchall():
+                    if row[0]:
+                        tenants_found.add(str(row[0]))
+    return counts, tenants_found
+
+
+def _backup_sqlite_file(src: Path, dst: Path) -> None:
+    """Copy a SQLite DB cleanly via sqlite3 online backup API without losing WAL transactions."""
+    from hbllm.persistence.sqlite_profiles import open_connection
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        closing(open_connection(str(src), profile="default")) as src_conn,
+        closing(open_connection(str(dst), profile="default")) as dst_conn,
+    ):
+        src_conn.backup(dst_conn)
+
+
+def migrate_legacy_tenant_learning_ledgers(
+    base_learning_dir: Path | str,
+    *,
+    authorized_tenants: Sequence[str],
+    tenant_mapping: Mapping[str, str] | None = None,
+    phase_hook: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Offline, idempotent, fail-closed migration from legacy sanitized tenant ledger directories.
+
+    Quarantines ambiguous/colliding directories, copies SQLite DBs via online backup,
+    verifies integrity & row counts before atomic activation, preserves legacy backups for
+    rollback, and cleans up partial staging on failure.
+    """
+    base_dir = Path(base_learning_dir)
+    tenants_root = base_dir / "tenants"
+    result: dict[str, Any] = {"migrated": [], "skipped": [], "quarantined": []}
+    if not tenants_root.is_dir():
+        return result
+
+    db_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("option_dedup.db", ("option_receipt_dedup", "option_learning_outbox")),
+        (
+            "library_learner_inbox.db",
+            ("learner_wake_inbox", "learner_consolidated_traces"),
+        ),
+    )
+
+    by_legacy: dict[str, list[str]] = {}
+    for t in authorized_tenants:
+        t_str = str(t)
+        by_legacy.setdefault(legacy_sanitized_tenant_name(t_str), []).append(t_str)
+
+    explicit_map = {str(k): str(v) for k, v in (tenant_mapping or {}).items()}
+    hex8_suffix_re = re.compile(r"__[0-9a-f]{8}$")
+
+    for entry in sorted(tenants_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name == "_quarantine":
+            continue
+        if hex8_suffix_re.search(entry.name):
+            mf_path = entry / ".migration_manifest.json"
+            if mf_path.is_file():
+                mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                mf_tid = str(mf.get("tenant_id", ""))
+                if (
+                    mf.get("status") == "active"
+                    and mf_tid
+                    and mf_tid in {str(t) for t in authorized_tenants}
+                ):
+                    result["skipped"].append(mf_tid)
+            continue
+        present_dbs = [fname for fname, _ in db_specs if (entry / fname).is_file()]
+        if not present_dbs:
+            continue
+
+        target_tenant: str | None = explicit_map.get(entry.name)
+        db_tenants_all: set[str] = set()
+        for fname, tbls in db_specs:
+            p = entry / fname
+            if p.is_file():
+                _, found = _inspect_learning_db_counts(p, tbls)
+                db_tenants_all.update(found)
+
+        cands = list(dict.fromkeys(by_legacy.get(entry.name, ())))
+        if target_tenant is None:
+            if len(cands) == 1 and (not db_tenants_all or db_tenants_all == {cands[0]}):
+                target_tenant = cands[0]
+            else:
+                q_dir = tenants_root / "_quarantine" / entry.name
+                q_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(entry), str(q_dir))
+                (q_dir / ".quarantine_reason.txt").write_text(
+                    json.dumps(
+                        {
+                            "legacy_dir": entry.name,
+                            "candidates": cands,
+                            "db_tenants_observed": sorted(db_tenants_all),
+                        },
+                        sort_keys=True,
+                    ),
+                    encoding="utf-8",
+                )
+                result["quarantined"].append(entry.name)
+                continue
+
+        if db_tenants_all and db_tenants_all != {target_tenant}:
+            raise RuntimeError(
+                f"Legacy directory '{entry}' contains rows for {sorted(db_tenants_all)}, "
+                f"conflicting with authorized tenant '{target_tenant}'"
+            )
+
+        scope_dir = tenant_learning_scope_dir(base_dir, target_tenant)
+        manifest_path = scope_dir / ".migration_manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("tenant_id") == target_tenant and manifest.get("status") == "active":
+                result["skipped"].append(target_tenant)
+                continue
+
+        if scope_dir.exists() and any((scope_dir / f).exists() for f, _ in db_specs):
+            raise RuntimeError(
+                f"Refusing migration for '{target_tenant}': conflicting active destination '{scope_dir}' already exists"
+            )
+
+        staging_dir = tenants_root / f".staging_{scope_dir.name}"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            legacy_counts: dict[str, dict[str, int]] = {}
+            for fname, tbls in db_specs:
+                src_db = entry / fname
+                if not src_db.is_file():
+                    continue
+                cnt, _ = _inspect_learning_db_counts(src_db, tbls)
+                legacy_counts[fname] = cnt
+                _backup_sqlite_file(src_db, staging_dir / fname)
+
+            if phase_hook is not None:
+                phase_hook("after_copy")
+
+            for fname, tbls in db_specs:
+                dst_db = staging_dir / fname
+                if not dst_db.is_file():
+                    continue
+                cnt_dst, _ = _inspect_learning_db_counts(dst_db, tbls)
+                if cnt_dst != legacy_counts.get(fname, {}):
+                    raise RuntimeError(
+                        f"Verification count mismatch for {fname}: {cnt_dst} != {legacy_counts.get(fname)}"
+                    )
+
+            (staging_dir / ".migration_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "tenant_id": target_tenant,
+                        "legacy_dir": entry.name,
+                        "counts": legacy_counts,
+                        "status": "active",
+                    },
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            if phase_hook is not None:
+                phase_hook("after_verify")
+
+            backup_dir = tenants_root / ".backup_legacy" / f"{entry.name}__{scope_dir.name}"
+            backup_dir.parent.mkdir(parents=True, exist_ok=True)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            os.replace(str(entry), str(backup_dir))
+            try:
+                if scope_dir.exists():
+                    scope_dir.rmdir()
+                os.replace(str(staging_dir), str(scope_dir))
+            except Exception:
+                # Roll back legacy directory atomically if activation fails
+                if not entry.exists() and backup_dir.exists():
+                    os.replace(str(backup_dir), str(entry))
+                raise
+            result["migrated"].append(target_tenant)
+        except Exception:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
+            raise
+
+    return result
 
 
 def resolve_learning_storage(

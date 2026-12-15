@@ -449,7 +449,10 @@ class TransactionManager:
                 }
                 if transaction.metadata:
                     commit_event_data["metadata"] = dict(transaction.metadata)
-                if len(transaction.operations) <= 64:
+                if len(transaction.operations) <= 64 or (
+                    isinstance(transaction.metadata, dict)
+                    and transaction.metadata.get("tier_transfer")
+                ):
                     commit_event_data["node_ids"] = [
                         op.node_id for op in transaction.operations if op.node_id
                     ]
