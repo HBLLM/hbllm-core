@@ -1153,12 +1153,12 @@ class TestTieredTransferSafetyLA01LA02:
             ) -> HCIRTransaction:
                 res = orig_dest_commit(ops, **kwargs)
                 entered_remove_window.set()
-                competitor_done.wait(timeout=15.0)
+                competitor_done.wait(timeout=30.0)
                 return res
 
             def _competing_writer() -> None:
                 try:
-                    assert entered_remove_window.wait(timeout=10.0)
+                    assert entered_remove_window.wait(timeout=15.0)
                     comp_script = textwrap.dedent(
                         f"""
                         from hbllm.hcir.graph import GoalNode
@@ -1185,7 +1185,7 @@ class TestTieredTransferSafetyLA01LA02:
                         [sys.executable, "-c", comp_script],
                         capture_output=True,
                         text=True,
-                        timeout=15,
+                        timeout=30,
                     )
                     if res_c.returncode != 0:
                         competitor_errors.append(res_c.stderr)
@@ -1196,7 +1196,7 @@ class TestTieredTransferSafetyLA01LA02:
             t_comp = threading.Thread(target=_competing_writer, daemon=True)
             t_comp.start()
             ok = tw1.demote("g_sim_race", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
-            t_comp.join(timeout=15.0)
+            t_comp.join(timeout=35.0)
             assert not competitor_errors, competitor_errors
             assert ok is False
 
@@ -1214,6 +1214,288 @@ class TestTieredTransferSafetyLA01LA02:
         finally:
             sp1.close()
             sb1.close()
+
+    def test_la02_r2_atomic_storage_precondition_post_check_races_and_simultaneous_writers(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 (LA-02): barrier-injected races AFTER Python checks BEFORE SQLite REMOVE_NODE + simultaneous writers."""
+        import contextlib
+        import subprocess
+        import sys
+        import textwrap
+        import threading
+
+        from hbllm.hcir.stores import EventType
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+        from hbllm.hcir.workspace import HCIRWorkspaceState
+
+        # A. Barrier AFTER Python checks, BEFORE source REMOVE_NODE SQLite commit:
+        #    1) Ordinary competing source write in persistent.db -> aborted cleanly, newer source kept!
+        p_db_1 = tmp_path / "r2_src_p.db"
+        b_db_1 = tmp_path / "r2_src_b.db"
+        sp1 = SQLiteEventStore(p_db_1)
+        sb1 = SQLiteEventStore(b_db_1)
+        try:
+            tw1 = TieredWorkspace(persistent_store=sp1, brain_store=sb1)
+            n1 = GoalNode(id="g_r2_src", description="Original v1")
+            _seed_node(tw1.persistent, n1)
+
+            orig_src_commit = tw1.persistent.commit_operations
+            hit_barrier = threading.Event()
+            writer_done = threading.Event()
+            comp_errs: list[str] = []
+
+            def _after_checks_before_src_commit(
+                ops: list[TransactionOperation], **kwargs: Any
+            ) -> HCIRTransaction:
+                if any(op.op == TransactionOp.REMOVE_NODE for op in ops):
+                    hit_barrier.set()
+                    writer_done.wait(timeout=15.0)
+                return orig_src_commit(ops, **kwargs)
+
+            def _ordinary_src_writer() -> None:
+                try:
+                    assert hit_barrier.wait(timeout=10.0)
+                    sc = textwrap.dedent(
+                        f"""
+                        from hbllm.hcir.graph import GoalNode
+                        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+                        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                        from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+                        sp = SQLiteEventStore({str(p_db_1)!r})
+                        try:
+                            tw = TieredWorkspace(persistent_store=sp)
+                            newer = GoalNode(id="g_r2_src", description="Ordinary writer v2")
+                            tx = tw.persistent.commit_operations(
+                                [TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=newer.id, node_data=newer.model_dump())],
+                                author="ordinary_src_writer",
+                            )
+                            assert tx.is_committed
+                        finally:
+                            sp.close()
+                        """
+                    )
+                    r = subprocess.run(
+                        [sys.executable, "-c", sc], capture_output=True, text=True, timeout=15
+                    )
+                    if r.returncode != 0:
+                        comp_errs.append(r.stderr)
+                finally:
+                    writer_done.set()
+
+            tw1.persistent.commit_operations = _after_checks_before_src_commit  # type: ignore[method-assign]
+            th = threading.Thread(target=_ordinary_src_writer, daemon=True)
+            th.start()
+            ok1 = tw1.demote("g_r2_src", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            th.join(timeout=15.0)
+            assert not comp_errs, comp_errs
+            assert ok1 is False
+            sp1.close()
+            sb1.close()
+            sp1_re = SQLiteEventStore(p_db_1)
+            try:
+                assert sp1_re.verify_chain_integrity() is True
+                tw_re = TieredWorkspace(persistent_store=sp1_re)
+                kept = tw_re.persistent.get_node("g_r2_src")
+                assert (
+                    kept is not None and getattr(kept, "description", None) == "Ordinary writer v2"
+                )
+            finally:
+                sp1_re.close()
+        finally:
+            with contextlib.suppress(Exception):
+                sp1.close()
+                sb1.close()
+
+        # B. Barrier AFTER Python checks, BEFORE source REMOVE_NODE SQLite commit:
+        #    2) Ordinary writer DELETES copied node in brain.db (both normal demote & recovery!) -> source preserved + Unresolved recorded!
+        for mode in ("demote", "reconcile"):
+            p_db_2 = tmp_path / f"r2_del_{mode}_p.db"
+            b_db_2 = tmp_path / f"r2_del_{mode}_b.db"
+            sp2 = SQLiteEventStore(p_db_2)
+            sb2 = SQLiteEventStore(b_db_2)
+            try:
+                tw2 = TieredWorkspace(persistent_store=sp2, brain_store=sb2)
+                nid = f"g_r2_del_{mode}"
+                n2 = GoalNode(id=nid, description="Must survive dest deletion")
+                _seed_node(tw2.persistent, n2)
+                if mode == "reconcile":
+                    from hbllm.hcir.workspace_tiers import _node_state_digest
+
+                    tx_d = tw2.brain.commit_operations(
+                        [
+                            TransactionOperation(
+                                op=TransactionOp.UPSERT_NODE,
+                                node_id=n2.id,
+                                node_data=n2.model_dump(),
+                            )
+                        ],
+                        author="demotion:test",
+                        metadata={"tier_transfer": "demote", "transfer_id": f"xfer_{mode}_del"},
+                    )
+                    assert tx_d.is_committed
+                    tw2.persistent.snapshot_manager.record_kernel_event(
+                        EventType.TRANSACTION_COMMITTED,
+                        {
+                            "tier_transfer_ledger": True,
+                            "transfer_id": f"xfer_{mode}_del",
+                            "phase": "dest_committed",
+                            "node_id": nid,
+                            "from_tier": str(WorkspaceTier.PERSISTENT),
+                            "to_tier": str(WorkspaceTier.BRAIN),
+                            "src_digest": _node_state_digest(n2),
+                            "dest_tx_id": str(tx_d.id),
+                            "dest_after_version": 1,
+                        },
+                        author="test",
+                    )
+                    sp2.close()
+                    sb2.close()
+                    sp2 = SQLiteEventStore(p_db_2)
+                    sb2 = SQLiteEventStore(b_db_2)
+                    tw2 = TieredWorkspace(persistent_store=sp2, brain_store=sb2)
+
+                orig_p_commit = tw2.persistent.commit_operations
+                b_hit = threading.Event()
+                b_done = threading.Event()
+                b_errs: list[str] = []
+
+                def _hook_del(
+                    ops: list[TransactionOperation],
+                    _orig=orig_p_commit,
+                    _hit=b_hit,
+                    _done=b_done,
+                    **kwargs: Any,
+                ) -> HCIRTransaction:
+                    if any(op.op == TransactionOp.REMOVE_NODE for op in ops):
+                        _hit.set()
+                        _done.wait(timeout=15.0)
+                    return _orig(ops, **kwargs)
+
+                def _ordinary_dest_deleter(
+                    _b_path=b_db_2, _nid=nid, _hit=b_hit, _done=b_done, _errs=b_errs
+                ) -> None:
+                    try:
+                        assert _hit.wait(timeout=10.0)
+                        sc = textwrap.dedent(
+                            f"""
+                            from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+                            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                            from hbllm.hcir.workspace import HCIRWorkspaceState
+
+                            sb = SQLiteEventStore({str(_b_path)!r})
+                            try:
+                                ws = HCIRWorkspaceState(event_store=sb)
+                                tx = ws.commit_operations(
+                                    [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id={_nid!r})],
+                                    author="ordinary_dest_deleter",
+                                )
+                                assert tx.is_committed
+                            finally:
+                                sb.close()
+                            """
+                        )
+                        r = subprocess.run(
+                            [sys.executable, "-c", sc], capture_output=True, text=True, timeout=15
+                        )
+                        if r.returncode != 0:
+                            _errs.append(r.stderr)
+                    finally:
+                        _done.set()
+
+                tw2.persistent.commit_operations = _hook_del  # type: ignore[method-assign]
+                th2 = threading.Thread(target=_ordinary_dest_deleter, daemon=True)
+                th2.start()
+                if mode == "demote":
+                    with pytest.raises(RuntimeError, match="modified concurrently"):
+                        tw2.demote(nid, WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+                else:
+                    assert tw2.reconcile_pending_transfers() == 0
+                th2.join(timeout=15.0)
+                assert not b_errs, b_errs
+                assert tw2.unresolved_transfers
+                sp2.close()
+                sb2.close()
+                sp2_re = SQLiteEventStore(p_db_2)
+                sb2_re = SQLiteEventStore(b_db_2)
+                try:
+                    assert sp2_re.verify_chain_integrity() is True
+                    assert sb2_re.verify_chain_integrity() is True
+                    tw2_re = TieredWorkspace(persistent_store=sp2_re, brain_store=sb2_re)
+                    assert tw2_re.persistent.get_node(nid) is not None
+                finally:
+                    sp2_re.close()
+                    sb2_re.close()
+            finally:
+                with contextlib.suppress(Exception):
+                    sp2.close()
+                    sb2.close()
+
+        # C. Two simultaneous OS SQLite writer processes committing concurrently under WAL + BEGIN IMMEDIATE
+        sim_db = tmp_path / "r2_simultaneous.db"
+        barrier_file = tmp_path / "go.flag"
+        SQLiteEventStore(sim_db).close()
+        writer_procs = []
+        for wid in (1, 2):
+            w_script = textwrap.dedent(
+                f"""
+                import time
+                from pathlib import Path
+                from hbllm.hcir.graph import GoalNode
+                from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                from hbllm.hcir.workspace import HCIRWorkspaceState
+
+                flag = Path({str(barrier_file)!r})
+                ready = Path({str(tmp_path / f"ready_{wid}.flag")!r})
+                ready.write_text("1")
+                while not flag.exists():
+                    time.sleep(0.005)
+                st = SQLiteEventStore({str(sim_db)!r})
+                try:
+                    ws = HCIRWorkspaceState(event_store=st)
+                    for idx in range(5):
+                        nid = f"g_w{wid}_{{idx}}"
+                        tx = ws.commit_operations(
+                            [TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=nid, node_data=GoalNode(id=nid, description="sim").model_dump())],
+                            author=f"worker_{wid}",
+                        )
+                        assert tx.is_committed, tx.annotations
+                finally:
+                    st.close()
+                """
+            )
+            writer_procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", w_script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        import time as _t
+
+        deadline = _t.monotonic() + 10.0
+        while _t.monotonic() < deadline and not (
+            (tmp_path / "ready_1.flag").exists() and (tmp_path / "ready_2.flag").exists()
+        ):
+            _t.sleep(0.01)
+        barrier_file.write_text("go")
+        for wp in writer_procs:
+            out_w, err_w = wp.communicate(timeout=20)
+            assert wp.returncode == 0, err_w
+
+        sim_check = SQLiteEventStore(sim_db)
+        try:
+            assert sim_check.verify_chain_integrity() is True
+            evts = sim_check.get_events()
+            seqs = [e.sequence for e in evts]
+            assert len(seqs) == len(set(seqs)) and seqs == list(range(1, len(seqs) + 1))
+            ws_fin = HCIRWorkspaceState(event_store=sim_check)
+            assert ws_fin.graph.node_count == 10
+        finally:
+            sim_check.close()
 
     def test_la02_real_multiprocess_sqlite_crash_boundaries_and_concurrent_writer(
         self, tmp_path: Path

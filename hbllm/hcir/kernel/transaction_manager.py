@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -323,6 +323,8 @@ class TransactionManager:
         self,
         transaction: HCIRTransaction,
         context: Any = None,
+        *,
+        storage_precondition: Callable[[], None] | None = None,
     ) -> HCIRTransaction:
         """Process a transaction through the verification pipeline and commit.
 
@@ -334,7 +336,12 @@ class TransactionManager:
             depth = getattr(self._local, "commit_depth", 0)
             self._local.commit_depth = depth + 1
             try:
-                result = self._commit(transaction, context, self._verification_stages)
+                result = self._commit(
+                    transaction,
+                    context,
+                    self._verification_stages,
+                    storage_precondition=storage_precondition,
+                )
             finally:
                 self._local.commit_depth = depth
         if getattr(self._local, "commit_depth", 0) == 0:
@@ -384,6 +391,7 @@ class TransactionManager:
         stages: list[IVerificationStage],
         *,
         normalize: bool = True,
+        storage_precondition: Callable[[], None] | None = None,
     ) -> HCIRTransaction:
         # Invariant #1: don't re-process committed/rejected transactions
         if transaction.status in (TransactionStatus.COMMITTED, TransactionStatus.REJECTED):
@@ -440,6 +448,8 @@ class TransactionManager:
         snap: Any = None
         try:
             with batch_cm:
+                if storage_precondition is not None:
+                    storage_precondition()
                 self._apply_operations(transaction, undo_entries)
                 snap = self._workspace.create_snapshot(publish=False)
                 commit_event_data: dict[str, Any] = {

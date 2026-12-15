@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -234,6 +235,7 @@ class HCIRWorkspaceState:
         grant: Any = None,
         tenant_id: str | None = None,
         allow_chunking: bool = False,
+        storage_precondition: Callable[[], None] | None = None,
     ) -> HCIRTransaction:
         """Propose and commit a batch of operations through the commit authority.
 
@@ -264,6 +266,8 @@ class HCIRWorkspaceState:
                     return last_tx
             return last_tx  # type: ignore[return-value]
         tx = HCIRTransaction(operations=ops_list, **tx_kwargs)
+        if storage_precondition is not None:
+            return self.transaction_manager.commit(tx, storage_precondition=storage_precondition)
         return self.transaction_manager.commit(tx)
 
     # ── Graph Operations (kernel-internal; recorded in event log) ────

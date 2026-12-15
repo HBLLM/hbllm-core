@@ -198,13 +198,13 @@ class SQLiteEventStore(IEventStore):
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._conn = sqlite3.connect(str(self._db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(
             "PRAGMA synchronous=FULL" if synchronous_full else "PRAGMA synchronous=NORMAL"
         )
-        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA busy_timeout=15000")
         self._max_events: int | None = max_events
         self._tenant_id: str | None = tenant_id
         self._last_hash: str = ""
@@ -295,9 +295,9 @@ class SQLiteEventStore(IEventStore):
 
     # ── IEventStore interface ────────────────────────────────────────
 
-    def _sync_tail_from_db(self) -> None:
-        """Refresh sequence, chain hash, and count from SQLite when idle outside a batch."""
-        if self._batch_depth != 0:
+    def _sync_tail_from_db(self, *, force: bool = False) -> None:
+        """Refresh sequence, chain hash, and count from SQLite."""
+        if self._batch_depth != 0 and not force:
             return
         row = self._conn.execute(
             "SELECT sequence, content_hash FROM hcir_events ORDER BY sequence DESC, id DESC LIMIT 1"
@@ -317,10 +317,33 @@ class SQLiteEventStore(IEventStore):
             self._event_count = 0
 
     @contextmanager
+    def write_fence(self) -> Iterator[None]:
+        """Acquire SQLite IMMEDIATE write lock and sync latest committed tail across processes."""
+        if self._batch_depth > 0:
+            self._sync_tail_from_db(force=True)
+            yield
+            return
+        started_tx = False
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            self._sync_tail_from_db(force=True)
+            yield
+            if started_tx and self._conn.in_transaction:
+                self._conn.commit()
+        except BaseException:
+            if started_tx and self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+
+    @contextmanager
     def batch(self) -> Iterator[None]:
-        """Coalesce all appends/updates inside a block into one SQLite commit."""
+        """Coalesce all appends/updates inside a block under SQLite IMMEDIATE write lock."""
         if self._batch_depth == 0:
-            self._sync_tail_from_db()
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._sync_tail_from_db(force=True)
             self._batch_saved_state = (self._last_hash, self._sequence, self._event_count)
         self._batch_depth += 1
         try:

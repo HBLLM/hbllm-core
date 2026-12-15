@@ -23,14 +23,12 @@ Usage::
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -59,6 +57,16 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+from hbllm.hcir.tier_transfer import (
+    TierTransferIntent,
+    UnresolvedTierTransfer,
+    _acquire_tier_locks,
+    _is_durable_event_store,
+    _node_state_digest,
+    _store_touched_node_after,
+    confirm_dest_transfer_evidence,
+    has_source_remove_evidence,
+)
 from hbllm.hcir.tier_types import WorkspaceTier
 
 __all_tier__ = WorkspaceTier  # re-export (canonical home: hbllm.hcir.tier_types)
@@ -69,169 +77,6 @@ _TIER_RANK: dict[WorkspaceTier, int] = {
     WorkspaceTier.PERSISTENT: 2,
     WorkspaceTier.META: 3,
 }
-
-
-def _node_state_digest(node: Any) -> str:
-    """Compute canonical SHA-256 digest of an HCIR node snapshot for CAS verification."""
-    payload = node.model_dump(mode="json") if hasattr(node, "model_dump") else dict(node)
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _is_durable_event_store(store: IEventStore | None) -> bool:
-    """Return True only when ``store`` is backed by a non-volatile event log."""
-    return store is not None and not isinstance(store, InMemoryEventStore)
-
-
-def _store_touched_node_after(
-    store: IEventStore | None,
-    node_id: str,
-    *,
-    after_seq: int,
-    exclude_transfer_id: str = "",
-) -> bool:
-    """Detect whether an external commit mutated ``node_id`` in ``store`` after ``after_seq``."""
-    if store is None:
-        return False
-    try:
-        events = store.get_events(
-            from_sequence=max(0, after_seq + 1),
-            event_types=[
-                EventType.NODE_ADDED,
-                EventType.NODE_MODIFIED,
-                EventType.NODE_REMOVED,
-                EventType.TRANSACTION_COMMITTED,
-            ],
-        )
-    except Exception:
-        return True  # Fail closed if concurrent writes cannot be ruled out
-    for ev in events:
-        data = ev.data if isinstance(ev.data, dict) else {}
-        if ev.event_type in (
-            EventType.NODE_ADDED,
-            EventType.NODE_MODIFIED,
-            EventType.NODE_REMOVED,
-        ):
-            if str(data.get("node_id", "")) == node_id:
-                return True
-        elif ev.event_type == EventType.TRANSACTION_COMMITTED:
-            meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-            ev_xfer = str(meta.get("transfer_id", "") or data.get("transfer_id", "") or "")
-            if data.get("tier_transfer_ledger"):
-                if exclude_transfer_id and ev_xfer == exclude_transfer_id:
-                    continue
-                if (
-                    str(data.get("node_id", "")) == node_id
-                    and str(data.get("phase", "")) == "dest_committed"
-                ):
-                    return True
-                continue
-            if exclude_transfer_id and ev_xfer == exclude_transfer_id:
-                continue
-            node_ids = data.get("node_ids")
-            if isinstance(node_ids, (list, tuple, set)) and node_id in node_ids:
-                return True
-            ops = data.get("operations") or ()
-            if any(isinstance(op, dict) and str(op.get("node_id", "")) == node_id for op in ops):
-                return True
-    return False
-
-
-@contextmanager
-def _acquire_tier_locks(*workspaces: HCIRWorkspaceState) -> Iterator[None]:
-    """Acquire transaction manager locks (and cross-process store locks when file-backed) in canonical order."""
-    seen: set[int] = set()
-    ordered_locks: list[Any] = []
-    candidates: list[Any] = []
-    db_paths: set[str] = set()
-    for ws in workspaces:
-        tm = ws.transaction_manager
-        lock = getattr(tm, "_lock", None)
-        if lock is not None and id(lock) not in seen:
-            seen.add(id(lock))
-            candidates.append(lock)
-        store = ws.event_store
-        raw_db = getattr(store, "_db_path", None) or getattr(store, "db_path", None)
-        if raw_db is not None:
-            db_paths.add(str(raw_db))
-    candidates.sort(key=id)
-    for lock in candidates:
-        lock.acquire()
-        ordered_locks.append(lock)
-
-    flock_fds: list[int] = []
-    try:
-        if db_paths:
-            import os as _os
-
-            try:
-                import fcntl as _fcntl
-            except ImportError:
-                _fcntl = None  # type: ignore[assignment]
-            if _fcntl is not None:
-                for dbp in sorted(db_paths):
-                    lck_path = f"{dbp}.tier_xfer.lock"
-                    fd = _os.open(lck_path, _os.O_CREAT | _os.O_RDWR, 0o600)
-                    try:
-                        _fcntl.flock(fd, _fcntl.LOCK_EX)
-                    except Exception:
-                        _os.close(fd)
-                        raise
-                    flock_fds.append(fd)
-        yield
-    finally:
-        if flock_fds:
-            import os as _os
-
-            try:
-                import fcntl as _fcntl
-            except ImportError:
-                _fcntl = None  # type: ignore[assignment]
-            for fd in reversed(flock_fds):
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(fd, _fcntl.LOCK_UN)
-                finally:
-                    _os.close(fd)
-        for lock in reversed(ordered_locks):
-            lock.release()
-
-
-@dataclass(frozen=True)
-class UnresolvedTierTransfer:
-    """Record of a cross-tier move whose partial failure or conflict requires recovery."""
-
-    node_id: str
-    from_tier: WorkspaceTier
-    to_tier: WorkspaceTier
-    dest_tx_id: str
-    dest_before_version: int
-    dest_after_version: int
-    had_previous_dest: bool
-    reason: str
-    timestamp: float
-    transfer_id: str = ""
-    src_digest: str = ""
-
-
-@dataclass(frozen=True)
-class TierTransferIntent:
-    """Recoverable in-flight cross-tier move reconstructed from the durable event ledger."""
-
-    transfer_id: str
-    node_id: str
-    from_tier: WorkspaceTier
-    to_tier: WorkspaceTier
-    phase: str
-    src_digest: str
-    dest_tx_id: str = ""
-    dest_before_version: int = 0
-    dest_after_version: int = 0
-    dest_before_dump: dict[str, Any] | None = None
-    dest_before_edges: tuple[dict[str, Any], ...] = ()
-    had_previous_dest: bool = False
-    timestamp: float = 0.0
-    src_seq: int = 0
 
 
 def _is_protected_system_prior(node: Any) -> bool:
@@ -819,7 +664,13 @@ class TieredWorkspace:
         must_succeed = bool(required or self._has_durable_store())
         for idx, ws in enumerate(targets):
             try:
-                ws.snapshot_manager.record_kernel_event(event_type, dict(payload), author=author)
+                store = ws.event_store
+                batch_fn = getattr(store, "batch", None)
+                batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
+                with batch_cm:
+                    ws.snapshot_manager.record_kernel_event(
+                        event_type, dict(payload), author=author
+                    )
             except Exception as exc:
                 logger.warning("Failed to record tier transfer ledger event: %s", exc)
                 if idx == 0 and must_succeed:
@@ -827,165 +678,8 @@ class TieredWorkspace:
                         f"Durable tier transfer ledger write failed for {payload.get('transfer_id')}: {exc}"
                     ) from exc
 
-    @staticmethod
-    def _has_source_remove_evidence(
-        source_ws: HCIRWorkspaceState,
-        node_id: str,
-        *,
-        after_seq: int,
-        transfer_id: str | None = None,
-    ) -> bool:
-        """Confirm durable NODE_REMOVED + matching transfer transaction commit after `after_seq`."""
-        store = source_ws.event_store
-        if store is None:
-            return False
-        try:
-            events = store.get_events(
-                from_sequence=max(0, after_seq + 1),
-                event_types=[EventType.NODE_REMOVED, EventType.TRANSACTION_COMMITTED],
-            )
-        except Exception:
-            return False
-        for ev in events:
-            data = ev.data if isinstance(ev.data, dict) else {}
-            if ev.event_type == EventType.NODE_REMOVED and str(data.get("node_id", "")) == node_id:
-                if not transfer_id:
-                    return True
-                continue
-            if ev.event_type == EventType.TRANSACTION_COMMITTED and not data.get(
-                "tier_transfer_ledger"
-            ):
-                meta = data.get("metadata")
-                ops = data.get("operations")
-                if not isinstance(ops, (list, tuple)) or not ops:
-                    continue
-                op_matched = any(
-                    isinstance(op, dict)
-                    and str(op.get("op", "")) in ("remove_node", str(TransactionOp.REMOVE_NODE))
-                    and str(op.get("node_id", "")) == node_id
-                    for op in ops
-                )
-                if not op_matched:
-                    continue
-                if transfer_id:
-                    if not isinstance(meta, dict):
-                        continue
-                    ev_xfer = str(meta.get("transfer_id", "") or "")
-                    if ev_xfer != transfer_id:
-                        continue
-                    node_ids = data.get("node_ids")
-                    if isinstance(node_ids, (list, tuple, set)) and node_id not in node_ids:
-                        continue
-                return True
-        return False
-
-    @staticmethod
-    def _confirm_dest_transfer_evidence(
-        dest_ws: HCIRWorkspaceState, intent: TierTransferIntent
-    ) -> bool:
-        """Prove destination node exists, matches digest, and has unconditional transfer tx ownership.
-
-        Requires matching non-ledger ``TRANSACTION_COMMITTED`` with exact ``dest_tx_id``,
-        explicit ``metadata['transfer_id'] == intent.transfer_id``, ``intent.node_id`` in
-        ``node_ids``, an explicit node write operation targeting ``intent.node_id``,
-        readable ``dest_ws.event_store``, and zero subsequent mutations to ``intent.node_id``.
-        """
-        dest_node = dest_ws.get_node(intent.node_id)
-        if dest_node is None or not intent.src_digest:
-            return False
-        if not intent.dest_tx_id or not intent.transfer_id:
-            return False
-        if _node_state_digest(dest_node) != intent.src_digest:
-            return False
-        store = dest_ws.event_store
-        if store is None:
-            return False
-        try:
-            events = store.get_events(
-                event_types=[
-                    EventType.TRANSACTION_COMMITTED,
-                    EventType.NODE_ADDED,
-                    EventType.NODE_MODIFIED,
-                    EventType.NODE_REMOVED,
-                ]
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not read destination event store for transfer %s: %s",
-                intent.transfer_id,
-                exc,
-            )
-            return False
-
-        allowed_write_ops = {
-            "upsert_node",
-            "add_node",
-            "modify_node",
-            str(TransactionOp.UPSERT_NODE),
-            str(TransactionOp.ADD_NODE),
-            str(TransactionOp.MODIFY_NODE),
-        }
-        matched_tx_seq: int | None = None
-        for ev in events:
-            data = ev.data if isinstance(ev.data, dict) else {}
-            if ev.event_type != EventType.TRANSACTION_COMMITTED:
-                continue
-            if data.get("tier_transfer_ledger"):
-                if (
-                    str(data.get("node_id", "")) == intent.node_id
-                    and str(data.get("transfer_id", "")) not in ("", intent.transfer_id)
-                    and str(data.get("phase", "")) == "dest_committed"
-                    and int(data.get("dest_after_version", 0)) > intent.dest_after_version
-                ):
-                    return False
-                continue
-            if str(data.get("tx_id", "")) == intent.dest_tx_id:
-                meta = data.get("metadata")
-                if not isinstance(meta, dict):
-                    continue
-                ev_xfer = str(meta.get("transfer_id", "") or "")
-                if ev_xfer != intent.transfer_id:
-                    continue
-                node_ids = data.get("node_ids")
-                if not isinstance(node_ids, (list, tuple, set)) or intent.node_id not in node_ids:
-                    continue
-                ops = data.get("operations")
-                if not isinstance(ops, (list, tuple)) or not any(
-                    isinstance(op, dict)
-                    and str(op.get("op", "")) in allowed_write_ops
-                    and str(op.get("node_id", "")) == intent.node_id
-                    for op in ops
-                ):
-                    continue
-                matched_tx_seq = ev.sequence
-
-        if matched_tx_seq is None:
-            return False
-
-        for ev in events:
-            if ev.sequence <= matched_tx_seq:
-                continue
-            data = ev.data if isinstance(ev.data, dict) else {}
-            if ev.event_type in (
-                EventType.NODE_ADDED,
-                EventType.NODE_MODIFIED,
-                EventType.NODE_REMOVED,
-            ):
-                if str(data.get("node_id", "")) == intent.node_id:
-                    return False
-            elif ev.event_type == EventType.TRANSACTION_COMMITTED:
-                if data.get("tier_transfer_ledger"):
-                    if (
-                        str(data.get("node_id", "")) == intent.node_id
-                        and str(data.get("transfer_id", "")) not in ("", intent.transfer_id)
-                        and str(data.get("phase", "")) == "dest_committed"
-                    ):
-                        return False
-                elif str(data.get("tx_id", "")) != intent.dest_tx_id:
-                    node_ids = data.get("node_ids")
-                    if isinstance(node_ids, (list, tuple, set)) and intent.node_id in node_ids:
-                        return False
-        return True
+    _has_source_remove_evidence = staticmethod(has_source_remove_evidence)
+    _confirm_dest_transfer_evidence = staticmethod(confirm_dest_transfer_evidence)
 
     def _hydrate_transfer_ledger(self) -> None:
         """Reconstruct unresolved and interrupted cross-tier transfers from durable event store."""
@@ -1205,6 +899,40 @@ class TieredWorkspace:
                     )
                     continue
 
+                reconcile_precond_reason: list[str] = []
+
+                def _reconcile_atomic_precondition() -> None:
+                    dest_store = dest_ws.event_store
+                    fence_fn = getattr(dest_store, "write_fence", None)
+                    fence_cm = (
+                        fence_fn()
+                        if (callable(fence_fn) and dest_store is not source_ws.event_store)
+                        else nullcontext()
+                    )
+                    with fence_cm:
+                        src_store = source_ws.event_store
+                        src_sync = getattr(src_store, "_sync_tail_from_db", None)
+                        if callable(src_sync):
+                            src_sync(force=True)
+                        if (
+                            intent.src_seq > 0
+                            and _store_touched_node_after(
+                                src_store,
+                                intent.node_id,
+                                after_seq=intent.src_seq,
+                                exclude_transfer_id=intent.transfer_id,
+                            )
+                        ) or _node_state_digest(src_node) != intent.src_digest:
+                            reconcile_precond_reason.append(
+                                "reconcile_source_modified_after_staging"
+                            )
+                            raise RuntimeError(
+                                "cas_precondition_failed:source_modified_after_staging"
+                            )
+                        if not self._confirm_dest_transfer_evidence(dest_ws, intent):
+                            reconcile_precond_reason.append("reconcile_dest_missing_or_diverged")
+                            raise RuntimeError("cas_precondition_failed:dest_missing_or_diverged")
+
                 removed = source_ws.commit_operations(
                     [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=intent.node_id)],
                     author=author,
@@ -1214,6 +942,7 @@ class TieredWorkspace:
                         "transfer_id": intent.transfer_id,
                         "expected_digest": intent.src_digest,
                     },
+                    storage_precondition=_reconcile_atomic_precondition,
                 )
                 if removed.is_committed:
                     self._emit_transfer_ledger_event(
@@ -1232,6 +961,24 @@ class TieredWorkspace:
                     with self._transfer_lock:
                         self._pending_transfers.pop(intent.transfer_id, None)
                     reconciled += 1
+                elif reconcile_precond_reason:
+                    self._record_unresolved_transfer(
+                        dest_ws=dest_ws,
+                        entry=UnresolvedTierTransfer(
+                            node_id=intent.node_id,
+                            from_tier=intent.from_tier,
+                            to_tier=intent.to_tier,
+                            dest_tx_id=intent.dest_tx_id,
+                            dest_before_version=intent.dest_before_version,
+                            dest_after_version=intent.dest_after_version,
+                            had_previous_dest=intent.had_previous_dest,
+                            reason=reconcile_precond_reason[0],
+                            timestamp=time.time(),
+                            transfer_id=intent.transfer_id,
+                            src_digest=intent.src_digest,
+                        ),
+                        author=author,
+                    )
         return reconciled
 
     def get_retention_policy(self, tier: WorkspaceTier) -> TierRetentionPolicy:
@@ -1723,6 +1470,56 @@ class TieredWorkspace:
             src_seq_before = (
                 source_ws.event_store.latest_sequence() if source_ws.event_store is not None else 0
             )
+            dest_precond_intent = TierTransferIntent(
+                transfer_id=transfer_id,
+                node_id=node_id,
+                from_tier=from_tier,
+                to_tier=to_tier,
+                phase="dest_committed",
+                src_digest=src_digest,
+                dest_tx_id=str(moved.tx_id),
+                dest_before_version=dest_before_version,
+                dest_after_version=dest_after_version,
+                had_previous_dest=dest_before_dump is not None,
+                src_seq=src_seq_initial,
+            )
+            precond_failures: list[str] = []
+
+            def _demote_atomic_precondition() -> None:
+                dest_store = dest_ws.event_store
+                fence_fn = getattr(dest_store, "write_fence", None)
+                fence_cm = (
+                    fence_fn()
+                    if (callable(fence_fn) and dest_store is not source_ws.event_store)
+                    else nullcontext()
+                )
+                with fence_cm:
+                    src_store = source_ws.event_store
+                    src_sync = getattr(src_store, "_sync_tail_from_db", None)
+                    if callable(src_sync):
+                        src_sync(force=True)
+                    live_src = source_ws.get_node(node_id)
+                    if (
+                        live_src is None
+                        or _node_state_digest(live_src) != src_digest
+                        or _store_touched_node_after(
+                            src_store,
+                            node_id,
+                            after_seq=src_seq_initial,
+                            exclude_transfer_id=transfer_id,
+                        )
+                    ):
+                        precond_failures.append("source_raced")
+                        raise RuntimeError("cas_precondition_failed:source_raced")
+                    if _store_touched_node_after(
+                        dest_store,
+                        node_id,
+                        after_seq=dest_seq_after,
+                        exclude_transfer_id=transfer_id,
+                    ) or not self._confirm_dest_transfer_evidence(dest_ws, dest_precond_intent):
+                        precond_failures.append("dest_raced")
+                        raise RuntimeError("cas_precondition_failed:dest_raced")
+
             if not source_cas_ok or dest_store_raced:
                 cas_conflict = True
                 if dest_store_raced:
@@ -1754,7 +1551,13 @@ class TieredWorkspace:
                             "transfer_id": transfer_id,
                             "expected_digest": src_digest,
                         },
+                        storage_precondition=_demote_atomic_precondition,
                     )
+                    if precond_failures:
+                        if "source_raced" in precond_failures:
+                            cas_conflict = True
+                        if "dest_raced" in precond_failures:
+                            dest_store_raced = True
                 except Exception as exc:
                     source_exc = exc
 
@@ -1836,7 +1639,7 @@ class TieredWorkspace:
                 from_tier,
                 to_tier,
             )
-            if dest_ws.current_version != dest_after_version:
+            if dest_ws.current_version != dest_after_version or dest_store_raced:
                 entry = UnresolvedTierTransfer(
                     node_id=node_id,
                     from_tier=from_tier,

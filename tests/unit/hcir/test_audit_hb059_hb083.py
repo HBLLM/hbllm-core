@@ -3930,3 +3930,149 @@ async def test_hb071_legacy_tenant_ledger_migration_quarantine_and_boot_guard(
                     load_core_priors=False,
                 )
             )
+
+
+@pytest.mark.asyncio
+async def test_hb071_r1_adversarial_ownership_dot_unicode_suffix_and_unauthorized_mapping(
+    tmp_path: Path,
+) -> None:
+    """R1 adversarial acceptance: inbox-only wrong tenant, mixed/blank attribution, unauthorized explicit target, dot/Unicode/suffix legacy names."""
+    from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+    from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+    from hbllm.runtime.store_wiring import (
+        legacy_sanitized_tenant_name,
+        migrate_legacy_tenant_learning_ledgers,
+        tenant_learning_scope_dir,
+    )
+
+    sample_stream = InstructionStream(
+        instructions=[
+            Instruction(opcode=Opcode.EXECUTE, params={"capability": "cognitive.query"}),
+            Instruction(opcode=Opcode.RETURN, params={"value": "ok"}),
+        ]
+    )
+
+    # 1. Inbox-only wrong-tenant fixture MUST quarantine rather than assign to single authorized candidate!
+    wrong_base = tmp_path / "r1_wrong_inbox"
+    wrong_legacy = wrong_base / "tenants" / "team_c"
+    wrong_legacy.mkdir(parents=True, exist_ok=True)
+    ll_wrong = LibraryLearner(ledger_db_path=wrong_legacy / "library_learner_inbox.db")
+    ll_wrong.record_stream(
+        sample_stream,
+        tenant_id="evil_other_tenant",
+        receipt_key="rcpt_wrong_1:abc",
+        trial_id="t1",
+        fence_token=1,
+    )
+    res_wrong = migrate_legacy_tenant_learning_ledgers(wrong_base, authorized_tenants=["team/c"])
+    assert res_wrong["quarantined"] == ["team_c"]
+    assert res_wrong["migrated"] == []
+
+    # 2. Mixed multi-tenant rows OR blank tenant_scope rows MUST quarantine!
+    mix_base = tmp_path / "r1_mixed"
+    mix_legacy = mix_base / "tenants" / "team_m"
+    mix_legacy.mkdir(parents=True, exist_ok=True)
+    ll_mix = LibraryLearner(ledger_db_path=mix_legacy / "library_learner_inbox.db")
+    ll_mix.record_stream(
+        sample_stream,
+        tenant_id="team/m",
+        receipt_key="rcpt_mix_1:abc",
+        trial_id="t1",
+        fence_token=1,
+    )
+    ll_mix.record_stream(
+        sample_stream,
+        tenant_id="other_tenant",
+        receipt_key="rcpt_mix_2:def",
+        trial_id="t2",
+        fence_token=1,
+    )
+    res_mix = migrate_legacy_tenant_learning_ledgers(mix_base, authorized_tenants=["team/m"])
+    assert res_mix["quarantined"] == ["team_m"]
+    assert res_mix["migrated"] == []
+
+    blank_base = tmp_path / "r1_blank"
+    blank_legacy = blank_base / "tenants" / "team_blank"
+    blank_legacy.mkdir(parents=True, exist_ok=True)
+    from contextlib import closing
+
+    from hbllm.persistence.sqlite_profiles import open_connection
+
+    ll_blank = LibraryLearner(ledger_db_path=blank_legacy / "library_learner_inbox.db")
+    assert ll_blank is not None
+    with closing(open_connection(str(blank_legacy / "library_learner_inbox.db"))) as bconn:
+        bconn.execute(
+            "INSERT INTO learner_wake_inbox (tenant_scope, receipt_key, trace_id, trial_id, fence_token, stream_digest, stream_json, accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("", "rcpt_blank_1:abc", "wt_0", "t0", 1, "d0", sample_stream.model_dump_json(), 1.0),
+        )
+        bconn.commit()
+    res_blank = migrate_legacy_tenant_learning_ledgers(
+        blank_base, authorized_tenants=["team/blank"]
+    )
+    assert res_blank["quarantined"] == ["team_blank"]
+    assert res_blank["migrated"] == []
+
+    # 3. Unauthorized explicit tenant_mapping target MUST fail closed!
+    with pytest.raises(ValueError, match="unauthorized tenant"):
+        migrate_legacy_tenant_learning_ledgers(
+            wrong_base,
+            authorized_tenants=["team/c"],
+            tenant_mapping={"team_c": "unauthorized_rogue_tenant"},
+        )
+
+    # 4. Historic 92ed558 sanitizer: dot ('team.a' -> 'team_a'), Unicode ('org/αlpha' -> 'org_αlpha'),
+    #    AND suffix-shaped legacy name ('legacy__1234abcd' -> NOT skipped by __8hex regex!)
+    special_tenants = ["team.a", "org/αlpha", "legacy__1234abcd"]
+    assert legacy_sanitized_tenant_name("team.a") == "team_a"
+    assert legacy_sanitized_tenant_name("org/αlpha") == "org_αlpha"
+    assert legacy_sanitized_tenant_name("legacy__1234abcd") == "legacy__1234abcd"
+
+    sp_base = tmp_path / "r1_special"
+    for tid in special_tenants:
+        ldir = sp_base / "tenants" / legacy_sanitized_tenant_name(tid)
+        ldir.mkdir(parents=True, exist_ok=True)
+        ll_sp = LibraryLearner(ledger_db_path=ldir / "library_learner_inbox.db")
+        out = ll_sp.record_stream(
+            sample_stream,
+            tenant_id=tid,
+            receipt_key=f"rcpt_{tid}:deadbeef",
+            trial_id=f"tr_{tid}",
+            fence_token=1,
+        )
+        assert out.accepted is True
+        # Boot MUST fail closed BEFORE migration (including suffix-shaped 'legacy__1234abcd'!)
+        with pytest.raises(RuntimeError, match="Unmigrated legacy tenant learning directory"):
+            build_cognitive_system(
+                CognitiveSystemConfig(
+                    world_id=f"w_{tid}",
+                    tenant_id=tid,
+                    memory_dir=sp_base,
+                    enable_grounding=False,
+                    load_core_priors=False,
+                )
+            )
+
+    mig_sp = migrate_legacy_tenant_learning_ledgers(sp_base, authorized_tenants=special_tenants)
+    assert set(mig_sp["migrated"]) == set(special_tenants)
+    assert mig_sp["quarantined"] == []
+    # Backup preserved non-destructively!
+    backup_root = sp_base / "tenants" / ".backup_legacy"
+    assert backup_root.is_dir() and len(list(backup_root.iterdir())) == 3
+
+    for tid in special_tenants:
+        scope_d = tenant_learning_scope_dir(sp_base, tid)
+        assert (scope_d / ".migration_manifest.json").is_file()
+        sys_ok = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id=f"w_{tid}",
+                tenant_id=tid,
+                memory_dir=sp_base,
+                enable_grounding=False,
+                load_core_priors=False,
+            )
+        )
+        try:
+            assert len(sys_ok.engine.library_learner.wake_traces) == 1
+        finally:
+            sys_ok.close()

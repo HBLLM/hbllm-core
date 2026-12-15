@@ -372,42 +372,15 @@ class KernelServices:
             base_learning_dir = Path(span_store_db_path).parent
 
         if base_learning_dir is not None:
-            import hashlib
-            import re as _re
-            from urllib.parse import quote
+            from hbllm.hcir.kernel.tenant_paths import (
+                assert_no_unmigrated_legacy_learning_dir,
+                tenant_learning_scope_dir,
+            )
 
             if effective_tenant:
                 tid_str = str(effective_tenant)
-                encoded = quote(tid_str, safe="-_.~")
-                digest8 = hashlib.sha256(tid_str.encode("utf-8")).hexdigest()[:8]
-                tenants_root = base_learning_dir / "tenants"
-                scope_dir = tenants_root / f"{encoded}__{digest8}"
-                staging_dir = tenants_root / f".staging_{encoded}__{digest8}"
-                if staging_dir.exists():
-                    raise RuntimeError(
-                        f"Incomplete tenant learning migration staging '{staging_dir}' detected "
-                        f"for '{tid_str}'; complete or roll back offline migration before boot."
-                    )
-                legacy_name = _re.sub(r"[^A-Za-z0-9._-]", "_", tid_str)
-                quarantine_dir = tenants_root / "_quarantine" / legacy_name
-                if quarantine_dir.exists():
-                    raise RuntimeError(
-                        f"Quarantined ambiguous legacy tenant directory '{quarantine_dir}' "
-                        f"affects '{tid_str}'; operator resolution required before boot."
-                    )
-                legacy_dir = tenants_root / legacy_name
-                if (
-                    legacy_dir != scope_dir
-                    and legacy_dir.is_dir()
-                    and any(
-                        (legacy_dir / fn).exists()
-                        for fn in ("option_dedup.db", "library_learner_inbox.db")
-                    )
-                ):
-                    raise RuntimeError(
-                        f"Unmigrated legacy tenant learning directory '{legacy_dir}' detected "
-                        f"for '{tid_str}'; run offline tenant-authoritative migration before boot."
-                    )
+                assert_no_unmigrated_legacy_learning_dir(base_learning_dir, tid_str)
+                scope_dir = tenant_learning_scope_dir(base_learning_dir, tid_str)
             else:
                 scope_dir = base_learning_dir
             dedup_db_path = scope_dir / "option_dedup.db"
