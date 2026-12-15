@@ -2000,9 +2000,27 @@ async def test_hb079_residual_conflicting_intent_blocked_and_sanitized_args_disp
             seen_dispatch_args.append(dict(params))
             return {"ok": True}
 
+    from hbllm.hcir.kernel.capability_sandboxing import (
+        CapabilityPermissions,
+        IsolationMode,
+        SandboxedCapabilityPolicy,
+        TrustLevel,
+    )
+
     ws = HCIRWorkspaceState()
     services = KernelServices.create_default(ws)
     assert services.capability_resolver is not None
+    assert services.capability_resolver.sandbox_manager is not None
+    services.capability_resolver.sandbox_manager.register_policy(
+        SandboxedCapabilityPolicy(
+            capability_name="device.inspect",
+            provider_id="spy_inspect",
+            trust_level=TrustLevel.SYSTEM,
+            isolation_mode=IsolationMode.IN_PROCESS,
+            permissions=CapabilityPermissions(),
+            required_permissions=set(),
+        )
+    )
     services.capability_resolver.register(
         CapabilityImplementation(
             capability_name="device.inspect",

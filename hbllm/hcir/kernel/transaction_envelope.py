@@ -39,3 +39,4 @@ class KernelTransactionEnvelope:
     migration_mode: MigrationMode = MigrationMode.HYBRID
     timestamp: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
+    authority_token: str = ""

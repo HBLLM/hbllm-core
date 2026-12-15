@@ -308,7 +308,14 @@ class ConstitutionalVerifier:
 
         meta = transaction.metadata if isinstance(transaction.metadata, dict) else {}
         supersedes = meta.get("supersedes")
-        supersedes_verified = bool(meta.get("supersedes_verified", False))
+        # Only a live kernel-issued system grant may waive compatibility checks;
+        # self-asserted metadata flags such as `supersedes_verified` are ignored.
+        grant_id = meta.get("commit_grant")
+        supersedes_system_verified = bool(
+            self.authority_registry is not None
+            and hasattr(self.authority_registry, "authorizes_system")
+            and self.authority_registry.authorizes_system(grant_id)
+        )
 
         # Build post-transaction effective node view so atomic replace+remove works.
         effective_nodes: dict[str, dict[str, Any]] = {}
@@ -350,19 +357,48 @@ class ConstitutionalVerifier:
             ):
                 post_skills[nid] = ndata
 
-        # Identify operations removing a persistent SkillNode OR deactivating an ACTIVE one.
+        # Identify operations removing, overwriting, or deactivating an ACTIVE SkillNode.
         superseded_targets: list[tuple[str, SkillNode]] = []
+        superseded_ids: set[str] = set()
+        in_place_updates: dict[str, SkillNode] = {}
         for op in transaction.operations:
             if op.op == TransactionOp.REMOVE_NODE and op.node_id:
                 node = workspace.get_node(op.node_id)
-                if isinstance(node, SkillNode):
+                if isinstance(node, SkillNode) and op.node_id not in superseded_ids:
                     superseded_targets.append((op.node_id, node))
+                    superseded_ids.add(op.node_id)
             elif op.op == TransactionOp.MODIFY_NODE and op.node_id and op.changes:
                 node = workspace.get_node(op.node_id)
                 if isinstance(node, SkillNode) and node.lifecycle == NodeLifecycle.ACTIVE:
-                    new_lc = effective_nodes.get(op.node_id, {}).get("lifecycle")
-                    if new_lc is not None and str(new_lc) != NodeLifecycle.ACTIVE.value:
-                        superseded_targets.append((op.node_id, node))
+                    eff = effective_nodes.get(op.node_id, {})
+                    new_type = str(eff.get("node_type", HCIRNodeType.SKILL.value))
+                    new_lc = eff.get("lifecycle", NodeLifecycle.ACTIVE.value)
+                    if new_type != HCIRNodeType.SKILL.value or (
+                        new_lc is not None and str(new_lc) != NodeLifecycle.ACTIVE.value
+                    ):
+                        if op.node_id not in superseded_ids:
+                            superseded_targets.append((op.node_id, node))
+                            superseded_ids.add(op.node_id)
+                    else:
+                        in_place_updates[op.node_id] = node
+            elif op.op in (TransactionOp.UPSERT_NODE, TransactionOp.ADD_NODE) and op.node_data:
+                nid = str(op.node_id or op.node_data.get("id") or "")
+                if not nid:
+                    continue
+                node = workspace.get_node(nid)
+                if isinstance(node, SkillNode):
+                    eff = effective_nodes.get(nid, op.node_data)
+                    new_type = str(eff.get("node_type", ""))
+                    new_lc = str(eff.get("lifecycle", NodeLifecycle.ACTIVE.value))
+                    if new_type != HCIRNodeType.SKILL.value or (
+                        node.lifecycle == NodeLifecycle.ACTIVE
+                        and new_lc != NodeLifecycle.ACTIVE.value
+                    ):
+                        if nid not in superseded_ids:
+                            superseded_targets.append((nid, node))
+                            superseded_ids.add(nid)
+                    elif node.lifecycle == NodeLifecycle.ACTIVE:
+                        in_place_updates[nid] = node
 
         def _reject(msg: str) -> bool:
             transaction.annotations.append(
@@ -373,6 +409,62 @@ class ConstitutionalVerifier:
                 )
             )
             return False
+
+        def _check_contract(
+            tgt_old_id: str,
+            tgt_node: SkillNode,
+            tgt_repl_id: str,
+            tgt_repl_data: dict[str, Any],
+        ) -> bool:
+            old_post = getattr(tgt_node, "postcondition_pattern", None) or {}
+            repl_post = tgt_repl_data.get("postcondition_pattern")
+            if isinstance(old_post, dict) and old_post:
+                if not isinstance(repl_post, dict) or not repl_post:
+                    return _reject(
+                        f"Replacement skill '{tgt_repl_id}' clears or omits postcondition_pattern "
+                        f"required by {tgt_old_id}"
+                    )
+                for contract_key in ("intent", "domain", "goal"):
+                    if contract_key in old_post and old_post[contract_key] not in (None, ""):
+                        if (
+                            contract_key not in repl_post
+                            or repl_post[contract_key] != old_post[contract_key]
+                        ):
+                            return _reject(
+                                f"Replacement skill '{tgt_repl_id}' {contract_key} "
+                                f"{repl_post.get(contract_key)!r} conflicts with or omits "
+                                f"{tgt_old_id} {old_post[contract_key]!r}"
+                            )
+            old_req_params = {
+                str(p.get("name", ""))
+                for p in (getattr(tgt_node, "parameters", None) or [])
+                if isinstance(p, dict) and p.get("name") and p.get("required", True)
+            }
+            repl_param_names = {
+                str(p.get("name", ""))
+                for p in (tgt_repl_data.get("parameters") or [])
+                if isinstance(p, dict) and p.get("name")
+            }
+            if old_req_params and not old_req_params.issubset(repl_param_names):
+                missing = sorted(old_req_params - repl_param_names)
+                return _reject(
+                    f"Replacement skill '{tgt_repl_id}' drops required parameter(s) "
+                    f"{missing} from {tgt_old_id}"
+                )
+            old_name = str(getattr(tgt_node, "skill_name", "") or "").strip()
+            repl_name = str(tgt_repl_data.get("skill_name", "") or "").strip()
+            if getattr(tgt_node, "bytecode_stream", None):
+                if not tgt_repl_data.get("bytecode_stream"):
+                    return _reject(
+                        f"Replacement skill '{tgt_repl_id}' drops executable bytecode_stream "
+                        f"from '{tgt_old_id}'"
+                    )
+                if old_name and (not repl_name or old_name != repl_name):
+                    return _reject(
+                        f"Replacement skill '{tgt_repl_id}' ({repl_name!r}) does not match "
+                        f"executable skill '{tgt_old_id}' ({old_name!r})"
+                    )
+            return True
 
         supersede_edges: dict[str, str] = {}
         for old_id, node in superseded_targets:
@@ -385,8 +477,14 @@ class ConstitutionalVerifier:
                     repl_id = raw_repl.strip()
 
             if not repl_id:
+                is_removal = any(
+                    op.op == TransactionOp.REMOVE_NODE and op.node_id == old_id
+                    for op in transaction.operations
+                )
+                if supersedes_system_verified and not is_removal:
+                    continue
                 return _reject(
-                    f"Persistent skill {old_id} may only be removed or deactivated "
+                    f"Persistent skill {old_id} may only be removed, overwritten, or deactivated "
                     "via supersedes (replacement SkillNode id in metadata)"
                 )
             if repl_id == old_id:
@@ -427,54 +525,10 @@ class ConstitutionalVerifier:
                     f"Replacement skill '{repl_id}' tenant '{repl_tenant}' does not match '{old_tenant}'"
                 )
 
-            # Domain / contract compatibility checks when both skills specify semantics.
-            if not supersedes_verified:
-                old_post = getattr(node, "postcondition_pattern", None) or {}
-                repl_post = repl_data.get("postcondition_pattern") or {}
-                if isinstance(old_post, dict) and isinstance(repl_post, dict):
-                    for contract_key in ("intent", "domain", "goal"):
-                        if (
-                            contract_key in old_post
-                            and contract_key in repl_post
-                            and old_post[contract_key] != repl_post[contract_key]
-                        ):
-                            return _reject(
-                                f"Replacement skill '{repl_id}' {contract_key} "
-                                f"{repl_post[contract_key]!r} conflicts with {old_id} "
-                                f"{old_post[contract_key]!r}"
-                            )
-                old_req_params = {
-                    str(p.get("name", ""))
-                    for p in (getattr(node, "parameters", None) or [])
-                    if isinstance(p, dict) and p.get("name") and p.get("required", True)
-                }
-                repl_param_names = {
-                    str(p.get("name", ""))
-                    for p in (repl_data.get("parameters") or [])
-                    if isinstance(p, dict) and p.get("name")
-                }
-                if (
-                    old_req_params
-                    and repl_param_names
-                    and not old_req_params.issubset(repl_param_names)
-                ):
-                    missing = sorted(old_req_params - repl_param_names)
-                    return _reject(
-                        f"Replacement skill '{repl_id}' drops required parameter(s) "
-                        f"{missing} from {old_id}"
-                    )
-                old_name = str(getattr(node, "skill_name", "") or "").strip()
-                repl_name = str(repl_data.get("skill_name", "") or "").strip()
-                if (
-                    getattr(node, "bytecode_stream", None)
-                    and old_name
-                    and repl_name
-                    and old_name != repl_name
-                ):
-                    return _reject(
-                        f"Replacement skill '{repl_id}' ({repl_name!r}) does not match "
-                        f"executable skill '{old_id}' ({old_name!r})"
-                    )
+            # Domain / contract compatibility checks unless cleared by a system grant.
+            if not supersedes_system_verified:
+                if not _check_contract(old_id, node, repl_id, repl_data):
+                    return False
 
             # Check caller / dependency continuity in remaining ACTIVE persistent skills.
             for other_id, other_data in post_skills.items():
@@ -523,6 +577,17 @@ class ConstitutionalVerifier:
                 chain_id = supersede_edges[chain_id]
             if chain_id in removed_ids or chain_id not in post_skills:
                 return _reject(f"Supersedes chain target '{chain_id}' is removed or inactive")
+
+        # Validate in-place UPSERT_NODE / ADD_NODE / MODIFY_NODE contract preservation.
+        if not supersedes_system_verified:
+            for upd_id, orig_node in in_place_updates.items():
+                if upd_id in removed_ids or upd_id in superseded_ids:
+                    continue
+                eff_data = effective_nodes.get(upd_id)
+                if eff_data is not None and not _check_contract(
+                    upd_id, orig_node, upd_id, eff_data
+                ):
+                    return False
         return True
 
 

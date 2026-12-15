@@ -143,6 +143,38 @@ class RegisterFile:
         return {f"$r{i}": self._slots[f"$r{i}"] for i in range(8)}
 
 
+def validate_operand_structure(
+    value: Any,
+    *,
+    max_depth: int = MAX_OPERAND_DEPTH,
+    max_items: int = MAX_OPERAND_ITEMS,
+    initial_items: int = 0,
+    initial_depth: int = 0,
+    context: str = "Operand",
+) -> int:
+    """Iteratively validate container depth/item bounds with O(1) pre-allocation rejection."""
+    items_seen = initial_items
+    stack: list[tuple[Any, int]] = [(value, initial_depth)]
+    while stack:
+        node, depth = stack.pop()
+        items_seen += 1
+        if items_seen > max_items:
+            raise VMRuntimeError(f"{context} exceeded max_items={max_items}")
+        if depth > max_depth:
+            raise VMRuntimeError(f"{context} nesting depth exceeded max_depth={max_depth}")
+        if isinstance(node, Mapping):
+            if items_seen + len(node) > max_items:
+                raise VMRuntimeError(f"{context} exceeded max_items={max_items}")
+            for val in node.values():
+                stack.append((val, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            if items_seen + len(node) > max_items:
+                raise VMRuntimeError(f"{context} exceeded max_items={max_items}")
+            for elem in node:
+                stack.append((elem, depth + 1))
+    return items_seen
+
+
 def resolve_operands(
     value: Any,
     registers: RegisterFile,
@@ -184,28 +216,75 @@ def resolve_operands(
             if isinstance(item, RegisterRef):
                 if strict_registers and not registers.is_bound(item.slot):
                     raise VMRuntimeError(f"Read of unbound register reference: {item.slot}")
-                results.append(registers.get(item.slot))
+                reg_val = registers.get(item.slot)
+                items_seen = validate_operand_structure(
+                    reg_val,
+                    max_depth=max_depth,
+                    max_items=max_items,
+                    initial_items=items_seen - 1,
+                    initial_depth=depth,
+                    context="Resolved register operand",
+                )
+                results.append(reg_val)
             elif isinstance(item, str) and item in REGISTER_NAMES:
                 if strict_registers and not registers.is_bound(item):
                     raise VMRuntimeError(f"Read of unbound register reference: {item}")
-                results.append(registers.get(item))
+                reg_val = registers.get(item)
+                items_seen = validate_operand_structure(
+                    reg_val,
+                    max_depth=max_depth,
+                    max_items=max_items,
+                    initial_items=items_seen - 1,
+                    initial_depth=depth,
+                    context="Resolved register operand",
+                )
+                results.append(reg_val)
             elif is_symbolic_var(item):
                 found, bound_val = _lookup_binding(item)
                 if found:
+                    items_seen = validate_operand_structure(
+                        bound_val,
+                        max_depth=max_depth,
+                        max_items=max_items,
+                        initial_items=items_seen - 1,
+                        initial_depth=depth,
+                        context="Resolved binding operand",
+                    )
                     results.append(bound_val)
                 else:
                     results.append(item if preserve_unbound_vars else None)
             elif isinstance(item, dict):
+                if items_seen + len(item) > max_items:
+                    raise VMRuntimeError(f"Operand resolution exceeded max_items={max_items}")
                 if resolve_bound_var_dicts and len(item) == 1 and "var" in item:
                     var_ref = item["var"]
                     if is_symbolic_var(var_ref):
                         found, bound_val = _lookup_binding(var_ref)
-                        results.append(bound_val if found else {"var": var_ref})
+                        if found:
+                            items_seen = validate_operand_structure(
+                                bound_val,
+                                max_depth=max_depth,
+                                max_items=max_items,
+                                initial_items=items_seen - 1,
+                                initial_depth=depth,
+                                context="Resolved binding operand",
+                            )
+                            results.append(bound_val)
+                        else:
+                            results.append({"var": var_ref})
                         continue
                 keys_meta: list[tuple[Any, bool, Any]] = []
                 eval_children: list[Any] = []
                 for k, v in item.items():
                     if depth == 0 and isinstance(k, str) and k in skip_keys:
+                        items_seen = validate_operand_structure(
+                            v,
+                            max_depth=max_depth,
+                            max_items=max_items,
+                            initial_items=items_seen,
+                            initial_depth=depth + 1,
+                            context="Skipped operand",
+                        )
                         keys_meta.append((k, True, v))
                     else:
                         keys_meta.append((k, False, None))
@@ -215,11 +294,15 @@ def resolve_operands(
                     stack.append(("eval", (child, depth + 1)))
             elif isinstance(item, list):
                 n_children = len(item)
+                if items_seen + n_children > max_items:
+                    raise VMRuntimeError(f"Operand resolution exceeded max_items={max_items}")
                 stack.append(("build_list", n_children))
                 for child in reversed(item):
                     stack.append(("eval", (child, depth + 1)))
             elif isinstance(item, tuple):
                 n_children = len(item)
+                if items_seen + n_children > max_items:
+                    raise VMRuntimeError(f"Operand resolution exceeded max_items={max_items}")
                 stack.append(("build_tuple", n_children))
                 for child in reversed(item):
                     stack.append(("eval", (child, depth + 1)))

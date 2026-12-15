@@ -308,6 +308,7 @@ class SandboxedExecutor:
                 timeout=self.resource_limits.timeout_seconds,
                 max_memory_mb=self.resource_limits.max_memory_mb,
                 disable_network=not self.permissions.allow_network,
+                strict_isolation=bool(self.resource_limits.strict_resource_limits),
             )
             return {
                 "status": res.status,

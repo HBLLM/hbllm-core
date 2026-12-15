@@ -1147,6 +1147,7 @@ class HCIRInterpreter:
         def _terminal_event(event_type: str) -> dict[str, Any]:
             return {
                 "type": event_type,
+                "atomic": bool(atomic),
                 "results": results,
                 "return_value": return_value,
                 "registers": root_frame.registers.snapshot(),
@@ -1569,13 +1570,18 @@ class HCIRInterpreter:
         thread_id: str = "",
         *,
         scope_key: str | None = None,
+        atomic: bool = True,
     ) -> tuple[ExecutionResult, Any]:
         """Execute an instruction stream and return an ExecutionReceipt."""
-        from hbllm.hcir.receipt import ExecutionReceipt
+        from hbllm.hcir.receipt import (
+            ExecutionReceipt,
+            collect_tx_digests,
+            summarize_verification_results,
+        )
 
         input_ver = self._workspace.snapshot_manager.current_version
         input_state_hash = self._workspace.graph.content_hash()
-        res = await self.execute(stream)
+        res = await self.execute(stream, atomic=atomic)
         evt0 = res.events[0] if res.events else {}
         tx_committed_ids = list(evt0.get("committed_tx_ids", []))
         rejected_txs = list(evt0.get("rejected_txs", []))
@@ -1586,6 +1592,12 @@ class HCIRInterpreter:
         caps_attempted = list(evt0.get("capabilities_attempted", []))
         caps_failed = list(evt0.get("capabilities_failed", []))
         cap_calls = list(evt0.get("capability_calls", []))
+        committed_digests, comp_digests = collect_tx_digests(
+            self._services.transaction_manager, tx_committed_ids, comp_records
+        )
+        verification_results = summarize_verification_results(
+            self._services.transaction_manager, tx_committed_ids, rejected_txs
+        )
         resolved_tenant = (self._workspace.tenant_id or "default").strip() or "default"
         resolved_scope = (
             scope_key.strip()
@@ -1620,16 +1632,20 @@ class HCIRInterpreter:
             input_state_hash=input_state_hash,
             final_state_hash=self._workspace.graph.content_hash(),
             transactions_committed=tx_committed_ids,
+            committed_tx_digests=committed_digests,
             transactions_rejected=rejected_txs,
             compensated_transactions=compensated_tx_ids,
             compensation_records=comp_records,
+            compensation_digests=comp_digests,
             failed_compensations=failed_comp,
             capabilities_used=caps,
             capabilities_attempted=caps_attempted,
             capabilities_failed=caps_failed,
             capability_calls=cap_calls,
             metrics=res.metrics,
+            verification_results=verification_results,
             outputs=outputs_payload,
+            atomic=bool(evt0.get("atomic", atomic)),
             success=res.success,
             error=res.error,
         )

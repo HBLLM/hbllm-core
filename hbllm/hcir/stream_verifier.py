@@ -17,7 +17,13 @@ from typing import Any
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.interpreter import SyscallAllowlist
 from hbllm.hcir.nodes import HCIRNodeType
-from hbllm.hcir.registers import MAX_OPERAND_DEPTH, MAX_OPERAND_ITEMS, RegisterRef
+from hbllm.hcir.registers import (
+    MAX_OPERAND_DEPTH,
+    MAX_OPERAND_ITEMS,
+    RegisterRef,
+    VMRuntimeError,
+    validate_operand_structure,
+)
 
 MAX_STREAM_INSTRUCTIONS = 1024
 MAX_CFG_VISITS = 8192
@@ -123,11 +129,26 @@ def _collect_register_reads(ins: Instruction) -> tuple[set[str], str | None]:
         elif isinstance(node, str):
             reads.update(_REG_REF_PATTERN.findall(node))
         elif isinstance(node, Mapping):
+            if items_seen + len(node) > MAX_OPERAND_ITEMS:
+                return reads, f"Instruction operand item count exceeds bound {MAX_OPERAND_ITEMS}"
             for key, val in node.items():
                 if depth == 0 and isinstance(key, str) and key in top_skip:
+                    try:
+                        items_seen = validate_operand_structure(
+                            val,
+                            max_depth=MAX_OPERAND_DEPTH,
+                            max_items=MAX_OPERAND_ITEMS,
+                            initial_items=items_seen,
+                            initial_depth=depth + 1,
+                            context="Skipped instruction operand",
+                        )
+                    except VMRuntimeError as exc:
+                        return reads, str(exc)
                     continue
                 stack.append((val, depth + 1))
         elif isinstance(node, (list, tuple)):
+            if items_seen + len(node) > MAX_OPERAND_ITEMS:
+                return reads, f"Instruction operand item count exceeds bound {MAX_OPERAND_ITEMS}"
             for item in node:
                 stack.append((item, depth + 1))
     return reads, None

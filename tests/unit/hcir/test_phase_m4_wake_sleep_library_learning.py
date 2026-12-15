@@ -232,7 +232,25 @@ class TestWakeSleepConsolidationAndCallExecution:
                 executed_caps.append(self._cap_name)
                 return {"ok": True, "capability": self._cap_name, "target": params.get("target")}
 
+        from hbllm.hcir.kernel.capability_sandboxing import (
+            CapabilityPermissions,
+            IsolationMode,
+            SandboxedCapabilityPolicy,
+            TrustLevel,
+        )
+
+        assert system.services.capability_resolver.sandbox_manager is not None
         for cap_name in ("motor.navigate", "motor.interact"):
+            system.services.capability_resolver.sandbox_manager.register_policy(
+                SandboxedCapabilityPolicy(
+                    capability_name=cap_name,
+                    provider_id=f"test_{cap_name}",
+                    trust_level=TrustLevel.SYSTEM,
+                    isolation_mode=IsolationMode.IN_PROCESS,
+                    permissions=CapabilityPermissions(),
+                    required_permissions=set(),
+                )
+            )
             system.services.capability_resolver.register(
                 CapabilityImplementation(
                     capability_name=cap_name,

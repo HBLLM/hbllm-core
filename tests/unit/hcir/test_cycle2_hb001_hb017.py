@@ -287,7 +287,7 @@ async def test_hb003_hb013_replay_matches_receipt_and_rejects_spoofs() -> None:
     resolver = CapabilityResolver(sandbox_manager=sb)
     sb.register_policy(
         SandboxedCapabilityPolicy(
-            capability_name="math.pure",
+            capability_name="math.eval",
             provider_id="pure",
             trust_level=TrustLevel.SYSTEM,
             permissions=CapabilityPermissions(),
@@ -296,7 +296,7 @@ async def test_hb003_hb013_replay_matches_receipt_and_rejects_spoofs() -> None:
     )
     resolver.register(
         CapabilityImplementation(
-            capability_name="math.pure", implementation_id="pure", executor=_MathExec()
+            capability_name="math.eval", implementation_id="pure", executor=_MathExec()
         )
     )
     sb.register_policy(
@@ -322,14 +322,14 @@ async def test_hb003_hb013_replay_matches_receipt_and_rejects_spoofs() -> None:
         ws2,
         svc2,
         syscall_allowlist=SyscallAllowlist(
-            strict=False, extra_allowed={"math.pure", "math.side_effect"}
+            strict=False, extra_allowed={"math.eval", "math.side_effect"}
         ),
     )
     cap_stream = InstructionStream(
         instructions=[
             Instruction(
                 opcode=Opcode.EXECUTE,
-                params={"capability": "math.pure", "params": {"x": 5}, "bind": "$r0"},
+                params={"capability": "math.eval", "params": {"x": 5}, "bind": "$r0"},
             ),
             Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
         ]
@@ -340,7 +340,7 @@ async def test_hb003_hb013_replay_matches_receipt_and_rejects_spoofs() -> None:
     spoofed = await dbg2.replay_stream(
         cap_stream,
         expected_receipt=cap_rcpt,
-        recorded_outcomes={"math.pure": {"sum": 999}},
+        recorded_outcomes={"math.eval": {"sum": 999}},
         initial_workspace=ws2,
     )
     assert spoofed.status == ReplayStatus.DIVERGED
@@ -743,3 +743,600 @@ async def test_hb016_sandbox_blocks_safe_tag_bypass_and_audit_escapes() -> None:
         assert strict_res.success is True or "unavailable" in strict_res.stderr
     else:
         assert strict_res.success is True or "sandbox-exec" in strict_res.stderr
+
+
+# ── Differential Re-Audit Residuals (R2-01 through R2-05 + Additional) ───────
+
+
+def test_r2_01_constitutional_verifier_blocks_flag_bypass_empty_contracts_and_upsert() -> None:
+    """R2-01 (HB-007): Ignore supersedes_verified flag; reject empty replacement contracts/params & UPSERT bypass."""
+    ws = HCIRWorkspaceState(tier=WorkspaceTier.PERSISTENT)
+    auth_reg = CommitAuthorityRegistry()
+    grant = auth_reg.issue("governor", {WorkspaceTier.PERSISTENT}).grant_id
+    sys_grant = auth_reg.issue("kernel_gov", {WorkspaceTier.PERSISTENT}, system_scope=True).grant_id
+    cv = ConstitutionalVerifier(authority_registry=auth_reg)
+    tm = TransactionManager(ws, verification_stages=[cv])
+
+    exec_stream = InstructionStream(
+        author="governor",
+        instructions=[
+            Instruction(
+                opcode=Opcode.EXECUTE,
+                params={"capability": "motor.interact", "params": {}, "bind": "$r0"},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    ).model_dump()
+
+    sk_unlock = SkillNode(
+        id="sk_unlock_r2",
+        skill_name="unlock_door",
+        lifecycle=NodeLifecycle.ACTIVE,
+        parameters=[{"name": "door_id", "required": True}],
+        postcondition_pattern={"intent": "unlock"},
+        bytecode_stream=exec_stream,
+    )
+    assert tm.commit(
+        HCIRTransaction(
+            author="governor",
+            metadata={"commit_grant": grant},
+            operations=[
+                TransactionOperation(op=TransactionOp.UPSERT_NODE, node_data=sk_unlock.model_dump())
+            ],
+        )
+    ).is_committed
+
+    # 1. Self-asserted metadata["supersedes_verified"]=True MUST NOT bypass incompatible contract
+    sk_boil = SkillNode(
+        id="sk_boil_r2",
+        skill_name="boil_water",
+        lifecycle=NodeLifecycle.ACTIVE,
+        parameters=[{"name": "door_id", "required": True}],
+        postcondition_pattern={"intent": "boil"},
+        bytecode_stream=exec_stream,
+    )
+    assert not tm.commit(
+        HCIRTransaction(
+            author="governor",
+            metadata={
+                "commit_grant": grant,
+                "supersedes": "sk_boil_r2",
+                "supersedes_verified": True,
+            },
+            operations=[
+                TransactionOperation(op=TransactionOp.UPSERT_NODE, node_data=sk_boil.model_dump()),
+                TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="sk_unlock_r2"),
+            ],
+        )
+    ).is_committed
+
+    # 2. Missing postcondition / empty parameters on replacement MUST NOT escape checks
+    sk_empty_contract = SkillNode(
+        id="sk_empty_r2",
+        skill_name="unlock_door",
+        lifecycle=NodeLifecycle.ACTIVE,
+        parameters=[],
+        postcondition_pattern={},
+        bytecode_stream=exec_stream,
+    )
+    assert not tm.commit(
+        HCIRTransaction(
+            author="governor",
+            metadata={"commit_grant": grant, "supersedes": "sk_empty_r2"},
+            operations=[
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_data=sk_empty_contract.model_dump()
+                ),
+                TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="sk_unlock_r2"),
+            ],
+        )
+    ).is_committed
+
+    # 3. UPSERT_NODE overwriting an active persistent SkillNode into ARCHIVED or ConceptNode rejected
+    archived_upsert = sk_unlock.model_copy(update={"lifecycle": NodeLifecycle.ARCHIVED})
+    assert not tm.commit(
+        HCIRTransaction(
+            author="governor",
+            metadata={"commit_grant": grant},
+            operations=[
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id="sk_unlock_r2",
+                    node_data=archived_upsert.model_dump(),
+                )
+            ],
+        )
+    ).is_committed
+    assert not tm.commit(
+        HCIRTransaction(
+            author="governor",
+            metadata={"commit_grant": grant},
+            operations=[
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id="sk_unlock_r2",
+                    node_data=ConceptNode(id="sk_unlock_r2", label="hijacked").model_dump(),
+                )
+            ],
+        )
+    ).is_committed
+
+    # 4. Positive controls: matching contract passes; system_scope kernel grant allows authorized migration
+    sk_unlock_v2 = SkillNode(
+        id="sk_unlock_r2_v2",
+        skill_name="unlock_door",
+        lifecycle=NodeLifecycle.ACTIVE,
+        parameters=[{"name": "door_id", "required": True}],
+        postcondition_pattern={"intent": "unlock"},
+        bytecode_stream=exec_stream,
+    )
+    assert tm.commit(
+        HCIRTransaction(
+            author="governor",
+            metadata={"commit_grant": grant, "supersedes": "sk_unlock_r2_v2"},
+            operations=[
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_data=sk_unlock_v2.model_dump()
+                ),
+                TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="sk_unlock_r2"),
+            ],
+        )
+    ).is_committed
+    assert tm.commit(
+        HCIRTransaction(
+            author="kernel_gov",
+            metadata={"commit_grant": sys_grant, "supersedes": "sk_boil_r2"},
+            operations=[
+                TransactionOperation(op=TransactionOp.UPSERT_NODE, node_data=sk_boil.model_dump()),
+                TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id="sk_unlock_r2_v2"),
+            ],
+        )
+    ).is_committed
+
+
+def test_r2_02_authority_envelope_token_and_bidirectional_default_tenant() -> None:
+    """R2-02 (HB-012): Kernel-issued envelope token verification, bidirectional default reject, strict boundary."""
+    ws = HCIRWorkspaceState(tenant_id="tenant_a")
+    auth_reg = CommitAuthorityRegistry()
+    tm_strict = TransactionManager(
+        ws,
+        verification_stages=create_default_pipeline(default_scope=Scope(tenant_id="tenant_a")),
+        require_context=True,
+        authority_registry=auth_reg,
+    )
+
+    def _new_tx(tenant: str = "tenant_a") -> HCIRTransaction:
+        return HCIRTransaction(
+            author="exec",
+            tenant_id=tenant,
+            operations=[
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_data=ConceptNode(
+                        id="c_auth_r2", label="x", scope=Scope(tenant_id=tenant)
+                    ).model_dump(),
+                )
+            ],
+        )
+
+    ctx_a = HCIRExecutionContext(tenant_scope=Scope(tenant_id="tenant_a"))
+
+    # 1. Absent context & bare HCIRExecutionContext rejected under strict verified boundary
+    assert not tm_strict.commit(_new_tx(), context=None).is_committed
+    assert not tm_strict.commit(_new_tx(), context=ctx_a).is_committed
+
+    # 2. Forged un-issued KernelTransactionEnvelope (even matching tenant) rejected when registry enforces envelopes
+    forged_env = KernelTransactionEnvelope(
+        execution_context=ctx_a,
+        authority_chain=CognitiveAuthorityChain(tenant="tenant_a", requestor="forged_user"),
+    )
+    assert not tm_strict.commit(_new_tx(), context=forged_env).is_committed
+
+    # 3. auth_tenant="default" for non-default ctx_tenant="tenant_a" rejected even with issued token unless system grant
+    default_auth_spoof = KernelTransactionEnvelope(
+        execution_context=ctx_a,
+        authority_chain=CognitiveAuthorityChain(tenant="default"),
+    )
+    assert not tm_strict.commit(_new_tx(), context=default_auth_spoof).is_committed
+
+    # 4. Kernel-issued envelope with matching tenant succeeds; tampered actor rejected
+    issued_env = auth_reg.issue_envelope(
+        execution_context=ctx_a,
+        authority_chain=CognitiveAuthorityChain(tenant="tenant_a", requestor="planner"),
+    )
+    assert tm_strict.commit(_new_tx(), context=issued_env).is_committed
+
+    issued_env.authority_chain.requestor = "escalated_root"
+    assert not tm_strict.commit(_new_tx(), context=issued_env).is_committed
+
+
+@pytest.mark.asyncio
+async def test_r2_03_sandbox_default_deny_and_tier2_subprocess_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-03 (HB-016): Default-deny missing policy despite safe tags; non-SYSTEM Tier-2 subprocess routing."""
+    from hbllm.hcir.kernel.capability_sandboxing import IsolationMode
+
+    sb = CapabilitySandboxManager()
+    resolver = CapabilityResolver(sandbox_manager=sb)
+
+    # 1. Missing policy MUST deny even harmless-looking capability carrying tags=["safe"]
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="benign.echo",
+            implementation_id="b1",
+            executor=_EchoExec(),
+            tags=["safe", "read_only", "internal"],
+        )
+    )
+    res_missing = await resolver.resolve_and_execute("benign.echo", {"msg": "hi"})
+    assert "error" in res_missing and "Sandbox policy violation" in res_missing["error"]
+
+    # 2. strict_sandbox=True rejects dispatch when sandbox_manager is None
+    strict_unwired = CapabilityResolver(sandbox_manager=None, strict_sandbox=True)
+    strict_unwired.register(
+        CapabilityImplementation(
+            capability_name="benign.echo", implementation_id="b1", executor=_EchoExec()
+        )
+    )
+    res_unwired = await strict_unwired.resolve_and_execute("benign.echo", {"msg": "hi"})
+    assert "error" in res_unwired
+
+    # 3. Non-SYSTEM VERIFIED policy with IsolationMode.SUBPROCESS + "code" routes to Tier-2 subprocess
+    sb.register_policy(
+        SandboxedCapabilityPolicy(
+            capability_name="code.runner",
+            provider_id="ver_py",
+            trust_level=TrustLevel.VERIFIED,
+            isolation_mode=IsolationMode.SUBPROCESS,
+            permissions=CapabilityPermissions(allow_subprocess=True, allow_network=False),
+            required_permissions={"subprocess"},
+            resource_limits=CapabilityResourceLimits(
+                timeout_seconds=5.0, strict_resource_limits=True
+            ),
+        )
+    )
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="code.runner", implementation_id="ver_py", executor=_EchoExec()
+        )
+    )
+    res_t2 = await resolver.resolve_and_execute("code.runner", {"code": "print(6 * 7)"})
+    assert res_t2.get("status") in ("SUCCESS", "ERROR")
+    if res_t2.get("status") == "SUCCESS":
+        assert "42" in str(res_t2.get("output"))
+
+    # Simulate missing OS network jail -> strict_resource_limits fails closed instead of running
+    import hbllm.hcir.kernel.subprocess_sandbox as sb_mod
+
+    monkeypatch.setattr(sb_mod, "_has_unshare", lambda: False)
+    monkeypatch.setattr(sb_mod.shutil, "which", lambda _cmd: None)
+    res_no_jail = await resolver.resolve_and_execute("code.runner", {"code": "result = 1 + 1"})
+    assert res_no_jail.get("status") == "ERROR" or "error" in res_no_jail
+
+    # 4. Explicitly trusted registered SYSTEM policy succeeds
+    sb.register_policy(
+        SandboxedCapabilityPolicy(
+            capability_name="internal.trusted",
+            provider_id="sys_impl",
+            trust_level=TrustLevel.SYSTEM,
+            isolation_mode=IsolationMode.IN_PROCESS,
+            permissions=CapabilityPermissions(),
+        )
+    )
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="internal.trusted", implementation_id="sys_impl", executor=_EchoExec()
+        )
+    )
+    res_sys = await resolver.resolve_and_execute("internal.trusted", {"ok": 1})
+    assert res_sys == {"ran": {"ok": 1}}
+
+
+@pytest.mark.asyncio
+async def test_r2_04_replay_canonical_ops_verification_results_atomic_and_pure_math() -> None:
+    """R2-04 (HB-003/HB-013): Canonical tx/compensation semantics, verification_results, atomic mode, pure math."""
+    ws, services = _make_services()
+    interp = HCIRInterpreter(ws, services)
+    stream = InstructionStream(
+        author="r2_04",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={"node_data": ConceptNode(id="c_r204", label="r2").model_dump()},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["done"]}),
+        ],
+    )
+    res, rcpt = await interp.execute_with_receipt(stream)
+    assert res.success is True
+    assert rcpt.verification_results
+    assert rcpt.atomic is True
+
+    # Replay from matching pre-run state and verify MATCHED replay including verification_results
+    ws_replay, svc_replay = _make_services()
+    dbg = ReplayDebugger(svc_replay)
+    seq = await dbg.replay_stream(stream, expected_receipt=rcpt, initial_workspace=ws_replay)
+    assert seq.status == ReplayStatus.MATCHED, seq.mismatches
+
+    # Equal counts with unequal committed_tx_digests or compensation_digests must DIVERGE
+    r_a = ExecutionReceipt(
+        execution_id="ra",
+        instruction_stream_hash="h",
+        instruction_stream_full_hash="fh",
+        input_state_hash="ish",
+        final_state_hash="fsh",
+        transactions_committed=["tx_1"],
+        committed_tx_digests=["digest_node_A"],
+        compensation_records=[{"original_tx_id": "tx_1", "compensation_tx_id": "ctx_1"}],
+        compensation_digests=["comp_digest_A"],
+        success=True,
+    )
+    r_b = ExecutionReceipt(
+        execution_id="rb",
+        instruction_stream_hash="h",
+        instruction_stream_full_hash="fh",
+        input_state_hash="ish",
+        final_state_hash="fsh",
+        transactions_committed=["tx_2"],
+        committed_tx_digests=["digest_node_B"],
+        compensation_records=[{"original_tx_id": "tx_2", "compensation_tx_id": "ctx_2"}],
+        compensation_digests=["comp_digest_B"],
+        success=True,
+    )
+    st_diff, _ = dbg._compare_receipts(r_a, r_b, 0)
+    assert st_diff == ReplayStatus.DIVERGED
+
+    # Non-atomic execution mode persisted on receipt
+    res_na = await interp.execute(stream, atomic=False)
+    assert res_na.events[0]["atomic"] is False
+
+    # Live math ALU positive allowlist & policy requirement
+    sb = CapabilitySandboxManager()
+    resolver = CapabilityResolver(sandbox_manager=sb)
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="math.unlisted_custom",
+            implementation_id="u1",
+            executor=_MathExec(),
+        )
+    )
+    sb.register_policy(
+        SandboxedCapabilityPolicy(
+            capability_name="math.unlisted_custom",
+            provider_id="u1",
+            trust_level=TrustLevel.SYSTEM,
+            permissions=CapabilityPermissions(),
+        )
+    )
+    resolver.register(
+        CapabilityImplementation(
+            capability_name="math.eval",
+            implementation_id="m_ok",
+            executor=_MathExec(),
+        )
+    )
+    # Registered math.eval without policy on sandbox_manager MUST be denied for live replay too
+    ws_m, svc_m = _make_services(resolver=resolver)
+    dbg_m = ReplayDebugger(svc_m)
+    s_unlisted = InstructionStream(
+        instructions=[
+            Instruction(
+                opcode=Opcode.EXECUTE,
+                params={"capability": "math.unlisted_custom", "params": {"x": 1}, "bind": "$r0"},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ]
+    )
+    out_unlisted = await dbg_m.replay_stream(s_unlisted, allow_live_math_alu=True)
+    assert "error" in out_unlisted[0].syscall_result
+
+    s_nopol = InstructionStream(
+        instructions=[
+            Instruction(
+                opcode=Opcode.EXECUTE,
+                params={"capability": "math.eval", "params": {"x": 1}, "bind": "$r0"},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ]
+    )
+    out_nopol = await dbg_m.replay_stream(s_nopol, allow_live_math_alu=True)
+    assert "error" in out_nopol[0].syscall_result
+
+    # Positive control: trusted allowlisted math.eval WITH verified zero-perm policy succeeds
+    sb.register_policy(
+        SandboxedCapabilityPolicy(
+            capability_name="math.eval",
+            provider_id="m_ok",
+            trust_level=TrustLevel.SYSTEM,
+            permissions=CapabilityPermissions(),
+        )
+    )
+    out_ok = await dbg_m.replay_stream(s_nopol, allow_live_math_alu=True)
+    assert out_ok[0].syscall_result.get("result") == {"sum": 2}
+
+
+def test_r2_05_traversal_bounds_preallocation_skipped_fields_and_resolved_values() -> None:
+    """R2-05 (HB-015): Enforce pre-expansion child caps, skipped top-level subtrees, and resolved values."""
+    rf = RegisterFile({"$r0": list(range(6000)), "$r1": [1, 2, 3]})
+
+    # 1. Wide container (>4096 keys/items) rejected before queue allocation
+    wide_dict = {f"k{i}": i for i in range(10_000)}
+    with pytest.raises(VMRuntimeError):
+        resolve_operands(wide_dict, rf, max_items=4096)
+    wide_stream = InstructionStream(
+        instructions=[Instruction(opcode=Opcode.RETURN, params={"yield": [wide_dict]})]
+    )
+    assert any(i.severity == "error" for i in verify_stream(wide_stream))
+
+    # 2. Deeply nested skipped top-level field (`bind` / `target_label`) rejected
+    deep_skip: Any = "$r1"
+    for _ in range(80):
+        deep_skip = [deep_skip]
+    skip_stream = InstructionStream(
+        instructions=[
+            Instruction(opcode=Opcode.QUERY, params={"node_type": "concept", "bind": deep_skip})
+        ]
+    )
+    assert any(
+        "depth" in i.message.lower() for i in verify_stream(skip_stream) if i.severity == "error"
+    )
+    with pytest.raises(VMRuntimeError, match="depth"):
+        resolve_operands({"bind": deep_skip}, rf)
+
+    # 3. Large resolved register value exceeding max_items rejected
+    with pytest.raises(VMRuntimeError):
+        resolve_operands({"data": "$r0"}, rf, strict_registers=True, max_items=4096)
+
+    # 4. Near-limit valid control succeeds cleanly
+    near_nested: Any = "$r1"
+    for _ in range(20):
+        near_nested = [near_nested]
+    res_near = resolve_operands({"data": near_nested}, rf, strict_registers=True)
+    assert res_near is not None
+
+
+@pytest.mark.asyncio
+async def test_r2_additional_error_continuation_cancellation_and_compensation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Additional verification: non-atomic error continuation, cancel_event rollback, compensation failure."""
+    import threading
+
+    from hbllm.hcir.types import BranchMode
+
+    # 1. Error-result continuation under atomic=False preserves earlier commit & replays MATCHED
+    ws_na, svc_na = _make_services()
+    interp_na = HCIRInterpreter(ws_na, svc_na)
+    na_stream = InstructionStream(
+        author="r2_extra",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": ConceptNode(id="c_na_1", label="kept").model_dump(),
+                    "bind": "$r0",
+                },
+            ),
+            Instruction(
+                opcode=Opcode.BRANCH,
+                params={"condition": "unconditional", "target_label": "missing_label"},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    )
+    res_na, rcpt_na = await interp_na.execute_with_receipt(na_stream, atomic=False)
+    assert res_na.success is False
+    assert rcpt_na.atomic is False
+    assert ws_na.get_node("c_na_1") is not None
+    assert rcpt_na.outputs.get("branch_mode") == BranchMode.LIVE.value
+    assert rcpt_na.outputs.get("tenant_id")
+    assert rcpt_na.outputs.get("scope_key")
+    assert rcpt_na.committed_tx_digests
+    assert rcpt_na.verification_results
+
+    ws_na_rep, svc_na_rep = _make_services()
+    dbg_na = ReplayDebugger(svc_na_rep)
+    seq_na = await dbg_na.replay_stream(
+        na_stream, expected_receipt=rcpt_na, initial_workspace=ws_na_rep
+    )
+    assert seq_na.status == ReplayStatus.MATCHED, seq_na.mismatches
+
+    # 2. Direct cancellation token aborts execution and triggers atomic rollback
+    ws_can, svc_can = _make_services()
+    cancel_ev = threading.Event()
+    interp_can = HCIRInterpreter(ws_can, svc_can)
+    can_stream = InstructionStream(
+        author="r2_cancel",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={"node_data": ConceptNode(id="c_can_1", label="temp").model_dump()},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["ok"]}),
+        ],
+    )
+
+    def _cancel_after_step(step_idx: int, _ins: Any, _res: Any, _frame: Any, _ws: Any) -> bool:
+        if step_idx == 0:
+            cancel_ev.set()
+        return True
+
+    res_can = await interp_can.execute(
+        can_stream, atomic=True, cancel_event=cancel_ev, step_hook=_cancel_after_step
+    )
+    assert res_can.success is False
+    assert ws_can.get_node("c_can_1") is None
+
+    # 3. Compensation failure quarantines TransactionManager & records failed_compensations
+    ws_cf, svc_cf = _make_services()
+    interp_cf = HCIRInterpreter(ws_cf, svc_cf)
+    monkeypatch.setattr(
+        svc_cf.transaction_manager,
+        "rollback",
+        lambda _tx_id, reason="": None,
+    )
+    cf_stream = InstructionStream(
+        author="r2_comp_fail",
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={"node_data": ConceptNode(id="c_cf_1", label="stuck").model_dump()},
+            ),
+            Instruction(
+                opcode=Opcode.EXECUTE,
+                params={"capability": "unregistered.cap", "params": {}},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["done"]}),
+        ],
+    )
+    res_cf, rcpt_cf = await interp_cf.execute_with_receipt(cf_stream, atomic=True)
+    assert res_cf.success is False
+    assert svc_cf.transaction_manager.is_quarantined is True
+    assert rcpt_cf.failed_compensations
+
+
+def test_r2_additional_all_opcode_bindings_static_and_runtime() -> None:
+    """Additional verification: static verifier handles binds & unbound reads across ISA v2 opcodes."""
+    allow_all = SyscallAllowlist(strict=False, extra_allowed={"math.eval"})
+    valid_stream = InstructionStream(
+        instructions=[
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": {"id": "n1", "node_type": "concept", "label": "x"},
+                    "bind": "$r0",
+                },
+            ),
+            Instruction(opcode=Opcode.QUERY, params={"node_type": "concept", "bind": "$r1"}),
+            Instruction(opcode=Opcode.FORK, params={"branch_name": "sim_b", "bind": "$r2"}),
+            Instruction(
+                opcode=Opcode.WAIT, params={"event_type": "tick", "timeout_ms": 1, "bind": "$r3"}
+            ),
+            Instruction(opcode=Opcode.ROLLBACK, params={"branch_name": "sim_b", "bind": "$r4"}),
+            Instruction(opcode=Opcode.RETRACT, params={"node_id": "$r0", "bind": "$r5"}),
+            Instruction(
+                opcode=Opcode.BRANCH,
+                params={"condition": "if_not_empty", "register": "$r1", "target_pc": 8},
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r2", "$r3", "$r4", "$r5"]}),
+            Instruction(
+                opcode=Opcode.RETURN, params={"yield": ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5"]}
+            ),
+        ]
+    )
+    valid_errors = [
+        i for i in verify_stream(valid_stream, allowlist=allow_all) if i.severity == "error"
+    ]
+    assert not valid_errors, valid_errors
+
+    bad_read_stream = InstructionStream(
+        instructions=[
+            Instruction(opcode=Opcode.RETRACT, params={"node_id": "$r7"}),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["ok"]}),
+        ]
+    )
+    bad_errors = [
+        i for i in verify_stream(bad_read_stream, allowlist=allow_all) if i.severity == "error"
+    ]
+    assert bad_errors
