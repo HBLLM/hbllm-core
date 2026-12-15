@@ -236,6 +236,7 @@ class HCIRWorkspaceState:
         tenant_id: str | None = None,
         allow_chunking: bool = False,
         storage_precondition: Callable[[], None] | None = None,
+        external_fence_store: Any = None,
     ) -> HCIRTransaction:
         """Propose and commit a batch of operations through the commit authority.
 
@@ -266,8 +267,12 @@ class HCIRWorkspaceState:
                     return last_tx
             return last_tx  # type: ignore[return-value]
         tx = HCIRTransaction(operations=ops_list, **tx_kwargs)
-        if storage_precondition is not None:
-            return self.transaction_manager.commit(tx, storage_precondition=storage_precondition)
+        if storage_precondition is not None or external_fence_store is not None:
+            return self.transaction_manager.commit(
+                tx,
+                storage_precondition=storage_precondition,
+                external_fence_store=external_fence_store,
+            )
         return self.transaction_manager.commit(tx)
 
     # ── Graph Operations (kernel-internal; recorded in event log) ────

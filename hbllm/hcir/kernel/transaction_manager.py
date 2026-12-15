@@ -24,6 +24,7 @@ import threading
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from hbllm.hcir.graph import (
@@ -325,6 +326,7 @@ class TransactionManager:
         context: Any = None,
         *,
         storage_precondition: Callable[[], None] | None = None,
+        external_fence_store: Any = None,
     ) -> HCIRTransaction:
         """Process a transaction through the verification pipeline and commit.
 
@@ -341,6 +343,7 @@ class TransactionManager:
                     context,
                     self._verification_stages,
                     storage_precondition=storage_precondition,
+                    external_fence_store=external_fence_store,
                 )
             finally:
                 self._local.commit_depth = depth
@@ -392,6 +395,7 @@ class TransactionManager:
         *,
         normalize: bool = True,
         storage_precondition: Callable[[], None] | None = None,
+        external_fence_store: Any = None,
     ) -> HCIRTransaction:
         # Invariant #1: don't re-process committed/rejected transactions
         if transaction.status in (TransactionStatus.COMMITTED, TransactionStatus.REJECTED):
@@ -437,48 +441,110 @@ class TransactionManager:
 
         transaction.status = TransactionStatus.VALIDATED
 
-        # Apply operations atomically inside ONE store batch: the SQLite
-        # commit on ``with`` exit is the single durable commit point.  Any
-        # failure — apply, snapshot, event recording, or the commit itself —
-        # reverts the live mutation and marks the transaction REJECTED.
+        # Apply operations atomically inside ONE store batch (plus optional external
+        # destination write fence acquired in canonical DB-path order to prevent ABBA
+        # deadlocks and held until AFTER the primary store durably commits). Any
+        # failure before primary commit reverts live mutations cleanly and releases locks.
+        def _store_lock_key(store: Any) -> tuple[bool, str]:
+            raw = getattr(store, "_db_path", None) or getattr(store, "db_path", None)
+            if raw is not None:
+                return (True, str(Path(raw).resolve()))
+            return (False, f"mem:{id(store)}")
+
         event_store = getattr(self._workspace, "_event_store", None)
         batch_fn = getattr(event_store, "batch", None)
+        ext_store = (
+            external_fence_store
+            if (external_fence_store is not None and external_fence_store is not event_store)
+            else None
+        )
+        if ext_store is not None and event_store is not None:
+            is_f_src, key_src = _store_lock_key(event_store)
+            is_f_ext, key_ext = _store_lock_key(ext_store)
+            if is_f_src and is_f_ext and key_src == key_ext:
+                raise RuntimeError(
+                    "Distinct SQLite event store instances alias the same database file; "
+                    "cross-tier write fencing is unsupported for aliased connections"
+                )
+        fence_fn = getattr(ext_store, "write_fence", None) if ext_store is not None else None
         batch_cm = batch_fn() if callable(batch_fn) else nullcontext()
+        fence_cm = fence_fn() if callable(fence_fn) else nullcontext()
+        acquire_fence_first = bool(
+            callable(batch_fn)
+            and callable(fence_fn)
+            and _store_lock_key(ext_store) < _store_lock_key(event_store)
+        )
         undo_entries: list[dict[str, Any]] = []
         snap: Any = None
+        entered_batch = False
+        entered_fence = False
+        batch_committed = False
         try:
-            with batch_cm:
-                if storage_precondition is not None:
-                    storage_precondition()
-                self._apply_operations(transaction, undo_entries)
-                snap = self._workspace.create_snapshot(publish=False)
-                commit_event_data: dict[str, Any] = {
-                    "tx_id": transaction.id,
-                    "author": transaction.author,
-                    "op_count": transaction.operation_count,
-                }
-                if transaction.metadata:
-                    commit_event_data["metadata"] = dict(transaction.metadata)
-                if len(transaction.operations) <= 64 or (
-                    isinstance(transaction.metadata, dict)
-                    and transaction.metadata.get("tier_transfer")
-                ):
-                    commit_event_data["node_ids"] = [
-                        op.node_id for op in transaction.operations if op.node_id
-                    ]
-                    commit_event_data["operations"] = [
-                        {
-                            "op": str(op.op),
-                            **({"node_id": op.node_id} if op.node_id else {}),
-                            **({"edge_id": op.edge_id} if op.edge_id else {}),
-                        }
-                        for op in transaction.operations
-                    ]
-                self._workspace.snapshot_manager.record_kernel_event(
-                    EventType.TRANSACTION_COMMITTED,
-                    commit_event_data,
-                )
+            if acquire_fence_first:
+                fence_cm.__enter__()
+                entered_fence = True
+                batch_cm.__enter__()
+                entered_batch = True
+            else:
+                batch_cm.__enter__()
+                entered_batch = True
+                fence_cm.__enter__()
+                entered_fence = True
+
+            if storage_precondition is not None:
+                storage_precondition()
+            self._apply_operations(transaction, undo_entries)
+            snap = self._workspace.create_snapshot(publish=False)
+            commit_event_data: dict[str, Any] = {
+                "tx_id": transaction.id,
+                "author": transaction.author,
+                "op_count": transaction.operation_count,
+            }
+            if transaction.metadata:
+                commit_event_data["metadata"] = dict(transaction.metadata)
+            if len(transaction.operations) <= 64 or (
+                isinstance(transaction.metadata, dict) and transaction.metadata.get("tier_transfer")
+            ):
+                commit_event_data["node_ids"] = [
+                    op.node_id for op in transaction.operations if op.node_id
+                ]
+                commit_event_data["operations"] = [
+                    {
+                        "op": str(op.op),
+                        **({"node_id": op.node_id} if op.node_id else {}),
+                        **({"edge_id": op.edge_id} if op.edge_id else {}),
+                    }
+                    for op in transaction.operations
+                ]
+            self._workspace.snapshot_manager.record_kernel_event(
+                EventType.TRANSACTION_COMMITTED,
+                commit_event_data,
+            )
+
+            # Commit primary store FIRST while external fence still protects destination;
+            # only after primary commit is durable on disk do we release the fence.
+            entered_batch = False
+            batch_cm.__exit__(None, None, None)
+            batch_committed = True
+            entered_fence = False
+            fence_cm.__exit__(None, None, None)
         except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            if entered_batch:
+                entered_batch = False
+                try:
+                    batch_cm.__exit__(*exc_info)
+                except BaseException as cleanup_exc:
+                    logger.error("Failed closing primary store batch on abort: %s", cleanup_exc)
+            if entered_fence:
+                entered_fence = False
+                try:
+                    fence_cm.__exit__(*exc_info)
+                except BaseException as cleanup_exc:
+                    logger.error("Failed releasing external write fence on abort: %s", cleanup_exc)
+            if batch_committed:
+                self._undo_logs.pop(transaction.id, None)
+                raise
             revert_ok = True
             if undo_entries:
                 revert_ok = self._revert_in_flight(

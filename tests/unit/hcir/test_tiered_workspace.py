@@ -1689,3 +1689,550 @@ class TestCrossTierQueryBoundariesLA03:
         assert [n.id for n in lim4.nodes] == ["g1", "g2", "g3", "g4"]
         assert lim4.total_matches == 4
         assert lim4.truncated is False
+
+
+class TestLA02DestinationWriteFenceLifetime:
+    """Acceptance tests proving destination write_fence stays held until source durable commit."""
+
+    @pytest.mark.parametrize("mode", ["demote", "reconcile"])
+    def test_la02_post_precondition_dest_writer_fenced_until_source_commit(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        import contextlib
+        import subprocess
+        import sys
+        import textwrap
+        import threading
+        import time
+
+        from hbllm.hcir.stores import EventType
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+        from hbllm.hcir.tier_transfer import _node_state_digest
+
+        p_db = tmp_path / f"fence_{mode}_src.db"
+        b_db = tmp_path / f"fence_{mode}_dest.db"
+        sp = SQLiteEventStore(p_db)
+        sb = SQLiteEventStore(b_db)
+        try:
+            tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            nid = f"g_fence_{mode}"
+            node = GoalNode(id=nid, description="Protected across commit boundary")
+            _seed_node(tw.persistent, node)
+            if mode == "reconcile":
+                tx_d = tw.brain.commit_operations(
+                    [
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=node.id,
+                            node_data=node.model_dump(),
+                        )
+                    ],
+                    author="demotion:test",
+                    metadata={"tier_transfer": "demote", "transfer_id": f"xfer_fence_{mode}"},
+                )
+                assert tx_d.is_committed
+                tw.persistent.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_COMMITTED,
+                    {
+                        "tier_transfer_ledger": True,
+                        "transfer_id": f"xfer_fence_{mode}",
+                        "phase": "dest_committed",
+                        "node_id": nid,
+                        "from_tier": str(WorkspaceTier.PERSISTENT),
+                        "to_tier": str(WorkspaceTier.BRAIN),
+                        "src_digest": _node_state_digest(node),
+                        "dest_tx_id": str(tx_d.id),
+                        "dest_after_version": 1,
+                    },
+                    author="test",
+                )
+                sp.close()
+                sb.close()
+                sp = SQLiteEventStore(p_db)
+                sb = SQLiteEventStore(b_db)
+                tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+
+            # Hook AFTER storage_precondition returns and BEFORE source _apply_operations/commit
+            tm = tw.persistent.transaction_manager
+            orig_apply = tm._apply_operations
+            orig_src_commit = tw.persistent.commit_operations
+            post_precond_hit = threading.Event()
+            probe_done = threading.Event()
+
+            waiter_ready_flag = tmp_path / f"waiter_ready_{mode}.flag"
+            go_b_flag = tmp_path / f"go_b_{mode}.flag"
+            b_entering_flag = tmp_path / f"b_entering_{mode}.flag"
+            waiter_script = textwrap.dedent(
+                f"""
+                import time
+                from pathlib import Path
+                from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                from hbllm.hcir.workspace import HCIRWorkspaceState
+
+                sb_w = SQLiteEventStore({str(b_db)!r})
+                try:
+                    ws_w = HCIRWorkspaceState(event_store=sb_w)
+                    assert ws_w.get_node({nid!r}) is not None
+                    Path({str(waiter_ready_flag)!r}).write_text("ready")
+                    deadline = time.monotonic() + 15.0
+                    while not Path({str(go_b_flag)!r}).exists():
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("go_b_flag timeout")
+                        time.sleep(0.01)
+                    Path({str(b_entering_flag)!r}).write_text("entering")
+                    tx_w = ws_w.commit_operations(
+                        [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id={nid!r})],
+                        author="ordinary_dest_waiter",
+                    )
+                    assert tx_w.is_committed
+                finally:
+                    sb_w.close()
+                """
+            )
+            probe_script = textwrap.dedent(
+                f"""
+                import sqlite3
+                conn = sqlite3.connect({str(b_db)!r}, timeout=0.05)
+                conn.execute("PRAGMA busy_timeout=50")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    raise SystemExit(10)  # Must NOT acquire write lock while fence is active
+                except sqlite3.OperationalError:
+                    raise SystemExit(0)
+                finally:
+                    conn.close()
+                """
+            )
+
+            waiter_proc = subprocess.Popen(
+                [sys.executable, "-c", waiter_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            def _wait_b_ready_before_src_commit(
+                ops: list[TransactionOperation], **kwargs: Any
+            ) -> HCIRTransaction:
+                if any(op.op == TransactionOp.REMOVE_NODE for op in ops):
+                    dl = time.monotonic() + 15.0
+                    while not waiter_ready_flag.exists():
+                        if time.monotonic() > dl:
+                            raise TimeoutError("waiter_ready_flag timeout before source commit")
+                        if waiter_proc.poll() is not None:
+                            out, err = waiter_proc.communicate(timeout=5)
+                            raise RuntimeError(f"waiter exited early: {err or out}")
+                        time.sleep(0.01)
+                return orig_src_commit(ops, **kwargs)
+
+            def _pause_after_precond_before_apply(*args: Any, **kwargs: Any) -> Any:
+                res = orig_apply(*args, **kwargs)
+                post_precond_hit.set()
+                assert probe_done.wait(timeout=20.0)
+                return res
+
+            if mode == "demote":
+                # For demote, B must launch AFTER dest_committed exists in D; start waiter before src REMOVE_NODE!
+                waiter_proc.kill()
+                waiter_proc.wait(timeout=5)
+
+                def _launch_b_before_src_commit(
+                    ops: list[TransactionOperation], **kwargs: Any
+                ) -> HCIRTransaction:
+                    nonlocal waiter_proc
+                    if any(op.op == TransactionOp.REMOVE_NODE for op in ops):
+                        waiter_proc = subprocess.Popen(
+                            [sys.executable, "-c", waiter_script],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        dl = time.monotonic() + 15.0
+                        while not waiter_ready_flag.exists():
+                            if time.monotonic() > dl:
+                                raise TimeoutError("waiter_ready_flag timeout before source commit")
+                            if waiter_proc.poll() is not None:
+                                out, err = waiter_proc.communicate(timeout=5)
+                                raise RuntimeError(f"waiter exited early: {err or out}")
+                            time.sleep(0.01)
+                    return orig_src_commit(ops, **kwargs)
+
+                tw.persistent.commit_operations = _launch_b_before_src_commit  # type: ignore[method-assign]
+            else:
+                tw.persistent.commit_operations = _wait_b_ready_before_src_commit  # type: ignore[method-assign]
+            tm._apply_operations = _pause_after_precond_before_apply  # type: ignore[method-assign]
+
+            probe_errs: list[str] = []
+
+            def _coordinator() -> None:
+                try:
+                    assert post_precond_hit.wait(timeout=15.0)
+                    # 1. Non-blocking probe MUST fail immediately because A still holds D's write_fence
+                    probe = subprocess.run(
+                        [sys.executable, "-c", probe_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if probe.returncode != 0:
+                        probe_errs.append(
+                            f"Expected D write_fence locked after precondition, rc={probe.returncode} err={probe.stderr}"
+                        )
+                    # 2. Unleash blocking ordinary writer B against D; confirm B starts commit and waits
+                    go_b_flag.write_text("go")
+                    deadline = time.monotonic() + 10.0
+                    while not b_entering_flag.exists():
+                        if time.monotonic() > deadline:
+                            probe_errs.append("b_entering_flag timeout")
+                            break
+                        time.sleep(0.01)
+                    # Re-probe while B is trying to commit: D write lock stays held by A
+                    probe2 = subprocess.run(
+                        [sys.executable, "-c", probe_script],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if probe2.returncode != 0:
+                        probe_errs.append(
+                            f"Expected D write_fence still locked while B waits, rc={probe2.returncode}"
+                        )
+                    if waiter_proc.poll() is not None:
+                        probe_errs.append(
+                            f"Ordinary dest writer B exited before source commit released fence: rc={waiter_proc.returncode}"
+                        )
+                except BaseException as exc:
+                    probe_errs.append(f"coordinator exception: {exc!r}")
+                finally:
+                    probe_done.set()
+
+            coord = threading.Thread(target=_coordinator, daemon=True)
+            coord.start()
+            if mode == "demote":
+                assert tw.demote(nid, WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN) is True
+            else:
+                assert tw.reconcile_pending_transfers() == 1
+            coord.join(timeout=20.0)
+            assert not probe_errs, probe_errs
+            assert waiter_proc is not None
+            out, err = waiter_proc.communicate(timeout=20)
+            assert waiter_proc.returncode == 0, err
+
+            sp.close()
+            sb.close()
+            sp_re = SQLiteEventStore(p_db)
+            sb_re = SQLiteEventStore(b_db)
+            try:
+                assert sp_re.verify_chain_integrity() is True
+                assert sb_re.verify_chain_integrity() is True
+                tw_re = TieredWorkspace(persistent_store=sp_re, brain_store=sb_re)
+                assert tw_re.persistent.get_node(nid) is None
+                # Terminal "committed" recorded in source ledger because transfer committed while D stayed fenced
+                committed_ledger = [
+                    ev
+                    for ev in sp_re.get_events(event_types=[EventType.TRANSACTION_COMMITTED])
+                    if isinstance(ev.data, dict)
+                    and ev.data.get("tier_transfer_ledger")
+                    and ev.data.get("phase") == "committed"
+                    and ev.data.get("node_id") == nid
+                ]
+                assert committed_ledger
+                # B's deletion ran strictly AFTER the destination copy commit in D
+                dest_events = sb_re.get_events()
+                add_seqs = [
+                    e.sequence
+                    for e in dest_events
+                    if e.event_type in (EventType.NODE_ADDED, EventType.NODE_MODIFIED)
+                    and e.data.get("node_id") == nid
+                ]
+                del_seqs = [
+                    e.sequence
+                    for e in dest_events
+                    if e.event_type == EventType.NODE_REMOVED and e.data.get("node_id") == nid
+                ]
+                assert add_seqs and del_seqs and max(del_seqs) > max(add_seqs)
+            finally:
+                sp_re.close()
+                sb_re.close()
+        finally:
+            with contextlib.suppress(Exception):
+                sp.close()
+                sb.close()
+
+    def test_la02_reconcile_source_failure_dest_lock_timeout_and_interruption(
+        self, tmp_path: Path
+    ) -> None:
+        import contextlib
+        import sqlite3
+        import subprocess
+        import sys
+        import textwrap
+        import time
+
+        from hbllm.hcir.stores import EventType
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+        from hbllm.hcir.tier_transfer import _node_state_digest
+
+        def _seed_pending_dest_committed(p_db: Path, b_db: Path, nid: str, tid: str) -> None:
+            sp = SQLiteEventStore(p_db)
+            sb = SQLiteEventStore(b_db)
+            try:
+                tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+                node = GoalNode(id=nid, description=f"Pending {nid}")
+                _seed_node(tw.persistent, node)
+                tx_d = tw.brain.commit_operations(
+                    [
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=node.id,
+                            node_data=node.model_dump(),
+                        )
+                    ],
+                    author="demotion:test",
+                    metadata={"tier_transfer": "demote", "transfer_id": tid},
+                )
+                assert tx_d.is_committed
+                tw.persistent.snapshot_manager.record_kernel_event(
+                    EventType.TRANSACTION_COMMITTED,
+                    {
+                        "tier_transfer_ledger": True,
+                        "transfer_id": tid,
+                        "phase": "dest_committed",
+                        "node_id": nid,
+                        "from_tier": str(WorkspaceTier.PERSISTENT),
+                        "to_tier": str(WorkspaceTier.BRAIN),
+                        "src_digest": _node_state_digest(node),
+                        "dest_tx_id": str(tx_d.id),
+                        "dest_after_version": 1,
+                    },
+                    author="test",
+                )
+            finally:
+                sp.close()
+                sb.close()
+
+        # 1. Source commit failure inside reconcile -> no terminal commit, source retained, locks released, retry succeeds
+        p1, b1 = tmp_path / "rec_src_fail_p.db", tmp_path / "rec_src_fail_b.db"
+        _seed_pending_dest_committed(p1, b1, "g_rec_src_fail", "xfer_rec_src_fail")
+        sp1, sb1 = SQLiteEventStore(p1), SQLiteEventStore(b1)
+        try:
+            tw1 = TieredWorkspace(persistent_store=sp1, brain_store=sb1)
+            tm1 = tw1.persistent.transaction_manager
+            orig_apply1 = tm1._apply_operations
+
+            def _fail_apply(*args: Any, **kwargs: Any) -> Any:
+                raise sqlite3.OperationalError("injected source commit failure")
+
+            tm1._apply_operations = _fail_apply  # type: ignore[method-assign]
+            assert tw1.reconcile_pending_transfers() == 0
+            assert tw1.persistent.get_node("g_rec_src_fail") is not None
+            assert any(i.transfer_id == "xfer_rec_src_fail" for i in tw1.pending_transfers)
+            assert not [
+                ev
+                for ev in sp1.get_events(event_types=[EventType.TRANSACTION_COMMITTED])
+                if isinstance(ev.data, dict)
+                and ev.data.get("tier_transfer_ledger")
+                and ev.data.get("phase") == "committed"
+            ]
+            # Verify neither S nor D lock leaked (another writer/fence succeeds immediately)
+            with sb1.write_fence():
+                pass
+            tm1._apply_operations = orig_apply1  # type: ignore[method-assign]
+            assert tw1.reconcile_pending_transfers() == 1
+            assert tw1.persistent.get_node("g_rec_src_fail") is None
+            assert tw1.brain.get_node("g_rec_src_fail") is not None
+        finally:
+            sp1.close()
+            sb1.close()
+
+        # 2. Destination lock timeout during reconcile -> abort before source delete, no leaked locks, retry recovers
+        p2, b2 = tmp_path / "rec_dest_to_p.db", tmp_path / "rec_dest_to_b.db"
+        _seed_pending_dest_committed(p2, b2, "g_rec_dest_to", "xfer_rec_dest_to")
+        lock_held = tmp_path / "dest_locked.flag"
+        lock_release = tmp_path / "dest_release.flag"
+        blocker_script = textwrap.dedent(
+            f"""
+            import sqlite3, time
+            from pathlib import Path
+            conn = sqlite3.connect({str(b2)!r}, timeout=5.0)
+            conn.execute("BEGIN IMMEDIATE")
+            Path({str(lock_held)!r}).write_text("locked")
+            deadline = time.monotonic() + 20.0
+            while not Path({str(lock_release)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            conn.rollback()
+            conn.close()
+            """
+        )
+        blocker = subprocess.Popen(
+            [sys.executable, "-c", blocker_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        sp2 = SQLiteEventStore(p2)
+        sb2 = SQLiteEventStore(b2)
+        try:
+            deadline = time.monotonic() + 10.0
+            while not lock_held.exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            sb2._conn.execute("PRAGMA busy_timeout=50")
+            tw2 = TieredWorkspace(persistent_store=sp2, brain_store=sb2)
+            assert tw2.reconcile_pending_transfers() == 0
+            assert tw2.persistent.get_node("g_rec_dest_to") is not None
+            assert any(i.transfer_id == "xfer_rec_dest_to" for i in tw2.pending_transfers)
+            assert sp2._batch_depth == 0 and not sp2._conn.in_transaction
+        finally:
+            lock_release.write_text("go")
+            blocker.communicate(timeout=15)
+            sp2.close()
+            sb2.close()
+
+        sp2_retry, sb2_retry = SQLiteEventStore(p2), SQLiteEventStore(b2)
+        try:
+            tw2_r = TieredWorkspace(persistent_store=sp2_retry, brain_store=sb2_retry)
+            assert tw2_r.reconcile_pending_transfers() == 1
+            assert tw2_r.persistent.get_node("g_rec_dest_to") is None
+            assert tw2_r.brain.get_node("g_rec_dest_to") is not None
+        finally:
+            sp2_retry.close()
+            sb2_retry.close()
+
+        # 3. Real OS process interruption mid-reconcile after precondition -> safe recovery without duplicate/lost state
+        p3, b3 = tmp_path / "rec_intr_p.db", tmp_path / "rec_intr_b.db"
+        _seed_pending_dest_committed(p3, b3, "g_rec_intr", "xfer_rec_intr")
+        intr_script = textwrap.dedent(
+            f"""
+            import os
+            from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+            from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+            sp = SQLiteEventStore({str(p3)!r})
+            sb = SQLiteEventStore({str(b3)!r})
+            tw = TieredWorkspace(persistent_store=sp, brain_store=sb)
+            tm = tw.persistent.transaction_manager
+            orig_apply = tm._apply_operations
+            def _interrupt_after_apply(*args, **kwargs):
+                orig_apply(*args, **kwargs)
+                os._exit(44)
+            tm._apply_operations = _interrupt_after_apply
+            tw.reconcile_pending_transfers()
+            """
+        )
+        intr_proc = subprocess.run(
+            [sys.executable, "-c", intr_script], capture_output=True, text=True
+        )
+        assert intr_proc.returncode == 44
+        sp3, sb3 = SQLiteEventStore(p3), SQLiteEventStore(b3)
+        try:
+            assert sp3.verify_chain_integrity() is True
+            assert sb3.verify_chain_integrity() is True
+            tw3 = TieredWorkspace(persistent_store=sp3, brain_store=sb3)
+            assert tw3.persistent.get_node("g_rec_intr") is not None
+            assert tw3.brain.get_node("g_rec_intr") is not None
+            assert any(i.transfer_id == "xfer_rec_intr" for i in tw3.pending_transfers)
+            assert tw3.reconcile_pending_transfers() == 1
+            assert tw3.persistent.get_node("g_rec_intr") is None
+            assert tw3.brain.get_node("g_rec_intr") is not None
+        finally:
+            with contextlib.suppress(Exception):
+                sp3.close()
+                sb3.close()
+
+    def test_la02_concurrent_opposite_store_transfers_no_deadlock_and_aliased_fail_closed(
+        self, tmp_path: Path
+    ) -> None:
+        import contextlib
+        import threading
+
+        from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+
+        # 1. Aliased distinct SQLiteEventStore instances pointing to same DB file fail closed pre-mutation
+        shared_db = tmp_path / "aliased.db"
+        s_alias_1 = SQLiteEventStore(shared_db)
+        s_alias_2 = SQLiteEventStore(shared_db)
+        try:
+            tw_alias = TieredWorkspace(persistent_store=s_alias_1, brain_store=s_alias_2)
+            node = GoalNode(id="g_alias", description="Must stay intact")
+            _seed_node(tw_alias.persistent, node)
+            seq_before = s_alias_1.latest_sequence()
+            with pytest.raises(RuntimeError, match="alias"):
+                tw_alias.demote("g_alias", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            assert s_alias_1.latest_sequence() == seq_before
+            assert tw_alias.persistent.get_node("g_alias") is not None
+        finally:
+            s_alias_1.close()
+            s_alias_2.close()
+
+        # 2. Opposite-direction concurrent transfers (A->B and B->A) must acquire locks in canonical DB-path order
+        db_a = tmp_path / "alpha.db"
+        db_b = tmp_path / "zeta.db"
+        sa_seed, sb_seed = SQLiteEventStore(db_a), SQLiteEventStore(db_b)
+        try:
+            tw_seed_a = TieredWorkspace(persistent_store=sa_seed)
+            tw_seed_b = TieredWorkspace(persistent_store=sb_seed)
+            for idx in range(4):
+                _seed_node(
+                    tw_seed_a.persistent, GoalNode(id=f"ab_{idx}", description=f"A->B {idx}")
+                )
+                _seed_node(
+                    tw_seed_b.persistent, GoalNode(id=f"ba_{idx}", description=f"B->A {idx}")
+                )
+        finally:
+            sa_seed.close()
+            sb_seed.close()
+
+        barrier = threading.Barrier(2)
+        errs: list[BaseException] = []
+
+        def _run_ab() -> None:
+            sa_t, sb_t = SQLiteEventStore(db_a), SQLiteEventStore(db_b)
+            try:
+                tw_ab = TieredWorkspace(persistent_store=sa_t, brain_store=sb_t)
+                barrier.wait(timeout=5.0)
+                for idx in range(4):
+                    assert tw_ab.demote(f"ab_{idx}", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            except BaseException as exc:
+                errs.append(exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    sa_t.close()
+                    sb_t.close()
+
+        def _run_ba() -> None:
+            sb_t, sa_t = SQLiteEventStore(db_b), SQLiteEventStore(db_a)
+            try:
+                tw_ba = TieredWorkspace(persistent_store=sb_t, brain_store=sa_t)
+                barrier.wait(timeout=5.0)
+                for idx in range(4):
+                    assert tw_ba.demote(f"ba_{idx}", WorkspaceTier.PERSISTENT, WorkspaceTier.BRAIN)
+            except BaseException as exc:
+                errs.append(exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    sb_t.close()
+                    sa_t.close()
+
+        t1 = threading.Thread(target=_run_ab, daemon=True)
+        t2 = threading.Thread(target=_run_ba, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=20.0)
+        t2.join(timeout=20.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert not errs, errs
+        sa_chk, sb_chk = SQLiteEventStore(db_a), SQLiteEventStore(db_b)
+        try:
+            assert sa_chk.verify_chain_integrity() is True
+            assert sb_chk.verify_chain_integrity() is True
+            tw_chk = TieredWorkspace(persistent_store=sa_chk, brain_store=sb_chk)
+            for idx in range(4):
+                assert tw_chk.persistent.get_node(f"ab_{idx}") is None
+                assert tw_chk.brain.get_node(f"ab_{idx}") is not None
+                assert tw_chk.brain.get_node(f"ba_{idx}") is None
+                assert tw_chk.persistent.get_node(f"ba_{idx}") is not None
+        finally:
+            sa_chk.close()
+            sb_chk.close()

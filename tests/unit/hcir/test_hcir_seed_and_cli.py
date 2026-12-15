@@ -170,7 +170,12 @@ async def test_hydrate_skills_seed_hcir_and_call_in_vm(tmp_path: Path) -> None:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def test_cli_hcir_inspect_and_print_from_booted_and_persistent_stores(tmp_path: Path) -> None:
+def test_cli_hcir_inspect_and_print_from_booted_and_persistent_stores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_home = tmp_path / "home"
+    iso_home.mkdir()
+    monkeypatch.setenv("HOME", str(iso_home))
     res = runner.invoke(
         app,
         ["hcir", "inspect", "skill", "prior_skill_geodesic_field", "--digest"],

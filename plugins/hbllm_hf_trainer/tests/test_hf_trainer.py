@@ -242,8 +242,11 @@ def test_hf_trainer_fictional_modality_blocks_world_facts_and_executable_skills(
         sys_obj.close()
 
 
-def test_hf_presets_and_multi_dataset_curriculum_adapters() -> None:
+def test_hf_presets_and_multi_dataset_curriculum_adapters(tmp_path: Path, monkeypatch: Any) -> None:
     """Preset configs and OpenStax/SciQ/GSM8K/Wikipedia/MATH adapters run hermetically."""
+    iso_home = tmp_path / "home"
+    iso_home.mkdir()
+    monkeypatch.setenv("HOME", str(iso_home))
     for name in DEFAULT_CURRICULUM_PRESETS:
         assert name in HF_DATASET_PRESETS
         cfg = config_from_preset(name, max_docs=5)

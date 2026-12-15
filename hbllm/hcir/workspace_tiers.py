@@ -64,6 +64,7 @@ from hbllm.hcir.tier_transfer import (
     _is_durable_event_store,
     _node_state_digest,
     _store_touched_node_after,
+    assert_no_aliased_sqlite_stores,
     confirm_dest_transfer_evidence,
     has_source_remove_evidence,
 )
@@ -780,6 +781,7 @@ class TieredWorkspace:
             if source_ws is None or dest_ws is None:
                 continue
             author = f"demotion:{intent.from_tier}→{intent.to_tier}:reconcile"
+            assert_no_aliased_sqlite_stores(source_ws, dest_ws)
             with _acquire_tier_locks(source_ws, dest_ws):
                 src_node = source_ws.get_node(intent.node_id)
                 dest_node = dest_ws.get_node(intent.node_id)
@@ -902,37 +904,34 @@ class TieredWorkspace:
                 reconcile_precond_reason: list[str] = []
 
                 def _reconcile_atomic_precondition() -> None:
+                    src_store = source_ws.event_store
+                    src_sync = getattr(src_store, "_sync_tail_from_db", None)
+                    if callable(src_sync):
+                        src_sync(force=True)
                     dest_store = dest_ws.event_store
-                    fence_fn = getattr(dest_store, "write_fence", None)
-                    fence_cm = (
-                        fence_fn()
-                        if (callable(fence_fn) and dest_store is not source_ws.event_store)
-                        else nullcontext()
-                    )
-                    with fence_cm:
-                        src_store = source_ws.event_store
-                        src_sync = getattr(src_store, "_sync_tail_from_db", None)
-                        if callable(src_sync):
-                            src_sync(force=True)
-                        if (
-                            intent.src_seq > 0
-                            and _store_touched_node_after(
-                                src_store,
-                                intent.node_id,
-                                after_seq=intent.src_seq,
-                                exclude_transfer_id=intent.transfer_id,
-                            )
-                        ) or _node_state_digest(src_node) != intent.src_digest:
-                            reconcile_precond_reason.append(
-                                "reconcile_source_modified_after_staging"
-                            )
-                            raise RuntimeError(
-                                "cas_precondition_failed:source_modified_after_staging"
-                            )
-                        if not self._confirm_dest_transfer_evidence(dest_ws, intent):
-                            reconcile_precond_reason.append("reconcile_dest_missing_or_diverged")
-                            raise RuntimeError("cas_precondition_failed:dest_missing_or_diverged")
+                    dest_sync = getattr(dest_store, "_sync_tail_from_db", None)
+                    if callable(dest_sync):
+                        dest_sync(force=True)
+                    if (
+                        intent.src_seq > 0
+                        and _store_touched_node_after(
+                            src_store,
+                            intent.node_id,
+                            after_seq=intent.src_seq,
+                            exclude_transfer_id=intent.transfer_id,
+                        )
+                    ) or _node_state_digest(src_node) != intent.src_digest:
+                        reconcile_precond_reason.append("reconcile_source_modified_after_staging")
+                        raise RuntimeError("cas_precondition_failed:source_modified_after_staging")
+                    if not self._confirm_dest_transfer_evidence(dest_ws, intent):
+                        reconcile_precond_reason.append("reconcile_dest_missing_or_diverged")
+                        raise RuntimeError("cas_precondition_failed:dest_missing_or_diverged")
 
+                dest_fence = (
+                    dest_ws.event_store
+                    if dest_ws.event_store is not source_ws.event_store
+                    else None
+                )
                 removed = source_ws.commit_operations(
                     [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=intent.node_id)],
                     author=author,
@@ -943,6 +942,7 @@ class TieredWorkspace:
                         "expected_digest": intent.src_digest,
                     },
                     storage_precondition=_reconcile_atomic_precondition,
+                    external_fence_store=dest_fence,
                 )
                 if removed.is_committed:
                     self._emit_transfer_ledger_event(
@@ -1320,6 +1320,8 @@ class TieredWorkspace:
             logger.warning("demote: source and destination resolve to the same workspace")
             return False
 
+        assert_no_aliased_sqlite_stores(source_ws, dest_ws)
+
         if (
             not allow_volatile_demotion
             and _is_durable_event_store(source_ws.event_store)
@@ -1486,39 +1488,35 @@ class TieredWorkspace:
             precond_failures: list[str] = []
 
             def _demote_atomic_precondition() -> None:
+                src_store = source_ws.event_store
+                src_sync = getattr(src_store, "_sync_tail_from_db", None)
+                if callable(src_sync):
+                    src_sync(force=True)
                 dest_store = dest_ws.event_store
-                fence_fn = getattr(dest_store, "write_fence", None)
-                fence_cm = (
-                    fence_fn()
-                    if (callable(fence_fn) and dest_store is not source_ws.event_store)
-                    else nullcontext()
-                )
-                with fence_cm:
-                    src_store = source_ws.event_store
-                    src_sync = getattr(src_store, "_sync_tail_from_db", None)
-                    if callable(src_sync):
-                        src_sync(force=True)
-                    live_src = source_ws.get_node(node_id)
-                    if (
-                        live_src is None
-                        or _node_state_digest(live_src) != src_digest
-                        or _store_touched_node_after(
-                            src_store,
-                            node_id,
-                            after_seq=src_seq_initial,
-                            exclude_transfer_id=transfer_id,
-                        )
-                    ):
-                        precond_failures.append("source_raced")
-                        raise RuntimeError("cas_precondition_failed:source_raced")
-                    if _store_touched_node_after(
-                        dest_store,
+                dest_sync = getattr(dest_store, "_sync_tail_from_db", None)
+                if callable(dest_sync):
+                    dest_sync(force=True)
+                live_src = source_ws.get_node(node_id)
+                if (
+                    live_src is None
+                    or _node_state_digest(live_src) != src_digest
+                    or _store_touched_node_after(
+                        src_store,
                         node_id,
-                        after_seq=dest_seq_after,
+                        after_seq=src_seq_initial,
                         exclude_transfer_id=transfer_id,
-                    ) or not self._confirm_dest_transfer_evidence(dest_ws, dest_precond_intent):
-                        precond_failures.append("dest_raced")
-                        raise RuntimeError("cas_precondition_failed:dest_raced")
+                    )
+                ):
+                    precond_failures.append("source_raced")
+                    raise RuntimeError("cas_precondition_failed:source_raced")
+                if _store_touched_node_after(
+                    dest_store,
+                    node_id,
+                    after_seq=dest_seq_after,
+                    exclude_transfer_id=transfer_id,
+                ) or not self._confirm_dest_transfer_evidence(dest_ws, dest_precond_intent):
+                    precond_failures.append("dest_raced")
+                    raise RuntimeError("cas_precondition_failed:dest_raced")
 
             if not source_cas_ok or dest_store_raced:
                 cas_conflict = True
@@ -1542,6 +1540,11 @@ class TieredWorkspace:
                     )
             else:
                 try:
+                    dest_fence = (
+                        dest_ws.event_store
+                        if dest_ws.event_store is not source_ws.event_store
+                        else None
+                    )
                     removed = source_ws.commit_operations(
                         [TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node_id)],
                         author=author,
@@ -1552,6 +1555,7 @@ class TieredWorkspace:
                             "expected_digest": src_digest,
                         },
                         storage_precondition=_demote_atomic_precondition,
+                        external_fence_store=dest_fence,
                     )
                     if precond_failures:
                         if "source_raced" in precond_failures:

@@ -8,6 +8,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.stores import EventType, IEventStore, InMemoryEventStore
@@ -84,6 +85,31 @@ def _store_touched_node_after(
     return False
 
 
+def store_lock_key(store: Any) -> tuple[bool, str]:
+    """Return canonical ``(is_file_backed, resolved_key)`` for deadlock-free lock ordering."""
+    raw = getattr(store, "_db_path", None) or getattr(store, "db_path", None)
+    if raw is not None:
+        return (True, str(Path(raw).resolve()))
+    return (False, f"mem:{id(store)}")
+
+
+def assert_no_aliased_sqlite_stores(
+    source_ws: HCIRWorkspaceState, dest_ws: HCIRWorkspaceState
+) -> None:
+    """Fail closed when two distinct SQLite event stores alias the same database file."""
+    src_store = source_ws.event_store
+    dest_store = dest_ws.event_store
+    if src_store is None or dest_store is None or src_store is dest_store:
+        return
+    is_f_src, key_src = store_lock_key(src_store)
+    is_f_dest, key_dest = store_lock_key(dest_store)
+    if is_f_src and is_f_dest and key_src == key_dest:
+        raise RuntimeError(
+            "Distinct SQLite event store instances alias the same database file; "
+            "cross-tier transfer fencing is unsupported for aliased connections"
+        )
+
+
 @contextmanager
 def _acquire_tier_locks(*workspaces: HCIRWorkspaceState) -> Iterator[None]:
     """Acquire transaction manager locks (and cross-process store locks when file-backed) in canonical order."""
@@ -98,9 +124,9 @@ def _acquire_tier_locks(*workspaces: HCIRWorkspaceState) -> Iterator[None]:
             seen.add(id(lock))
             candidates.append(lock)
         store = ws.event_store
-        raw_db = getattr(store, "_db_path", None) or getattr(store, "db_path", None)
-        if raw_db is not None:
-            db_paths.add(str(raw_db))
+        is_file, resolved = store_lock_key(store) if store is not None else (False, "")
+        if is_file:
+            db_paths.add(resolved)
     candidates.sort(key=id)
     for lock in candidates:
         lock.acquire()
