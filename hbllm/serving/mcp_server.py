@@ -511,16 +511,24 @@ class HBLLMMcpServer:
                 properties={"tenant_id": tenant_id, **payload},
                 scope=Scope(tenant_id=tenant_id),
             )
-            system.workspace.commit_operations(
+            from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+
+            tx = commit_authenticated_operations(
+                system.workspace,
                 [
                     TransactionOperation(
                         op=TransactionOp.UPSERT_NODE, node_id=node.id, node_data=node.model_dump()
                     )
                 ],
-                author="mcp_server",
-                metadata={"reason": "identity_set"},
                 tenant_id=tenant_id,
+                principal_id=str(args.get("principal_id") or tenant_id),
+                author="mcp_server",
+                capability_name="mcp.identity_set",
+                metadata={"reason": "identity_set"},
+                authority_registry=getattr(system.services, "commit_authority_registry", None),
             )
+            if not tx.is_committed:
+                return {"updated": False, "tenant_id": tenant_id, "error": "commit rejected"}
             return {"updated": True, "tenant_id": tenant_id}
 
         return await self._get_registry().run_on_tenant(tenant_id, _set_ident)

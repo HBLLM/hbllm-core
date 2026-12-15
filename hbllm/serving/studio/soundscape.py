@@ -753,10 +753,15 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Audio de-render failed: {exc}") from exc
 
-    commit_res = ws.commit_operations(
+    from hbllm.serving.studio.helpers import commit_studio_request_operations
+
+    commit_res = commit_studio_request_operations(
+        ws,
         de_res.operations,
-        author="studio_audio_de_render",
         tenant_id=tenant_id,
+        request=request,
+        author="studio_audio_de_render",
+        capability_name="studio.audio.de_render",
     )
     if not commit_res.is_committed:
         raise HTTPException(status_code=422, detail="Symbolic audio commit rejected by verifier")

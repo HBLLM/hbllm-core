@@ -481,7 +481,50 @@ class ConstitutionalVerifier:
                     op.op == TransactionOp.REMOVE_NODE and op.node_id == old_id
                     for op in transaction.operations
                 )
+                # Explicit kernel policy: only kernel-signed system_scope=True grants
+                # may perform break-glass non-removal archival without a replacement skill
+                # (REMOVE_NODE and any transaction naming `supersedes` still require full checks).
+                # Any orphaned callers/dependents are recorded as warnings for audit observability
+                # and filtered out during SymbolicRulePlanner.hydrate_from_workspace().
                 if supersedes_system_verified and not is_removal:
+                    orphans: list[str] = []
+                    for oid, odata in post_skills.items():
+                        if (
+                            oid == old_id
+                            or str(odata.get("lifecycle", "")) != NodeLifecycle.ACTIVE.value
+                        ):
+                            continue
+                        odeps = {str(d) for d in (odata.get("dependencies") or [])}
+                        oprops = odata.get("properties") or {}
+                        if isinstance(oprops, dict):
+
+                            class _OrphanPropsProxy:
+                                properties = oprops
+
+                            odeps.update(skill_dependency_ids(_OrphanPropsProxy))
+                        oraw = odata.get("bytecode_stream")
+                        if isinstance(oraw, dict):
+                            for ins in oraw.get("instructions") or []:
+                                if (
+                                    isinstance(ins, dict)
+                                    and str(ins.get("opcode", "")).lower() == "call"
+                                    and isinstance(ins.get("params"), dict)
+                                    and ins["params"].get("skill_id") == old_id
+                                ):
+                                    odeps.add(old_id)
+                        if old_id in odeps:
+                            orphans.append(oid)
+                    if orphans:
+                        transaction.annotations.append(
+                            TransactionAnnotation(
+                                author="ConstitutionalVerifier",
+                                assertion=(
+                                    f"Privileged system archival of {old_id} without replacement "
+                                    f"orphaned active skill(s): {sorted(orphans)}"
+                                ),
+                                severity="warning",
+                            )
+                        )
                     continue
                 return _reject(
                     f"Persistent skill {old_id} may only be removed, overwritten, or deactivated "

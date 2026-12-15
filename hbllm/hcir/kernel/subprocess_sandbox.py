@@ -110,13 +110,17 @@ async def run_sandboxed_python(
     max_cpu_seconds: int = 10,
     max_file_bytes: int = 10 * 1024 * 1024,
     allow_network: bool = False,
+    allow_filesystem: bool = False,
+    allow_subprocess: bool = False,
     disable_network: bool | None = None,
     allowed_env_keys: tuple[str, ...] = ("PATH", "LANG", "LC_ALL"),
     strict_isolation: bool = False,
+    strict_rlimits: bool | None = None,
 ) -> SandboxResult:
-    """Execute Python code in an isolated OS subprocess with resource limits."""
+    """Execute Python code in an isolated OS subprocess with resource limits & audit hooks."""
     if disable_network is not None:
         allow_network = not disable_network
+    enforce_strict_rlimit_as = bool(strict_isolation if strict_rlimits is None else strict_rlimits)
     if strict_isolation and not allow_network:
         has_net_jail = (
             _has_unshare()
@@ -130,21 +134,22 @@ async def run_sandboxed_python(
                 stderr="Strict network isolation requested but OS sandbox (unshare/sandbox-exec) is unavailable",
                 exit_code=-1,
             )
-    # Wrap code in a minimal runner that writes the final result as JSON to fd 3 or stdout sentinel
     wrapped = textwrap.dedent(f"""\
         import json as _sb_json
+        import os as _sb_os
         import resource as _sb_res
+        import site as _sb_site
         import sys as _sb_sys
 
         # Apply POSIX resource limits inside the child process
         def _apply_limits():
             limits = [
-                (_sb_res.RLIMIT_CPU, ({max_cpu_seconds}, {max_cpu_seconds})),
-                (_sb_res.RLIMIT_FSIZE, ({max_file_bytes}, {max_file_bytes})),
+                (_sb_res.RLIMIT_CPU, ({int(max_cpu_seconds)}, {int(max_cpu_seconds)})),
+                (_sb_res.RLIMIT_FSIZE, ({int(max_file_bytes)}, {int(max_file_bytes)})),
             ]
-            # RLIMIT_AS is unsupported on macOS
-            if _sb_sys.platform != "darwin":
-                mem_bytes = {max_memory_mb} * 1024 * 1024
+            # RLIMIT_AS is unsupported below shared vmem on macOS; fail closed when strict_rlimits=True.
+            if _sb_sys.platform != "darwin" or {enforce_strict_rlimit_as!r}:
+                mem_bytes = {int(max_memory_mb)} * 1024 * 1024
                 limits.append((_sb_res.RLIMIT_AS, (mem_bytes, mem_bytes)))
             for res_type, (soft, hard) in limits:
                 try:
@@ -154,11 +159,99 @@ async def run_sandboxed_python(
                         hard = min(hard, _cur_hard)
                     _sb_res.setrlimit(res_type, (soft, hard))
                 except (ValueError, OSError) as _rerr:
-                    if {strict_isolation!r}:
+                    if {strict_isolation!r} or _sb_sys.platform.startswith("linux"):
                         _sb_sys.stderr.write(f"Sandbox setrlimit failure ({{res_type}}): {{_rerr}}\\n")
                         _sb_sys.exit(77)
 
         _apply_limits()
+
+        _sb_workdir = _sb_os.path.realpath(_sb_os.getcwd())
+        _sb_allow_net = {bool(allow_network)!r}
+        _sb_allow_fs = {bool(allow_filesystem)!r}
+        _sb_allow_sub = {bool(allow_subprocess)!r}
+
+        def _sb_allowed_read_roots():
+            roots = {{
+                _sb_workdir,
+                "/dev",
+                _sb_os.path.realpath(_sb_sys.prefix),
+                _sb_os.path.realpath(_sb_sys.base_prefix),
+            }}
+            try:
+                for p in _sb_site.getsitepackages():
+                    roots.add(_sb_os.path.realpath(p))
+            except (AttributeError, OSError):
+                pass
+            return tuple(roots)
+
+        _sb_read_roots = _sb_allowed_read_roots() if not _sb_allow_fs else ()
+
+        def _sb_within(path_str, prefix):
+            return path_str == prefix or path_str.startswith(prefix.rstrip(_sb_os.sep) + _sb_os.sep)
+
+        def _sb_audit(event, args):
+            if event == "import":
+                module_name = str(args[0]).split(".", 1)[0] if args else ""
+                if module_name in {{"ctypes", "_ctypes", "cffi"}}:
+                    raise PermissionError(f"sandbox denied FFI import: {{module_name}}")
+            if not _sb_allow_net and event in {{
+                "socket.connect",
+                "socket.connect_ex",
+                "socket.bind",
+                "socket.getaddrinfo",
+                "socket.sendto",
+                "socket.sendmsg",
+            }}:
+                raise PermissionError(f"sandbox denied network operation: {{event}}")
+            if not _sb_allow_sub and event.split("(", 1)[0] in {{
+                "subprocess.Popen",
+                "_posixsubprocess.fork_exec",
+                "os.system",
+                "os.exec",
+                "os.spawn",
+                "os.posix_spawn",
+                "os.posix_spawnp",
+                "os.fork",
+                "os.vfork",
+                "pty.fork",
+            }}:
+                raise PermissionError(f"sandbox denied subprocess operation: {{event}}")
+            if not _sb_allow_fs:
+                if event == "open":
+                    path = args[0]
+                    mode = args[1] if len(args) > 1 else "r"
+                    flags = args[2] if len(args) > 2 else 0
+                    resolved = _sb_os.path.realpath(str(path))
+                    write_flags = (
+                        getattr(_sb_os, "O_WRONLY", 1)
+                        | getattr(_sb_os, "O_RDWR", 2)
+                        | getattr(_sb_os, "O_CREAT", 64)
+                        | getattr(_sb_os, "O_TRUNC", 512)
+                        | getattr(_sb_os, "O_APPEND", 1024)
+                    )
+                    is_write = (
+                        isinstance(mode, str) and any(m in mode for m in ("w", "a", "x", "+"))
+                    ) or (mode is None and isinstance(flags, int) and bool(flags & write_flags))
+                    if is_write:
+                        if not _sb_within(resolved, _sb_workdir):
+                            raise PermissionError(f"sandbox denied filesystem write: {{path}}")
+                    elif not any(_sb_within(resolved, r) for r in _sb_read_roots):
+                        raise PermissionError(f"sandbox denied filesystem read: {{path}}")
+                elif event in {{"os.unlink", "os.remove", "os.rmdir", "os.mkdir", "os.chmod"}}:
+                    resolved = _sb_os.path.realpath(str(args[0])) if args else ""
+                    if not _sb_within(resolved, _sb_workdir):
+                        raise PermissionError(
+                            f"sandbox denied filesystem mutation ({{event}}): {{args}}"
+                        )
+                elif event in {{"os.rename", "os.symlink", "os.link"}}:
+                    for p in args[:2]:
+                        resolved = _sb_os.path.realpath(str(p))
+                        if not _sb_within(resolved, _sb_workdir):
+                            raise PermissionError(
+                                f"sandbox denied filesystem operation ({{event}}): {{p}}"
+                            )
+
+        _sb_sys.addaudithook(_sb_audit)
 
         _sb_ns = {{"__builtins__": __builtins__}}
         _sb_code = {code!r}
@@ -264,7 +357,7 @@ _CMD_EXEC_SHIM = textwrap.dedent("""\
         (_sb_res.RLIMIT_CPU, (_cfg["cpu"], _cfg["cpu"])),
         (_sb_res.RLIMIT_FSIZE, (_cfg["fsize"], _cfg["fsize"])),
     ]
-    if _sb_sys.platform != "darwin":
+    if _sb_sys.platform != "darwin" or _cfg.get("strict"):
         _mem = _cfg["mem"] * 1024 * 1024
         _limits.append((_sb_res.RLIMIT_AS, (_mem, _mem)))
     for _rt, (_soft, _hard) in _limits:

@@ -116,6 +116,50 @@ def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState
     existing = _state.get("studio_workspace")
     if isinstance(existing, HCIRWorkspaceState):
         return existing
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.tier_types import WorkspaceTier
+
     created = HCIRWorkspaceState()
+    svc = KernelServices.create_default(created)
     _state["studio_workspace"] = created
+    _state["studio_services"] = svc
+    if svc.commit_authority_registry is not None:
+        _state["studio_seed_grant"] = svc.commit_authority_registry.issue(
+            "studio_seed",
+            {WorkspaceTier.WORKING, WorkspaceTier.BRAIN, WorkspaceTier.PERSISTENT},
+            system_scope=True,
+        )
     return created
+
+
+def resolve_studio_seed_grant(ws: HCIRWorkspaceState) -> Any:
+    """Return kernel-issued system seed grant for Studio Layer-1 hydration if provisioned."""
+    if ws is _state.get("studio_workspace"):
+        return _state.get("studio_seed_grant")
+    brain = get_brain()
+    tw = getattr(brain, "tiered_workspace", None) if brain is not None else None
+    return getattr(tw, "system_grant", None) if tw is not None else None
+
+
+def commit_studio_request_operations(
+    ws: HCIRWorkspaceState,
+    operations: Any,
+    *,
+    tenant_id: str,
+    request: Any,
+    author: str,
+    capability_name: str,
+) -> Any:
+    """Commit Studio ingress operations using a signed single-use transaction envelope."""
+    from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+
+    req_state = getattr(request, "state", None)
+    principal_id = str(getattr(req_state, "user_id", None) or tenant_id).strip() or tenant_id
+    return commit_authenticated_operations(
+        ws,
+        operations,
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+        author=author,
+        capability_name=capability_name,
+    )

@@ -131,6 +131,47 @@ class SyscallDispatcher:
             self.register(op, fn)
 
 
+def _commit_with_vm_authority(
+    tx: HCIRTransaction,
+    workspace: HCIRWorkspaceState,
+    services: KernelServices,
+    *,
+    capability_name: str,
+) -> HCIRTransaction:
+    """Commit VM transaction with a single-use transaction-bound envelope when registry exists."""
+    reg = getattr(services, "commit_authority_registry", None)
+    if reg is None:
+        tm = services.transaction_manager
+        reg = getattr(tm, "_authority_registry", None)
+    if reg is None:
+        return services.transaction_manager.commit(tx)
+    from hbllm.hcir.context import HCIRExecutionContext
+    from hbllm.hcir.kernel.transaction_envelope import CognitiveAuthorityChain
+    from hbllm.hcir.types import Scope
+
+    eff_tenant = (workspace.tenant_id or tx.tenant_id or "default").strip() or "default"
+    actor = str(tx.author or "interpreter").strip() or "interpreter"
+    exec_ctx = HCIRExecutionContext(
+        tenant_scope=Scope(tenant_id=eff_tenant, user_id=actor),
+        metadata={"principal_id": actor},
+    )
+    chain = CognitiveAuthorityChain(
+        requestor=actor,
+        tenant=eff_tenant,
+        executive="HCIRInterpreter",
+        capability=capability_name,
+    )
+    envelope = reg.issue_envelope(
+        exec_ctx,
+        authority_chain=chain,
+        capability_name=capability_name,
+        transaction=tx,
+        workspace=workspace,
+        authority_scope="transaction",
+    )
+    return services.transaction_manager.commit(tx, context=envelope)
+
+
 async def sys_assert(
     ins: Instruction, workspace: HCIRWorkspaceState, services: KernelServices
 ) -> dict[str, Any]:
@@ -150,7 +191,7 @@ async def sys_assert(
             tenant_id=eff_tenant,
             operations=[TransactionOperation(op=op, node_id=node_id, node_data=node_data)],
         )
-        result = services.transaction_manager.commit(tx)
+        result = _commit_with_vm_authority(tx, workspace, services, capability_name="vm.assert")
         cid = node_id or (tx.operations[0].node_id if tx.operations else None)
         return {"committed": result.is_committed, "tx_id": result.id, "node_id": cid}
     if edge_data:
@@ -164,7 +205,7 @@ async def sys_assert(
                 )
             ],
         )
-        result = services.transaction_manager.commit(tx)
+        result = _commit_with_vm_authority(tx, workspace, services, capability_name="vm.assert")
         return {"committed": result.is_committed, "tx_id": result.id, "edge_id": edge_id}
     return {"error": "ASSERT requires 'node_data' or 'edge_data'"}
 
@@ -182,13 +223,12 @@ async def sys_retract(
     if not ops:
         return {"error": "RETRACT requires 'node_id' or 'edge_id'"}
     eff_tenant = workspace.tenant_id
-    result = services.transaction_manager.commit(
-        HCIRTransaction(
-            author=str(ins.params.get("author", "interpreter")),
-            tenant_id=eff_tenant,
-            operations=ops,
-        )
+    tx = HCIRTransaction(
+        author=str(ins.params.get("author", "interpreter")),
+        tenant_id=eff_tenant,
+        operations=ops,
     )
+    result = _commit_with_vm_authority(tx, workspace, services, capability_name="vm.retract")
     return {"committed": result.is_committed, "tx_id": result.id}
 
 
@@ -361,10 +401,44 @@ async def sys_merge(
     if workspace.get_branch(branch_name) is None:
         return {"error": f"Branch '{branch_name}' not found"}
     ops = workspace.diff_branch(branch_name)
+    author = str(ins.params.get("author", "merge"))
+    env = None
+    reg = getattr(services, "commit_authority_registry", None) or getattr(
+        services.transaction_manager, "_authority_registry", None
+    )
+    if reg is not None and ops:
+        from hbllm.hcir.context import HCIRExecutionContext
+        from hbllm.hcir.kernel.transaction_envelope import CognitiveAuthorityChain
+        from hbllm.hcir.types import Scope
+
+        eff_tenant = (workspace.tenant_id or "default").strip() or "default"
+        tx_probe = HCIRTransaction(
+            author=author,
+            tenant_id=workspace.tenant_id,
+            operations=ops,
+            metadata={"merge_branch": branch_name},
+        )
+        env = reg.issue_envelope(
+            HCIRExecutionContext(
+                tenant_scope=Scope(tenant_id=eff_tenant, user_id=author or "merge"),
+                metadata={"principal_id": author or "merge"},
+            ),
+            authority_chain=CognitiveAuthorityChain(
+                requestor=author or "merge",
+                tenant=eff_tenant,
+                executive="HCIRInterpreter",
+                capability="vm.merge",
+            ),
+            capability_name="vm.merge",
+            transaction=tx_probe,
+            workspace=workspace,
+            authority_scope="transaction",
+        )
     merged, tx_id = workspace.merge_branch_with_result(
         branch_name,
         transaction_manager=services.transaction_manager,
-        author=ins.params.get("author", "merge"),
+        author=author,
+        context=env,
     )
     if not merged:
         return {
@@ -687,10 +761,16 @@ class _ExecutionCommitFence:
         self._own_committed_tx_ids = own_committed_tx_ids
         self._cancel_event = cancel_event
 
-    def commit(self, transaction: HCIRTransaction) -> HCIRTransaction:
+    def commit(
+        self,
+        transaction: HCIRTransaction,
+        context: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> HCIRTransaction:
         if self._cancel_event is not None and self._cancel_event.is_set():
             raise VMRuntimeError("VM execution fenced by cancellation token before commit")
-        res = self._delegate.commit(transaction)
+        res = self._delegate.commit(transaction, context=context, *args, **kwargs)
         if getattr(res, "is_committed", False) and res.id not in self._own_committed_tx_ids:
             self._own_committed_tx_ids.append(res.id)
         return res

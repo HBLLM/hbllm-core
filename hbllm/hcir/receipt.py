@@ -106,7 +106,7 @@ class ExecutionReceipt:
     success: bool = True
     error: str | None = None
     timestamp: float = field(default_factory=time.time)
-    receipt_version: str = "3"
+    receipt_version: str = "4"
     _sealed_hash: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def _canonical_v2_payload_dict(self) -> dict[str, Any]:
@@ -153,13 +153,22 @@ class ExecutionReceipt:
                 "semantic_stream_hash": self.semantic_stream_hash,
                 "input_state_hash": self.input_state_hash,
                 "final_state_hash": self.final_state_hash,
-                "atomic": bool(self.atomic),
-                "committed_tx_digests": list(self.committed_tx_digests),
                 "compensated_txs": list(self.compensated_transactions),
                 "compensation_records": _canonicalize_receipt_value(self.compensation_records),
-                "compensation_digests": list(self.compensation_digests),
                 "failed_compensations": _canonicalize_receipt_value(self.failed_compensations),
                 "capability_calls": _canonicalize_receipt_value(self.capability_calls),
+            }
+        )
+        return base
+
+    def _canonical_v4_payload_dict(self) -> dict[str, Any]:
+        base = self._canonical_v3_payload_dict()
+        base.update(
+            {
+                "receipt_version": "4",
+                "atomic": bool(self.atomic),
+                "committed_tx_digests": list(self.committed_tx_digests),
+                "compensation_digests": list(self.compensation_digests),
             }
         )
         return base
@@ -169,6 +178,8 @@ class ExecutionReceipt:
             return self._canonical_v2_payload_dict()
         if self.receipt_version == "3":
             return self._canonical_v3_payload_dict()
+        if self.receipt_version == "4":
+            return self._canonical_v4_payload_dict()
         raise ValueError(f"Unsupported receipt_version {self.receipt_version!r}")
 
     def compute_certificate_hash(self) -> str:
@@ -215,7 +226,7 @@ class ExecutionReceipt:
             return False
         if self.receipt_version == "1":
             return len(target) == 16 and self.compute_legacy_v1_hash() == target
-        if self.receipt_version in ("2", "3"):
+        if self.receipt_version in ("2", "3", "4"):
             return len(target) == 64 and self.compute_certificate_hash() == target
         return False
 

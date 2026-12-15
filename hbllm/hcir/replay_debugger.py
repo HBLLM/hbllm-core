@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 from collections.abc import Mapping, Sequence
@@ -21,7 +22,10 @@ from enum import StrEnum
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, _strict_json_dumps
-from hbllm.hcir.capabilities.math_capabilities import MATH_CAPABILITIES
+from hbllm.hcir.capabilities.math_capabilities import (
+    MATH_CAPABILITIES,
+    MathCapabilityExecutor,
+)
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.services import KernelServices
@@ -99,7 +103,7 @@ class _ReplayCapabilityResolver:
     def _is_pure_math_alu(capability: str) -> bool:
         return capability in _TRUSTED_PURE_MATH_CAPABILITIES
 
-    def _validate_pure_math_manifest(self, capability: str) -> Any | None:
+    def _validate_pure_math_manifest(self, capability: str) -> tuple[Any, Any] | None:
         """Verify positive pure-math allowlist, empty permissions, safe tags, and explicit sandbox policy."""
         if not self._is_pure_math_alu(capability) or self._delegate is None:
             return None
@@ -158,7 +162,7 @@ class _ReplayCapabilityResolver:
                 )
             ):
                 return None
-        return resolved_impl
+        return resolved_impl, policies[0]
 
     async def resolve(self, capability: str) -> Any:
         if any(str(c.get("capability")) == capability for c in self._recorded_calls):
@@ -170,8 +174,8 @@ class _ReplayCapabilityResolver:
             and self._is_pure_math_alu(capability)
             and self._delegate is not None
         ):
-            impl = self._validate_pure_math_manifest(capability)
-            return impl
+            validated = self._validate_pure_math_manifest(capability)
+            return validated[0] if validated is not None else None
         return None
 
     async def resolve_and_execute(
@@ -206,17 +210,44 @@ class _ReplayCapabilityResolver:
             and self._is_pure_math_alu(capability)
             and self._delegate is not None
         ):
-            impl = self._validate_pure_math_manifest(capability)
-            executor = getattr(impl, "executor", None) if impl is not None else None
-            if (
-                impl is not None
-                and executor is not None
-                and callable(getattr(executor, "execute", None))
-            ):
-                try:
-                    return await executor.execute(dict(params or {}))
-                except Exception as exc:
-                    return {"error": f"Execution failed: {exc}"}
+            validated = self._validate_pure_math_manifest(capability)
+            if validated is not None:
+                impl, policy = validated
+                executor = getattr(impl, "executor", None)
+                if executor is not None and callable(getattr(executor, "execute", None)):
+                    from hbllm.hcir.kernel.capability_sandboxing import (
+                        CapabilityPermissions,
+                        CapabilityResourceLimits,
+                        SandboxedExecutor,
+                        TrustLevel,
+                    )
+
+                    limits = getattr(policy, "resource_limits", None)
+                    timeout = float(getattr(limits, "timeout_seconds", 0.0) or 0.0) or 5.0
+                    is_builtin_sys = isinstance(executor, MathCapabilityExecutor) and getattr(
+                        policy, "trust_level", None
+                    ) in (TrustLevel.SYSTEM, "system")
+                    try:
+                        if is_builtin_sys:
+                            return await asyncio.wait_for(
+                                executor.execute(dict(params or {})), timeout=timeout
+                            )
+                        sandbox_exec = SandboxedExecutor(
+                            inner_executor=executor,
+                            permissions=getattr(policy, "permissions", None)
+                            or CapabilityPermissions(),
+                            resource_limits=limits
+                            or CapabilityResourceLimits(timeout_seconds=timeout),
+                        )
+                        return await asyncio.wait_for(
+                            sandbox_exec.execute(dict(params or {})), timeout=timeout
+                        )
+                    except (TimeoutError, asyncio.TimeoutError):
+                        return {
+                            "error": f"Replay math capability '{capability}' timed out after {timeout}s"
+                        }
+                    except Exception as exc:
+                        return {"error": f"Execution failed: {exc}"}
             return {
                 "error": (
                     f"Replay mode blocks math capability '{capability}' without verified "
@@ -342,13 +373,14 @@ class ReplayDebugger:
             ]
 
         if strict and (
-            expected.receipt_version in ("1", "2")
+            expected.receipt_version in ("1", "2", "3")
             or not expected.instruction_stream_full_hash
             or not expected.input_state_hash
             or not expected.final_state_hash
         ):
             return ReplayStatus.UNVERIFIABLE, [
-                "Incomplete or legacy receipt cannot satisfy strict v3 replay verification"
+                f"Receipt version {expected.receipt_version!r} or missing state/stream hashes "
+                "cannot satisfy strict v4 replay verification (lacks semantic tx/compensation digests and atomic provenance)"
             ]
 
         if expected.input_snapshot_version != 0 and initial_ver != expected.input_snapshot_version:
@@ -408,7 +440,8 @@ class ReplayDebugger:
             expected.capability_calls
         ):
             mismatches.append("Capability call trace diverged from expected receipt")
-        if bool(actual.atomic) != bool(expected.atomic):
+        check_v4_provenance = expected.receipt_version not in ("1", "2", "3")
+        if check_v4_provenance and bool(actual.atomic) != bool(expected.atomic):
             mismatches.append(
                 f"Execution atomic mode mismatch: expected {expected.atomic}, got {actual.atomic}"
             )
@@ -417,7 +450,7 @@ class ReplayDebugger:
                 f"Committed transaction count mismatch: expected "
                 f"{len(expected.transactions_committed)}, got {len(actual.transactions_committed)}"
             )
-        elif actual.committed_tx_digests != expected.committed_tx_digests:
+        elif check_v4_provenance and actual.committed_tx_digests != expected.committed_tx_digests:
             mismatches.append("Committed transaction semantics diverged from expected receipt")
         norm_act_rej = [
             {k: v for k, v in r.items() if k != "id"} if isinstance(r, Mapping) else r
@@ -456,7 +489,7 @@ class ReplayDebugger:
             mismatches.append("Compensation record count diverged from expected receipt")
         elif _norm_comp_records(actual) != _norm_comp_records(expected):
             mismatches.append("Compensation record mapping diverged from expected receipt")
-        elif actual.compensation_digests != expected.compensation_digests:
+        elif check_v4_provenance and actual.compensation_digests != expected.compensation_digests:
             mismatches.append("Compensation transaction semantics diverged from expected receipt")
         if len(actual.failed_compensations) != len(expected.failed_compensations):
             mismatches.append("Failed compensation count diverged from expected receipt")
@@ -546,6 +579,7 @@ class ReplayDebugger:
         *,
         allow_live_math_alu: bool = False,
         allow_recorded_override: bool = False,
+        strict: bool = True,
     ) -> ReplayStepSequence:
         """Replay an instruction stream step-by-step in an isolated REPLAY branch."""
         base_ws = initial_workspace or self._services.workspace
@@ -580,6 +614,10 @@ class ReplayDebugger:
             capability_resolver=replay_resolver,  # type: ignore[arg-type]
             scheduler=KernelInstructionScheduler(),
             tiered_workspace=None,
+            commit_authority_registry=(
+                getattr(self._services, "commit_authority_registry", None)
+                or getattr(replay_tx_mgr, "_authority_registry", None)
+            ),
         )
         interpreter = HCIRInterpreter(replay_ws, replay_services)
         steps: list[ReplayStepResult] = []
@@ -691,7 +729,7 @@ class ReplayDebugger:
             status = ReplayStatus.PAUSED
         elif expected_receipt is not None and actual_receipt is not None:
             status, mismatches = self._compare_receipts(
-                expected_receipt, actual_receipt, initial_ver
+                expected_receipt, actual_receipt, initial_ver, strict=strict
             )
             if override_rejected:
                 mismatches.append(

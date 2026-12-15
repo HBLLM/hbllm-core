@@ -22,7 +22,7 @@ import logging
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from hbllm.network.messages import Message, MessageType
@@ -277,9 +277,22 @@ async def sync_episodic(api_req: Request, request: SyncEpisodicRequest) -> Any:
                         op=TransactionOp.UPSERT_NODE, node_id=ep.id, node_data=ep.model_dump()
                     )
                 )
-            system.workspace.commit_operations(
-                ops, author="edge_sync", metadata={"reason": "sync_episodic"}, tenant_id=tenant_id
+            from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+
+            tx = commit_authenticated_operations(
+                system.workspace,
+                ops,
+                tenant_id=tenant_id,
+                principal_id=str(user_id),
+                author="edge_sync",
+                capability_name="memory.sync_episodic",
+                metadata={"reason": "sync_episodic"},
+                authority_registry=getattr(system.services, "commit_authority_registry", None),
             )
+            if not tx.is_committed:
+                raise HTTPException(
+                    status_code=403, detail="Episodic sync commit rejected by kernel authority"
+                )
 
         await _run_on_tenant_system(tenant_id, _commit_episodes)
 
@@ -357,9 +370,22 @@ async def sync_semantic(api_req: Request, request: SyncSemanticRequest) -> Any:
                         op=TransactionOp.UPSERT_NODE, node_id=bn.id, node_data=bn.model_dump()
                     )
                 )
-            system.workspace.commit_operations(
-                ops, author="edge_sync", metadata={"reason": "sync_semantic"}, tenant_id=tenant_id
+            from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+
+            tx = commit_authenticated_operations(
+                system.workspace,
+                ops,
+                tenant_id=tenant_id,
+                principal_id=str(user_id),
+                author="edge_sync",
+                capability_name="memory.sync_semantic",
+                metadata={"reason": "sync_semantic"},
+                authority_registry=getattr(system.services, "commit_authority_registry", None),
             )
+            if not tx.is_committed:
+                raise HTTPException(
+                    status_code=403, detail="Semantic sync commit rejected by kernel authority"
+                )
 
         await _run_on_tenant_system(tenant_id, _commit_beliefs)
 

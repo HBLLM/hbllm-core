@@ -918,9 +918,11 @@ def _prune_diverse_templates(
 class NativeSpeechGroundingEngine:
     """Experience-learned, 100% LLM-free native speech grounding & continuous decoder."""
 
-    def seed_phonetic_priors(self, workspace: Any, *, tenant_id: str = "default") -> int:
+    def seed_phonetic_priors(
+        self, workspace: Any, *, tenant_id: str = "default", grant: Any = None
+    ) -> int:
         """Hydrate Layer-1 universal articulatory-phonetic priors transactionally."""
-        return int(load_phonetic_priors_seed(workspace, tenant_id=tenant_id))
+        return int(load_phonetic_priors_seed(workspace, tenant_id=tenant_id, grant=grant))
 
     def learn_spoken_word(
         self,

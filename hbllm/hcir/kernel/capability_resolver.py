@@ -414,32 +414,45 @@ class CapabilityResolver:
                 if policy is not None
                 else None
             )
+            is_raw_python_cap = bool(
+                getattr(impl.executor, "executes_raw_python", False)
+                or capability_name in ("code.runner", "execution.python_sandbox", "code.execute")
+            )
             if (
                 policy is not None
                 and isolation_val == "subprocess"
+                and is_raw_python_cap
                 and isinstance(params, dict)
                 and isinstance(params.get("code"), str)
             ):
                 from hbllm.hcir.kernel.capability_sandboxing import TrustLevel
                 from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
 
-                sandbox_timeout = timeout or policy.resource_limits.timeout_seconds or 5.0
-                max_mem = policy.resource_limits.max_memory_mb
-                disable_net = not getattr(policy.permissions, "allow_network", False)
-                strict_iso = bool(
-                    getattr(policy.resource_limits, "strict_resource_limits", False)
-                ) or (policy.trust_level != TrustLevel.SYSTEM)
+                val_fn = getattr(impl.executor, "validate_params", None)
+                if callable(val_fn):
+                    val_fn(params)
+
+                limits = policy.resource_limits
+                perms = policy.permissions
+                sandbox_timeout = timeout or limits.timeout_seconds or 5.0
+                strict_limits = bool(getattr(limits, "strict_resource_limits", False))
+                strict_net_iso = strict_limits or (policy.trust_level != TrustLevel.SYSTEM)
                 res = await run_sandboxed_python(
                     params["code"],
                     timeout=sandbox_timeout,
-                    max_memory_mb=max_mem,
-                    disable_network=disable_net,
-                    strict_isolation=strict_iso,
+                    max_memory_mb=limits.max_memory_mb,
+                    max_cpu_seconds=max(1, int(limits.max_cpu_seconds)),
+                    allow_filesystem=bool(getattr(perms, "allow_filesystem", False)),
+                    allow_subprocess=bool(getattr(perms, "allow_subprocess", False)),
+                    disable_network=not getattr(perms, "allow_network", False),
+                    strict_isolation=strict_net_iso,
+                    strict_rlimits=strict_limits,
                 )
                 result = {
                     "status": res.status,
                     "output": res.output,
                     "error": res.error,
+                    "sandboxed": True,
                 }
             elif policy is not None:
                 from hbllm.hcir.kernel.capability_sandboxing import (

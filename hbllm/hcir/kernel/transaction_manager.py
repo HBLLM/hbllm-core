@@ -706,7 +706,12 @@ class TransactionManager:
         has_system_scope = False
         if isinstance(context, KernelTransactionEnvelope):
             if self._authority_registry is not None:
-                if not self._authority_registry.verify_envelope(context):
+                if not self._authority_registry.verify_envelope(
+                    context,
+                    transaction=transaction,
+                    workspace=self._workspace,
+                    consume_nonce=False,
+                ):
                     return _reject_ctx("Envelope authority_token verification failed")
             elif self._require_envelope:
                 return _reject_ctx(
@@ -733,11 +738,14 @@ class TransactionManager:
                     f"workspace branch_mode '{self._workspace.branch_mode}'"
                 )
             env_meta = context.metadata if isinstance(context.metadata, dict) else {}
-            grant_id = env_meta.get("authority_grant") or tx_grant_id
+            env_grant_id = env_meta.get("authority_grant")
+            if tx_grant_id is not None and env_grant_id != tx_grant_id:
+                return _reject_ctx(
+                    "Transaction commit_grant mismatches signed envelope authority_grant"
+                )
             has_system_scope = bool(
                 self._authority_registry is not None
-                and self._authority_registry.verify_envelope(context)
-                and self._authority_registry.authorizes_system(grant_id)
+                and self._authority_registry.authorizes_system(env_grant_id)
             )
             auth_tenant = chain.tenant
             ctx_tenant = exec_ctx.tenant_scope.tenant_id
@@ -787,6 +795,12 @@ class TransactionManager:
                     return _reject_ctx(
                         f"Context tenant '{ctx_tenant}' mismatches transaction tenant '{tx_tenant}'"
                     )
+        if (
+            isinstance(context, KernelTransactionEnvelope)
+            and self._authority_registry is not None
+            and not self._authority_registry.consume_envelope_nonce(context)
+        ):
+            return _reject_ctx("Envelope nonce already consumed (replay rejected)")
         return True
 
     @staticmethod

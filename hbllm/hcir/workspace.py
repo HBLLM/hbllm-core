@@ -245,6 +245,7 @@ class HCIRWorkspaceState:
         allow_chunking: bool = False,
         storage_precondition: Callable[[], None] | None = None,
         external_fence_store: Any = None,
+        context: Any = None,
     ) -> HCIRTransaction:
         """Propose and commit a batch of operations through the commit authority.
 
@@ -269,7 +270,8 @@ class HCIRWorkspaceState:
             last_tx: HCIRTransaction | None = None
             for i in range(0, len(ops_list), 400):
                 last_tx = self.transaction_manager.commit(
-                    HCIRTransaction(operations=ops_list[i : i + 400], **tx_kwargs)
+                    HCIRTransaction(operations=ops_list[i : i + 400], **tx_kwargs),
+                    context=context,
                 )
                 if not last_tx.is_committed:
                     return last_tx
@@ -278,10 +280,11 @@ class HCIRWorkspaceState:
         if storage_precondition is not None or external_fence_store is not None:
             return self.transaction_manager.commit(
                 tx,
+                context=context,
                 storage_precondition=storage_precondition,
                 external_fence_store=external_fence_store,
             )
-        return self.transaction_manager.commit(tx)
+        return self.transaction_manager.commit(tx, context=context)
 
     # ── Graph Operations (kernel-internal; recorded in event log) ────
     # These are the raw primitives used exclusively by TransactionManager.
@@ -740,6 +743,8 @@ class HCIRWorkspaceState:
         branch_name: str,
         transaction_manager: Any | None = None,
         author: str = "merge",
+        *,
+        context: Any = None,
     ) -> tuple[bool, str | None]:
         """Merge a forked branch into this workspace and return ``(merged, tx_id)``."""
         branch_ws = self._branches.get(branch_name)
@@ -762,7 +767,7 @@ class HCIRWorkspaceState:
                 operations=ops,
                 metadata={"merge_branch": branch_name},
             )
-            result = transaction_manager.commit(tx)
+            result = transaction_manager.commit(tx, context=context)
             tx_id = str(getattr(result, "id", "") or "") or None
             if not result.is_committed:
                 logger.warning("merge_branch('%s') rejected: %s", branch_name, result.annotations)

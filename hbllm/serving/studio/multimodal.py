@@ -27,7 +27,12 @@ from hbllm.hcir.grounding.multimodal_dialogue import MultimodalDialogueRuntime
 from hbllm.hcir.grounding.scene.visual_concepts import VisualConceptGroundingEngine
 from hbllm.hcir.grounding.sensory.cross_modal import CrossModalBindingEngine
 from hbllm.network.messages import Message, MessageType
-from hbllm.serving.studio.helpers import get_bus, get_tenant_id, resolve_studio_workspace
+from hbllm.serving.studio.helpers import (
+    get_bus,
+    get_tenant_id,
+    resolve_studio_seed_grant,
+    resolve_studio_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -285,7 +290,9 @@ async def learn_speech_concept_endpoint(
     tenant_id = get_tenant_id(request)
     ws = resolve_studio_workspace(tenant_id)
     wav_bytes = _decode_b64_bytes(body.wav_b64, field_name="wav_b64")
-    _speech_engine.seed_phonetic_priors(ws, tenant_id=tenant_id)
+    _speech_engine.seed_phonetic_priors(
+        ws, tenant_id=tenant_id, grant=resolve_studio_seed_grant(ws)
+    )
     try:
         node = _speech_engine.learn_spoken_word(
             ws,
