@@ -341,9 +341,41 @@ class CapabilityResolver:
         policy: Any | None = None
         if self.sandbox_manager is not None:
             policy = self.sandbox_manager.get_policy(capability_name, impl.implementation_id)
+            effective_perms: set[str] = {str(p).lower() for p in impl.required_permissions}
+            param_keys = {str(k).lower() for k in params} if isinstance(params, dict) else set()
+            if {"cmd", "command", "argv"} & param_keys:
+                effective_perms.add("subprocess")
+            if {"url", "uri"} & param_keys:
+                effective_perms.add("network")
+            if "code" in param_keys and (
+                capability_name.startswith("code.") or "python" in capability_name
+            ):
+                effective_perms.add("subprocess")
+
             if policy is None:
-                # If no explicit policy registered, check if implementation is explicitly declared safe/internal
-                is_safe = bool({"safe", "read_only", "internal"} & set(impl.tags))
+                # If no explicit policy registered, allow tag-based bypass ONLY when there
+                # are no dangerous capability names, params, or required permissions.
+                dangerous_perms = {
+                    "filesystem",
+                    "fs_write",
+                    "network",
+                    "subprocess",
+                    "shell",
+                    "db_write",
+                    "memory_write",
+                }
+                dangerous_prefix = capability_name.startswith(
+                    ("shell.", "subprocess.", "fs.write", "web.", "net.")
+                )
+                dangerous_params = bool(
+                    {"code", "command", "cmd", "argv", "script", "url"} & param_keys
+                )
+                is_safe = (
+                    bool({"safe", "read_only", "internal"} & set(impl.tags))
+                    and not (effective_perms & dangerous_perms)
+                    and not dangerous_prefix
+                    and not dangerous_params
+                )
                 if not is_safe:
                     logger.warning(
                         "Sandbox policy violation: unverified capability '%s:%s' has no registered security policy",
@@ -356,10 +388,6 @@ class CapabilityResolver:
                             "has no registered security policy or permission specification"
                         )
                     }
-
-            # Effective permissions come ONLY from the implementation
-            # manifest — never from call arguments (WP6.2).
-            effective_perms: set[str] = set(impl.required_permissions)
 
             for perm in effective_perms:
                 if not self.sandbox_manager.check_permission(
@@ -419,6 +447,7 @@ class CapabilityResolver:
                     timeout=sandbox_timeout,
                     max_memory_mb=max_mem,
                     disable_network=disable_net,
+                    strict_isolation=True,
                 )
                 result = {
                     "status": res.status,

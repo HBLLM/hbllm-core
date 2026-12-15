@@ -1467,7 +1467,10 @@ def compile_procedural_definitions_to_ops(
     for d in defs:
         v = d.verb.lower()
         skill_id = known_skills[v]
-        ins_list: list[Instruction] = [_ins(Opcode.UNIFY, 5, pattern={"id": "?target"}, bind="$r0")]
+        ins_list: list[Instruction] = [
+            _ins(Opcode.UNIFY, 5, pattern={"id": "?target"}, bind="$r0"),
+            _ins(Opcode.BRANCH, 0, condition="if_empty", register="$r0", target_label="t4_miss"),
+        ]
         for clause in d.step_clauses:
             parts = clause.strip().lower().split(None, 1)
             sv = _clean_term(parts[0])
@@ -1497,10 +1500,15 @@ def compile_procedural_definitions_to_ops(
                         bind="$r1",
                     )
                 )
-        if len(ins_list) == 1:
+        if len(ins_list) <= 2:
             # No step clauses bound $r1: a RETURN of it would be unbound.
             continue
         ins_list.append(_ins(Opcode.RETURN, 0, **{"yield": ["$r1"]}))
+        ins_list.append(
+            Instruction(
+                opcode=Opcode.RETURN, label="t4_miss", params={"yield": []}, cost_estimate=0
+            )
+        )
         stream_dump = InstructionStream(
             author=author, description=d.sentence, instructions=ins_list
         ).model_dump()
@@ -1509,6 +1517,15 @@ def compile_procedural_definitions_to_ops(
                 "opcode": "UNIFY",
                 "cost_estimate": 5,
                 "params": {"pattern": {"id": "{target_ref}"}, "bind": "$r0"},
+            },
+            {
+                "opcode": "BRANCH",
+                "cost_estimate": 0,
+                "params": {
+                    "condition": "if_empty",
+                    "register": "$r0",
+                    "target_label": "cxn_miss",
+                },
             },
             {
                 "opcode": "CALL",
@@ -1520,6 +1537,7 @@ def compile_procedural_definitions_to_ops(
                 },
             },
             {"opcode": "RETURN", "params": {"yield": ["$r1"]}},
+            {"opcode": "RETURN", "label": "cxn_miss", "params": {"yield": []}},
         ]
         nodes = (
             SkillNode(

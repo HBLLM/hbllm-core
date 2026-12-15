@@ -162,6 +162,9 @@ rules:
 skills:
   - id: prior_query_cause
     skill_name: upstream_causal_evidence
+    parameters:
+      - name: anchors
+        required: true
     bytecode_stream:
       author: core_priors
       instructions:
@@ -340,7 +343,7 @@ skills:
             yield: ["$r1"]
         - opcode: RETURN
           params:
-            yield: ["$r0"]
+            yield: []
           label: inquiry_done
 
   - id: prior_skill_geodesic_field

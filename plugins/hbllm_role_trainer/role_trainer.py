@@ -99,7 +99,7 @@ class RolePluginTrainer:
                     Instruction(
                         opcode=Opcode.UNIFY,
                         cost_estimate=5,
-                        params={"pattern": dict(param_dict), "bind": "$r0"},
+                        params={"pattern": dict(param_dict), "bind_all": "$r0"},
                     ),
                     Instruction(
                         opcode=Opcode.EXECUTE,

@@ -69,19 +69,49 @@ class SkillCompiler:
                     0,
                     Instruction(
                         opcode=Opcode.UNIFY,
-                        params={"pattern": {"id": "?target"}, "bind": "$r0"},
+                        params={"pattern": {"id": "?target"}, "bind_all": "$r0"},
                         cost_estimate=10,
                     ),
                 )
             if not body or body[-1].opcode != Opcode.RETURN:
                 body.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
+            if not any(ins.opcode == Opcode.BRANCH for ins in body):
+                guarded_body: list[Instruction] = []
+                used_miss_guard = False
+                for ins in body:
+                    guarded_body.append(ins)
+                    if ins.opcode == Opcode.UNIFY:
+                        bspec = ins.params.get("bind")
+                        if isinstance(bspec, str) and bspec.startswith("$r"):
+                            guarded_body.append(
+                                Instruction(
+                                    opcode=Opcode.BRANCH,
+                                    params={
+                                        "condition": "if_empty",
+                                        "register": bspec,
+                                        "target_label": "unify_miss",
+                                    },
+                                    cost_estimate=0,
+                                )
+                            )
+                            used_miss_guard = True
+                if used_miss_guard:
+                    guarded_body.append(
+                        Instruction(
+                            opcode=Opcode.RETURN,
+                            params={"yield": []},
+                            label="unify_miss",
+                            cost_estimate=0,
+                        )
+                    )
+                body = guarded_body
             verified_from_source = True
         else:
             # Missing source_stream: retain an observational candidate without inventing EXECUTE ops.
             body = [
                 Instruction(
                     opcode=Opcode.UNIFY,
-                    params={"pattern": {"id": "?target"}, "bind": "$r0"},
+                    params={"pattern": {"id": "?target"}, "bind_all": "$r0"},
                     cost_estimate=10,
                 ),
                 Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),

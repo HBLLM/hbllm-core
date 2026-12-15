@@ -401,10 +401,42 @@ def anti_unify_streams(
     else:
         macro_name = f"macro_routine_{uuid.uuid4().hex[:6]}"
 
+    # Ensure UNIFY(bind="$rN") cannot leave downstream reads or RETURN yielding unset registers.
+    if not any(ins.opcode == Opcode.BRANCH for ins in body):
+        guarded_body: list[Instruction] = []
+        used_miss_guard = False
+        for ins in body:
+            guarded_body.append(ins)
+            if ins.opcode == Opcode.UNIFY:
+                bspec = ins.params.get("bind")
+                if isinstance(bspec, str) and bspec.startswith("$r"):
+                    guarded_body.append(
+                        _make_instruction(
+                            Opcode.BRANCH,
+                            0,
+                            condition="if_empty",
+                            register=bspec,
+                            target_label="unify_miss",
+                        )
+                    )
+                    used_miss_guard = True
+        final_ins = [*guarded_body, _make_instruction(Opcode.RETURN, 0, **{"yield": yield_regs})]
+        if used_miss_guard:
+            final_ins.append(
+                Instruction(
+                    opcode=Opcode.RETURN,
+                    params={"yield": []},
+                    label="unify_miss",
+                    cost_estimate=0,
+                )
+            )
+    else:
+        final_ins = [*body, _make_instruction(Opcode.RETURN, 0, **{"yield": yield_regs})]
+
     stream = InstructionStream(
         author="library_learner",
         description=f"Anti-unified macro {macro_name}",
-        instructions=[*body, _make_instruction(Opcode.RETURN, 0, **{"yield": yield_regs})],
+        instructions=final_ins,
     )
     candidate_id = stream.semantic_hash()[:12]
     precondition: dict[str, Any] = {
@@ -499,6 +531,7 @@ def rewrite_stream_with_library(
             ins
             for ins in InstructionStream.model_validate(skill.bytecode_stream).instructions
             if ins.opcode != Opcode.RETURN
+            and not (ins.opcode == Opcode.BRANCH and ins.params.get("target_label") == "unify_miss")
         ]
         if len(core) >= 2:
             parsed_templates.append((skill, core, param_names))

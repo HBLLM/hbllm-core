@@ -300,17 +300,16 @@ class ConstitutionalVerifier:
         transaction: HCIRTransaction,
         workspace: HCIRWorkspaceState,
     ) -> bool:
-        """PERSISTENT: removing a SkillNode requires a valid replacement SkillNode."""
+        """PERSISTENT: removing or deactivating an active SkillNode requires valid replacement."""
         if getattr(workspace, "tier", None) != WorkspaceTier.PERSISTENT:
             return True
         from hbllm.hcir.graph import SkillNode
-        from hbllm.hcir.nodes import HCIRNodeType, NodeLifecycle
+        from hbllm.hcir.nodes import HCIRNodeType, NodeLifecycle, skill_dependency_ids
 
-        supersedes = (
-            transaction.metadata.get("supersedes")
-            if isinstance(transaction.metadata, dict)
-            else None
-        )
+        meta = transaction.metadata if isinstance(transaction.metadata, dict) else {}
+        supersedes = meta.get("supersedes")
+        supersedes_verified = bool(meta.get("supersedes_verified", False))
+
         # Build post-transaction effective node view so atomic replace+remove works.
         effective_nodes: dict[str, dict[str, Any]] = {}
         removed_ids: set[str] = set()
@@ -334,73 +333,196 @@ class ConstitutionalVerifier:
                 removed_ids.add(tx_op.node_id)
                 effective_nodes.pop(tx_op.node_id, None)
 
+        # Post-transaction persistent skill table for cycle & dependency continuity checks.
+        post_skills: dict[str, dict[str, Any]] = {}
+        for nid, existing in workspace.graph.nodes.items():
+            if nid in removed_ids:
+                continue
+            if nid in effective_nodes:
+                if str(effective_nodes[nid].get("node_type", "")) == HCIRNodeType.SKILL.value:
+                    post_skills[nid] = effective_nodes[nid]
+            elif isinstance(existing, SkillNode):
+                post_skills[nid] = existing.model_dump()
+        for nid, ndata in effective_nodes.items():
+            if (
+                nid not in removed_ids
+                and str(ndata.get("node_type", "")) == HCIRNodeType.SKILL.value
+            ):
+                post_skills[nid] = ndata
+
+        # Identify operations removing a persistent SkillNode OR deactivating an ACTIVE one.
+        superseded_targets: list[tuple[str, SkillNode]] = []
         for op in transaction.operations:
             if op.op == TransactionOp.REMOVE_NODE and op.node_id:
                 node = workspace.get_node(op.node_id)
-                if not isinstance(node, SkillNode):
-                    continue
-                repl_id: str | None = None
-                if isinstance(supersedes, str) and supersedes.strip():
-                    repl_id = supersedes.strip()
-                elif isinstance(supersedes, dict):
-                    raw_repl = supersedes.get(op.node_id)
-                    if isinstance(raw_repl, str) and raw_repl.strip():
-                        repl_id = raw_repl.strip()
+                if isinstance(node, SkillNode):
+                    superseded_targets.append((op.node_id, node))
+            elif op.op == TransactionOp.MODIFY_NODE and op.node_id and op.changes:
+                node = workspace.get_node(op.node_id)
+                if isinstance(node, SkillNode) and node.lifecycle == NodeLifecycle.ACTIVE:
+                    new_lc = effective_nodes.get(op.node_id, {}).get("lifecycle")
+                    if new_lc is not None and str(new_lc) != NodeLifecycle.ACTIVE.value:
+                        superseded_targets.append((op.node_id, node))
 
-                rejection_reason: str | None = None
-                if not repl_id:
-                    rejection_reason = (
-                        f"Persistent skill {op.node_id} may only be removed "
-                        "via supersedes (replacement SkillNode id in metadata)"
-                    )
-                elif repl_id == op.node_id:
-                    rejection_reason = f"Persistent skill {op.node_id} cannot supersede itself"
-                elif repl_id in removed_ids:
-                    rejection_reason = f"Replacement skill '{repl_id}' for {op.node_id} was removed in the same transaction"
-                else:
-                    repl_data = effective_nodes.get(repl_id)
-                    if repl_data is None:
-                        existing_repl = workspace.get_node(repl_id)
-                        if existing_repl is not None:
-                            repl_data = existing_repl.model_dump()
-                    if repl_data is None:
-                        rejection_reason = (
-                            f"Replacement skill '{repl_id}' for {op.node_id} does not exist"
-                        )
-                    elif str(repl_data.get("node_type", "")) != HCIRNodeType.SKILL.value:
-                        rejection_reason = (
-                            f"Replacement node '{repl_id}' for {op.node_id} is not a SkillNode"
-                        )
-                    elif str(repl_data.get("lifecycle", "")) != NodeLifecycle.ACTIVE.value:
-                        rejection_reason = (
-                            f"Replacement skill '{repl_id}' for {op.node_id} must be ACTIVE "
-                            f"(got '{repl_data.get('lifecycle', '')}')"
-                        )
-                    else:
-                        old_tenant = node.scope.tenant_id
-                        repl_scope = repl_data.get("scope") or {}
-                        repl_tenant = (
-                            repl_scope.get("tenant_id")
-                            if isinstance(repl_scope, dict)
-                            else getattr(repl_scope, "tenant_id", None)
-                        )
-                        if old_tenant not in (None, "default", "system") and repl_tenant not in (
-                            None,
-                            "default",
-                            "system",
-                            old_tenant,
+        def _reject(msg: str) -> bool:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="ConstitutionalVerifier",
+                    assertion=msg,
+                    severity="critical",
+                )
+            )
+            return False
+
+        supersede_edges: dict[str, str] = {}
+        for old_id, node in superseded_targets:
+            repl_id: str | None = None
+            if isinstance(supersedes, str) and supersedes.strip():
+                repl_id = supersedes.strip()
+            elif isinstance(supersedes, dict):
+                raw_repl = supersedes.get(old_id)
+                if isinstance(raw_repl, str) and raw_repl.strip():
+                    repl_id = raw_repl.strip()
+
+            if not repl_id:
+                return _reject(
+                    f"Persistent skill {old_id} may only be removed or deactivated "
+                    "via supersedes (replacement SkillNode id in metadata)"
+                )
+            if repl_id == old_id:
+                return _reject(f"Persistent skill {old_id} cannot supersede itself")
+            if repl_id in removed_ids:
+                return _reject(
+                    f"Replacement skill '{repl_id}' for {old_id} was removed in the same transaction"
+                )
+            repl_data = effective_nodes.get(repl_id)
+            if repl_data is None:
+                existing_repl = workspace.get_node(repl_id)
+                if existing_repl is not None:
+                    repl_data = existing_repl.model_dump()
+            if repl_data is None:
+                return _reject(f"Replacement skill '{repl_id}' for {old_id} does not exist")
+            if str(repl_data.get("node_type", "")) != HCIRNodeType.SKILL.value:
+                return _reject(f"Replacement node '{repl_id}' for {old_id} is not a SkillNode")
+            if str(repl_data.get("lifecycle", "")) != NodeLifecycle.ACTIVE.value:
+                return _reject(
+                    f"Replacement skill '{repl_id}' for {old_id} must be ACTIVE "
+                    f"(got '{repl_data.get('lifecycle', '')}')"
+                )
+
+            old_tenant = node.scope.tenant_id
+            repl_scope = repl_data.get("scope") or {}
+            repl_tenant = (
+                repl_scope.get("tenant_id")
+                if isinstance(repl_scope, dict)
+                else getattr(repl_scope, "tenant_id", None)
+            )
+            if old_tenant not in (None, "default", "system") and repl_tenant not in (
+                None,
+                "default",
+                "system",
+                old_tenant,
+            ):
+                return _reject(
+                    f"Replacement skill '{repl_id}' tenant '{repl_tenant}' does not match '{old_tenant}'"
+                )
+
+            # Domain / contract compatibility checks when both skills specify semantics.
+            if not supersedes_verified:
+                old_post = getattr(node, "postcondition_pattern", None) or {}
+                repl_post = repl_data.get("postcondition_pattern") or {}
+                if isinstance(old_post, dict) and isinstance(repl_post, dict):
+                    for contract_key in ("intent", "domain", "goal"):
+                        if (
+                            contract_key in old_post
+                            and contract_key in repl_post
+                            and old_post[contract_key] != repl_post[contract_key]
                         ):
-                            rejection_reason = f"Replacement skill '{repl_id}' tenant '{repl_tenant}' does not match '{old_tenant}'"
-
-                if rejection_reason is not None:
-                    transaction.annotations.append(
-                        TransactionAnnotation(
-                            author="ConstitutionalVerifier",
-                            assertion=rejection_reason,
-                            severity="critical",
-                        )
+                            return _reject(
+                                f"Replacement skill '{repl_id}' {contract_key} "
+                                f"{repl_post[contract_key]!r} conflicts with {old_id} "
+                                f"{old_post[contract_key]!r}"
+                            )
+                old_req_params = {
+                    str(p.get("name", ""))
+                    for p in (getattr(node, "parameters", None) or [])
+                    if isinstance(p, dict) and p.get("name") and p.get("required", True)
+                }
+                repl_param_names = {
+                    str(p.get("name", ""))
+                    for p in (repl_data.get("parameters") or [])
+                    if isinstance(p, dict) and p.get("name")
+                }
+                if (
+                    old_req_params
+                    and repl_param_names
+                    and not old_req_params.issubset(repl_param_names)
+                ):
+                    missing = sorted(old_req_params - repl_param_names)
+                    return _reject(
+                        f"Replacement skill '{repl_id}' drops required parameter(s) "
+                        f"{missing} from {old_id}"
                     )
-                    return False
+                old_name = str(getattr(node, "skill_name", "") or "").strip()
+                repl_name = str(repl_data.get("skill_name", "") or "").strip()
+                if (
+                    getattr(node, "bytecode_stream", None)
+                    and old_name
+                    and repl_name
+                    and old_name != repl_name
+                ):
+                    return _reject(
+                        f"Replacement skill '{repl_id}' ({repl_name!r}) does not match "
+                        f"executable skill '{old_id}' ({old_name!r})"
+                    )
+
+            # Check caller / dependency continuity in remaining ACTIVE persistent skills.
+            for other_id, other_data in post_skills.items():
+                if (
+                    other_id == old_id
+                    or str(other_data.get("lifecycle", "")) != NodeLifecycle.ACTIVE.value
+                ):
+                    continue
+                other_props = other_data.get("properties") or {}
+                deps = {str(d) for d in (other_data.get("dependencies") or [])}
+                if isinstance(other_props, dict):
+
+                    class _PropsProxy:
+                        properties = other_props
+
+                    deps.update(skill_dependency_ids(_PropsProxy))
+                if old_id in deps:
+                    return _reject(
+                        f"Persistent skill {old_id} cannot be retired while active skill "
+                        f"'{other_id}' still depends on it"
+                    )
+                raw_stream = other_data.get("bytecode_stream")
+                if isinstance(raw_stream, dict):
+                    for ins in raw_stream.get("instructions") or []:
+                        if (
+                            isinstance(ins, dict)
+                            and str(ins.get("opcode", "")).lower() == "call"
+                            and isinstance(ins.get("params"), dict)
+                            and ins["params"].get("skill_id") == old_id
+                        ):
+                            return _reject(
+                                f"Persistent skill {old_id} cannot be retired while active skill "
+                                f"'{other_id}' directly CALLs skill_id={old_id!r}"
+                            )
+
+            supersede_edges[old_id] = repl_id
+
+        # Reject cyclic or dangling supersedes chains in one transaction.
+        for start_id in supersede_edges:
+            seen: set[str] = {start_id}
+            chain_id = supersede_edges[start_id]
+            while chain_id in supersede_edges:
+                if chain_id in seen:
+                    return _reject(f"Cyclic supersedes chain involving '{chain_id}'")
+                seen.add(chain_id)
+                chain_id = supersede_edges[chain_id]
+            if chain_id in removed_ids or chain_id not in post_skills:
+                return _reject(f"Supersedes chain target '{chain_id}' is removed or inactive")
         return True
 
 

@@ -16,6 +16,7 @@ resource budgets, and simulation branches.  It does NOT own persistence
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -65,9 +66,16 @@ class ResourceBudget:
 
     def consume(self, amount: float) -> bool:
         """Consume resources.  Returns False if budget exceeded."""
-        if self.consumed + amount > self.limit and self.is_hard:
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise TypeError(
+                f"Resource consumption amount must be numeric, got {type(amount).__name__}"
+            )
+        val = float(amount)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Resource consumption amount must be finite and >= 0, got {amount!r}")
+        if self.consumed + val > self.limit and self.is_hard:
             return False
-        self.consumed += amount
+        self.consumed += val
         return True
 
 

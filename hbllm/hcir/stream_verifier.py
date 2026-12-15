@@ -10,21 +10,22 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.interpreter import SyscallAllowlist
 from hbllm.hcir.nodes import HCIRNodeType
-from hbllm.hcir.registers import is_register_ref
+from hbllm.hcir.registers import MAX_OPERAND_DEPTH, MAX_OPERAND_ITEMS, RegisterRef
 
 MAX_STREAM_INSTRUCTIONS = 1024
 MAX_CFG_VISITS = 8192
 
 _REG_BIT: dict[str, int] = {f"$r{i}": 1 << i for i in range(8)}
 _REG_REF_PATTERN = re.compile(r"\$r[0-7]\b")
-_WRITE_AND_LABEL_KEYS = frozenset({"bind", "bind_all", "label", "target_label"})
+_WRITE_AND_LABEL_KEYS = frozenset({"bind", "bind_var", "bind_all", "target_label", "label"})
+_BOUNDNESS_PROBE_CONDITIONS = frozenset({"if_empty", "if_not_empty", "if_true", "if_false"})
 _BINDING_OPCODES = frozenset(
     {
         Opcode.UNIFY,
@@ -50,39 +51,86 @@ class StreamIssue:
     instruction_index: int
 
 
-def _instruction_bind_mask(ins: Instruction) -> int:
-    """Return bitmask of registers potentially bound by *ins*."""
+def _transfer_masks(ins: Instruction, def_mask: int, maybe_mask: int) -> tuple[int, int]:
+    """Compute post-instruction ``(definitely_bound, maybe_bound)`` register bitmasks."""
     if ins.opcode not in _BINDING_OPCODES:
-        return 0
-    mask = 0
-    spec = ins.params.get("bind")
+        return def_mask, maybe_mask
+    params = ins.params
+    if ins.opcode == Opcode.UNIFY:
+        if params.get("pattern") is None:
+            return def_mask, maybe_mask
+        new_def, new_maybe = def_mask, maybe_mask
+        spec = params.get("bind")
+        if isinstance(spec, str) and spec in _REG_BIT:
+            bit = _REG_BIT[spec]
+            # Empty UNIFY match calls frame.registers.unset(bind), killing prior definiteness.
+            new_def &= ~bit
+            new_maybe |= bit
+        elif isinstance(spec, Mapping):
+            for target_reg in spec.values():
+                if isinstance(target_reg, str) and target_reg in _REG_BIT:
+                    new_maybe |= _REG_BIT[target_reg]
+        spec_all = params.get("bind_all")
+        if isinstance(spec_all, str) and spec_all in _REG_BIT:
+            bit = _REG_BIT[spec_all]
+            new_def |= bit
+            new_maybe |= bit
+        return new_def, new_maybe
+
+    if ins.opcode == Opcode.QUERY:
+        spec = params.get("bind")
+        # sys_query passes a list (`matches`) to `_bind_output`; mapping `bind` cannot bind lists.
+        if isinstance(spec, str) and spec in _REG_BIT:
+            bit = _REG_BIT[spec]
+            return def_mask | bit, maybe_mask | bit
+        return def_mask, maybe_mask
+
+    new_def, new_maybe = def_mask, maybe_mask
+    spec = params.get("bind")
     if isinstance(spec, str) and spec in _REG_BIT:
-        mask |= _REG_BIT[spec]
-    elif isinstance(spec, dict):
+        bit = _REG_BIT[spec]
+        new_def |= bit
+        new_maybe |= bit
+    elif isinstance(spec, Mapping):
+        # Dict bindings depend on runtime key presence and cannot be statically definite.
         for target_reg in spec.values():
             if isinstance(target_reg, str) and target_reg in _REG_BIT:
-                mask |= _REG_BIT[target_reg]
-    if ins.opcode == Opcode.UNIFY:
-        spec_all = ins.params.get("bind_all")
-        if isinstance(spec_all, str) and spec_all in _REG_BIT:
-            mask |= _REG_BIT[spec_all]
-    return mask
+                new_maybe |= _REG_BIT[target_reg]
+    return new_def, new_maybe
 
 
-def _collect_register_reads(obj: Any, *, exclude_keys: frozenset[str] = frozenset()) -> set[str]:
-    """Return register identifiers ($r0..$r7) referenced in *obj* outside write/label keys."""
+def _collect_register_reads(ins: Instruction) -> tuple[set[str], str | None]:
+    """Iteratively extract `$r0..$r7` reads outside top-level destination/label keys."""
+    top_skip = _WRITE_AND_LABEL_KEYS
+    if ins.opcode == Opcode.BRANCH:
+        cond = str(ins.params.get("condition", "unconditional"))
+        if cond in _BOUNDNESS_PROBE_CONDITIONS:
+            top_skip = _WRITE_AND_LABEL_KEYS | {"register"}
+
     reads: set[str] = set()
-    if isinstance(obj, str):
-        reads.update(_REG_REF_PATTERN.findall(obj))
-    elif isinstance(obj, dict):
-        for key, val in obj.items():
-            if isinstance(key, str) and key in exclude_keys:
-                continue
-            reads.update(_collect_register_reads(val))
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            reads.update(_collect_register_reads(item))
-    return reads
+    stack: list[tuple[Any, int]] = [(ins.params, 0)]
+    items_seen = 0
+
+    while stack:
+        node, depth = stack.pop()
+        items_seen += 1
+        if items_seen > MAX_OPERAND_ITEMS:
+            return reads, f"Instruction operand item count exceeds bound {MAX_OPERAND_ITEMS}"
+        if depth > MAX_OPERAND_DEPTH:
+            return reads, f"Instruction operand nesting depth exceeds bound {MAX_OPERAND_DEPTH}"
+        if isinstance(node, RegisterRef):
+            reads.add(node.slot)
+        elif isinstance(node, str):
+            reads.update(_REG_REF_PATTERN.findall(node))
+        elif isinstance(node, Mapping):
+            for key, val in node.items():
+                if depth == 0 and isinstance(key, str) and key in top_skip:
+                    continue
+                stack.append((val, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                stack.append((item, depth + 1))
+    return reads, None
 
 
 def _resolve_branch_target(
@@ -138,7 +186,7 @@ def verify_stream(
     for i in range(min(8, len(list(parameters or [])))):
         param_mask |= 1 << i
 
-    succs: list[list[int]] = [[] for _ in range(n)]
+    succs: list[list[tuple[int, str]]] = [[] for _ in range(n)]
     for idx, ins in enumerate(stream.instructions):
         params: dict[str, Any] = ins.params
         if "bind_all" in params and ins.opcode != Opcode.UNIFY:
@@ -159,15 +207,15 @@ def verify_stream(
                 else:
                     assert target_pc is not None
                     cond = str(params.get("condition", "unconditional"))
-                    next_list: list[int] = []
+                    next_list: list[tuple[int, str]] = []
                     if cond != "unconditional" and idx + 1 < n:
-                        next_list.append(idx + 1)
-                    if target_pc < n and target_pc not in next_list:
-                        next_list.append(target_pc)
+                        next_list.append((idx + 1, "fallthrough"))
+                    if target_pc < n:
+                        next_list.append((target_pc, "taken"))
                     succs[idx] = next_list
             case Opcode.EXECUTE:
                 if idx + 1 < n:
-                    succs[idx] = [idx + 1]
+                    succs[idx] = [(idx + 1, "seq")]
                 capability = str(params.get("capability") or "")
                 if allowlist.classify(capability) != "allowed":
                     issues.append(
@@ -180,7 +228,7 @@ def verify_stream(
                     )
             case Opcode.ASSERT | Opcode.RETRACT | Opcode.MERGE:
                 if idx + 1 < n:
-                    succs[idx] = [idx + 1]
+                    succs[idx] = [(idx + 1, "seq")]
                 if "author" in params:
                     issues.append(
                         StreamIssue(
@@ -191,7 +239,7 @@ def verify_stream(
                     )
             case Opcode.QUERY:
                 if idx + 1 < n:
-                    succs[idx] = [idx + 1]
+                    succs[idx] = [(idx + 1, "seq")]
                 if "scope_tenant" in params:
                     issues.append(
                         StreamIssue(
@@ -202,7 +250,7 @@ def verify_stream(
                     )
             case Opcode.WAIT:
                 if idx + 1 < n:
-                    succs[idx] = [idx + 1]
+                    succs[idx] = [(idx + 1, "seq")]
                 has_event = bool(params.get("event_type") or params.get("event"))
                 has_pattern = params.get("pattern") is not None
                 condition = params.get("condition")
@@ -223,12 +271,12 @@ def verify_stream(
                     )
             case _:
                 if idx + 1 < n:
-                    succs[idx] = [idx + 1]
+                    succs[idx] = [(idx + 1, "seq")]
 
-    # Forward definite-assignment dataflow over the CFG (HB-001, HB-015).
+    # Forward definite-assignment `(def_mask, maybe_mask)` dataflow over the CFG (HB-001, HB-015).
     if n > 0:
-        in_masks: list[int | None] = [None] * n
-        in_masks[0] = param_mask
+        in_states: list[tuple[int, int] | None] = [None] * n
+        in_states[0] = (param_mask, param_mask)
         queue: deque[int] = deque([0])
         in_queue: set[int] = {0}
         visits = 0
@@ -240,50 +288,52 @@ def verify_stream(
                 return issues
             cur = queue.popleft()
             in_queue.discard(cur)
-            cur_in = in_masks[cur]
-            if cur_in is None:
+            cur_state = in_states[cur]
+            if cur_state is None:
                 continue
-            out_mask = cur_in | _instruction_bind_mask(stream.instructions[cur])
-            for nxt in succs[cur]:
-                prev = in_masks[nxt]
-                merged = out_mask if prev is None else (prev & out_mask)
+            cur_def, cur_maybe = cur_state
+            ins_cur = stream.instructions[cur]
+            out_def, out_maybe = _transfer_masks(ins_cur, cur_def, cur_maybe)
+
+            for nxt, edge_kind in succs[cur]:
+                edge_def, edge_maybe = out_def, out_maybe
+                if ins_cur.opcode == Opcode.BRANCH:
+                    cond = str(ins_cur.params.get("condition", "unconditional"))
+                    probe_reg = ins_cur.params.get("register")
+                    if isinstance(probe_reg, str) and probe_reg in _REG_BIT:
+                        pbit = _REG_BIT[probe_reg]
+                        if (cur_maybe & pbit) != 0:
+                            if edge_kind == "fallthrough" and cond in ("if_empty", "if_false"):
+                                edge_def |= pbit
+                            elif edge_kind == "taken" and cond in ("if_not_empty", "if_true"):
+                                edge_def |= pbit
+                prev = in_states[nxt]
+                if prev is None:
+                    merged = (edge_def, edge_maybe)
+                else:
+                    merged = (prev[0] & edge_def, prev[1] | edge_maybe)
                 if prev is None or merged != prev:
-                    in_masks[nxt] = merged
+                    in_states[nxt] = merged
                     if nxt not in in_queue:
                         queue.append(nxt)
                         in_queue.add(nxt)
 
         for idx, ins in enumerate(stream.instructions):
-            reach_mask = in_masks[idx]
-            if reach_mask is None:
+            read_regs, bound_err = _collect_register_reads(ins)
+            if bound_err is not None:
+                issues.append(StreamIssue("error", bound_err, idx))
                 continue
-            if ins.opcode == Opcode.RETURN:
-                raw_yield = ins.params.get("yield", ins.params.get("value"))
-                yield_items = raw_yield if isinstance(raw_yield, (list, tuple)) else [raw_yield]
-                for reg in yield_items:
-                    if (
-                        isinstance(reg, str)
-                        and is_register_ref(reg)
-                        and (reach_mask & _REG_BIT.get(reg, 0)) == 0
-                    ):
-                        issues.append(
-                            StreamIssue(
-                                "error",
-                                f"RETURN yields register '{reg}' not definitely bound on all "
-                                "reachable paths",
-                                idx,
-                            )
-                        )
+            reach_state = in_states[idx]
+            if reach_state is None:
                 continue
-            if ins.opcode not in (Opcode.BRANCH, Opcode.EXECUTE, Opcode.CALL):
-                continue
-            read_regs = _collect_register_reads(ins.params, exclude_keys=_WRITE_AND_LABEL_KEYS)
+            reach_def, _ = reach_state
             for reg in sorted(read_regs):
-                if (reach_mask & _REG_BIT.get(reg, 0)) == 0:
+                if (reach_def & _REG_BIT.get(reg, 0)) == 0:
+                    verb = "yields" if ins.opcode == Opcode.RETURN else "reads"
                     issues.append(
                         StreamIssue(
                             "error",
-                            f"{ins.opcode} reads register '{reg}' not definitely bound on all "
+                            f"{ins.opcode} {verb} register '{reg}' not definitely bound on all "
                             "reachable paths",
                             idx,
                         )

@@ -557,10 +557,15 @@ def _sandboxed_child_main(
                 raise PermissionError(f"sandbox denied network operation: {event}")
             if not allow_sub and event.split("(", 1)[0] in {
                 "subprocess.Popen",
+                "_posixsubprocess.fork_exec",
                 "os.system",
                 "os.exec",
+                "os.spawn",
                 "os.posix_spawn",
+                "os.posix_spawnp",
                 "os.fork",
+                "os.vfork",
+                "pty.fork",
             }:
                 raise PermissionError(f"sandbox denied subprocess operation: {event}")
             if not allow_fs:
@@ -590,11 +595,13 @@ def _sandboxed_child_main(
                         raise PermissionError(
                             f"sandbox denied filesystem mutation ({event}): {args}"
                         )
-                elif event == "os.rename":
+                elif event in {"os.rename", "os.symlink", "os.link"}:
                     for p in args[:2]:
                         resolved = os.path.realpath(str(p))
                         if not _within_prefix(resolved, workdir):
-                            raise PermissionError(f"sandbox denied filesystem rename: {p}")
+                            raise PermissionError(
+                                f"sandbox denied filesystem operation ({event}): {p}"
+                            )
 
         sys.addaudithook(_audit)
 

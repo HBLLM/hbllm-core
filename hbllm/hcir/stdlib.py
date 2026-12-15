@@ -109,7 +109,7 @@ class ReasoningOps:
                 ),
                 _ins(Opcode.ASSERT, 5, node_data=eval_node, bind="$r2"),
                 _ret("$r2"),
-                _ret("$r0", label="eval_done"),
+                _ret(label="eval_done"),
             ],
         )
 

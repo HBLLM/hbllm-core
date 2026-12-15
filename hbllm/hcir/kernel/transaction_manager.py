@@ -690,6 +690,34 @@ class TransactionManager:
         exec_ctx: HCIRExecutionContext | None = None
         if isinstance(context, KernelTransactionEnvelope):
             exec_ctx = context.execution_context
+            chain = context.authority_chain
+            for field_name in (
+                "requestor",
+                "tenant",
+                "executive",
+                "kernel",
+                "capability",
+                "actuator",
+            ):
+                raw_val = getattr(chain, field_name, None)
+                if not isinstance(raw_val, str) or not raw_val.strip():
+                    transaction.annotations.append(
+                        TransactionAnnotation(
+                            author="IdentityBridge",
+                            assertion=f"Authority chain field '{field_name}' must be non-empty",
+                            severity="error",
+                        )
+                    )
+                    return False
+            if not isinstance(context.capability_name, str) or not context.capability_name.strip():
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion="Envelope capability_name must be a non-empty string",
+                        severity="error",
+                    )
+                )
+                return False
             if context.branch_mode != self._workspace.branch_mode:
                 transaction.annotations.append(
                     TransactionAnnotation(
@@ -702,19 +730,50 @@ class TransactionManager:
                     )
                 )
                 return False
-            auth_tenant = context.authority_chain.tenant
+            auth_tenant = chain.tenant
             ctx_tenant = exec_ctx.tenant_scope.tenant_id
-            if ctx_tenant not in (None, "default") and auth_tenant not in (
-                None,
-                "default",
-                ctx_tenant,
-            ):
+            if (
+                ctx_tenant not in (None, "default")
+                and auth_tenant not in (None, "default", ctx_tenant)
+            ) or (auth_tenant not in (None, "default") and ctx_tenant != auth_tenant):
                 transaction.annotations.append(
                     TransactionAnnotation(
                         author="IdentityBridge",
                         assertion=(
                             f"Authority chain tenant '{auth_tenant}' mismatches "
                             f"execution context tenant '{ctx_tenant}'"
+                        ),
+                        severity="error",
+                    )
+                )
+                return False
+            if ws_tenant not in (None, "default") and auth_tenant not in (
+                None,
+                "default",
+                ws_tenant,
+            ):
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion=(
+                            f"Authority chain tenant '{auth_tenant}' mismatches "
+                            f"workspace tenant '{ws_tenant}'"
+                        ),
+                        severity="error",
+                    )
+                )
+                return False
+            if tx_tenant not in (None, "default") and auth_tenant not in (
+                None,
+                "default",
+                tx_tenant,
+            ):
+                transaction.annotations.append(
+                    TransactionAnnotation(
+                        author="IdentityBridge",
+                        assertion=(
+                            f"Authority chain tenant '{auth_tenant}' mismatches "
+                            f"transaction tenant '{tx_tenant}'"
                         ),
                         severity="error",
                     )

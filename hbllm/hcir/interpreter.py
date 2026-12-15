@@ -423,6 +423,13 @@ async def sys_rollback(
             )
         restored_hash = workspace.graph.content_hash()
         matches_snapshot = restored_hash == snapshot.content_hash
+        if not matches_snapshot:
+            mark_q = getattr(services.transaction_manager, "mark_quarantined", None)
+            if callable(mark_q):
+                mark_q(
+                    f"Rollback integrity failure at version {target_version}: "
+                    f"restored hash {restored_hash} != snapshot hash {snapshot.content_hash}"
+                )
     out = {
         "rolled_back": matches_snapshot,
         "target_version": target_version,
@@ -628,6 +635,29 @@ def _eval_branch_condition(params: Mapping[str, Any], frame: CallFrame, last_res
         "if_degree_lt": fval < threshold,
     }
     return ops.get(cond, False)
+
+
+_FAILURE_CAPABILITY_STATUSES: frozenset[str] = frozenset(
+    {"failed", "error", "unavailable", "cancelled", "rejected", "timeout", "denied", "unknown"}
+)
+
+
+def _capability_failure_reason(result: Mapping[str, Any] | None) -> str | None:
+    """Return a failure reason string if an EXECUTE result payload indicates failure."""
+    if result is None:
+        return "no capability result returned"
+    if "error" in result and result["error"] is not None:
+        return str(result["error"])
+    inner = result.get("result")
+    if isinstance(inner, Mapping):
+        if "error" in inner and inner["error"]:
+            return str(inner["error"])
+        if inner.get("ok") is False:
+            return str(inner.get("reason") or inner.get("message") or "ok=False")
+        raw_status = str(inner.get("status", "") or "").strip().lower()
+        if raw_status in _FAILURE_CAPABILITY_STATUSES:
+            return str(inner.get("reason") or f"status={raw_status}")
+    return None
 
 
 def _bind_output(frame: CallFrame, bind_spec: Any, value: Any) -> None:
@@ -1150,6 +1180,7 @@ class HCIRInterpreter:
                     frame.bindings,
                     preserve_unbound_vars=raw_ins.opcode in (Opcode.UNIFY, Opcode.CALL),
                     resolve_bound_var_dicts=raw_ins.opcode == Opcode.EXECUTE,
+                    strict_registers=True,
                 )
                 eff_ins = raw_ins.model_copy(update={"params": resolved_params})
                 if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE):
@@ -1264,11 +1295,26 @@ class HCIRInterpreter:
                     if not taken:
                         frame.pc += 1
                         result = {"branched": False, "target_label": tlabel, "target_pc": tpc}
-                    elif isinstance(tlabel, str) and tlabel in frame.label_index:
-                        frame.pc = frame.label_index[tlabel]
-                        result = {"branched": True, "target_label": tlabel, "target_pc": frame.pc}
-                    elif tpc is not None and 0 <= int(tpc) <= len(frame.stream.instructions):
-                        frame.pc = int(tpc)
+                    elif tlabel is not None:
+                        if isinstance(tlabel, str) and tlabel in frame.label_index:
+                            frame.pc = frame.label_index[tlabel]
+                            result = {
+                                "branched": True,
+                                "target_label": tlabel,
+                                "target_pc": frame.pc,
+                            }
+                        else:
+                            result = {
+                                "error": f"Invalid BRANCH target (label={tlabel!r}, pc={tpc!r})"
+                            }
+                            frame.pc += 1
+                    elif (
+                        tpc is not None
+                        and not isinstance(tpc, bool)
+                        and isinstance(tpc, int)
+                        and 0 <= tpc <= len(frame.stream.instructions)
+                    ):
+                        frame.pc = tpc
                         result = {"branched": True, "target_pc": frame.pc}
                     else:
                         result = {"error": f"Invalid BRANCH target (label={tlabel!r}, pc={tpc!r})"}
@@ -1327,31 +1373,66 @@ class HCIRInterpreter:
                         if (is_main_target or eff_ins.opcode == Opcode.MERGE)
                         else active_services
                     )
-                    if (
-                        eff_ins.opcode == Opcode.EXECUTE
-                        and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
-                    ):
-                        result = await sys_execute(
-                            eff_ins, active_ws, dispatch_services, allowlist=self._allowlist
-                        )
-                    else:
-                        result = await self._dispatcher.dispatch(
-                            eff_ins, active_ws, dispatch_services
-                        )
-                    # Record commit ownership directly from the result / commit boundary
-                    # BEFORE raising on cancellation so atomic cleanup never misses an
-                    # in-flight committed transaction.
-                    if is_main_target or eff_ins.opcode == Opcode.MERGE:
-                        res_tx_id = result.get("tx_id")
+                    exec_cap_name: str | None = (
+                        str(eff_ins.params["capability"])
+                        if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params
+                        else None
+                    )
+                    exec_result: dict[str, Any] | None = None
+                    exec_exc_err: str | None = None
+                    try:
                         if (
-                            isinstance(res_tx_id, str)
-                            and res_tx_id
-                            and result.get("committed") is True
-                            and res_tx_id not in own_committed_tx_ids
+                            eff_ins.opcode == Opcode.EXECUTE
+                            and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
                         ):
-                            own_committed_tx_ids.append(res_tx_id)
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise VMRuntimeError("VM execution fenced by cancellation token")
+                            exec_result = await sys_execute(
+                                eff_ins, active_ws, dispatch_services, allowlist=self._allowlist
+                            )
+                        else:
+                            exec_result = await self._dispatcher.dispatch(
+                                eff_ins, active_ws, dispatch_services
+                            )
+                        result = exec_result
+                        # Record commit ownership directly from the result / commit boundary
+                        # BEFORE raising on cancellation so atomic cleanup never misses an
+                        # in-flight committed transaction.
+                        if is_main_target or eff_ins.opcode == Opcode.MERGE:
+                            res_tx_id = result.get("tx_id")
+                            if (
+                                isinstance(res_tx_id, str)
+                                and res_tx_id
+                                and result.get("committed") is True
+                                and res_tx_id not in own_committed_tx_ids
+                            ):
+                                own_committed_tx_ids.append(res_tx_id)
+                        if cancel_event is not None and cancel_event.is_set():
+                            exec_exc_err = "VM execution fenced by cancellation token"
+                            raise VMRuntimeError(exec_exc_err)
+                    except BaseException as exc:
+                        if exec_exc_err is None:
+                            exec_exc_err = (
+                                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                            )
+                        raise
+                    finally:
+                        if exec_cap_name is not None:
+                            attempted_capabilities.append(exec_cap_name)
+                            fail_reason = exec_exc_err or _capability_failure_reason(exec_result)
+                            if fail_reason is not None:
+                                failed_capabilities.append(exec_cap_name)
+                                outcome_payload: Any = {"error": fail_reason}
+                            else:
+                                executed_capabilities.append(exec_cap_name)
+                                outcome_payload = copy.deepcopy(
+                                    exec_result.get("result") if exec_result is not None else None
+                                )
+                            capability_calls.append(
+                                {
+                                    "capability": exec_cap_name,
+                                    "params": copy.deepcopy(eff_ins.params.get("params") or {}),
+                                    "outcome": outcome_payload,
+                                }
+                            )
                     if eff_ins.opcode in (Opcode.MERGE, Opcode.ROLLBACK) and (
                         result.get("merged") or result.get("branch_dropped")
                     ):
@@ -1392,24 +1473,6 @@ class HCIRInterpreter:
                                 annotations,
                                 [_terminal_event("stream_aborted")],
                             )
-                    if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
-                        cap_name = str(eff_ins.params["capability"])
-                        attempted_capabilities.append(cap_name)
-                        if "error" in result:
-                            failed_capabilities.append(cap_name)
-                        else:
-                            executed_capabilities.append(cap_name)
-                        capability_calls.append(
-                            {
-                                "capability": cap_name,
-                                "params": copy.deepcopy(eff_ins.params.get("params") or {}),
-                                "outcome": (
-                                    {"error": result["error"]}
-                                    if "error" in result
-                                    else copy.deepcopy(result.get("result"))
-                                ),
-                            }
-                        )
                     if "error" not in result and "bind" in eff_ins.params:
                         bind_val = (
                             result.get("matches")

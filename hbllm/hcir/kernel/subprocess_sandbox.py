@@ -112,10 +112,24 @@ async def run_sandboxed_python(
     allow_network: bool = False,
     disable_network: bool | None = None,
     allowed_env_keys: tuple[str, ...] = ("PATH", "LANG", "LC_ALL"),
+    strict_isolation: bool = False,
 ) -> SandboxResult:
     """Execute Python code in an isolated OS subprocess with resource limits."""
     if disable_network is not None:
         allow_network = not disable_network
+    if strict_isolation and not allow_network:
+        has_net_jail = (
+            _has_unshare()
+            if sys.platform != "darwin"
+            else (shutil.which("sandbox-exec") is not None)
+        )
+        if not has_net_jail:
+            return SandboxResult(
+                success=False,
+                stdout="",
+                stderr="Strict network isolation requested but OS sandbox (unshare/sandbox-exec) is unavailable",
+                exit_code=-1,
+            )
     # Wrap code in a minimal runner that writes the final result as JSON to fd 3 or stdout sentinel
     wrapped = textwrap.dedent(f"""\
         import json as _sb_json
@@ -134,9 +148,15 @@ async def run_sandboxed_python(
                 limits.append((_sb_res.RLIMIT_AS, (mem_bytes, mem_bytes)))
             for res_type, (soft, hard) in limits:
                 try:
+                    _cur_soft, _cur_hard = _sb_res.getrlimit(res_type)
+                    if _cur_hard != _sb_res.RLIM_INFINITY and _cur_hard > 0:
+                        soft = min(soft, _cur_hard)
+                        hard = min(hard, _cur_hard)
                     _sb_res.setrlimit(res_type, (soft, hard))
-                except (ValueError, OSError):
-                    pass
+                except (ValueError, OSError) as _rerr:
+                    if {strict_isolation!r}:
+                        _sb_sys.stderr.write(f"Sandbox setrlimit failure ({{res_type}}): {{_rerr}}\\n")
+                        _sb_sys.exit(77)
 
         _apply_limits()
 
@@ -249,9 +269,15 @@ _CMD_EXEC_SHIM = textwrap.dedent("""\
         _limits.append((_sb_res.RLIMIT_AS, (_mem, _mem)))
     for _rt, (_soft, _hard) in _limits:
         try:
+            _, _cur_hard = _sb_res.getrlimit(_rt)
+            if _cur_hard != _sb_res.RLIM_INFINITY and _cur_hard > 0:
+                _soft = min(_soft, _cur_hard)
+                _hard = min(_hard, _cur_hard)
             _sb_res.setrlimit(_rt, (_soft, _hard))
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError) as _rerr:
+            if _cfg.get("strict"):
+                _sb_sys.stderr.write(f"Sandbox setrlimit failure ({_rt}): {_rerr}\\n")
+                _sb_sys.exit(77)
     _exe = _sb_sys.argv[2]
     _argv = _sb_sys.argv[3:]
     _sb_os.execv(_exe, _argv)  # nosec B606
@@ -268,10 +294,24 @@ async def run_sandboxed_command(
     max_file_bytes: int = 32 * 1024 * 1024,
     allow_network: bool = False,
     allowed_env_keys: tuple[str, ...] = ("PATH", "LANG", "LC_ALL"),
+    strict_isolation: bool = False,
 ) -> SandboxResult:
     """Execute an allowlisted OS command inside Tier-2 subprocess isolation (RLIMIT + unshare)."""
     if not argv:
         return SandboxResult(success=False, stdout="", stderr="Empty argv", exit_code=-1)
+    if strict_isolation and not allow_network:
+        has_net_jail = (
+            _has_unshare()
+            if sys.platform != "darwin"
+            else (shutil.which("sandbox-exec") is not None)
+        )
+        if not has_net_jail:
+            return SandboxResult(
+                success=False,
+                stdout="",
+                stderr="Strict network isolation requested but OS sandbox (unshare/sandbox-exec) is unavailable",
+                exit_code=-1,
+            )
 
     cwd_path = Path(cwd).resolve()
     clean_env = _clean_env(allowed_env_keys)
@@ -292,6 +332,7 @@ async def run_sandboxed_command(
             "cpu": int(max_cpu_seconds),
             "fsize": int(max_file_bytes),
             "mem": int(max_memory_mb),
+            "strict": bool(strict_isolation),
         }
     )
     cmd = [sys.executable, "-I", "-c", _CMD_EXEC_SHIM, limit_cfg, resolved_exe, *argv]

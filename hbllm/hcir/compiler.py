@@ -360,6 +360,13 @@ class HCIRCompiler:
             instructions=[
                 _ins(Opcode.UNIFY, 5, pattern={"id": target_ref}, bind="$r0"),
                 _ins(
+                    Opcode.BRANCH,
+                    0,
+                    condition="if_empty",
+                    register="$r0",
+                    target_label="call_miss",
+                ),
+                _ins(
                     Opcode.CALL,
                     15,
                     skill_id=skill_id,
@@ -367,6 +374,7 @@ class HCIRCompiler:
                     bind="$r1",
                 ),
                 _ins(Opcode.RETURN, 0, **{"yield": ["$r1"]}),
+                Instruction(opcode=Opcode.RETURN, label="call_miss", params={"yield": []}),
             ],
         )
 
@@ -424,6 +432,15 @@ class HCIRCompiler:
                         "params": {"pattern": {"id": "{target_ref}"}, "bind": "$r0"},
                     },
                     {
+                        "opcode": "BRANCH",
+                        "cost_estimate": 0,
+                        "params": {
+                            "condition": "if_empty",
+                            "register": "$r0",
+                            "target_label": "cxn_miss",
+                        },
+                    },
+                    {
                         "opcode": "CALL",
                         "cost_estimate": 15,
                         "params": {
@@ -433,6 +450,7 @@ class HCIRCompiler:
                         },
                     },
                     {"opcode": "RETURN", "params": {"yield": ["$r1"]}},
+                    {"opcode": "RETURN", "label": "cxn_miss", "params": {"yield": []}},
                 ]
                 cxn = ConstructionNode(
                     id=f"cxn_{self._language}_{verb}",

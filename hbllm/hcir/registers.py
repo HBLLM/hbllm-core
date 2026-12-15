@@ -15,6 +15,8 @@ REGISTER_NAMES: frozenset[str] = frozenset(f"$r{i}" for i in range(8))
 DEFAULT_SKIP_KEYS: frozenset[str] = frozenset(
     {"bind", "bind_var", "bind_all", "target_label", "register", "var"}
 )
+MAX_OPERAND_DEPTH: int = 64
+MAX_OPERAND_ITEMS: int = 4096
 
 
 class VMRuntimeError(RuntimeError):
@@ -149,8 +151,11 @@ def resolve_operands(
     preserve_unbound_vars: bool = False,
     skip_keys: frozenset[str] = DEFAULT_SKIP_KEYS,
     resolve_bound_var_dicts: bool = False,
+    strict_registers: bool = False,
+    max_depth: int = MAX_OPERAND_DEPTH,
+    max_items: int = MAX_OPERAND_ITEMS,
 ) -> Any:
-    """Recursively substitute `$rN` and `?var` references without mutating inputs."""
+    """Iteratively substitute `$rN` and `?var` references without mutating inputs."""
 
     def _lookup_binding(var_ref: Any) -> tuple[bool, Any]:
         if bindings is None:
@@ -163,31 +168,94 @@ def resolve_operands(
             return True, bindings[bare]
         return False, None
 
-    def _rec(item: Any) -> Any:
-        if isinstance(item, RegisterRef):
-            return registers.get(item.slot)
-        if isinstance(item, str) and item in REGISTER_NAMES:
-            return registers.get(item)
-        if is_symbolic_var(item):
-            found, bound_val = _lookup_binding(item)
-            if found:
-                return bound_val
-            return item if preserve_unbound_vars else None
-        if isinstance(item, dict):
-            if resolve_bound_var_dicts and len(item) == 1 and "var" in item:
-                var_ref = item["var"]
-                if is_symbolic_var(var_ref):
-                    found, bound_val = _lookup_binding(var_ref)
-                    if found:
-                        return bound_val
-            return {k: (v if k in skip_keys else _rec(v)) for k, v in item.items()}
-        if isinstance(item, list):
-            return [_rec(x) for x in item]
-        if isinstance(item, tuple):
-            return tuple(_rec(x) for x in item)
-        return item
+    stack: list[tuple[str, Any]] = [("eval", (value, 0))]
+    results: list[Any] = []
+    items_seen = 0
 
-    return _rec(value)
+    while stack:
+        op, payload = stack.pop()
+        if op == "eval":
+            item, depth = payload
+            items_seen += 1
+            if items_seen > max_items:
+                raise VMRuntimeError(f"Operand resolution exceeded max_items={max_items}")
+            if depth > max_depth:
+                raise VMRuntimeError(f"Operand nesting depth exceeded max_depth={max_depth}")
+            if isinstance(item, RegisterRef):
+                if strict_registers and not registers.is_bound(item.slot):
+                    raise VMRuntimeError(f"Read of unbound register reference: {item.slot}")
+                results.append(registers.get(item.slot))
+            elif isinstance(item, str) and item in REGISTER_NAMES:
+                if strict_registers and not registers.is_bound(item):
+                    raise VMRuntimeError(f"Read of unbound register reference: {item}")
+                results.append(registers.get(item))
+            elif is_symbolic_var(item):
+                found, bound_val = _lookup_binding(item)
+                if found:
+                    results.append(bound_val)
+                else:
+                    results.append(item if preserve_unbound_vars else None)
+            elif isinstance(item, dict):
+                if resolve_bound_var_dicts and len(item) == 1 and "var" in item:
+                    var_ref = item["var"]
+                    if is_symbolic_var(var_ref):
+                        found, bound_val = _lookup_binding(var_ref)
+                        results.append(bound_val if found else {"var": var_ref})
+                        continue
+                keys_meta: list[tuple[Any, bool, Any]] = []
+                eval_children: list[Any] = []
+                for k, v in item.items():
+                    if depth == 0 and isinstance(k, str) and k in skip_keys:
+                        keys_meta.append((k, True, v))
+                    else:
+                        keys_meta.append((k, False, None))
+                        eval_children.append(v)
+                stack.append(("build_dict", keys_meta))
+                for child in reversed(eval_children):
+                    stack.append(("eval", (child, depth + 1)))
+            elif isinstance(item, list):
+                n_children = len(item)
+                stack.append(("build_list", n_children))
+                for child in reversed(item):
+                    stack.append(("eval", (child, depth + 1)))
+            elif isinstance(item, tuple):
+                n_children = len(item)
+                stack.append(("build_tuple", n_children))
+                for child in reversed(item):
+                    stack.append(("eval", (child, depth + 1)))
+            else:
+                results.append(item)
+        elif op == "build_list":
+            n_children = payload
+            if n_children == 0:
+                results.append([])
+            else:
+                vals = results[-n_children:]
+                del results[-n_children:]
+                results.append(vals)
+        elif op == "build_tuple":
+            n_children = payload
+            if n_children == 0:
+                results.append(())
+            else:
+                vals = results[-n_children:]
+                del results[-n_children:]
+                results.append(tuple(vals))
+        elif op == "build_dict":
+            keys_meta = payload
+            n_eval = sum(1 for _, is_skip, _ in keys_meta if not is_skip)
+            if n_eval == 0:
+                eval_vals: list[Any] = []
+            else:
+                eval_vals = results[-n_eval:]
+                del results[-n_eval:]
+            ev_iter = iter(eval_vals)
+            out_dict: dict[Any, Any] = {}
+            for k, is_skip, raw_v in keys_meta:
+                out_dict[k] = raw_v if is_skip else next(ev_iter)
+            results.append(out_dict)
+
+    return results[0]
 
 
 @dataclass

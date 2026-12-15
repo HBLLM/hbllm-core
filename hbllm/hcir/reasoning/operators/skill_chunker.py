@@ -235,14 +235,29 @@ class SkillMacroChunker:
             {"name": f"target_{i}", "required": False, "default": None}
             for i in range(len(arg_order))
         ]
-        instructions: list[Instruction] = [
-            Instruction(
-                opcode=Opcode.UNIFY,
-                params={"pattern": {"id": f"?target_{i}"}, "bind": f"$r{i}"},
-                cost_estimate=5,
+        instructions: list[Instruction] = []
+        used_chunk_guard = False
+        for i in range(len(arg_order)):
+            reg_i = f"$r{i}"
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.UNIFY,
+                    params={"pattern": {"id": f"?target_{i}"}, "bind": reg_i},
+                    cost_estimate=5,
+                )
             )
-            for i in range(len(arg_order))
-        ]
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.BRANCH,
+                    params={
+                        "condition": "if_empty",
+                        "register": reg_i,
+                        "target_label": "chunk_miss",
+                    },
+                    cost_estimate=0,
+                )
+            )
+            used_chunk_guard = True
         for act in macro.sub_actions:
             verb, raw_arg = _parse_intent(act.intent)
             reg = f"$r{arg_order.index(raw_arg)}" if raw_arg else "$r0"
@@ -260,6 +275,15 @@ class SkillMacroChunker:
         if not arg_order and instructions:
             instructions[-1].params["bind"] = yield_reg
         instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": [yield_reg]}))
+        if used_chunk_guard:
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.RETURN,
+                    params={"yield": []},
+                    label="chunk_miss",
+                    cost_estimate=0,
+                )
+            )
         stream = InstructionStream(
             author="skill_chunker", description=macro.intent, instructions=instructions
         )

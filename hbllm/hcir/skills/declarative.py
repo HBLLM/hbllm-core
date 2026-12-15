@@ -804,20 +804,46 @@ class DeclarativeNeuroSymbolicSkill(BaseHierarchicalSkill):
                         "default": dict(sg.target_query),
                     }
                 )
-            instructions.extend(
-                _subgoal_instructions(
-                    sg, self.skill_name, include_assert=False, fallback_target=f"?{pname}"
-                )
+            sg_ins = _subgoal_instructions(
+                sg, self.skill_name, include_assert=False, fallback_target=f"?{pname}"
             )
+            for item in sg_ins:
+                instructions.append(item)
+                if item.opcode == Opcode.UNIFY and isinstance(item.params.get("bind"), str):
+                    instructions.append(
+                        Instruction(
+                            opcode=Opcode.BRANCH,
+                            params={
+                                "condition": "if_empty",
+                                "register": item.params["bind"],
+                                "target_label": "decl_miss",
+                            },
+                            cost_estimate=0,
+                        )
+                    )
+            if not sg.target_query and instructions and instructions[-1].opcode == Opcode.EXECUTE:
+                instructions[-1].params = {**instructions[-1].params, "bind": "$r0"}
         if not instructions:
             instructions.append(
                 Instruction(
                     opcode=Opcode.UNIFY,
-                    params={"pattern": {"role": "?target"}, "bind": "$r0"},
+                    params={"pattern": {"role": "?target"}, "bind_all": "$r0"},
                     cost_estimate=5,
                 )
             )
         instructions.append(Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}))
+        if any(
+            ins.opcode == Opcode.BRANCH and ins.params.get("target_label") == "decl_miss"
+            for ins in instructions
+        ):
+            instructions.append(
+                Instruction(
+                    opcode=Opcode.RETURN,
+                    label="decl_miss",
+                    params={"yield": []},
+                    cost_estimate=0,
+                )
+            )
         stream = InstructionStream(
             author=self.skill_name,
             description=self.description or self.skill_name,
