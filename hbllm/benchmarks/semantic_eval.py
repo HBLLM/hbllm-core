@@ -11,11 +11,14 @@ Supplements substring checks with:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.hcir.nodes import BeliefNode, EpisodeNode, EvidenceNode, HCIRNodeType, NodeLifecycle
+
+logger = logging.getLogger(__name__)
 
 _SCRIPT_RANGES: dict[str, tuple[str, str]] = {
     "si": ("\u0d80", "\u0dff"),
@@ -101,8 +104,8 @@ class SemanticRubricEvaluator:
             try:
                 for hyp in ontology_store.get_hypernyms(clean):
                     tokens.add(str(hyp).strip().lower())
-            except Exception:
-                pass
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Ontology get_hypernyms skipped for %r: %s", clean, exc)
         return {t for t in tokens if t}
 
     def _tokens_entail(
@@ -121,8 +124,8 @@ class SemanticRubricEvaluator:
                 try:
                     if ontology_store.is_a(tok, target_clean):
                         return True
-                except Exception:
-                    pass
+                except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug("Ontology is_a skipped for %r: %s", tok, exc)
         return False
 
     def verify_claims(

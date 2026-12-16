@@ -521,6 +521,7 @@ class DialogueService:
 
         resolver = lang_rt._ref_resolver
         snap = resolver.snapshot_scope(turn_context=turn_ctx)
+        staged_concepts: set[str] = set()
         try:
             resolver.next_turn(turn_context=turn_ctx)
             for seg in segments:
@@ -549,11 +550,33 @@ class DialogueService:
                         and not denied.is_success
                         and frame.frame_type in (_FT.COMMAND, _FT.QUERY)
                     ):
-                        failure = denied
+                        # If a prior ASSERTION in the same turn staged the queried entity,
+                        # Phase 2 will materialize it before this QUERY executes.
+                        needed_targets = [
+                            ref.concept_name.strip().lower()
+                            for ref in frame.arguments.values()
+                            if ref is not None and ref.concept_name
+                        ]
+                        staged_hit = (
+                            frame.frame_type == _FT.QUERY
+                            and denied.error_type == LanguageErrorType.GROUNDING_FAILED
+                            and not lang_rt._has_anaphoric_argument(frame)
+                            and bool(needed_targets)
+                            and all(t in staged_concepts for t in needed_targets)
+                        )
+                        if not staged_hit:
+                            failure = denied
                     elif denied is None:
                         lang_rt._commit_pending_mentions(grounded, turn_ctx)
                         if frame.frame_type != _FT.COMMAND:
                             lang_rt._register_frame_topics(frame, grounded, turn_context=turn_ctx)
+                        if frame.frame_type == _FT.ASSERTION:
+                            for _, c_name, _ in grounded.pending_mentions:
+                                if c_name and str(c_name).strip():
+                                    staged_concepts.add(str(c_name).strip().lower())
+                            for ref in frame.arguments.values():
+                                if ref is not None and ref.concept_name:
+                                    staged_concepts.add(str(ref.concept_name).strip().lower())
                 if failure is not None:
                     return _LTR(
                         raw_input=raw_text,
