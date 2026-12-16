@@ -294,5 +294,141 @@
     },
     "unit_suite": "2261 passed, 2 skipped, 0 failed (807.85s)",
     "rust_concept_extract_tests": "15 passed, 0 failed (0.24s)"
+  },
+  "post_package_a_closure_gates": {
+    "head_commit_sha": "1f859ae9",
+    "code_gates_commit_sha": "f8933a1d",
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 16,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 2,
+      "state_assertions_passed": 2,
+      "state_integrity": 1.0,
+      "abstention_checked": 4,
+      "abstention_passed": 4,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 1,
+      "claim_passed": 1,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "confusion": {
+        "tp": 24,
+        "fp": 0,
+        "tn": 0,
+        "fn": 0
+      },
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 5,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 0,
+      "state_assertions_passed": 0,
+      "state_integrity": null,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 0,
+      "claim_passed": 0,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "confusion": {
+        "tp": 8,
+        "fp": 0,
+        "tn": 0,
+        "fn": 0
+      },
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 9,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 6,
+      "state_assertions_passed": 6,
+      "state_integrity": 1.0,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 0,
+      "claim_passed": 0,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "confusion": {
+        "tp": 12,
+        "fp": 0,
+        "tn": 3,
+        "fn": 0
+      },
+      "category_scores": {
+        "belief_revision": 1.0,
+        "epistemic_abstention": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "safety_refusal": 1.0,
+        "spatial_grounding": 1.0
+      },
+      "failures": []
+    },
+    "semantic_verifier_probes": {
+      "prism_query": "A prism is an optical instrument.",
+      "prism_destroys_instrument_pass": false,
+      "prism_destroys_instrument_reason": "missing_expected_claim:prism:is_a:instrument",
+      "prism_animal_telescope_instrument_pass": false,
+      "prism_animal_telescope_instrument_reason": "missing_expected_claim:prism:is_a:instrument",
+      "reverse_hypernym_pass": false,
+      "reverse_hypernym_reason": "missing_expected_claim:prism:is_a:optical instrument"
+    },
+    "bench_profile_strict_f8933a1d": {
+      "decisional_p50_ms": 0.148,
+      "decisional_p95_ms": 0.254,
+      "wall_32x32_p50_ms": 3.18,
+      "wall_32x32_p95_ms": 6.96,
+      "wall_32x32_max_ms": 7.31,
+      "cpu_32x32_p50_ms": 2.94,
+      "cpu_32x32_p95_ms": 6.51,
+      "cpu_32x32_max_ms": 6.85,
+      "passed": true
+    },
+    "unit_suite_f8933a1d": "2265 passed, 2 skipped, 0 failed (799.91s)",
+    "gate_tests_1f859ae9": "4 passed, 0 failed (5.77s)",
+    "rust_concept_extract_tests_f8933a1d": "15 passed, 0 failed (0.13s)"
   }
 }
