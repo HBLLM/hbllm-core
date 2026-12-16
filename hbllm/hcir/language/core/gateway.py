@@ -162,13 +162,18 @@ class HCIRGateway:
         grounded: GroundedSemanticFrame,
         speaker: str = "human",
     ) -> EvidenceNode:
-        """Ingest a linguistic assertion as an EvidenceNode in HCIR.
+        """Ingest a linguistic assertion atomically into HCIR working and conceptual state.
 
         Language does NOT directly mutate truth; it is treated as a perception
-        modality with explicit linguistic provenance.
+        modality with explicit linguistic provenance and atomic transactions.
         """
+        from hbllm.hcir.graph import HCIREdge
+        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+        from hbllm.hcir.types import Scope
+
         frame = grounded.frame
         subject_ref = frame.get_role(ThematicRole.THEME) or frame.get_role(ThematicRole.AGENT)
+        is_negated = not getattr(frame.metadata, "polarity", True)
         is_spatial_pred = (frame.predicate or "").startswith("located_") or frame.predicate in (
             "below",
             "above",
@@ -187,6 +192,11 @@ class HCIRGateway:
         target_entity_id = grounded.grounded_entities.get(
             ThematicRole.THEME
         ) or grounded.grounded_entities.get(ThematicRole.AGENT)
+        location_entity_id = grounded.grounded_entities.get(
+            ThematicRole.LOCATION
+        ) or grounded.grounded_entities.get(ThematicRole.PATIENT)
+        if location_entity_id == target_entity_id:
+            location_entity_id = None
 
         obj_desc = ""
         if object_ref:
@@ -195,100 +205,208 @@ class HCIRGateway:
             elif object_ref.properties:
                 obj_desc = "_".join(f"{k}_{v}" for k, v in sorted(object_ref.properties.items()))
 
+        tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
         claim_str = f"{subject_name} {frame.predicate} {obj_desc}".strip()
+        tags = [
+            "language_evidence",
+            frame.metadata.language,
+            speaker,
+            frame.predicate,
+            subject_name,
+        ]
+        if is_negated:
+            tags.append("negated")
         evidence = EvidenceNode(
             claim_id=claim_str,
             methodology=f"language_assertion:{frame.metadata.language}:{claim_str}",
             confidence=0.85,
             source_uri=f"language://{frame.metadata.language}/{speaker}/{frame.metadata.utterance_id}",
-            tags=[
-                "language_evidence",
-                frame.metadata.language,
-                speaker,
-                frame.predicate,
-                subject_name,
-            ],
+            tags=tags,
+            scope=Scope(tenant_id=tenant_id),
         )
-        self._commit_node(evidence)
 
-        # If entity exists, update observed property / spatial relation via transactional copy
-        if target_entity_id:
-            ent = self._graph.get_node(target_entity_id)
-            if isinstance(ent, PhysicalEntityNode):
-                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+        working_ops: list[TransactionOperation] = [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id=evidence.id,
+                node_data=evidence.model_dump(),
+            )
+        ]
 
-                ent_copy = ent.model_copy(deep=True)
-                target_dict = (
-                    ent_copy.properties
-                    if hasattr(ent_copy, "properties") and isinstance(ent_copy.properties, dict)
-                    else ent_copy.observed_properties
-                )
+        # Collect staged entities (from pure grounding) + isolate subject vs object properties
+        staged_by_id: dict[str, PhysicalEntityNode] = {
+            ent.id: ent.model_copy(deep=True)
+            for ent in (grounded.staged_entity_nodes or {}).values()
+            if isinstance(ent, PhysicalEntityNode)
+        }
+        updated_entities: dict[str, PhysicalEntityNode] = dict(staged_by_id)
+
+        def _get_mutable_entity(eid: str | None) -> PhysicalEntityNode | None:
+            if not eid:
+                return None
+            if eid in updated_entities:
+                return updated_entities[eid]
+            existing = self._graph.get_node(eid)
+            if isinstance(existing, PhysicalEntityNode):
+                copy = existing.model_copy(deep=True)
+                updated_entities[eid] = copy
+                return copy
+            return None
+
+        target_ent = _get_mutable_entity(target_entity_id)
+        if target_ent is not None:
+            t_dict = (
+                target_ent.properties
+                if hasattr(target_ent, "properties") and isinstance(target_ent.properties, dict)
+                else target_ent.observed_properties
+            )
+            # Clear positive properties copied prematurely onto staged entity when negated
+            if (
+                is_negated
+                and frame.predicate == "is_property"
+                and object_ref
+                and object_ref.properties
+            ):
+                neg_map = t_dict.get("negated_properties")
+                if not isinstance(neg_map, dict):
+                    neg_map = {}
+                for pk, pv in object_ref.properties.items():
+                    pv_low = str(pv).lower()
+                    if str(t_dict.get(pk, "")).lower() == pv_low:
+                        t_dict.pop(pk, None)
+                    existing_neg = list(neg_map.get(pk, []))
+                    if pv_low not in [str(x).lower() for x in existing_neg]:
+                        existing_neg.append(str(pv))
+                    neg_map[pk] = existing_neg
+                t_dict["negated_properties"] = neg_map
+            else:
                 if subject_ref and subject_ref.properties:
-                    target_dict.update(subject_ref.properties)
-                if object_ref and object_ref.properties:
-                    target_dict.update(object_ref.properties)
-                try:
-                    tx = self._workspace.commit_operations(
-                        [
-                            TransactionOperation(
-                                op=TransactionOp.UPSERT_NODE,
-                                node_id=ent_copy.id,
-                                node_data=ent_copy.model_dump(),
-                            )
-                        ],
-                        author="hcir_language_gateway",
-                        tenant_id=self._workspace.tenant_id,
-                    )
-                except Exception as exc:
-                    raise HCIRPersistenceError("", f"entity update commit raised: {exc}") from exc
-                self._check_commit(tx, persistent=False)
+                    t_dict.update(subject_ref.properties)
+                # Apply object_ref.properties to subject ONLY when the assertion is a subject property predication
+                if (
+                    frame.predicate == "is_property"
+                    and location_entity_id is None
+                    and object_ref
+                    and object_ref.properties
+                ):
+                    t_dict.update(object_ref.properties)
 
-        # Create spatial edge if both subject and object are grounded entities
-        location_entity_id = grounded.grounded_entities.get(
-            ThematicRole.LOCATION
-        ) or grounded.grounded_entities.get(ThematicRole.PATIENT)
+        loc_ent = _get_mutable_entity(location_entity_id)
+        if loc_ent is not None and object_ref and object_ref.properties and not is_negated:
+            l_dict = (
+                loc_ent.properties
+                if hasattr(loc_ent, "properties") and isinstance(loc_ent.properties, dict)
+                else loc_ent.observed_properties
+            )
+            l_dict.update(object_ref.properties)
+
+        for ent_id, ent_node in updated_entities.items():
+            if getattr(getattr(ent_node, "scope", None), "tenant_id", "default") != tenant_id:
+                ent_node = ent_node.model_copy(update={"scope": Scope(tenant_id=tenant_id)})
+            working_ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=ent_id,
+                    node_data=ent_node.model_dump(),
+                )
+            )
+
+        # Stage spatial edge creation / retraction with explicit polarity handling
         if target_entity_id and location_entity_id and target_entity_id != location_entity_id:
             predicate = frame.predicate or "located_on"
             edge_type = self._predicate_to_edge_type(predicate)
             if edge_type is not None:
-                from hbllm.hcir.graph import HCIREdge
-                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-
-                edge = HCIREdge(
-                    edge_type=edge_type,
-                    sources=[target_entity_id],
-                    targets=[location_entity_id],
-                    properties={"predicate": predicate, "speaker": speaker},
-                )
-                # Check for duplicate edges
-                existing_edges = {e.id for e in self._graph.edges_from(target_entity_id)}
-                if edge.id not in existing_edges:
-                    try:
-                        tx = self._workspace.commit_operations(
-                            [
+                pred_family = _SPATIAL_FAMILY_MAP.get(predicate.lower(), predicate.lower())
+                if is_negated:
+                    for existing_e in list(self._graph.edges_from(target_entity_id)):
+                        if location_entity_id not in existing_e.targets:
+                            continue
+                        ex_type = getattr(
+                            existing_e.edge_type, "value", str(existing_e.edge_type)
+                        ).lower()
+                        ex_rel = str(
+                            existing_e.properties.get("predicate")
+                            or existing_e.properties.get("relation")
+                            or ex_type
+                        ).lower()
+                        if (
+                            _SPATIAL_FAMILY_MAP.get(ex_rel, ex_rel) == pred_family
+                            or existing_e.edge_type == edge_type
+                        ):
+                            working_ops.append(
                                 TransactionOperation(
-                                    op=TransactionOp.UPSERT_EDGE,
-                                    edge_id=edge.id,
-                                    edge_data=edge.model_dump(),
+                                    op=TransactionOp.REMOVE_EDGE,
+                                    edge_id=existing_e.id,
                                 )
-                            ],
-                            author="hcir_language_gateway",
-                            tenant_id=self._workspace.tenant_id,
-                        )
-                    except Exception as exc:
-                        raise HCIRPersistenceError(
-                            "", f"spatial edge commit raised: {exc}"
-                        ) from exc
-                    self._check_commit(tx, persistent=False)
-                    logger.debug(
-                        "HCIRGateway: Created %s edge %s → %s",
-                        edge_type.value,
-                        target_entity_id,
-                        location_entity_id,
+                            )
+                    contra_edge = HCIREdge(
+                        edge_type=HCIREdgeType.CONTRADICTS,
+                        sources=[target_entity_id],
+                        targets=[location_entity_id],
+                        properties={
+                            "predicate": f"not_{predicate}",
+                            "relation": f"not_{predicate}",
+                            "polarity": False,
+                            "speaker": speaker,
+                        },
                     )
+                    working_ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_EDGE,
+                            edge_id=contra_edge.id,
+                            edge_data=contra_edge.model_dump(),
+                        )
+                    )
+                else:
+                    for existing_e in list(self._graph.edges_from(target_entity_id)):
+                        if location_entity_id not in existing_e.targets:
+                            continue
+                        if getattr(existing_e, "edge_type", None) == HCIREdgeType.CONTRADICTS:
+                            ex_rel = str(
+                                existing_e.properties.get("predicate")
+                                or existing_e.properties.get("relation")
+                                or ""
+                            ).lower()
+                            if not ex_rel or ex_rel in (f"not_{predicate}", predicate):
+                                working_ops.append(
+                                    TransactionOperation(
+                                        op=TransactionOp.REMOVE_EDGE,
+                                        edge_id=existing_e.id,
+                                    )
+                                )
+                    edge = HCIREdge(
+                        edge_type=edge_type,
+                        sources=[target_entity_id],
+                        targets=[location_entity_id],
+                        properties={
+                            "predicate": predicate,
+                            "relation": predicate,
+                            "polarity": True,
+                            "speaker": speaker,
+                        },
+                    )
+                    existing_edges = {e.id for e in self._graph.edges_from(target_entity_id)}
+                    if edge.id not in existing_edges:
+                        working_ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.UPSERT_EDGE,
+                                edge_id=edge.id,
+                                edge_data=edge.model_dump(),
+                            )
+                        )
+
+        try:
+            tx = self._workspace.commit_operations(
+                working_ops,
+                author="hcir_language_gateway",
+                tenant_id=tenant_id,
+            )
+        except Exception as exc:
+            raise HCIRPersistenceError("", f"assertion atomic commit raised: {exc}") from exc
+        self._check_commit(tx, persistent=False)
 
         logger.debug(
-            "HCIRGateway: Ingested language assertion as EvidenceNode %s (%s)",
+            "HCIRGateway: Atomically ingested language assertion as EvidenceNode %s (%s)",
             evidence.id,
             evidence.methodology,
         )
@@ -491,8 +609,7 @@ class HCIRGateway:
                                 "", f"proposition commit failed: {exc}"
                             ) from exc
                     else:
-                        from hbllm.hcir.graph import BeliefNode, ConceptNode, HCIREdge
-                        from hbllm.hcir.nodes import HCIREdgeType
+                        from hbllm.hcir.graph import BeliefNode, ConceptNode
 
                         src_id = f"t4_concept_{s_clean}"
                         dst_id = f"t4_concept_{o_clean}"
@@ -690,7 +807,7 @@ class HCIRGateway:
                 if eprops.get("polarity") is False:
                     continue
                 etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
-                rel = str(eprops.get("relation", "")).lower()
+                rel = str(eprops.get("predicate") or eprops.get("relation") or "").lower()
                 if etype not in _SPATIAL_PREDICATES and rel not in _SPATIAL_PREDICATES:
                     continue
                 has_deg = isinstance(eprops.get("semantic_degree"), (int, float))
@@ -1084,7 +1201,9 @@ class HCIRGateway:
 
             for edge in self._graph.edges_from(entity_id):
                 etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
-                rel = str(edge.properties.get("relation", "")).lower()
+                rel = str(
+                    edge.properties.get("predicate") or edge.properties.get("relation") or ""
+                ).lower()
                 target_matches = bool(object_id and object_id in edge.targets) or any(
                     isinstance(self._graph.get_node(tid), PhysicalEntityNode)
                     and getattr(self._graph.get_node(tid), "entity_type", "")
@@ -1100,7 +1219,9 @@ class HCIRGateway:
                 edge_rel = rel if rel in _SPATIAL_PREDICATES else etype
                 edge_family = _SPATIAL_FAMILY_MAP.get(edge_rel, edge_rel)
                 if target_matches:
-                    if edge_family == query_family:
+                    if edge_family == query_family or (
+                        not rel and etype == "located_in" and query_family in ("on", "in")
+                    ):
                         pos_count += 1
                     else:
                         neg_count += 1

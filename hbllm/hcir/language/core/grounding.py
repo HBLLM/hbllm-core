@@ -105,8 +105,20 @@ class GroundingResolver:
         self._ambiguity_tie_margin = float(ambiguity_tie_margin)
         self._min_referent_degree = float(min_referent_degree)
 
-    def ground_frame(self, frame: SemanticFrame) -> GroundedSemanticFrame:
-        """Ground all entity references within a SemanticFrame against HCIR state."""
+    def ground_frame(
+        self,
+        frame: SemanticFrame,
+        *,
+        turn_context: Any | None = None,
+        commit_staged: bool = False,
+    ) -> GroundedSemanticFrame:
+        """Ground all entity references within a SemanticFrame against HCIR state.
+
+        By default (``commit_staged=False``) this analysis pass is pure and
+        stages newly introduced assertion entities on ``grounded.staged_entity_nodes``
+        and ``grounded.pending_mentions`` so no partial graph or discourse
+        mutations occur if a later role fails grounding.
+        """
         grounded = GroundedSemanticFrame(frame=frame)
 
         # Discourse priority: locations/obliques resolved first, primary theme/agent resolved last
@@ -137,7 +149,9 @@ class GroundingResolver:
                 ref.concept_name
                 and ref.concept_name.lower() in {"it", "this", "that", "they", "them"}
             ):
-                resolved_mention = self._ref_resolver.resolve_anaphor(ref)
+                resolved_mention = self._ref_resolver.resolve_anaphor(
+                    ref, turn_context=turn_context
+                )
                 if resolved_mention and self._graph.get_node(resolved_mention.entity_id):
                     grounded.grounded_entities[role] = resolved_mention.entity_id
                     continue
@@ -273,9 +287,10 @@ class GroundingResolver:
                         and ref.concept_name
                         and not is_conceptual_pred
                     ):
-                        new_entity = self._auto_create_entity(ref)
+                        new_entity = self._build_entity_node(ref)
                         grounded.grounded_entities[role] = new_entity.id
-                        new_mentions.append((new_entity.id, ref.concept_name, ref.properties))
+                        grounded.staged_entity_nodes[role] = new_entity
+                        new_mentions.append((new_entity.id, ref.concept_name, dict(ref.properties)))
                     # COMMAND: Relaxed grounding — pass raw concept through
                     elif frame.frame_type == FrameType.COMMAND:
                         pass
@@ -344,17 +359,43 @@ class GroundingResolver:
                 elif (
                     frame.frame_type == FrameType.ASSERTION and is_spatial_pred and ref.concept_name
                 ):
-                    new_entity = self._auto_create_entity(ref)
+                    new_entity = self._build_entity_node(ref)
                     grounded.grounded_entities[role] = new_entity.id
-                    new_mentions.append((new_entity.id, ref.concept_name, ref.properties))
+                    grounded.staged_entity_nodes[role] = new_entity
+                    new_mentions.append((new_entity.id, ref.concept_name, dict(ref.properties)))
 
-        # Register mentions in discourse only after all references in frame are resolved
-        for ent_id, c_name, props in new_mentions:
-            self._ref_resolver.register_mention(
-                entity_id=ent_id,
-                concept_name=c_name,
-                properties=props,
-            )
+        # Record mentions after all roles resolve; commit only when explicitly requested
+        grounded.pending_mentions = new_mentions
+        if commit_staged:
+            if grounded.staged_entity_nodes:
+                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+                tenant_id = (
+                    getattr(turn_context, "tenant_id", None)
+                    or getattr(self._workspace, "tenant_id", None)
+                    or "default"
+                )
+                ops = [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=ent.id,
+                        node_data=ent.model_dump(),
+                    )
+                    for ent in grounded.staged_entity_nodes.values()
+                ]
+                self._workspace.commit_operations(
+                    ops,
+                    author="grounding_resolver",
+                    tenant_id=tenant_id,
+                )
+                grounded.staged_entity_nodes.clear()
+            for ent_id, c_name, props in new_mentions:
+                self._ref_resolver.register_mention(
+                    entity_id=ent_id,
+                    concept_name=c_name,
+                    properties=props,
+                    turn_context=turn_context,
+                )
 
         return grounded
 
@@ -564,19 +605,13 @@ class GroundingResolver:
 
     # ── Open-World Entity Auto-Creation ───────────────────────────────
 
-    def _auto_create_entity(self, ref: EntityReference) -> PhysicalEntityNode:
-        """Create a new PhysicalEntityNode from a linguistic reference.
-
-        Called when an ASSERTION references a definite entity that doesn't exist
-        in the graph. Language is treated as a perception modality that can
-        introduce new entity hypotheses into the world model.
-        """
-        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    def _build_entity_node(self, ref: EntityReference) -> PhysicalEntityNode:
+        """Construct a PhysicalEntityNode purely without mutating the graph."""
         from hbllm.hcir.types import Scope
 
         tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
         concept_name = ref.concept_name or "entity"
-        entity = PhysicalEntityNode(
+        return PhysicalEntityNode(
             entity_type=concept_name,
             entity_name=concept_name,
             name=concept_name,
@@ -584,6 +619,13 @@ class GroundingResolver:
             scope=Scope(tenant_id=tenant_id),
             tags=["language_introduced", concept_name],
         )
+
+    def _auto_create_entity(self, ref: EntityReference) -> PhysicalEntityNode:
+        """Create and commit a single PhysicalEntityNode from a linguistic reference."""
+        from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+        tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
+        entity = self._build_entity_node(ref)
 
         # Commit atomically through workspace TransactionManager
         self._workspace.commit_operations(
@@ -600,7 +642,7 @@ class GroundingResolver:
 
         logger.info(
             "GroundingResolver: auto-created PhysicalEntityNode '%s' (id=%s) from assertion",
-            concept_name,
+            entity.entity_type,
             entity.id,
         )
         return entity

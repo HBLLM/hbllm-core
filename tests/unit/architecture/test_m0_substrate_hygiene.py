@@ -158,11 +158,12 @@ def test_standalone_gateway_grounding_and_concept_registry_use_verified_transact
         frame=frame,
         grounded_entities={ThematicRole.THEME: "ent_box"},
     )
-    gateway.process_assertion(grounded)
+    evidence = gateway.process_assertion(grounded)
+    assert graph.get_node(evidence.id) is not None
     assert ent.properties.get("mass") is None  # original instance not mutated in-place
     updated_ent = graph.get_node("ent_box")
     assert updated_ent is not None and updated_ent.properties.get("mass") == 5
-    assert len(gateway._workspace.transaction_manager.committed_log) >= 2
+    assert len(gateway._workspace.transaction_manager.committed_log) >= 1
 
     # Exercise GroundedConceptRegistry.register & record_prediction
     cid = registry.register(

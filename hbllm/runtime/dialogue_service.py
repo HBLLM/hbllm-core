@@ -455,13 +455,29 @@ class DialogueService:
                     turn.epistemic_state = CognitiveEpistemicState(
                         target_predicate="span_retrieval",
                         target_subject=turn.raw_input.strip(),
+                        is_known=True,
+                        confidence=0.80,
+                        uncertainty=0.20,
+                        support_count=max(1, hit_count),
+                        raw_belief_value=grounded_text,
+                        provenance="out_of_core_span_store",
                     )
-                turn.epistemic_state.is_known = True
-                turn.epistemic_state.confidence = 0.80
-                turn.epistemic_state.uncertainty = 0.20
-                turn.epistemic_state.support_count = max(1, hit_count)
-                turn.epistemic_state.raw_belief_value = grounded_text
-                turn.epistemic_state.provenance = "out_of_core_span_store"
+                else:
+                    turn.epistemic_state = CognitiveEpistemicState(
+                        target_predicate=turn.epistemic_state.target_predicate,
+                        target_subject=turn.epistemic_state.target_subject,
+                        target_object=turn.epistemic_state.target_object,
+                        is_known=True,
+                        confidence=0.80,
+                        uncertainty=0.20,
+                        support_count=max(1, hit_count),
+                        freshness=turn.epistemic_state.freshness,
+                        source_quality=turn.epistemic_state.source_quality,
+                        raw_belief_value=grounded_text,
+                        provenance="out_of_core_span_store",
+                        semantic_degree=turn.epistemic_state.semantic_degree,
+                        degree_hedge=turn.epistemic_state.degree_hedge,
+                    )
 
         pers_svc = getattr(self.services, "personalization_service", None)
         if (
@@ -483,6 +499,7 @@ class DialogueService:
         speaker_id: str = "user",
         language: str | None = None,
         *,
+        session_id: str = "default",
         principal: Any | None = None,
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
@@ -549,8 +566,21 @@ class DialogueService:
         segments = DiscourseSegmenter.segment(text)
         prose_proc = ExpositoryProseProcessor()
 
+        eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+        from hbllm.hcir.language.core.turn_context import TurnContext
+
+        turn_ctx = TurnContext(
+            tenant_id=eff_tenant,
+            speaker_id=speaker,
+            session_id=session_id,
+            language=language,
+            principal=principal,
+        )
+
         if len(segments) <= 1:
-            turn = lang_rt.process_utterance(text, language=language, speaker=speaker)
+            turn = lang_rt.process_utterance(
+                text, language=language, speaker=speaker, session_id=session_id
+            )
             if not turn.is_success and self._is_natural_question(text, language=language):
                 grounded = self._answer_from_span_store(text)
                 if grounded is not None:
@@ -599,6 +629,7 @@ class DialogueService:
                     ontology_store=lang_rt._ontology_store,
                     reference_resolver=lang_rt._ref_resolver,
                     parser=active_parser,
+                    turn_context=turn_ctx,
                 )
                 if summary.propositions and not turn.is_success:
                     turn = LanguageTurnResult(
@@ -634,6 +665,7 @@ class DialogueService:
                         language=language,
                         speaker_id=speaker,
                         tenant_id=eff_tenant,
+                        session_id=session_id,
                         allow_fallback=True,
                     )
                     if curiosity is not None:
@@ -653,11 +685,18 @@ class DialogueService:
                                 turn.response_text, profile
                             )
         else:
-            lang_rt._ref_resolver.next_turn()
+            eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+            lang_rt._ref_resolver.next_turn(
+                tenant_id=eff_tenant, speaker_id=speaker, session_id=session_id
+            )
             sub_turns: list[LanguageTurnResult] = []
             for seg in segments:
                 sub = lang_rt.process_utterance(
-                    seg, language=language, speaker=speaker, advance_turn=False
+                    seg,
+                    language=language,
+                    speaker=speaker,
+                    session_id=session_id,
+                    advance_turn=False,
                 )
                 if sub.is_success:
                     sub = self.execute_language_turn(sub, lang_rt, speaker, principal=principal)
@@ -670,6 +709,7 @@ class DialogueService:
                         ontology_store=lang_rt._ontology_store,
                         reference_resolver=lang_rt._ref_resolver,
                         parser=active_parser,
+                        turn_context=turn_ctx,
                     )
                     if summary.propositions:
                         from hbllm.hcir.language.core.epistemic_policy import (
@@ -716,6 +756,7 @@ class DialogueService:
                     ontology_store=lang_rt._ontology_store,
                     reference_resolver=lang_rt._ref_resolver,
                     parser=active_parser,
+                    turn_context=turn_ctx,
                 )
             else:
                 holistic = None

@@ -204,6 +204,7 @@ class ExpositoryProseProcessor:
         reference_resolver: Any | None = None,
         parser: Any | None = None,
         source_label: str = "dialogue_prose",
+        turn_context: Any | None = None,
     ) -> ExpositoryIngestionSummary:
         """Extract extended propositions and commit Concept/Belief/Edge nodes transactionally."""
         props = extract_propositions_from_text(
@@ -257,7 +258,7 @@ class ExpositoryProseProcessor:
 
         if reference_resolver is not None:
             for concept in reversed(concepts[:5]):
-                reference_resolver.register_topic(concept)
+                reference_resolver.register_topic(concept, turn_context=turn_context)
 
         sample_str = "; ".join(
             f"{p.subject.replace('_', ' ')} {_humanize_relation(p.relation)} {p.obj.replace('_', ' ')}"

@@ -112,6 +112,8 @@ class GroundedSemanticFrame:
     grounded_entities: dict[ThematicRole, str] = field(default_factory=dict)  # role -> HCIR node_id
     grounded_concepts: dict[ThematicRole, str] = field(default_factory=dict)  # role -> concept_id
     candidate_entities: dict[ThematicRole, list[str]] = field(default_factory=dict)
+    staged_entity_nodes: dict[ThematicRole, Any] = field(default_factory=dict)
+    pending_mentions: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)
     grounding_success: bool = True
     grounding_error: LanguageErrorType | None = None
     grounding_error_detail: str = ""

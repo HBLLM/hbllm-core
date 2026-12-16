@@ -37,7 +37,7 @@ from hbllm.hcir.language.core.grounding import GroundingResolver
 from hbllm.hcir.language.core.pragmatic_dialogue import PragmaticDialogueEngine, PragmaticTurnResult
 from hbllm.hcir.language.core.profile import LanguageProfile
 from hbllm.hcir.language.core.protocol import LanguageParser, LanguageRealizer
-from hbllm.hcir.language.core.reference import ReferenceResolver
+from hbllm.hcir.language.core.reference import ReferenceResolver, is_anaphoric_term
 from hbllm.hcir.language.core.semantic_frame import (
     FrameType,
     GroundedSemanticFrame,
@@ -45,6 +45,7 @@ from hbllm.hcir.language.core.semantic_frame import (
     LanguageMetadata,
     SemanticFrame,
 )
+from hbllm.hcir.language.core.turn_context import TurnContext
 from hbllm.hcir.language.core.universal_engine import (
     UniversalLanguageParser,
     UniversalLanguageRealizer,
@@ -406,80 +407,127 @@ class MultilingualLanguageRuntime:
         text: str,
         language: str = "en",
         speaker: str = "human",
+        *,
+        session_id: str = "default",
     ) -> list[LanguageTurnResult]:
         """Process multi-sentence / multi-clause discourse sequentially within one turn."""
         segments = DiscourseSegmenter.segment(text) if language == "en" else [text]
         if not segments:
             segments = [text]
-        self._ref_resolver.next_turn()
+        eff_tenant = getattr(self._workspace, "tenant_id", None) or "default"
+        turn_ctx = TurnContext(
+            tenant_id=eff_tenant,
+            speaker_id=speaker,
+            session_id=session_id,
+            language=language,
+        )
+        self._ref_resolver.next_turn(turn_context=turn_ctx)
         return [
-            self.process_utterance(seg, language=language, speaker=speaker, advance_turn=False)
+            self.process_utterance(
+                seg,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                advance_turn=False,
+            )
             for seg in segments
         ]
 
-    def process_utterance(
+    @staticmethod
+    def _has_anaphoric_argument(frame: SemanticFrame) -> bool:
+        """Return True if any argument in *frame* is an anaphoric pronoun."""
+        for ref in frame.arguments.values():
+            if ref is None:
+                continue
+            if ref.specifier == "anaphoric" or is_anaphoric_term(ref.concept_name):
+                return True
+        return False
+
+    def analyze_turn(
         self,
         text: str,
+        *,
         language: str = "en",
         speaker: str = "human",
-        *,
+        session_id: str = "default",
         advance_turn: bool = True,
-    ) -> LanguageTurnResult:
-        """Process a natural language utterance through the complete A16 pipeline."""
+    ) -> tuple[
+        LanguageTurnResult | None, SemanticFrame | None, GroundedSemanticFrame | None, TurnContext
+    ]:
+        """Pure pre-commit turn analysis: scope context, parse, and side-effect-free grounding."""
         parser = self._parsers.get(language)
         realizer = self._realizers.get(language)
         eff_tenant = getattr(self._workspace, "tenant_id", None) or "default"
+        turn_ctx = TurnContext(
+            tenant_id=eff_tenant,
+            speaker_id=speaker,
+            session_id=session_id,
+            language=language,
+        )
 
         if not parser or not realizer:
-            # Support learned/seeded conversational languages even when no grammar profile exists yet.
             social_unknown = self._pragmatic_dialogue.handle_turn(
                 text,
                 language=language,
                 speaker_id=speaker,
                 tenant_id=eff_tenant,
+                session_id=session_id,
                 exact_only=False,
                 allow_fallback=False,
             )
             if social_unknown is not None:
                 if advance_turn:
-                    self._ref_resolver.next_turn()
-                return self._build_social_turn_result(
-                    raw_input=text, language=language, pragmatic=social_unknown
+                    self._ref_resolver.next_turn(turn_context=turn_ctx)
+                return (
+                    self._build_social_turn_result(
+                        raw_input=text, language=language, pragmatic=social_unknown
+                    ),
+                    None,
+                    None,
+                    turn_ctx,
                 )
             err_frame = SemanticFrame(
                 frame_type=FrameType.ERROR,
                 error_type=LanguageErrorType.UNSUPPORTED_LANGUAGE,
                 error_detail=f"Language '{language}' is not supported.",
             )
-            return LanguageTurnResult(
-                raw_input=text,
-                language=language,
-                semantic_frame=err_frame,
-                is_success=False,
-                error_type=LanguageErrorType.UNSUPPORTED_LANGUAGE,
-                error_detail=f"Language '{language}' is not supported.",
+            return (
+                LanguageTurnResult(
+                    raw_input=text,
+                    language=language,
+                    semantic_frame=err_frame,
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_LANGUAGE,
+                    error_detail=f"Language '{language}' is not supported.",
+                ),
+                None,
+                None,
+                turn_ctx,
             )
 
-        # 0. Advance conversational discourse turn once per user message
         if advance_turn:
-            self._ref_resolver.next_turn()
+            self._ref_resolver.next_turn(turn_context=turn_ctx)
         self._sync_dynamic_vocabulary(parser)
 
-        # 0b. High-precision exact conversational construction match (Pass 1)
         exact_social = self._pragmatic_dialogue.handle_turn(
             text,
             language=language,
             speaker_id=speaker,
             tenant_id=eff_tenant,
+            session_id=session_id,
             exact_only=True,
             allow_fallback=False,
         )
         if exact_social is not None:
-            return self._build_social_turn_result(
-                raw_input=text, language=language, pragmatic=exact_social
+            return (
+                self._build_social_turn_result(
+                    raw_input=text, language=language, pragmatic=exact_social
+                ),
+                None,
+                None,
+                turn_ctx,
             )
 
-        # 1. Parse into language-neutral SemanticFrame
         frame = parser.parse(text)
         if frame.is_error:
             soft_social = self._pragmatic_dialogue.handle_turn(
@@ -487,126 +535,140 @@ class MultilingualLanguageRuntime:
                 language=language,
                 speaker_id=speaker,
                 tenant_id=eff_tenant,
+                session_id=session_id,
                 min_score=0.60,
                 exact_only=False,
                 allow_fallback=False,
             )
             if soft_social is not None:
-                return self._build_social_turn_result(
-                    raw_input=text, language=language, pragmatic=soft_social
+                return (
+                    self._build_social_turn_result(
+                        raw_input=text, language=language, pragmatic=soft_social
+                    ),
+                    None,
+                    None,
+                    turn_ctx,
                 )
-            return LanguageTurnResult(
-                raw_input=text,
-                language=language,
-                semantic_frame=frame,
-                is_success=False,
-                error_type=frame.error_type,
-                error_detail=frame.error_detail,
-                response_text="I did not understand that sentence.",
-            )
-
-        # 2. Grounding & Reference Resolution against A13/A15 HCIR state
-        grounded = self._grounding_resolver.ground_frame(frame)
-        # Register concrete conceptual topics for multi-turn coreference
-        # (only when not already grounded to a physical entity in the world graph)
-        self._register_frame_topics(frame, grounded)
-        if not grounded.grounding_success:
-            # COMMAND frames with tool verbs bypass NOT-FOUND grounding failures —
-            # the CommandDispatcher interprets raw concept names as tool params.
-            # However, AMBIGUOUS_REFERENCE must still be reported: the user must
-            # disambiguate before we can commit a GoalNode.
-            if (
-                frame.frame_type == FrameType.COMMAND
-                and grounded.grounding_error != LanguageErrorType.AMBIGUOUS_REFERENCE
-            ):
-                goal_node = self._gateway.process_command(grounded)
-                from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
-
-                return LanguageTurnResult(
+            return (
+                LanguageTurnResult(
                     raw_input=text,
                     language=language,
                     semantic_frame=frame,
-                    grounded_frame=grounded,
-                    epistemic_state=CognitiveEpistemicState(
-                        target_predicate=frame.predicate or "command",
-                        target_subject=frame.predicate or "command",
-                        confidence=0.96,
-                        uncertainty=0.04,
-                        support_count=1,
-                        is_known=True,
-                    ),
-                    is_success=True,
-                    hcir_node_id=goal_node.id,
-                    response_text="Goal accepted.",
-                )
-
-            if (
-                frame.frame_type != FrameType.COMMAND
-                and grounded.grounding_error != LanguageErrorType.AMBIGUOUS_REFERENCE
-            ):
-                grounded_social = self._pragmatic_dialogue.handle_turn(
-                    text,
-                    language=language,
-                    speaker_id=speaker,
-                    tenant_id=eff_tenant,
-                    min_score=0.72,
-                    exact_only=False,
-                    allow_fallback=False,
-                )
-                if grounded_social is not None:
-                    return self._build_social_turn_result(
-                        raw_input=text, language=language, pragmatic=grounded_social
-                    )
-
-            err_type = grounded.grounding_error or LanguageErrorType.GROUNDING_FAILED
-            err_detail = grounded.grounding_error_detail
-            resp = "I could not identify the entity you are referring to."
-            if err_type == LanguageErrorType.AMBIGUOUS_REFERENCE:
-                # Build a helpful disambiguation response listing candidates
-                candidates_info = ""
-                if grounded.candidate_entities:
-                    for role, ids in grounded.candidate_entities.items():
-                        if len(ids) > 1:
-                            names = []
-                            for eid in ids:
-                                node = self._graph.get_node(eid)
-                                if node is not None:
-                                    props = getattr(node, "properties", {})
-                                    label = props.get("color", "") or props.get("name", "")
-                                    etype = getattr(node, "entity_type", "object")
-                                    names.append(f"{label} {etype}".strip() if label else etype)
-                                else:
-                                    names.append(eid)
-                            candidates_info = " (candidates: " + ", ".join(names) + ")"
-                            break
-                resp = (
-                    f"There are multiple objects matching your description"
-                    f"{candidates_info}; please be more specific."
-                )
-
-            return LanguageTurnResult(
-                raw_input=text,
-                language=language,
-                semantic_frame=frame,
-                grounded_frame=grounded,
-                is_success=False,
-                error_type=err_type,
-                error_detail=err_detail,
-                response_text=resp,
+                    is_success=False,
+                    error_type=frame.error_type,
+                    error_detail=frame.error_detail,
+                    response_text="I did not understand that sentence.",
+                ),
+                None,
+                None,
+                turn_ctx,
             )
 
-        # 3. HCIR Operations based on FrameType
-        # A. ASSERTION -> Ingest as EvidenceNode
+        grounded = self._grounding_resolver.ground_frame(
+            frame, turn_context=turn_ctx, commit_staged=False
+        )
+        return None, frame, grounded, turn_ctx
+
+    def authorize_plan(
+        self,
+        text: str,
+        frame: SemanticFrame,
+        grounded: GroundedSemanticFrame,
+        turn_ctx: TurnContext,
+    ) -> LanguageTurnResult | None:
+        """Fail closed on ambiguous references, unresolved anaphors, or non-command grounding gaps."""
+        if grounded.grounding_success:
+            return None
+
+        err_type = grounded.grounding_error or LanguageErrorType.GROUNDING_FAILED
+        err_detail = grounded.grounding_error_detail
+        anaphoric_failure = self._has_anaphoric_argument(frame) or (
+            "anaphoric" in (err_detail or "").lower()
+        )
+
+        # COMMAND frames can ONLY use relaxed ungrounded parameter extraction when
+        # grounding did NOT fail on ambiguity OR an unresolved anaphoric pronoun ("Move it...").
+        if (
+            frame.frame_type == FrameType.COMMAND
+            and err_type != LanguageErrorType.AMBIGUOUS_REFERENCE
+            and not anaphoric_failure
+        ):
+            return None
+
+        if (
+            frame.frame_type != FrameType.COMMAND
+            and err_type != LanguageErrorType.AMBIGUOUS_REFERENCE
+        ):
+            grounded_social = self._pragmatic_dialogue.handle_turn(
+                text,
+                language=turn_ctx.language,
+                speaker_id=turn_ctx.speaker_id,
+                tenant_id=turn_ctx.tenant_id,
+                session_id=turn_ctx.session_id,
+                min_score=0.72,
+                exact_only=False,
+                allow_fallback=False,
+            )
+            if grounded_social is not None:
+                return self._build_social_turn_result(
+                    raw_input=text, language=turn_ctx.language, pragmatic=grounded_social
+                )
+
+        resp = "I could not identify the entity you are referring to."
+        if err_type == LanguageErrorType.AMBIGUOUS_REFERENCE:
+            candidates_info = ""
+            if grounded.candidate_entities:
+                for _role, ids in grounded.candidate_entities.items():
+                    if len(ids) > 1:
+                        names = []
+                        for eid in ids:
+                            node = self._graph.get_node(eid)
+                            if node is not None:
+                                props = getattr(node, "properties", {})
+                                label = props.get("color", "") or props.get("name", "")
+                                etype = getattr(node, "entity_type", "object")
+                                names.append(f"{label} {etype}".strip() if label else etype)
+                            else:
+                                names.append(eid)
+                        candidates_info = " (candidates: " + ", ".join(names) + ")"
+                        break
+            resp = (
+                f"There are multiple objects matching your description"
+                f"{candidates_info}; please be more specific."
+            )
+
+        return LanguageTurnResult(
+            raw_input=text,
+            language=turn_ctx.language,
+            semantic_frame=frame,
+            grounded_frame=grounded,
+            is_success=False,
+            error_type=err_type,
+            error_detail=err_detail,
+            response_text=resp,
+        )
+
+    def execute_plan(
+        self,
+        text: str,
+        frame: SemanticFrame,
+        grounded: GroundedSemanticFrame,
+        turn_ctx: TurnContext,
+    ) -> LanguageTurnResult:
+        """Execute authorized ASSERTION, COMMAND, or QUERY plan and update scoped mentions."""
+        realizer = self._realizers[turn_ctx.language]
         if frame.frame_type == FrameType.ASSERTION:
             from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 
             try:
-                evidence_node = self._gateway.process_assertion(grounded, speaker=speaker)
+                evidence_node = self._gateway.process_assertion(
+                    grounded, speaker=turn_ctx.speaker_id
+                )
             except HCIRPersistenceError as exc:
                 logger.error("Language assertion persistence failed: %s", exc)
                 return LanguageTurnResult(
                     raw_input=text,
-                    language=language,
+                    language=turn_ctx.language,
                     semantic_frame=frame,
                     grounded_frame=grounded,
                     is_success=False,
@@ -614,6 +676,10 @@ class MultilingualLanguageRuntime:
                     error_detail=str(exc),
                     response_text="I could not store that in memory right now.",
                 )
+
+            self._commit_pending_mentions(grounded, turn_ctx)
+            self._register_frame_topics(frame, grounded, turn_context=turn_ctx)
+
             from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
             from hbllm.hcir.language.core.semantic_frame import ThematicRole
 
@@ -631,7 +697,7 @@ class MultilingualLanguageRuntime:
             )
             return LanguageTurnResult(
                 raw_input=text,
-                language=language,
+                language=turn_ctx.language,
                 semantic_frame=frame,
                 grounded_frame=grounded,
                 epistemic_state=epistemic_state,
@@ -640,14 +706,15 @@ class MultilingualLanguageRuntime:
                 response_text="Understood.",
             )
 
-        # B. COMMAND -> Create GoalNode for planner
-        elif frame.frame_type == FrameType.COMMAND:
+        if frame.frame_type == FrameType.COMMAND:
             goal_node = self._gateway.process_command(grounded)
+            self._commit_pending_mentions(grounded, turn_ctx)
+            self._register_frame_topics(frame, grounded, turn_context=turn_ctx)
             from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
 
             return LanguageTurnResult(
                 raw_input=text,
-                language=language,
+                language=turn_ctx.language,
                 semantic_frame=frame,
                 grounded_frame=grounded,
                 epistemic_state=CognitiveEpistemicState(
@@ -663,13 +730,14 @@ class MultilingualLanguageRuntime:
                 response_text="Goal accepted.",
             )
 
-        # C. QUERY -> Query HCIR and verbalize calibrated response
-        elif frame.frame_type == FrameType.QUERY:
+        if frame.frame_type == FrameType.QUERY:
             epistemic_state = self._gateway.process_query(grounded)
             response_text = realizer.realize(epistemic_state, original_frame=frame)
+            self._commit_pending_mentions(grounded, turn_ctx)
+            self._register_frame_topics(frame, grounded, turn_context=turn_ctx)
             return LanguageTurnResult(
                 raw_input=text,
-                language=language,
+                language=turn_ctx.language,
                 semantic_frame=frame,
                 grounded_frame=grounded,
                 epistemic_state=epistemic_state,
@@ -679,25 +747,68 @@ class MultilingualLanguageRuntime:
 
         return LanguageTurnResult(
             raw_input=text,
-            language=language,
+            language=turn_ctx.language,
             semantic_frame=frame,
             grounded_frame=grounded,
             is_success=True,
         )
 
-    def _register_frame_topics(self, frame: SemanticFrame, grounded: Any | None = None) -> None:
-        """Register concrete conceptual topics from a parsed frame into ReferenceResolver."""
-        from hbllm.hcir.language.core.reference import is_anaphoric_term
+    def _commit_pending_mentions(
+        self, grounded: GroundedSemanticFrame, turn_ctx: TurnContext
+    ) -> None:
+        """Register resolved entity mentions into scoped discourse memory after commit succeeds."""
+        for ent_id, c_name, props in grounded.pending_mentions:
+            self._ref_resolver.register_mention(
+                entity_id=ent_id,
+                concept_name=c_name,
+                properties=props,
+                turn_context=turn_ctx,
+            )
+
+    def process_utterance(
+        self,
+        text: str,
+        language: str = "en",
+        speaker: str = "human",
+        *,
+        session_id: str = "default",
+        advance_turn: bool = True,
+    ) -> LanguageTurnResult:
+        """Process a natural language utterance through analyze -> authorize -> execute."""
+        early_result, frame, grounded, turn_ctx = self.analyze_turn(
+            text,
+            language=language,
+            speaker=speaker,
+            session_id=session_id,
+            advance_turn=advance_turn,
+        )
+        if early_result is not None or frame is None or grounded is None:
+            assert early_result is not None
+            return early_result
+
+        denied = self.authorize_plan(text, frame, grounded, turn_ctx)
+        if denied is not None:
+            return denied
+
+        return self.execute_plan(text, frame, grounded, turn_ctx)
+
+    def _register_frame_topics(
+        self,
+        frame: SemanticFrame,
+        grounded: Any | None = None,
+        *,
+        turn_context: TurnContext | None = None,
+    ) -> None:
+        """Register concrete conceptual topics from a parsed frame into scoped ReferenceResolver."""
         from hbllm.hcir.language.core.semantic_frame import ThematicRole
 
         grounded_ents = getattr(grounded, "grounded_entities", {}) if grounded is not None else {}
         for role in (ThematicRole.THEME, ThematicRole.PATIENT, ThematicRole.AGENT):
             if role in grounded_ents:
-                # Physical entity mention is already registered with its graph entity_id
                 return
             ref = frame.get_role(role)
             if ref is not None and ref.concept_name and not is_anaphoric_term(ref.concept_name):
-                self._ref_resolver.register_topic(ref.concept_name)
+                self._ref_resolver.register_topic(ref.concept_name, turn_context=turn_context)
                 return
 
     # ── Interlingual Semantic Transfer ────────────────────────────────
