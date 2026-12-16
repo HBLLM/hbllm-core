@@ -263,6 +263,11 @@ _TEMPORAL_SCOPE_RE = re.compile(
     r"after\s+(?:19\d{2}|20\d{2})|during\s+[A-Za-z0-9_-]{3,24}|currently|today|yesterday)\b",
     re.IGNORECASE,
 )
+_TEMPORAL_LEAD_RE = re.compile(
+    r"^(?:in\s+(?:19\d{2}|20\d{2})|since\s+(?:19\d{2}|20\d{2})|before\s+(?:19\d{2}|20\d{2})|"
+    r"after\s+(?:19\d{2}|20\d{2})|during\s+[A-Za-z0-9_-]{3,24}|currently|today|yesterday)\s*,\s*",
+    re.IGNORECASE,
+)
 _ATTRIBUTION_RE = re.compile(
     r"^(?:according\s+to\s+(?P<src1>[^,]+),\s*(?P<body>.+)|"
     r"(?P<src2>[A-Z][A-Za-z0-9_.\s-]{1,40})\s+(?:said|stated|claimed|reported|wrote)\s+(?:that\s+)?[\"\u201c]?(?P<q>.+?)[\"\u201d]?)$",
@@ -730,7 +735,8 @@ def extract_propositions_from_text(
         eff_attr = attribution
         eff_mod = modality
         if not eff_attr:
-            am = _ATTRIBUTION_RE.match(sentence.strip())
+            sent_for_attr = _TEMPORAL_LEAD_RE.sub("", sentence.strip()).strip()
+            am = _ATTRIBUTION_RE.match(sentence.strip()) or _ATTRIBUTION_RE.match(sent_for_attr)
             if am:
                 eff_attr = (am.group("src1") or am.group("src2") or "").strip()
                 eff_mod = "reported"
@@ -1067,7 +1073,10 @@ def extract_propositions_from_text(
             if len(sent) < 10 or len(sent) > max_len:
                 continue
 
-            attrib_match = _ATTRIBUTION_RE.match(sent.strip())
+            sent_no_temp = _TEMPORAL_LEAD_RE.sub("", sent.strip()).strip()
+            attrib_match = _ATTRIBUTION_RE.match(sent.strip()) or _ATTRIBUTION_RE.match(
+                sent_no_temp
+            )
             if attrib_match is not None:
                 sent_clean = (attrib_match.group("body") or attrib_match.group("q") or sent).strip()
             else:

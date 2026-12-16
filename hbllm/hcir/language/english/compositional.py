@@ -71,6 +71,11 @@ _REPORTED_RE = re.compile(
     r"(?:([A-Z]?[a-zA-Z0-9_-]+)\s+)?(that|if|whether)\s+(.+?)[.!?]*$",
     re.IGNORECASE,
 )
+_DIRECT_QUOTE_RE = re.compile(
+    r"^\s*([A-Z]?[a-zA-Z0-9_-]+)\s+(told|asked|said|reported|wondered|wrote|mentioned)\s+"
+    r'(?:([A-Z]?[a-zA-Z0-9_-]+)\s+)?["\u201c](.+?)["\u201d][.!?]*$',
+    re.IGNORECASE,
+)
 _COMPARE_RE = re.compile(
     r"^\s*(?:please\s+)?compare\s+(.+?)\s+(?:and|with|to)\s+(.+?)(?:\s+(without\s+.+?))?[.!?]*$",
     re.IGNORECASE,
@@ -504,10 +509,17 @@ def analyze_english_meaning(
             tokenization=tok_result,
         )
 
-    # 3. Reported / Indirect Speech ("Alice told Bob that the device was not ready")
+    # 3. Reported / Indirect & Direct Quoted Speech
     m_rep = _REPORTED_RE.match(cleaned_raw)
+    comp_w = ""
     if m_rep:
         spk_w, rverb, addr_w, comp_w, tail_clause = m_rep.groups()
+    else:
+        m_dir = _DIRECT_QUOTE_RE.match(cleaned_raw)
+        if m_dir:
+            spk_w, rverb, addr_w, tail_clause = m_dir.groups()
+            m_rep = m_dir
+    if m_rep:
         inner_res = analyze_english_meaning(parser, tail_clause, depth=depth + 1)
         if inner_res.primary_meaning is not None and inner_res.status == ParseStatus.COMPLETE:
             tense = "present" if rverb.lower() in ("says", "tells", "asks", "reports") else "past"
@@ -518,7 +530,8 @@ def analyze_english_meaning(
                 addressee_ref=_extract_np_spec(addr_w, "?addr") if addr_w else None,
                 tense=tense,
                 is_question_report=comp_w.lower() in ("if", "whether")
-                or rverb.lower() in ("asked", "wondered"),
+                or rverb.lower() in ("asked", "wondered")
+                or tail_clause.strip().endswith("?"),
                 span=full_span,
             )
             mir = MeaningIR(

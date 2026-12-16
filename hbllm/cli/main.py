@@ -503,6 +503,41 @@ def bench_multimodal(
         typer.echo(json.dumps(payload, indent=2))
 
 
+@bench_app.command("language-eval")
+def bench_language_eval(
+    suite: Path | None = typer.Option(None, "--suite", help="Path to frozen LICC JSONL suite"),
+    output: Path | None = typer.Option(None, "--output", help="Optional JSON report output path"),
+    limit: int | None = typer.Option(None, "--limit", help="Optional cap on evaluated cases"),
+    scaling: bool = typer.Option(
+        True, "--scaling/--no-scaling", help="Include scaling latency/RSS"
+    ),
+    strict_native: bool = typer.Option(
+        True, "--strict-native/--allow-external", help="Fail if any external LLM call occurs"
+    ),
+    json_out: bool = typer.Option(True, "--json/--summary", help="Emit JSON or concise summary"),
+) -> None:
+    """Run the versioned 2,000-case Pure-HCIR independent language evaluation suite (Exit Gate F)."""
+    from hbllm.benchmarks.language_suite_f import DEFAULT_SUITE_PATH, run_licc_f_eval
+
+    rep = run_licc_f_eval(
+        suite or DEFAULT_SUITE_PATH,
+        strict_native=strict_native,
+        max_cases=limit,
+        include_scaling=scaling,
+    )
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    if json_out:
+        typer.echo(json.dumps(rep, indent=2))
+    else:
+        typer.echo(
+            f"LICC-F Eval ({rep['total']} cases): {rep['passed']}/{rep['total']} "
+            f"({rep['accuracy']:.4f}, external_llm_calls={rep['external_llm_calls']}, "
+            f"elapsed={rep['elapsed_ms']:.1f}ms)"
+        )
+
+
 @bench_app.command("realworld")
 def bench_realworld(
     seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed"),

@@ -779,6 +779,12 @@ class SurfaceRealizer:
                     scene_lines.append(
                         f"An imagined scene illustrates {plan.topic} strictly as creative framing distinct from empirical facts."
                     )
+                if sum(len(x.split()) for x in scene_lines) < max(
+                    sec.target_words, plan.min_words // 2
+                ):
+                    scene_lines.append(
+                        f"Viewed imaginatively, this illustrative vignette frames how {plan.topic} evolves step by step without adding unverified empirical assertions."
+                    )
                 paragraphs.append(" ".join(scene_lines))
                 continue
 
