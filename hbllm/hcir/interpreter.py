@@ -131,6 +131,47 @@ class SyscallDispatcher:
             self.register(op, fn)
 
 
+def _commit_with_vm_authority(
+    tx: HCIRTransaction,
+    workspace: HCIRWorkspaceState,
+    services: KernelServices,
+    *,
+    capability_name: str,
+) -> HCIRTransaction:
+    """Commit VM transaction with a single-use transaction-bound envelope when registry exists."""
+    reg = getattr(services, "commit_authority_registry", None)
+    if reg is None:
+        tm = services.transaction_manager
+        reg = getattr(tm, "_authority_registry", None)
+    if reg is None:
+        return services.transaction_manager.commit(tx)
+    from hbllm.hcir.context import HCIRExecutionContext
+    from hbllm.hcir.kernel.transaction_envelope import CognitiveAuthorityChain
+    from hbllm.hcir.types import Scope
+
+    eff_tenant = (workspace.tenant_id or tx.tenant_id or "default").strip() or "default"
+    actor = str(tx.author or "interpreter").strip() or "interpreter"
+    exec_ctx = HCIRExecutionContext(
+        tenant_scope=Scope(tenant_id=eff_tenant, user_id=actor),
+        metadata={"principal_id": actor},
+    )
+    chain = CognitiveAuthorityChain(
+        requestor=actor,
+        tenant=eff_tenant,
+        executive="HCIRInterpreter",
+        capability=capability_name,
+    )
+    envelope = reg.issue_envelope(
+        exec_ctx,
+        authority_chain=chain,
+        capability_name=capability_name,
+        transaction=tx,
+        workspace=workspace,
+        authority_scope="transaction",
+    )
+    return services.transaction_manager.commit(tx, context=envelope)
+
+
 async def sys_assert(
     ins: Instruction, workspace: HCIRWorkspaceState, services: KernelServices
 ) -> dict[str, Any]:
@@ -150,7 +191,7 @@ async def sys_assert(
             tenant_id=eff_tenant,
             operations=[TransactionOperation(op=op, node_id=node_id, node_data=node_data)],
         )
-        result = services.transaction_manager.commit(tx)
+        result = _commit_with_vm_authority(tx, workspace, services, capability_name="vm.assert")
         cid = node_id or (tx.operations[0].node_id if tx.operations else None)
         return {"committed": result.is_committed, "tx_id": result.id, "node_id": cid}
     if edge_data:
@@ -164,7 +205,7 @@ async def sys_assert(
                 )
             ],
         )
-        result = services.transaction_manager.commit(tx)
+        result = _commit_with_vm_authority(tx, workspace, services, capability_name="vm.assert")
         return {"committed": result.is_committed, "tx_id": result.id, "edge_id": edge_id}
     return {"error": "ASSERT requires 'node_data' or 'edge_data'"}
 
@@ -182,13 +223,12 @@ async def sys_retract(
     if not ops:
         return {"error": "RETRACT requires 'node_id' or 'edge_id'"}
     eff_tenant = workspace.tenant_id
-    result = services.transaction_manager.commit(
-        HCIRTransaction(
-            author=str(ins.params.get("author", "interpreter")),
-            tenant_id=eff_tenant,
-            operations=ops,
-        )
+    tx = HCIRTransaction(
+        author=str(ins.params.get("author", "interpreter")),
+        tenant_id=eff_tenant,
+        operations=ops,
     )
+    result = _commit_with_vm_authority(tx, workspace, services, capability_name="vm.retract")
     return {"committed": result.is_committed, "tx_id": result.id}
 
 
@@ -361,10 +401,44 @@ async def sys_merge(
     if workspace.get_branch(branch_name) is None:
         return {"error": f"Branch '{branch_name}' not found"}
     ops = workspace.diff_branch(branch_name)
+    author = str(ins.params.get("author", "merge")).strip() or "merge"
+    env = None
+    reg = getattr(services, "commit_authority_registry", None) or getattr(
+        services.transaction_manager, "_authority_registry", None
+    )
+    if reg is not None and ops:
+        from hbllm.hcir.context import HCIRExecutionContext
+        from hbllm.hcir.kernel.transaction_envelope import CognitiveAuthorityChain
+        from hbllm.hcir.types import Scope
+
+        eff_tenant = (workspace.tenant_id or "default").strip() or "default"
+        tx_probe = HCIRTransaction(
+            author=author,
+            tenant_id=workspace.tenant_id,
+            operations=ops,
+            metadata={"merge_branch": branch_name},
+        )
+        env = reg.issue_envelope(
+            HCIRExecutionContext(
+                tenant_scope=Scope(tenant_id=eff_tenant, user_id=author or "merge"),
+                metadata={"principal_id": author or "merge"},
+            ),
+            authority_chain=CognitiveAuthorityChain(
+                requestor=author or "merge",
+                tenant=eff_tenant,
+                executive="HCIRInterpreter",
+                capability="vm.merge",
+            ),
+            capability_name="vm.merge",
+            transaction=tx_probe,
+            workspace=workspace,
+            authority_scope="transaction",
+        )
     merged, tx_id = workspace.merge_branch_with_result(
         branch_name,
         transaction_manager=services.transaction_manager,
-        author=ins.params.get("author", "merge"),
+        author=author,
+        context=env,
     )
     if not merged:
         return {
@@ -423,6 +497,13 @@ async def sys_rollback(
             )
         restored_hash = workspace.graph.content_hash()
         matches_snapshot = restored_hash == snapshot.content_hash
+        if not matches_snapshot:
+            mark_q = getattr(services.transaction_manager, "mark_quarantined", None)
+            if callable(mark_q):
+                mark_q(
+                    f"Rollback integrity failure at version {target_version}: "
+                    f"restored hash {restored_hash} != snapshot hash {snapshot.content_hash}"
+                )
     out = {
         "rolled_back": matches_snapshot,
         "target_version": target_version,
@@ -630,6 +711,29 @@ def _eval_branch_condition(params: Mapping[str, Any], frame: CallFrame, last_res
     return ops.get(cond, False)
 
 
+_FAILURE_CAPABILITY_STATUSES: frozenset[str] = frozenset(
+    {"failed", "error", "unavailable", "cancelled", "rejected", "timeout", "denied", "unknown"}
+)
+
+
+def _capability_failure_reason(result: Mapping[str, Any] | None) -> str | None:
+    """Return a failure reason string if an EXECUTE result payload indicates failure."""
+    if result is None:
+        return "no capability result returned"
+    if "error" in result and result["error"] is not None:
+        return str(result["error"])
+    inner = result.get("result")
+    if isinstance(inner, Mapping):
+        if "error" in inner and inner["error"]:
+            return str(inner["error"])
+        if inner.get("ok") is False:
+            return str(inner.get("reason") or inner.get("message") or "ok=False")
+        raw_status = str(inner.get("status", "") or "").strip().lower()
+        if raw_status in _FAILURE_CAPABILITY_STATUSES:
+            return str(inner.get("reason") or f"status={raw_status}")
+    return None
+
+
 def _bind_output(frame: CallFrame, bind_spec: Any, value: Any) -> None:
     if not bind_spec:
         return
@@ -657,10 +761,16 @@ class _ExecutionCommitFence:
         self._own_committed_tx_ids = own_committed_tx_ids
         self._cancel_event = cancel_event
 
-    def commit(self, transaction: HCIRTransaction) -> HCIRTransaction:
+    def commit(
+        self,
+        transaction: HCIRTransaction,
+        context: Any = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> HCIRTransaction:
         if self._cancel_event is not None and self._cancel_event.is_set():
             raise VMRuntimeError("VM execution fenced by cancellation token before commit")
-        res = self._delegate.commit(transaction)
+        res = self._delegate.commit(transaction, context=context, *args, **kwargs)
         if getattr(res, "is_committed", False) and res.id not in self._own_committed_tx_ids:
             self._own_committed_tx_ids.append(res.id)
         return res
@@ -1117,6 +1227,7 @@ class HCIRInterpreter:
         def _terminal_event(event_type: str) -> dict[str, Any]:
             return {
                 "type": event_type,
+                "atomic": bool(atomic),
                 "results": results,
                 "return_value": return_value,
                 "registers": root_frame.registers.snapshot(),
@@ -1150,6 +1261,7 @@ class HCIRInterpreter:
                     frame.bindings,
                     preserve_unbound_vars=raw_ins.opcode in (Opcode.UNIFY, Opcode.CALL),
                     resolve_bound_var_dicts=raw_ins.opcode == Opcode.EXECUTE,
+                    strict_registers=True,
                 )
                 eff_ins = raw_ins.model_copy(update={"params": resolved_params})
                 if eff_ins.opcode in (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE):
@@ -1264,11 +1376,26 @@ class HCIRInterpreter:
                     if not taken:
                         frame.pc += 1
                         result = {"branched": False, "target_label": tlabel, "target_pc": tpc}
-                    elif isinstance(tlabel, str) and tlabel in frame.label_index:
-                        frame.pc = frame.label_index[tlabel]
-                        result = {"branched": True, "target_label": tlabel, "target_pc": frame.pc}
-                    elif tpc is not None and 0 <= int(tpc) <= len(frame.stream.instructions):
-                        frame.pc = int(tpc)
+                    elif tlabel is not None:
+                        if isinstance(tlabel, str) and tlabel in frame.label_index:
+                            frame.pc = frame.label_index[tlabel]
+                            result = {
+                                "branched": True,
+                                "target_label": tlabel,
+                                "target_pc": frame.pc,
+                            }
+                        else:
+                            result = {
+                                "error": f"Invalid BRANCH target (label={tlabel!r}, pc={tpc!r})"
+                            }
+                            frame.pc += 1
+                    elif (
+                        tpc is not None
+                        and not isinstance(tpc, bool)
+                        and isinstance(tpc, int)
+                        and 0 <= tpc <= len(frame.stream.instructions)
+                    ):
+                        frame.pc = tpc
                         result = {"branched": True, "target_pc": frame.pc}
                     else:
                         result = {"error": f"Invalid BRANCH target (label={tlabel!r}, pc={tpc!r})"}
@@ -1327,31 +1454,66 @@ class HCIRInterpreter:
                         if (is_main_target or eff_ins.opcode == Opcode.MERGE)
                         else active_services
                     )
-                    if (
-                        eff_ins.opcode == Opcode.EXECUTE
-                        and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
-                    ):
-                        result = await sys_execute(
-                            eff_ins, active_ws, dispatch_services, allowlist=self._allowlist
-                        )
-                    else:
-                        result = await self._dispatcher.dispatch(
-                            eff_ins, active_ws, dispatch_services
-                        )
-                    # Record commit ownership directly from the result / commit boundary
-                    # BEFORE raising on cancellation so atomic cleanup never misses an
-                    # in-flight committed transaction.
-                    if is_main_target or eff_ins.opcode == Opcode.MERGE:
-                        res_tx_id = result.get("tx_id")
+                    exec_cap_name: str | None = (
+                        str(eff_ins.params["capability"])
+                        if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params
+                        else None
+                    )
+                    exec_result: dict[str, Any] | None = None
+                    exec_exc_err: str | None = None
+                    try:
                         if (
-                            isinstance(res_tx_id, str)
-                            and res_tx_id
-                            and result.get("committed") is True
-                            and res_tx_id not in own_committed_tx_ids
+                            eff_ins.opcode == Opcode.EXECUTE
+                            and self._dispatcher._handlers.get(Opcode.EXECUTE) is sys_execute
                         ):
-                            own_committed_tx_ids.append(res_tx_id)
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise VMRuntimeError("VM execution fenced by cancellation token")
+                            exec_result = await sys_execute(
+                                eff_ins, active_ws, dispatch_services, allowlist=self._allowlist
+                            )
+                        else:
+                            exec_result = await self._dispatcher.dispatch(
+                                eff_ins, active_ws, dispatch_services
+                            )
+                        result = exec_result
+                        # Record commit ownership directly from the result / commit boundary
+                        # BEFORE raising on cancellation so atomic cleanup never misses an
+                        # in-flight committed transaction.
+                        if is_main_target or eff_ins.opcode == Opcode.MERGE:
+                            res_tx_id = result.get("tx_id")
+                            if (
+                                isinstance(res_tx_id, str)
+                                and res_tx_id
+                                and result.get("committed") is True
+                                and res_tx_id not in own_committed_tx_ids
+                            ):
+                                own_committed_tx_ids.append(res_tx_id)
+                        if cancel_event is not None and cancel_event.is_set():
+                            exec_exc_err = "VM execution fenced by cancellation token"
+                            raise VMRuntimeError(exec_exc_err)
+                    except BaseException as exc:
+                        if exec_exc_err is None:
+                            exec_exc_err = (
+                                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                            )
+                        raise
+                    finally:
+                        if exec_cap_name is not None:
+                            attempted_capabilities.append(exec_cap_name)
+                            fail_reason = exec_exc_err or _capability_failure_reason(exec_result)
+                            if fail_reason is not None:
+                                failed_capabilities.append(exec_cap_name)
+                                outcome_payload: Any = {"error": fail_reason}
+                            else:
+                                executed_capabilities.append(exec_cap_name)
+                                outcome_payload = copy.deepcopy(
+                                    exec_result.get("result") if exec_result is not None else None
+                                )
+                            capability_calls.append(
+                                {
+                                    "capability": exec_cap_name,
+                                    "params": copy.deepcopy(eff_ins.params.get("params") or {}),
+                                    "outcome": outcome_payload,
+                                }
+                            )
                     if eff_ins.opcode in (Opcode.MERGE, Opcode.ROLLBACK) and (
                         result.get("merged") or result.get("branch_dropped")
                     ):
@@ -1392,24 +1554,6 @@ class HCIRInterpreter:
                                 annotations,
                                 [_terminal_event("stream_aborted")],
                             )
-                    if eff_ins.opcode == Opcode.EXECUTE and "capability" in eff_ins.params:
-                        cap_name = str(eff_ins.params["capability"])
-                        attempted_capabilities.append(cap_name)
-                        if "error" in result:
-                            failed_capabilities.append(cap_name)
-                        else:
-                            executed_capabilities.append(cap_name)
-                        capability_calls.append(
-                            {
-                                "capability": cap_name,
-                                "params": copy.deepcopy(eff_ins.params.get("params") or {}),
-                                "outcome": (
-                                    {"error": result["error"]}
-                                    if "error" in result
-                                    else copy.deepcopy(result.get("result"))
-                                ),
-                            }
-                        )
                     if "error" not in result and "bind" in eff_ins.params:
                         bind_val = (
                             result.get("matches")
@@ -1506,13 +1650,18 @@ class HCIRInterpreter:
         thread_id: str = "",
         *,
         scope_key: str | None = None,
+        atomic: bool = True,
     ) -> tuple[ExecutionResult, Any]:
         """Execute an instruction stream and return an ExecutionReceipt."""
-        from hbllm.hcir.receipt import ExecutionReceipt
+        from hbllm.hcir.receipt import (
+            ExecutionReceipt,
+            collect_tx_digests,
+            summarize_verification_results,
+        )
 
         input_ver = self._workspace.snapshot_manager.current_version
         input_state_hash = self._workspace.graph.content_hash()
-        res = await self.execute(stream)
+        res = await self.execute(stream, atomic=atomic)
         evt0 = res.events[0] if res.events else {}
         tx_committed_ids = list(evt0.get("committed_tx_ids", []))
         rejected_txs = list(evt0.get("rejected_txs", []))
@@ -1523,6 +1672,12 @@ class HCIRInterpreter:
         caps_attempted = list(evt0.get("capabilities_attempted", []))
         caps_failed = list(evt0.get("capabilities_failed", []))
         cap_calls = list(evt0.get("capability_calls", []))
+        committed_digests, comp_digests = collect_tx_digests(
+            self._services.transaction_manager, tx_committed_ids, comp_records
+        )
+        verification_results = summarize_verification_results(
+            self._services.transaction_manager, tx_committed_ids, rejected_txs
+        )
         resolved_tenant = (self._workspace.tenant_id or "default").strip() or "default"
         resolved_scope = (
             scope_key.strip()
@@ -1557,16 +1712,20 @@ class HCIRInterpreter:
             input_state_hash=input_state_hash,
             final_state_hash=self._workspace.graph.content_hash(),
             transactions_committed=tx_committed_ids,
+            committed_tx_digests=committed_digests,
             transactions_rejected=rejected_txs,
             compensated_transactions=compensated_tx_ids,
             compensation_records=comp_records,
+            compensation_digests=comp_digests,
             failed_compensations=failed_comp,
             capabilities_used=caps,
             capabilities_attempted=caps_attempted,
             capabilities_failed=caps_failed,
             capability_calls=cap_calls,
             metrics=res.metrics,
+            verification_results=verification_results,
             outputs=outputs_payload,
+            atomic=bool(evt0.get("atomic", atomic)),
             success=res.success,
             error=res.error,
         )

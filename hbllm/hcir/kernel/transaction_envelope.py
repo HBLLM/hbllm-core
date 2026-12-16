@@ -39,3 +39,11 @@ class KernelTransactionEnvelope:
     migration_mode: MigrationMode = MigrationMode.HYBRID
     timestamp: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
+    authority_token: str = ""
+    workspace_id: str = ""
+    tx_digest: str = ""
+    nonce: str = ""
+    expires_at: float | None = None
+    authority_scope: str = (
+        "transaction"  # "transaction" (single-use tx-bound) | "session" (TTL+workspace)
+    )

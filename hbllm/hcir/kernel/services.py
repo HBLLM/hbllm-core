@@ -303,8 +303,17 @@ class KernelServices:
         learning_db_dir: Path | str | None = None,
         durable_learning_required: bool = False,
         durable_learning_available: bool | None = None,
+        require_context: bool = False,
+        require_envelope: bool = False,
     ) -> KernelServices:
-        """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry."""
+        """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry.
+
+        External HTTP/MCP/Studio ingress routes wrap commits in strict
+        single-use signed transaction envelopes (``require_context=True,
+        require_envelope=True``); standalone and internal in-process workspaces
+        retain ``False`` defaults unless strict factory mode or
+        :meth:`create_strict` is requested.
+        """
         from hbllm.hcir.capabilities.memory_capabilities import (
             MEMORY_CAPABILITIES,
             MemoryCapabilityExecutor,
@@ -357,9 +366,16 @@ class KernelServices:
                 stage.authority_registry = registry
         event_bus = KernelEventBus()
         receipt_ledger = ExecutionReceiptLedger()
-        tx_mgr = TransactionManager(workspace, verification_stages=pipeline, event_bus=event_bus)
+        tx_mgr = TransactionManager(
+            workspace,
+            verification_stages=pipeline,
+            event_bus=event_bus,
+            authority_registry=registry,
+            require_context=require_context,
+            require_envelope=require_envelope,
+        )
         sandbox_mgr = CapabilitySandboxManager()
-        resolver = CapabilityResolver(sandbox_manager=sandbox_mgr)
+        resolver = CapabilityResolver(sandbox_manager=sandbox_mgr, strict_sandbox=True)
         effective_tenant = getattr(tiered_workspace, "tenant_id", None) or getattr(
             workspace, "tenant_id", None
         )
@@ -761,3 +777,14 @@ class KernelServices:
             durable_learning_available=eff_durable_avail,
             receipt_ledger=receipt_ledger,
         )
+
+    @classmethod
+    def create_strict(
+        cls,
+        workspace: HCIRWorkspaceState,
+        **kwargs: Any,
+    ) -> KernelServices:
+        """Create KernelServices enforcing mandatory signed transaction envelopes at all commits."""
+        kwargs.setdefault("require_context", True)
+        kwargs.setdefault("require_envelope", True)
+        return cls.create_default(workspace, **kwargs)

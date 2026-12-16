@@ -396,7 +396,7 @@ class FeedbackAssimilator:
             instructions=[
                 Instruction(
                     opcode=Opcode.UNIFY,
-                    params={"pattern": {"id": "?target"}, "bind": "$r0"},
+                    params={"pattern": {"id": "?target"}, "bind_all": "$r0"},
                     cost_estimate=10,
                 ),
                 Instruction(

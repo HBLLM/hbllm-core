@@ -16,7 +16,9 @@ resource budgets, and simulation branches.  It does NOT own persistence
 from __future__ import annotations
 
 import logging
+import math
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -65,9 +67,16 @@ class ResourceBudget:
 
     def consume(self, amount: float) -> bool:
         """Consume resources.  Returns False if budget exceeded."""
-        if self.consumed + amount > self.limit and self.is_hard:
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise TypeError(
+                f"Resource consumption amount must be numeric, got {type(amount).__name__}"
+            )
+        val = float(amount)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Resource consumption amount must be finite and >= 0, got {amount!r}")
+        if self.consumed + val > self.limit and self.is_hard:
             return False
-        self.consumed += amount
+        self.consumed += val
         return True
 
 
@@ -116,6 +125,7 @@ class HCIRWorkspaceState:
         self._query_engine = InMemoryQueryEngine(self._graph)
         self._branch_mode = branch_mode
         self._branch_name = branch_name
+        self._instance_id: str = uuid.uuid4().hex[:16]
 
         # Runtime context
         self._global_attention = Attention()
@@ -152,6 +162,11 @@ class HCIRWorkspaceState:
     @property
     def branch_mode(self) -> BranchMode:
         return self._branch_mode
+
+    @property
+    def instance_id(self) -> str:
+        """Unique immutable instance identifier for authority envelope binding."""
+        return self._instance_id
 
     @property
     def graph(self) -> CognitiveGraph:
@@ -237,6 +252,7 @@ class HCIRWorkspaceState:
         allow_chunking: bool = False,
         storage_precondition: Callable[[], None] | None = None,
         external_fence_store: Any = None,
+        context: Any = None,
     ) -> HCIRTransaction:
         """Propose and commit a batch of operations through the commit authority.
 
@@ -261,7 +277,8 @@ class HCIRWorkspaceState:
             last_tx: HCIRTransaction | None = None
             for i in range(0, len(ops_list), 400):
                 last_tx = self.transaction_manager.commit(
-                    HCIRTransaction(operations=ops_list[i : i + 400], **tx_kwargs)
+                    HCIRTransaction(operations=ops_list[i : i + 400], **tx_kwargs),
+                    context=context,
                 )
                 if not last_tx.is_committed:
                     return last_tx
@@ -270,10 +287,11 @@ class HCIRWorkspaceState:
         if storage_precondition is not None or external_fence_store is not None:
             return self.transaction_manager.commit(
                 tx,
+                context=context,
                 storage_precondition=storage_precondition,
                 external_fence_store=external_fence_store,
             )
-        return self.transaction_manager.commit(tx)
+        return self.transaction_manager.commit(tx, context=context)
 
     # ── Graph Operations (kernel-internal; recorded in event log) ────
     # These are the raw primitives used exclusively by TransactionManager.
@@ -732,6 +750,8 @@ class HCIRWorkspaceState:
         branch_name: str,
         transaction_manager: Any | None = None,
         author: str = "merge",
+        *,
+        context: Any = None,
     ) -> tuple[bool, str | None]:
         """Merge a forked branch into this workspace and return ``(merged, tx_id)``."""
         branch_ws = self._branches.get(branch_name)
@@ -754,7 +774,7 @@ class HCIRWorkspaceState:
                 operations=ops,
                 metadata={"merge_branch": branch_name},
             )
-            result = transaction_manager.commit(tx)
+            result = transaction_manager.commit(tx, context=context)
             tx_id = str(getattr(result, "id", "") or "") or None
             if not result.is_committed:
                 logger.warning("merge_branch('%s') rejected: %s", branch_name, result.annotations)

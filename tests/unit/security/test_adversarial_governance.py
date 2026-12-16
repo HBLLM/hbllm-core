@@ -480,6 +480,12 @@ class TestGovernanceEngineKernelGate:
     def test_safe_capability_executions_authorized_cleanly(self) -> None:
         """Safe non-hazardous capability executions pass cleanly through the kernel pipeline."""
         from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation
+        from hbllm.hcir.kernel.capability_sandboxing import (
+            CapabilityPermissions,
+            IsolationMode,
+            SandboxedCapabilityPolicy,
+            TrustLevel,
+        )
         from hbllm.hcir.kernel.services import KernelServices
 
         class _TempSensorExecutor:
@@ -493,6 +499,17 @@ class TestGovernanceEngineKernelGate:
         ws = HCIRWorkspaceState()
         services = KernelServices.create_default(ws)
         assert services.capability_resolver is not None
+        assert services.capability_resolver.sandbox_manager is not None
+        services.capability_resolver.sandbox_manager.register_policy(
+            SandboxedCapabilityPolicy(
+                capability_name="sensor.read_temperature",
+                provider_id="temp_sensor_mock",
+                trust_level=TrustLevel.SYSTEM,
+                isolation_mode=IsolationMode.IN_PROCESS,
+                permissions=CapabilityPermissions(),
+                required_permissions=set(),
+            )
+        )
         services.capability_resolver.register(
             CapabilityImplementation(
                 capability_name="sensor.read_temperature",

@@ -151,12 +151,14 @@ class CapabilityResolver:
         self,
         sandbox_manager: CapabilitySandboxManager | None = None,
         health_registry: Any | None = None,
+        strict_sandbox: bool = False,
     ) -> None:
         # capability_name → list of implementations (sorted by priority desc)
         self._registry: dict[str, list[CapabilityImplementation]] = {}
         self._total_cost: int = 0
         self.sandbox_manager = sandbox_manager
         self.health_registry = health_registry
+        self._strict_sandbox = strict_sandbox
 
     def register(self, impl: CapabilityImplementation) -> None:
         """Register a capability implementation.
@@ -339,27 +341,44 @@ class CapabilityResolver:
         # ── Sandbox Policy Enforcement ──
         timeout = timeout_override
         policy: Any | None = None
-        if self.sandbox_manager is not None:
-            policy = self.sandbox_manager.get_policy(capability_name, impl.implementation_id)
-            if policy is None:
-                # If no explicit policy registered, check if implementation is explicitly declared safe/internal
-                is_safe = bool({"safe", "read_only", "internal"} & set(impl.tags))
-                if not is_safe:
-                    logger.warning(
-                        "Sandbox policy violation: unverified capability '%s:%s' has no registered security policy",
-                        capability_name,
-                        impl.implementation_id,
+        if self.sandbox_manager is None:
+            if self._strict_sandbox:
+                logger.warning(
+                    "Sandbox policy violation: strict mode blocked '%s:%s' without SandboxManager",
+                    capability_name,
+                    impl.implementation_id,
+                )
+                return {
+                    "error": (
+                        f"Sandbox policy violation: strict mode requires CapabilitySandboxManager "
+                        f"for '{capability_name}'"
                     )
-                    return {
-                        "error": (
-                            f"Sandbox policy violation: unverified capability '{capability_name}' "
-                            "has no registered security policy or permission specification"
-                        )
-                    }
+                }
+        else:
+            policy = self.sandbox_manager.get_policy(capability_name, impl.implementation_id)
+            effective_perms: set[str] = {str(p).lower() for p in impl.required_permissions}
+            param_keys = {str(k).lower() for k in params} if isinstance(params, dict) else set()
+            if {"cmd", "command", "argv"} & param_keys:
+                effective_perms.add("subprocess")
+            if {"url", "uri"} & param_keys:
+                effective_perms.add("network")
+            if "code" in param_keys and (
+                capability_name.startswith("code.") or "python" in capability_name
+            ):
+                effective_perms.add("subprocess")
 
-            # Effective permissions come ONLY from the implementation
-            # manifest — never from call arguments (WP6.2).
-            effective_perms: set[str] = set(impl.required_permissions)
+            if policy is None:
+                logger.warning(
+                    "Sandbox policy violation: unverified capability '%s:%s' has no registered security policy",
+                    capability_name,
+                    impl.implementation_id,
+                )
+                return {
+                    "error": (
+                        f"Sandbox policy violation: unverified capability '{capability_name}' "
+                        "has no registered security policy"
+                    )
+                }
 
             for perm in effective_perms:
                 if not self.sandbox_manager.check_permission(
@@ -384,9 +403,58 @@ class CapabilityResolver:
                 timeout = policy.resource_limits.timeout_seconds
 
         try:
-            # Non-SYSTEM capabilities execute through the sandboxed child
-            # process (WP6.2): subprocess isolation, resource limits, audit hooks.
-            if policy is not None and getattr(policy, "trust_level", None) != "system":
+            # Tier 2 physical process isolation enforcement (evaluated before SandboxedExecutor
+            # so SUBPROCESS + code requests never fall through without strict isolation).
+            isolation_val = (
+                getattr(
+                    getattr(policy, "isolation_mode", None),
+                    "value",
+                    getattr(policy, "isolation_mode", None),
+                )
+                if policy is not None
+                else None
+            )
+            is_raw_python_cap = bool(
+                getattr(impl.executor, "executes_raw_python", False)
+                or capability_name in ("code.runner", "execution.python_sandbox", "code.execute")
+            )
+            if (
+                policy is not None
+                and isolation_val == "subprocess"
+                and is_raw_python_cap
+                and isinstance(params, dict)
+                and isinstance(params.get("code"), str)
+            ):
+                from hbllm.hcir.kernel.capability_sandboxing import TrustLevel
+                from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
+
+                val_fn = getattr(impl.executor, "validate_params", None)
+                if callable(val_fn):
+                    val_fn(params)
+
+                limits = policy.resource_limits
+                perms = policy.permissions
+                sandbox_timeout = timeout or limits.timeout_seconds or 5.0
+                strict_limits = bool(getattr(limits, "strict_resource_limits", False))
+                strict_net_iso = strict_limits or (policy.trust_level != TrustLevel.SYSTEM)
+                res = await run_sandboxed_python(
+                    params["code"],
+                    timeout=sandbox_timeout,
+                    max_memory_mb=limits.max_memory_mb,
+                    max_cpu_seconds=max(1, int(limits.max_cpu_seconds)),
+                    allow_filesystem=bool(getattr(perms, "allow_filesystem", False)),
+                    allow_subprocess=bool(getattr(perms, "allow_subprocess", False)),
+                    disable_network=not getattr(perms, "allow_network", False),
+                    strict_isolation=strict_net_iso,
+                    strict_rlimits=strict_limits,
+                )
+                result = {
+                    "status": res.status,
+                    "output": res.output,
+                    "error": res.error,
+                    "sandboxed": True,
+                }
+            elif policy is not None:
                 from hbllm.hcir.kernel.capability_sandboxing import (
                     SandboxedExecutor,
                     TrustLevel,
@@ -402,29 +470,10 @@ class CapabilityResolver:
                     if budget is not None:
                         self._total_cost += impl.estimated_cost
                     return result
-
-            # Tier 2 physical process isolation enforcement
-            if (
-                policy is not None
-                and getattr(policy, "isolation_mode", None) == "subprocess"
-                and "code" in params
-            ):
-                from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
-
-                sandbox_timeout = timeout or 5.0
-                max_mem = policy.resource_limits.max_memory_mb if policy else 256
-                disable_net = not getattr(policy.permissions, "allow_network", False)
-                res = await run_sandboxed_python(
-                    params["code"],
-                    timeout=sandbox_timeout,
-                    max_memory_mb=max_mem,
-                    disable_network=disable_net,
-                )
-                result = {
-                    "status": res.status,
-                    "output": res.output,
-                    "error": res.error,
-                }
+                if timeout is not None and timeout > 0:
+                    result = await asyncio.wait_for(impl.executor.execute(params), timeout=timeout)
+                else:
+                    result = await impl.executor.execute(params)
             elif timeout is not None and timeout > 0:
                 result = await asyncio.wait_for(impl.executor.execute(params), timeout=timeout)
             else:

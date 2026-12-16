@@ -418,7 +418,7 @@ async def test_hb014_failed_capability_not_in_executed_capabilities() -> None:
         instructions=[
             Instruction(
                 opcode=Opcode.EXECUTE,
-                params={"capability": "math.mock_fail", "params": {}, "target": "$r0"},
+                params={"capability": "math.mock_fail", "params": {}, "bind": "$r0"},
             ),
             Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
         ]

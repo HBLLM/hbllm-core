@@ -180,6 +180,8 @@ class TransactionManager:
         max_log_size: int = 10_000,
         unsafe_allow_unverified: bool = False,
         require_context: bool = False,
+        authority_registry: Any | None = None,
+        require_envelope: bool = False,
     ) -> None:
         self._workspace = workspace
         self._verification_stages: list[IVerificationStage]
@@ -222,6 +224,8 @@ class TransactionManager:
         self._quarantined: bool = False
         self._quarantine_reason: str | None = None
         self._require_context: bool = require_context
+        self._authority_registry: Any | None = authority_registry
+        self._require_envelope: bool = require_envelope
         attach = getattr(workspace, "attach_transaction_manager", None)
         if callable(attach):
             attach(self)
@@ -250,6 +254,7 @@ class TransactionManager:
         verification_stages: list[IVerificationStage] | None = None,
         suppress_events: bool = False,
         require_context: bool | None = None,
+        require_envelope: bool | None = None,
     ) -> TransactionManager:
         """Create a sibling commit authority for a related workspace
         (simulation branch, replay, or tier workspace) sharing this
@@ -265,6 +270,10 @@ class TransactionManager:
             event_bus=None if suppress_events else self._event_bus,
             unsafe_allow_unverified=self.unverified,
             require_context=self._require_context if require_context is None else require_context,
+            authority_registry=self._authority_registry,
+            require_envelope=(
+                self._require_envelope if require_envelope is None else require_envelope
+            ),
         )
 
     @property
@@ -327,6 +336,9 @@ class TransactionManager:
         *,
         storage_precondition: Callable[[], None] | None = None,
         external_fence_store: Any = None,
+        require_context: bool | None = None,
+        require_envelope: bool | None = None,
+        authority_registry: Any | None = None,
     ) -> HCIRTransaction:
         """Process a transaction through the verification pipeline and commit.
 
@@ -344,6 +356,9 @@ class TransactionManager:
                     self._verification_stages,
                     storage_precondition=storage_precondition,
                     external_fence_store=external_fence_store,
+                    require_context=require_context,
+                    require_envelope=require_envelope,
+                    authority_registry=authority_registry,
                 )
             finally:
                 self._local.commit_depth = depth
@@ -396,6 +411,9 @@ class TransactionManager:
         normalize: bool = True,
         storage_precondition: Callable[[], None] | None = None,
         external_fence_store: Any = None,
+        require_context: bool | None = None,
+        require_envelope: bool | None = None,
+        authority_registry: Any | None = None,
     ) -> HCIRTransaction:
         # Invariant #1: don't re-process committed/rejected transactions
         if transaction.status in (TransactionStatus.COMMITTED, TransactionStatus.REJECTED):
@@ -413,7 +431,13 @@ class TransactionManager:
             self._mark_rejected(transaction, "WorkspaceQuarantined")
             return transaction
 
-        if not self._validate_context(transaction, context):
+        if not self._validate_context(
+            transaction,
+            context,
+            require_context=require_context,
+            require_envelope=require_envelope,
+            authority_registry=authority_registry,
+        ):
             self._mark_rejected(transaction, "IdentityBridge")
             return transaction
 
@@ -668,102 +692,192 @@ class TransactionManager:
                 return self._mark_rejected(transaction, stage_name)
         return True
 
-    def _validate_context(self, transaction: HCIRTransaction, context: Any) -> bool:
-        """Enforce tenant, branch, and authority-chain consistency when context is supplied."""
-        if context is None:
-            if self._require_context:
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="IdentityBridge",
-                        assertion="Explicit transaction context is required by policy",
-                        severity="error",
-                    )
+    def _validate_context(
+        self,
+        transaction: HCIRTransaction,
+        context: Any,
+        *,
+        require_context: bool | None = None,
+        require_envelope: bool | None = None,
+        authority_registry: Any | None = None,
+    ) -> bool:
+        """Enforce tenant, branch, principal provenance, and cryptographic authority."""
+
+        def _reject_ctx(msg: str) -> bool:
+            transaction.annotations.append(
+                TransactionAnnotation(
+                    author="IdentityBridge",
+                    assertion=msg,
+                    severity="error",
                 )
-                return False
+            )
+            return False
+
+        eff_require_context = self._require_context or bool(require_context)
+        eff_require_envelope = self._require_envelope or bool(require_envelope)
+        if authority_registry is not None:
+            if self._authority_registry is None:
+                return _reject_ctx("TransactionManager has no attached authority_registry")
+            if authority_registry is not self._authority_registry:
+                return _reject_ctx(
+                    "Caller authority_registry mismatches canonical TransactionManager authority_registry"
+                )
+        eff_reg = self._authority_registry
+
+        if context is None:
+            if eff_require_context or eff_require_envelope:
+                return _reject_ctx("Explicit transaction context is required by policy")
             return True
         from hbllm.hcir.context import HCIRExecutionContext
         from hbllm.hcir.kernel.transaction_envelope import KernelTransactionEnvelope
 
         ws_tenant = self._workspace.tenant_id
         tx_tenant = transaction.tenant_id
+        tx_meta = transaction.metadata if isinstance(transaction.metadata, dict) else {}
+        tx_grant_id = tx_meta.get("commit_grant")
 
         exec_ctx: HCIRExecutionContext | None = None
+        has_system_scope = False
         if isinstance(context, KernelTransactionEnvelope):
+            if eff_reg is not None:
+                verify_detailed = getattr(eff_reg, "verify_envelope_detailed", None)
+                if callable(verify_detailed):
+                    ok, reason = verify_detailed(
+                        context,
+                        transaction=transaction,
+                        workspace=self._workspace,
+                        consume_nonce=False,
+                    )
+                    if not ok:
+                        return _reject_ctx(reason or "Envelope authority_token verification failed")
+                elif not eff_reg.verify_envelope(
+                    context,
+                    transaction=transaction,
+                    workspace=self._workspace,
+                    consume_nonce=False,
+                ):
+                    return _reject_ctx("Envelope authority_token verification failed")
+            elif eff_require_envelope:
+                return _reject_ctx(
+                    "Kernel envelope enforcement requires a configured authority_registry"
+                )
             exec_ctx = context.execution_context
-            if context.branch_mode != self._workspace.branch_mode:
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="IdentityBridge",
-                        assertion=(
-                            f"Envelope branch_mode '{context.branch_mode}' does not match "
-                            f"workspace branch_mode '{self._workspace.branch_mode}'"
-                        ),
-                        severity="error",
-                    )
-                )
-                return False
-            auth_tenant = context.authority_chain.tenant
-            ctx_tenant = exec_ctx.tenant_scope.tenant_id
-            if ctx_tenant not in (None, "default") and auth_tenant not in (
-                None,
-                "default",
-                ctx_tenant,
+            chain = context.authority_chain
+            for field_name in (
+                "requestor",
+                "tenant",
+                "executive",
+                "kernel",
+                "capability",
+                "actuator",
             ):
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="IdentityBridge",
-                        assertion=(
-                            f"Authority chain tenant '{auth_tenant}' mismatches "
-                            f"execution context tenant '{ctx_tenant}'"
-                        ),
-                        severity="error",
-                    )
+                raw_val = getattr(chain, field_name, None)
+                if not isinstance(raw_val, str) or not raw_val.strip():
+                    return _reject_ctx(f"Authority chain field '{field_name}' must be non-empty")
+            if not isinstance(context.capability_name, str) or not context.capability_name.strip():
+                return _reject_ctx("Envelope capability_name must be a non-empty string")
+            if context.branch_mode != self._workspace.branch_mode:
+                return _reject_ctx(
+                    f"Envelope branch_mode '{context.branch_mode}' does not match "
+                    f"workspace branch_mode '{self._workspace.branch_mode}'"
                 )
-                return False
+            env_meta = context.metadata if isinstance(context.metadata, dict) else {}
+            env_grant_id = env_meta.get("authority_grant")
+            if tx_grant_id is not None and env_grant_id != tx_grant_id:
+                return _reject_ctx(
+                    "Transaction commit_grant mismatches signed envelope authority_grant"
+                )
+            has_system_scope = bool(eff_reg is not None and eff_reg.authorizes_system(env_grant_id))
+            auth_tenant = chain.tenant
+            ctx_tenant = exec_ctx.tenant_scope.tenant_id
+            if auth_tenant == "system":
+                if not has_system_scope:
+                    return _reject_ctx(
+                        "Authority chain system tenant requires a verified system_scope grant"
+                    )
+            elif auth_tenant != ctx_tenant:
+                return _reject_ctx(
+                    f"Authority chain tenant '{auth_tenant}' mismatches "
+                    f"execution context tenant '{ctx_tenant}'"
+                )
+            if ws_tenant not in (None, "default") and auth_tenant != ws_tenant:
+                if not (auth_tenant == "system" and has_system_scope):
+                    return _reject_ctx(
+                        f"Authority chain tenant '{auth_tenant}' mismatches "
+                        f"workspace tenant '{ws_tenant}'"
+                    )
+            if tx_tenant not in (None, "default") and auth_tenant != tx_tenant:
+                if not (auth_tenant == "system" and has_system_scope):
+                    return _reject_ctx(
+                        f"Authority chain tenant '{auth_tenant}' mismatches "
+                        f"transaction tenant '{tx_tenant}'"
+                    )
+
+            raw_ctx_user = getattr(exec_ctx.tenant_scope, "user_id", None)
+            ctx_user = raw_ctx_user.strip() if isinstance(raw_ctx_user, str) else ""
+            ctx_meta = exec_ctx.metadata if isinstance(exec_ctx.metadata, dict) else {}
+            raw_ctx_principal = ctx_meta.get("principal_id")
+            ctx_meta_principal = (
+                raw_ctx_principal.strip() if isinstance(raw_ctx_principal, str) else ""
+            )
+            if ctx_user and ctx_meta_principal and ctx_user != ctx_meta_principal:
+                return _reject_ctx(
+                    "Execution context principal_id conflicts with tenant_scope.user_id"
+                )
+            ctx_principal = ctx_meta_principal or (
+                ctx_user if ctx_user and ctx_user != "default" else ""
+            )
+            if ctx_principal:
+                if ctx_principal.lower() == "anonymous":
+                    return _reject_ctx(
+                        "Anonymous principal rejected at transaction authority boundary"
+                    )
+                if chain.requestor != ctx_principal:
+                    return _reject_ctx(
+                        f"Authority chain requestor '{chain.requestor}' mismatches "
+                        f"authenticated execution context principal '{ctx_principal}'"
+                    )
+            elif eff_reg is not None or eff_require_envelope:
+                return _reject_ctx(
+                    "Authenticated execution context principal is required for signed envelopes"
+                )
         elif isinstance(context, HCIRExecutionContext):
+            if eff_require_envelope or (eff_require_context and eff_reg is not None):
+                return _reject_ctx(
+                    "KernelTransactionEnvelope with verified authority_token is required "
+                    "(bare HCIRExecutionContext rejected)"
+                )
             exec_ctx = context
         else:
-            transaction.annotations.append(
-                TransactionAnnotation(
-                    author="IdentityBridge",
-                    assertion=f"Unsupported transaction context type: {type(context).__name__}",
-                    severity="error",
-                )
-            )
-            return False
+            return _reject_ctx(f"Unsupported transaction context type: {type(context).__name__}")
 
         if exec_ctx is not None:
             ctx_tenant = exec_ctx.tenant_scope.tenant_id
-            if ws_tenant not in (None, "default") and ctx_tenant not in (
-                None,
-                "default",
-                ws_tenant,
-            ):
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="IdentityBridge",
-                        assertion=(
-                            f"Context tenant '{ctx_tenant}' mismatches workspace tenant '{ws_tenant}'"
-                        ),
-                        severity="error",
+            if ws_tenant not in (None, "default") and ctx_tenant != ws_tenant:
+                if not (ctx_tenant == "system" and has_system_scope):
+                    return _reject_ctx(
+                        f"Context tenant '{ctx_tenant}' mismatches workspace tenant '{ws_tenant}'"
                     )
-                )
-                return False
-            if tx_tenant not in (None, "default") and ctx_tenant not in (
-                None,
-                "default",
-                tx_tenant,
-            ):
-                transaction.annotations.append(
-                    TransactionAnnotation(
-                        author="IdentityBridge",
-                        assertion=(
-                            f"Context tenant '{ctx_tenant}' mismatches transaction tenant '{tx_tenant}'"
-                        ),
-                        severity="error",
+            if tx_tenant not in (None, "default") and ctx_tenant != tx_tenant:
+                if not (ctx_tenant == "system" and has_system_scope):
+                    return _reject_ctx(
+                        f"Context tenant '{ctx_tenant}' mismatches transaction tenant '{tx_tenant}'"
                     )
+        if isinstance(context, KernelTransactionEnvelope) and eff_reg is not None:
+            verify_consume = getattr(eff_reg, "verify_envelope_detailed", None)
+            if callable(verify_consume):
+                ok_consume, consume_reason = verify_consume(
+                    context,
+                    transaction=transaction,
+                    workspace=self._workspace,
+                    consume_nonce=True,
                 )
-                return False
+                if not ok_consume:
+                    return _reject_ctx(
+                        consume_reason or "Envelope nonce already consumed (replay rejected)"
+                    )
+            elif not eff_reg.consume_envelope_nonce(context):
+                return _reject_ctx("Envelope nonce already consumed (replay rejected)")
         return True
 
     @staticmethod

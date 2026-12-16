@@ -299,15 +299,28 @@ class SandboxedExecutor:
     async def execute(self, params: dict[str, Any]) -> dict[str, Any]:
         """Execute params in an isolated subprocess with HBLLM_SANDBOX=1 and resource limits."""
 
-        # If python code is passed, run through sandboxed python subprocess runner
-        if "code" in params and isinstance(params["code"], str):
+        # Only run raw Python code snippets directly when no custom capability executor
+        # is bound or the executor explicitly marks `executes_raw_python = True`.
+        raw_py_mode = self.inner_executor is None or getattr(
+            self.inner_executor, "executes_raw_python", False
+        )
+        if raw_py_mode and "code" in params and isinstance(params["code"], str):
+            val_fn = getattr(self.inner_executor, "validate_params", None)
+            if callable(val_fn):
+                val_fn(params)
             from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
 
+            strict_lim = bool(self.resource_limits.strict_resource_limits)
             res = await run_sandboxed_python(
                 code=params["code"],
                 timeout=self.resource_limits.timeout_seconds,
                 max_memory_mb=self.resource_limits.max_memory_mb,
+                max_cpu_seconds=max(1, int(self.resource_limits.max_cpu_seconds)),
+                allow_filesystem=bool(self.permissions.allow_filesystem),
+                allow_subprocess=bool(self.permissions.allow_subprocess),
                 disable_network=not self.permissions.allow_network,
+                strict_isolation=strict_lim,
+                strict_rlimits=strict_lim,
             )
             return {
                 "status": res.status,
@@ -557,10 +570,15 @@ def _sandboxed_child_main(
                 raise PermissionError(f"sandbox denied network operation: {event}")
             if not allow_sub and event.split("(", 1)[0] in {
                 "subprocess.Popen",
+                "_posixsubprocess.fork_exec",
                 "os.system",
                 "os.exec",
+                "os.spawn",
                 "os.posix_spawn",
+                "os.posix_spawnp",
                 "os.fork",
+                "os.vfork",
+                "pty.fork",
             }:
                 raise PermissionError(f"sandbox denied subprocess operation: {event}")
             if not allow_fs:
@@ -590,11 +608,13 @@ def _sandboxed_child_main(
                         raise PermissionError(
                             f"sandbox denied filesystem mutation ({event}): {args}"
                         )
-                elif event == "os.rename":
+                elif event in {"os.rename", "os.symlink", "os.link"}:
                     for p in args[:2]:
                         resolved = os.path.realpath(str(p))
                         if not _within_prefix(resolved, workdir):
-                            raise PermissionError(f"sandbox denied filesystem rename: {p}")
+                            raise PermissionError(
+                                f"sandbox denied filesystem operation ({event}): {p}"
+                            )
 
         sys.addaudithook(_audit)
 

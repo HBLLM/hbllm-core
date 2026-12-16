@@ -71,6 +71,7 @@ class CognitiveSystemConfig:
     sqlite_synchronous_full: bool = True
     postgres_dsn: str | None = None
     postgres_connection: Any | None = None
+    require_commit_envelope: bool = False
 
 
 @dataclass
@@ -214,7 +215,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         )
 
         pipeline.extend(cfg.custom_verification_stages or ())
-
         # 3. Provision kernel services & out-of-core span stores (Single composition root)
         services = KernelServices.create_default(
             workspace=workspace,
@@ -223,6 +223,8 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             commit_authority_registry=authority_registry,
             span_store=pg_span_store,
             span_store_db_path=span_store_db_path,
+            require_context=cfg.require_commit_envelope,
+            require_envelope=cfg.require_commit_envelope,
             **learning_storage_kwargs(cfg, _DEFAULT_DIR_MARKER),
         )
         services.commit_authority_registry = authority_registry

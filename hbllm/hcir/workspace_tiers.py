@@ -1113,12 +1113,16 @@ class TieredWorkspace:
         base = base_manager or self.brain.provision_transaction_manager(
             verification_stages, event_bus
         )
+        base_ws = getattr(base, "workspace", None)
         self.working._tm_template = base
         for ws in (self.brain, self.persistent, self.meta):
-            ws.attach_transaction_manager(base.spawn_for(ws), replace=True)
+            ws.attach_transaction_manager(
+                base if ws is base_ws else base.spawn_for(ws),
+                replace=True,
+            )
         for frame in self.working._frames.values():
             frame.workspace.attach_transaction_manager(
-                base.spawn_for(frame.workspace),
+                base if frame.workspace is base_ws else base.spawn_for(frame.workspace),
                 replace=True,
             )
 

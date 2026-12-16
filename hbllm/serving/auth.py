@@ -72,6 +72,26 @@ def require_authenticated_tenant(request: Request) -> str:
     return tenant_id
 
 
+def resolve_authenticated_principal(request: Request, tenant_id: str) -> str:
+    """Resolve verified principal_id from authenticated request state (fail closed with 401)."""
+    req_state = getattr(request, "state", None)
+    req_tenant = getattr(req_state, "tenant_id", None) if req_state is not None else None
+    if not isinstance(req_tenant, str) or not req_tenant.strip() or req_tenant.strip() != tenant_id:
+        raise HTTPException(status_code=401, detail="Authenticated tenant mismatch")
+    principal = extract_principal_context(request)
+    if (
+        principal.auth_method != "none"
+        and isinstance(principal.principal_id, str)
+        and principal.principal_id.strip()
+        and principal.principal_id.strip().lower() != "anonymous"
+    ):
+        return principal.principal_id.strip()
+    user_id = getattr(req_state, "user_id", None)
+    if isinstance(user_id, str) and user_id.strip() and user_id.strip().lower() != "anonymous":
+        return user_id.strip()
+    raise HTTPException(status_code=401, detail="Authenticated principal context required")
+
+
 def extract_authorized_project_ids(request: Request) -> tuple[str, ...] | None:
     """Return optional project-scope tuple from verified JWT claims, or ``None`` if unscoped."""
     raw = getattr(getattr(request, "state", None), "authorized_project_ids", None)

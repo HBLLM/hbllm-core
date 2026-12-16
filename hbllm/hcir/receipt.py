@@ -29,7 +29,7 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -89,9 +89,11 @@ class ExecutionReceipt:
     input_state_hash: str = ""
     final_state_hash: str = ""
     transactions_committed: list[str] = field(default_factory=list)
+    committed_tx_digests: list[str] = field(default_factory=list)
     transactions_rejected: list[dict[str, str]] = field(default_factory=list)
     compensated_transactions: list[str] = field(default_factory=list)
     compensation_records: list[dict[str, str]] = field(default_factory=list)
+    compensation_digests: list[str] = field(default_factory=list)
     failed_compensations: list[dict[str, str]] = field(default_factory=list)
     capabilities_used: list[str] = field(default_factory=list)
     capabilities_attempted: list[str] = field(default_factory=list)
@@ -100,10 +102,11 @@ class ExecutionReceipt:
     metrics: ExecutionMetrics = field(default_factory=ExecutionMetrics)
     verification_results: list[VerificationStageSummary] = field(default_factory=list)
     outputs: dict[str, Any] = field(default_factory=dict)
+    atomic: bool = True
     success: bool = True
     error: str | None = None
     timestamp: float = field(default_factory=time.time)
-    receipt_version: str = "3"
+    receipt_version: str = "4"
     _sealed_hash: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def _canonical_v2_payload_dict(self) -> dict[str, Any]:
@@ -158,11 +161,25 @@ class ExecutionReceipt:
         )
         return base
 
+    def _canonical_v4_payload_dict(self) -> dict[str, Any]:
+        base = self._canonical_v3_payload_dict()
+        base.update(
+            {
+                "receipt_version": "4",
+                "atomic": bool(self.atomic),
+                "committed_tx_digests": list(self.committed_tx_digests),
+                "compensation_digests": list(self.compensation_digests),
+            }
+        )
+        return base
+
     def _canonical_payload_dict(self) -> dict[str, Any]:
         if self.receipt_version == "2":
             return self._canonical_v2_payload_dict()
         if self.receipt_version == "3":
             return self._canonical_v3_payload_dict()
+        if self.receipt_version == "4":
+            return self._canonical_v4_payload_dict()
         raise ValueError(f"Unsupported receipt_version {self.receipt_version!r}")
 
     def compute_certificate_hash(self) -> str:
@@ -209,7 +226,7 @@ class ExecutionReceipt:
             return False
         if self.receipt_version == "1":
             return len(target) == 16 and self.compute_legacy_v1_hash() == target
-        if self.receipt_version in ("2", "3"):
+        if self.receipt_version in ("2", "3", "4"):
             return len(target) == 64 and self.compute_certificate_hash() == target
         return False
 
@@ -229,9 +246,11 @@ class ExecutionReceipt:
             "input_state_hash": self.input_state_hash,
             "final_state_hash": self.final_state_hash,
             "transactions_committed": list(self.transactions_committed),
+            "committed_tx_digests": list(self.committed_tx_digests),
             "transactions_rejected": copy.deepcopy(self.transactions_rejected),
             "compensated_transactions": list(self.compensated_transactions),
             "compensation_records": copy.deepcopy(self.compensation_records),
+            "compensation_digests": list(self.compensation_digests),
             "failed_compensations": copy.deepcopy(self.failed_compensations),
             "capabilities_used": list(self.capabilities_used),
             "capabilities_attempted": list(self.capabilities_attempted),
@@ -252,11 +271,116 @@ class ExecutionReceipt:
                 for v in self.verification_results
             ],
             "outputs": copy.deepcopy(self.outputs),
+            "atomic": bool(self.atomic),
             "success": self.success,
             "error": self.error,
             "timestamp": self.timestamp,
             "certificate_hash": self.compute_certificate_hash(),
         }
+
+
+def canonical_transaction_digest(tx: Any) -> str:
+    """Compute a deterministic content digest for a committed/compensation transaction."""
+    ops_payload: list[dict[str, Any]] = []
+    for op in getattr(tx, "operations", ()) or ():
+        raw_op = getattr(op, "op", "")
+        ops_payload.append(
+            {
+                "op": str(getattr(raw_op, "value", raw_op)),
+                "node_id": getattr(op, "node_id", None),
+                "edge_id": getattr(op, "edge_id", None),
+                "node_data": _canonicalize_receipt_value(getattr(op, "node_data", None)),
+                "edge_data": _canonicalize_receipt_value(getattr(op, "edge_data", None)),
+                "changes": _canonicalize_receipt_value(getattr(op, "changes", None)),
+            }
+        )
+    payload = {
+        "author": str(getattr(tx, "author", "")),
+        "tenant_id": str(getattr(tx, "tenant_id", "")),
+        "operations": ops_payload,
+    }
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def collect_tx_digests(
+    tx_mgr: Any,
+    committed_tx_ids: Sequence[str],
+    compensation_records: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Return canonical digests for committed transactions and compensations in order."""
+    by_id: dict[str, Any] = {
+        str(getattr(tx, "id", "")): tx for tx in (getattr(tx_mgr, "committed_log", ()) or ())
+    }
+    committed_digests = [
+        canonical_transaction_digest(by_id[tx_id]) if tx_id in by_id else f"missing:{tx_id}"
+        for tx_id in committed_tx_ids
+    ]
+    comp_digests: list[str] = []
+    for rec in compensation_records:
+        comp_id = str(rec.get("compensation_tx_id", ""))
+        comp_digests.append(
+            canonical_transaction_digest(by_id[comp_id])
+            if comp_id in by_id
+            else f"missing:{comp_id}"
+        )
+    return committed_digests, comp_digests
+
+
+def summarize_verification_results(
+    tx_mgr: Any,
+    committed_tx_ids: Sequence[str],
+    rejected_txs: Sequence[Mapping[str, Any]],
+) -> list[VerificationStageSummary]:
+    """Build deterministic verification-stage provenance for an execution or replay."""
+    stages = list(getattr(tx_mgr, "verification_stages", ()) or ())
+    stage_names = [type(stage).__name__ for stage in stages]
+    by_id: dict[str, Any] = {}
+    for log_attr in ("committed_log", "rejected_log"):
+        for tx in getattr(tx_mgr, log_attr, ()) or ():
+            tx_id = str(getattr(tx, "id", ""))
+            if tx_id:
+                by_id[tx_id] = tx
+
+    touched_ids: list[str] = [str(tid) for tid in committed_tx_ids if tid]
+    for rej in rejected_txs:
+        rid = str(rej.get("id") or "")
+        if rid and rid not in touched_ids:
+            touched_ids.append(rid)
+
+    failed_by_stage: dict[str, list[str]] = {name: [] for name in stage_names}
+    for tid in touched_ids:
+        tx = by_id.get(tid)
+        if tx is None:
+            continue
+        is_rejected = (
+            str(getattr(getattr(tx, "status", None), "value", getattr(tx, "status", "")))
+            == "rejected"
+        )
+        for ann in getattr(tx, "annotations", ()) or ():
+            author = str(getattr(ann, "author", ""))
+            sev = str(getattr(ann, "severity", ""))
+            msg = str(getattr(ann, "assertion", ""))
+            if author in failed_by_stage and (is_rejected or sev in ("error", "critical")):
+                failed_by_stage[author].append(msg)
+
+    summaries: list[VerificationStageSummary] = []
+    for name in stage_names:
+        msgs = failed_by_stage.get(name, [])
+        summaries.append(
+            VerificationStageSummary(
+                stage_name=name,
+                passed=not msgs,
+                annotations=list(msgs),
+            )
+        )
+    return summaries
 
 
 class ReceiptStore:

@@ -197,7 +197,7 @@ def _build_construction_bytecode(relation: str, template: str) -> InstructionStr
                 opcode=Opcode.UNIFY,
                 params={
                     "pattern": {"relation": relation, "subject": "?subj", "object": "?obj"},
-                    "bind": "$r0",
+                    "bind_all": "$r0",
                 },
             ),
             Instruction(

@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 from collections.abc import Mapping, Sequence
@@ -21,12 +22,20 @@ from enum import StrEnum
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, _strict_json_dumps
+from hbllm.hcir.capabilities.math_capabilities import (
+    MATH_CAPABILITIES,
+    MathCapabilityExecutor,
+)
 from hbllm.hcir.interpreter import HCIRInterpreter
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.transaction_manager import TransactionManager
 from hbllm.hcir.kernel.verification import BranchModeVerifier
-from hbllm.hcir.receipt import ExecutionReceipt
+from hbllm.hcir.receipt import (
+    ExecutionReceipt,
+    collect_tx_digests,
+    summarize_verification_results,
+)
 from hbllm.hcir.registers import CallFrame
 from hbllm.hcir.types import BranchMode
 from hbllm.hcir.workspace import HCIRWorkspaceState
@@ -41,6 +50,27 @@ class ReplayStatus(StrEnum):
     DIVERGED = "diverged"
     PAUSED = "paused"
     UNVERIFIABLE = "unverifiable"
+
+
+_SIDE_EFFECT_PERMISSIONS: frozenset[str] = frozenset(
+    {
+        "filesystem",
+        "fs",
+        "fs_read",
+        "fs_write",
+        "network",
+        "subprocess",
+        "process",
+        "shell",
+        "db_write",
+        "memory_write",
+        "state_mutation",
+    }
+)
+_UNSAFE_CAPABILITY_TAGS: frozenset[str] = frozenset(
+    {"side_effect", "mutating", "filesystem", "network", "subprocess", "write", "external"}
+)
+_TRUSTED_PURE_MATH_CAPABILITIES: frozenset[str] = frozenset(MATH_CAPABILITIES)
 
 
 class _ReplayCapabilityResolver:
@@ -65,9 +95,74 @@ class _ReplayCapabilityResolver:
                 else:
                     self._recorded[cap] = [val]
 
+    def unconsumed_recorded_calls(self) -> list[dict[str, Any]]:
+        """Return expected recorded capability calls not yet consumed during replay."""
+        return [copy.deepcopy(c) for c in self._recorded_calls]
+
     @staticmethod
     def _is_pure_math_alu(capability: str) -> bool:
-        return capability.startswith("math.")
+        return capability in _TRUSTED_PURE_MATH_CAPABILITIES
+
+    def _validate_pure_math_manifest(self, capability: str) -> tuple[Any, Any] | None:
+        """Verify positive pure-math allowlist, empty permissions, safe tags, and explicit sandbox policy."""
+        if not self._is_pure_math_alu(capability) or self._delegate is None:
+            return None
+        resolve_impl_fn = getattr(self._delegate, "resolve_implementation", None)
+        if not callable(resolve_impl_fn):
+            return None
+        resolved_impl = resolve_impl_fn(capability)
+        if resolved_impl is None:
+            return None
+        impl_perms = list(getattr(resolved_impl, "required_permissions", ()) or ())
+        if impl_perms:
+            return None
+        tags = {str(t).lower() for t in (getattr(resolved_impl, "tags", ()) or ())}
+        if tags & _UNSAFE_CAPABILITY_TAGS:
+            return None
+
+        policies: list[Any] = []
+        sb_mgr = getattr(self._delegate, "sandbox_manager", None)
+        if sb_mgr is not None:
+            impl_id = getattr(resolved_impl, "implementation_id", None)
+            if impl_id and hasattr(sb_mgr, "get_policy"):
+                pol = sb_mgr.get_policy(capability, impl_id)
+                if pol is not None:
+                    policies.append(pol)
+            for pol in getattr(sb_mgr, "_policies", {}).values():
+                if getattr(pol, "capability_name", None) == capability:
+                    policies.append(pol)
+        get_policy = getattr(self._delegate, "get_policy", None)
+        if callable(get_policy):
+            pol = get_policy(capability)
+            if pol is not None:
+                policies.append(pol)
+        pol = getattr(resolved_impl, "policy", None)
+        if pol is not None:
+            policies.append(pol)
+
+        if not policies:
+            return None
+
+        from hbllm.hcir.kernel.capability_sandboxing import TrustLevel
+
+        allowed_trust = {TrustLevel.SYSTEM, TrustLevel.VERIFIED, "system", "verified"}
+        for policy in policies:
+            if getattr(policy, "trust_level", None) not in allowed_trust:
+                return None
+            if list(getattr(policy, "required_permissions", ()) or ()):
+                return None
+            perms_obj = getattr(policy, "permissions", None)
+            if perms_obj is None or any(
+                bool(getattr(perms_obj, attr, False))
+                for attr in (
+                    "allow_filesystem",
+                    "allow_network",
+                    "allow_subprocess",
+                    "allow_db_write",
+                )
+            ):
+                return None
+        return resolved_impl, policies[0]
 
     async def resolve(self, capability: str) -> Any:
         if any(str(c.get("capability")) == capability for c in self._recorded_calls):
@@ -79,7 +174,8 @@ class _ReplayCapabilityResolver:
             and self._is_pure_math_alu(capability)
             and self._delegate is not None
         ):
-            return await self._delegate.resolve(capability)
+            validated = self._validate_pure_math_manifest(capability)
+            return validated[0] if validated is not None else None
         return None
 
     async def resolve_and_execute(
@@ -114,7 +210,50 @@ class _ReplayCapabilityResolver:
             and self._is_pure_math_alu(capability)
             and self._delegate is not None
         ):
-            return await self._delegate.resolve_and_execute(capability, params)
+            validated = self._validate_pure_math_manifest(capability)
+            if validated is not None:
+                impl, policy = validated
+                executor = getattr(impl, "executor", None)
+                if executor is not None and callable(getattr(executor, "execute", None)):
+                    from hbllm.hcir.kernel.capability_sandboxing import (
+                        CapabilityPermissions,
+                        CapabilityResourceLimits,
+                        SandboxedExecutor,
+                        TrustLevel,
+                    )
+
+                    limits = getattr(policy, "resource_limits", None)
+                    timeout = float(getattr(limits, "timeout_seconds", 0.0) or 0.0) or 5.0
+                    is_builtin_sys = isinstance(executor, MathCapabilityExecutor) and getattr(
+                        policy, "trust_level", None
+                    ) in (TrustLevel.SYSTEM, "system")
+                    try:
+                        if is_builtin_sys:
+                            return await asyncio.wait_for(
+                                executor.execute(dict(params or {})), timeout=timeout
+                            )
+                        sandbox_exec = SandboxedExecutor(
+                            inner_executor=executor,
+                            permissions=getattr(policy, "permissions", None)
+                            or CapabilityPermissions(),
+                            resource_limits=limits
+                            or CapabilityResourceLimits(timeout_seconds=timeout),
+                        )
+                        return await asyncio.wait_for(
+                            sandbox_exec.execute(dict(params or {})), timeout=timeout
+                        )
+                    except (TimeoutError, asyncio.TimeoutError):
+                        return {
+                            "error": f"Replay math capability '{capability}' timed out after {timeout}s"
+                        }
+                    except Exception as exc:
+                        return {"error": f"Execution failed: {exc}"}
+            return {
+                "error": (
+                    f"Replay mode blocks math capability '{capability}' without verified "
+                    "pure-math manifest and zero-permission sandbox policy"
+                )
+            }
         return {"error": f"Replay mode blocks unrecorded live capability '{capability}'"}
 
 
@@ -234,13 +373,14 @@ class ReplayDebugger:
             ]
 
         if strict and (
-            expected.receipt_version in ("1", "2")
+            expected.receipt_version in ("1", "2", "3")
             or not expected.instruction_stream_full_hash
             or not expected.input_state_hash
             or not expected.final_state_hash
         ):
             return ReplayStatus.UNVERIFIABLE, [
-                "Incomplete or legacy receipt cannot satisfy strict v3 replay verification"
+                f"Receipt version {expected.receipt_version!r} or missing state/stream hashes "
+                "cannot satisfy strict v4 replay verification (lacks semantic tx/compensation digests and atomic provenance)"
             ]
 
         if expected.input_snapshot_version != 0 and initial_ver != expected.input_snapshot_version:
@@ -300,23 +440,129 @@ class ReplayDebugger:
             expected.capability_calls
         ):
             mismatches.append("Capability call trace diverged from expected receipt")
+        check_v4_provenance = expected.receipt_version not in ("1", "2", "3")
+        if check_v4_provenance and bool(actual.atomic) != bool(expected.atomic):
+            mismatches.append(
+                f"Execution atomic mode mismatch: expected {expected.atomic}, got {actual.atomic}"
+            )
         if len(actual.transactions_committed) != len(expected.transactions_committed):
             mismatches.append(
                 f"Committed transaction count mismatch: expected "
                 f"{len(expected.transactions_committed)}, got {len(actual.transactions_committed)}"
             )
-        if _strict_json_dumps(actual.transactions_rejected) != _strict_json_dumps(
-            expected.transactions_rejected
-        ):
+        elif check_v4_provenance and actual.committed_tx_digests != expected.committed_tx_digests:
+            mismatches.append("Committed transaction semantics diverged from expected receipt")
+        norm_act_rej = [
+            {k: v for k, v in r.items() if k != "id"} if isinstance(r, Mapping) else r
+            for r in actual.transactions_rejected
+        ]
+        norm_exp_rej = [
+            {k: v for k, v in r.items() if k != "id"} if isinstance(r, Mapping) else r
+            for r in expected.transactions_rejected
+        ]
+        if _strict_json_dumps(norm_act_rej) != _strict_json_dumps(norm_exp_rej):
             mismatches.append("Rejected transaction semantics diverged from expected receipt")
+
+        def _norm_tx_seq(rcpt: ExecutionReceipt, tx_ids: Sequence[str]) -> list[tuple[str, Any]]:
+            tx_idx = {tid: idx for idx, tid in enumerate(rcpt.transactions_committed)}
+            return [("idx", tx_idx[tid]) if tid in tx_idx else ("raw", tid) for tid in tx_ids]
+
+        def _norm_comp_records(rcpt: ExecutionReceipt) -> list[tuple[Any, int]]:
+            tx_idx = {tid: idx for idx, tid in enumerate(rcpt.transactions_committed)}
+            out: list[tuple[Any, int]] = []
+            for pos, rec in enumerate(rcpt.compensation_records):
+                oid = str(rec.get("original_tx_id", ""))
+                ref: Any = ("idx", tx_idx[oid]) if oid in tx_idx else ("raw", oid)
+                out.append((ref, pos))
+            return out
+
         if len(actual.compensated_transactions) != len(expected.compensated_transactions):
             mismatches.append(
                 f"Compensated transaction count mismatch: expected "
                 f"{len(expected.compensated_transactions)}, got {len(actual.compensated_transactions)}"
             )
+        elif _norm_tx_seq(actual, actual.compensated_transactions) != _norm_tx_seq(
+            expected, expected.compensated_transactions
+        ):
+            mismatches.append("Compensated transaction order/target diverged from expected receipt")
+        if len(actual.compensation_records) != len(expected.compensation_records):
+            mismatches.append("Compensation record count diverged from expected receipt")
+        elif _norm_comp_records(actual) != _norm_comp_records(expected):
+            mismatches.append("Compensation record mapping diverged from expected receipt")
+        elif check_v4_provenance and actual.compensation_digests != expected.compensation_digests:
+            mismatches.append("Compensation transaction semantics diverged from expected receipt")
         if len(actual.failed_compensations) != len(expected.failed_compensations):
             mismatches.append("Failed compensation count diverged from expected receipt")
-        if actual.outputs != expected.outputs:
+        elif actual.failed_compensations:
+            act_fc = [str(r.get("reason", "")) for r in actual.failed_compensations]
+            exp_fc = [str(r.get("reason", "")) for r in expected.failed_compensations]
+            if _strict_json_dumps(act_fc) != _strict_json_dumps(exp_fc):
+                mismatches.append("Failed compensation reasons diverged from expected receipt")
+        if (actual.error or "") != (expected.error or ""):
+            mismatches.append(
+                f"Execution error mismatch: expected {expected.error!r}, got {actual.error!r}"
+            )
+
+        def _serialize_verif(items: Sequence[Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "stage": str(getattr(v, "stage_name", "")),
+                    "passed": bool(getattr(v, "passed", False)),
+                    "annotations": list(getattr(v, "annotations", ()) or ()),
+                }
+                for v in items
+            ]
+
+        if _strict_json_dumps(_serialize_verif(actual.verification_results)) != _strict_json_dumps(
+            _serialize_verif(expected.verification_results)
+        ):
+            mismatches.append("Verification results diverged from expected receipt")
+
+        exp_raw = dict(expected.outputs or {})
+        act_raw = dict(actual.outputs or {})
+        if "branch_mode" in exp_raw:
+            exp_bm = str(exp_raw["branch_mode"])
+            if exp_bm not in {m.value for m in BranchMode}:
+                mismatches.append(f"Invalid expected branch_mode provenance: {exp_bm!r}")
+        for prov_key in ("tenant_id", "scope_key"):
+            if prov_key in exp_raw and _strict_json_dumps(
+                act_raw.get(prov_key)
+            ) != _strict_json_dumps(exp_raw.get(prov_key)):
+                mismatches.append(
+                    f"Output provenance {prov_key!r} mismatch: "
+                    f"expected {exp_raw.get(prov_key)!r}, got {act_raw.get(prov_key)!r}"
+                )
+        ignore_keys = {"branch_mode"}
+        for prov_key in ("tenant_id", "scope_key"):
+            if prov_key not in exp_raw:
+                ignore_keys.add(prov_key)
+
+        def _norm_outputs(rcpt: ExecutionReceipt, raw: Mapping[str, Any]) -> dict[str, Any]:
+            out = copy.deepcopy(dict(raw))
+            results_list = out.get("results")
+            if isinstance(results_list, list):
+                tx_idx = {tid: idx for idx, tid in enumerate(rcpt.transactions_committed)}
+                rej_idx = {
+                    str(r.get("id")): idx
+                    for idx, r in enumerate(rcpt.transactions_rejected)
+                    if isinstance(r, Mapping) and r.get("id")
+                }
+                for entry in results_list:
+                    if isinstance(entry, dict) and "tx_id" in entry:
+                        tid = str(entry["tx_id"])
+                        if tid in tx_idx:
+                            entry["tx_id"] = f"__committed_tx_{tx_idx[tid]}__"
+                        elif tid in rej_idx:
+                            entry["tx_id"] = f"__rejected_tx_{rej_idx[tid]}__"
+                        elif tid:
+                            entry["tx_id"] = "__volatile_tx_id__"
+            return out
+
+        exp_cmp = _norm_outputs(
+            expected, {k: v for k, v in exp_raw.items() if k not in ignore_keys}
+        )
+        act_cmp = _norm_outputs(actual, {k: v for k, v in act_raw.items() if k not in ignore_keys})
+        if _strict_json_dumps(act_cmp) != _strict_json_dumps(exp_cmp):
             mismatches.append("Outputs diverged from expected receipt")
         if mismatches:
             return ReplayStatus.DIVERGED, mismatches
@@ -332,6 +578,8 @@ class ReplayDebugger:
         initial_workspace: HCIRWorkspaceState | None = None,
         *,
         allow_live_math_alu: bool = False,
+        allow_recorded_override: bool = False,
+        strict: bool = True,
     ) -> ReplayStepSequence:
         """Replay an instruction stream step-by-step in an isolated REPLAY branch."""
         base_ws = initial_workspace or self._services.workspace
@@ -339,26 +587,37 @@ class ReplayDebugger:
         input_state_hash = base_ws.graph.content_hash()
         replay_ws = base_ws.fork(branch_name, mode=BranchMode.REPLAY)
         replay_tx_mgr = self._build_replay_transaction_manager(replay_ws)
+        override_rejected = (
+            recorded_outcomes is not None
+            and expected_receipt is not None
+            and bool(expected_receipt.capability_calls)
+            and not allow_recorded_override
+        )
         recorded_calls = (
             list(expected_receipt.capability_calls)
             if (
-                recorded_outcomes is None
-                and expected_receipt is not None
+                expected_receipt is not None
                 and expected_receipt.capability_calls
+                and (recorded_outcomes is None or not allow_recorded_override)
             )
             else None
+        )
+        replay_resolver = _ReplayCapabilityResolver(
+            self._services.capability_resolver,
+            None if override_rejected else recorded_outcomes,
+            recorded_calls=recorded_calls,
+            allow_live_math_alu=allow_live_math_alu,
         )
         replay_services = KernelServices(
             workspace=replay_ws,
             transaction_manager=replay_tx_mgr,
-            capability_resolver=_ReplayCapabilityResolver(
-                self._services.capability_resolver,
-                recorded_outcomes,
-                recorded_calls=recorded_calls,
-                allow_live_math_alu=allow_live_math_alu,
-            ),  # type: ignore[arg-type]
+            capability_resolver=replay_resolver,  # type: ignore[arg-type]
             scheduler=KernelInstructionScheduler(),
             tiered_workspace=None,
+            commit_authority_registry=(
+                getattr(self._services, "commit_authority_registry", None)
+                or getattr(replay_tx_mgr, "_authority_registry", None)
+            ),
         )
         interpreter = HCIRInterpreter(replay_ws, replay_services)
         steps: list[ReplayStepResult] = []
@@ -402,9 +661,25 @@ class ReplayDebugger:
             return True
 
         actual_receipt: ExecutionReceipt | None = None
+        use_atomic = not stop_on_breakpoint and (
+            expected_receipt.atomic if expected_receipt is not None else True
+        )
+        resolved_tenant = (replay_ws.tenant_id or "default").strip() or "default"
+        resolved_scope = f"{resolved_tenant}:{base_ws.branch_name}"
         try:
-            res = await interpreter.execute(stream, step_hook=_on_step, atomic=False)
+            res = await interpreter.execute(stream, step_hook=_on_step, atomic=use_atomic)
             evt0 = res.events[0] if res.events else {}
+            tx_committed_ids = list(evt0.get("committed_tx_ids", [])) or [
+                tx.id for tx in replay_tx_mgr.committed_log
+            ]
+            rejected_txs = list(evt0.get("rejected_txs", []))
+            comp_records = list(evt0.get("compensation_records", []))
+            committed_digests, comp_digests = collect_tx_digests(
+                replay_tx_mgr, tx_committed_ids, comp_records
+            )
+            verification_results = summarize_verification_results(
+                replay_tx_mgr, tx_committed_ids, rejected_txs
+            )
             actual_receipt = ExecutionReceipt(
                 author=stream.author,
                 instruction_stream_hash=stream.compute_hash(),
@@ -414,24 +689,34 @@ class ReplayDebugger:
                 final_snapshot_version=replay_ws.snapshot_manager.current_version,
                 input_state_hash=input_state_hash,
                 final_state_hash=replay_ws.graph.content_hash(),
-                transactions_committed=list(evt0.get("committed_tx_ids", []))
-                or [tx.id for tx in replay_tx_mgr.committed_log],
-                transactions_rejected=list(evt0.get("rejected_txs", [])),
+                transactions_committed=tx_committed_ids,
+                committed_tx_digests=committed_digests,
+                transactions_rejected=rejected_txs,
                 compensated_transactions=list(evt0.get("compensated_tx_ids", [])),
-                compensation_records=list(evt0.get("compensation_records", [])),
+                compensation_records=comp_records,
+                compensation_digests=comp_digests,
                 failed_compensations=list(evt0.get("failed_compensations", [])),
                 capabilities_used=list(evt0.get("capabilities_used", [])),
                 capabilities_attempted=list(evt0.get("capabilities_attempted", [])),
                 capabilities_failed=list(evt0.get("capabilities_failed", [])),
                 capability_calls=list(evt0.get("capability_calls", [])),
                 metrics=res.metrics,
+                verification_results=verification_results,
                 outputs={
                     "results": evt0.get("results", []),
                     "return_value": evt0.get("return_value"),
                     "registers": evt0.get("registers", {}),
+                    "branch_mode": str(replay_ws.branch_mode.value),
+                    "tenant_id": resolved_tenant,
+                    "scope_key": resolved_scope,
                 }
                 if evt0
-                else {},
+                else {
+                    "branch_mode": str(replay_ws.branch_mode.value),
+                    "tenant_id": resolved_tenant,
+                    "scope_key": resolved_scope,
+                },
+                atomic=bool(evt0.get("atomic", use_atomic)),
                 success=res.success,
                 error=res.error,
             )
@@ -444,8 +729,20 @@ class ReplayDebugger:
             status = ReplayStatus.PAUSED
         elif expected_receipt is not None and actual_receipt is not None:
             status, mismatches = self._compare_receipts(
-                expected_receipt, actual_receipt, initial_ver
+                expected_receipt, actual_receipt, initial_ver, strict=strict
             )
+            if override_rejected:
+                mismatches.append(
+                    "recorded_outcomes cannot override expected_receipt.capability_calls "
+                    "without allow_recorded_override=True"
+                )
+                status = ReplayStatus.DIVERGED
+            unconsumed = replay_resolver.unconsumed_recorded_calls()
+            if unconsumed:
+                mismatches.append(
+                    f"{len(unconsumed)} expected recorded capability call(s) were not replayed"
+                )
+                status = ReplayStatus.DIVERGED
             if status == ReplayStatus.MATCHED:
                 logger.info("Replay verified match for receipt %s", expected_receipt.execution_id)
             else:

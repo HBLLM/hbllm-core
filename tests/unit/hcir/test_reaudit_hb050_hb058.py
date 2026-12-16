@@ -903,8 +903,8 @@ async def test_hb058_hb019_receipt_version_migration_strict_replay_and_observati
     tampered_golden_v2.outputs["return_value"] = 43
     assert tampered_golden_v2.verify_certificate_hash(pinned_historical_v2_digest) is False
 
-    default_v3 = ExecutionReceipt(execution_id="rcpt_v3_new", outputs={"return_value": 42})
-    assert default_v3.receipt_version == "3"
+    default_rcpt = ExecutionReceipt(execution_id="rcpt_v4_new", outputs={"return_value": 42})
+    assert default_rcpt.receipt_version == "4"
 
     # Strict ReplayDebugger rejects v2 receipt as UNVERIFIABLE and checks call/tx trace equality
     ws = HCIRWorkspaceState()

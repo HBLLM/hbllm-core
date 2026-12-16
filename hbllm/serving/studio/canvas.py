@@ -772,10 +772,15 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"De-render failed: {exc}") from exc
 
-    commit_res = ws.commit_operations(
+    from hbllm.serving.studio.helpers import commit_studio_request_operations
+
+    commit_res = commit_studio_request_operations(
+        ws,
         de_res.operations,
-        author="studio_canvas_de_render",
         tenant_id=tenant_id,
+        request=request,
+        author="studio_canvas_de_render",
+        capability_name="studio.canvas.de_render",
     )
     if not commit_res.is_committed:
         raise HTTPException(status_code=422, detail="Symbolic graph commit rejected by verifier")
