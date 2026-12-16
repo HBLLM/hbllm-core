@@ -53,14 +53,53 @@ fn tokenize_surface(text: &str) -> Vec<TokenSpan> {
     out
 }
 
-#[derive(Debug, Clone)]
-enum TemplatePart {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplatePart {
     Literal(String),
     Slot { name: String, optional: bool },
 }
 
-fn parse_template_parts(template: &str) -> Vec<TemplatePart> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchBudget {
+    pub max_input_bytes: usize,
+    pub max_tokens: usize,
+    pub max_template_parts: usize,
+    pub max_slots: usize,
+    pub max_templates: usize,
+    pub max_steps: usize,
+    pub max_pairs: usize,
+}
+
+impl Default for MatchBudget {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 32_768,
+            max_tokens: 128,
+            max_template_parts: 32,
+            max_slots: 8,
+            max_templates: 1_000,
+            max_steps: 4_096,
+            max_pairs: 2_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchStats {
+    pub budget_exceeded: bool,
+    pub reason: String,
+    pub steps_used: usize,
+    pub templates_evaluated: usize,
+    pub truncated_templates: usize,
+    pub rejected_duplicate_slot_templates: usize,
+    pub truncated_tokens: bool,
+}
+
+fn parse_template_parts_checked(template: &str) -> (Vec<TemplatePart>, bool, usize) {
     let mut parts = Vec::new();
+    let mut seen_slots: HashSet<String> = HashSet::new();
+    let mut has_duplicate_slot = false;
+    let mut slot_count = 0usize;
     for raw_part in template.split_whitespace() {
         let trimmed = raw_part.trim();
         if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() > 2 {
@@ -71,6 +110,11 @@ fn parse_template_parts(template: &str) -> Vec<TemplatePart> {
                 (inner.trim().to_string(), false)
             };
             if !name.is_empty() {
+                let norm_slot = name.to_lowercase();
+                if !seen_slots.insert(norm_slot) {
+                    has_duplicate_slot = true;
+                }
+                slot_count += 1;
                 parts.push(TemplatePart::Slot { name, optional });
                 continue;
             }
@@ -79,42 +123,87 @@ fn parse_template_parts(template: &str) -> Vec<TemplatePart> {
             parts.push(TemplatePart::Literal(tok.norm));
         }
     }
-    parts
+    (parts, has_duplicate_slot, slot_count)
 }
 
-/// Align utterance tokens against template parts with backtracking for multi-word slots.
-fn match_parts_recursive(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchStatus {
+    Matched(usize),
+    NoMatch,
+    StepBudgetExceeded,
+}
+
+/// Align utterance tokens against template parts using memoized failed-state chart DP
+/// within explicit step bounds (eliminates exponential backtracking on optional/multi slots).
+#[allow(clippy::too_many_arguments)]
+fn match_parts_memoized(
     parts: &[TemplatePart],
     p_idx: usize,
     tokens: &[TokenSpan],
     t_idx: usize,
     bindings: &mut Vec<(String, String)>,
-) -> Option<usize> {
+    failed_states: &mut HashSet<(usize, usize)>,
+    steps: &mut usize,
+    max_steps: usize,
+) -> MatchStatus {
+    if *steps >= max_steps {
+        return MatchStatus::StepBudgetExceeded;
+    }
+    *steps += 1;
+
     if p_idx == parts.len() {
         return if t_idx == tokens.len() {
-            Some(bindings.len())
+            MatchStatus::Matched(bindings.len())
         } else {
-            None
+            MatchStatus::NoMatch
         };
+    }
+
+    if failed_states.contains(&(p_idx, t_idx)) {
+        return MatchStatus::NoMatch;
+    }
+
+    // Early pruning using minimum remaining required tokens (literals + required slots).
+    let remaining_min_tokens: usize = parts[p_idx..]
+        .iter()
+        .map(|p| match p {
+            TemplatePart::Literal(_) => 1,
+            TemplatePart::Slot { optional, .. } => usize::from(!*optional),
+        })
+        .sum();
+    if t_idx + remaining_min_tokens > tokens.len() {
+        failed_states.insert((p_idx, t_idx));
+        return MatchStatus::NoMatch;
     }
 
     match &parts[p_idx] {
         TemplatePart::Literal(lit) => {
             if t_idx < tokens.len() && tokens[t_idx].norm == *lit {
-                match_parts_recursive(parts, p_idx + 1, tokens, t_idx + 1, bindings)
-            } else {
-                None
+                let res = match_parts_memoized(
+                    parts,
+                    p_idx + 1,
+                    tokens,
+                    t_idx + 1,
+                    bindings,
+                    failed_states,
+                    steps,
+                    max_steps,
+                );
+                if matches!(res, MatchStatus::NoMatch) {
+                    failed_states.insert((p_idx, t_idx));
+                }
+                return res;
             }
+            failed_states.insert((p_idx, t_idx));
+            MatchStatus::NoMatch
         }
         TemplatePart::Slot { name, optional } => {
-            // Try non-empty spans starting from shortest (1 token) or longest if last part.
-            let remaining_min_literals = parts[p_idx + 1..]
+            let remaining_min_after = parts[p_idx + 1..]
                 .iter()
                 .filter(|p| matches!(p, TemplatePart::Literal(_)))
                 .count();
-            let max_end = tokens.len().saturating_sub(remaining_min_literals);
+            let max_end = tokens.len().saturating_sub(remaining_min_after);
 
-            // If at the end of template, allow full remainder to be captured cleanly.
             let try_lengths: Vec<usize> = if p_idx + 1 == parts.len() {
                 let len = tokens.len().saturating_sub(t_idx);
                 if *optional && len == 0 {
@@ -145,14 +234,28 @@ fn match_parts_recursive(
                         .join(" ");
                     bindings.push((name.clone(), captured));
                 }
-                if let Some(res) =
-                    match_parts_recursive(parts, p_idx + 1, tokens, t_idx + span_len, bindings)
-                {
-                    return Some(res);
+                match match_parts_memoized(
+                    parts,
+                    p_idx + 1,
+                    tokens,
+                    t_idx + span_len,
+                    bindings,
+                    failed_states,
+                    steps,
+                    max_steps,
+                ) {
+                    MatchStatus::Matched(res) => return MatchStatus::Matched(res),
+                    MatchStatus::StepBudgetExceeded => {
+                        bindings.truncate(saved_len);
+                        return MatchStatus::StepBudgetExceeded;
+                    }
+                    MatchStatus::NoMatch => {
+                        bindings.truncate(saved_len);
+                    }
                 }
-                bindings.truncate(saved_len);
             }
-            None
+            failed_states.insert((p_idx, t_idx));
+            MatchStatus::NoMatch
         }
     }
 }
@@ -170,51 +273,127 @@ pub type MatchResult = (String, f64, bool, Vec<(String, String)>);
 type AnchorItem<'a> = &'a (Vec<TokenSpan>, String);
 type AnchorBuckets<'a> = HashMap<(usize, String), Vec<AnchorItem<'a>>>;
 
-/// Match an utterance against construction templates `(id, syntactic_template, trigger_tokens, prior_weight)`.
-pub fn match_construction_templates(
+/// Bounded, memoized template matcher returning both ranked matches and budget telemetry.
+pub fn match_construction_templates_bounded(
     utterance: &str,
     templates: &[(String, String, Vec<String>, f64)],
     min_score: f64,
-) -> Vec<MatchResult> {
-    let utt_tokens = tokenize_surface(utterance);
-    if utt_tokens.is_empty() {
-        return Vec::new();
+    budget: MatchBudget,
+) -> (Vec<MatchResult>, MatchStats) {
+    let mut stats = MatchStats::default();
+    if utterance.len() > budget.max_input_bytes {
+        stats.budget_exceeded = true;
+        stats.reason = format!(
+            "input_bytes_exceeded:{}>{}",
+            utterance.len(),
+            budget.max_input_bytes
+        );
+        return (Vec::new(), stats);
     }
+
+    let mut utt_tokens = tokenize_surface(utterance);
+    if utt_tokens.is_empty() {
+        return (Vec::new(), stats);
+    }
+    if utt_tokens.len() > budget.max_tokens {
+        stats.budget_exceeded = true;
+        stats.truncated_tokens = true;
+        stats.reason = format!(
+            "input_tokens_exceeded:{}>{}",
+            utt_tokens.len(),
+            budget.max_tokens
+        );
+        utt_tokens.truncate(budget.max_tokens);
+        return (Vec::new(), stats);
+    }
+
     let utt_set: HashSet<&str> = utt_tokens.iter().map(|t| t.norm.as_str()).collect();
     let mut results: Vec<MatchResult> = Vec::new();
+    let eval_limit = templates.len().min(budget.max_templates);
+    if templates.len() > budget.max_templates {
+        stats.budget_exceeded = true;
+        stats.truncated_templates = templates.len() - budget.max_templates;
+        if stats.reason.is_empty() {
+            stats.reason = format!(
+                "templates_exceeded:{}>{}",
+                templates.len(),
+                budget.max_templates
+            );
+        }
+    }
 
-    for (cxn_id, syntactic_template, triggers, prior_weight) in templates {
+    for (cxn_id, syntactic_template, triggers, prior_weight) in &templates[..eval_limit] {
+        stats.templates_evaluated += 1;
         let mut best_base: f64 = 0.0;
         let mut best_exact = false;
         let mut best_bindings: Vec<(String, String)> = Vec::new();
 
-        // 1. Check syntactic template match if non-empty
-        let parts = parse_template_parts(syntactic_template);
+        // 1. Check syntactic template match if non-empty and within structural bounds
+        let (parts, has_duplicate_slot, slot_count) =
+            parse_template_parts_checked(syntactic_template);
+        if has_duplicate_slot {
+            stats.rejected_duplicate_slot_templates += 1;
+            continue;
+        }
         if !parts.is_empty() {
+            if parts.len() > budget.max_template_parts || slot_count > budget.max_slots {
+                stats.budget_exceeded = true;
+                stats.truncated_templates += 1;
+                if stats.reason.is_empty() {
+                    stats.reason = format!(
+                        "template_complexity_exceeded:parts={}/slots={}",
+                        parts.len(),
+                        slot_count
+                    );
+                }
+                continue;
+            }
             let literal_count = parts
                 .iter()
                 .filter(|p| matches!(p, TemplatePart::Literal(_)))
                 .count();
-            let slot_count = parts.len().saturating_sub(literal_count);
             let mut bindings = Vec::new();
-            if match_parts_recursive(&parts, 0, &utt_tokens, 0, &mut bindings).is_some() {
-                if literal_count > 0 {
-                    best_base = if slot_count == 0 { 1.0 } else { 0.96 };
-                    best_exact = true;
-                    best_bindings = bindings;
-                } else if slot_count > 0 && triggers.is_empty() {
-                    // Catch-all slot template such as "{utterance}" (used by fallback probes)
-                    best_base = 0.58;
-                    best_exact = false;
-                    best_bindings = bindings;
+            let mut failed_states: HashSet<(usize, usize)> = HashSet::new();
+            let mut steps = 0usize;
+            let status = match_parts_memoized(
+                &parts,
+                0,
+                &utt_tokens,
+                0,
+                &mut bindings,
+                &mut failed_states,
+                &mut steps,
+                budget.max_steps,
+            );
+            stats.steps_used = stats.steps_used.saturating_add(steps);
+            match status {
+                MatchStatus::Matched(_) => {
+                    if literal_count > 0 {
+                        best_base = if slot_count == 0 { 1.0 } else { 0.96 };
+                        best_exact = true;
+                        best_bindings = bindings;
+                    } else if slot_count > 0 && triggers.is_empty() {
+                        // Catch-all slot template such as "{utterance}" (used by fallback probes)
+                        best_base = 0.58;
+                        best_exact = false;
+                        best_bindings = bindings;
+                    }
                 }
+                MatchStatus::StepBudgetExceeded => {
+                    stats.budget_exceeded = true;
+                    stats.truncated_templates += 1;
+                    if stats.reason.is_empty() {
+                        stats.reason = format!("dp_step_budget_exceeded:{}", budget.max_steps);
+                    }
+                }
+                MatchStatus::NoMatch => {}
             }
         }
 
-        // 2. Check trigger phrases (exact full match vs contiguous subspan vs token overlap)
-        for trig in triggers {
+        // 2. Check bounded trigger phrases (exact full match vs contiguous subspan vs token overlap)
+        for trig in triggers.iter().take(64) {
             let trig_tokens = tokenize_surface(trig);
-            if trig_tokens.is_empty() {
+            if trig_tokens.is_empty() || trig_tokens.len() > budget.max_tokens {
                 continue;
             }
             if utt_tokens.len() == trig_tokens.len()
@@ -265,7 +444,16 @@ pub fn match_construction_templates(
             .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.0.cmp(&b.0))
     });
-    results
+    (results, stats)
+}
+
+/// Match an utterance against construction templates `(id, syntactic_template, trigger_tokens, prior_weight)`.
+pub fn match_construction_templates(
+    utterance: &str,
+    templates: &[(String, String, Vec<String>, f64)],
+    min_score: f64,
+) -> Vec<MatchResult> {
+    match_construction_templates_bounded(utterance, templates, min_score, MatchBudget::default()).0
 }
 
 /// Plotkin LGG-style surface anti-unifier over `(input_turn, reply_turn)` pairs.
@@ -275,16 +463,26 @@ pub fn anti_unify_surface_pairs(
     min_support: usize,
 ) -> Vec<(String, Vec<String>, usize)> {
     let threshold = min_support.max(1);
+    let max_pairs = MatchBudget::default().max_pairs;
+    let bounded_slice = if pairs.len() > max_pairs {
+        &pairs[..max_pairs]
+    } else {
+        pairs
+    };
 
     // Phase A: Exact normalized input clusters
     let mut exact_clusters: HashMap<String, Vec<(String, String)>> = HashMap::new();
     // Phase B: Fixed-length pattern bucket (len, first_token) & (len, last_token) for slot generalization
-    let mut tokenized_pairs: Vec<(Vec<TokenSpan>, String)> = Vec::with_capacity(pairs.len());
+    let mut tokenized_pairs: Vec<(Vec<TokenSpan>, String)> =
+        Vec::with_capacity(bounded_slice.len());
 
-    for (inp, rep) in pairs {
+    for (inp, rep) in bounded_slice {
+        if inp.len() > 8_192 || rep.len() > 8_192 {
+            continue;
+        }
         let inp_toks = tokenize_surface(inp);
         let rep_trimmed = rep.trim();
-        if inp_toks.is_empty() || rep_trimmed.is_empty() {
+        if inp_toks.is_empty() || inp_toks.len() > 64 || rep_trimmed.is_empty() {
             continue;
         }
         let norm_key = inp_toks
@@ -508,5 +706,35 @@ mod tests {
         assert!(induced.iter().any(|(tpl, reps, sup)| {
             tpl == "blim {slot_0}" && reps == &vec!["floo {slot_0}!".to_string()] && *sup == 2
         }));
+    }
+
+    #[test]
+    fn test_memoized_matcher_handles_adversarial_near_miss_and_duplicate_slots() {
+        // Adversarial 22-token utterance with 7 optional/multi slots and mismatch on last token
+        let adv_tpl = "{s0?} {s1?} {s2?} {s3?} {s4?} {s5?} {s6?} anchor_end".to_string();
+        let long_utt = (0..22)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (res, stats) = match_construction_templates_bounded(
+            &long_utt,
+            &[("adv".to_string(), adv_tpl, vec![], 0.9)],
+            0.55,
+            MatchBudget::default(),
+        );
+        assert!(res.is_empty());
+        assert!(!stats.budget_exceeded);
+        assert!(stats.steps_used < 2_500);
+
+        // Duplicate slot name rejected deterministically
+        let dup_tpl = "hello {x} and {x}".to_string();
+        let (dup_res, dup_stats) = match_construction_templates_bounded(
+            "hello world and moon",
+            &[("dup".to_string(), dup_tpl, vec![], 0.9)],
+            0.55,
+            MatchBudget::default(),
+        );
+        assert!(dup_res.is_empty());
+        assert_eq!(dup_stats.rejected_duplicate_slot_templates, 1);
     }
 }

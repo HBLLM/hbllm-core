@@ -11,15 +11,16 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
-def damerau_levenshtein(a: str, b: str, max_dist: int = 2) -> int:
+def damerau_levenshtein(a: str, b: str, max_dist: int = 2, max_len: int = 128) -> int:
     """Compute bounded Optimal String Alignment (Damerau-Levenshtein) distance.
 
     Returns the minimum number of single-character insertions, deletions,
     substitutions, and adjacent transpositions required to transform ``a`` into ``b``.
-    Short-circuits to ``max_dist + 1`` if length delta or running cost exceeds ``max_dist``.
+    Short-circuits to ``max_dist + 1`` if string lengths exceed ``max_len``,
+    length delta exceeds ``max_dist``, or running cost exceeds ``max_dist``.
     """
     la, lb = len(a), len(b)
-    if abs(la - lb) > max_dist:
+    if la > max_len or lb > max_len or abs(la - lb) > max_dist:
         return max_dist + 1
     if a == b:
         return 0
@@ -58,23 +59,27 @@ def damerau_levenshtein(a: str, b: str, max_dist: int = 2) -> int:
 class _Delete1Index:
     """SymSpell-style O(L) delete-1 vocabulary index with tier-rank tracking."""
 
-    __slots__ = ("exact", "del1")
+    __slots__ = ("exact", "del1", "max_vocab", "max_word_len")
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_vocab: int = 100_000, max_word_len: int = 64) -> None:
         self.exact: dict[str, int] = {}
         self.del1: dict[str, list[str]] = {}
+        self.max_vocab = max(1, int(max_vocab))
+        self.max_word_len = max(4, int(max_word_len))
 
     def clear(self) -> None:
         self.exact.clear()
         self.del1.clear()
 
     def add_word(self, word: str, tier_rank: int) -> None:
-        if len(word) < 2 or not word.isalpha():
+        if len(word) < 2 or len(word) > self.max_word_len or not word.isalpha():
             return
         prev = self.exact.get(word)
         if prev is not None:
             if tier_rank < prev:
                 self.exact[word] = tier_rank
+            return
+        if len(self.exact) >= self.max_vocab:
             return
         self.exact[word] = tier_rank
         for i in range(len(word)):

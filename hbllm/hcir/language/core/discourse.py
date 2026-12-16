@@ -80,32 +80,51 @@ class ExpositoryIngestionSummary:
 class DiscourseSegmenter:
     """Segments multi-sentence paragraphs, lists, and sequential instruction sets."""
 
+    MAX_INPUT_BYTES: int = 200_000
+    MAX_PLACEHOLDERS: int = 512
+    MAX_SEGMENTS: int = 512
+
     @classmethod
     def segment(cls, text: str) -> list[str]:
-        """Split *text* into ordered, standalone clauses while protecting URLs/paths/decimals."""
+        """Split *text* into bounded ordered clauses while protecting URLs/paths/decimals."""
         raw = text.strip()
         if not raw:
             return []
+        raw_bytes = len(raw.encode("utf-8", errors="ignore"))
+        if raw_bytes > cls.MAX_INPUT_BYTES:
+            raw = raw.encode("utf-8", errors="ignore")[: cls.MAX_INPUT_BYTES].decode(
+                "utf-8", errors="ignore"
+            )
 
         placeholders: dict[str, str] = {}
 
         def _protect(pattern: re.Pattern[str], source: str, prefix: str) -> str:
             def _sub(match: re.Match[str]) -> str:
+                if len(placeholders) >= cls.MAX_PLACEHOLDERS:
+                    return match.group(0)
                 token = f"__{prefix}_{len(placeholders)}__"
                 placeholders[token] = match.group(0)
                 return token
 
             return pattern.sub(_sub, source)
 
+        restore_re = (
+            re.compile("|".join(re.escape(tok) for tok in placeholders)) if placeholders else None
+        )
+
         def _restore(piece: str) -> str:
-            out = piece
-            for token, original in placeholders.items():
-                out = out.replace(token, original)
-            return out
+            if not placeholders:
+                return piece
+            nonlocal restore_re
+            if restore_re is None:
+                restore_re = re.compile("|".join(re.escape(tok) for tok in placeholders))
+            return restore_re.sub(lambda m: placeholders[m.group(0)], piece)
 
         protected = _protect(_URL_RE, raw, "URL")
         protected = _protect(_ABBREV_RE, protected, "ABBR")
         protected = _protect(_FILE_OR_DECIMAL_RE, protected, "PATH")
+        if placeholders:
+            restore_re = re.compile("|".join(re.escape(tok) for tok in placeholders))
 
         # Turn inline numbered steps ("1. ... 2. ...") and bullet lines into newline boundaries,
         # skipping closing digits inside parenthesized expressions like "(10 + 5) * 2".
@@ -178,7 +197,9 @@ class DiscourseSegmenter:
             else:
                 final_segments.append(chunk)
 
-        return [_restore(seg).strip() for seg in final_segments if _restore(seg).strip()]
+        return [_restore(seg).strip() for seg in final_segments if _restore(seg).strip()][
+            : cls.MAX_SEGMENTS
+        ]
 
 
 def _humanize_relation(rel: str) -> str:

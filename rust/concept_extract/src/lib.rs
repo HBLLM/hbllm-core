@@ -236,6 +236,7 @@ fn extract_propositions_batch(
 }
 
 type TemplateMatchTuple = (String, f64, bool, Vec<(String, String)>);
+type BoundedMatchStatsTuple = (bool, String, usize, usize, usize, usize, bool);
 
 /// Match an utterance against word-blind construction templates without holding the GIL.
 #[pyfunction]
@@ -249,6 +250,61 @@ fn match_construction_templates(
     let utt = utterance.to_string();
     py.allow_threads(move || {
         constructions::match_construction_templates(&utt, &templates, min_score)
+    })
+}
+
+/// Bounded matcher returning `(matches, (budget_exceeded, reason, steps_used, templates_evaluated, truncated_templates, rejected_duplicate_slot_templates, truncated_tokens))`.
+#[pyfunction]
+#[pyo3(signature = (
+    utterance,
+    templates,
+    min_score=0.55,
+    max_input_bytes=32768,
+    max_tokens=128,
+    max_template_parts=32,
+    max_slots=8,
+    max_templates=1000,
+    max_steps=4096
+))]
+#[allow(clippy::too_many_arguments)]
+fn match_construction_templates_bounded(
+    py: Python<'_>,
+    utterance: &str,
+    templates: Vec<(String, String, Vec<String>, f64)>,
+    min_score: f64,
+    max_input_bytes: usize,
+    max_tokens: usize,
+    max_template_parts: usize,
+    max_slots: usize,
+    max_templates: usize,
+    max_steps: usize,
+) -> (Vec<TemplateMatchTuple>, BoundedMatchStatsTuple) {
+    let utt = utterance.to_string();
+    let budget = constructions::MatchBudget {
+        max_input_bytes,
+        max_tokens,
+        max_template_parts,
+        max_slots,
+        max_templates,
+        max_steps,
+        ..constructions::MatchBudget::default()
+    };
+    py.allow_threads(move || {
+        let (matches, st) = constructions::match_construction_templates_bounded(
+            &utt, &templates, min_score, budget,
+        );
+        (
+            matches,
+            (
+                st.budget_exceeded,
+                st.reason,
+                st.steps_used,
+                st.templates_evaluated,
+                st.truncated_templates,
+                st.rejected_duplicate_slot_templates,
+                st.truncated_tokens,
+            ),
+        )
     })
 }
 
@@ -272,6 +328,7 @@ fn hbllm_concept_extract(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_propositions_text, m)?)?;
     m.add_function(wrap_pyfunction!(extract_propositions_batch, m)?)?;
     m.add_function(wrap_pyfunction!(match_construction_templates, m)?)?;
+    m.add_function(wrap_pyfunction!(match_construction_templates_bounded, m)?)?;
     m.add_function(wrap_pyfunction!(anti_unify_surface_pairs, m)?)?;
     Ok(())
 }

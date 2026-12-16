@@ -59,9 +59,40 @@ def _tokenize_surface(text: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _parse_template_parts(template: str) -> list[tuple[str, str, bool]]:
-    """Return list of ``(kind, value, optional)`` where kind is ``'slot'`` or ``'lit'``."""
+@dataclass(frozen=True)
+class MatchBudget:
+    """Deterministic resource bounds for bounded chart/DP construction matching."""
+
+    max_input_bytes: int = 32_768
+    max_tokens: int = 128
+    max_template_parts: int = 32
+    max_slots: int = 8
+    max_templates: int = 1_000
+    max_steps: int = 4_096
+    max_pairs: int = 2_000
+
+
+@dataclass
+class MatchStats:
+    """Telemetry recorded during bounded native or Python construction matching."""
+
+    budget_exceeded: bool = False
+    reason: str = ""
+    steps_used: int = 0
+    templates_evaluated: int = 0
+    truncated_templates: int = 0
+    rejected_duplicate_slot_templates: int = 0
+    truncated_tokens: bool = False
+
+
+def _parse_template_parts_checked(
+    template: str,
+) -> tuple[list[tuple[str, str, bool]], bool, int]:
+    """Return ``(parts, has_duplicate_slot, slot_count)`` validating unique slot names."""
     parts: list[tuple[str, str, bool]] = []
+    seen_slots: set[str] = set()
+    has_duplicate_slot = False
+    slot_count = 0
     for raw_part in template.split():
         s = raw_part.strip()
         if s.startswith("{") and s.endswith("}") and len(s) > 2:
@@ -69,27 +100,67 @@ def _parse_template_parts(template: str) -> list[tuple[str, str, bool]]:
             optional = inner.endswith("?")
             name = (inner[:-1] if optional else inner).strip()
             if name:
+                norm_slot = name.lower()
+                if norm_slot in seen_slots:
+                    has_duplicate_slot = True
+                seen_slots.add(norm_slot)
+                slot_count += 1
                 parts.append(("slot", name, optional))
                 continue
         for norm, _ in _tokenize_surface(s):
             parts.append(("lit", norm, False))
-    return parts
+    return parts, has_duplicate_slot, slot_count
 
 
-def _match_parts_recursive(
+def _parse_template_parts(template: str) -> list[tuple[str, str, bool]]:
+    """Return list of ``(kind, value, optional)`` where kind is ``'slot'`` or ``'lit'``."""
+    return _parse_template_parts_checked(template)[0]
+
+
+_STEP_EXCEEDED = -1
+
+
+def _match_parts_memoized(
     parts: list[tuple[str, str, bool]],
     p_idx: int,
     tokens: list[tuple[str, str]],
     t_idx: int,
     bindings: list[tuple[str, str]],
-) -> bool:
+    failed_states: set[tuple[int, int]],
+    step_state: list[int],
+    max_steps: int,
+) -> int:
+    """Memoized bounded chart matcher matching Rust ``match_parts_memoized`` semantics.
+
+    Returns ``1`` on match, ``0`` on mismatch, or ``_STEP_EXCEEDED`` (`-1`) if ``max_steps`` hit.
+    """
+    if step_state[0] >= max_steps:
+        return _STEP_EXCEEDED
+    step_state[0] += 1
+
     if p_idx == len(parts):
-        return t_idx == len(tokens)
+        return 1 if t_idx == len(tokens) else 0
+
+    state_key = (p_idx, t_idx)
+    if state_key in failed_states:
+        return 0
+
+    rem_min_tokens = sum(1 if k == "lit" else (0 if opt else 1) for k, _, opt in parts[p_idx:])
+    if t_idx + rem_min_tokens > len(tokens):
+        failed_states.add(state_key)
+        return 0
+
     kind, val, optional = parts[p_idx]
     if kind == "lit":
         if t_idx < len(tokens) and tokens[t_idx][0] == val:
-            return _match_parts_recursive(parts, p_idx + 1, tokens, t_idx + 1, bindings)
-        return False
+            res = _match_parts_memoized(
+                parts, p_idx + 1, tokens, t_idx + 1, bindings, failed_states, step_state, max_steps
+            )
+            if res == 0:
+                failed_states.add(state_key)
+            return res
+        failed_states.add(state_key)
+        return 0
 
     rem_lits = sum(1 for k, _, _ in parts[p_idx + 1 :] if k == "lit")
     max_end = max(t_idx, len(tokens) - rem_lits)
@@ -106,36 +177,87 @@ def _match_parts_recursive(
         if span_len > 0:
             captured = " ".join(tokens[i][1] for i in range(t_idx, t_idx + span_len))
             bindings.append((val, captured))
-        if _match_parts_recursive(parts, p_idx + 1, tokens, t_idx + span_len, bindings):
-            return True
+        res = _match_parts_memoized(
+            parts,
+            p_idx + 1,
+            tokens,
+            t_idx + span_len,
+            bindings,
+            failed_states,
+            step_state,
+            max_steps,
+        )
+        if res == 1:
+            return 1
         del bindings[saved:]
-    return False
+        if res == _STEP_EXCEEDED:
+            return _STEP_EXCEEDED
+    failed_states.add(state_key)
+    return 0
 
 
-def _py_match_construction_templates(
+def _py_match_construction_templates_bounded(
     utterance: str,
     templates: list[tuple[str, str, list[str], float]],
     min_score: float,
-) -> list[tuple[str, float, bool, list[tuple[str, str]]]]:
-    """Pure-Python parity fallback matching Rust ``match_construction_templates``."""
+    budget: MatchBudget | None = None,
+) -> tuple[list[tuple[str, float, bool, list[tuple[str, str]]]], MatchStats]:
+    """Bounded pure-Python parity matcher mirroring Rust ``match_construction_templates_bounded``."""
+    cfg = budget or MatchBudget()
+    stats = MatchStats()
+    raw_bytes = len(utterance.encode("utf-8", errors="ignore"))
+    if raw_bytes > cfg.max_input_bytes:
+        stats.budget_exceeded = True
+        stats.reason = f"input_bytes_exceeded:{raw_bytes}>{cfg.max_input_bytes}"
+        return [], stats
+
     utt_tokens = _tokenize_surface(utterance)
     if not utt_tokens:
-        return []
+        return [], stats
+    if len(utt_tokens) > cfg.max_tokens:
+        stats.budget_exceeded = True
+        stats.truncated_tokens = True
+        stats.reason = f"input_tokens_exceeded:{len(utt_tokens)}>{cfg.max_tokens}"
+        return [], stats
+
     utt_norms = [n for n, _ in utt_tokens]
     utt_set = set(utt_norms)
     results: list[tuple[str, float, bool, list[tuple[str, str]]]] = []
+    eval_limit = min(len(templates), cfg.max_templates)
+    if len(templates) > cfg.max_templates:
+        stats.budget_exceeded = True
+        stats.truncated_templates = len(templates) - cfg.max_templates
+        if not stats.reason:
+            stats.reason = f"templates_exceeded:{len(templates)}>{cfg.max_templates}"
 
-    for cxn_id, syntactic_template, triggers, prior_weight in templates:
+    for cxn_id, syntactic_template, triggers, prior_weight in templates[:eval_limit]:
+        stats.templates_evaluated += 1
         best_base = 0.0
         best_exact = False
         best_bindings: list[tuple[str, str]] = []
 
-        parts = _parse_template_parts(syntactic_template)
+        parts, has_dup_slot, slot_count = _parse_template_parts_checked(syntactic_template)
+        if has_dup_slot:
+            stats.rejected_duplicate_slot_templates += 1
+            continue
         if parts:
+            if len(parts) > cfg.max_template_parts or slot_count > cfg.max_slots:
+                stats.budget_exceeded = True
+                stats.truncated_templates += 1
+                if not stats.reason:
+                    stats.reason = (
+                        f"template_complexity_exceeded:parts={len(parts)}/slots={slot_count}"
+                    )
+                continue
             lit_count = sum(1 for k, _, _ in parts if k == "lit")
-            slot_count = len(parts) - lit_count
             bindings: list[tuple[str, str]] = []
-            if _match_parts_recursive(parts, 0, utt_tokens, 0, bindings):
+            failed_states: set[tuple[int, int]] = set()
+            step_state = [0]
+            status = _match_parts_memoized(
+                parts, 0, utt_tokens, 0, bindings, failed_states, step_state, cfg.max_steps
+            )
+            stats.steps_used += step_state[0]
+            if status == 1:
                 if lit_count > 0:
                     best_base = 1.0 if slot_count == 0 else 0.96
                     best_exact = True
@@ -144,10 +266,15 @@ def _py_match_construction_templates(
                     best_base = 0.58
                     best_exact = False
                     best_bindings = bindings
+            elif status == _STEP_EXCEEDED:
+                stats.budget_exceeded = True
+                stats.truncated_templates += 1
+                if not stats.reason:
+                    stats.reason = f"dp_step_budget_exceeded:{cfg.max_steps}"
 
-        for trig in triggers:
+        for trig in triggers[:64]:
             trig_toks = [n for n, _ in _tokenize_surface(trig)]
-            if not trig_toks:
+            if not trig_toks or len(trig_toks) > cfg.max_tokens:
                 continue
             if utt_norms == trig_toks:
                 if 1.0 > best_base:
@@ -182,7 +309,16 @@ def _py_match_construction_templates(
             results.append((cxn_id, final_score, best_exact, best_bindings))
 
     results.sort(key=lambda item: (-int(item[2]), -item[1], item[0]))
-    return results
+    return results, stats
+
+
+def _py_match_construction_templates(
+    utterance: str,
+    templates: list[tuple[str, str, list[str], float]],
+    min_score: float,
+) -> list[tuple[str, float, bool, list[tuple[str, str]]]]:
+    """Pure-Python parity fallback matching Rust ``match_construction_templates``."""
+    return _py_match_construction_templates_bounded(utterance, templates, min_score)[0]
 
 
 def _py_anti_unify_surface_pairs(
@@ -191,13 +327,17 @@ def _py_anti_unify_surface_pairs(
 ) -> list[tuple[str, list[str], int]]:
     """Pure-Python parity fallback matching Rust ``anti_unify_surface_pairs``."""
     threshold = max(1, min_support)
+    max_pairs = MatchBudget().max_pairs
+    bounded_pairs = pairs[:max_pairs]
     exact_clusters: dict[str, list[str]] = defaultdict(list)
     tokenized_pairs: list[tuple[list[tuple[str, str]], str]] = []
 
-    for inp, rep in pairs:
+    for inp, rep in bounded_pairs:
+        if len(inp) > 8_192 or len(rep) > 8_192:
+            continue
         toks = _tokenize_surface(inp)
         rep_clean = rep.strip()
-        if not toks or not rep_clean:
+        if not toks or len(toks) > 64 or not rep_clean:
             continue
         norm_key = " ".join(n for n, _ in toks)
         exact_clusters[norm_key].append(rep_clean)
@@ -271,22 +411,60 @@ def _py_anti_unify_surface_pairs(
     return out
 
 
+def _call_rust_match_bounded(
+    utterance: str,
+    templates: list[tuple[str, str, list[str], float]],
+    min_score: float,
+    budget: MatchBudget | None = None,
+) -> tuple[list[tuple[str, float, bool, list[tuple[str, str]]]], MatchStats]:
+    cfg = budget or MatchBudget()
+    try:
+        import hbllm_concept_extract  # type: ignore[import-not-found]
+
+        bounded_fn = getattr(hbllm_concept_extract, "match_construction_templates_bounded", None)
+        if bounded_fn is not None:
+            matches, raw_stats = bounded_fn(
+                utterance,
+                templates,
+                float(min_score),
+                int(cfg.max_input_bytes),
+                int(cfg.max_tokens),
+                int(cfg.max_template_parts),
+                int(cfg.max_slots),
+                int(cfg.max_templates),
+                int(cfg.max_steps),
+            )
+            stats = MatchStats(
+                budget_exceeded=bool(raw_stats[0]),
+                reason=str(raw_stats[1]),
+                steps_used=int(raw_stats[2]),
+                templates_evaluated=int(raw_stats[3]),
+                truncated_templates=int(raw_stats[4]),
+                rejected_duplicate_slot_templates=int(raw_stats[5]),
+                truncated_tokens=bool(raw_stats[6]),
+            )
+            return list(matches), stats
+        fn = getattr(hbllm_concept_extract, "match_construction_templates", None)
+        if fn is not None:
+            return list(fn(utterance, templates, float(min_score))), MatchStats(
+                templates_evaluated=min(len(templates), cfg.max_templates)
+            )
+    except ImportError as exc:
+        logger.debug(
+            "Rust match_construction_templates unavailable, using Python fallback: %s", exc
+        )
+    except (RuntimeError, TypeError, ValueError) as exc:
+        # Native validation/budget failure must NOT trigger an unbounded Python retry.
+        return [], MatchStats(budget_exceeded=True, reason=f"native_error:{exc}")
+    return _py_match_construction_templates_bounded(utterance, templates, min_score, cfg)
+
+
 def _call_rust_match(
     utterance: str,
     templates: list[tuple[str, str, list[str], float]],
     min_score: float,
 ) -> list[tuple[str, float, bool, list[tuple[str, str]]]]:
-    try:
-        import hbllm_concept_extract  # type: ignore[import-not-found]
-
-        fn = getattr(hbllm_concept_extract, "match_construction_templates", None)
-        if fn is not None:
-            return list(fn(utterance, templates, float(min_score)))
-    except (ImportError, RuntimeError, TypeError, ValueError) as exc:
-        logger.debug(
-            "Rust match_construction_templates unavailable, using Python fallback: %s", exc
-        )
-    return _py_match_construction_templates(utterance, templates, min_score)
+    return _call_rust_match_bounded(utterance, templates, min_score)[0]
 
 
 def _call_rust_anti_unify(
@@ -345,6 +523,10 @@ class PragmaticDialogueEngine:
         self._dialogue_state = dialogue_state or DialogueStateManager(
             graph=graph, workspace=workspace, tiered_workspace=tiered_workspace
         )
+        self._cxn_index_cache: dict[
+            tuple[str, str], tuple[tuple[tuple[int, int], ...], list[ConstructionNode]]
+        ] = {}
+        self.last_match_stats: MatchStats = MatchStats()
 
     def sync_tiered_workspace(self, tiered_workspace: Any | None) -> None:
         """Attach or refresh the TieredWorkspace reference."""
@@ -403,9 +585,16 @@ class PragmaticDialogueEngine:
     def _collect_converse_constructions(
         self, *, language: str, tenant_id: str
     ) -> list[ConstructionNode]:
-        """Collect active, non-quarantined conversational ConstructionNodes visible to ``tenant_id``."""
+        """Collect active, non-quarantined conversational ConstructionNodes with revision caching."""
+        cand_graphs = self._candidate_graphs()
+        rev_sig = tuple((id(g), int(getattr(g, "_revision", 0))) for g in cand_graphs)
+        cache_key = (language, tenant_id)
+        cached = self._cxn_index_cache.get(cache_key)
+        if cached is not None and cached[0] == rev_sig:
+            return list(cached[1])
+
         visible: dict[str, tuple[int, ConstructionNode]] = {}
-        for g in self._candidate_graphs():
+        for g in cand_graphs:
             for node in g.nodes_by_type(HCIRNodeType.CONSTRUCTION):
                 if not isinstance(node, ConstructionNode):
                     continue
@@ -435,7 +624,11 @@ class PragmaticDialogueEngine:
                 prev = visible.get(node.id)
                 if prev is None or rank >= prev[0]:
                     visible[node.id] = (rank, node)
-        return [pair[1] for pair in visible.values()]
+        out = [pair[1] for pair in visible.values()]
+        if len(self._cxn_index_cache) >= 128:
+            self._cxn_index_cache.pop(next(iter(self._cxn_index_cache)))
+        self._cxn_index_cache[cache_key] = (rev_sig, out)
+        return out
 
     def match_utterance(
         self,
@@ -481,7 +674,8 @@ class PragmaticDialogueEngine:
         if not tpl_inputs:
             return None
 
-        ranked = _call_rust_match(text, tpl_inputs, min_score)
+        ranked, stats = _call_rust_match_bounded(text, tpl_inputs, min_score)
+        self.last_match_stats = stats
         if not ranked:
             return None
         top_id, top_score, top_exact, top_bindings = ranked[0]
