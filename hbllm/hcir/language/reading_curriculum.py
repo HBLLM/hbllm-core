@@ -1677,6 +1677,7 @@ def commit_procedural_definitions(
     eff_origin = origin
     if origin == IngestionOrigin.TRUSTED_CURRICULUM and source_label in (
         "dialogue_prose",
+        "user_dialogue",
         "untrusted_dialogue",
         "external_web",
     ):

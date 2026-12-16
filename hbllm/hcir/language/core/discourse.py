@@ -203,7 +203,7 @@ class ExpositoryProseProcessor:
         ontology_store: Any | None = None,
         reference_resolver: Any | None = None,
         parser: Any | None = None,
-        source_label: str = "dialogue_prose",
+        source_label: str = "expository_prose",
         turn_context: Any | None = None,
         origin: Any | None = None,
     ) -> ExpositoryIngestionSummary:
@@ -215,7 +215,8 @@ class ExpositoryProseProcessor:
             if origin is not None
             else (
                 IngestionOrigin.DIALOGUE_PROSE
-                if source_label in ("dialogue_prose", "untrusted_dialogue")
+                if source_label
+                in ("dialogue_prose", "user_dialogue", "untrusted_dialogue", "external_web")
                 else IngestionOrigin.TRUSTED_CURRICULUM
             )
         )

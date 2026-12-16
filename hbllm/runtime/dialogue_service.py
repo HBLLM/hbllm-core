@@ -629,6 +629,7 @@ class DialogueService:
                     ontology_store=lang_rt._ontology_store,
                     reference_resolver=lang_rt._ref_resolver,
                     parser=active_parser,
+                    source_label="user_dialogue",
                     turn_context=turn_ctx,
                 )
                 if summary.propositions and not turn.is_success:
@@ -709,6 +710,7 @@ class DialogueService:
                         ontology_store=lang_rt._ontology_store,
                         reference_resolver=lang_rt._ref_resolver,
                         parser=active_parser,
+                        source_label="user_dialogue",
                         turn_context=turn_ctx,
                     )
                     if summary.propositions:
@@ -756,6 +758,7 @@ class DialogueService:
                     ontology_store=lang_rt._ontology_store,
                     reference_resolver=lang_rt._ref_resolver,
                     parser=active_parser,
+                    source_label="user_dialogue",
                     turn_context=turn_ctx,
                 )
             else:
