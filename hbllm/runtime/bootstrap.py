@@ -126,6 +126,7 @@ class CognitiveSystem:
         *,
         session_id: str = "default",
         principal: Any | None = None,
+        **kwargs: Any,
     ) -> Any:
         """Delegate dialogue processing to DialogueService."""
         return self.dialogue_service.process_dialogue(
@@ -134,6 +135,7 @@ class CognitiveSystem:
             language=language,
             session_id=session_id,
             principal=principal,
+            **kwargs,
         )
 
     def consolidated_skills_count(self) -> int:

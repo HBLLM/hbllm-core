@@ -139,7 +139,7 @@ class ReferenceResolver:
         # -> returns DiscourseEntity with entity_id="e1"
     """
 
-    def __init__(self, max_history: int = 10, decay_rate: float = 0.8) -> None:
+    def __init__(self, max_history: int = 64, decay_rate: float = 0.85) -> None:
         self._scopes: dict[tuple[str, str, str, str], tuple[int, list[DiscourseEntity]]] = {
             _DEFAULT_SCOPE: (0, [])
         }
@@ -281,8 +281,8 @@ class ReferenceResolver:
         turn_idx += 1
         for item in hist:
             item.salience *= self._decay_rate
-        # Prune low-salience or old items
-        hist = [item for item in hist if item.salience > 0.1][: self._max_history]
+        # Retain delayed antecedents across 20-50+ turn dialogues up to max_history
+        hist = [item for item in hist if item.salience > 1e-6][: self._max_history]
         self._scopes[scope] = (turn_idx, hist)
 
     def register_mention(
@@ -400,7 +400,7 @@ class ReferenceResolver:
                 reasons.append("plural_agreement")
 
             # Deterministic recency order tie-break inside history (smaller idx = more recent)
-            score += max(0.0, 0.04 - 0.004 * idx)
+            score += max(0.0, 0.04 - 0.0005 * idx)
             hypotheses.append(
                 ReferentHypothesis(entity=item, score=round(score, 4), reasons=tuple(reasons))
             )

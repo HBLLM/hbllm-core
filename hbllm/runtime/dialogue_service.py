@@ -749,6 +749,9 @@ class DialogueService:
         *,
         session_id: str = "default",
         principal: Any | None = None,
+        persist_long_term: bool = True,
+        session_only: bool = False,
+        preference_conflict_policy: str = "latest_wins",
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
         from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
@@ -765,6 +768,8 @@ class DialogueService:
 
         if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None:
             return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
+
+        social_recorded = False
 
         text = (
             str(dialogue.metadata.get("text", ""))
@@ -865,8 +870,11 @@ class DialogueService:
                         turn.hcir_node_id = lang_rt._pragmatic_dialogue.commit_planned_turn(
                             turn.pending_social_plan,
                             turn_context=turn_ctx,
+                            persist_long_term=persist_long_term,
+                            session_only=session_only,
                         )
                         turn.pending_social_plan = None
+                        social_recorded = True
                 else:
                     lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
                     turn = lang_rt.execute_plan(
@@ -884,7 +892,7 @@ class DialogueService:
                     from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
 
                     grounded_text, hit_count = grounded
-                    return LanguageTurnResult(
+                    span_turn = LanguageTurnResult(
                         raw_input=text,
                         language=language,
                         semantic_frame=SemanticFrame(
@@ -906,6 +914,16 @@ class DialogueService:
                         response_text=grounded_text,
                         is_success=True,
                     )
+                    dialogue_state = getattr(lang_rt, "_dialogue_state", None)
+                    if dialogue_state is not None:
+                        dialogue_state.record_language_turn(
+                            span_turn,
+                            turn_context=turn_ctx,
+                            persist_long_term=persist_long_term,
+                            session_only=session_only,
+                            preference_conflict_policy=preference_conflict_policy,
+                        )
+                    return span_turn
             has_complex_clause = any(
                 kw in text.lower()
                 for kw in (" and ", " because ", " that ", " which ", " who ", " to ")
@@ -994,6 +1012,7 @@ class DialogueService:
                         turn = lang_rt._build_social_turn_result(
                             raw_input=text, language=language, pragmatic=curiosity
                         )
+                        social_recorded = True
                         pers_svc = getattr(self.services, "personalization_service", None)
                         if (
                             pers_svc is not None
@@ -1212,6 +1231,23 @@ class DialogueService:
             metrics["realize_attempts"] += 1
             if turn.is_success and turn.response_text:
                 metrics["realize_hcir_success"] += 1
+
+        dialogue_state = getattr(lang_rt, "_dialogue_state", None)
+        if dialogue_state is not None:
+            if social_recorded:
+                receipt = dialogue_state.last_receipt(turn_context=turn_ctx)
+                if receipt is not None and hasattr(turn, "memory_commit_status"):
+                    turn.transition_status = receipt.transition_status
+                    turn.memory_commit_status = receipt.memory_commit_status
+                    turn.context_version = receipt.context_version
+            else:
+                dialogue_state.record_language_turn(
+                    turn,
+                    turn_context=turn_ctx,
+                    persist_long_term=persist_long_term,
+                    session_only=session_only,
+                    preference_conflict_policy=preference_conflict_policy,
+                )
 
         neuromod = self.services.neuromodulation or self.services.extensions.get("neuromodulation")
         if turn.is_success:

@@ -82,6 +82,9 @@ class LanguageTurnResult:
     pending_intervention: bool = False
     sub_results: list[LanguageTurnResult] = field(default_factory=list)
     turn_status: str = "committed"
+    transition_status: str = "completed"
+    memory_commit_status: str = "committed"
+    context_version: int = 0
     pending_social_plan: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     meaning_ir: Any | None = None
     parse_result: Any | None = None
@@ -153,8 +156,9 @@ class MultilingualLanguageRuntime:
                 logger.debug("Failed to initialize LexicalOntologyStore: %s", exc)
         self._ontology_store = ontology_store
 
-        # Wire ontology_store into gateway for epistemic prior lookups
+        # Wire ontology_store into gateway and dialogue state manager
         self._gateway._ontology_store = ontology_store
+        self._dialogue_state.attach_ontology_store(ontology_store)
 
         # Register language engines
         en_parser = EnglishParser()
@@ -302,6 +306,7 @@ class MultilingualLanguageRuntime:
         """Attach or update the LexicalOntologyStore across parsers and gateway."""
         self._ontology_store = ontology_store
         self._gateway._ontology_store = ontology_store
+        self._dialogue_state.attach_ontology_store(ontology_store)
         for lang, parser in self._parsers.items():
             if hasattr(parser, "_lexicon") and hasattr(parser._lexicon, "attach_ontology_store"):
                 parser._lexicon.attach_ontology_store(ontology_store)
@@ -1118,6 +1123,16 @@ class MultilingualLanguageRuntime:
                 turn_context=turn_ctx,
             )
 
+    def _sync_social_receipt(
+        self, res: LanguageTurnResult, turn_ctx: TurnContext
+    ) -> LanguageTurnResult:
+        receipt = self._dialogue_state.last_receipt(turn_context=turn_ctx)
+        if receipt is not None:
+            res.transition_status = receipt.transition_status
+            res.memory_commit_status = receipt.memory_commit_status
+            res.context_version = receipt.context_version
+        return res
+
     def process_utterance(
         self,
         text: str,
@@ -1127,6 +1142,9 @@ class MultilingualLanguageRuntime:
         session_id: str = "default",
         advance_turn: bool = True,
         turn_context: TurnContext | None = None,
+        persist_long_term: bool = True,
+        session_only: bool = False,
+        preference_conflict_policy: str = "latest_wins",
     ) -> LanguageTurnResult:
         """Process a natural language utterance through analyze -> authorize -> execute."""
         early_result, frame, grounded, turn_ctx = self.analyze_turn(
@@ -1139,13 +1157,42 @@ class MultilingualLanguageRuntime:
         )
         if early_result is not None or frame is None or grounded is None:
             assert early_result is not None
+            if early_result.semantic_frame.frame_type == FrameType.SOCIAL:
+                return self._sync_social_receipt(early_result, turn_ctx)
+            if advance_turn:
+                self._dialogue_state.record_language_turn(
+                    early_result,
+                    turn_context=turn_ctx,
+                    persist_long_term=persist_long_term,
+                    session_only=session_only,
+                    preference_conflict_policy=preference_conflict_policy,
+                )
             return early_result
 
         denied = self.authorize_plan(text, frame, grounded, turn_ctx)
         if denied is not None:
+            if denied.semantic_frame.frame_type == FrameType.SOCIAL:
+                return self._sync_social_receipt(denied, turn_ctx)
+            if advance_turn:
+                self._dialogue_state.record_language_turn(
+                    denied,
+                    turn_context=turn_ctx,
+                    persist_long_term=persist_long_term,
+                    session_only=session_only,
+                    preference_conflict_policy=preference_conflict_policy,
+                )
             return denied
 
-        return self.execute_plan(text, frame, grounded, turn_ctx)
+        result = self.execute_plan(text, frame, grounded, turn_ctx)
+        if advance_turn:
+            self._dialogue_state.record_language_turn(
+                result,
+                turn_context=turn_ctx,
+                persist_long_term=persist_long_term,
+                session_only=session_only,
+                preference_conflict_policy=preference_conflict_policy,
+            )
+        return result
 
     def _register_frame_topics(
         self,

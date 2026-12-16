@@ -643,9 +643,14 @@ class PragmaticDialogueEngine:
         payload: dict[str, Any],
         *,
         turn_context: Any | None = None,
+        persist_long_term: bool = True,
+        session_only: bool = False,
     ) -> str | None:
         """Persist a previously planned conversational turn atomically."""
-        return self._dialogue_state.record_turn(**payload, turn_context=turn_context)
+        merged = dict(payload)
+        merged.setdefault("persist_long_term", persist_long_term)
+        merged.setdefault("session_only", session_only)
+        return self._dialogue_state.record_turn(**merged, turn_context=turn_context)
 
     def handle_turn(
         self,
