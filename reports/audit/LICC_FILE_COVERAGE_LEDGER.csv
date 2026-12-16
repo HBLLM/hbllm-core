@@ -1,0 +1,63 @@
+path,split_lines,blob_sha,baseline_sha,coverage,review_focus,reviewed_ranges,reviewer,functions,invariants,findings,tests,runtime_evidence,closure_sha,status,review_date
+hbllm/hcir/language/__init__.py,4,577bf129702ae94d8e1b234d7dab46fe5bc2824a,9d347b6b,screened,package exports,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/__init__.py,57,60c7068f5417e668b0b3bd491b3e99dd2da4fdf6,9d347b6b,screened,public acquisition contracts,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/contrastive_learner.py,125,0b323569b3bd73d22d36d742695e93fac124b627,9d347b6b,screened,contrast target and evidence isolation,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/cross_situational_learner.py,205,68735867f15160b27964efa5e70ad1ff4e65581b,9d347b6b,screened,scene evidence and independent observations,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/grounded_lexicon.py,318,70a530158d32e5b16341d13a9872fa251c2c90df,9d347b6b,targeted_semantic,sense persistence revision and ambiguity,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/lexical_hypothesis.py,240,9f7e77bb85b57afcb61c6d93b9e0098d3de9786f,9d347b6b,screened,candidate identity and confidence,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/lexicon_acquisition_loop.py,265,0c7afbd7acf9dd2abc5bf975968a76290acb62e8,9d347b6b,targeted_semantic,learning correction and promotion,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/ostensive_teacher.py,144,31499572afb81d66c64d61accd693a6907c45a75,9d347b6b,screened,teaching provenance and correction,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/acquisition/scoring.py,100,0c12c47720a583e4a7de75f8bde3cce71f738c1b,9d347b6b,targeted_semantic,evidence identity and numeric validity,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/bridge.py,180,dcfdb30d6a9a336774da14ac037aa618c6e5c8b0,9d347b6b,targeted_semantic,intent compilation and governance,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/dialogue_state.py,342,4601ea6cdc84a4769f66b5eb166d652cf3138c35,9d347b6b,targeted_semantic,session memory commit and recall,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/discourse.py,274,3e6c20a9d778054325cd173bd01faf541bede5bd,9d347b6b,targeted_semantic,clause boundaries and logical preservation,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/epistemic_policy.py,121,d41756d1302080da08cd8a746235f14368b3cd0f,9d347b6b,targeted_semantic,confidence uncertainty contradiction,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/gateway.py,1922,3bcfc74617a5822452c7d945c6ed3e1979ffaf70,9d347b6b,targeted_semantic,evidence graph and query semantics,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/grounding.py,607,098569c516ba41a3ebb5cadace868f560e2e36b6,9d347b6b,targeted_semantic,referent ambiguity and mutation,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/multilingual_lookup.py,62,368c361947c11c56f6910671feb2cd2b619897fb,9d347b6b,targeted_semantic,sense alignment and transliteration,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/normalizer.py,331,ed393f124c70b36db049d73b5dda72b03e52894c,9d347b6b,targeted_semantic,Unicode normalization caches,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/pragmatic_dialogue.py,908,fdeaa92b1c7dd8311e2fa3d0518eb38549db5f0c,9d347b6b,targeted_semantic,template match and turn storage,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/profile.py,122,99443f57a2bbdc2584f5f529155c8ea507613ef8,9d347b6b,targeted_semantic,profile validation and defaults,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/protocol.py,39,b18a4f170229374a5d029a9c6c301229259c2a53,9d347b6b,screened,parser and realizer API contracts,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/reference.py,134,2c14794f31ba78c0748390b781d97f205b93da8a,9d347b6b,targeted_semantic,history and coreference,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/semantic_frame.py,118,fe768ce01c48e72c6df9247379378f39dee42181,9d347b6b,targeted_semantic,representational expressiveness,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/core/universal_engine.py,930,d0678b93f8deb1ba39984eec64a0535655b289cf,9d347b6b,targeted_semantic,parse priority and multilingual generation,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/dictionary_ingestors.py,1128,71570fd803e78b47825b26b0819693d089e2496f,9d347b6b,targeted_semantic,corpus integrity and resource bounds,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/discourse_structure.py,400,4b1401928d824df5885c2ed3efef730b20cd70d5,9d347b6b,screened,structured document preservation,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/english/lexicon.py,729,8bdc7514cd63f4eb4cd0a67c4304bf6346d9a6c1,9d347b6b,targeted_semantic,sense lookup and precedence,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/english/morphology.py,927,ed18d4ada4bb3107e2c7ef24cb7f087938823c21,9d347b6b,screened,morphology and lexical cache,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/english/normalizer.py,324,d31b703f5112256962fc7952ea6030b2fdc3ab01,9d347b6b,screened,wrapper extraction and typo handling,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/english/parser.py,1182,ca6c8d595596cb014f803a14f5d625f49c339a17,9d347b6b,targeted_semantic,parse routing and semantic mapping,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/english/realizer.py,443,3ef685cdb22cddda99395475714c7345d60821b8,9d347b6b,targeted_semantic,epistemic policy and sentence rendering,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/english/syntax.py,703,60d7dc5fc9ee1b30f6ef82c8a664a1a99cf59e6f,9d347b6b,targeted_semantic,token coverage and clause scope,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/ontology_bootstrap.py,1222,5d6b5dc6027e28751422b75d84ad823cc51f7051,9d347b6b,targeted_semantic,ontology identity batch consistency,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/ontology_store.py,10,3c9d74ab0a1e7e1e158d797b560422d5b014dc8c,9d347b6b,screened,re-export to actual storage implementation,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/profiles/de.json,150,b9d18f196a79b1f65fe4497bca75f6f0ab6c28ca,9d347b6b,screened,German profile coverage,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/profiles/en.json,168,e74b5f31144b5acacc8f6ca72e6f47883012498e,9d347b6b,screened,English profile parity,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/profiles/fr.json,171,ff6b086a1c44dccb3766e5307c11ac62294b8b92,9d347b6b,screened,French profile coverage,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/profiles/si.json,166,a4b78097e188a602a8a44409560872ab72ddcaca,9d347b6b,screened,Sinhala profile coverage,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/profiles/ta.json,161,c1382c23ff21c5c338dbaa93aedad73ecc658f67,9d347b6b,screened,Tamil profile coverage,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/reading_curriculum.py,2047,fe7cb7bb119c65b36e6766cab882b984f49b142c,9d347b6b,targeted_semantic,proposition evidence and learning commits,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/runtime.py,723,5a0d99b5cb03cac62eada5e4934918ea50c445c0,9d347b6b,targeted_semantic,orchestration and session context,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/sinhala/lexicon.py,159,28ad9ea9339244e2eee772e0c4765d509af6bf4d,9d347b6b,targeted_semantic,lexicon sense lookup,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/sinhala/parser.py,27,227bbdfbfccefa76dbbef4d874ed40757e07477c,9d347b6b,screened,universal parser wrapper,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/sinhala/realizer.py,25,04ec2ec0989ed847515c9196e05e11cb5785a00a,9d347b6b,screened,universal realization wrapper,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/synthesis_evolution.py,668,cc81da58d6806c019a3c899f64b8c1c13e23ded4,9d347b6b,targeted_semantic,learned template selection and feedback,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/tamil/__init__.py,14,f36012370086698ef5b8ab7ff8e184c9829c2eea,9d347b6b,screened,package exports,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/tamil/lexicon.py,155,81c554ba26a51274866e72b4b72a680e90fc1214,9d347b6b,targeted_semantic,lexicon sense lookup,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/tamil/parser.py,26,6d926be0e44cb154d19d7d9a8bcdc5be8afaecfb,9d347b6b,screened,universal parser wrapper,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/language/tamil/realizer.py,25,5a640583f4c197b2d948c614cbc0e5204f5ff015,9d347b6b,screened,universal realization wrapper,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/runtime/dialogue_service.py,912,c34b6cb3af86bb48c69f894a40a6a9107d625b57,9d347b6b,targeted_semantic,"segmentation, multi-turn dispatch, fallback prose ingestion, outcome reporting",,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/runtime/bootstrap.py,380,1cfcf9394c6d47150cb2d569f039a57c7b02bb79,9d347b6b,targeted_semantic,CognitiveSystem composition root and language/strict-envelope wiring,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/stores/ontology_store.py,985,e3a7b197bc9093e0563cfd5701e512cb5cff5ec8,9d347b6b,screened,LexicalOntologyStore upsert/query/cache invariants and B608 tracking,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/capabilities/memory_capabilities.py,459,fbd06f88195d4f326c47a28f845e4a548ac04840,9d347b6b,targeted_semantic,memory recall/forget lifecycle execution,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/benchmarks/language_heldout_eval.py,308,ef72d89bf2ab073d95a792f0d7f5a2375c1fd224,9d347b6b,targeted_semantic,"held-out scorer, session isolation, language routing, cleanup",,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+benchmarks/suites/language_heldout.yaml,120,f61dfc9c1d1c4ffadef5c70ff4bed394915f96bb,9d347b6b,targeted_semantic,EN 24-case held-out specification,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+benchmarks/suites/language_multilingual_heldout.yaml,56,d7c9fff26c6e5e1fd082c81db3a773ca77231852,9d347b6b,targeted_semantic,multilingual 8-case held-out specification,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+rust/concept_extract/Cargo.toml,18,4adee44805a00eb3371b91820db77bbdfcbfdd3c,9d347b6b,screened,native concept_extract build configuration,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+rust/concept_extract/src/lib.rs,375,f8c628a0e9d961f1a91c9b8789a366443f4278a8,9d347b6b,screened,PyO3 FFI boundary for concept extraction and construction matching,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+rust/concept_extract/src/constructions.rs,512,14368695f77125e26eea469f04fd00d20da84342,9d347b6b,screened,native construction matcher resource bounds and parity,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+rust/concept_extract/src/propositions.rs,944,1a2d206caad70d1197235ea6fb397cd64c1b4947,9d347b6b,screened,native proposition extractor semantics and provenance,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/serving/cognitive_registry.py,323,459f91860643ec0953217d4027dd731008ac6abb,9d347b6b,targeted_semantic,per-tenant runtime routing and process_dialogue entrypoint,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/grounding/contracts/dialogue.py,85,8aa8ece04a63a25c91e58fe745a285803c0e1e16,9d347b6b,screened,dialogue grounding contract definitions,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16
+hbllm/hcir/grounding/multimodal_dialogue.py,834,25aea4312c66aef13387d136fc4737617016bfd4,9d347b6b,screened,multimodal dialogue turn bridge,,licc_phase0_audit,,,,,,,BASELINE_RECORDED,2026-12-16

@@ -1,0 +1,85 @@
+{
+  "baseline_9d347b6b": {
+    "commit_sha": "9d347b6b22402e35ae8c19f4bd97f9a76a767b1e",
+    "tree_sha": "561585c0f40c4ca6fe2bc7d3d861c46baadad47c",
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "9833bcbd494493c524573f9db24ae405de08563d2e2e87a51260bc5357c4d00a",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "3f291c276fac9972632095f636afd6e1cbeada5040c818a85f41d7a9d35cec28",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "appendix_scorer_probes": {
+      "sp_2_negated": {
+        "utterance": "Where is the silver compass?",
+        "synthetic_answer": "The silver compass is not on the bench.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "tax_1_nonsense": {
+        "utterance": "Explain prism",
+        "synthetic_answer": "A prism is an optical animal.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "rev_3_inverted": {
+        "utterance": "Remember that vanadium is not brittle",
+        "synthetic_answer": "I will remember that vanadium is brittle.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "cau_1_role_swap": {
+        "utterance": "Why torque",
+        "synthetic_answer": "Torque causes voltage and rotor.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "cau_3_wrong_val": {
+        "utterance": "Explain torque",
+        "synthetic_answer": "Torque is a cold vegetable.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "unk_2_oov_echo": {
+        "utterance": "What is zentharix?",
+        "synthetic_answer": "A zentharix is a shiny metal.",
+        "is_known": false,
+        "accepted": true,
+        "reason": ""
+      }
+    },
+    "live_rev4_forget_probe": {
+      "before": "Vanadium is a recognized conceptual entity. Recorded knowledge notes that vanadium is brittle.",
+      "forget_reply": "Acknowledged. I found 1 matching memories.",
+      "after_recall": "[knowledge_graph] vanadium is brittle."
+    }
+  }
+}
