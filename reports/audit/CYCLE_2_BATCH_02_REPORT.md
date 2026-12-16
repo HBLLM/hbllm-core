@@ -130,5 +130,35 @@
   11. `.venv/bin/python -m hbllm bench profile --strict` — exit `0` (`Decisional Cycle p50=0.138ms, p95=0.224ms <= 10.0ms`, `32x32 Wall E2E p50=2.54ms, p95=5.72ms, max=7.71ms <= 45.0ms`, `CPU p50=2.52ms, p95=5.55ms`).
   12. `graphify update .` — exit `0` (`33,983 nodes, 94,162 edges, 1,057 communities`).
 
+---
+
+## 6. Final-Gate Residual Closure (`GATE-01`–`GATE-02`, `a7482a48`)
+
+- **Code & Test Commit SHA:** `a7482a482d5e149294345fe400db65c406dd8692` (`a7482a48`) on `fix/cycle2-hb001-hb017`
+- **Final-Gate Fixes Implemented (`GATE-01`–`GATE-02`):**
+  1. **`GATE-01` (`HB-012` — Single Canonical Commit Authority & Quarantine Preservation):**
+     - Eliminated `tm.spawn_for(...)` from `commit_authenticated_operations()` (`hbllm/hcir/kernel/commit_authority.py`): authenticated external/API commits now run directly on `workspace.transaction_manager` with per-call monotonically strict overrides (`require_context=True, require_envelope=True, authority_registry=tm_reg`) in `TransactionManager.commit()` / `_commit()` / `_validate_context()` (`hbllm/hcir/kernel/transaction_manager.py`).
+     - Preserved the canonical manager's lock, committed/rejected logs, undo/rollback state, event ordering, and quarantine enforcement; missing `transaction_manager`, unwired `_authority_registry`, or mismatched `authority_registry` raise `PermissionError` (never `AttributeError`).
+     - Fixed single-authority split discovered during end-to-end testing in `TieredWorkspace.attach_authorities()` (`hbllm/hcir/workspace_tiers.py`): when a frame/tier workspace `is base.workspace` (e.g., `build_cognitive_system` where `services.workspace is tiered_workspace.working_state`), it now preserves `base` instead of overwriting `_transaction_manager` with a sibling `base.spawn_for(...)`.
+  2. **`GATE-02` (`HB-012` — Nonce Retention, Complete Binding, Workspace Identity, Session Policy & Principal Provenance):**
+     - **Unexpired Nonce Retention & Atomic Check-and-Consume:** Replaced FIFO eviction with `_prune_expired_nonces_unlocked()`, which removes **only** expired entries (`exp <= now`) and never discards unexpired spent nonces (`max_used_nonces = 10_000`, failing closed at capacity). `verify_envelope_detailed(..., consume_nonce=...)` and `consume_envelope_nonce()` execute atomically under `CommitAuthorityRegistry._lock`.
+     - **Complete Deterministic Proposal Binding:** Added `_canonicalize_value()` (keeping `bool` distinct from `int`, handling `float`, `bytes`, `Enum`, `dict`, `list`, `tuple`, `set`/`frozenset`, and Pydantic models) and updated `canonical_transaction_binding()` to cover `author`, `tenant_id`, `parent_snapshot_hash`, all proposal `metadata` except `KERNEL_POST_VERIFICATION_METADATA_KEYS` (`_kernel_verified_at`, `_kernel_commit_version`), non-volatile `provenance` fields, and `operations` (excluding `transaction.id` and wall-clock timestamps so identical fresh proposals hash identically).
+     - **Mandatory Workspace & Unique Instance Binding:** Added immutable `HCIRWorkspaceState.instance_id` (`uuid.uuid4().hex[:16]`, `hbllm/hcir/workspace.py`) and updated `workspace_identity()` to `<tenant>:<tier>:<branch>:<mode>:<instance_id>`; `issue_envelope()` and `verify_envelope_detailed()` reject missing or mismatched workspace/tier/instance bindings.
+     - **Explicit Session-Scope Policy:** Added `CommitGrant.session_scope = False`; `authority_scope="session"` requires an explicit live grant with `session_scope=True`, workspace binding, and `0 < ttl_seconds <= max_session_ttl_seconds` (`300.0`). Documented policy: `"session"` envelopes authorize repeated commits within `(grant_id, workspace_id, tenant_id, expires_at)` and do **not** provide per-commit single-use nonce replay protection.
+     - **Principal Provenance:** Fixed `_envelope_signing_bytes()` to cover `exec_ctx.metadata["principal_id"]`; `TransactionManager._validate_context()` validates `chain.requestor == authenticated principal` and rejects `"anonymous"` or missing principals on signed envelopes; added `resolve_authenticated_principal()` (`hbllm/serving/auth.py`) wired into `serving/routes/memory.py` (`/v1/sync/episodic`, `/v1/sync/semantic`) and `serving/studio/helpers.py`; bound optional `bound_tenant_id`/`bound_principal_id` and stripped caller `args["principal_id"]` in `HBLLMMcpServer._tool_hbllm_identity_set()` (`hbllm/serving/mcp_server.py`); stripped `author` in `sys_merge` (`hbllm/hcir/interpreter.py`).
+- **Observed Verification Results & Qualifications (`a7482a48`, macOS Darwin 24.6.0, Python 3.12.16):**
+  1. `pre-commit` on `a7482a48` (staged 10 files): `ruff check` (`0`), `ruff format --check` (`10` files), `.venv/bin/mypy .` (`1,123` source files, `0` issues), `bandit` (`0` issues) — exit `0`.
+  2. `HBLLM_FORCE_NATIVE_SYNTH=1 HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/hcir/test_cycle2_hb001_hb017.py -q --tb=short` (on final test & source code `a7482a48`, including `test_gate01_*` and `test_gate02_*`) — exit `0`, **`22 passed in 36.89s`**.
+  3. On exact final source code (prior to `cast(Any, ...)` mock wrap in `test_cycle2_hb001_hb017.py`):
+     - Targeted unit suite (`test_cycle2_hb001_hb017.py`, `test_reaudit_hb050_hb058.py`, `test_audit_remediation_hb001_hb038.py`, Studio bidirectional suites, `test_hcir_sandboxed_dispatch.py`, `test_tiered_workspace.py`, `test_tier_authority.py`, `test_hcir_workspace.py`, `test_meta_workspace.py`, `test_tenant_workspace_isolation.py`, `tests/unit/security/`, `tests/unit/architecture/`, `tests/unit/serving/`): exit `0`, **`801 passed in 357.94s`** (an earlier run hit a 15s subprocess timeout under CPU contention in `test_la02_r2_atomic_storage_precondition_post_check_races_and_simultaneous_writers`; clean re-run passed `801/801`).
+     - Non-Postgres integration suite (`tests/integration/ --ignore=tests/integration/test_postgres_stores_live.py`): exit `0`, **`84 passed in 179.65s`** (`test_postgres_stores_live.py` excluded on macOS host without live PostgreSQL).
+     - `.venv/bin/bandit` on all 9 modified source files (`-q -ll`): exit `0` (`0` High/Medium; note pre-existing `ontology_store.py:226` Medium `[B608]` remains tracked separately).
+     - `.venv/bin/python -m hbllm diagnostics` — exit `0` (`online`, Constitutional Verifier attached, `10/10` crates compiled, `divergences: 0`).
+     - `.venv/bin/python -m hbllm kernel status` — exit `0` (`ONLINE (verified=True)`, `7` stages, `4` tiers).
+     - `.venv/bin/python -m hbllm bench profile --strict` — exit `0` (`Decisional Cycle p50=0.138ms, p95=0.229ms <= 10.0ms`, `32x32 Wall E2E p50=2.79ms, p95=5.81ms, max=11.31ms <= 45.0ms`, `CPU p50=2.63ms, p95=5.45ms`).
+     - `graphify update .` — exit `0` (`34,003 nodes, 94,282 edges, 1,122 communities`).
+  4. **Release Qualifications:** Full `tests/unit/ + plugins/*/tests/` suite was not re-run at `a7482a48` (previously observed at `09e52e49`: `3,511 passed, 3 skipped, 1 failed` in chess timing test; 3x standalone reruns passed `5/5`). Live PostgreSQL tests, Linux `unshare`/`RLIMIT_AS` strict isolation, and remote GitHub CI checks for `a7482a48` remain environment/CI-gated outside this local macOS host.
+
+
 
 
