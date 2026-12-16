@@ -258,6 +258,7 @@ class DialogueStateManager:
         self._locks_guard = threading.Lock()
         self._locks: dict[str, threading.RLock] = {}
         self._session_episodes: dict[str, list[EpisodeNode]] = {}
+        self._session_snapshots: dict[str, DialogueContextSnapshot] = {}
         self._last_receipts: dict[str, TurnRecordReceipt] = {}
 
     def sync_tiered_workspace(self, tiered_workspace: Any | None) -> None:
@@ -398,7 +399,7 @@ class DialogueStateManager:
             )
             raw_events = props.get("turn_events") or ()
             events = tuple(_deserialize_turn_event(ev) for ev in raw_events if isinstance(ev, dict))
-            return DialogueContextSnapshot(
+            persisted = DialogueContextSnapshot(
                 tenant_id=tenant_id,
                 speaker_id=speaker_id,
                 session_id=session_id,
@@ -438,6 +439,13 @@ class DialogueStateManager:
                 session_only_turns=int(props.get("session_only_turns", 0) or 0),
                 long_term_turns=int(props.get("long_term_turns", 0) or 0),
             )
+            mem_snap = self._session_snapshots.get(ctx_id)
+            if mem_snap is not None and mem_snap.context_version > persisted.context_version:
+                return mem_snap
+            return persisted
+        mem_snap = self._session_snapshots.get(ctx_id)
+        if mem_snap is not None:
+            return mem_snap
         return DialogueContextSnapshot(
             tenant_id=tenant_id,
             speaker_id=speaker_id,
@@ -571,6 +579,7 @@ class DialogueStateManager:
         retract_episode_ids: Sequence[str] = (),
         persist_long_term: bool = True,
         session_only: bool = False,
+        read_only_working_graph: bool = False,
         expected_version: int | None = None,
         timestamp: float = 0.0,
         turn_context: Any | None = None,
@@ -1030,15 +1039,58 @@ class DialogueStateManager:
                 self._last_receipts[ctx_id] = receipt
                 return receipt
 
+            events_list = list(prev.turn_events) + [provisional_ev]
+            events_list = events_list[-_MAX_TURN_EVENTS:]
+            if read_only_working_graph:
+                self._session_episodes.setdefault(ctx_id, []).append(episode_node)
+                self._session_snapshots[ctx_id] = DialogueContextSnapshot(
+                    tenant_id=tenant_id,
+                    speaker_id=speaker_id,
+                    session_id=session_id,
+                    principal_id=eff_principal_id,
+                    context_version=next_version,
+                    turn_index=next_turn,
+                    active_topics=tuple(topics),
+                    recent_acts=tuple(acts),
+                    recent_construction_ids=tuple(cxn_history),
+                    speaker_slots=slots,
+                    last_user_utterance=utterance,
+                    last_system_response=response,
+                    pending_unknown_utterance=utterance if pending_unknown else "",
+                    active_constraints=active_constraints,
+                    user_preferences=user_prefs,
+                    pending_clarifications=tuple(clarifications),
+                    discourse_relations=tuple(d_rels),
+                    task_state=t_state,
+                    commitments=tuple(commitments),
+                    corrections=tuple(corrections),
+                    retractions=tuple(retractions_list),
+                    turn_events=tuple(events_list),
+                    last_transition_status=transition_status,
+                    last_memory_commit_status="skipped",
+                    session_only_turns=prev.session_only_turns + 1,
+                    long_term_turns=prev.long_term_turns,
+                )
+                receipt = TurnRecordReceipt(
+                    episode_id=episode_id,
+                    context_version=next_version,
+                    turn_index=next_turn,
+                    transition_status=transition_status,
+                    memory_commit_status="skipped",
+                    durable_persisted=False,
+                    session_persisted=True,
+                )
+                self._last_receipts[ctx_id] = receipt
+                return receipt
+
             prev_ctx_node = (
                 working_ws.graph.get_node(ctx_id)
                 if getattr(working_ws, "graph", None) is not None
                 else None
             )
 
-            events_list = list(prev.turn_events) + [provisional_ev]
-            events_list = events_list[-_MAX_TURN_EVENTS:]
-            serialized_events = [_serialize_turn_event(ev) for ev in events_list]
+            events_list_tail = events_list
+            serialized_events = [_serialize_turn_event(ev) for ev in events_list_tail]
 
             ctx_node = ConceptNode(
                 id=ctx_id,
@@ -1455,6 +1507,29 @@ class DialogueStateManager:
             turn_context=turn_context,
         )
         signals = self.extract_turn_signals(turn_result, prev_context=prev)
+        mir = getattr(turn_result, "meaning_ir", None)
+        mir_root = getattr(mir, "root", None) if mir is not None else None
+        mir_root_name = type(mir_root).__name__ if mir_root is not None else ""
+        mir_act = (
+            str(getattr(getattr(mir, "illocutionary_act", None), "value", "")).lower()
+            if mir is not None
+            else ""
+        )
+        has_readonly_constraint = any(
+            getattr(c, "negated_side_effect", False)
+            or getattr(c, "constraint_type", "") in ("without_mutation", "read_only")
+            for c in (getattr(mir_root, "constraints", ()) or ())
+        )
+        ep_prov = str(
+            getattr(getattr(turn_result, "epistemic_state", None), "provenance", "") or ""
+        ).lower()
+        is_read_only_turn = (
+            signals["turn_type"] == "query"
+            or mir_root_name in ("ComparisonSpec", "QuestionSpec")
+            or mir_act in ("query", "compare")
+            or has_readonly_constraint
+            or "read_only" in ep_prov
+        )
         receipt = self.record_turn_event(
             tenant_id=tenant_id,
             speaker_id=speaker_id,
@@ -1478,6 +1553,7 @@ class DialogueStateManager:
             retraction_targets=signals["retraction_targets"],
             persist_long_term=persist_long_term,
             session_only=session_only,
+            read_only_working_graph=is_read_only_turn,
             expected_version=expected_version,
             timestamp=timestamp,
             turn_context=turn_context,
@@ -1509,6 +1585,7 @@ class DialogueStateManager:
         ctx_id = self.context_node_id(tenant_id, speaker_id, session_id, principal_id=principal_id)
         with self._lock_for(ctx_id):
             removed = len(self._session_episodes.pop(ctx_id, []))
+            self._session_snapshots.pop(ctx_id, None)
             working_ws, episodic_ws = self._commit_target()
             from hbllm.hcir.language.core.turn_context import (
                 TurnContext,
@@ -1574,8 +1651,8 @@ class DialogueStateManager:
                         extra = fn(tok) or ()
                         for item in extra:
                             terms.update(_norm_stems([str(item)]))
-                    except Exception:
-                        pass
+                    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                        logger.debug("Ontology expansion skipped: %s", exc)
         return terms
 
     def recall_speaker_episodes(
