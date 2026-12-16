@@ -389,7 +389,10 @@ class HBLLMMcpServer:
             except (TimeoutError, asyncio.TimeoutError):
                 return {"response": "Processing timed out", "error": True}
 
-        res = await self._get_registry().process_dialogue(tenant_id, text, session_id=session_id)
+        principal = args.get("principal") if isinstance(args.get("principal"), object) else None
+        res = await self._get_registry().process_dialogue(
+            tenant_id, text, session_id=session_id, principal=principal
+        )
         return {
             "response": str(getattr(res, "response_text", "") or ""),
             "is_success": bool(getattr(res, "is_success", False)),

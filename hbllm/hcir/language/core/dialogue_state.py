@@ -163,6 +163,7 @@ class DialogueStateManager:
         persist_slots: Sequence[str] = (),
         topic_hint: str = "",
         pending_unknown: bool = False,
+        turn_context: Any | None = None,
     ) -> str | None:
         """Commit updated context & speaker episode transactionally; return EpisodeNode ID."""
         working_ws, episodic_ws = self._commit_target()
@@ -280,6 +281,17 @@ class DialogueStateManager:
             node_data=episode_node.model_dump(),
         )
 
+        from hbllm.hcir.language.core.turn_context import (
+            TurnContext,
+            commit_language_operations,
+        )
+
+        eff_turn_ctx = turn_context or TurnContext(
+            tenant_id=tenant_id,
+            speaker_id=speaker_id,
+            session_id=session_id,
+            language=language,
+        )
         grant = self._grant_for(working_ws)
         try:
             if (
@@ -287,20 +299,38 @@ class DialogueStateManager:
                 and episodic_ws is not working_ws
                 and hasattr(episodic_ws, "commit_operations")
             ):
-                res_ctx = working_ws.commit_operations(
-                    [ctx_op], author="dialogue_state_manager", grant=grant, tenant_id=tenant_id
+                res_ctx = commit_language_operations(
+                    working_ws,
+                    [ctx_op],
+                    turn_context=eff_turn_ctx,
+                    author="dialogue_state_manager",
+                    capability_name="dialogue.context_write",
+                    grant=grant,
+                    tenant_id=tenant_id,
                 )
                 ep_grant = self._grant_for(episodic_ws)
-                res_ep = episodic_ws.commit_operations(
-                    [ep_op], author="dialogue_state_manager", grant=ep_grant, tenant_id=tenant_id
+                res_ep = commit_language_operations(
+                    episodic_ws,
+                    [ep_op],
+                    turn_context=eff_turn_ctx,
+                    author="dialogue_state_manager",
+                    capability_name="dialogue.episode_write",
+                    grant=ep_grant,
+                    tenant_id=tenant_id,
                 )
                 return episode_id if (res_ctx.is_committed and res_ep.is_committed) else None
 
-            res = working_ws.commit_operations(
-                [ctx_op, ep_op], author="dialogue_state_manager", grant=grant, tenant_id=tenant_id
+            res = commit_language_operations(
+                working_ws,
+                [ctx_op, ep_op],
+                turn_context=eff_turn_ctx,
+                author="dialogue_state_manager",
+                capability_name="dialogue.state_write",
+                grant=grant,
+                tenant_id=tenant_id,
             )
             return episode_id if res.is_committed else None
-        except (RuntimeError, ValueError, TypeError) as exc:
+        except (PermissionError, RuntimeError, ValueError, TypeError) as exc:
             logger.debug("Dialogue state commit deferred/rejected: %s", exc)
             return None
 

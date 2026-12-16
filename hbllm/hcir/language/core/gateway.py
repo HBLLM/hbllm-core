@@ -99,46 +99,82 @@ class HCIRGateway:
     # ── Commit result checking ────────────────────────────────────────
 
     @staticmethod
-    def _check_commit(tx: Any, *, persistent: bool) -> None:
-        """Surface durable-commit failures.
+    def _is_strict_workspace(ws: Any | None) -> bool:
+        tm = getattr(ws, "transaction_manager", None) if ws is not None else None
+        return bool(
+            tm is not None
+            and (getattr(tm, "_require_context", False) or getattr(tm, "_require_envelope", False))
+        )
 
-        A persistent-tier REJECTED transaction (or one that raised) becomes
-        :class:`HCIRPersistenceError`; a working-memory-only rejection stays
-        non-fatal and is logged at warning.
-        """
+    @staticmethod
+    def _check_commit(tx: Any, *, persistent: bool, strict: bool = False) -> None:
+        """Surface durable-commit failures and strict policy denials."""
         if getattr(tx, "is_committed", False):
             return
-        reason = getattr(tx, "rejection_reason", None) or "transaction rejected"
-        if persistent:
+        reason = str(getattr(tx, "rejection_reason", None) or "transaction rejected")
+        low = reason.lower()
+        policy_denied = strict or any(
+            tok in low
+            for tok in ("policy", "envelope", "context", "principal", "authority", "tenant")
+        )
+        if persistent or policy_denied:
             from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 
-            raise HCIRPersistenceError(str(getattr(tx, "id", "") or ""), str(reason))
+            raise HCIRPersistenceError(str(getattr(tx, "id", "") or ""), reason)
         logger.warning("HCIRGateway: working-tier commit rejected: %s", reason)
 
-    def _persistent_commit(self, p_ws: Any, ops: list[Any], *, grant: Any = None) -> Any:
+    def _persistent_commit(
+        self,
+        p_ws: Any,
+        ops: list[Any],
+        *,
+        grant: Any = None,
+        turn_context: Any | None = None,
+    ) -> Any:
         """Commit to a persistent-tier workspace, raising ``HCIRPersistenceError`` on failure."""
         from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+        from hbllm.hcir.language.core.turn_context import commit_language_operations
 
         try:
-            tx = p_ws.commit_operations(ops, author="hcir_language_gateway", grant=grant)
+            tx = commit_language_operations(
+                p_ws,
+                ops,
+                turn_context=turn_context,
+                author="hcir_language_gateway",
+                capability_name="language.persistent_write",
+                grant=grant,
+            )
         except HCIRPersistenceError:
             raise
         except Exception as exc:
             raise HCIRPersistenceError("", f"persistent commit raised: {exc}") from exc
-        self._check_commit(tx, persistent=True)
+        self._check_commit(tx, persistent=True, strict=self._is_strict_workspace(p_ws))
         return tx
 
-    def _commit_node(self, node: EvidenceNode | GoalNode) -> None:
+    def _commit_node(
+        self,
+        node: EvidenceNode | GoalNode,
+        *,
+        turn_context: Any | None = None,
+    ) -> None:
+        from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+        from hbllm.hcir.language.core.turn_context import commit_language_operations
         from hbllm.hcir.transactions import TransactionOp, TransactionOperation
         from hbllm.hcir.types import Scope
 
-        tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
+        tenant_id = (
+            (turn_context.tenant_id if turn_context is not None else None)
+            or getattr(self._workspace, "tenant_id", None)
+            or "default"
+        )
         node_to_commit = node
         if getattr(getattr(node, "scope", None), "tenant_id", "default") != tenant_id:
             node_to_commit = node.model_copy(update={"scope": Scope(tenant_id=tenant_id)})
 
+        cap = "language.command" if isinstance(node_to_commit, GoalNode) else "language.assert"
         try:
-            tx = self._workspace.commit_operations(
+            tx = commit_language_operations(
+                self._workspace,
                 [
                     TransactionOperation(
                         op=TransactionOp.UPSERT_NODE,
@@ -146,14 +182,20 @@ class HCIRGateway:
                         node_data=node_to_commit.model_dump(),
                     )
                 ],
+                turn_context=turn_context,
                 author="hcir_language_gateway",
-                tenant_id=self._workspace.tenant_id,
+                capability_name=cap,
+                tenant_id=tenant_id,
             )
+        except HCIRPersistenceError:
+            raise
         except Exception as exc:
-            from hbllm.hcir.kernel.contracts import HCIRPersistenceError
-
             raise HCIRPersistenceError("", f"evidence commit raised: {exc}") from exc
-        self._check_commit(tx, persistent=False)
+        self._check_commit(
+            tx,
+            persistent=False,
+            strict=self._is_strict_workspace(self._workspace),
+        )
 
     # ── Assertion: Language as Evidence ───────────────────────────────
 
@@ -161,6 +203,8 @@ class HCIRGateway:
         self,
         grounded: GroundedSemanticFrame,
         speaker: str = "human",
+        *,
+        turn_context: Any | None = None,
     ) -> EvidenceNode:
         """Ingest a linguistic assertion atomically into HCIR working and conceptual state.
 
@@ -395,15 +439,26 @@ class HCIRGateway:
                             )
                         )
 
+        from hbllm.hcir.language.core.turn_context import commit_language_operations
+
         try:
-            tx = self._workspace.commit_operations(
+            tx = commit_language_operations(
+                self._workspace,
                 working_ops,
+                turn_context=turn_context,
                 author="hcir_language_gateway",
+                capability_name="language.assert",
                 tenant_id=tenant_id,
             )
+        except HCIRPersistenceError:
+            raise
         except Exception as exc:
             raise HCIRPersistenceError("", f"assertion atomic commit raised: {exc}") from exc
-        self._check_commit(tx, persistent=False)
+        self._check_commit(
+            tx,
+            persistent=False,
+            strict=self._is_strict_workspace(self._workspace),
+        )
 
         logger.debug(
             "HCIRGateway: Atomically ingested language assertion as EvidenceNode %s (%s)",
@@ -550,7 +605,9 @@ class HCIRGateway:
                                     )
                                 )
                             if retract_ops:
-                                self._persistent_commit(p_ws, retract_ops, grant=grant)
+                                self._persistent_commit(
+                                    p_ws, retract_ops, grant=grant, turn_context=turn_context
+                                )
 
                         from hbllm.hcir.language.reading_curriculum import (
                             ExtractedProposition,
@@ -712,7 +769,9 @@ class HCIRGateway:
                             )
                         )
 
-                        self._persistent_commit(p_ws, tx_ops, grant=grant)
+                        self._persistent_commit(
+                            p_ws, tx_ops, grant=grant, turn_context=turn_context
+                        )
             except HCIRPersistenceError:
                 raise
             except Exception as exc:
@@ -2097,10 +2156,33 @@ class HCIRGateway:
 
     # ── Command: Goal & Action Proposals ──────────────────────────────
 
-    def process_command(self, grounded: GroundedSemanticFrame) -> GoalNode:
-        """Convert a grounded command frame into a GoalNode in HCIR."""
+    def process_command(
+        self,
+        grounded: GroundedSemanticFrame,
+        *,
+        turn_context: Any | None = None,
+    ) -> GoalNode:
+        """Convert a validated grounded command frame into a typed GoalNode in HCIR."""
+        from hbllm.hcir.language.core.semantic_frame import FrameType, LanguageErrorType
+
         frame = grounded.frame
-        action_verb = frame.predicate
+        if frame.is_error or frame.frame_type != FrameType.COMMAND:
+            raise ValueError(
+                f"Cannot create command GoalNode from frame type '{frame.frame_type.value}'"
+            )
+        if getattr(frame.metadata, "polarity", True) is False:
+            raise ValueError("Cannot create command GoalNode from negated command frame")
+        if (
+            not grounded.grounding_success
+            and grounded.grounding_error == LanguageErrorType.AMBIGUOUS_REFERENCE
+        ):
+            raise ValueError(
+                grounded.grounding_error_detail or "Ambiguous command target cannot execute"
+            )
+
+        action_verb = (frame.predicate or "").strip()
+        if not action_verb:
+            raise ValueError("Command frame missing action verb")
         patient_ref = frame.get_role(ThematicRole.PATIENT) or frame.get_role(ThematicRole.THEME)
         destination_ref = frame.get_role(ThematicRole.DESTINATION) or frame.get_role(
             ThematicRole.LOCATION
@@ -2110,12 +2192,33 @@ class HCIRGateway:
         dest_name = destination_ref.concept_name if destination_ref else ""
 
         goal_spec = f"{action_verb} {patient_name} to {dest_name}".strip()
+        tenant_id = (
+            (turn_context.tenant_id if turn_context is not None else None)
+            or getattr(self._workspace, "tenant_id", None)
+            or "default"
+        )
+        principal_id = turn_context.effective_principal_id() if turn_context is not None else ""
+        evidentiality = str(getattr(frame.metadata, "evidentiality", "direct") or "direct")
         goal = GoalNode(
             description=goal_spec,
             priority=0.8,
             tags=["language_command", frame.metadata.language, action_verb],
+            properties={
+                "action": action_verb,
+                "target": patient_name,
+                "destination": dest_name,
+                "polarity": bool(getattr(frame.metadata, "polarity", True)),
+                "evidentiality": evidentiality,
+                "language": frame.metadata.language,
+                "tenant_id": tenant_id,
+                "principal_id": principal_id,
+                "grounded_entities": {
+                    str(k.value if hasattr(k, "value") else k): v
+                    for k, v in grounded.grounded_entities.items()
+                },
+            },
         )
-        self._commit_node(goal)
+        self._commit_node(goal, turn_context=turn_context)
         return goal
 
     # ── Helpers ────────────────────────────────────────────────────────

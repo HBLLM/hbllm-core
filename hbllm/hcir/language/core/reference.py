@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_SCOPE: tuple[str, str, str] = ("default", "human", "default")
+_DEFAULT_SCOPE: tuple[str, str, str, str] = ("default", "human", "default", "")
 
 ANAPHORIC_PRONOUNS: frozenset[str] = frozenset(
     {"it", "this", "that", "they", "them", "these", "those", "he", "she", "him", "her"}
@@ -57,7 +57,7 @@ class ReferenceResolver:
     """
 
     def __init__(self, max_history: int = 10, decay_rate: float = 0.8) -> None:
-        self._scopes: dict[tuple[str, str, str], tuple[int, list[DiscourseEntity]]] = {
+        self._scopes: dict[tuple[str, str, str, str], tuple[int, list[DiscourseEntity]]] = {
             _DEFAULT_SCOPE: (0, [])
         }
         self._max_history = max_history
@@ -70,13 +70,67 @@ class ReferenceResolver:
         tenant_id: str = "default",
         speaker_id: str = "human",
         session_id: str = "default",
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, str, str, str]:
         if turn_context is not None:
             return turn_context.scope_key()
         return (
             (tenant_id or "default").strip() or "default",
             (speaker_id or "human").strip() or "human",
             (session_id or "default").strip() or "default",
+            "",
+        )
+
+    def snapshot_scope(
+        self,
+        *,
+        turn_context: TurnContext | None = None,
+        tenant_id: str = "default",
+        speaker_id: str = "human",
+        session_id: str = "default",
+    ) -> tuple[int, list[DiscourseEntity]]:
+        """Capture an isolated snapshot of a scope for pure preflight rollback."""
+        scope = self._resolve_scope(
+            turn_context, tenant_id=tenant_id, speaker_id=speaker_id, session_id=session_id
+        )
+        turn_idx, hist = self._scopes.get(scope, (0, []))
+        copied = [
+            DiscourseEntity(
+                entity_id=e.entity_id,
+                concept_name=e.concept_name,
+                properties=dict(e.properties),
+                salience=e.salience,
+                mention_turn=e.mention_turn,
+            )
+            for e in hist
+        ]
+        return turn_idx, copied
+
+    def restore_scope(
+        self,
+        snapshot: tuple[int, list[DiscourseEntity]],
+        *,
+        turn_context: TurnContext | None = None,
+        tenant_id: str = "default",
+        speaker_id: str = "human",
+        session_id: str = "default",
+    ) -> None:
+        """Restore a previously captured scope snapshot after a pure preflight pass."""
+        scope = self._resolve_scope(
+            turn_context, tenant_id=tenant_id, speaker_id=speaker_id, session_id=session_id
+        )
+        turn_idx, hist = snapshot
+        self._scopes[scope] = (
+            turn_idx,
+            [
+                DiscourseEntity(
+                    entity_id=e.entity_id,
+                    concept_name=e.concept_name,
+                    properties=dict(e.properties),
+                    salience=e.salience,
+                    mention_turn=e.mention_turn,
+                )
+                for e in hist
+            ],
         )
 
     @property

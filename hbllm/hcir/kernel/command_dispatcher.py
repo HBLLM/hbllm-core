@@ -164,6 +164,7 @@ class CommandDispatcher:
         runtime_context: dict[str, Any] | None = None,
         delegations: Any = (),
         source_provenance: Any | None = None,
+        turn_context: Any | None = None,
     ) -> CommandExecutionReceipt:
         """Dispatch a single COMMAND SemanticFrame to the appropriate capability.
 
@@ -355,7 +356,9 @@ class CommandDispatcher:
         )
 
         # 4. Commit execution receipt as EvidenceNode
-        evidence_id = self._commit_receipt(receipt, frame)
+        evidence_id = self._commit_receipt(
+            receipt, frame, principal=principal, turn_context=turn_context
+        )
         receipt.evidence_node_id = evidence_id
 
         logger.info(
@@ -819,6 +822,9 @@ class CommandDispatcher:
         self,
         receipt: CommandExecutionReceipt,
         frame: SemanticFrame,
+        *,
+        principal: Any | None = None,
+        turn_context: Any | None = None,
     ) -> str | None:
         """Commit an execution receipt as an EvidenceNode to the workspace."""
         if self._workspace is None:
@@ -853,7 +859,17 @@ class CommandDispatcher:
 
         try:
             if hasattr(self._workspace, "commit_operations"):
-                self._workspace.commit_operations(
+                from hbllm.hcir.language.core.turn_context import (
+                    TurnContext,
+                    commit_language_operations,
+                )
+
+                eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                eff_ctx = turn_context
+                if eff_ctx is None and principal is not None:
+                    eff_ctx = TurnContext(tenant_id=eff_tenant, principal=principal)
+                commit_language_operations(
+                    self._workspace,
                     [
                         TransactionOperation(
                             op=TransactionOp.UPSERT_NODE,
@@ -861,7 +877,10 @@ class CommandDispatcher:
                             node_data=evidence.model_dump(),
                         )
                     ],
+                    turn_context=eff_ctx,
                     author="command_dispatcher",
+                    capability_name=f"command.receipt.{receipt.capability or 'dispatch'}",
+                    tenant_id=eff_tenant,
                 )
                 return evidence.id
             logger.warning("CommandDispatcher: workspace lacks commit_operations; receipt skipped")

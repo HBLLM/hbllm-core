@@ -318,6 +318,7 @@ class DialogueService:
         speaker: str,
         *,
         principal: Any | None = None,
+        turn_context: Any | None = None,
     ) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
         if not turn.is_success:
@@ -400,7 +401,11 @@ class DialogueService:
 
             try:
                 receipt = self._run_async(
-                    dispatcher.dispatch(turn.semantic_frame, principal=principal)
+                    dispatcher.dispatch(
+                        turn.semantic_frame,
+                        principal=principal,
+                        turn_context=turn_context,
+                    )
                 )
                 if receipt.success:
                     result_summary = _format_capability_result(receipt)
@@ -575,11 +580,33 @@ class DialogueService:
             session_id=session_id,
             language=language,
             principal=principal,
+            authority_registry=getattr(self.services, "commit_authority_registry", None),
         )
+        try:
+            turn_ctx.validate_principal_tenant(eff_tenant)
+        except PermissionError as exc:
+            return LanguageTurnResult(
+                raw_input=text,
+                language=language,
+                semantic_frame=SemanticFrame(
+                    frame_type=FrameType.ERROR,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=str(exc),
+                    metadata=LanguageMetadata(language=language, raw_text=text),
+                ),
+                is_success=False,
+                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                error_detail=str(exc),
+                response_text="Permission denied for principal tenant scope.",
+            )
 
         if len(segments) <= 1:
             turn = lang_rt.process_utterance(
-                text, language=language, speaker=speaker, session_id=session_id
+                text,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                turn_context=turn_ctx,
             )
             if not turn.is_success and self._is_natural_question(text, language=language):
                 grounded = self._answer_from_span_store(text)
@@ -646,7 +673,13 @@ class DialogueService:
                     )
             if turn.is_success:
                 if turn.semantic_frame.frame_type != FrameType.SOCIAL:
-                    turn = self.execute_language_turn(turn, lang_rt, speaker, principal=principal)
+                    turn = self.execute_language_turn(
+                        turn,
+                        lang_rt,
+                        speaker,
+                        principal=principal,
+                        turn_context=turn_ctx,
+                    )
                 else:
                     pers_svc = getattr(self.services, "personalization_service", None)
                     if pers_svc is not None and principal is not None and bool(turn.response_text):
@@ -687,9 +720,7 @@ class DialogueService:
                             )
         else:
             eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
-            lang_rt._ref_resolver.next_turn(
-                tenant_id=eff_tenant, speaker_id=speaker, session_id=session_id
-            )
+            lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
             sub_turns: list[LanguageTurnResult] = []
             for seg in segments:
                 sub = lang_rt.process_utterance(
@@ -698,9 +729,16 @@ class DialogueService:
                     speaker=speaker,
                     session_id=session_id,
                     advance_turn=False,
+                    turn_context=turn_ctx,
                 )
                 if sub.is_success:
-                    sub = self.execute_language_turn(sub, lang_rt, speaker, principal=principal)
+                    sub = self.execute_language_turn(
+                        sub,
+                        lang_rt,
+                        speaker,
+                        principal=principal,
+                        turn_context=turn_ctx,
+                    )
                     sub_turns.append(sub)
                 else:
                     summary = prose_proc.ingest_prose(

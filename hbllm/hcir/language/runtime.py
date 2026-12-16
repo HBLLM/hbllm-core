@@ -409,18 +409,38 @@ class MultilingualLanguageRuntime:
         speaker: str = "human",
         *,
         session_id: str = "default",
+        turn_context: TurnContext | None = None,
     ) -> list[LanguageTurnResult]:
         """Process multi-sentence / multi-clause discourse sequentially within one turn."""
         segments = DiscourseSegmenter.segment(text) if language == "en" else [text]
         if not segments:
             segments = [text]
         eff_tenant = getattr(self._workspace, "tenant_id", None) or "default"
-        turn_ctx = TurnContext(
+        turn_ctx = turn_context or TurnContext(
             tenant_id=eff_tenant,
             speaker_id=speaker,
             session_id=session_id,
             language=language,
         )
+        try:
+            turn_ctx.validate_principal_tenant(eff_tenant)
+        except PermissionError as exc:
+            err_frame = SemanticFrame(
+                frame_type=FrameType.ERROR,
+                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                error_detail=str(exc),
+            )
+            return [
+                LanguageTurnResult(
+                    raw_input=text,
+                    language=language,
+                    semantic_frame=err_frame,
+                    is_success=False,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=str(exc),
+                    response_text="Permission denied for principal tenant scope.",
+                )
+            ]
         self._ref_resolver.next_turn(turn_context=turn_ctx)
         return [
             self.process_utterance(
@@ -429,6 +449,7 @@ class MultilingualLanguageRuntime:
                 speaker=speaker,
                 session_id=session_id,
                 advance_turn=False,
+                turn_context=turn_ctx,
             )
             for seg in segments
         ]
@@ -451,6 +472,7 @@ class MultilingualLanguageRuntime:
         speaker: str = "human",
         session_id: str = "default",
         advance_turn: bool = True,
+        turn_context: TurnContext | None = None,
     ) -> tuple[
         LanguageTurnResult | None, SemanticFrame | None, GroundedSemanticFrame | None, TurnContext
     ]:
@@ -458,12 +480,34 @@ class MultilingualLanguageRuntime:
         parser = self._parsers.get(language)
         realizer = self._realizers.get(language)
         eff_tenant = getattr(self._workspace, "tenant_id", None) or "default"
-        turn_ctx = TurnContext(
+        turn_ctx = turn_context or TurnContext(
             tenant_id=eff_tenant,
             speaker_id=speaker,
             session_id=session_id,
             language=language,
         )
+        try:
+            turn_ctx.validate_principal_tenant(eff_tenant)
+        except PermissionError as exc:
+            err_frame = SemanticFrame(
+                frame_type=FrameType.ERROR,
+                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                error_detail=str(exc),
+            )
+            return (
+                LanguageTurnResult(
+                    raw_input=text,
+                    language=language,
+                    semantic_frame=err_frame,
+                    is_success=False,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=str(exc),
+                    response_text="Permission denied for principal tenant scope.",
+                ),
+                None,
+                None,
+                turn_ctx,
+            )
 
         if not parser or not realizer:
             social_unknown = self._pragmatic_dialogue.handle_turn(
@@ -662,7 +706,7 @@ class MultilingualLanguageRuntime:
 
             try:
                 evidence_node = self._gateway.process_assertion(
-                    grounded, speaker=turn_ctx.speaker_id
+                    grounded, speaker=turn_ctx.speaker_id, turn_context=turn_ctx
                 )
             except HCIRPersistenceError as exc:
                 logger.error("Language assertion persistence failed: %s", exc)
@@ -707,7 +751,27 @@ class MultilingualLanguageRuntime:
             )
 
         if frame.frame_type == FrameType.COMMAND:
-            goal_node = self._gateway.process_command(grounded)
+            from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+            try:
+                goal_node = self._gateway.process_command(grounded, turn_context=turn_ctx)
+            except (HCIRPersistenceError, ValueError) as exc:
+                logger.warning("Language command commit/validation failed: %s", exc)
+                err_t = (
+                    LanguageErrorType.PERSISTENCE_FAILED
+                    if isinstance(exc, HCIRPersistenceError)
+                    else LanguageErrorType.UNRESOLVED_LANGUAGE
+                )
+                return LanguageTurnResult(
+                    raw_input=text,
+                    language=turn_ctx.language,
+                    semantic_frame=frame,
+                    grounded_frame=grounded,
+                    is_success=False,
+                    error_type=err_t,
+                    error_detail=str(exc),
+                    response_text="I could not commit that goal right now.",
+                )
             self._commit_pending_mentions(grounded, turn_ctx)
             self._register_frame_topics(frame, grounded, turn_context=turn_ctx)
             from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
@@ -773,6 +837,7 @@ class MultilingualLanguageRuntime:
         *,
         session_id: str = "default",
         advance_turn: bool = True,
+        turn_context: TurnContext | None = None,
     ) -> LanguageTurnResult:
         """Process a natural language utterance through analyze -> authorize -> execute."""
         early_result, frame, grounded, turn_ctx = self.analyze_turn(
@@ -781,6 +846,7 @@ class MultilingualLanguageRuntime:
             speaker=speaker,
             session_id=session_id,
             advance_turn=advance_turn,
+            turn_context=turn_context,
         )
         if early_result is not None or frame is None or grounded is None:
             assert early_result is not None
