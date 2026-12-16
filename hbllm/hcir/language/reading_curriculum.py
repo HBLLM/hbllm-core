@@ -706,12 +706,14 @@ def extract_propositions_from_text(
         modality: str = "direct",
         span_start: int = 0,
         span_end: int = 0,
+        allow_numeric_obj: bool = False,
     ) -> bool:
         subj = _clean_term(subj_raw)
         obj = _clean_term(obj_raw)
+        obj_valid = _is_valid_concept_term(obj) or (allow_numeric_obj and obj.isdigit())
         if (
             not _is_valid_concept_term(subj)
-            or not _is_valid_concept_term(obj)
+            or not obj_valid
             or subj == obj
             or not rel
             or len(rel) < 2
@@ -821,6 +823,7 @@ def extract_propositions_from_text(
                         cell_val,
                         raw_ln.strip(),
                         language=_detect_clause_lang(raw_ln),
+                        allow_numeric_obj=True,
                     )
 
     def _extract_clause_via_parser(
