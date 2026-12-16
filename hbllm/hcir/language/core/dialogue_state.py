@@ -363,6 +363,20 @@ class DialogueStateManager:
             session_id = turn_context.session_id or session_id
             principal_id = turn_context.effective_principal_id()
         ctx_id = self.context_node_id(tenant_id, speaker_id, session_id, principal_id=principal_id)
+        mem_snap = self._session_snapshots.get(ctx_id)
+        if mem_snap is not None:
+            graph_newer = False
+            for g in self._candidate_graphs():
+                node = g.get_node(ctx_id)
+                if node is not None:
+                    node_ver = int(
+                        (getattr(node, "properties", None) or {}).get("context_version", 0) or 0
+                    )
+                    if node_ver > mem_snap.context_version:
+                        graph_newer = True
+                    break
+            if not graph_newer:
+                return mem_snap
         for g in self._candidate_graphs():
             node = g.get_node(ctx_id)
             if node is None:
@@ -1089,8 +1103,36 @@ class DialogueStateManager:
                 else None
             )
 
-            events_list_tail = events_list
+            events_list_tail = events_list[-8:]
             serialized_events = [_serialize_turn_event(ev) for ev in events_list_tail]
+            next_snapshot = DialogueContextSnapshot(
+                tenant_id=tenant_id,
+                speaker_id=speaker_id,
+                session_id=session_id,
+                principal_id=eff_principal_id,
+                context_version=next_version,
+                turn_index=next_turn,
+                active_topics=tuple(topics),
+                recent_acts=tuple(acts),
+                recent_construction_ids=tuple(cxn_history),
+                speaker_slots=slots,
+                last_user_utterance=utterance,
+                last_system_response=response,
+                pending_unknown_utterance=utterance if pending_unknown else "",
+                active_constraints=active_constraints,
+                user_preferences=user_prefs,
+                pending_clarifications=tuple(clarifications),
+                discourse_relations=tuple(d_rels),
+                task_state=t_state,
+                commitments=tuple(commitments),
+                corrections=tuple(corrections),
+                retractions=tuple(retractions_list),
+                turn_events=tuple(events_list),
+                last_transition_status=transition_status,
+                last_memory_commit_status="committed" if eff_long_term else "skipped",
+                session_only_turns=prev.session_only_turns + (0 if eff_long_term else 1),
+                long_term_turns=prev.long_term_turns + (1 if eff_long_term else 0),
+            )
 
             ctx_node = ConceptNode(
                 id=ctx_id,
@@ -1160,6 +1202,7 @@ class DialogueStateManager:
                     session_ok = bool(res_ctx.is_committed)
                     if session_ok:
                         self._session_episodes.setdefault(ctx_id, []).append(episode_node)
+                        self._session_snapshots[ctx_id] = next_snapshot
                     receipt = TurnRecordReceipt(
                         episode_id=episode_id if session_ok else None,
                         context_version=next_version if session_ok else prev.context_version,
@@ -1253,6 +1296,7 @@ class DialogueStateManager:
                     durable_ok = True
                     session_ok = True
                     mem_status = "committed"
+                    self._session_snapshots[ctx_id] = next_snapshot
                     receipt = TurnRecordReceipt(
                         episode_id=episode_id,
                         context_version=next_version,
@@ -1275,6 +1319,8 @@ class DialogueStateManager:
                     tenant_id=tenant_id,
                 )
                 ok = bool(res.is_committed)
+                if ok:
+                    self._session_snapshots[ctx_id] = next_snapshot
                 receipt = TurnRecordReceipt(
                     episode_id=episode_id if ok else None,
                     context_version=next_version if ok else prev.context_version,
