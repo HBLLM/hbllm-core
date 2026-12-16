@@ -289,7 +289,7 @@ class MultilingualLanguageRuntime:
             else max(0.05, 1.0 - min(0.95, pragmatic.score)),
             support_count=0 if pragmatic.is_fallback else 1,
             is_known=not pragmatic.is_fallback,
-            provenance="conversational_context",
+            provenance="curiosity_fallback" if pragmatic.is_fallback else "conversational_context",
         )
         return LanguageTurnResult(
             raw_input=raw_input,
@@ -298,6 +298,8 @@ class MultilingualLanguageRuntime:
             epistemic_state=ep,
             response_text=pragmatic.response_text,
             is_success=True,
+            turn_status="curiosity_fallback" if pragmatic.is_fallback else "committed",
+            transition_status="partial" if pragmatic.is_fallback else "completed",
             hcir_node_id=pragmatic.episode_id,
             pending_social_plan=pragmatic.plan_payload,
         )
@@ -619,6 +621,7 @@ class MultilingualLanguageRuntime:
             tenant_id=eff_tenant,
             session_id=session_id,
             exact_only=True,
+            literal_or_seed_only=True,
             allow_fallback=False,
             commit=commit_social,
             turn_context=turn_ctx,

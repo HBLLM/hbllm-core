@@ -910,3 +910,62 @@ class GroundedLexicon:
                 parsed_components["relation"] = grounded.target_id
 
         return parsed_components
+
+    def ground_compositional_plan(
+        self,
+        tokens: list[str],
+        language: str = "en",
+    ) -> dict[str, Any]:
+        """Decompose multi-phrase / multi-clause utterances into typed MeaningIR roles."""
+        clauses: list[dict[str, Any]] = []
+        current_mods: list[str] = []
+        np_phrases: list[dict[str, Any]] = []
+        actions: list[str] = []
+        relations: list[str] = []
+        unresolved: list[str] = []
+
+        for tok in tokens:
+            low = tok.strip().lower()
+            if not low or low in ("the", "a", "an"):
+                continue
+            grounded = self.ground_token(low, language=language)
+            if not grounded.is_grounded and not grounded.is_tentative:
+                unresolved.append(tok)
+                continue
+            if grounded.target_type == LexicalTargetType.PROPERTY:
+                current_mods.append(grounded.target_id)
+            elif grounded.target_type == LexicalTargetType.CONCEPT:
+                np_phrases.append(
+                    {
+                        "head": grounded.target_id,
+                        "modifiers": list(current_mods),
+                        "role": (
+                            "agent"
+                            if not np_phrases and not actions
+                            else ("location" if relations else "theme")
+                        ),
+                    }
+                )
+                current_mods.clear()
+            elif grounded.target_type in (LexicalTargetType.ACTION, LexicalTargetType.EVENT):
+                actions.append(grounded.target_id)
+            elif grounded.target_type == LexicalTargetType.RELATION:
+                relations.append(grounded.target_id)
+
+        if np_phrases or actions or relations:
+            clauses.append(
+                {
+                    "actions": list(actions),
+                    "relations": list(relations),
+                    "arguments": np_phrases,
+                }
+            )
+        return {
+            "meaning_ir_version": "2.0",
+            "clauses": clauses,
+            "np_phrases": np_phrases,
+            "actions": actions,
+            "relations": relations,
+            "dangling_modifiers": current_mods,
+            "unresolved": unresolved,
+        }

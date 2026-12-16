@@ -36,6 +36,17 @@ logger = logging.getLogger(__name__)
 
 _STRIP_PUNCT = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~؟。、！？…—–“”‘’«»¿¡।"
 _SLOT_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)(\?)?\}")
+_TRUSTED_SEED_AUTHORS = frozenset(
+    {"core_seed", "constructions_seed", "hcir_seed_loader", "system", "hcir_seed"}
+)
+_ACTIVE_LIFECYCLES = frozenset({NodeLifecycle.ACTIVE, NodeLifecycle.VALIDATED})
+_SAFE_PERSIST_SLOTS = frozenset(
+    {"speaker_name", "speaker_mood", "preferred_language", "preferred_topic"}
+)
+_UNSAFE_TEMPLATE_RE = re.compile(
+    r"(?:\bcapability\s*:|motor\.[a-z_]+|kernel\.[a-z_]+|system\.[a-z_]+|\{![a-z_]+|<script|\bEXECUTE\b)",
+    re.IGNORECASE,
+)
 
 
 def _tokenize_surface(text: str) -> list[tuple[str, str]]:
@@ -375,10 +386,24 @@ class PragmaticDialogueEngine:
             return self._workspace, getattr(self._workspace, "system_grant", None)
         return None, None
 
+    @staticmethod
+    def _is_verified_system_seed(node: ConstructionNode) -> bool:
+        """Accept system seeds ONLY when tenant/security/provenance are all verified."""
+        node_scope = getattr(node, "scope", None)
+        node_tenant = getattr(node_scope, "tenant_id", "default")
+        sec_level = getattr(node_scope, "security_level", SecurityLevel.USER)
+        author = str(getattr(getattr(node, "provenance", None), "created_by", "") or "")
+        return (
+            sec_level == SecurityLevel.SYSTEM
+            and node_tenant == "default"
+            and author in _TRUSTED_SEED_AUTHORS
+            and "quarantined_construction" not in node.tags
+        )
+
     def _collect_converse_constructions(
         self, *, language: str, tenant_id: str
     ) -> list[ConstructionNode]:
-        """Collect conversational ConstructionNodes visible to ``tenant_id``."""
+        """Collect active, non-quarantined conversational ConstructionNodes visible to ``tenant_id``."""
         visible: dict[str, tuple[int, ConstructionNode]] = {}
         for g in self._candidate_graphs():
             for node in g.nodes_by_type(HCIRNodeType.CONSTRUCTION):
@@ -386,17 +411,26 @@ class PragmaticDialogueEngine:
                     continue
                 if node.intent_type != "converse":
                     continue
+                if getattr(node, "lifecycle", None) not in _ACTIVE_LIFECYCLES:
+                    continue
+                if "quarantined_construction" in (node.tags or ()):
+                    continue
+                mapping = node.semantic_mapping or {}
+                if mapping.get("quarantined") or getattr(
+                    getattr(node, "provenance", None), "non_executable", False
+                ):
+                    continue
                 if node.language not in (language, "*", ""):
                     continue
                 node_scope = getattr(node, "scope", None)
                 node_tenant = getattr(node_scope, "tenant_id", "default")
-                sec_level = getattr(node_scope, "security_level", SecurityLevel.USER)
-                is_system_seed = (
-                    sec_level == SecurityLevel.SYSTEM or "construction_seed" in node.tags
-                )
-                if node_tenant != tenant_id and not (is_system_seed and node_tenant == "default"):
+                is_system_seed = self._is_verified_system_seed(node)
+                if node_tenant != tenant_id and not is_system_seed:
                     continue
-                # Priority rank: tenant-specific (2) over system seed (1); keep latest/strongest
+                # Strip poisoned templates containing capability/tool escalation markers
+                templates = self._candidate_templates_for(node)
+                if any(_UNSAFE_TEMPLATE_RE.search(t) for t in templates):
+                    continue
                 rank = 2 if node_tenant == tenant_id else 1
                 prev = visible.get(node.id)
                 if prev is None or rank >= prev[0]:
@@ -411,8 +445,10 @@ class PragmaticDialogueEngine:
         tenant_id: str = "default",
         min_score: float = 0.60,
         include_fallback: bool = False,
+        ambiguity_margin: float = 0.08,
+        literal_or_seed_only: bool = False,
     ) -> ConstructionMatch | None:
-        """Rank matching ``ConstructionNode(intent_type='converse')`` templates via Rust ALU."""
+        """Rank matching active conversational ConstructionNodes via Rust ALU with margin gate."""
         all_cxns = self._collect_converse_constructions(language=language, tenant_id=tenant_id)
         if not all_cxns:
             return None
@@ -423,6 +459,14 @@ class PragmaticDialogueEngine:
             mapping = cxn.semantic_mapping or {}
             is_fb = bool(mapping.get("is_fallback", False))
             if is_fb and not include_fallback:
+                continue
+            parts = _parse_template_parts(cxn.syntactic_template or "")
+            lit_cnt = sum(1 for k, _, _ in parts if k == "lit")
+            slot_cnt = sum(1 for k, _, _ in parts if k == "slot")
+            has_triggers = any(str(t).strip() for t in (cxn.trigger_tokens or ()))
+            if lit_cnt == 0 and not has_triggers and not is_fb:
+                continue
+            if literal_or_seed_only and slot_cnt > 0 and not self._is_verified_system_seed(cxn):
                 continue
             cxn_by_id[cxn.id] = cxn
             tpl_inputs.append(
@@ -444,6 +488,20 @@ class PragmaticDialogueEngine:
         matched_cxn = cxn_by_id.get(top_id)
         if matched_cxn is None:
             return None
+
+        # Check second-best margin across distinct pragmatic acts when match is non-exact
+        if not top_exact and len(ranked) > 1 and ambiguity_margin > 0.0:
+            second_id, second_score, _, _ = ranked[1]
+            second_cxn = cxn_by_id.get(second_id)
+            top_act = (matched_cxn.semantic_mapping or {}).get("pragmatic_act", matched_cxn.id)
+            sec_act = (
+                (second_cxn.semantic_mapping or {}).get("pragmatic_act", second_id)
+                if second_cxn is not None
+                else second_id
+            )
+            if top_act != sec_act and (float(top_score) - float(second_score)) < ambiguity_margin:
+                return None
+
         return ConstructionMatch(
             construction=matched_cxn,
             score=float(top_score),
@@ -554,6 +612,7 @@ class PragmaticDialogueEngine:
         allow_fallback: bool = False,
         topic_hint: str = "",
         exact_only: bool = False,
+        literal_or_seed_only: bool = False,
         turn_context: Any | None = None,
     ) -> tuple[PragmaticTurnResult, dict[str, Any]] | None:
         """Pure side-effect-free turn matching and realization against DialogueStateManager."""
@@ -570,6 +629,7 @@ class PragmaticDialogueEngine:
             tenant_id=tenant_id,
             min_score=min_score,
             include_fallback=False,
+            literal_or_seed_only=literal_or_seed_only,
         )
         if exact_only and match is not None and not match.exact_match:
             match = None
@@ -664,6 +724,7 @@ class PragmaticDialogueEngine:
         allow_fallback: bool = False,
         topic_hint: str = "",
         exact_only: bool = False,
+        literal_or_seed_only: bool = False,
         commit: bool = True,
         turn_context: Any | None = None,
     ) -> PragmaticTurnResult | None:
@@ -678,6 +739,7 @@ class PragmaticDialogueEngine:
             allow_fallback=allow_fallback,
             topic_hint=topic_hint,
             exact_only=exact_only,
+            literal_or_seed_only=literal_or_seed_only,
             turn_context=turn_context,
         )
         if planned is None:
@@ -719,8 +781,10 @@ class PragmaticDialogueEngine:
         response_templates: Sequence[str] | None = None,
         persist_slots: Sequence[str] = (),
         support_count: int = 1,
+        source_trust: float = 1.0,
+        authenticated: bool = True,
     ) -> tuple[ConstructionNode, SkillNode]:
-        """Learn or strengthen a conversational ConstructionNode + executable SkillNode."""
+        """Learn or strengthen a validated conversational ConstructionNode + executable SkillNode."""
         clean_tpl = (
             syntactic_template.strip()
             if syntactic_template and syntactic_template.strip()
@@ -737,6 +801,15 @@ class PragmaticDialogueEngine:
         if not rep_list and response_text.strip():
             rep_list.append(response_text.strip())
 
+        if any(_UNSAFE_TEMPLATE_RE.search(r) for r in rep_list) or _UNSAFE_TEMPLATE_RE.search(
+            clean_tpl
+        ):
+            raise ValueError(
+                "Rejected unsafe template containing tool/capability escalation markers"
+            )
+
+        safe_persist_slots = [s for s in persist_slots if str(s) in _SAFE_PERSIST_SLOTS]
+
         if trigger_tokens is not None:
             trigs = [str(t).strip() for t in trigger_tokens if str(t).strip()]
         else:
@@ -745,15 +818,19 @@ class PragmaticDialogueEngine:
                 for n, _ in _tokenize_surface(clean_tpl)
                 if not (n.startswith("{") and n.endswith("}"))
             ]
-            # Exclude placeholders parsed separately
             parts = _parse_template_parts(clean_tpl)
             lit_only = [val for kind, val, _ in parts if kind == "lit"]
-            if lit_only and len(lit_only) == len(parts):
-                trigs = [" ".join(lit_only)]
-            elif lit_only:
+            if lit_only:
                 trigs = [" ".join(lit_only)]
             else:
                 trigs = [" ".join(lit_tokens)] if lit_tokens else []
+
+        parts_parsed = _parse_template_parts(clean_tpl)
+        lit_count = sum(1 for k, _, _ in parts_parsed if k == "lit")
+        slot_count = sum(1 for k, _, _ in parts_parsed if k == "slot")
+        too_broad = lit_count == 0 or (slot_count >= 2 and lit_count < 2)
+        should_quarantine = (not authenticated) or float(source_trust) < 0.70 or too_broad
+        eff_lifecycle = NodeLifecycle.CREATED if should_quarantine else NodeLifecycle.VALIDATED
 
         digest = hashlib.blake2b(
             f"{tenant_id}:{language}:{clean_tpl}".encode(), digest_size=8
@@ -784,7 +861,10 @@ class PragmaticDialogueEngine:
 
         prior_alpha = float(existing.alpha_success) if existing is not None else 2.0
         prior_beta = float(existing.beta_failure) if existing is not None else 1.0
-        new_alpha = prior_alpha + max(1.0, float(support_count))
+        capped_delta = min(3.0, max(0.25, float(support_count))) * min(
+            1.0, max(0.0, float(source_trust))
+        )
+        new_alpha = prior_alpha + (0.0 if should_quarantine else capped_delta)
 
         stream = InstructionStream(
             author=author,
@@ -812,7 +892,7 @@ class PragmaticDialogueEngine:
         )
 
         scope = Scope(tenant_id=tenant_id, security_level=SecurityLevel.USER)
-        prov = Provenance(created_by=author)
+        prov = Provenance(created_by=author, non_executable=should_quarantine)
 
         cxn_node = ConstructionNode(
             id=cxn_id,
@@ -825,24 +905,28 @@ class PragmaticDialogueEngine:
                 "pragmatic_act": pragmatic_act,
                 "priority": "high",
                 "response_templates": merged_replies,
-                "persist_slots": list(persist_slots),
+                "persist_slots": safe_persist_slots,
                 "epistemic_origin": "conversational_context",
                 "modality": "conversational_context",
+                "quarantined": should_quarantine,
                 "skill_id": skill_id,
             },
             compiled_hcir_template=[ins.model_dump(mode="json") for ins in stream.instructions],
             bytecode_stream=stream.model_dump(mode="json"),
             alpha_success=new_alpha,
             beta_failure=prior_beta,
-            lifecycle=NodeLifecycle.VALIDATED,
+            lifecycle=eff_lifecycle,
             provenance=prov,
             scope=scope,
-            tags=[
-                "conversational_construction",
-                "conversational_context",
-                f"lang:{language}",
-                pragmatic_act,
-            ],
+            tags=(
+                [
+                    "conversational_construction",
+                    "conversational_context",
+                    f"lang:{language}",
+                    pragmatic_act,
+                ]
+                + (["quarantined_construction"] if should_quarantine else [])
+            ),
         )
 
         skill_node = SkillNode(
@@ -860,7 +944,7 @@ class PragmaticDialogueEngine:
             beta_failure=prior_beta,
             success_rate=min(1.0, new_alpha / max(1e-9, new_alpha + prior_beta)),
             invocation_count=(1 if existing is None else 2),
-            lifecycle=NodeLifecycle.VALIDATED,
+            lifecycle=eff_lifecycle,
             provenance=prov,
             scope=scope,
             tags=[
@@ -932,23 +1016,37 @@ class PragmaticDialogueEngine:
         *,
         positive: bool,
         tenant_id: str = "default",
+        event_id: str | None = None,
+        outcome_verified: bool = True,
+        authenticated: bool = True,
     ) -> bool:
-        """Update Beta posterior ``alpha_success``/``beta_failure`` transactionally."""
+        """Update Beta posterior atomically with lifecycle & idempotency verification."""
+        if not authenticated or not outcome_verified:
+            return False
         target_node: ConstructionNode | None = None
         for g in self._candidate_graphs():
             node = g.get_node(construction_id)
             if not isinstance(node, ConstructionNode):
                 continue
+            if getattr(node, "lifecycle", None) not in _ACTIVE_LIFECYCLES:
+                continue
             node_tenant = getattr(getattr(node, "scope", None), "tenant_id", "default")
-            sec_level = getattr(getattr(node, "scope", None), "security_level", SecurityLevel.USER)
-            if node_tenant == tenant_id or (
-                sec_level == SecurityLevel.SYSTEM and node_tenant == "default"
-            ):
+            if node_tenant == tenant_id or self._is_verified_system_seed(node):
                 target_node = node
                 break
 
         if target_node is None:
             return False
+
+        mapping = dict(target_node.semantic_mapping or {})
+        applied_events = [str(x) for x in (mapping.get("feedback_event_ids") or ())]
+        if event_id is not None:
+            if not event_id.strip():
+                return False
+            if event_id in applied_events:
+                return True
+            applied_events.append(event_id)
+            mapping["feedback_event_ids"] = applied_events[-128:]
 
         updated_scope = target_node.scope
         # Never mutate shared global default seed weight on behalf of another tenant: clone into tenant scope
@@ -959,6 +1057,7 @@ class PragmaticDialogueEngine:
             update={
                 "alpha_success": float(target_node.alpha_success) + (1.0 if positive else 0.0),
                 "beta_failure": float(target_node.beta_failure) + (0.0 if positive else 1.0),
+                "semantic_mapping": mapping,
                 "scope": updated_scope,
             }
         )

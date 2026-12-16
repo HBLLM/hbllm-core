@@ -417,6 +417,7 @@ class LanguageSynthesisLearner:
                 bytecode_stream=_build_construction_bytecode(rel, tmpl).model_dump(),
                 alpha_success=alpha,
                 beta_failure=beta,
+                lifecycle=(NodeLifecycle.VALIDATED if allow_skills else NodeLifecycle.OBSERVED),
                 provenance=cxn_prov,
                 scope=node_scope,
             )
@@ -497,8 +498,12 @@ class LanguageSynthesisLearner:
         )
 
 
+_DISALLOWED_TEMPLATE_CONTENT = ("{?", "\n", "\r", "<script", "EXECUTE", "capability:")
+_ACTIVE_REALIZER_LIFECYCLES = frozenset({NodeLifecycle.ACTIVE, NodeLifecycle.VALIDATED})
+
+
 class LearnedDiscourseRealizer:
-    """Executes learned ``ConstructionNode``s & ``SkillNode``s from ``TieredWorkspace``."""
+    """Executes verified, scoped ConstructionNodes & SkillNodes from TieredWorkspace."""
 
     def __init__(self, tiered_workspace: Any | None = None) -> None:
         self._tiered_workspace = tiered_workspace
@@ -517,17 +522,75 @@ class LearnedDiscourseRealizer:
         if g is not None:
             yield g
 
-    def select_discourse_arc(self, style: str = "expository") -> tuple[list[str], str | None]:
-        """Select the highest-scoring evolved ``SkillNode`` discourse arc for *style*."""
+    def _default_tenant(self) -> str | None:
+        tw = self._tiered_workspace
+        if tw is None:
+            return None
+        tid = getattr(tw, "tenant_id", None)
+        return str(tid) if tid else None
+
+    @staticmethod
+    def _node_allowed_for_realization(
+        node: Any,
+        *,
+        tenant_id: str | None,
+        language: str | None = None,
+    ) -> bool:
+        lifecycle = getattr(node, "lifecycle", None)
+        if lifecycle not in _ACTIVE_REALIZER_LIFECYCLES:
+            return False
+        prov = getattr(node, "provenance", None)
+        if prov is not None and bool(getattr(prov, "non_executable", False)):
+            return False
+        node_tenant = getattr(getattr(node, "scope", None), "tenant_id", None)
+        if tenant_id is not None and node_tenant is not None and node_tenant != tenant_id:
+            if node_tenant != "default":
+                return False
+        if language is not None and isinstance(node, ConstructionNode):
+            node_lang = str(getattr(node, "language", "en") or "en")
+            if node_lang not in (language, "*", ""):
+                return False
+        if language is not None and isinstance(node, SkillNode):
+            node_lang = str((getattr(node, "properties", None) or {}).get("language", ""))
+            if node_lang and node_lang not in (language, "*", ""):
+                return False
+            for tag in getattr(node, "tags", None) or ():
+                if isinstance(tag, str) and tag.startswith("lang:") and tag != f"lang:{language}":
+                    return False
+        return True
+
+    @staticmethod
+    def _preserves_role_order(tmpl: str, mapping: Mapping[str, Any]) -> bool:
+        """Prevent silent subject/object role reversal inside active templates."""
+        if "{?subj}" not in tmpl or "{?obj}" not in tmpl:
+            return False
+        subj_idx = tmpl.find("{?subj}")
+        obj_idx = tmpl.find("{?obj}")
+        if obj_idx < subj_idx and mapping.get("voice") != "passive":
+            return False
+        return not any(bad in tmpl for bad in _DISALLOWED_TEMPLATE_CONTENT if bad != "{?")
+
+    def select_discourse_arc(
+        self,
+        style: str = "expository",
+        *,
+        tenant_id: str | None = None,
+        language: str = "en",
+    ) -> tuple[list[str], str | None]:
+        """Select the highest-scoring active, tenant/language-scoped SkillNode arc."""
         best_score = -1.0
         best_arc: list[str] = []
         best_id: str | None = None
+        eff_tenant = tenant_id if tenant_id is not None else self._default_tenant()
 
         skill_index: dict[str, SkillNode] = {}
         for graph in self._iter_graphs():
             for node in graph.nodes_by_type(HCIRNodeType.SKILL):
                 if isinstance(node, SkillNode) and node.id not in skill_index:
-                    skill_index[node.id] = node
+                    if self._node_allowed_for_realization(
+                        node, tenant_id=eff_tenant, language=language
+                    ):
+                        skill_index[node.id] = node
 
         for nid, node in skill_index.items():
             if node.bytecode_stream is None:
@@ -564,8 +627,27 @@ class LearnedDiscourseRealizer:
         obj: str,
         *,
         used_ids: set[str] | None = None,
+        tenant_id: str | None = None,
+        language: str = "en",
+        polarity: bool = True,
     ) -> tuple[str, str | None]:
-        """Realize ``(subject, relation, obj)`` via the best learned ``ConstructionNode``."""
+        """Realize ``(subject, relation, obj)`` safely preserving polarity, role order, & scope."""
+        clean_subj = subject.strip()
+        clean_obj = obj.strip()
+        if "{?" in clean_subj or "{?" in clean_obj or "\n" in clean_subj or "\n" in clean_obj:
+            raise ValueError("Unsafe placeholder or control character in realization arguments")
+
+        raw_rel = relation.strip()
+        is_negated = (not polarity) or raw_rel.lower().startswith("not_")
+        base_rel = raw_rel[4:] if raw_rel.lower().startswith("not_") else raw_rel
+        eff_tenant = tenant_id if tenant_id is not None else self._default_tenant()
+
+        # Never feed a negated proposition into an affirmative learned template (LICC-023)
+        if is_negated:
+            subj_cap = clean_subj[0].upper() + clean_subj[1:] if clean_subj else clean_subj
+            rel_phrase = base_rel.replace("_", " ").strip()
+            return f"{subj_cap} does not {rel_phrase} {clean_obj}.", None
+
         used = used_ids if used_ids is not None else set()
         best_score = -10.0
         best_node: Any | None = None
@@ -574,12 +656,16 @@ class LearnedDiscourseRealizer:
             for node in graph.nodes_by_type(HCIRNodeType.CONSTRUCTION):
                 if str(getattr(node, "intent_type", "")) != "realize":
                     continue
+                if not self._node_allowed_for_realization(
+                    node, tenant_id=eff_tenant, language=language
+                ):
+                    continue
                 triggers = getattr(node, "trigger_tokens", None) or ()
                 mapping = getattr(node, "semantic_mapping", None) or {}
-                if relation not in triggers and mapping.get("relation") != relation:
+                if base_rel not in triggers and mapping.get("relation") != base_rel:
                     continue
                 tmpl = str(getattr(node, "syntactic_template", "") or "")
-                if "{?subj}" not in tmpl or "{?obj}" not in tmpl:
+                if not self._preserves_role_order(tmpl, mapping):
                     continue
                 alpha = float(getattr(node, "alpha_success", 2.0) or 2.0)
                 beta = float(getattr(node, "beta_failure", 1.0) or 1.0)
@@ -590,8 +676,6 @@ class LearnedDiscourseRealizer:
                     best_score = score
                     best_node = node
 
-        clean_subj = subject.strip()
-        clean_obj = obj.strip()
         if best_node is not None:
             tmpl = str(getattr(best_node, "syntactic_template", ""))
             nid = str(getattr(best_node, "id", ""))
@@ -601,12 +685,17 @@ class LearnedDiscourseRealizer:
                 else clean_subj
             )
             rendered = tmpl.replace("{?subj}", subj_fill).replace("{?obj}", clean_obj)
+            if "{?" in rendered:
+                return (
+                    f"{clean_subj[0].upper() + clean_subj[1:] if clean_subj else ''} {base_rel.replace('_', ' ')} {clean_obj}.",
+                    None,
+                )
             if rendered and not rendered[0].isupper():
                 rendered = rendered[0].upper() + rendered[1:]
             return rendered, nid
 
         subj_cap = clean_subj[0].upper() + clean_subj[1:] if clean_subj else clean_subj
-        return f"{subj_cap} {relation.replace('_', ' ')} {clean_obj}.", None
+        return f"{subj_cap} {base_rel.replace('_', ' ')} {clean_obj}.", None
 
     @staticmethod
     def record_feedback(
@@ -616,9 +705,12 @@ class LearnedDiscourseRealizer:
         positive: bool,
         grant: Any | None = None,
         tenant_id: str | None = None,
+        event_id: str | None = None,
+        verified_outcome: bool = True,
+        authenticated: bool = True,
     ) -> bool:
-        """Transactionally update Beta ``(alpha, beta)`` posteriors on a learned language node."""
-        if workspace is None or not node_id:
+        """Transactionally update Beta posteriors with lifecycle, scope, & idempotency checks."""
+        if workspace is None or not node_id or not authenticated or not verified_outcome:
             return False
         target_ws = (
             getattr(workspace, "persistent", None)
@@ -632,15 +724,46 @@ class LearnedDiscourseRealizer:
         node = graph.get_node(node_id)
         if node is None:
             return False
+        if getattr(node, "lifecycle", None) not in _ACTIVE_REALIZER_LIFECYCLES:
+            return False
+
+        eff_tid = tenant_id or getattr(target_ws, "tenant_id", None)
+        node_tid = getattr(getattr(node, "scope", None), "tenant_id", None)
+        if eff_tid is not None and node_tid is not None and node_tid != eff_tid:
+            return False
 
         updated = node.model_dump()
-        if isinstance(node, (ConstructionNode, SkillNode)):
+        if isinstance(node, ConstructionNode):
+            mapping = dict(updated.get("semantic_mapping") or {})
+            ev_list = [str(x) for x in (mapping.get("feedback_event_ids") or ())]
+            if event_id is not None:
+                if not event_id.strip():
+                    return False
+                if event_id in ev_list:
+                    return True
+                ev_list.append(event_id)
+                mapping["feedback_event_ids"] = ev_list[-128:]
+                updated["semantic_mapping"] = mapping
             alpha = float(updated.get("alpha_success", 2.0) or 2.0) + (1.0 if positive else 0.0)
             beta = float(updated.get("beta_failure", 1.0) or 1.0) + (0.0 if positive else 1.0)
             updated["alpha_success"] = alpha
             updated["beta_failure"] = beta
-            if isinstance(node, SkillNode):
-                updated["success_rate"] = alpha / max(alpha + beta, 1e-6)
+        elif isinstance(node, SkillNode):
+            props = dict(updated.get("properties") or {})
+            ev_list = [str(x) for x in (props.get("feedback_event_ids") or ())]
+            if event_id is not None:
+                if not event_id.strip():
+                    return False
+                if event_id in ev_list:
+                    return True
+                ev_list.append(event_id)
+                props["feedback_event_ids"] = ev_list[-128:]
+                updated["properties"] = props
+            alpha = float(updated.get("alpha_success", 2.0) or 2.0) + (1.0 if positive else 0.0)
+            beta = float(updated.get("beta_failure", 1.0) or 1.0) + (0.0 if positive else 1.0)
+            updated["alpha_success"] = alpha
+            updated["beta_failure"] = beta
+            updated["success_rate"] = alpha / max(alpha + beta, 1e-6)
         else:
             return False
 
@@ -651,7 +774,6 @@ class LearnedDiscourseRealizer:
                 getattr(workspace, "system_grant", None) or getattr(target_ws, "system_grant", None)
             )
         )
-        tid = tenant_id or getattr(target_ws, "tenant_id", None)
         res = target_ws.commit_operations(
             [
                 TransactionOperation(
@@ -662,6 +784,6 @@ class LearnedDiscourseRealizer:
             ],
             author="language_synthesis_feedback",
             grant=effective_grant,
-            tenant_id=tid,
+            tenant_id=eff_tid,
         )
         return bool(res.is_committed)

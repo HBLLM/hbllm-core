@@ -995,6 +995,7 @@ class DialogueService:
             elif (
                 turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE
                 and getattr(turn, "turn_status", "") != "aborted"
+                and not self._is_natural_question(text, language=language)
             ):
                 pragmatic_eng = getattr(lang_rt, "_pragmatic_dialogue", None)
                 if pragmatic_eng is not None:

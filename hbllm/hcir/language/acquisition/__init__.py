@@ -5,6 +5,12 @@ ostensive teaching, state transition grounding, contrastive differentiation,
 and error-driven revision over HCIR.
 """
 
+from hbllm.hcir.language.acquisition.construction_inducer import (
+    CompositionalConstructionLearner,
+    ConstructionHypothesis,
+    PromotionEvaluationResult,
+    TypedSlotSpec,
+)
 from hbllm.hcir.language.acquisition.contrastive_learner import (
     ContrastiveLearner,
     ContrastiveRelation,
@@ -36,7 +42,11 @@ from hbllm.hcir.language.acquisition.scoring import (
 
 __all__ = [
     "AcquisitionCycleResult",
+    "CompositionalConstructionLearner",
+    "ConstructionHypothesis",
     "ContrastiveLearner",
+    "PromotionEvaluationResult",
+    "TypedSlotSpec",
     "ContrastiveRelation",
     "CrossSituationalLearner",
     "EvidenceSourceType",

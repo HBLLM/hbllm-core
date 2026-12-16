@@ -12,6 +12,7 @@ from typing import Any
 
 from hbllm.hcir.graph import CognitiveGraph, ConstructionNode, NodeLifecycle
 from hbllm.hcir.grounding.concepts.registry import GroundedConceptRegistry
+from hbllm.hcir.language.acquisition.construction_inducer import CompositionalConstructionLearner
 from hbllm.hcir.language.acquisition.contrastive_learner import ContrastiveLearner
 from hbllm.hcir.language.acquisition.cross_situational_learner import CrossSituationalLearner
 from hbllm.hcir.language.acquisition.grounded_lexicon import (
@@ -69,6 +70,9 @@ class LexiconAcquisitionLoop:
         self._cross_situational = CrossSituationalLearner(graph, self._concept_registry)
         self._contrastive = ContrastiveLearner()
         self._ostensive = OstensiveTeacher(graph)
+        self._construction_learner = CompositionalConstructionLearner(
+            graph, tenant_id=self._tenant_id
+        )
         self._event_log: list[LexicalEvidence] = []
         self._seen_event_ids: set[str] = set()
 
@@ -87,6 +91,10 @@ class LexiconAcquisitionLoop:
     @property
     def ostensive_teacher(self) -> OstensiveTeacher:
         return self._ostensive
+
+    @property
+    def construction_learner(self) -> CompositionalConstructionLearner:
+        return self._construction_learner
 
     @property
     def event_history(self) -> list[LexicalEvidence]:
