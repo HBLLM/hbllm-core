@@ -196,6 +196,10 @@ class CommandDispatcher:
         # 2. Build execution params from frame arguments
         target = self._extract_target(frame)
         params = self._build_params(frame, capability, target)
+        if principal is not None and capability.startswith("memory."):
+            _pid = str(getattr(principal, "principal_id", "") or "").strip()
+            if _pid and _pid.lower() != "anonymous":
+                params["principal_id"] = _pid
 
         # 2b. Enforce ADR 009 epistemic taint, normative laws & principal authority gate
         if (
@@ -213,7 +217,10 @@ class CommandDispatcher:
 
             eff_delegations = list(delegations or ())
             if self._intervention_service is not None and principal is not None:
-                eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                raw_t = getattr(self._workspace, "tenant_id", None)
+                eff_tenant = (
+                    raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                )
                 active_grants = self._intervention_service.list_active_delegations(
                     tenant_id=eff_tenant,
                     principal_id=getattr(principal, "principal_id", None),
@@ -247,7 +254,10 @@ class CommandDispatcher:
                     verdict.decision == AuthorityDecision.CONFIRM_WITH_HIGHER_ROLE
                     and self._intervention_service is not None
                 ):
-                    eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                    raw_t = getattr(self._workspace, "tenant_id", None)
+                    eff_tenant = (
+                        raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                    )
                     req_tier = parse_required_trust_tier(verdict.requires_confirmation_from)
                     intv_record = self._intervention_service.request_intervention(
                         kind=InterventionKind.AUTHORITY_ESCALATION,
@@ -864,7 +874,10 @@ class CommandDispatcher:
                     commit_language_operations,
                 )
 
-                eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                raw_t = getattr(self._workspace, "tenant_id", None)
+                eff_tenant = (
+                    raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                )
                 eff_ctx = turn_context
                 if eff_ctx is None and principal is not None:
                     eff_ctx = TurnContext(tenant_id=eff_tenant, principal=principal)

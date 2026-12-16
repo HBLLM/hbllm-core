@@ -72,10 +72,12 @@ def commit_language_operations(
     """Commit language writes via signed authority envelope when required or authenticated."""
     from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
 
+    raw_ws_tenant = getattr(workspace, "tenant_id", None)
+    ws_tenant = raw_ws_tenant.strip() if isinstance(raw_ws_tenant, str) else ""
     eff_tenant = (
         (tenant_id or "").strip()
         or (turn_context.tenant_id.strip() if turn_context is not None else "")
-        or str(getattr(workspace, "tenant_id", None) or "").strip()
+        or ws_tenant
         or "default"
     )
     if turn_context is not None:
@@ -84,7 +86,10 @@ def commit_language_operations(
     tm = getattr(workspace, "transaction_manager", None)
     strict_mode = bool(
         tm is not None
-        and (getattr(tm, "_require_context", False) or getattr(tm, "_require_envelope", False))
+        and (
+            getattr(tm, "_require_context", False) is True
+            or getattr(tm, "_require_envelope", False) is True
+        )
     )
     tm_reg = getattr(tm, "_authority_registry", None) if tm is not None else None
     provided_reg = authority_registry or (

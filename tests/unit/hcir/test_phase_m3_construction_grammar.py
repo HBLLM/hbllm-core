@@ -24,6 +24,7 @@ from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.language.core.discourse import ExpositoryProseProcessor
 from hbllm.hcir.language.core.semantic_frame import FrameType
 from hbllm.hcir.language.reading_curriculum import (
+    IngestionOrigin,
     ReadingCurriculumIngestor,
     extract_procedural_definitions,
 )
@@ -132,6 +133,7 @@ class TestCompositionalNovelInstructionExecution:
             "\n".join(training_lines[midpoint:]),
             workspace=tw.working_state,
             tiered_workspace=tw,
+            origin=IngestionOrigin.TRUSTED_CURRICULUM,
         )
         assert book_stats.nodes_committed > 0
         assert prose_summary.nodes_committed > 0
@@ -322,6 +324,7 @@ class TestUnknownInstructionResolutionPipeline:
             "To calibrate a sensor means to align the sensor.",
             workspace=tw.working_state,
             tiered_workspace=tw,
+            origin=IngestionOrigin.TRUSTED_CURRICULUM,
         )
         assert summary.nodes_committed >= 2
 

@@ -50,6 +50,7 @@ class IngestionWritePolicy:
     allow_active_skills: bool = True
     allow_system_grant_fallback: bool = True
     allow_persistent_commit: bool = True
+    allow_ontology_store_write: bool = True
     default_skill_lifecycle: NodeLifecycle = NodeLifecycle.ACTIVE
 
     @classmethod
@@ -59,19 +60,14 @@ class IngestionWritePolicy:
                 allow_active_skills=True,
                 allow_system_grant_fallback=True,
                 allow_persistent_commit=True,
+                allow_ontology_store_write=True,
                 default_skill_lifecycle=NodeLifecycle.ACTIVE,
-            )
-        if origin == IngestionOrigin.USER_ASSERTION:
-            return cls(
-                allow_active_skills=False,
-                allow_system_grant_fallback=True,
-                allow_persistent_commit=True,
-                default_skill_lifecycle=NodeLifecycle.CREATED,
             )
         return cls(
             allow_active_skills=False,
             allow_system_grant_fallback=False,
             allow_persistent_commit=True,
+            allow_ontology_store_write=False,
             default_skill_lifecycle=NodeLifecycle.CREATED,
         )
 
@@ -85,6 +81,26 @@ class StoreReconciliationCounts:
     store_entries_upserted: int = 0
     store_hypernyms_added: int = 0
     graph_commit_failed: bool = False
+    store_failed: bool = False
+    store_error: str = ""
+    pending_repair_records: tuple[Any, ...] = ()
+
+
+_PENDING_STORE_REPAIRS: list[Any] = []
+
+
+def repair_pending_store_records(ontology_store: Any) -> int:
+    """Idempotently replay ontology-store records that failed after a graph commit."""
+    if ontology_store is None or not _PENDING_STORE_REPAIRS:
+        return 0
+    batch = list(_PENDING_STORE_REPAIRS)
+    try:
+        ontology_store.upsert_many(batch, source="store_repair", preserve_existing=True)
+    except Exception as exc:
+        logger.warning("Ontology store repair still failing: %s", exc)
+        return 0
+    _PENDING_STORE_REPAIRS.clear()
+    return len(batch)
 
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -1459,10 +1475,29 @@ def commit_propositions(
     nodes_committed, nodes_ok = _commit_batches(node_ops)
     edges_committed, edges_ok = _commit_batches(edge_ops)
     store_hypernyms_added = 0
-    if nodes_ok and edges_ok and ontology_store is not None and store_records:
-        _, store_hypernyms_added = ontology_store.upsert_many(
-            store_records, source=author, preserve_existing=True
-        )
+    store_failed = False
+    if (
+        nodes_ok
+        and edges_ok
+        and ontology_store is not None
+        and store_records
+        and eff_policy.allow_ontology_store_write
+    ):
+        try:
+            _, store_hypernyms_added = ontology_store.upsert_many(
+                store_records, source=author, preserve_existing=True
+            )
+        except Exception as exc:
+            store_failed = True
+            logger.warning(
+                "Ontology store write failed after graph commit (pending repair): %s", exc
+            )
+            if strict:
+                from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+                raise HCIRPersistenceError("", f"ontology store write failed: {exc}") from exc
+    if store_failed and ontology_store is not None:
+        _PENDING_STORE_REPAIRS.extend(store_records)
 
     return nodes_committed, edges_committed, store_hypernyms_added
 

@@ -902,9 +902,18 @@ class OntologyBootstrapper:
 
         stats.extra["graph_commit_failed"] = not all_graph_committed
         if all_graph_committed and ontology_store is not None:
-            stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
-            stats.extra["store_entries_upserted"] = stored_entries
-            stats.extra["store_hypernym_edges"] = stored_edges
+            try:
+                stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
+                stats.extra["store_entries_upserted"] = stored_entries
+                stats.extra["store_hypernym_edges"] = stored_edges
+                stats.extra["store_failed"] = False
+            except Exception as exc:
+                logger.warning("Ontology store write failed after graph commit: %s", exc)
+                stats.extra["store_failed"] = True
+                stats.extra["store_error"] = str(exc)
+                stats.extra["store_entries_upserted"] = 0
+                stats.extra["store_hypernym_edges"] = 0
+                stats.extra["pending_repair_records"] = list(records)
         elif ontology_store is not None:
             stats.extra["store_entries_upserted"] = 0
             stats.extra["store_hypernym_edges"] = 0

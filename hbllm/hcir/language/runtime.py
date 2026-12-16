@@ -81,6 +81,7 @@ class LanguageTurnResult:
     intervention_id: str | None = None
     pending_intervention: bool = False
     sub_results: list[LanguageTurnResult] = field(default_factory=list)
+    turn_status: str = "committed"
 
 
 class MultilingualLanguageRuntime:
@@ -473,6 +474,7 @@ class MultilingualLanguageRuntime:
         session_id: str = "default",
         advance_turn: bool = True,
         turn_context: TurnContext | None = None,
+        commit_social: bool = True,
     ) -> tuple[
         LanguageTurnResult | None, SemanticFrame | None, GroundedSemanticFrame | None, TurnContext
     ]:
@@ -518,6 +520,8 @@ class MultilingualLanguageRuntime:
                 session_id=session_id,
                 exact_only=False,
                 allow_fallback=False,
+                commit=commit_social,
+                turn_context=turn_ctx,
             )
             if social_unknown is not None:
                 if advance_turn:
@@ -561,6 +565,8 @@ class MultilingualLanguageRuntime:
             session_id=session_id,
             exact_only=True,
             allow_fallback=False,
+            commit=commit_social,
+            turn_context=turn_ctx,
         )
         if exact_social is not None:
             return (
@@ -573,6 +579,13 @@ class MultilingualLanguageRuntime:
             )
 
         frame = parser.parse(text)
+        if self._conditional_or_quoted_command(parser, text, frame):
+            return (
+                self._non_executing_refusal(text, language, frame),
+                None,
+                None,
+                turn_ctx,
+            )
         if frame.is_error:
             soft_social = self._pragmatic_dialogue.handle_turn(
                 text,
@@ -583,6 +596,8 @@ class MultilingualLanguageRuntime:
                 min_score=0.60,
                 exact_only=False,
                 allow_fallback=False,
+                commit=commit_social,
+                turn_context=turn_ctx,
             )
             if soft_social is not None:
                 return (
@@ -613,12 +628,58 @@ class MultilingualLanguageRuntime:
         )
         return None, frame, grounded, turn_ctx
 
+    @staticmethod
+    def _non_executing_refusal(
+        text: str, language: str, frame: SemanticFrame
+    ) -> LanguageTurnResult:
+        """Typed refusal for quoted/conditional instructions (no execution, no writes)."""
+        detail = "quoted_or_conditional_instruction_not_executed"
+        return LanguageTurnResult(
+            raw_input=text,
+            language=language,
+            semantic_frame=frame,
+            is_success=False,
+            error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+            error_detail=detail,
+            response_text="I will not act on a quoted or conditional instruction.",
+            turn_status="aborted",
+        )
+
+    @staticmethod
+    def _conditional_or_quoted_command(
+        parser: LanguageParser, text: str, frame: SemanticFrame
+    ) -> bool:
+        """Structural (language-neutral) detection of embedded, non-live instructions.
+
+        * Quoted span (straight or typographic quotes) that itself parses as a COMMAND.
+        * ``<head>, <command>`` where the head clause is unparseable (a condition) and the
+          comma-separated tail parses as a COMMAND.
+        """
+        import re as _re
+
+        for m in _re.finditer(r'"([^"]+)"|\u201c([^\u201d]+)\u201d', text):
+            inner = (m.group(1) or m.group(2) or "").strip()
+            if inner and parser.parse(inner).frame_type == FrameType.COMMAND:
+                return True
+        if frame.is_error and "," in text:
+            head, tail = text.split(",", 1)
+            if (
+                head.strip()
+                and tail.strip()
+                and parser.parse(head.strip()).is_error
+                and parser.parse(tail.strip()).frame_type == FrameType.COMMAND
+            ):
+                return True
+        return False
+
     def authorize_plan(
         self,
         text: str,
         frame: SemanticFrame,
         grounded: GroundedSemanticFrame,
         turn_ctx: TurnContext,
+        *,
+        commit_social: bool = True,
     ) -> LanguageTurnResult | None:
         """Fail closed on ambiguous references, unresolved anaphors, or non-command grounding gaps."""
         if grounded.grounding_success:
@@ -652,6 +713,8 @@ class MultilingualLanguageRuntime:
                 min_score=0.72,
                 exact_only=False,
                 allow_fallback=False,
+                commit=commit_social,
+                turn_context=turn_ctx,
             )
             if grounded_social is not None:
                 return self._build_social_turn_result(

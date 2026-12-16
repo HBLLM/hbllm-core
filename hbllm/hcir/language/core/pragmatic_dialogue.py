@@ -541,7 +541,7 @@ class PragmaticDialogueEngine:
 
         return best_rendered, best_key
 
-    def handle_turn(
+    def match_and_plan_turn(
         self,
         utterance: str,
         *,
@@ -553,8 +553,8 @@ class PragmaticDialogueEngine:
         allow_fallback: bool = False,
         topic_hint: str = "",
         exact_only: bool = False,
-    ) -> PragmaticTurnResult | None:
-        """Match and realize a conversational turn using only graph ConstructionNodes."""
+    ) -> tuple[PragmaticTurnResult, dict[str, Any]] | None:
+        """Pure side-effect-free turn matching and realization against DialogueStateManager."""
         ctx = self._dialogue_state.get_context(
             tenant_id=tenant_id, speaker_id=speaker_id, session_id=session_id
         )
@@ -607,28 +607,81 @@ class PragmaticDialogueEngine:
             mapping.get("pragmatic_act") or match.construction.construction_name or "converse"
         )
         persist_slots = [str(s) for s in (mapping.get("persist_slots") or ())]
-        ep_id = self._dialogue_state.record_turn(
-            tenant_id=tenant_id,
-            speaker_id=speaker_id,
-            session_id=session_id,
-            language=language,
-            pragmatic_act=pragmatic_act,
-            construction_id=match.construction.id,
-            template_key=tpl_key,
-            utterance=utterance,
-            response=rendered,
-            bindings=match.bindings,
-            persist_slots=persist_slots,
-            topic_hint=topic_hint,
-            pending_unknown=is_fallback,
-        )
-        return PragmaticTurnResult(
+        plan_payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "speaker_id": speaker_id,
+            "session_id": session_id,
+            "language": language,
+            "pragmatic_act": pragmatic_act,
+            "construction_id": match.construction.id,
+            "template_key": tpl_key,
+            "utterance": utterance,
+            "response": rendered,
+            "bindings": dict(match.bindings),
+            "persist_slots": persist_slots,
+            "topic_hint": topic_hint,
+            "pending_unknown": is_fallback,
+        }
+        result = PragmaticTurnResult(
             pragmatic_act=pragmatic_act,
             response_text=rendered,
             construction_id=match.construction.id,
             score=match.score,
             bindings=match.bindings,
             is_fallback=is_fallback,
+            episode_id=None,
+        )
+        return result, plan_payload
+
+    def commit_planned_turn(
+        self,
+        payload: dict[str, Any],
+        *,
+        turn_context: Any | None = None,
+    ) -> str | None:
+        """Persist a previously planned conversational turn atomically."""
+        return self._dialogue_state.record_turn(**payload, turn_context=turn_context)
+
+    def handle_turn(
+        self,
+        utterance: str,
+        *,
+        language: str,
+        speaker_id: str = "user",
+        tenant_id: str = "default",
+        session_id: str = "default",
+        min_score: float = 0.60,
+        allow_fallback: bool = False,
+        topic_hint: str = "",
+        exact_only: bool = False,
+        commit: bool = True,
+        turn_context: Any | None = None,
+    ) -> PragmaticTurnResult | None:
+        """Match and realize a conversational turn using only graph ConstructionNodes."""
+        planned = self.match_and_plan_turn(
+            utterance,
+            language=language,
+            speaker_id=speaker_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            min_score=min_score,
+            allow_fallback=allow_fallback,
+            topic_hint=topic_hint,
+            exact_only=exact_only,
+        )
+        if planned is None:
+            return None
+        result, payload = planned
+        if not commit:
+            return result
+        ep_id = self.commit_planned_turn(payload, turn_context=turn_context)
+        return PragmaticTurnResult(
+            pragmatic_act=result.pragmatic_act,
+            response_text=result.response_text,
+            construction_id=result.construction_id,
+            score=result.score,
+            bindings=result.bindings,
+            is_fallback=result.is_fallback,
             episode_id=ep_id,
         )
 

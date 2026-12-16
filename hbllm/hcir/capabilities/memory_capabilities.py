@@ -251,6 +251,7 @@ class MemoryCapabilityExecutor:
                 belief_type="user_stated",
                 evidence_sources=["user_dialogue"],
                 confidence=confidence,
+                owner_principal_id=str(params.get("principal_id", "") or ""),
             )
 
             conflicts_summary = ""
@@ -376,15 +377,39 @@ class MemoryCapabilityExecutor:
             if not results:
                 return {
                     "ok": True,
+                    "status": "not_found",
                     "action": "not_found",
                     "matches": 0,
                     "forgotten": 0,
                     "content": f"I have no memories matching '{content}' to forget.",
                 }
 
+            from hbllm.hcir.nodes import NodeLifecycle
             from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
-            target_ids = {str(r["id"]) for r in results if r.get("id")}
+            # Only user-owned memory types may be forgotten; shared concepts/skills are protected.
+            forgettable_types = {"belief", "episode", "evidence"}
+            principal_id = str(params.get("principal_id", "") or "").strip()
+            protected = [r for r in results if str(r.get("type", "")) not in forgettable_types]
+            candidates = [r for r in results if str(r.get("type", "")) in forgettable_types]
+            foreign = [
+                r
+                for r in candidates
+                if str(r.get("owner_principal_id", "") or "") not in ("", principal_id)
+                or (not principal_id and str(r.get("owner_principal_id", "") or ""))
+            ]
+            owned = [r for r in candidates if r not in foreign]
+            if not owned:
+                status = "forbidden" if (foreign or protected) else "not_found"
+                return {
+                    "ok": False,
+                    "status": status,
+                    "action": status,
+                    "matches": len(results),
+                    "forgotten": 0,
+                    "content": f"I cannot forget memories matching '{content}' ({status}).",
+                }
+            target_ids = {str(r["id"]) for r in owned if r.get("id")}
             workspaces: list[Any] = []
             seen_ws: set[int] = set()
             if self._tiered_workspace is not None:
@@ -408,10 +433,19 @@ class MemoryCapabilityExecutor:
                 to_remove = [nid for nid in target_ids if g.get_node(nid) is not None]
                 if not to_remove:
                     continue
-                ops = [
-                    TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=nid)
-                    for nid in to_remove
-                ]
+                ops = []
+                for nid in to_remove:
+                    existing = g.get_node(nid)
+                    if existing is None:
+                        continue
+                    tomb = existing.model_copy(update={"lifecycle": NodeLifecycle.FORGOTTEN})
+                    ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=nid,
+                            node_data=tomb.model_dump(),
+                        )
+                    )
                 grant = getattr(self._tiered_workspace, "system_grant", None) or getattr(
                     ws, "system_grant", None
                 )
@@ -425,8 +459,18 @@ class MemoryCapabilityExecutor:
                     removed_ids.update(to_remove)
 
             forgotten_count = len(removed_ids)
+            if forgotten_count == 0:
+                return {
+                    "ok": False,
+                    "status": "commit_failed",
+                    "action": "commit_failed",
+                    "matches": len(results),
+                    "forgotten": 0,
+                    "content": f"I could not forget memories matching '{content}'.",
+                }
             return {
                 "ok": True,
+                "status": "forgotten",
                 "action": "forgotten",
                 "matches": len(results),
                 "forgotten": forgotten_count,

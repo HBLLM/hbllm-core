@@ -210,16 +210,14 @@ class ExpositoryProseProcessor:
         """Extract extended propositions and commit Concept/Belief/Edge nodes transactionally."""
         from hbllm.hcir.language.reading_curriculum import IngestionOrigin
 
+        # Untrusted by default: only an explicit TRUSTED_CURRICULUM origin grants trusted writes.
         eff_origin = (
             origin
-            if origin is not None
-            else (
-                IngestionOrigin.DIALOGUE_PROSE
-                if source_label
-                in ("dialogue_prose", "user_dialogue", "untrusted_dialogue", "external_web")
-                else IngestionOrigin.TRUSTED_CURRICULUM
-            )
+            if isinstance(origin, IngestionOrigin)
+            and origin in (IngestionOrigin.TRUSTED_CURRICULUM, IngestionOrigin.DIALOGUE_PROSE)
+            else IngestionOrigin.DIALOGUE_PROSE
         )
+        trusted = eff_origin == IngestionOrigin.TRUSTED_CURRICULUM
         props = extract_propositions_from_text(
             text,
             source_file=source_label,
@@ -238,7 +236,7 @@ class ExpositoryProseProcessor:
         proc_committed = commit_procedural_definitions(
             text,
             target_ws,
-            grant=None if eff_origin == IngestionOrigin.DIALOGUE_PROSE else grant,
+            grant=None if not trusted else grant,
             author="discourse_expository",
             source_label=source_label,
             origin=eff_origin,
@@ -256,14 +254,10 @@ class ExpositoryProseProcessor:
         nodes_committed, edges_committed, _ = commit_propositions(
             props,
             target_ws,
-            ontology_store=ontology_store,
+            ontology_store=ontology_store if trusted else None,
             grant=grant,
             author="discourse_expository",
-            origin=(
-                IngestionOrigin.USER_ASSERTION
-                if eff_origin == IngestionOrigin.DIALOGUE_PROSE
-                else eff_origin
-            ),
+            origin=(IngestionOrigin.USER_ASSERTION if not trusted else eff_origin),
         )
         nodes_committed += proc_committed
         if tiered_workspace is not None and hasattr(tiered_workspace, "notify_commit"):
@@ -279,7 +273,7 @@ class ExpositoryProseProcessor:
                     seen_c.add(clean)
                     concepts.append(clean)
 
-        if reference_resolver is not None:
+        if reference_resolver is not None and nodes_committed > 0:
             for concept in reversed(concepts[:5]):
                 reference_resolver.register_topic(concept, turn_context=turn_context)
 

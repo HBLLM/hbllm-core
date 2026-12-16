@@ -498,6 +498,78 @@ class DialogueService:
 
         return turn
 
+    def _preflight_segments(
+        self,
+        lang_rt: Any,
+        segments: list[str],
+        *,
+        language: str,
+        speaker: str,
+        session_id: str,
+        turn_ctx: Any,
+        raw_text: str,
+    ) -> Any | None:
+        """Pure turn-wide preflight: abort the whole turn before any write or execution.
+
+        Analyses and authorizes every segment against a scoped discourse snapshot that is
+        always restored afterwards. Only COMMAND/QUERY failures (unresolved/ambiguous
+        references, refused quoted/conditional instructions, denied plans) abort the turn.
+        """
+        from hbllm.hcir.language.core.semantic_frame import FrameType as _FT
+        from hbllm.hcir.language.core.semantic_frame import LanguageErrorType
+        from hbllm.hcir.language.runtime import LanguageTurnResult as _LTR
+
+        resolver = lang_rt._ref_resolver
+        snap = resolver.snapshot_scope(turn_context=turn_ctx)
+        try:
+            resolver.next_turn(turn_context=turn_ctx)
+            for seg in segments:
+                early, frame, grounded, _ = lang_rt.analyze_turn(
+                    seg,
+                    language=language,
+                    speaker=speaker,
+                    session_id=session_id,
+                    advance_turn=False,
+                    turn_context=turn_ctx,
+                    commit_social=False,
+                )
+                failure: Any | None = None
+                if early is not None:
+                    if (
+                        not early.is_success
+                        and early.error_type == LanguageErrorType.UNSUPPORTED_CONSTRUCTION
+                    ):
+                        failure = early
+                elif frame is not None and grounded is not None:
+                    denied = lang_rt.authorize_plan(
+                        seg, frame, grounded, turn_ctx, commit_social=False
+                    )
+                    if (
+                        denied is not None
+                        and not denied.is_success
+                        and frame.frame_type in (_FT.COMMAND, _FT.QUERY)
+                    ):
+                        failure = denied
+                    elif denied is None:
+                        lang_rt._commit_pending_mentions(grounded, turn_ctx)
+                        if frame.frame_type != _FT.COMMAND:
+                            lang_rt._register_frame_topics(frame, grounded, turn_context=turn_ctx)
+                if failure is not None:
+                    return _LTR(
+                        raw_input=raw_text,
+                        language=language,
+                        semantic_frame=failure.semantic_frame,
+                        grounded_frame=failure.grounded_frame,
+                        is_success=False,
+                        error_type=failure.error_type,
+                        error_detail=failure.error_detail,
+                        response_text=failure.response_text,
+                        turn_status="aborted",
+                    )
+            return None
+        finally:
+            resolver.restore_scope(snap, turn_context=turn_ctx)
+
     def process_dialogue(
         self,
         dialogue: Any,
@@ -719,30 +791,90 @@ class DialogueService:
                                 turn.response_text, profile
                             )
         else:
-            eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
-            lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
-            sub_turns: list[LanguageTurnResult] = []
-            for seg in segments:
-                sub = lang_rt.process_utterance(
-                    seg,
-                    language=language,
-                    speaker=speaker,
-                    session_id=session_id,
-                    advance_turn=False,
-                    turn_context=turn_ctx,
-                )
-                if sub.is_success:
-                    sub = self.execute_language_turn(
-                        sub,
-                        lang_rt,
-                        speaker,
-                        principal=principal,
+            preflight_fail = self._preflight_segments(
+                lang_rt,
+                segments,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                turn_ctx=turn_ctx,
+                raw_text=text,
+            )
+            if preflight_fail is not None:
+                turn = preflight_fail
+            else:
+                eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+                lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
+                sub_turns: list[LanguageTurnResult] = []
+                for seg in segments:
+                    sub = lang_rt.process_utterance(
+                        seg,
+                        language=language,
+                        speaker=speaker,
+                        session_id=session_id,
+                        advance_turn=False,
                         turn_context=turn_ctx,
                     )
-                    sub_turns.append(sub)
-                else:
-                    summary = prose_proc.ingest_prose(
-                        seg,
+                    if sub.is_success:
+                        sub = self.execute_language_turn(
+                            sub,
+                            lang_rt,
+                            speaker,
+                            principal=principal,
+                            turn_context=turn_ctx,
+                        )
+                        sub_turns.append(sub)
+                    else:
+                        summary = prose_proc.ingest_prose(
+                            seg,
+                            workspace=self.workspace,
+                            tiered_workspace=self.tiered_workspace,
+                            ontology_store=lang_rt._ontology_store,
+                            reference_resolver=lang_rt._ref_resolver,
+                            parser=active_parser,
+                            source_label="user_dialogue",
+                            turn_context=turn_ctx,
+                        )
+                        if summary.propositions:
+                            from hbllm.hcir.language.core.epistemic_policy import (
+                                CognitiveEpistemicState,
+                            )
+
+                            sub_turns.append(
+                                LanguageTurnResult(
+                                    raw_input=seg,
+                                    language="en",
+                                    semantic_frame=SemanticFrame(
+                                        frame_type=FrameType.ASSERTION,
+                                        predicate="expository_prose",
+                                        metadata=LanguageMetadata(language="en", raw_text=seg),
+                                    ),
+                                    epistemic_state=CognitiveEpistemicState(
+                                        target_predicate="expository_prose",
+                                        target_subject="prose",
+                                        confidence=0.96,
+                                        uncertainty=0.04,
+                                        support_count=len(summary.propositions),
+                                        is_known=True,
+                                    ),
+                                    response_text=summary.summary_text,
+                                    is_success=True,
+                                )
+                            )
+                        else:
+                            sub_turns.append(sub)
+
+                actionable = [
+                    t
+                    for t in sub_turns
+                    if t.semantic_frame.frame_type in (FrameType.QUERY, FrameType.COMMAND)
+                ]
+                assertions = [
+                    t for t in sub_turns if t.semantic_frame.frame_type == FrameType.ASSERTION
+                ]
+                if assertions and len(actionable) == 0:
+                    holistic = prose_proc.ingest_prose(
+                        text,
                         workspace=self.workspace,
                         tiered_workspace=self.tiered_workspace,
                         ontology_store=lang_rt._ontology_store,
@@ -751,119 +883,74 @@ class DialogueService:
                         source_label="user_dialogue",
                         turn_context=turn_ctx,
                     )
-                    if summary.propositions:
-                        from hbllm.hcir.language.core.epistemic_policy import (
-                            CognitiveEpistemicState,
-                        )
-
-                        sub_turns.append(
-                            LanguageTurnResult(
-                                raw_input=seg,
-                                language="en",
-                                semantic_frame=SemanticFrame(
-                                    frame_type=FrameType.ASSERTION,
-                                    predicate="expository_prose",
-                                    metadata=LanguageMetadata(language="en", raw_text=seg),
-                                ),
-                                epistemic_state=CognitiveEpistemicState(
-                                    target_predicate="expository_prose",
-                                    target_subject="prose",
-                                    confidence=0.96,
-                                    uncertainty=0.04,
-                                    support_count=len(summary.propositions),
-                                    is_known=True,
-                                ),
-                                response_text=summary.summary_text,
-                                is_success=True,
-                            )
-                        )
-                    else:
-                        sub_turns.append(sub)
-
-            actionable = [
-                t
-                for t in sub_turns
-                if t.semantic_frame.frame_type in (FrameType.QUERY, FrameType.COMMAND)
-            ]
-            assertions = [
-                t for t in sub_turns if t.semantic_frame.frame_type == FrameType.ASSERTION
-            ]
-            if assertions and len(actionable) == 0:
-                holistic = prose_proc.ingest_prose(
-                    text,
-                    workspace=self.workspace,
-                    tiered_workspace=self.tiered_workspace,
-                    ontology_store=lang_rt._ontology_store,
-                    reference_resolver=lang_rt._ref_resolver,
-                    parser=active_parser,
-                    source_label="user_dialogue",
-                    turn_context=turn_ctx,
-                )
-            else:
-                holistic = None
-
-            if actionable:
-                if len(actionable) == 1:
-                    response_text = actionable[0].response_text
                 else:
-                    response_text = "\n\n".join(
-                        f"[Step {idx}] {t.response_text}" for idx, t in enumerate(actionable, 1)
+                    holistic = None
+
+                if actionable:
+                    if len(actionable) == 1:
+                        response_text = actionable[0].response_text
+                    else:
+                        response_text = "\n\n".join(
+                            f"[Step {idx}] {t.response_text}" for idx, t in enumerate(actionable, 1)
+                        )
+                    overall_success = all(t.is_success for t in actionable)
+                    rep = actionable[-1]
+                elif holistic is not None and holistic.propositions:
+                    response_text = holistic.summary_text
+                    overall_success = True
+                    rep = next((t for t in reversed(sub_turns) if t.is_success), sub_turns[-1])
+                elif all(t.is_success for t in sub_turns):
+                    ok_resps = [
+                        t.response_text for t in sub_turns if t.is_success and t.response_text
+                    ]
+                    response_text = ok_resps[-1] if len(ok_resps) == 1 else " ".join(ok_resps)
+                    overall_success = True
+                    rep = next(t for t in reversed(sub_turns) if t.is_success)
+                else:
+                    response_text = sub_turns[0].response_text or "I did not understand that input."
+                    overall_success = False
+                    rep = sub_turns[0]
+
+                overall_ep = rep.epistemic_state
+                if overall_ep is None and overall_success:
+                    from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+
+                    overall_ep = CognitiveEpistemicState(
+                        target_predicate="composite_utterance",
+                        target_subject="composite",
+                        confidence=0.96,
+                        uncertainty=0.04,
+                        support_count=len(sub_turns),
+                        is_known=True,
                     )
-                overall_success = all(t.is_success for t in actionable)
-                rep = actionable[-1]
-            elif holistic is not None and holistic.propositions:
-                response_text = holistic.summary_text
-                overall_success = True
-                rep = next((t for t in reversed(sub_turns) if t.is_success), sub_turns[-1])
-            elif any(t.is_success for t in sub_turns):
-                ok_resps = [t.response_text for t in sub_turns if t.is_success and t.response_text]
-                response_text = ok_resps[-1] if len(ok_resps) == 1 else " ".join(ok_resps)
-                overall_success = True
-                rep = next(t for t in reversed(sub_turns) if t.is_success)
-            else:
-                response_text = sub_turns[0].response_text or "I did not understand that input."
-                overall_success = False
-                rep = sub_turns[0]
 
-            overall_ep = rep.epistemic_state
-            if overall_ep is None and overall_success:
-                from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
-
-                overall_ep = CognitiveEpistemicState(
-                    target_predicate="composite_utterance",
-                    target_subject="composite",
-                    confidence=0.96,
-                    uncertainty=0.04,
-                    support_count=len(sub_turns),
-                    is_known=True,
+                turn = LanguageTurnResult(
+                    raw_input=text,
+                    language=rep.language,
+                    semantic_frame=rep.semantic_frame,
+                    grounded_frame=rep.grounded_frame,
+                    epistemic_state=overall_ep,
+                    response_text=response_text,
+                    is_success=overall_success,
+                    error_type=None if overall_success else rep.error_type,
+                    error_detail="" if overall_success else rep.error_detail,
+                    hcir_node_id=rep.hcir_node_id,
+                    sub_results=sub_turns,
                 )
-
-            turn = LanguageTurnResult(
-                raw_input=text,
-                language=rep.language,
-                semantic_frame=rep.semantic_frame,
-                grounded_frame=rep.grounded_frame,
-                epistemic_state=overall_ep,
-                response_text=response_text,
-                is_success=overall_success,
-                error_type=None if overall_success else rep.error_type,
-                error_detail="" if overall_success else rep.error_detail,
-                hcir_node_id=rep.hcir_node_id,
-                sub_results=sub_turns,
-            )
-            # A persistence failure in any sub-turn must not be hidden by
-            # sibling successes — the turn as a whole failed durably.
-            persist_failed = next(
-                (t for t in sub_turns if t.error_type == LanguageErrorType.PERSISTENCE_FAILED),
-                None,
-            )
-            if persist_failed is not None:
-                turn.is_success = False
-                turn.error_type = LanguageErrorType.PERSISTENCE_FAILED
-                turn.error_detail = persist_failed.error_detail
-                turn.response_text = (
-                    persist_failed.response_text or "I could not store that in memory right now."
+                # A persistence failure in any sub-turn must not be hidden by
+                # sibling successes — the turn as a whole failed durably.
+                persist_failed = next(
+                    (t for t in sub_turns if t.error_type == LanguageErrorType.PERSISTENCE_FAILED),
+                    None,
                 )
+                if persist_failed is not None:
+                    turn.is_success = False
+                    turn.error_type = LanguageErrorType.PERSISTENCE_FAILED
+                    turn.error_detail = persist_failed.error_detail
+                    turn.response_text = (
+                        persist_failed.response_text
+                        or "I could not store that in memory right now."
+                    )
 
         ext_metrics = self.services.extensions.get("autonomy_metrics")
         metrics = ext_metrics if ext_metrics is not None else self.services.autonomy_metrics

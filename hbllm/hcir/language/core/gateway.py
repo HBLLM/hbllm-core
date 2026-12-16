@@ -103,7 +103,10 @@ class HCIRGateway:
         tm = getattr(ws, "transaction_manager", None) if ws is not None else None
         return bool(
             tm is not None
-            and (getattr(tm, "_require_context", False) or getattr(tm, "_require_envelope", False))
+            and (
+                getattr(tm, "_require_context", False) is True
+                or getattr(tm, "_require_envelope", False) is True
+            )
         )
 
     @staticmethod
@@ -441,30 +444,30 @@ class HCIRGateway:
 
         from hbllm.hcir.language.core.turn_context import commit_language_operations
 
-        try:
-            tx = commit_language_operations(
-                self._workspace,
-                working_ops,
-                turn_context=turn_context,
-                author="hcir_language_gateway",
-                capability_name="language.assert",
-                tenant_id=tenant_id,
+        def _commit_working_tier() -> None:
+            try:
+                tx = commit_language_operations(
+                    self._workspace,
+                    working_ops,
+                    turn_context=turn_context,
+                    author="hcir_language_gateway",
+                    capability_name="language.assert",
+                    tenant_id=tenant_id,
+                )
+            except HCIRPersistenceError:
+                raise
+            except Exception as exc:
+                raise HCIRPersistenceError("", f"assertion atomic commit raised: {exc}") from exc
+            self._check_commit(
+                tx,
+                persistent=False,
+                strict=self._is_strict_workspace(self._workspace),
             )
-        except HCIRPersistenceError:
-            raise
-        except Exception as exc:
-            raise HCIRPersistenceError("", f"assertion atomic commit raised: {exc}") from exc
-        self._check_commit(
-            tx,
-            persistent=False,
-            strict=self._is_strict_workspace(self._workspace),
-        )
-
-        logger.debug(
-            "HCIRGateway: Atomically ingested language assertion as EvidenceNode %s (%s)",
-            evidence.id,
-            evidence.methodology,
-        )
+            logger.debug(
+                "HCIRGateway: Atomically ingested language assertion as EvidenceNode %s (%s)",
+                evidence.id,
+                evidence.methodology,
+            )
 
         # Also materialize conceptual, property, causal, dependency & SVO relations into persistent tier
         is_spatial_only = frame.predicate in (
@@ -552,12 +555,17 @@ class HCIRGateway:
                             src_id = f"t4_concept_{s_clean}"
                             dst_id = f"t4_concept_{o_clean}"
                             retract_ops: list[TransactionOperation] = []
+                            foreign_neg = False
                             for edge in list(p_graph.edges_from(src_id)):
                                 if any(t == dst_id for t in edge.targets):
                                     rel = str(edge.properties.get("relation", "")).lower()
                                     etype = getattr(
                                         edge.edge_type, "value", str(edge.edge_type)
                                     ).lower()
+                                    ed_spk = str(edge.properties.get("speaker", "") or "")
+                                    if etype == "contradicts" and ed_spk not in ("", speaker):
+                                        foreign_neg = True
+                                        continue
                                     if (
                                         etype == "contradicts"
                                         or rel == f"not_{concept_rel}"
@@ -575,6 +583,10 @@ class HCIRGateway:
                                     etype = getattr(
                                         edge.edge_type, "value", str(edge.edge_type)
                                     ).lower()
+                                    ed_spk = str(edge.properties.get("speaker", "") or "")
+                                    if etype == "contradicts" and ed_spk not in ("", speaker):
+                                        foreign_neg = True
+                                        continue
                                     if etype == "contradicts":
                                         retract_ops.append(
                                             TransactionOperation(
@@ -586,10 +598,14 @@ class HCIRGateway:
                                 f"t4_contradicts_{src_id}__{dst_id}",
                                 f"t4_contradicts_{src_id}__{dst_id}__not_{concept_rel}",
                             ):
-                                if (
-                                    getattr(p_graph, "get_edge", None)
-                                    and p_graph.get_edge(c_eid) is not None
-                                ):
+                                c_edge = (
+                                    p_graph.get_edge(c_eid)
+                                    if getattr(p_graph, "get_edge", None)
+                                    else None
+                                )
+                                if c_edge is not None and str(
+                                    c_edge.properties.get("speaker", "") or ""
+                                ) in ("", speaker):
                                     retract_ops.append(
                                         TransactionOperation(
                                             op=TransactionOp.REMOVE_EDGE,
@@ -597,7 +613,7 @@ class HCIRGateway:
                                         )
                                     )
                             neg_b_id = f"t4_belief_{s_clean}_not_{concept_rel}_{o_clean}"
-                            if p_graph.get_node(neg_b_id) is not None:
+                            if p_graph.get_node(neg_b_id) is not None and not foreign_neg:
                                 retract_ops.append(
                                     TransactionOperation(
                                         op=TransactionOp.REMOVE_NODE,
@@ -698,21 +714,24 @@ class HCIRGateway:
                                 )
                             )
 
-                        # Retract existing positive edges between src_id and dst_id
-                        if p_graph is not None:
+                        # Retract existing positive edges between src_id and dst_id, but never
+                        # another speaker's assertion and never a different predicate.
+                        foreign_pos = self._has_foreign_positive_evidence(
+                            subject_name, frame.predicate or "", obj_desc, speaker
+                        )
+                        if p_graph is not None and not foreign_pos:
                             for edge in list(p_graph.edges_from(src_id)):
                                 if any(t == dst_id for t in edge.targets):
                                     rel = str(edge.properties.get("relation", "")).lower()
                                     etype = getattr(
                                         edge.edge_type, "value", str(edge.edge_type)
                                     ).lower()
-                                    if rel == concept_rel or (
-                                        concept_rel in ("is_a", "causes", "requires", "enables")
-                                        and (
-                                            rel in ("is_a", "causes", "requires", "enables")
-                                            or etype
-                                            in ("generalizes", "supports", "causes", "requires")
-                                        )
+                                    mapped = self._predicate_to_edge_type(concept_rel)
+                                    mapped_val = (
+                                        getattr(mapped, "value", "").lower() if mapped else ""
+                                    )
+                                    if (rel and rel == concept_rel) or (
+                                        not rel and mapped_val and etype == mapped_val
                                     ):
                                         tx_ops.append(
                                             TransactionOperation(
@@ -721,9 +740,13 @@ class HCIRGateway:
                                             )
                                         )
 
-                        # Retract existing positive belief node if any
+                        # Retract existing positive belief node if any (same-speaker revision only)
                         belief_id = f"t4_belief_{s_clean}_{concept_rel}_{o_clean}"
-                        if p_graph is not None and p_graph.get_node(belief_id) is not None:
+                        if (
+                            p_graph is not None
+                            and not foreign_pos
+                            and p_graph.get_node(belief_id) is not None
+                        ):
                             tx_ops.append(
                                 TransactionOperation(
                                     op=TransactionOp.REMOVE_NODE,
@@ -731,8 +754,12 @@ class HCIRGateway:
                                 )
                             )
 
-                        # Commit contradiction edge
-                        edge_id = f"t4_contradicts_{src_id}__{dst_id}"
+                        # Commit speaker-attributed contradiction edge
+                        edge_id = (
+                            f"t4_contradicts_{src_id}__{dst_id}__{speaker}"
+                            if foreign_pos
+                            else f"t4_contradicts_{src_id}__{dst_id}"
+                        )
                         contra_edge = HCIREdge(
                             id=edge_id,
                             edge_type=HCIREdgeType.CONTRADICTS,
@@ -744,6 +771,7 @@ class HCIRGateway:
                                 "polarity": False,
                                 "source_file": "dialogue_assertion",
                                 "sentence": raw_sent,
+                                "speaker": speaker,
                             },
                         )
                         tx_ops.append(
@@ -777,7 +805,34 @@ class HCIRGateway:
             except Exception as exc:
                 logger.debug("HCIRGateway: conceptual proposition commit skipped: %s", exc)
 
+        # Cross-tier atomicity: working tier commits only AFTER persistent tier accepted
+        _commit_working_tier()
         return evidence
+
+    # ── Query: Epistemic State Resolution ─────────────────────────────
+
+    def _has_foreign_positive_evidence(
+        self, subject: str, predicate: str, obj: str, speaker: str
+    ) -> bool:
+        """True if a DIFFERENT speaker previously asserted the same positive claim."""
+        claim = f"{subject} {predicate} {obj}".strip()
+        graphs: list[Any] = [self._graph]
+        tw = self._tiered_workspace
+        if tw is not None:
+            for tier in ("working_state", "persistent"):
+                g = getattr(getattr(tw, tier, None), "graph", None)
+                if g is not None and g not in graphs:
+                    graphs.append(g)
+        for g in graphs:
+            for node in g.nodes_by_type(HCIRNodeType.EVIDENCE):
+                if getattr(node, "claim_id", "") != claim:
+                    continue
+                tags = list(getattr(node, "tags", []) or [])
+                if "negated" in tags or "language_evidence" not in tags:
+                    continue
+                if speaker not in tags:
+                    return True
+        return False
 
     # ── Query: Epistemic State Resolution ─────────────────────────────
 
