@@ -24,6 +24,7 @@ This directory contains records of key architectural decisions made for the **HB
 | [0016](0016-open-world-semantic-and-multimodal-generalization.md) | Open-World Semantic and Multimodal Generalization | **Proposed** | 2026-12-11 |
 | [0017](0017-concurrent-and-federated-trust-boundaries.md) | Concurrent and Federated Trust Boundaries | **Proposed** | 2026-12-11 |
 | [0018](0018-autonomous-micro-action-discovery-and-developmental-skill-hierarchy.md) | Autonomous Micro-Action Discovery and Developmental Skill Hierarchy | **Proposed** | 2026-12-11 |
+| [0019](0019-meaning-ir-and-compositional-language-parsing.md) | Versioned Compositional `MeaningIR`, Span-Aware Parsing & Ranked Coreference | **Accepted (Work Package B)** | 2026-12-16 |
 
 ## ADR Guidelines
 
