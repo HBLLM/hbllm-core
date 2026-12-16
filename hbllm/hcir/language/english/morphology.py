@@ -694,18 +694,41 @@ class EnglishMorphology:
             if self._has_alt_pos(first, EnglishPOS.NOUN) or first.surface.lower().endswith("s"):
                 out[first_i] = self._with_pos(first, EnglishPOS.NOUN)
 
-        # 2. Determiner + noun / inflected noun phrase head: word right after DET (or DET Adj*)
+        # 2. Determiner (+ Adj*) + noun / nominalized-verb disambiguation
         for k, idx in enumerate(content_idxs):
             tok = out[idx]
-            if k > 0 and out[content_idxs[k - 1]].pos == EnglishPOS.DET:
-                if self._has_alt_pos(tok, EnglishPOS.NOUN):
-                    # Unless followed immediately by another noun that this modifies as ADJ
+            prev_k = k - 1
+            while prev_k >= 0 and out[content_idxs[prev_k]].pos == EnglishPOS.ADJ:
+                prev_k -= 1
+            if prev_k >= 0 and out[content_idxs[prev_k]].pos == EnglishPOS.DET:
+                # Never allow typo normalization to turn a DET-framed noun into a non-nominal word ("the crate" -> "create", "a tool" -> "too")
+                if tok.features.get("corrected_from") and tok.pos not in (
+                    EnglishPOS.NOUN,
+                    EnglishPOS.ADJ,
+                ):
+                    out[idx] = MorphToken(
+                        surface=tok.surface,
+                        lemma=str(tok.features["corrected_from"]).lower(),
+                        pos=EnglishPOS.NOUN,
+                        features={},
+                    )
+                    continue
+                if self._has_alt_pos(tok, EnglishPOS.NOUN) or tok.pos == EnglishPOS.VERB:
                     next_is_noun = (
                         k + 1 < len(content_idxs)
                         and out[content_idxs[k + 1]].pos == EnglishPOS.NOUN
                         and tok.pos == EnglishPOS.ADJ
                     )
-                    if not next_is_noun:
+                    next_is_pred = k + 1 >= len(content_idxs) or out[content_idxs[k + 1]].pos in (
+                        EnglishPOS.AUX,
+                        EnglishPOS.VERB,
+                        EnglishPOS.PREP,
+                        EnglishPOS.CONJ,
+                        EnglishPOS.PUNCT,
+                    )
+                    if not next_is_noun and (
+                        self._has_alt_pos(tok, EnglishPOS.NOUN) or next_is_pred
+                    ):
                         out[idx] = self._with_pos(tok, EnglishPOS.NOUN)
 
         # 2b. Mid-sentence capitalized proper names after prepositions/verbs ("to Bob", "told Mark")
