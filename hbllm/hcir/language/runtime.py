@@ -1063,11 +1063,14 @@ class MultilingualLanguageRuntime:
     ) -> None:
         """Register resolved entity mentions into scoped discourse memory after commit succeeds."""
         ref_res = reference_resolver or self._ref_resolver
+        role_by_eid = {eid: role.value for role, eid in (grounded.grounded_entities or {}).items()}
         for ent_id, c_name, props in grounded.pending_mentions:
+            g_role = role_by_eid.get(ent_id, "mention")
             ref_res.register_mention(
                 entity_id=ent_id,
                 concept_name=c_name,
                 properties=props,
+                grammatical_role=g_role,
                 turn_context=turn_ctx,
             )
 

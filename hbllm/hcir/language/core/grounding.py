@@ -148,10 +148,32 @@ class GroundingResolver:
             # 1. Check for anaphora ("it", "that", "this", "they", "them")
             if ref.specifier == "anaphoric" or (
                 ref.concept_name
-                and ref.concept_name.lower() in {"it", "this", "that", "they", "them"}
+                and ref.concept_name.lower()
+                in {"it", "this", "that", "they", "them", "he", "she", "him", "her"}
             ):
                 ref_res = reference_resolver or self._ref_resolver
-                resolved_mention = ref_res.resolve_anaphor(ref, turn_context=turn_context)
+                rank_res = ref_res.resolve_anaphor_ranked(ref, turn_context=turn_context)
+                if rank_res.is_ambiguous:
+                    grounded.candidate_entities[role] = [
+                        c.entity.entity_id for c in rank_res.candidates
+                    ]
+                    grounded.grounding_candidates[role] = [
+                        {
+                            "entity_id": c.entity.entity_id,
+                            "concept_name": c.entity.concept_name,
+                            "score": c.score,
+                            "reasons": list(c.reasons),
+                        }
+                        for c in rank_res.candidates
+                    ]
+                    grounded.grounding_success = False
+                    grounded.grounding_error = LanguageErrorType.AMBIGUOUS_REFERENCE
+                    grounded.grounding_error_detail = (
+                        f"Anaphoric reference '{ref.raw_text}' is ambiguous across "
+                        f"{[c.entity.concept_name for c in rank_res.candidates]} (margin={rank_res.margin})."
+                    )
+                    return grounded
+                resolved_mention = rank_res.resolved
                 if resolved_mention and self._graph.get_node(resolved_mention.entity_id):
                     grounded.grounded_entities[role] = resolved_mention.entity_id
                     continue
@@ -208,9 +230,8 @@ class GroundingResolver:
                 )
                 if not is_trusted:
                     max_dist = 2 if len(cname) >= 6 else 1
-                    best_etype: str | None = None
                     best_dist = max_dist + 1
-                    fuzzy_candidates: list[PhysicalEntityNode] = []
+                    fuzzy_by_type: dict[str, list[PhysicalEntityNode]] = {}
                     for node in self._graph.nodes_by_type(HCIRNodeType.PHYSICAL_ENTITY):
                         if not isinstance(node, PhysicalEntityNode):
                             continue
@@ -229,11 +250,30 @@ class GroundingResolver:
                             ):
                                 if d < best_dist:
                                     best_dist = d
-                                    best_etype = node.entity_type
-                                    fuzzy_candidates = [node]
-                                elif d == best_dist and node.entity_type == best_etype:
-                                    fuzzy_candidates.append(node)
-                    if fuzzy_candidates and best_etype:
+                                    fuzzy_by_type = {node.entity_type: [node]}
+                                elif d == best_dist:
+                                    fuzzy_by_type.setdefault(node.entity_type, []).append(node)
+                    if len(fuzzy_by_type) > 1:
+                        tied_nodes = [n for nodes in fuzzy_by_type.values() for n in nodes]
+                        grounded.candidate_entities[role] = [n.id for n in tied_nodes]
+                        grounded.grounding_candidates[role] = [
+                            {
+                                "entity_id": n.id,
+                                "entity_type": n.entity_type,
+                                "score": round(1.0 / (1.0 + best_dist), 4),
+                                "reasons": [f"fuzzy_edit_distance={best_dist}"],
+                            }
+                            for n in tied_nodes
+                        ]
+                        grounded.grounding_success = False
+                        grounded.grounding_error = LanguageErrorType.AMBIGUOUS_REFERENCE
+                        grounded.grounding_error_detail = (
+                            f"Fuzzy reference '{ref.raw_text}' is equidistant across multiple entity types: "
+                            f"{sorted(fuzzy_by_type.keys())}."
+                        )
+                        return grounded
+                    if len(fuzzy_by_type) == 1:
+                        best_etype, fuzzy_candidates = next(iter(fuzzy_by_type.items()))
                         matching_entities = fuzzy_candidates
                         ref = EntityReference(
                             concept_name=best_etype,
@@ -254,6 +294,18 @@ class GroundingResolver:
             )
             matching_entities = ranked_entities
             grounded.candidate_entities[role] = [e.id for e in matching_entities]
+            grounded.grounding_candidates[role] = [
+                {
+                    "entity_id": ent.id,
+                    "entity_type": ent.entity_type,
+                    "score": float(ranked_scores[idx]) if idx < len(ranked_scores) else 1.0,
+                    "reasons": [
+                        f"specifier={ref.specifier}",
+                        f"role={role.value}",
+                    ],
+                }
+                for idx, ent in enumerate(matching_entities)
+            ]
 
             is_conceptual_pred = frame.predicate in ("is_a", "causes", "requires", "enables")
             is_spatial_pred = frame.predicate in (
@@ -347,6 +399,24 @@ class GroundingResolver:
                 "generic",
             ):  # "a ball" / "balls" / bare telegraphic
                 if matching_entities:
+                    if (
+                        frame.frame_type == FrameType.COMMAND
+                        and ref.specifier == "indefinite"
+                        and len(matching_entities) > 1
+                        and not (
+                            has_graded_signal
+                            and ranked_scores
+                            and len(ranked_scores) >= 2
+                            and (ranked_scores[0] - ranked_scores[1]) >= self._ambiguity_tie_margin
+                        )
+                    ):
+                        grounded.grounding_success = False
+                        grounded.grounding_error = LanguageErrorType.AMBIGUOUS_REFERENCE
+                        grounded.grounding_error_detail = (
+                            f"Indefinite command target '{ref.raw_text}' matches "
+                            f"{len(matching_entities)} entities; clarification required."
+                        )
+                        return grounded
                     chosen_entity = matching_entities[0]
                     grounded.grounded_entities[role] = chosen_entity.id
                     new_mentions.append(
