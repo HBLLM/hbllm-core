@@ -23,6 +23,7 @@ class SinhalaPOS(StrEnum):
     PRON = "pron"
     WH = "wh"
     PUNCT = "punct"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,7 @@ class SinhalaLexicon:
                 "adj": SinhalaPOS.ADJ,
                 "postp": SinhalaPOS.POSTP,
             },
-            default_pos=SinhalaPOS.NOUN,
+            default_pos=SinhalaPOS.UNKNOWN,
             entry_factory=lambda lemma, pos, pred: SinhalaLexicalEntry(
                 lemma=lemma, pos=pos, semantic_predicate=pred
             ),

@@ -164,5 +164,11 @@
     "command_receipt": "புரிந்து கொள்ளப்பட்டது. இலக்கு ஏற்கப்பட்டது.",
     "understood_assertion": "புரிந்து கொள்ளப்பட்டது.",
     "assertion_acknowledged": "புரிந்து கொள்ளப்பட்டது."
+  },
+  "localized_messages": {
+    "unsupported_language": "'{language}' மொழி தற்போது ஆதரிக்கப்படவில்லை.",
+    "permission_denied": "இந்த பயனர் வரம்பிற்கு அனுமதி இல்லை.",
+    "parse_error": "இந்த வாக்கியத்தைத் தெளிவாகப் புரிந்துகொள்ள முடியவில்லை.",
+    "clarification_needed": "நீங்கள் குறிப்பிடுவதை மேலும் தெளிவுபடுத்தவும்."
   }
 }

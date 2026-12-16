@@ -169,5 +169,11 @@
     "command_receipt": "තේරුම් ගත්තා. ඉලක්කය පිළිගත්තා.",
     "understood_assertion": "තේරුම් ගත්තා.",
     "assertion_acknowledged": "තේරුම් ගත්තා."
+  },
+  "localized_messages": {
+    "unsupported_language": "'{language}' භාෂාව දැනට සහාය නොදක්වයි.",
+    "permission_denied": "මෙම පරිශීලක විෂය පථය සඳහා අවසර නැත.",
+    "parse_error": "මෙම ප්‍රකාශය පැහැදිලිව තේරුම් ගැනීමට නොහැකි විය.",
+    "clarification_needed": "කරුණාකර ඔබ අදහස් කරන දෙය තවදුරටත් පැහැදිලි කරන්න."
   }
 }

@@ -171,5 +171,11 @@
     "command_receipt": "Understood. Goal accepted.",
     "understood_assertion": "Understood.",
     "assertion_acknowledged": "Understood."
+  },
+  "localized_messages": {
+    "unsupported_language": "Language '{language}' is not supported.",
+    "permission_denied": "Permission denied for principal tenant scope.",
+    "parse_error": "I could not interpret that utterance clearly.",
+    "clarification_needed": "Please clarify which entity or action you mean."
   }
 }

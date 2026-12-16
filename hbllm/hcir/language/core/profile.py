@@ -7,6 +7,8 @@ be seeded and trained without changing cognitive core code.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -143,6 +145,7 @@ class LanguageProfile(BaseModel):
     closed_class: ClosedClassLexicon = Field(default_factory=ClosedClassLexicon)
     morphology: MorphologyConfig = Field(default_factory=MorphologyConfig)
     templates: RealizationTemplates = Field(default_factory=RealizationTemplates)
+    localized_messages: dict[str, str] = Field(default_factory=dict)
 
     @classmethod
     def from_file(cls, path: Path | str) -> LanguageProfile:
@@ -165,45 +168,192 @@ class LanguageProfile(BaseModel):
 LANGUAGE_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "en": {
         "parse": "compositional_meaning_ir_v1",
-        "generate": "epistemic_calibrated_templates",
-        "translate": "frame_transfer_experimental",
+        "generate": "epistemic_calibrated_templates_and_response_plan",
+        "translate": "meaning_ir_bilingual_v1",
         "dialogue": "verified_preflight_turn_context",
-        "morphology": "grapheme_nfc_and_affix",
-        "evaluation": "heldout_24_dev_15_b_dev",
+        "morphology": "grapheme_nfc_multisense_and_affix",
+        "evaluation": "heldout_24_dev_15_b_dev_c_d",
     },
     "si": {
         "parse": "profile_universal_bounded",
         "generate": "profile_templates_verified",
-        "translate": "frame_transfer_limited",
+        "translate": "meaning_ir_bilingual_v1",
         "dialogue": "script_routed_basic",
-        "morphology": "unicode_grapheme_nfc",
-        "evaluation": "multilingual_heldout_subset",
+        "morphology": "unicode_grapheme_nfc_multisense",
+        "evaluation": "multilingual_heldout_and_pkg_e",
     },
     "ta": {
         "parse": "profile_universal_bounded",
         "generate": "profile_templates_verified",
-        "translate": "frame_transfer_limited",
+        "translate": "meaning_ir_bilingual_v1",
         "dialogue": "script_routed_basic",
-        "morphology": "unicode_grapheme_nfc",
-        "evaluation": "multilingual_heldout_subset",
+        "morphology": "unicode_grapheme_nfc_multisense",
+        "evaluation": "multilingual_heldout_and_pkg_e",
     },
     "de": {
         "parse": "profile_experimental",
         "generate": "profile_templates_unverified",
-        "translate": "frame_transfer_experimental",
+        "translate": "meaning_ir_experimental",
         "dialogue": "unsupported",
         "morphology": "profile_stemming_only",
-        "evaluation": "p0_polarity_check_only",
+        "evaluation": "p0_polarity_and_error_localization_only",
     },
     "fr": {
         "parse": "profile_experimental",
         "generate": "profile_templates_unverified",
-        "translate": "frame_transfer_experimental",
+        "translate": "meaning_ir_experimental",
         "dialogue": "unsupported",
         "morphology": "profile_stemming_only",
-        "evaluation": "p0_polarity_check_only",
+        "evaluation": "p0_polarity_and_error_localization_only",
     },
 }
+
+
+@dataclass(frozen=True)
+class LanguageDetectionResult:
+    """Script and language identification outcome with code-switching & ambiguity flags."""
+
+    language: str
+    confidence: float
+    ambiguous: bool
+    is_code_switched: bool
+    scripts: dict[str, int]
+    candidates: tuple[tuple[str, float], ...] = ()
+    override_applied: bool = False
+
+
+_DE_CUE_WORDS = frozenset(
+    {"der", "die", "das", "ein", "eine", "ist", "sind", "und", "wo", "was", "nicht", "auf", "in"}
+)
+_FR_CUE_WORDS = frozenset(
+    {
+        "le",
+        "la",
+        "les",
+        "un",
+        "une",
+        "est",
+        "sont",
+        "et",
+        "où",
+        "ou",
+        "qu'est",
+        "dans",
+        "sur",
+        "pas",
+    }
+)
+_EN_CUE_WORDS = frozenset(
+    {"the", "a", "an", "is", "are", "was", "and", "where", "what", "who", "not", "on", "in"}
+)
+
+
+def detect_language_with_confidence(
+    text: str,
+    *,
+    explicit_override: str | None = None,
+    supported_languages: Sequence[str] = ("en", "si", "ta", "de", "fr"),
+) -> LanguageDetectionResult:
+    """Identify script/language distribution accurately across en/si/ta/de/fr and mixed scripts."""
+    if explicit_override and explicit_override.strip():
+        ovr = explicit_override.strip().lower()
+        return LanguageDetectionResult(
+            language=ovr,
+            confidence=1.0,
+            ambiguous=False,
+            is_code_switched=False,
+            scripts={},
+            candidates=((ovr, 1.0),),
+            override_applied=True,
+        )
+
+    clean = (text or "").strip()
+    if not clean:
+        return LanguageDetectionResult(
+            language="en",
+            confidence=0.0,
+            ambiguous=True,
+            is_code_switched=False,
+            scripts={},
+            candidates=(("en", 0.0),),
+        )
+
+    si_chars = sum(1 for c in clean if "\u0d80" <= c <= "\u0dff")
+    ta_chars = sum(1 for c in clean if "\u0b80" <= c <= "\u0bff")
+    latin_chars = sum(
+        1 for c in clean if ("A" <= c <= "Z") or ("a" <= c <= "z") or ("\u00c0" <= c <= "\u024f")
+    )
+    scripts: dict[str, int] = {}
+    if si_chars:
+        scripts["Sinhala"] = si_chars
+    if ta_chars:
+        scripts["Tamil"] = ta_chars
+    if latin_chars:
+        scripts["Latin"] = latin_chars
+
+    active_scripts = sum(1 for v in scripts.values() if v > 0)
+    is_code_switched = active_scripts >= 2
+    total_alpha = max(1, si_chars + ta_chars + latin_chars)
+
+    if si_chars > 0 or ta_chars > 0:
+        if si_chars >= ta_chars and si_chars >= latin_chars * 0.25:
+            conf = round(
+                min(0.99, si_chars / float(total_alpha) + (0.2 if not is_code_switched else 0.0)), 4
+            )
+            return LanguageDetectionResult(
+                language="si",
+                confidence=conf,
+                ambiguous=is_code_switched and abs(si_chars - latin_chars) <= 3,
+                is_code_switched=is_code_switched,
+                scripts=scripts,
+                candidates=(("si", conf), ("en", round(latin_chars / float(total_alpha), 4)))
+                if latin_chars
+                else (("si", conf),),
+            )
+        if ta_chars > si_chars and ta_chars >= latin_chars * 0.25:
+            conf = round(
+                min(0.99, ta_chars / float(total_alpha) + (0.2 if not is_code_switched else 0.0)), 4
+            )
+            return LanguageDetectionResult(
+                language="ta",
+                confidence=conf,
+                ambiguous=is_code_switched and abs(ta_chars - latin_chars) <= 3,
+                is_code_switched=is_code_switched,
+                scripts=scripts,
+                candidates=(("ta", conf), ("en", round(latin_chars / float(total_alpha), 4)))
+                if latin_chars
+                else (("ta", conf),),
+            )
+
+    # Latin-script disambiguation across en / de / fr
+    tokens = [w.strip(".,!?;:\"'()").lower() for w in clean.split() if w.strip(".,!?;:\"'()")]
+    scores: dict[str, float] = {"en": 0.05, "de": 0.0, "fr": 0.0}
+    for tok in tokens:
+        if tok in _EN_CUE_WORDS:
+            scores["en"] += 1.0
+        if tok in _DE_CUE_WORDS or any(ch in tok for ch in "äöüß"):
+            scores["de"] += 1.2 if any(ch in tok for ch in "äöüß") else 1.0
+        if tok in _FR_CUE_WORDS or any(ch in tok for ch in "àâçéèêëîïôùûü"):
+            scores["fr"] += 1.2 if any(ch in tok for ch in "àâçéèêëîïôùûü") else 1.0
+
+    sup = {s.lower() for s in supported_languages}
+    ranked = sorted(
+        ((k, v) for k, v in scores.items() if k in sup or k == "en"),
+        key=lambda kv: (-kv[1], 0 if kv[0] == "en" else 1, kv[0]),
+    )
+    top_lang, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    total_s = sum(v for _, v in ranked) or 1.0
+    conf = round(max(0.35, min(0.98, top_score / total_s)), 4)
+    ambiguous = len(tokens) <= 2 or (top_score > 0 and (top_score - second_score) <= 0.35)
+    return LanguageDetectionResult(
+        language=top_lang,
+        confidence=conf,
+        ambiguous=ambiguous,
+        is_code_switched=is_code_switched,
+        scripts=scripts,
+        candidates=tuple((k, round(v / total_s, 4)) for k, v in ranked if v > 0),
+    )
 
 
 def get_language_capabilities(iso_code: str) -> dict[str, str]:

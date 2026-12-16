@@ -160,5 +160,11 @@
     "command_receipt": "Verstanden. Ziel akzeptiert.",
     "understood_assertion": "Verstanden.",
     "assertion_acknowledged": "Verstanden."
+  },
+  "localized_messages": {
+    "unsupported_language": "Die Sprache '{language}' wird nicht unterstützt.",
+    "permission_denied": "Zugriff für diesen Mandantenbereich verweigert.",
+    "parse_error": "Diese Eingabe konnte nicht eindeutig interpretiert werden.",
+    "clarification_needed": "Bitte präzisieren Sie, welches Objekt oder welche Aktion gemeint ist."
   }
 }

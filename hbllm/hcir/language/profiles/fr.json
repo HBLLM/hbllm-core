@@ -180,5 +180,11 @@
     "command_receipt": "Compris. Objectif accepté.",
     "understood_assertion": "Compris.",
     "assertion_acknowledged": "Compris."
+  },
+  "localized_messages": {
+    "unsupported_language": "La langue '{language}' n'est pas prise en charge.",
+    "permission_denied": "Autorisation refusée pour cet espace locataire.",
+    "parse_error": "Cette phrase n'a pas pu être interprétée clairement.",
+    "clarification_needed": "Veuillez préciser l'entité ou l'action souhaitée."
   }
 }

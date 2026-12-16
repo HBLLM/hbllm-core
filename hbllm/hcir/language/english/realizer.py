@@ -480,7 +480,7 @@ class EnglishRealizer:
         return "A"
 
     def realize_frame(self, frame: SemanticFrame) -> str:
-        """Realize a SemanticFrame directly into declarative English (for interlingual translation)."""
+        """Realize a SemanticFrame directly into calibrated English preserving polarity & illocution."""
         theme_ref = frame.get_role(ThematicRole.THEME) or frame.get_role(ThematicRole.AGENT)
         loc_ref = (
             frame.get_role(ThematicRole.LOCATION)
@@ -488,10 +488,10 @@ class EnglishRealizer:
             or frame.get_role(ThematicRole.PATIENT)
         )
 
-        subj = theme_ref.concept_name if theme_ref else "entity"
-        obj = loc_ref.concept_name if loc_ref else "entity"
+        subj = (theme_ref.concept_name or theme_ref.raw_text) if theme_ref else "entity"
+        obj = (loc_ref.concept_name or loc_ref.raw_text) if loc_ref else "entity"
+        is_neg = frame.metadata is not None and frame.metadata.polarity is False
 
-        # Check properties on theme
         prop_str = ""
         if theme_ref and theme_ref.properties:
             color = theme_ref.properties.get("color")
@@ -501,23 +501,79 @@ class EnglishRealizer:
         prep = "on"
         if frame.predicate in ("located_in", "in"):
             prep = "in"
-        elif frame.predicate in ("below", "under"):
+        elif frame.predicate in ("below", "under", "located_under", "located_beneath"):
             prep = "under"
+        elif frame.predicate in ("near", "located_near"):
+            prep = "near"
+        elif frame.predicate in ("above", "located_above"):
+            prep = "above"
+
+        subj_np = (
+            f"{prop_str}{subj}"
+            if (subj[:1].isupper() or any(ch.isdigit() for ch in subj))
+            else f"The {prop_str}{subj}"
+        )
+        obj_np = obj if (obj[:1].isupper() or any(ch.isdigit() for ch in obj)) else f"the {obj}"
+
+        if frame.frame_type == FrameType.QUERY:
+            qt = (frame.query_target or "").lower()
+            if qt == "verification":
+                neg_tok = " not" if is_neg else ""
+                if frame.predicate in (
+                    "located_on",
+                    "located_in",
+                    "below",
+                    "under",
+                    "near",
+                    "above",
+                    "located_under",
+                    "located_near",
+                    "located_above",
+                ):
+                    return f"Is {subj_np.lower()}{neg_tok} {prep} {obj_np}?"
+                return f"Is {subj_np.lower()}{neg_tok} {obj}?"
+            if qt == "location":
+                return f"Where is {subj_np.lower()}?"
+            return f"What is {subj_np.lower()}?"
+
+        if frame.frame_type == FrameType.COMMAND:
+            verb = (frame.predicate or "move").replace("_", " ").capitalize()
+            prefix = "Do not " if is_neg else ""
+            target = obj_np if loc_ref else subj_np.lower()
+            return f"{prefix}{verb.lower() if is_neg else verb} {target}."
 
         if frame.frame_type == FrameType.ASSERTION:
-            if frame.predicate in ("located_on", "located_in", "below", "near", "above"):
-                return f"The {prop_str}{subj} is {prep} the {obj}."
-            elif frame.predicate == "is_property":
+            pred = (frame.predicate or "").lower()
+            if pred in (
+                "located_on",
+                "located_in",
+                "below",
+                "under",
+                "near",
+                "above",
+                "located_under",
+                "located_beneath",
+                "located_near",
+                "located_above",
+            ):
+                cop = "is not" if is_neg else "is"
+                return f"{subj_np} {cop} {prep} {obj_np}."
+            if pred == "is_property" or pred.startswith("property_"):
                 props = theme_ref.properties if theme_ref else {}
-                val = list(props.values())[0] if props else "present"
-                return f"The {subj} is {val}."
-            elif frame.predicate:
-                return f"The {subj} {frame.predicate} the {obj}."
+                val = list(props.values())[0] if props else obj
+                cop = "is not" if is_neg else "is"
+                return f"{subj_np} {cop} {val}."
+            if pred in ("causes", "requires", "enables"):
+                rel_s = f"does not {pred[:-1]}" if is_neg else pred
+                return f"{subj_np} {rel_s} {obj}."
+            if pred in ("is_a", "definition", "identity"):
+                cop = "is not" if is_neg else "is"
+                return f"{subj_np} {cop} {obj}."
+            if pred:
+                neg_s = "does not " if is_neg else ""
+                return f"{subj_np} {neg_s}{pred.replace('_', ' ')} {obj}."
 
-        elif frame.frame_type == FrameType.COMMAND:
-            return f"Move the {subj} to the {obj}."
-
-        return f"The {subj} is {obj}."
+        return f"{subj_np} {'is not' if is_neg else 'is'} {obj}."
 
     def realize_plan(self, plan: Any, *, seed: int | None = None) -> Any:
         """Realize a typed ``ResponsePlan`` into verified multi-modal output."""

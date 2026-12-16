@@ -552,6 +552,12 @@ class MultilingualLanguageRuntime:
                 error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
                 error_detail=str(exc),
             )
+            prof = self._profiles.get(language)
+            perm_msg = (
+                (prof.localized_messages or {}).get("permission_denied")
+                if prof is not None
+                else None
+            ) or "Permission denied for principal tenant scope."
             return (
                 LanguageTurnResult(
                     raw_input=text,
@@ -560,7 +566,7 @@ class MultilingualLanguageRuntime:
                     is_success=False,
                     error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
                     error_detail=str(exc),
-                    response_text="Permission denied for principal tenant scope.",
+                    response_text=perm_msg,
                 ),
                 None,
                 None,
@@ -591,10 +597,17 @@ class MultilingualLanguageRuntime:
                     None,
                     turn_ctx,
                 )
+            err_prof = self._profiles.get(language) or self._profiles.get("en")
+            unsup_tpl = (
+                (err_prof.localized_messages or {}).get("unsupported_language")
+                if err_prof is not None
+                else None
+            ) or "Language '{language}' is not supported."
+            unsup_msg = unsup_tpl.format(language=language)
             err_frame = SemanticFrame(
                 frame_type=FrameType.ERROR,
                 error_type=LanguageErrorType.UNSUPPORTED_LANGUAGE,
-                error_detail=f"Language '{language}' is not supported.",
+                error_detail=unsup_msg,
             )
             return (
                 LanguageTurnResult(
@@ -603,7 +616,8 @@ class MultilingualLanguageRuntime:
                     semantic_frame=err_frame,
                     is_success=False,
                     error_type=LanguageErrorType.UNSUPPORTED_LANGUAGE,
-                    error_detail=f"Language '{language}' is not supported.",
+                    error_detail=unsup_msg,
+                    response_text=unsup_msg,
                 ),
                 None,
                 None,
@@ -1220,21 +1234,49 @@ class MultilingualLanguageRuntime:
 
     # ── Interlingual Semantic Transfer ────────────────────────────────
 
+    def detect_language(
+        self,
+        text: str,
+        *,
+        explicit_override: str | None = None,
+    ) -> Any:
+        """Identify script/language distribution and ambiguity across supported profiles."""
+        from hbllm.hcir.language.core.profile import detect_language_with_confidence
+
+        return detect_language_with_confidence(
+            text,
+            explicit_override=explicit_override,
+            supported_languages=self.supported_languages or ("en", "si", "ta", "de", "fr"),
+        )
+
+    def translate_rich(
+        self,
+        text: str,
+        source_lang: str = "en",
+        target_lang: str = "si",
+    ) -> Any:
+        """Strictly read-only MeaningIR-backed translation returning TranslationResult diagnostics."""
+        from hbllm.hcir.language.core.translation import MeaningTranslator
+
+        translator = MeaningTranslator(ontology_store=self._ontology_store)
+        return translator.translate(
+            text,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            parsers=self._parsers,
+            profiles=self._profiles,
+        )
+
     def translate(
         self,
         text: str,
         source_lang: str = "en",
         target_lang: str = "si",
     ) -> str:
-        """Perform interlingual semantic transfer (Source Text -> SemanticFrame -> Target Text)."""
-        src_parser = self._parsers.get(source_lang)
-        tgt_realizer = self._realizers.get(target_lang)
+        """Perform read-only interlingual semantic transfer (Source -> MeaningIR -> Target)."""
+        from hbllm.hcir.language.core.translation import TranslationStatus
 
-        if not src_parser or not tgt_realizer:
+        res = self.translate_rich(text, source_lang=source_lang, target_lang=target_lang)
+        if res.status in (TranslationStatus.UNSUPPORTED, TranslationStatus.PARSE_ERROR):
             return ""
-
-        frame = src_parser.parse(text)
-        if frame.is_error:
-            return ""
-
-        return tgt_realizer.realize_frame(frame)
+        return res.translated_text
