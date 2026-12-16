@@ -907,6 +907,7 @@ class HCIRGateway:
             InstructionPlanIR,
             PropositionIR,
             QuantifierKind,
+            QuestionSpec,
             QuotationAttribution,
         )
 
@@ -939,41 +940,57 @@ class HCIRGateway:
             self._commit_node(ev, turn_context=turn_context)
             return ev.id
 
-        if isinstance(root, ComparisonSpec):
+        if isinstance(root, ComparisonSpec) or (
+            isinstance(root, QuestionSpec) and isinstance(root.body, ComparisonSpec)
+        ):
+            cmp_node = root if isinstance(root, ComparisonSpec) else root.body
+            assert isinstance(cmp_node, ComparisonSpec)
+            is_q = isinstance(root, QuestionSpec)
             # Strict read-only comparison: zero graph mutations!
-            l_name = (root.left_ref.concept_name or root.left_ref.raw_text or "").strip().lower()
+            l_name = (
+                (cmp_node.left_ref.concept_name or cmp_node.left_ref.raw_text or "").strip().lower()
+            )
             r_name = (
-                (root.right_ref.concept_name or root.right_ref.raw_text or "").strip().lower()
-                if root.right_ref
+                (cmp_node.right_ref.concept_name or cmp_node.right_ref.raw_text or "")
+                .strip()
+                .lower()
+                if cmp_node.right_ref
                 else ""
             )
             matches_left = [
-                getattr(n, "observation_summary", getattr(n, "statement", getattr(n, "label", "")))
+                getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))
                 for n in self._graph.nodes.values()
                 if l_name
                 and l_name
                 in str(
-                    getattr(
-                        n, "observation_summary", getattr(n, "statement", getattr(n, "label", ""))
-                    )
+                    getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))
                 ).lower()
+                and (not is_q or cmp_node.dimension in str(getattr(n, "claim_id", "")).lower())
             ]
             matches_right = [
-                getattr(n, "observation_summary", getattr(n, "statement", getattr(n, "label", "")))
+                getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))
                 for n in self._graph.nodes.values()
                 if r_name
                 and r_name
                 in str(
-                    getattr(
-                        n, "observation_summary", getattr(n, "statement", getattr(n, "label", ""))
-                    )
+                    getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))
                 ).lower()
+                and (not is_q or cmp_node.dimension in str(getattr(n, "claim_id", "")).lower())
             ]
-            has_evidence = bool(matches_left or matches_right)
+            has_evidence = (
+                bool(matches_left and matches_right)
+                if is_q
+                else bool(matches_left or matches_right)
+            )
             if has_evidence:
                 l_desc = matches_left[0] if matches_left else f"no recorded details for {l_name}"
                 r_desc = matches_right[0] if matches_right else f"no recorded details for {r_name}"
                 resp = f"Read-only comparison ({l_name} vs {r_name}): {l_desc}; {r_desc}."
+            elif is_q:
+                resp = (
+                    f"I do not have enough evidence to determine whether '{l_name}' is "
+                    f"{cmp_node.dimension} than '{r_name}'."
+                )
             else:
                 resp = (
                     f"I do not have sufficient stored details to compare "

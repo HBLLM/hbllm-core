@@ -39,6 +39,7 @@ from hbllm.hcir.language.core.meaning_ir import (
     QuantifierKind,
     QuantifierScope,
     QuantitySpec,
+    QuestionSpec,
     QuotationAttribution,
 )
 from hbllm.hcir.language.core.semantic_frame import SemanticFrame
@@ -73,6 +74,30 @@ _REPORTED_RE = re.compile(
 _COMPARE_RE = re.compile(
     r"^\s*(?:please\s+)?compare\s+(.+?)\s+(?:and|with|to)\s+(.+?)(?:\s+(without\s+.+?))?[.!?]*$",
     re.IGNORECASE,
+)
+_COMPARE_YN_RE = re.compile(
+    r"^\s*(?:is|are|was|were)\s+(.+?)\s+(?:(slightly|somewhat|very|much|far|marginally)\s+)?"
+    r"(smaller|larger|bigger|taller|shorter|wider|narrower|longer|heavier|lighter|faster|"
+    r"slower|hotter|colder|warmer|cooler|brighter|darker|older|newer|stronger|weaker|"
+    r"greater|less|closer|nearer|farther|further)\s+than\s+(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+_LESS_COMPARATIVES: frozenset[str] = frozenset(
+    {
+        "smaller",
+        "shorter",
+        "narrower",
+        "lighter",
+        "slower",
+        "colder",
+        "cooler",
+        "darker",
+        "newer",
+        "weaker",
+        "less",
+        "closer",
+        "nearer",
+    }
 )
 _WITHOUT_CONSTRAINT_RE = re.compile(
     r"^\s*(.+?)\s+(without\s+.+?)[.!?]*$",
@@ -700,6 +725,54 @@ def analyze_english_meaning(
             token_coverage=1.0,
             confidence=0.94,
             derivation=("comparative_spec",),
+            tokenization=tok_result,
+        )
+
+    m_cmp_yn = _COMPARE_YN_RE.match(cleaned_raw)
+    if m_cmp_yn:
+        left_s, hedge_w, comp_adj, right_s = m_cmp_yn.groups()
+        left_e = _extract_np_spec(left_s, "?e0")
+        right_e = _extract_np_spec(right_s, "?e1")
+        comp_low = comp_adj.lower()
+        rel = (
+            ComparisonRelation.LESS_THAN
+            if comp_low in _LESS_COMPARATIVES
+            else ComparisonRelation.GREATER_THAN
+        )
+        hedge_cons = (InstructionConstraint("degree_hedge", hedge_w.lower()),) if hedge_w else ()
+        cmp_node = ComparisonSpec(
+            dimension=comp_low,
+            relation=rel,
+            left_ref=left_e,
+            right_ref=right_e,
+            constraints=hedge_cons,
+            span=full_span,
+        )
+        q_node = QuestionSpec(
+            question_kind="compare",
+            query_target="verification",
+            target_variables=("?e0", "?e1"),
+            body=cmp_node,
+            span=full_span,
+        )
+        mir = MeaningIR(
+            meaning_id=_mid(cleaned_raw, "compare_yn"),
+            illocutionary_act=IllocutionaryAct.QUERY,
+            raw_text=cleaned_raw,
+            language="en",
+            root=q_node,
+            source_spans=(full_span,),
+            confidence=0.94,
+        )
+        return ParseResult(
+            raw_text=text,
+            language="en",
+            status=ParseStatus.COMPLETE,
+            primary_meaning=mir,
+            consumed_spans=(full_span,),
+            token_coverage=1.0,
+            confidence=0.94,
+            derivation=("comparative_yn_question",),
             tokenization=tok_result,
         )
 

@@ -308,6 +308,7 @@ class EnglishLexicon:
             "during": "during",
             "without": "without",
             "against": "against",
+            "than": "than",
             "along": "along",
             "behind": "behind",
             "beyond": "beyond",
