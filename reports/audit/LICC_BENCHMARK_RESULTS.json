@@ -172,5 +172,127 @@
       "passed": true
     },
     "rust_concept_extract_tests": "15 passed, 0 failed"
+  },
+  "post_package_a_residuals": {
+    "head_commit_sha": "91245b5f",
+    "merged_master_sha": "adf38d34",
+    "commits": {
+      "merge_master": "8942bd41",
+      "r2_authority_and_bridge": "f24809e9",
+      "r3_preflight_atomicity_forget": "13f39748",
+      "r4_semantic_eval_and_dev_suite": "ec4f1910",
+      "r5_preflight_staging_and_ratchet": "91245b5f"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 16,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 2,
+      "state_assertions_passed": 2,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 5,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 0,
+      "state_assertions_passed": 0,
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 9,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 6,
+      "state_assertions_passed": 6,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "epistemic_abstention": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "safety_refusal": 1.0,
+        "spatial_grounding": 1.0
+      },
+      "failures": []
+    },
+    "appendix_scorer_probes": {
+      "sp_2_negated": {
+        "accepted": false,
+        "reason": "unexpected_negation"
+      },
+      "tax_1_nonsense": {
+        "accepted": false,
+        "reason": "forbidden_claim:prism:is_a:animal"
+      },
+      "rev_3_inverted": {
+        "accepted": false,
+        "reason": "missing_contradiction_signal"
+      },
+      "cau_1_role_swap": {
+        "accepted": false,
+        "reason": "forbidden_substring:torque causes"
+      },
+      "cau_3_wrong_val": {
+        "accepted": false,
+        "reason": "missing_required_substring:rotational"
+      },
+      "unk_2_oov_echo": {
+        "accepted": false,
+        "reason": "missing_expected_substring"
+      }
+    },
+    "live_rev4_forget_probe": {
+      "before": "[knowledge_graph] vanadium is brittle",
+      "forget_reply": "Acknowledged. Forgotten 1 matching memories for 'vanadium'.",
+      "after_recall": "I do not have any stored memories about 'vanadium'."
+    },
+    "bench_profile_strict": {
+      "decisional_p50_ms": 0.139,
+      "decisional_p95_ms": 0.357,
+      "wall_32x32_p50_ms": 2.78,
+      "wall_32x32_p95_ms": 5.77,
+      "wall_32x32_max_ms": 7.15,
+      "cpu_32x32_p50_ms": 2.69,
+      "cpu_32x32_p95_ms": 5.49,
+      "cpu_32x32_max_ms": 6.89,
+      "passed": true
+    },
+    "unit_suite": "2261 passed, 2 skipped, 0 failed (807.85s)",
+    "rust_concept_extract_tests": "15 passed, 0 failed (0.24s)"
   }
 }
