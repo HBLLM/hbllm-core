@@ -370,7 +370,9 @@ def run_language_heldout_eval(
                     has_abstention_check = bool(
                         case.get("expect_abstention", False) or case.get("expect_known") is False
                     )
-                    has_claim_check = bool(case.get("claim_triples"))
+                    has_claim_check = bool(
+                        case.get("expected_claims") or case.get("forbidden_claims")
+                    )
                     expect_positive = bool(case.get("expect_success", True))
                     pre_snap = rubric_evaluator.capture_state_snapshot(system)
                     res = (
