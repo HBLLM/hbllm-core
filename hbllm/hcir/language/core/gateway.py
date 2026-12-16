@@ -21,7 +21,7 @@ from hbllm.hcir.graph import (
     PhysicalEntityNode,
 )
 from hbllm.hcir.kernel.contracts import HCIRPersistenceError
-from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState, TruthState
 from hbllm.hcir.language.core.semantic_frame import (
     GroundedSemanticFrame,
     ThematicRole,
@@ -29,6 +29,27 @@ from hbllm.hcir.language.core.semantic_frame import (
 from hbllm.hcir.nodes import HCIREdgeType
 
 logger = logging.getLogger(__name__)
+
+_SPATIAL_FAMILY_MAP: dict[str, str] = {
+    "located_on": "on",
+    "on": "on",
+    "located_in": "in",
+    "in": "in",
+    "located_at": "at",
+    "at": "at",
+    "located_under": "under",
+    "located_beneath": "under",
+    "under": "under",
+    "below": "under",
+    "beneath": "under",
+    "located_above": "above",
+    "above": "above",
+    "located_near": "near",
+    "located_beside": "near",
+    "near": "near",
+    "beside": "near",
+}
+_SPATIAL_PREDICATES: frozenset[str] = frozenset(_SPATIAL_FAMILY_MAP.keys())
 
 
 @lru_cache(maxsize=1)
@@ -663,7 +684,15 @@ class HCIRGateway:
             best_edge_post: float = 0.96
 
             for edge in self._graph.edges_from(entity_id):
+                if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
+                    continue
                 eprops = edge.properties if isinstance(edge.properties, dict) else {}
+                if eprops.get("polarity") is False:
+                    continue
+                etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
+                rel = str(eprops.get("relation", "")).lower()
+                if etype not in _SPATIAL_PREDICATES and rel not in _SPATIAL_PREDICATES:
+                    continue
                 has_deg = isinstance(eprops.get("semantic_degree"), (int, float))
                 edeg = float(eprops["semantic_degree"]) if has_deg else float(edge.weight)
                 epost = (
@@ -676,7 +705,9 @@ class HCIRGateway:
                     if isinstance(target_node, PhysicalEntityNode):
                         if best_edge_deg is None or edeg > best_edge_deg:
                             loc_found = target_node.entity_type
-                            edge_type_found = edge.edge_type.value
+                            edge_type_found = (
+                                rel if rel in _SPATIAL_PREDICATES else edge.edge_type.value
+                            )
                             best_edge_deg = float(eprops["semantic_degree"]) if has_deg else None
                             best_edge_post = epost
 
@@ -737,6 +768,11 @@ class HCIRGateway:
                 for n in self._graph.nodes_by_type(HCIRNodeType.EVIDENCE)
                 if isinstance(n, EvidenceNode)
                 and ("language_evidence" in n.tags and subject_name in n.tags)
+                and (
+                    prop_key == "property"
+                    or prop_key in n.tags
+                    or any(prop_key in str(t) for t in n.tags)
+                )
             ]
             distinct_claims = {ev.methodology for ev in evidence_nodes if ev.methodology}
             if len(distinct_claims) > 1:
@@ -745,7 +781,8 @@ class HCIRGateway:
                     target_subject=subject_name,
                     is_known=True,
                     support_count=1,
-                    contradiction_count=1,
+                    contradiction_count=len(distinct_claims),
+                    truth_state=TruthState.CONFLICTED,
                 )
 
             prop_val = ent_props.get(prop_key)
@@ -851,6 +888,99 @@ class HCIRGateway:
                                 queue.append((tid, depth + 1))
         return ordered
 
+    @staticmethod
+    def _resolve_four_valued_verification(
+        *,
+        subject: str,
+        predicate: str,
+        obj: str,
+        pos_count: int,
+        neg_count: int,
+        pos_confidence: float = 0.96,
+        neg_confidence: float = 0.94,
+    ) -> CognitiveEpistemicState:
+        """Resolve verification counts into four-valued Belnap TruthState."""
+        if pos_count > 0 and neg_count > 0:
+            return CognitiveEpistemicState(
+                target_predicate=predicate,
+                target_subject=subject,
+                target_object=obj,
+                confidence=0.50,
+                uncertainty=0.50,
+                support_count=pos_count,
+                contradiction_count=neg_count,
+                is_known=True,
+                raw_belief_value=None,
+                truth_state=TruthState.CONFLICTED,
+            )
+        if pos_count > 0:
+            conf = float(pos_confidence)
+            return CognitiveEpistemicState(
+                target_predicate=predicate,
+                target_subject=subject,
+                target_object=obj,
+                confidence=conf,
+                uncertainty=round(max(0.0, 1.0 - conf), 4),
+                support_count=pos_count,
+                contradiction_count=0,
+                is_known=True,
+                raw_belief_value=True,
+                truth_state=TruthState.TRUE,
+            )
+        if neg_count > 0:
+            conf = float(neg_confidence)
+            return CognitiveEpistemicState(
+                target_predicate=predicate,
+                target_subject=subject,
+                target_object=obj,
+                confidence=conf,
+                uncertainty=round(max(0.0, 1.0 - conf), 4),
+                support_count=neg_count,
+                contradiction_count=0,
+                is_known=True,
+                raw_belief_value=False,
+                truth_state=TruthState.FALSE,
+            )
+        return CognitiveEpistemicState(
+            target_predicate=predicate,
+            target_subject=subject,
+            target_object=obj,
+            confidence=0.08,
+            uncertainty=0.92,
+            support_count=0,
+            contradiction_count=0,
+            is_known=False,
+            raw_belief_value=None,
+            truth_state=TruthState.UNKNOWN,
+        )
+
+    @staticmethod
+    def _target_matches_token(
+        g: Any, target_id: str, target_ids: set[str], norm_token: str
+    ) -> bool:
+        """Exact normalized match against target node ID, stripped prefix, or node label."""
+        if not norm_token:
+            return False
+        if target_id in target_ids:
+            return True
+        t_low = target_id.lower().strip()
+        for pfx in ("t4_concept_", "concept_", "prop_", "property_"):
+            if t_low.startswith(pfx):
+                t_low = t_low[len(pfx) :]
+                break
+        if t_low.replace(" ", "_") == norm_token:
+            return True
+        tnode = g.get_node(target_id)
+        if tnode is not None:
+            lbl = (
+                (getattr(tnode, "label", "") or getattr(tnode, "concept_name", "") or "")
+                .lower()
+                .strip()
+            )
+            if lbl.replace(" ", "_") == norm_token:
+                return True
+        return False
+
     def _process_verification_query(
         self, grounded: GroundedSemanticFrame
     ) -> CognitiveEpistemicState:
@@ -890,17 +1020,18 @@ class HCIRGateway:
             object_ref.concept_name if (object_ref and object_ref.concept_name) else ""
         )
         pred = frame.predicate or "is_a"
+        pred_low = pred.lower()
 
-        # Case 1: Physical / Spatial / Property verification on working-graph PhysicalEntityNode
-        if entity_id and (object_id or expected_object_name or pred.startswith("property_")):
+        # Case 1: Physical / Spatial / Property verification ONLY for property_* or spatial predicates
+        if entity_id and (pred_low.startswith("property_") or pred_low in _SPATIAL_PREDICATES):
             ent_node = self._graph.get_node(entity_id)
             ent_props: dict[str, Any] = (
                 ent_node.properties
                 if hasattr(ent_node, "properties") and isinstance(ent_node.properties, dict)
                 else getattr(ent_node, "observed_properties", {})
             )
-            if pred.startswith("property_"):
-                prop_key = pred.replace("property_", "")
+            if pred_low.startswith("property_"):
+                prop_key = pred_low.replace("property_", "")
                 prop_val = ent_props.get(prop_key)
                 if prop_val is not None:
                     expected_vals = set()
@@ -909,44 +1040,95 @@ class HCIRGateway:
                     if object_ref and object_ref.properties:
                         expected_vals.update(str(v).lower() for v in object_ref.properties.values())
                     matched = bool(expected_vals and str(prop_val).lower() in expected_vals)
-                    return CognitiveEpistemicState(
-                        target_predicate=pred,
-                        target_subject=subject_name,
-                        target_object=expected_object_name,
-                        confidence=0.96 if matched else 0.92,
-                        uncertainty=0.04 if matched else 0.08,
-                        support_count=3 if matched else 2,
-                        is_known=True,
-                        raw_belief_value=matched,
+                    return self._resolve_four_valued_verification(
+                        subject=subject_name,
+                        predicate=pred,
+                        obj=expected_object_name,
+                        pos_count=3 if matched else 0,
+                        neg_count=0 if matched else 2,
+                        pos_confidence=0.96,
+                        neg_confidence=0.92,
                     )
+                # Absent property value -> open-world UNKNOWN (do not fall through to spatial edges)
+                neg_props = ent_props.get("negated_properties")
+                if (
+                    isinstance(neg_props, (dict, list, set))
+                    and expected_object_name
+                    and expected_object_name.lower()
+                    in (
+                        [str(x).lower() for x in neg_props.get(prop_key, ())]
+                        if isinstance(neg_props, dict)
+                        else [str(x).lower() for x in neg_props]
+                    )
+                ):
+                    return self._resolve_four_valued_verification(
+                        subject=subject_name,
+                        predicate=pred,
+                        obj=expected_object_name,
+                        pos_count=0,
+                        neg_count=1,
+                        neg_confidence=0.92,
+                    )
+                return self._resolve_four_valued_verification(
+                    subject=subject_name,
+                    predicate=pred,
+                    obj=expected_object_name,
+                    pos_count=0,
+                    neg_count=0,
+                )
 
-            is_connected = False
+            query_family = _SPATIAL_FAMILY_MAP.get(pred_low, pred_low)
+            pos_count = 0
+            neg_count = 0
+            known_other_locations: list[str] = []
+
             for edge in self._graph.edges_from(entity_id):
-                if object_id and object_id in edge.targets:
-                    is_connected = True
-                    break
-                for target_id in edge.targets:
-                    target_node = self._graph.get_node(target_id)
-                    if (
-                        isinstance(target_node, PhysicalEntityNode)
-                        and target_node.entity_type == expected_object_name
-                    ):
-                        is_connected = True
-                        break
-            if not is_connected and expected_object_name:
-                if str(ent_props.get("location", "")).lower() == expected_object_name.lower():
-                    is_connected = True
+                etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
+                rel = str(edge.properties.get("relation", "")).lower()
+                target_matches = bool(object_id and object_id in edge.targets) or any(
+                    isinstance(self._graph.get_node(tid), PhysicalEntityNode)
+                    and getattr(self._graph.get_node(tid), "entity_type", "")
+                    == expected_object_name
+                    for tid in edge.targets
+                )
+                if etype == "contradicts" or edge.properties.get("polarity") is False:
+                    if target_matches:
+                        neg_count += 1
+                    continue
+                if etype not in _SPATIAL_PREDICATES and rel not in _SPATIAL_PREDICATES:
+                    continue
+                edge_rel = rel if rel in _SPATIAL_PREDICATES else etype
+                edge_family = _SPATIAL_FAMILY_MAP.get(edge_rel, edge_rel)
+                if target_matches:
+                    if edge_family == query_family:
+                        pos_count += 1
+                    else:
+                        neg_count += 1
+                else:
+                    for tid in edge.targets:
+                        tnode = self._graph.get_node(tid)
+                        if isinstance(tnode, PhysicalEntityNode):
+                            known_other_locations.append(tnode.entity_type)
 
-            return CognitiveEpistemicState(
-                target_predicate=pred or "located_on",
-                target_subject=subject_name,
-                target_object=expected_object_name,
-                confidence=0.96 if is_connected else 0.92,
-                uncertainty=0.04 if is_connected else 0.08,
-                support_count=3 if is_connected else 2,
-                contradiction_count=0,
-                is_known=True,
-                raw_belief_value=is_connected,
+            loc_prop = str(ent_props.get("location", "")).strip()
+            if loc_prop and expected_object_name:
+                if loc_prop.lower() == expected_object_name.lower():
+                    if pos_count == 0:
+                        pos_count += 1
+                else:
+                    known_other_locations.append(loc_prop)
+
+            if pos_count == 0 and neg_count == 0 and known_other_locations:
+                neg_count = 1
+
+            return self._resolve_four_valued_verification(
+                subject=subject_name,
+                predicate=pred or "located_on",
+                obj=expected_object_name,
+                pos_count=pos_count,
+                neg_count=neg_count,
+                pos_confidence=0.96,
+                neg_confidence=0.92,
             )
 
         # Case 2: Conceptual verification
@@ -960,7 +1142,7 @@ class HCIRGateway:
 
         s_clean = singularize_noun(subj.lower().strip().replace(" ", "_"))
         raw_o_clean = obj.lower().strip().replace(" ", "_")
-        norm_pred = "has_property" if pred.startswith("property_") else pred
+        norm_pred = "has_property" if pred.startswith("property_") else pred.lower()
         o_clean = raw_o_clean if norm_pred == "has_property" else singularize_noun(raw_o_clean)
 
         p_ws = getattr(self._tiered_workspace, "persistent", None)
@@ -979,68 +1161,53 @@ class HCIRGateway:
             o_clean and self._ontology_store is not None and self._ontology_store.has_word(o_clean)
         )
 
-        # Unknown subject -> Abstain; unknown object when object required (except property modifiers) -> Abstain
+        # Unknown subject -> Abstain; unknown object when object required -> Abstain
         if not s_ids and not has_s_ont:
-            return CognitiveEpistemicState(
-                target_predicate=norm_pred,
-                target_subject=subj,
-                target_object=obj,
-                is_known=False,
-                confidence=0.05,
-                uncertainty=0.95,
-                support_count=0,
+            return self._resolve_four_valued_verification(
+                subject=subj, predicate=norm_pred, obj=obj, pos_count=0, neg_count=0
             )
         if o_clean and norm_pred in ("is_a", "type_of", "causes", "enables", "requires"):
             if not o_ids and not has_o_ont:
-                return CognitiveEpistemicState(
-                    target_predicate=norm_pred,
-                    target_subject=subj,
-                    target_object=obj,
-                    is_known=False,
-                    confidence=0.05,
-                    uncertainty=0.95,
-                    support_count=0,
+                return self._resolve_four_valued_verification(
+                    subject=subj, predicate=norm_pred, obj=obj, pos_count=0, neg_count=0
                 )
 
-        # Check for explicit contradictions in graphs
-        contradiction_found = False
+        # Collect predicate-scoped negative / contradicting evidence counts
+        neg_count = 0
+        neg_rel_names = {
+            f"not_{norm_pred}",
+            f"not_{pred.lower()}",
+            "not_a" if norm_pred in ("is_a", "type_of") else "",
+            "not_type_of" if norm_pred in ("is_a", "type_of") else "",
+            "not_is_a" if norm_pred == "type_of" else "",
+        } - {""}
         for g in graphs:
             for sid in s_ids:
                 for edge in g.edges_from(sid):
                     etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
                     rel = str(edge.properties.get("relation", "")).lower()
-                    is_contra = etype == "contradicts" or rel in (
-                        f"not_{norm_pred}",
-                        f"not_{pred}",
-                        "not_is_a",
-                        "not_causes",
-                        "not_requires",
-                        "not_enables",
-                        "not_type_of",
-                        "not_a",
-                        "not_has_property",
+                    target_ok = not o_clean or any(
+                        self._target_matches_token(g, t, o_ids, o_clean) for t in edge.targets
                     )
-                    if is_contra and (not o_clean or any(t in o_ids for t in edge.targets)):
-                        contradiction_found = True
-                        break
-                if contradiction_found:
-                    break
-            if contradiction_found:
-                break
+                    if not target_ok:
+                        continue
+                    is_scoped_contra = (
+                        (
+                            etype == "contradicts"
+                            and (
+                                not rel or rel in (norm_pred, pred.lower()) or rel in neg_rel_names
+                            )
+                        )
+                        or rel in neg_rel_names
+                        or (
+                            edge.properties.get("polarity") is False
+                            and (not rel or rel in (norm_pred, pred.lower()))
+                        )
+                    )
+                    if is_scoped_contra:
+                        neg_count += 1
 
-        if contradiction_found:
-            return CognitiveEpistemicState(
-                target_predicate=norm_pred,
-                target_subject=subj,
-                target_object=obj,
-                is_known=True,
-                raw_belief_value=False,
-                confidence=0.98,
-                uncertainty=0.02,
-                support_count=3,
-                contradiction_count=0,
-            )
-
+        pos_count = 0
         if norm_pred in ("is_a", "type_of"):
             found = False
             visited = set(s_ids)
@@ -1053,6 +1220,8 @@ class HCIRGateway:
                 for g in graphs:
                     for edge in g.edges_from(curr):
                         if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
+                            continue
+                        if edge.properties.get("polarity") is False:
                             continue
                         rel = str(edge.properties.get("relation", "")).lower()
                         etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
@@ -1073,23 +1242,57 @@ class HCIRGateway:
                 except Exception as exc:
                     logger.debug("HCIRGateway: ontology hypernym verification error: %s", exc)
 
-            return CognitiveEpistemicState(
-                target_predicate="is_a",
-                target_subject=subj,
-                target_object=obj,
-                is_known=True,
-                raw_belief_value=found,
-                confidence=0.98 if found else 0.95,
-                uncertainty=0.02 if found else 0.05,
-                support_count=3 if found else 0,
-                contradiction_count=0,
+            if found:
+                pos_count = 3
+            return self._resolve_four_valued_verification(
+                subject=subj,
+                predicate="is_a",
+                obj=obj,
+                pos_count=pos_count,
+                neg_count=neg_count,
+                pos_confidence=0.98,
+                neg_confidence=0.95,
             )
 
         if norm_pred == "has_property":
             all_ids = self._collect_is_a_ancestors(s_ids, graphs)
-            prop_found = False
             for g in graphs:
                 for sid in all_ids:
+                    for edge in g.edges_from(sid):
+                        rel = str(edge.properties.get("relation", "")).lower()
+                        etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
+                        mods = edge.properties.get("modifiers") or {}
+                        adj_mods = mods.get("adj") if isinstance(mods, dict) else []
+                        exact_prop_match = (
+                            rel == "has_property" or etype == "has_property"
+                        ) and any(
+                            self._target_matches_token(g, t, o_ids, o_clean) for t in edge.targets
+                        )
+                        exact_adj_match = bool(
+                            adj_mods and o_clean in [str(a).lower() for a in adj_mods]
+                        )
+                        if (
+                            getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS
+                            or edge.properties.get("polarity") is False
+                        ):
+                            if sid not in s_ids and (exact_prop_match or exact_adj_match):
+                                neg_count += 1
+                            continue
+                        if exact_prop_match or exact_adj_match:
+                            pos_count += 1
+            return self._resolve_four_valued_verification(
+                subject=subj,
+                predicate="has_property",
+                obj=obj,
+                pos_count=pos_count,
+                neg_count=neg_count,
+                pos_confidence=0.98,
+                neg_confidence=0.94,
+            )
+
+        if norm_pred in ("causes", "enables"):
+            for g in graphs:
+                for sid in s_ids:
                     for edge in g.edges_from(sid):
                         if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
                             continue
@@ -1097,194 +1300,98 @@ class HCIRGateway:
                             continue
                         rel = str(edge.properties.get("relation", "")).lower()
                         etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
-                        if (rel == "has_property" or etype == "has_property") and (
-                            any(t in o_ids for t in edge.targets)
-                            or any(o_clean in t.lower() for t in edge.targets)
-                        ):
-                            prop_found = True
-                            break
-                        mods = edge.properties.get("modifiers") or {}
-                        adj_mods = mods.get("adj") if isinstance(mods, dict) else []
-                        if adj_mods and o_clean in [str(a).lower() for a in adj_mods]:
-                            prop_found = True
-                            break
-                    if prop_found:
-                        break
-                if prop_found:
-                    break
-
-            if prop_found:
-                return CognitiveEpistemicState(
-                    target_predicate="has_property",
-                    target_subject=subj,
-                    target_object=obj,
-                    is_known=True,
-                    raw_belief_value=True,
-                    confidence=0.98,
-                    uncertainty=0.02,
-                    support_count=3,
-                )
-            return CognitiveEpistemicState(
-                target_predicate="has_property",
-                target_subject=subj,
-                target_object=obj,
-                is_known=False,
-                confidence=0.05,
-                uncertainty=0.95,
-                support_count=0,
-            )
-
-        elif pred in ("causes", "enables"):
-            direct_found = False
-            for g in graphs:
-                for sid in s_ids:
-                    for edge in g.edges_from(sid):
-                        rel = str(edge.properties.get("relation", "")).lower()
-                        etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
                         if etype in ("causes", "enables") or rel in ("causes", "enables"):
-                            if any(t in o_ids for t in edge.targets):
-                                direct_found = True
-                                break
-                    if direct_found:
-                        break
-                if direct_found:
-                    break
+                            if any(
+                                self._target_matches_token(g, t, o_ids, o_clean)
+                                for t in edge.targets
+                            ):
+                                pos_count += 1
 
-            if direct_found:
-                return CognitiveEpistemicState(
-                    target_predicate=pred,
-                    target_subject=subj,
-                    target_object=obj,
-                    is_known=True,
-                    raw_belief_value=True,
-                    confidence=0.98,
-                    uncertainty=0.02,
-                    support_count=3,
-                    contradiction_count=0,
-                )
-
-            # Check for reverse causal edge (obj causes subj)
-            reverse_found = False
+            # Check for reverse causal edge (obj causes subj) as asymmetric falsification
             for g in graphs:
                 for oid in o_ids:
                     for edge in g.edges_from(oid):
+                        if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
+                            continue
+                        if edge.properties.get("polarity") is False:
+                            continue
                         rel = str(edge.properties.get("relation", "")).lower()
                         etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
                         if etype in ("causes", "enables") or rel in ("causes", "enables"):
-                            if any(t in s_ids for t in edge.targets):
-                                reverse_found = True
-                                break
-                    if reverse_found:
-                        break
-                if reverse_found:
-                    break
+                            if any(
+                                self._target_matches_token(g, t, s_ids, s_clean)
+                                for t in edge.targets
+                            ):
+                                neg_count += 1
 
-            if reverse_found:
-                return CognitiveEpistemicState(
-                    target_predicate=pred,
-                    target_subject=subj,
-                    target_object=obj,
-                    is_known=True,
-                    raw_belief_value=False,
-                    confidence=0.98,
-                    uncertainty=0.02,
-                    support_count=3,
-                    contradiction_count=0,
-                )
-
-            # Neither direct nor reverse causal relationship recorded -> open-world epistemic abstention
-            return CognitiveEpistemicState(
-                target_predicate=pred,
-                target_subject=subj,
-                target_object=obj,
-                is_known=False,
-                confidence=0.08,
-                uncertainty=0.92,
-                support_count=0,
-                contradiction_count=0,
+            return self._resolve_four_valued_verification(
+                subject=subj,
+                predicate=norm_pred,
+                obj=obj,
+                pos_count=pos_count,
+                neg_count=neg_count,
+                pos_confidence=0.98,
+                neg_confidence=0.98,
             )
 
-        elif pred == "requires":
-            direct_found = False
+        if norm_pred == "requires":
             for g in graphs:
                 for sid in s_ids:
                     for edge in g.edges_from(sid):
+                        if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
+                            continue
+                        if edge.properties.get("polarity") is False:
+                            continue
                         rel = str(edge.properties.get("relation", "")).lower()
                         etype = getattr(edge.edge_type, "value", str(edge.edge_type)).lower()
                         if etype == "requires" or rel == "requires":
-                            if any(t in o_ids for t in edge.targets):
-                                direct_found = True
-                                break
-                    if direct_found:
-                        break
-                if direct_found:
-                    break
+                            if any(
+                                self._target_matches_token(g, t, o_ids, o_clean)
+                                for t in edge.targets
+                            ):
+                                pos_count += 1
 
-            if direct_found:
-                return CognitiveEpistemicState(
-                    target_predicate="requires",
-                    target_subject=subj,
-                    target_object=obj,
-                    is_known=True,
-                    raw_belief_value=True,
-                    confidence=0.98,
-                    uncertainty=0.02,
-                    support_count=3,
-                    contradiction_count=0,
-                )
-
-            # No requirement recorded -> open-world epistemic abstention
-            return CognitiveEpistemicState(
-                target_predicate="requires",
-                target_subject=subj,
-                target_object=obj,
-                is_known=False,
-                confidence=0.08,
-                uncertainty=0.92,
-                support_count=0,
-                contradiction_count=0,
+            return self._resolve_four_valued_verification(
+                subject=subj,
+                predicate="requires",
+                obj=obj,
+                pos_count=pos_count,
+                neg_count=neg_count,
+                pos_confidence=0.98,
+                neg_confidence=0.95,
             )
 
         # General SVO verb verification (e.g., eat, live, fly, walk, absorb, release)
         all_ids = self._collect_is_a_ancestors(s_ids, graphs)
-        verb_found = False
         for g in graphs:
             for sid in all_ids:
                 for edge in g.edges_from(sid):
-                    if getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS:
-                        continue
-                    if edge.properties.get("polarity") is False:
-                        continue
                     rel = str(edge.properties.get("relation", "")).lower()
-                    if rel == norm_pred or rel.rstrip("s") == norm_pred.rstrip("s"):
-                        if not o_clean or any(t in o_ids for t in edge.targets):
-                            verb_found = True
-                            break
-                if verb_found:
-                    break
-            if verb_found:
-                break
+                    matches_verb = rel == norm_pred or rel.rstrip("s") == norm_pred.rstrip("s")
+                    if not matches_verb:
+                        continue
+                    matches_obj = not o_clean or any(
+                        self._target_matches_token(g, t, o_ids, o_clean) for t in edge.targets
+                    )
+                    if not matches_obj:
+                        continue
+                    if (
+                        getattr(edge, "edge_type", None) == HCIREdgeType.CONTRADICTS
+                        or edge.properties.get("polarity") is False
+                    ):
+                        if sid not in s_ids:
+                            neg_count += 1
+                        continue
+                    pos_count += 1
 
-        if verb_found:
-            return CognitiveEpistemicState(
-                target_predicate=norm_pred,
-                target_subject=subj,
-                target_object=obj,
-                is_known=True,
-                raw_belief_value=True,
-                confidence=0.96,
-                uncertainty=0.04,
-                support_count=3,
-            )
-
-        return CognitiveEpistemicState(
-            target_predicate=norm_pred,
-            target_subject=subj,
-            target_object=obj,
-            is_known=False,
-            confidence=0.08,
-            uncertainty=0.92,
-            support_count=0,
+        return self._resolve_four_valued_verification(
+            subject=subj,
+            predicate=norm_pred,
+            obj=obj,
+            pos_count=pos_count,
+            neg_count=neg_count,
+            pos_confidence=0.96,
+            neg_confidence=0.94,
         )
 
     @staticmethod
@@ -1771,7 +1878,7 @@ class HCIRGateway:
                     getattr(node, "label", "") or getattr(node, "concept_name", "") or ""
                 ).lower()
                 nid = node.id.lower()
-                if (
+                if lbl and (
                     clean_space in lbl
                     or lbl in clean_space
                     or id_clean in lbl

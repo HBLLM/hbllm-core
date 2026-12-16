@@ -758,50 +758,71 @@ class UniversalLanguageRealizer:
         original_frame: SemanticFrame | None = None,
     ) -> str:
         """Verbalize CognitiveEpistemicState into natural language text."""
-        from hbllm.hcir.language.core.epistemic_policy import EpistemicVerbalizationLevel
+        from hbllm.hcir.language.core.epistemic_policy import (
+            EpistemicVerbalizationLevel,
+            TruthState,
+        )
 
-        level, deg_hedge = self.policy.evaluate_two_dimensional(epistemic_state)
-        subj = epistemic_state.target_subject
-        obj = epistemic_state.target_object or ""
-        pred = epistemic_state.target_predicate
         target = (
             original_frame.query_target
             if original_frame and original_frame.query_target
-            else ("location" if obj else "definition")
+            else ("location" if epistemic_state.target_object else "definition")
         )
+        is_verification = target == "verification"
+        decision = self.policy.decide(epistemic_state, is_verification=is_verification)
+        level = decision.level
+        deg_hedge = decision.degree_hedge
+
+        subj = epistemic_state.target_subject
+        obj = epistemic_state.target_object or ""
+        pred = epistemic_state.target_predicate
 
         subj_str = self.profile.closed_class.concept_map.get(subj, subj)
         obj_str = self.profile.closed_class.concept_map.get(obj, obj)
         adp_word = self._get_adposition_for_predicate(pred, location=obj_str or obj)
-        if deg_hedge is not None:
+        if deg_hedge is not None and adp_word:
             from hbllm.hcir.seed.loader import load_constructions_spec
 
             lang_rules = load_constructions_spec(self.profile.iso_code).get("lexical_rules", {})
             loc_hedge = str((lang_rules.get("degree_realization") or {}).get(deg_hedge, deg_hedge))
             adp_word = f"{loc_hedge} {adp_word}".strip()
 
-        # 0. Discourse explanation / long answers (definition, causes, requires)
-        if pred in ("definition", "causes", "requires") and obj:
-            if ("." in obj or "\n" in obj) and len(obj) > 30:
-                return obj
-            if target == "cause":
-                tmpl = self.profile.templates.cause_template
-                return tmpl.format(effect=subj_str, cause=obj_str)
-            elif target == "procedure":
-                tmpl = self.profile.templates.procedure_template
-                return tmpl.format(target=subj_str, step=obj_str)
-            else:
-                tmpl = self.profile.templates.definition_template
-                return tmpl.format(subject=subj_str, definition=obj_str)
-
-        # 1. Contradiction / Insufficient Evidence
-        if level == EpistemicVerbalizationLevel.CONTRADICTED:
+        # 0. Epistemic Gating FIRST: Contradiction / Insufficient Evidence / Uncertainty
+        if level == EpistemicVerbalizationLevel.CONTRADICTED or decision.is_contradicted:
+            if is_verification and obj_str:
+                tmpl = (
+                    self.profile.templates.verification_contradicted
+                    or self.profile.templates.contradicted_evidence
+                )
+                return " ".join(
+                    tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+                )
             return self.profile.templates.contradicted_evidence.format(theme=subj_str)
 
         if (
             level == EpistemicVerbalizationLevel.INSUFFICIENT_EVIDENCE
+            or decision.truth_state == TruthState.UNKNOWN
             or not epistemic_state.is_known
         ):
+            if is_verification:
+                tmpl = (
+                    self.profile.templates.verification_unknown
+                    or self.profile.templates.insufficient_evidence_general
+                    or self.profile.templates.insufficient_evidence
+                    or self.profile.templates.location_unknown
+                )
+                return " ".join(
+                    tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+                )
+            if pred in ("definition", "causes", "enables", "requires", "is_a", "identity") or (
+                target in ("definition", "identity", "cause", "procedure", "property")
+            ):
+                tmpl = (
+                    self.profile.templates.insufficient_evidence_general
+                    or self.profile.templates.insufficient_evidence
+                    or self.profile.templates.location_unknown
+                )
+                return tmpl.format(theme=subj_str)
             tmpl = (
                 self.profile.templates.insufficient_evidence
                 if self.profile.templates.insufficient_evidence
@@ -809,27 +830,72 @@ class UniversalLanguageRealizer:
             )
             return tmpl.format(theme=subj_str)
 
-        # 2. Verification queries (Yes / No)
-        if target == "verification":
-            if epistemic_state.raw_belief_value is True or epistemic_state.is_known:
+        if level == EpistemicVerbalizationLevel.UNCERTAIN:
+            if is_verification:
+                tmpl = (
+                    self.profile.templates.verification_uncertain
+                    or self.profile.templates.verification_unknown
+                    or self.profile.templates.insufficient_evidence_general
+                )
+                return " ".join(
+                    tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+                )
+            tmpl = (
+                self.profile.templates.location_uncertain or self.profile.templates.location_unknown
+            )
+            return tmpl.format(theme=subj_str)
+
+        # 1. Verification queries (Yes / No) strictly gated by TruthState
+        if is_verification:
+            if decision.truth_state == TruthState.FALSE:
+                if level == EpistemicVerbalizationLevel.PROBABLE:
+                    tmpl = (
+                        self.profile.templates.verification_false_probable
+                        or self.profile.templates.verification_false
+                    )
+                elif level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                    tmpl = (
+                        self.profile.templates.verification_false_plausible
+                        or self.profile.templates.verification_false
+                    )
+                else:
+                    tmpl = self.profile.templates.verification_false
+            else:
                 if level == EpistemicVerbalizationLevel.PROBABLE:
                     tmpl = self.profile.templates.verification_true_probable
                 elif level == EpistemicVerbalizationLevel.PLAUSIBLE:
                     tmpl = self.profile.templates.verification_true_plausible
                 else:
                     tmpl = self.profile.templates.verification_true
-            else:
-                tmpl = self.profile.templates.verification_false
-            return tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str)
+            return " ".join(
+                tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+            )
 
-        # 3. Location queries
+        # 2. Discourse explanation / long answers (only when truth is known and verified)
+        if pred in ("definition", "causes", "requires") and obj:
+            if ("." in obj or "\n" in obj) and len(obj) > 30:
+                return obj
+            if target == "cause":
+                tmpl = self.profile.templates.cause_template
+                return tmpl.format(cause=subj_str, effect=obj_str)
+            elif target == "procedure":
+                tmpl = self.profile.templates.procedure_template
+                return tmpl.format(target=subj_str, step=obj_str)
+            else:
+                tmpl = self.profile.templates.definition_template
+                return tmpl.format(subject=subj_str, definition=obj_str)
+
+        # 3. Location / general state queries
+        if not obj_str:
+            tmpl = self.profile.templates.location_unknown
+            return tmpl.format(theme=subj_str)
         if level == EpistemicVerbalizationLevel.PROBABLE:
             tmpl = self.profile.templates.location_probable
         elif level == EpistemicVerbalizationLevel.PLAUSIBLE:
             tmpl = self.profile.templates.location_plausible
         else:
             tmpl = self.profile.templates.location_known
-        return tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str)
+        return " ".join(tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split())
 
     def realize_frame(self, frame: SemanticFrame) -> str:
         """Verbalize a SemanticFrame directly (e.g. for interlingual translation)."""
@@ -923,7 +989,30 @@ class UniversalLanguageRealizer:
         for adp, pred in self.profile.closed_class.adpositions.items():
             if pred == predicate:
                 return adp
-        # Fallback to first available adposition or predicate
-        if self.profile.closed_class.adpositions:
-            return next(iter(self.profile.closed_class.adpositions.keys()))
-        return effective_pred
+        # Only fall back to spatial adpositions for spatial predicates
+        spatial_preds = frozenset(
+            {
+                "located_on",
+                "located_in",
+                "located_at",
+                "located_under",
+                "located_beneath",
+                "located_above",
+                "located_near",
+                "located_beside",
+                "on",
+                "in",
+                "at",
+                "under",
+                "below",
+                "beneath",
+                "above",
+                "near",
+                "beside",
+            }
+        )
+        if predicate in spatial_preds or effective_pred in spatial_preds:
+            if self.profile.closed_class.adpositions:
+                return next(iter(self.profile.closed_class.adpositions.keys()))
+            return effective_pred
+        return ""

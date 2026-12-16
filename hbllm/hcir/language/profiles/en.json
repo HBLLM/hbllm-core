@@ -151,17 +151,25 @@
     "location_known": "The {theme} is {adposition} the {location}.",
     "location_probable": "The {theme} is probably {adposition} the {location}.",
     "location_plausible": "I think the {theme} may be {adposition} the {location}.",
+    "location_uncertain": "I am not certain where the {theme} is.",
     "location_unknown": "I do not know where the {theme} is.",
     "insufficient_evidence": "I do not have enough evidence to determine where the {theme} is.",
-    "contradicted_evidence": "There is contradictory evidence regarding the {theme}.",
+    "insufficient_evidence_general": "I do not have enough evidence to determine {theme}.",
+    "contradicted_evidence": "There is contradictory evidence regarding {theme}.",
     "verification_true": "Yes, the {theme} is {adposition} the {location}.",
     "verification_true_probable": "Yes, the {theme} is probably {adposition} the {location}.",
     "verification_true_plausible": "I think the {theme} may be {adposition} the {location}.",
     "verification_false": "No, the {theme} is not {adposition} the {location}.",
+    "verification_false_probable": "No, the {theme} is probably not {adposition} the {location}.",
+    "verification_false_plausible": "I do not think the {theme} is {adposition} the {location}.",
+    "verification_uncertain": "I am not certain whether the {theme} is {adposition} the {location}.",
+    "verification_unknown": "I do not know whether the {theme} is {adposition} the {location}.",
+    "verification_contradicted": "There is contradictory evidence regarding whether the {theme} is {adposition} the {location}.",
     "definition_template": "{subject} is {definition}.",
     "cause_template": "{effect} occurs because {cause} occurs.",
     "procedure_template": "{target} requires {step}.",
     "command_receipt": "Understood. Goal accepted.",
-    "understood_assertion": "Understood."
+    "understood_assertion": "Understood.",
+    "assertion_acknowledged": "Understood."
   }
 }

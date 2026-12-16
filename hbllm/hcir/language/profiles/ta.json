@@ -144,17 +144,25 @@
     "location_known": "{theme} {location} {adposition} இருக்கிறது.",
     "location_probable": "{theme} அநேகமாக {location} {adposition} இருக்கலாம்.",
     "location_plausible": "நான் நினைக்கிறேன் {theme} {location} {adposition} இருக்கலாம்.",
+    "location_uncertain": "{theme} எங்கே இருக்கிறது என்று எனக்கு உறுதியாகத் தெரியவில்லை.",
     "location_unknown": "{theme} எங்கே என்று எனக்குத் தெரியாது.",
     "insufficient_evidence": "{theme} எங்கே உள்ளது என்பதை தீர்மானிக்க போதுமான ஆதாரம் இல்லை.",
+    "insufficient_evidence_general": "{theme} குறித்து தீர்மானிக்க போதுமான ஆதாரம் இல்லை.",
     "contradicted_evidence": "{theme} குறித்து முரண்பட்ட சான்றுகள் உள்ளன.",
     "verification_true": "ஆம், {theme} {location} {adposition} இருக்கிறது.",
     "verification_true_probable": "ஆம், {theme} அநேகமாக {location} {adposition} இருக்கலாம்.",
     "verification_true_plausible": "நான் நினைக்கிறேன் {theme} {location} {adposition} இருக்கலாம்.",
     "verification_false": "இல்லை, {theme} {location} {adposition} இல்லை.",
+    "verification_false_probable": "இல்லை, {theme} அநேகமாக {location} {adposition} இல்லாமல் இருக்கலாம்.",
+    "verification_false_plausible": "{theme} {location} {adposition} இருப்பதாக நான் நினைக்கவில்லை.",
+    "verification_uncertain": "{theme} {location} {adposition} உள்ளதா என்பது எனக்கு உறுதியாகத் தெரியவில்லை.",
+    "verification_unknown": "{theme} {location} {adposition} உள்ளதா என்பது எனக்குத் தெரியாது.",
+    "verification_contradicted": "{theme} {location} {adposition} உள்ளதா என்பது குறித்து முரண்பட்ட சான்றுகள் உள்ளன.",
     "definition_template": "{subject} என்பது {definition}.",
     "cause_template": "{cause} என்பதால் {effect} ஏற்படுகிறது.",
     "procedure_template": "{target} செய்ய {step} தேவைப்படுகிறது.",
     "command_receipt": "புரிந்து கொள்ளப்பட்டது. இலக்கு ஏற்கப்பட்டது.",
-    "understood_assertion": "புரிந்து கொள்ளப்பட்டது."
+    "understood_assertion": "புரிந்து கொள்ளப்பட்டது.",
+    "assertion_acknowledged": "புரிந்து கொள்ளப்பட்டது."
   }
 }

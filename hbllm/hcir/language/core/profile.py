@@ -79,18 +79,28 @@ class RealizationTemplates(BaseModel):
     location_known: str = "{theme} is {adposition} {location}."
     location_probable: str = "{theme} is probably {adposition} {location}."
     location_plausible: str = "I think {theme} may be {adposition} {location}."
+    location_uncertain: str = "I am not certain where {theme} is."
     location_unknown: str = "I do not know where {theme} is."
     insufficient_evidence: str = "There is not enough evidence to determine where {theme} is."
+    insufficient_evidence_general: str = "I do not have enough evidence to determine {theme}."
     contradicted_evidence: str = "There is contradictory evidence regarding {theme}."
     verification_true: str = "Yes, {theme} is {adposition} {location}."
     verification_true_probable: str = "Yes, {theme} is probably {adposition} {location}."
     verification_true_plausible: str = "I think {theme} may be {adposition} {location}."
     verification_false: str = "No, {theme} is not {adposition} {location}."
+    verification_false_probable: str = "No, {theme} is probably not {adposition} {location}."
+    verification_false_plausible: str = "I do not think {theme} is {adposition} {location}."
+    verification_uncertain: str = "I am not certain whether {theme} is {adposition} {location}."
+    verification_unknown: str = "I do not know whether {theme} is {adposition} {location}."
+    verification_contradicted: str = (
+        "There is contradictory evidence regarding whether {theme} is {adposition} {location}."
+    )
     definition_template: str = "{subject} is {definition}."
     cause_template: str = "{effect} occurs because {cause} occurs."
     procedure_template: str = "{target} requires {step}."
     command_receipt: str = "Goal accepted."
     understood_assertion: str = "Understood."
+    assertion_acknowledged: str = "Understood."
 
 
 class LanguageProfile(BaseModel):

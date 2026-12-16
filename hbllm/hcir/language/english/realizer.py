@@ -13,6 +13,7 @@ from hbllm.hcir.language.core.epistemic_policy import (
     CognitiveEpistemicState,
     EpistemicRealizationPolicy,
     EpistemicVerbalizationLevel,
+    TruthState,
 )
 from hbllm.hcir.language.core.semantic_frame import (
     FrameType,
@@ -134,11 +135,15 @@ class EnglishRealizer:
         original_frame: SemanticFrame | None = None,
     ) -> str:
         """Verbalize a CognitiveEpistemicState into an epistemically calibrated English answer."""
-        level, deg_hedge = self._policy.evaluate_two_dimensional(epistemic_state)
         subj = epistemic_state.target_subject
         obj = epistemic_state.target_object or ""
         pred = epistemic_state.target_predicate
         q_target = original_frame.query_target if original_frame else None
+        is_verification = bool(original_frame and q_target == "verification")
+
+        decision = self._policy.decide(epistemic_state, is_verification=is_verification)
+        level = decision.level
+        deg_hedge = decision.degree_hedge
 
         # Prep preposition phrasing
         prep = "on"
@@ -153,30 +158,17 @@ class EnglishRealizer:
         if deg_hedge is not None:
             prep = f"{deg_hedge} {prep}"
 
-        # 0. Specialized identity, causal, and requirement answers
-        if pred == "identity" and obj:
-            return f"{obj}." if not obj.endswith(".") else obj
+        # 0. Epistemic Gating FIRST: Unknown / Insufficient Evidence / Contradiction / Uncertainty
+        if level == EpistemicVerbalizationLevel.CONTRADICTED or decision.is_contradicted:
+            if is_verification and obj:
+                return f"There is conflicting evidence regarding whether {subj} is {prep} {obj}."
+            return f"There is conflicting evidence regarding the {subj}."
 
-        is_verification = bool(original_frame and q_target == "verification")
-
-        if pred in ("causes", "enables") and obj and not is_verification:
-            if q_target in ("enables", "enable"):
-                return f"{subj.capitalize()} enables {obj}."
-            if q_target == "cause":
-                return f"{subj.capitalize()} causes {obj}."
-            if ("." in obj or "\n" in obj) and len(obj) > 30:
-                return obj
-            if pred == "enables":
-                return f"{subj.capitalize()} enables {obj}."
-
-        if pred == "requires" and obj and not is_verification:
-            if q_target in ("procedure", "requirement"):
-                if ("." in obj or "\n" in obj) and len(obj) > 30:
-                    return obj
-                return f"To operate or function, {subj} fundamentally requires {obj}."
-
-        # 1. Unknown / Insufficient Evidence
-        if level == EpistemicVerbalizationLevel.INSUFFICIENT_EVIDENCE:
+        if (
+            level == EpistemicVerbalizationLevel.INSUFFICIENT_EVIDENCE
+            or decision.truth_state == TruthState.UNKNOWN
+            or not epistemic_state.is_known
+        ):
             if q_target == "location":
                 return f"I do not have enough evidence to determine where the {subj} is."
             elif q_target == "svo_object":
@@ -228,23 +220,85 @@ class EnglishRealizer:
                 return f"I do not have enough evidence to determine whether the {subj} is {prep} the {obj}."
             return f"I do not have enough evidence to determine the state of the {subj}."
 
-        # 2. Contradiction
-        if level == EpistemicVerbalizationLevel.CONTRADICTED:
-            return f"There is conflicting evidence regarding the {subj}."
+        if level == EpistemicVerbalizationLevel.UNCERTAIN:
+            if is_verification:
+                if pred in ("is_a", "type_of"):
+                    return f"I am not certain whether {self._format_noun(subj, title=False)} is {self._format_noun(obj, title=False)}."
+                if pred == "has_property" or pred.startswith("property_"):
+                    return f"I am not certain whether {subj} is {obj}."
+                if pred == "causes":
+                    return f"I am not certain whether {subj} causes {obj}."
+                if pred == "enables":
+                    return f"I am not certain whether {subj} enables {obj}."
+                if pred == "requires":
+                    return f"I am not certain whether {subj} requires {obj}."
+                if pred not in (
+                    "located_on",
+                    "located_in",
+                    "located_at",
+                    "below",
+                    "above",
+                    "near",
+                    "located_under",
+                    "located_beneath",
+                    "located_above",
+                    "located_near",
+                    "located_beside",
+                ):
+                    tail = f" {obj}" if obj else ""
+                    return f"I am not certain whether {subj} {self._inflect_3s_simple(pred)}{tail}."
+                return f"I am not certain whether the {subj} is {prep} the {obj}."
+            if pred in ("definition", "is_a") and obj:
+                subj_title = self._format_noun(subj, title=True)
+                obj_fmt = self._format_noun(obj, title=False)
+                return f"From what I know, {subj_title.lower()} may be described as {obj_fmt}."
+            if not obj:
+                return f"I am not certain where the {subj} is."
+            return f"I am not certain, but the {subj} might be {prep} the {obj}."
+
+        # 1. Specialized identity, causal, and requirement answers (verified & non-uncertain)
+        if pred == "identity" and obj and decision.should_assert_affirmative:
+            return f"{obj}." if not obj.endswith(".") else obj
+
+        if (
+            pred in ("causes", "enables")
+            and obj
+            and not is_verification
+            and decision.should_assert_affirmative
+        ):
+            if q_target in ("enables", "enable"):
+                return f"{subj.capitalize()} enables {obj}."
+            if q_target == "cause":
+                return f"{subj.capitalize()} causes {obj}."
+            if ("." in obj or "\n" in obj) and len(obj) > 30:
+                return obj
+            if pred == "enables":
+                return f"{subj.capitalize()} enables {obj}."
+
+        if (
+            pred == "requires"
+            and obj
+            and not is_verification
+            and decision.should_assert_affirmative
+        ):
+            if q_target in ("procedure", "requirement"):
+                if ("." in obj or "\n" in obj) and len(obj) > 30:
+                    return obj
+                return f"To operate or function, {subj} fundamentally requires {obj}."
 
         # 2.5 SVO Q&A Answers ("What do florbs eat?", "Where do florbs live?", "Who was tired?")
-        if q_target == "svo_object" and obj:
+        if q_target == "svo_object" and obj and decision.should_assert_affirmative:
             subj_fmt = self._format_svo_subject(subj, original_frame)
             return f"{subj_fmt} {self._inflect_3s_simple(pred)} {obj}."
 
-        if q_target == "svo_location" and obj:
+        if q_target == "svo_location" and obj and decision.should_assert_affirmative:
             subj_fmt = self._format_svo_subject(subj, original_frame)
             svo_prep = "in"
             if epistemic_state.provenance.startswith("prep:"):
                 svo_prep = epistemic_state.provenance.split(":", 1)[1] or "in"
             return f"{subj_fmt} {self._inflect_3s_simple(pred)} {svo_prep} {obj}."
 
-        if q_target == "svo_subject" and subj:
+        if q_target == "svo_subject" and subj and decision.should_assert_affirmative:
             subj_fmt = subj.strip()
             if subj_fmt:
                 subj_fmt = subj_fmt[0].upper() + subj_fmt[1:]
@@ -270,15 +324,23 @@ class EnglishRealizer:
                 v_surf = self._inflect_3s_simple(pred)
             return f"{subj_fmt} {v_surf} {obj}." if obj else f"{subj_fmt} {v_surf}."
 
-        # 3. Verification (Yes/No answer)
-        if q_target == "verification":
-            if epistemic_state.raw_belief_value is True:
+        # 3. Verification (Yes/No answer) strictly driven by decision.truth_state
+        if is_verification:
+            if decision.truth_state == TruthState.TRUE:
                 if pred in ("is_a", "type_of"):
                     art_s = self._format_noun(subj, title=False)
                     art_o = self._format_noun(obj, title=False)
+                    if level == EpistemicVerbalizationLevel.PROBABLE:
+                        return f"Yes, {art_s} is probably {art_o}."
+                    if level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                        return f"I think {art_s} may be {art_o}."
                     return f"Yes, {art_s} is {art_o}."
                 elif pred == "has_property" or pred.startswith("property_"):
                     art_s = self._format_noun(subj, title=False)
+                    if level == EpistemicVerbalizationLevel.PROBABLE:
+                        return f"Yes, {art_s} is probably {obj}."
+                    if level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                        return f"I think {art_s} may be {obj}."
                     return f"Yes, {art_s} is {obj}."
                 elif pred == "causes":
                     return f"Yes, {subj} causes {obj}."
@@ -314,9 +376,17 @@ class EnglishRealizer:
                 if pred in ("is_a", "type_of"):
                     art_s = self._format_noun(subj, title=False)
                     art_o = self._format_noun(obj, title=False)
+                    if level == EpistemicVerbalizationLevel.PROBABLE:
+                        return f"No, {art_s} is probably not {art_o}."
+                    if level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                        return f"I do not think {art_s} is {art_o}."
                     return f"No, {art_s} is not {art_o}."
                 elif pred == "has_property" or pred.startswith("property_"):
                     art_s = self._format_noun(subj, title=False)
+                    if level == EpistemicVerbalizationLevel.PROBABLE:
+                        return f"No, {art_s} is probably not {obj}."
+                    if level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                        return f"I do not think {art_s} is {obj}."
                     return f"No, {art_s} is not {obj}."
                 elif pred == "causes":
                     return f"No, {subj} does not cause {obj}."
@@ -342,11 +412,14 @@ class EnglishRealizer:
                     tail = f" {obj}" if obj else ""
                     return f"No, {art_s} does not {pred}{tail}."
                 else:
+                    if level == EpistemicVerbalizationLevel.PROBABLE:
+                        return f"No, the {subj} is probably not {prep} the {obj}."
+                    if level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                        return f"I do not think the {subj} is {prep} the {obj}."
                     return f"No, the {subj} is not {prep} the {obj}."
 
         # 4. Definition and taxonomic discourse answers
         if pred in ("definition", "is_a") and obj:
-            # If obj is a multi-sentence explanation or paragraph, return it directly
             if ("." in obj or "\n" in obj) and len(obj) > 30:
                 return obj
             obj_clean = obj.strip()
@@ -365,8 +438,10 @@ class EnglishRealizer:
             else:
                 return f"From what I know, {subj_title.lower()} may be described as {obj_fmt}."
 
-        # 4. Property Query ("What color is the ball?")
-        if original_frame and original_frame.query_target == "property" or pred == "color":
+        # 4b. Property Query ("What color is the ball?")
+        if (original_frame and original_frame.query_target == "property") or pred == "color":
+            if not obj:
+                return f"I do not know the {pred} of the {subj}."
             if level == EpistemicVerbalizationLevel.CERTAIN:
                 return f"The {subj} is {obj}."
             elif level == EpistemicVerbalizationLevel.PROBABLE:
@@ -375,6 +450,8 @@ class EnglishRealizer:
                 return f"I think the {subj} may be {obj}."
 
         # 5. Spatial / Location Query ("Where is the ball?")
+        if not obj:
+            return f"I do not know where the {subj} is."
         if level == EpistemicVerbalizationLevel.CERTAIN:
             return f"The {subj} is {prep} the {obj}."
         elif level == EpistemicVerbalizationLevel.PROBABLE:
