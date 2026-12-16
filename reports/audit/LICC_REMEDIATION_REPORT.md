@@ -1,7 +1,7 @@
-# HBLLM Language Intelligence & Cognitive Communication (LICC) — Remediation Report (Packages A, B, C & D)
+# HBLLM Language Intelligence & Cognitive Communication (LICC) — Remediation Report (Packages A–E)
 
-- **Branch:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34` at `8942bd41`, Package A gate closure at `f8933a1d`/`1f859ae9`, Work Package B verified at `0a41afee`, Work Package C verified at `d4d0ac5a`, Work Package D verified at `032793f4`; **not merged into `master`**)
-- **Scope Completed:** Work Package A (`LICC-001`–`LICC-010`, `LICC-028`, `LICC-029`, `A-R01`–`A-R06`, `A-G01`–`A-G04`) + Work Package B (`ADR 0019`, `LICC-011`–`LICC-014` verified fixed; `LICC-015` & `LICC-017` English/schema/capability-matrix scope) + Work Package C (`ADR 0020`, `LICC-018`–`LICC-023`, `HB-073` preserved) + Work Package D (`ADR 0021`, `LICC-024`, `LICC-025`).
+- **Branch:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34` at `8942bd41`, Package A gate closure at `f8933a1d`/`1f859ae9`, Work Package B verified at `0a41afee`, Work Package C verified at `d4d0ac5a`, Work Package D verified at `032793f4`, Work Package E verified at `038936fb`; **not merged into `master`**)
+- **Scope Completed:** Work Package A (`LICC-001`–`LICC-010`, `LICC-028`, `LICC-029`, `A-R01`–`A-R06`, `A-G01`–`A-G04`) + Work Package B (`ADR 0019`, `LICC-011`–`LICC-014` verified fixed; English morphology/capability-matrix scope) + Work Package C (`ADR 0020`, `LICC-018`–`LICC-023`, `HB-073` preserved) + Work Package D (`ADR 0021`, `LICC-024`, `LICC-025`) + Work Package E (`ADR 0022`, `LICC-015`, `LICC-016`, `LICC-017`, `LICC-026`, `LICC-027`, `LICC-031`).
 - **Commit Sequence:**
   1. `c4dc49af`: Phase 0 baseline freeze, audit ledgers, and P0 reproductions ([LICC_BASELINE_REPORT.md](LICC_BASELINE_REPORT.md)).
   2. `1001782c`: Batch A1 (`LICC-001`, `LICC-002`, `LICC-005`) — four-valued `TruthState`, `EpistemicRealizationDecision`, pre-branch epistemic gating across `EnglishRealizer` & `UniversalLanguageRealizer`, complete 5-profile templates (`en`/`si`/`ta`/`de`/`fr`), and open-world Belnap verification in `HCIRGateway`.
@@ -29,35 +29,40 @@
   24. `fc4cacac`: Work Package D Commit D0 — Author [ADR 0021](../../docs/adr/0021-response-plan-generation-and-verified-retrieval.md).
   25. `0c6be2db`: Work Package D Commit D1 (`LICC-025`) — `VerifiedEvidenceRetriever`, Rust/Python `HybridSpanIndex` Unicode tokenization parity (`rust/semantic_search/src/hybrid_index.rs` + `hybrid_span_index.py`), ACL/tenant/freshness/superseded filtering, `CoverageReport` bounded coverage disclosure, duplicate collapse, distractor/conflict calibration in `DialogueService` & `DiscourseComposer`, and `tests/unit/language/test_verified_retrieval_d1.py`.
   26. `ffe93954`: Work Package D Commit D2 (`LICC-024`) — `ResponsePlan`, `ContentPlanner`, `SurfaceRealizer`, `ResponseVerifier`, 100/500/1,000-word coherent generation, referring-expression continuity, `bullets`/`table`/`json`/`code_explanation`/`instructions` formatters, faithful style rewrite, creative-vs-grounded separation, `TOOL_RECEIPT` honesty, and `tests/unit/language/test_response_planning_d2.py`.
-  27. `032793f4`: Work Package D Commit D3 — Exit Gate D (`hbllm/benchmarks/response_generation_eval.py`, `tests/unit/language/test_package_d_eval_d3.py`) + set-based non-local contradiction scanning & long-form analytical expansion.
+  27. `032793f4` + `52e44946`: Work Package D Commit D3–D4 — Exit Gate D (`hbllm/benchmarks/response_generation_eval.py`, `tests/unit/language/test_package_d_eval_d3.py`) + Package D ledger closure.
+  28. `3e2f5883`: Work Package E Commit E0 — Author [ADR 0022](../../docs/adr/0022-multilingual-translation-ontology-senses-and-reading-provenance.md).
+  29. `749e0a70`: Work Package E Commit E1 (`LICC-015` residual, `LICC-016`, `LICC-017`) — `MeaningTranslator` (`translation.py`), `detect_language_with_confidence` & `localized_messages` across `en`/`si`/`ta`/`de`/`fr`, uncoerced `UNKNOWN` POS & multi-sense lookup (`multilingual_lookup.py`), non-spatial `realize_frame` preservation, and `tests/unit/language/test_multilingual_translation_e1.py`.
+  30. `27aab14c`: Work Package E Commit E2 (`LICC-026`, `LICC-027`, `LICC-031`) — `lexical_senses` & `compute_ontology_sense_id` + bidirectional `revise_sense`/`revise_concept_alignment` + hypernym cycle guard (`ontology_store.py`), `ObservationProvenance` + Markdown table/quote/temporal/attribution extraction + procedure safety + `decode_errors` (`reading_curriculum.py`), `IngestSecurityPolicy` zip-slip/zip-bomb/XXE/depth bounds (`dictionary_ingestors.py`, `ontology_bootstrap.py`), and `tests/unit/language/test_reading_ontology_ingest_e2.py`.
+  31. `3a2cf2e1` + `038936fb`: Work Package E Commit E3 (`Exit Gate E`) — `hbllm/benchmarks/multilingual_reading_eval.py`, `tests/unit/language/test_package_e_eval_e3.py`, and nominal alignment preservation for `UNKNOWN`-POS aligned terms in `UniversalLanguageParser` (`universal_engine.py`).
 
 ---
 
-## 1. Release-Gate Verification Evidence (at `032793f4`)
+## 1. Release-Gate Verification Evidence (at `038936fb`)
 
-1. **5-Directory Unit Test Matrix (`HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/language/ tests/unit/hcir/ tests/unit/security/ tests/unit/architecture/ tests/unit/serving/ -q --tb=short -rs` at `032793f4`):**
-   - **`2,304 passed, 2 skipped, 1 failed`** (`883.30s` / `14m43s`), plus isolated re-verification of the single failure (`tests/unit/hcir/test_audit_hb059_hb083.py::test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence` — `1 passed in 7.99s` on isolated re-run).
+1. **5-Directory Unit Test Matrix (`HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/language/ tests/unit/hcir/ tests/unit/security/ tests/unit/architecture/ tests/unit/serving/ -q --tb=short -rs` at `038936fb`):**
+   - **`2,311 passed, 2 skipped, 1 failed`** (`928.72s` / `15m28s`), plus idle-CPU isolated re-verification of the single timing failure (`tests/unit/hcir/test_reading_comprehension_and_normalizer.py::test_symspell_normalizer_speed_and_precision_guards` — `1 passed in 9.75s` on isolated re-run).
    - Skips: `tests/unit/hcir/test_modular_mimo_solver.py` and `tests/unit/hcir/test_skill_acquisition.py` (purged legacy solvers).
-   - Includes `test_verified_retrieval_d1.py`, `test_response_planning_d2.py`, `test_package_d_eval_d3.py`, and all Package A–C suites.
-2. **Held-Out, Compositional, Longitudinal & Generation Benchmarks (`enable_brain_llm=False`, verified at `032793f4`, saved in [LICC_BENCHMARK_RESULTS.json](LICC_BENCHMARK_RESULTS.json)):**
+   - Includes `test_multilingual_translation_e1.py`, `test_reading_ontology_ingest_e2.py`, `test_package_e_eval_e3.py`, `test_book_and_chat_learning_upgrades.py` (`8/8` passing), and all Package A–D suites.
+2. **Held-Out, Compositional, Longitudinal, Generation & Package E Benchmarks (`enable_brain_llm=False`, verified at `038936fb`, saved in [LICC_BENCHMARK_RESULTS.json](LICC_BENCHMARK_RESULTS.json)):**
    - **English (`benchmarks/suites/language_heldout.yaml`, `isolated=True`):** **`24 / 24` (`1.0`)** (`state_integrity=1.0`, `abstention=1.0`).
    - **Multilingual (`benchmarks/suites/language_multilingual_heldout.yaml`, `isolated=True`):** **`8 / 8` (`1.0`)** (`abstention=1.0`).
    - **Disjoint Package A Dev Suite (`benchmarks/suites/language_licc_dev_v1.yaml`, `isolated=True`):** **`15 / 15` (`1.0`)** (`state_integrity=1.0`, `abstention=1.0`).
-   - **Work Package B 560-Case Compositional Dev Suite (`benchmarks/suites/language_licc_b_dev_v1.jsonl`, `2.2667 ms/case`):** **`560 / 560` (`1.0`)** vs legacy baseline **`180 / 560` (`0.3214`)**.
-   - **Work Package C Longitudinal & Multi-Turn Suite (`run_dialogue_learning_eval`, `1,585.16 ms`):** **`14 / 14` (`1.0`)**.
-   - **Work Package D Retrieval & Generation Exit Gate (`run_response_generation_eval`, `153.63 ms`):** **`15 / 15` (`1.0`)** (`supported_recall@5=1.0`, `supported_mrr=1.0`, `distractor_abstention=1.0`, 100/500/1,000-word `claim_precision=1.0`, JSON/table/bullets/code/instructions/creative/verifier/tool-receipt all passed).
-3. **Rust, Diagnostics, Kernel, Profile & Governance Gates (`032793f4`):**
-   - `cargo test --manifest-path rust/semantic_search/Cargo.toml --no-default-features --quiet`: **`15 passed, 0 failed`** (`0.35s`).
-   - `cargo test --manifest-path rust/concept_extract/Cargo.toml --quiet`: **`15 passed, 0 failed`** (`0.24s`).
+   - **Work Package B 560-Case Compositional Dev Suite (`benchmarks/suites/language_licc_b_dev_v1.jsonl`, `1.6077 ms/case`):** **`560 / 560` (`1.0`)** vs legacy baseline **`180 / 560` (`0.3214`)**.
+   - **Work Package C Longitudinal & Multi-Turn Suite (`run_dialogue_learning_eval`, `2,050.16 ms`):** **`14 / 14` (`1.0`)**.
+   - **Work Package D Retrieval & Generation Exit Gate (`run_response_generation_eval`, `118.74 ms`):** **`15 / 15` (`1.0`)** (`supported_recall@5=1.0`, `supported_mrr=1.0`, `distractor_abstention=1.0`, 100/500/1,000-word `claim_precision=1.0`, JSON/table/bullets/code/instructions/creative/verifier/tool-receipt all passed).
+   - **Work Package E Multilingual, Reading, Ontology & Ingest Exit Gate (`run_multilingual_reading_eval`, `89.10 ms`):** **`11 / 11` (`1.0`)** (translation polarity/yesno/command/protected-literal/unsupported, script detection/override, uncoerced unknown POS, provenance/tables/attribution/safety, sense revision/cycle block, bounded JSONL/zip ingest).
+3. **Rust, Diagnostics, Kernel, Profile & Governance Gates (`038936fb`):**
+   - `cargo test --manifest-path rust/semantic_search/Cargo.toml --no-default-features --quiet`: **`15 passed, 0 failed`** (`0.41s`).
+   - `cargo test --manifest-path rust/concept_extract/Cargo.toml --quiet`: **`15 passed, 0 failed`** (`0.14s`).
    - `.venv/bin/python -m hbllm diagnostics` & `.venv/bin/python -m hbllm kernel status`: **`10/10` Rust crates compiled**, **`0` native substrate divergences**, **`ONLINE (verified=True)`** with `7` verification stages and `4` memory tiers.
-   - `.venv/bin/python -m hbllm bench profile --strict`: **PASSED** (`Decisional p50=0.141ms, p95=0.366ms <= 10.0ms`; `32x32 Wall E2E p50=2.81ms, p95=6.58ms <= 45.0ms`; `CPU p50=2.70ms, p95=6.26ms`).
-   - `AGENTS.md` size: `22,379` bytes (`< 24,576`); `hbllm/runtime/bootstrap.py`: `378` lines (`<= 380`); `hbllm/hcir/language/core/gateway.py`: `2,394` lines (`<= 2,600`); `response_planner.py`: `1,306` lines; `evidence_retrieval.py`: `1,109` lines.
-   - `graphify update .`: Rebuilt AST graph (`34,758` nodes, `97,109` edges, `1,083` communities).
+   - `.venv/bin/python -m hbllm bench profile --strict`: **PASSED** (`Decisional p50=0.285ms, p95=1.032ms <= 10.0ms`; `32x32 Wall E2E p50=3.31ms, p95=7.95ms, max=11.38ms <= 45.0ms`; `CPU p50=3.12ms, p95=7.20ms, max=9.02ms`).
+   - `AGENTS.md` size: `22,379` bytes (`< 24,576`); `hbllm/runtime/bootstrap.py`: `378` lines (`<= 380`); `hbllm/hcir/language/core/gateway.py`: `2,394` lines (`<= 2,600`); `reading_curriculum.py`: `2,418` lines (`<= 2,600`); `universal_engine.py`: `1,129` lines.
+   - `mkdocs build --strict -d /tmp/hbllm_mkdocs_check`: **PASSED** (`17.82s`).
+   - `graphify update .`: Rebuilt AST graph (`34,862` nodes, `97,472` edges, `1,077` communities).
 
 ---
 
-## 2. Scope Boundaries & Remaining Planned Backlog (Work Packages E–F)
+## 2. Scope Boundaries & Remaining Planned Backlog (Work Package F)
 
-Work Packages A–D complete epistemic safety, principal/session isolation, atomic split-tier governance, compositional English `MeaningIR` (`v1`), versioned 50-turn dialogue & CAS lifecycle, durable lexical sense revision, ESS calibration, quarantined construction learning, pragmatic/realization trust gates, typed `ResponsePlan` multi-modal realization + `ResponseVerifier`, and support-calibrated Unicode hybrid evidence retrieval. Remaining items in [LICC_FINDING_REGISTER.csv](LICC_FINDING_REGISTER.csv) are scoped for Packages E–F:
-- **Work Package E (`LICC-015`–`LICC-017` residual, `LICC-026`–`LICC-027`, `LICC-031`):** MeaningIR-backed translation (`LICC-016`), native Sinhala/Tamil/German/French grammar + Unicode/WSD completion, and corpus ingestion hardening.
-- **Work Package F (`LICC-030`–`LICC-032`):** Bounded matching resource limits, Rust/Python parity, and 2,000-case independent held-out evaluation + blind human evaluation.
+Work Packages A–E complete epistemic safety, principal/session isolation, atomic split-tier governance, compositional English `MeaningIR` (`v1`), versioned 50-turn dialogue & CAS lifecycle, durable lexical sense revision, ESS calibration, quarantined construction learning, pragmatic/realization trust gates, typed `ResponsePlan` multi-modal realization + `ResponseVerifier`, support-calibrated Unicode hybrid evidence retrieval, meaning-preserving `en`/`si`/`ta` translation, honest capability gating (`de`/`fr` marked `experimental`), provenance-preserving reading, sense-first ontology revision, and ingest security bounds. Remaining items in [LICC_FINDING_REGISTER.csv](LICC_FINDING_REGISTER.csv) are scoped for Package F:
+- **Work Package F (`LICC-030`, `LICC-032`):** Bounded matching resource limits across Rust & Python, Rust/Python differential parity, and 2,000-case independent held-out evaluation + blind human rubric.

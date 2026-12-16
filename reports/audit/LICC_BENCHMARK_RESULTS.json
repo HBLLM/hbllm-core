@@ -705,5 +705,86 @@
     "unit_suite_032793f4": "2304 passed, 2 skipped, 1 failed (883.30s; test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence passed 1/1 on immediate isolated re-run in 7.99s)",
     "rust_semantic_search_tests_032793f4": "15 passed, 0 failed (0.35s)",
     "rust_concept_extract_tests_032793f4": "15 passed, 0 failed (0.24s)"
+  },
+  "post_package_e": {
+    "head_commit_sha": "038936fb",
+    "commits": {
+      "e0_adr_0022": "3e2f5883",
+      "e1_translation_multilingual": "749e0a70",
+      "e2_reading_ontology_ingest": "27aab14c",
+      "e3_exit_gate_e": "3a2cf2e1",
+      "e3_unknown_nominal_fix": "038936fb"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "elapsed_ms": 900.32,
+      "ms_per_case": 1.6077
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "elapsed_ms": 2050.16
+    },
+    "package_d_response_generation_eval": {
+      "total": 15,
+      "passed": 15,
+      "score": 1.0,
+      "elapsed_ms": 118.74
+    },
+    "package_e_multilingual_reading_eval": {
+      "all_passed": true,
+      "total": 11,
+      "passed": 11,
+      "score": 1.0,
+      "elapsed_ms": 89.1,
+      "tracks": {
+        "translation": 5,
+        "multilingual": 2,
+        "reading": 2,
+        "ontology": 1,
+        "ingest_security": 1
+      }
+    },
+    "bench_profile_strict_038936fb": {
+      "decisional_p50_ms": 0.285,
+      "decisional_p95_ms": 1.032,
+      "wall_32x32_p50_ms": 3.31,
+      "wall_32x32_p95_ms": 7.95,
+      "wall_32x32_max_ms": 11.38,
+      "cpu_32x32_p50_ms": 3.12,
+      "cpu_32x32_p95_ms": 7.20,
+      "cpu_32x32_max_ms": 9.02,
+      "passed": true
+    },
+    "unit_suite_038936fb": "2311 passed, 2 skipped, 1 failed (928.72s; test_symspell_normalizer_speed_and_precision_guards passed 1/1 on immediate isolated idle-CPU re-run in 9.75s)",
+    "rust_semantic_search_tests_038936fb": "15 passed, 0 failed (0.41s)",
+    "rust_concept_extract_tests_038936fb": "15 passed, 0 failed (0.14s)"
   }
 }

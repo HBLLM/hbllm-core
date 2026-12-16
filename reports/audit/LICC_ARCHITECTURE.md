@@ -92,7 +92,18 @@
 
 ---
 
-## 5. Remaining Staged Roadmap (Packages E–F)
+## 5. Work Package E Contracts (Multilingual Translation, Sense-First Ontology & Provenance Reading — [ADR 0022](../../docs/adr/0022-multilingual-translation-ontology-senses-and-reading-provenance.md))
 
-- **Work Package E (`LICC-015`–`LICC-017`, `LICC-026`–`LICC-027`, `LICC-031`):** Document-structure MeaningIR extraction, sense-level bilingual ontology IDs, MeaningIR-backed translation (`LICC-016`), native Sinhala/Tamil/German/French grammar & corpus security bounds.
-- **Work Package F (`LICC-030`–`LICC-032`):** Execution/memory budgets across Rust & Python (`concept_extract`), differential parity, 2,000-case held-out benchmark & blind human rubric.
+### 5.1 Meaning-Preserving Translation, Script Detection & Honest Capabilities (`core/translation.py`, `core/profile.py`, `core/multilingual_lookup.py`, `core/universal_engine.py`, `runtime.py`)
+- **`MeaningTranslator` & `TranslationResult`:** Parses source text strictly read-only without mutating working/persistent memory, preserving illocution (statements, yes/no and wh- questions, commands), polarity (`metadata.polarity`), quantifiers, and protected literals/quantities/units across `en`/`si`/`ta`, returning `TranslationStatus.UNSUPPORTED` instead of fabricating spatial relations on out-of-coverage clauses.
+- **`detect_language_with_confidence` & Multi-Sense Lookup:** Scores Latin/Sinhala/Tamil script distribution, flags code-switching and ambiguity, respects explicit overrides, loads localized error/refusal templates from `profiles/*.json`, returns uncoerced `UNKNOWN` POS on aligned-only Sinhala/Tamil lookups (`SinhalaPOS.UNKNOWN`/`TamilPOS.UNKNOWN`) while still resolving aligned nominals in `UniversalLanguageParser`, and keeps `de`/`fr` explicitly `experimental` in `LANGUAGE_CAPABILITY_MATRIX`.
+
+### 5.2 Provenance-Preserving Reading, Sense-First Ontology & Bounded Corpus Ingestion (`reading_curriculum.py`, `stores/ontology_store.py`, `ontology_bootstrap.py`, `dictionary_ingestors.py`)
+- **`ObservationProvenance` & `ReadingCurriculum`:** Retains full source sentences (`span_start`/`span_end`, detected `language`, `temporal_scope`, attributed `attribution`, `modality="reported"`, Markdown table rows/numeric cells, multiple corroborating observations), enforces procedure command metacharacter/verb safety checks, tracks `decode_errors`, and writes language-tagged taxonomy/causal edges.
+- **`LexicalOntologyStore` & `IngestSecurityPolicy`:** Adds `lexical_senses` with deterministic `compute_ontology_sense_id(language, pos, key)` identity independent of surface collisions, bidirectional `revise_sense` / `revise_concept_alignment` (allowing confidence decreases and deprecation), hypernym DAG cycle rejection, and byte/line/JSON-depth, ZipSlip/zip-bomb expansion-ratio, and XML XXE (`<!DOCTYPE`/`<!ENTITY`) guards across all ingestors.
+
+---
+
+## 6. Remaining Staged Roadmap (Package F)
+
+- **Work Package F (`LICC-030`, `LICC-032`):** Execution/memory resource budgets across Rust & Python (`concept_extract`), differential parity, 2,000-case held-out benchmark, native `de`/`fr` promotion validation & blind human rubric.
