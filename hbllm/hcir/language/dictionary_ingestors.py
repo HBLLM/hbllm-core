@@ -78,8 +78,22 @@ _CONCEPTNET_URI_RE = re.compile(r"^/c/([a-z]{2,3})/([^/]+)")
 
 
 @dataclass
+class IngestSecurityPolicy:
+    """Bounded resource & safety limits enforced across all streaming corpus ingestors."""
+
+    max_line_bytes: int = 2_000_000
+    max_json_depth: int = 24
+    max_zip_files: int = 5_000
+    max_zip_entry_bytes: int = 20_000_000
+    max_zip_total_bytes: int = 250_000_000
+    max_expansion_ratio: float = 50.0
+    max_entries_per_corpus: int = 500_000
+    allowed_languages: tuple[str, ...] | None = None
+
+
+@dataclass
 class IngestionReport:
-    """Structured summary emitted by each Track T1.5 ingestor."""
+    """Structured summary emitted by each Track T1.5 ingestor with rejection & integrity tallies."""
 
     source: str
     records_read: int = 0
@@ -88,8 +102,109 @@ class IngestionReport:
     alignments_written: int = 0
     forms_written: int = 0
     transliterations_written: int = 0
+    rejected_records: int = 0
+    unicode_errors: int = 0
+    rejection_reasons: dict[str, int] = field(default_factory=dict)
+    source_hash: str = ""
+    license: str = ""
     elapsed_ms: float = 0.0
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def record_rejection(self, reason: str) -> None:
+        self.rejected_records += 1
+        self.rejection_reasons[reason] = self.rejection_reasons.get(reason, 0) + 1
+
+
+def _validate_json_depth(obj: Any, *, max_depth: int = 24, _depth: int = 0) -> bool:
+    if _depth > max_depth:
+        return False
+    if isinstance(obj, dict):
+        return all(
+            _validate_json_depth(v, max_depth=max_depth, _depth=_depth + 1) for v in obj.values()
+        )
+    if isinstance(obj, list):
+        return all(_validate_json_depth(v, max_depth=max_depth, _depth=_depth + 1) for v in obj)
+    return True
+
+
+def _bounded_read_lines(
+    fh: Any,
+    *,
+    policy: IngestSecurityPolicy,
+    report: IngestionReport,
+) -> Any:
+    """Yield lines within byte bounds while counting Unicode decoding replacements cleanly."""
+    while True:
+        line = fh.readline(policy.max_line_bytes + 1)
+        if not line:
+            break
+        if len(line.encode("utf-8", errors="ignore")) > policy.max_line_bytes:
+            report.record_rejection("oversized_line")
+            if not line.endswith("\n"):
+                while chunk := fh.readline(65_536):
+                    if chunk.endswith("\n"):
+                        break
+            continue
+        if "\ufffd" in line:
+            report.unicode_errors += line.count("\ufffd")
+        yield line
+
+
+def _iter_safe_zip_xml(
+    zip_path: Path,
+    *,
+    name_filter: Any,
+    policy: IngestSecurityPolicy,
+    report: IngestionReport,
+) -> Any:
+    """Safely stream XML entries from ZIP archives enforcing ZipSlip, ZipBomb & XXE guards."""
+    total_expanded = 0
+    seen_files = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            norm = Path(name).as_posix()
+            if name.startswith(("/", "\\")) or ".." in Path(norm).parts:
+                report.record_rejection("zipslip_path")
+                continue
+            if not name_filter(name):
+                continue
+            seen_files += 1
+            if seen_files > policy.max_zip_files:
+                report.record_rejection("max_zip_files_exceeded")
+                break
+            if info.file_size > policy.max_zip_entry_bytes:
+                report.record_rejection("zip_entry_too_large")
+                continue
+            comp = max(1, int(info.compress_size))
+            if info.file_size / float(comp) > policy.max_expansion_ratio:
+                report.record_rejection("zip_expansion_ratio_exceeded")
+                continue
+            if total_expanded + info.file_size > policy.max_zip_total_bytes:
+                report.record_rejection("zip_total_bytes_exceeded")
+                break
+            with zf.open(info, "r") as zfh:
+                raw = zfh.read(policy.max_zip_entry_bytes + 1)
+            if len(raw) > policy.max_zip_entry_bytes:
+                report.record_rejection("zip_entry_too_large")
+                continue
+            if len(raw) / float(comp) > policy.max_expansion_ratio:
+                report.record_rejection("zip_expansion_ratio_exceeded")
+                continue
+            total_expanded += len(raw)
+            if total_expanded > policy.max_zip_total_bytes:
+                report.record_rejection("zip_total_bytes_exceeded")
+                break
+            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                report.record_rejection("xml_entity_forbidden")
+                continue
+            try:
+                yield name, ET.fromstring(raw)  # nosec B314
+            except ET.ParseError:
+                report.record_rejection("xml_parse_error")
+                continue
 
 
 def _normalize_gloss_candidates(raw: str, *, max_words: int = 2) -> list[str]:
@@ -316,11 +431,19 @@ def ingest_kaikki_multilingual(
     freq_map: Mapping[str, int] | None = None,
     include_forms: bool = True,
     batch_size: int = 20_000,
+    policy: IngestSecurityPolicy | None = None,
+    license_name: str = "",
 ) -> IngestionReport:
-    """Stream Kaikki/Wiktionary JSONL line-by-line with optional frequency filtering."""
+    """Stream Kaikki/Wiktionary JSONL line-by-line with bounded size/depth/Unicode tracking."""
     t0 = time.perf_counter()
     file_path = Path(path)
     source_name = f"kaikki:{file_path.name}"
+    pol = policy or IngestSecurityPolicy()
+    report = IngestionReport(source=source_name, license=license_name)
+
+    if pol.allowed_languages is not None and language not in pol.allowed_languages:
+        report.record_rejection("disallowed_language")
+        return report
 
     target_words: set[str] | None = None
     if language == "en" and freq_map:
@@ -336,8 +459,8 @@ def ingest_kaikki_multilingual(
     forms_written = 0
     align_written = 0
 
-    with file_path.open("r", encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
+    with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in _bounded_read_lines(fh, policy=pol, report=report):
             if entries_written + len(records_batch) >= limit:
                 break
             line = line.strip()
@@ -347,6 +470,13 @@ def ingest_kaikki_multilingual(
             try:
                 item = json.loads(line)
             except json.JSONDecodeError:
+                report.record_rejection("malformed_json")
+                continue
+            if not isinstance(item, dict):
+                report.record_rejection("non_object_json")
+                continue
+            if not _validate_json_depth(item, max_depth=pol.max_json_depth):
+                report.record_rejection("excessive_json_depth")
                 continue
             word = str(item.get("word", "")).strip().lower()
             raw_pos = str(item.get("pos", "noun")).strip().lower() or "noun"
@@ -387,95 +517,103 @@ def ingest_kaikki_multilingual(
     forms_written += fw
     align_written += aw
 
-    return IngestionReport(
-        source=source_name,
-        records_read=read_count,
-        entries_written=entries_written,
-        alignments_written=align_written,
-        forms_written=forms_written,
-        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        extra={"language": language, "frequency_guided": target_words is not None},
-    )
+    report.records_read = read_count
+    report.entries_written = entries_written
+    report.alignments_written = align_written
+    report.forms_written = forms_written
+    report.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report.extra = {"language": language, "frequency_guided": target_words is not None}
+    return report
 
 
-def ingest_verbnet_zip(path: Path | str, store: Any) -> IngestionReport:
-    """Ingest VerbNet XML classes from ``verbnet-master.zip`` into thematic verb frames."""
+def ingest_verbnet_zip(
+    path: Path | str,
+    store: Any,
+    *,
+    policy: IngestSecurityPolicy | None = None,
+) -> IngestionReport:
+    """Ingest VerbNet XML classes from ZIP safely enforcing ZipSlip/ZipBomb/XXE limits."""
     t0 = time.perf_counter()
     zip_path = Path(path)
+    pol = policy or IngestSecurityPolicy()
+    report = IngestionReport(source=f"verbnet:{zip_path.name}")
     role_map: dict[str, set[str]] = {}
     files_read = 0
 
     with zipfile.ZipFile(zip_path) as zf:
-        v34 = [n for n in zf.namelist() if "/verbnet3.4/" in n and n.endswith(".xml")]
-        xml_names = v34 or [n for n in zf.namelist() if n.endswith(".xml")]
-        for name in xml_names:
-            files_read += 1
-            try:
-                root = ET.fromstring(zf.read(name))  # nosec B314
-            except ET.ParseError:
-                continue
-            roles = [
-                str(el.attrib.get("type", "")).strip()
-                for el in root.findall(".//THEMROLE")
-                if el.attrib.get("type")
-            ]
-            if not roles:
-                continue
-            for mem in root.findall(".//MEMBER"):
-                lemma = str(mem.attrib.get("name", "")).strip().lower().replace("_", " ")
-                if lemma and " " not in lemma:
-                    role_map.setdefault(lemma, set()).update(roles)
+        has_v34 = any("/verbnet3.4/" in n and n.endswith(".xml") for n in zf.namelist())
+
+    def _verbnet_filter(name: str) -> bool:
+        return ("/verbnet3.4/" in name if has_v34 else True) and name.endswith(".xml")
+
+    for _name, root in _iter_safe_zip_xml(
+        zip_path, name_filter=_verbnet_filter, policy=pol, report=report
+    ):
+        files_read += 1
+        roles = [
+            str(el.attrib.get("type", "")).strip()
+            for el in root.findall(".//THEMROLE")
+            if el.attrib.get("type")
+        ]
+        if not roles:
+            continue
+        for mem in root.findall(".//MEMBER"):
+            lemma = str(mem.attrib.get("name", "")).strip().lower().replace("_", " ")
+            if lemma and " " not in lemma:
+                role_map.setdefault(lemma, set()).update(roles)
 
     updated = store.record_thematic_roles(
         role_map, language="en", source=f"verbnet:{zip_path.name}"
     )
-    return IngestionReport(
-        source=f"verbnet:{zip_path.name}",
-        records_read=files_read,
-        entries_written=updated,
-        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        extra={"verbs_with_roles": len(role_map)},
-    )
+    report.records_read = files_read
+    report.entries_written = updated
+    report.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report.extra = {"verbs_with_roles": len(role_map)}
+    return report
 
 
-def ingest_propbank_zip(path: Path | str, store: Any) -> IngestionReport:
-    """Ingest PropBank predicate framesets from ``propbank-frames-main.zip``."""
+def ingest_propbank_zip(
+    path: Path | str,
+    store: Any,
+    *,
+    policy: IngestSecurityPolicy | None = None,
+) -> IngestionReport:
+    """Ingest PropBank predicate framesets from ZIP enforcing ZipSlip/ZipBomb/XXE limits."""
     t0 = time.perf_counter()
     zip_path = Path(path)
+    pol = policy or IngestSecurityPolicy()
+    report = IngestionReport(source=f"propbank:{zip_path.name}")
     role_map: dict[str, set[str]] = {}
     files_read = 0
 
-    with zipfile.ZipFile(zip_path) as zf:
-        xml_names = [n for n in zf.namelist() if "/frames/" in n and n.endswith(".xml")]
-        for name in xml_names:
-            files_read += 1
-            try:
-                root = ET.fromstring(zf.read(name))  # nosec B314
-            except ET.ParseError:
+    for _name, root in _iter_safe_zip_xml(
+        zip_path,
+        name_filter=lambda n: ("/frames/" in n or "/" not in n) and n.endswith(".xml"),
+        policy=pol,
+        report=report,
+    ):
+        files_read += 1
+        for pred in root.findall(".//predicate"):
+            lemma = str(pred.attrib.get("lemma", "")).strip().lower()
+            if not lemma or "_" in lemma or " " in lemma:
                 continue
-            for pred in root.findall(".//predicate"):
-                lemma = str(pred.attrib.get("lemma", "")).strip().lower()
-                if not lemma or "_" in lemma or " " in lemma:
-                    continue
-                roles: set[str] = set()
-                for role in pred.findall(".//role"):
-                    func = str(role.attrib.get("f", "")).strip().upper()
-                    mapped = _PROPBANK_ROLE_MAP.get(func)
-                    if mapped:
-                        roles.add(mapped)
-                if roles:
-                    role_map.setdefault(lemma, set()).update(roles)
+            roles: set[str] = set()
+            for role in pred.findall(".//role"):
+                func = str(role.attrib.get("f", "")).strip().upper()
+                mapped = _PROPBANK_ROLE_MAP.get(func)
+                if mapped:
+                    roles.add(mapped)
+            if roles:
+                role_map.setdefault(lemma, set()).update(roles)
 
     updated = store.record_thematic_roles(
         role_map, language="en", source=f"propbank:{zip_path.name}"
     )
-    return IngestionReport(
-        source=f"propbank:{zip_path.name}",
-        records_read=files_read,
-        entries_written=updated,
-        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        extra={"verbs_with_roles": len(role_map)},
-    )
+    report.records_read = files_read
+    report.entries_written = updated
+    report.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report.extra = {"verbs_with_roles": len(role_map)}
+    return report
 
 
 def _parse_conceptnet_term(uri: str, allowed_langs: frozenset[str]) -> tuple[str, str] | None:
@@ -499,12 +637,15 @@ def ingest_conceptnet_gz(
     min_weight: float = 2.0,
     max_edges: int = 250_000,
     batch_size: int = 25_000,
+    policy: IngestSecurityPolicy | None = None,
 ) -> IngestionReport:
-    """Stream ConceptNet 5.7 assertions into hypernyms, semantic_relations, and alignments."""
+    """Stream ConceptNet 5.7 assertions cleanly enforcing bounded line & error accounting."""
     t0 = time.perf_counter()
     gz_path = Path(path)
     allowed = frozenset(languages)
     src_name = f"conceptnet:{gz_path.name}"
+    pol = policy or IngestSecurityPolicy()
+    report = IngestionReport(source=src_name)
 
     hyp_batch: list[tuple[str, str, str, str]] = []
     rel_batch: list[tuple[str, str, str, str, float, str]] = []
@@ -527,13 +668,14 @@ def ingest_conceptnet_gz(
             align_written += store.upsert_concept_alignments(align_batch)
             align_batch.clear()
 
-    with gzip.open(gz_path, "rt", encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
+    with gzip.open(gz_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in _bounded_read_lines(fh, policy=pol, report=report):
             if hyp_written + rel_written + len(hyp_batch) + len(rel_batch) >= max_edges:
                 break
             read_count += 1
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 5:
+                report.record_rejection("malformed_tsv")
                 continue
             rel = parts[1].removeprefix("/r/")
             if rel != "IsA" and rel != "Synonym" and rel not in _CONCEPTNET_SEMANTIC_RELATIONS:
@@ -571,15 +713,13 @@ def ingest_conceptnet_gz(
                 _flush()
 
     _flush()
-    return IngestionReport(
-        source=src_name,
-        records_read=read_count,
-        entries_written=hyp_written,
-        relations_written=rel_written,
-        alignments_written=align_written,
-        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        extra={"hypernyms_written": hyp_written, "min_weight": min_weight},
-    )
+    report.records_read = read_count
+    report.entries_written = hyp_written
+    report.relations_written = rel_written
+    report.alignments_written = align_written
+    report.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report.extra = {"hypernyms_written": hyp_written, "min_weight": min_weight}
+    return report
 
 
 def _commit_bilingual_chunk(

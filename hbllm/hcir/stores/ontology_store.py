@@ -8,9 +8,11 @@ node budget while giving ``hcir/language`` full open-vocabulary coverage.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+import time
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -37,6 +39,45 @@ class StoredLexicalEntry:
     domain: str = "general"
     source: str = ""
     frequency: int = 0
+
+
+@dataclass(frozen=True)
+class StoredLexicalSense:
+    """Sense-first ontological record independent of surface lemma collision."""
+
+    sense_id: str
+    synset_id: str
+    language: str
+    lemma: str
+    pos: str
+    definition: str = ""
+    domain: str = "general"
+    hypernyms: tuple[str, ...] = ()
+    thematic_frames: tuple[str, ...] = ()
+    confidence: float = 0.85
+    status: str = "active"
+    provenance: str = ""
+    revision: int = 1
+    updated_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class ConceptAlignmentCandidate:
+    """Bilingual alignment candidate with context confidence and provenance."""
+
+    language: str
+    lemma: str
+    en_concept: str
+    confidence: float
+    source: str = ""
+
+
+def compute_ontology_sense_id(language: str, pos: str, synset_or_def_key: str) -> str:
+    """Compute a deterministic sense ID decoupled from surface lemma overwrites."""
+    digest = hashlib.blake2b(
+        f"{language.lower()}|{pos.lower()}|{synset_or_def_key}".encode(), digest_size=10
+    ).hexdigest()
+    return f"sense_{language.lower()}_{pos.lower()}_{digest}"
 
 
 class LexicalOntologyStore:
@@ -141,6 +182,26 @@ class LexicalOntologyStore:
             );
             CREATE INDEX IF NOT EXISTS idx_translit_lang_rom
                 ON transliterations (language, romanized);
+            CREATE TABLE IF NOT EXISTS lexical_senses (
+                sense_id TEXT PRIMARY KEY,
+                synset_id TEXT NOT NULL,
+                language TEXT NOT NULL,
+                lemma TEXT NOT NULL,
+                pos TEXT NOT NULL,
+                definition TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL DEFAULT 'general',
+                hypernyms_json TEXT NOT NULL DEFAULT '[]',
+                thematic_frames_json TEXT NOT NULL DEFAULT '[]',
+                confidence REAL NOT NULL DEFAULT 0.85,
+                status TEXT NOT NULL DEFAULT 'active',
+                provenance TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_sense_lang_lemma
+                ON lexical_senses (language, lemma, status);
+            CREATE INDEX IF NOT EXISTS idx_sense_synset
+                ON lexical_senses (synset_id);
             """
         )
         cols = {
@@ -522,23 +583,46 @@ class LexicalOntologyStore:
             self._is_a_cache[cache_key] = False
         return False
 
+    def _would_create_hypernym_cycle(self, language: str, child: str, parent: str) -> bool:
+        """Return True if adding ``child -> parent`` closes an ancestor cycle."""
+        if child == parent:
+            return True
+        visited: set[str] = {parent}
+        queue: deque[str] = deque([parent])
+        depth = 0
+        while queue and depth < 16:
+            level_n = len(queue)
+            for _ in range(level_n):
+                cur = queue.popleft()
+                rows = self._conn.execute(
+                    "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
+                    (language, cur),
+                ).fetchall()
+                for (nxt,) in rows:
+                    nxt_s = str(nxt)
+                    if nxt_s == child:
+                        return True
+                    if nxt_s not in visited:
+                        visited.add(nxt_s)
+                        queue.append(nxt_s)
+            depth += 1
+        return False
+
     def upsert_hypernyms(
         self,
         edges: Iterable[tuple[str, str, str, str]],
     ) -> int:
-        """Bulk-insert `(language, child, parent, source)` hypernym edges."""
-        rows = [
-            (
-                str(lang).strip().lower() or "en",
-                str(child).strip().lower(),
-                str(parent).strip().lower(),
-                str(src or ""),
-            )
-            for lang, child, parent, src in edges
-            if str(child).strip()
-            and str(parent).strip()
-            and str(child).strip().lower() != str(parent).strip().lower()
-        ]
+        """Insert ``(language, child, parent, source)`` hypernym edges enforcing DAG acyclicity."""
+        rows: list[tuple[str, str, str, str]] = []
+        for lang, child, parent, src in edges:
+            lang_c = str(lang).strip().lower() or "en"
+            child_c = str(child).strip().lower()
+            parent_c = str(parent).strip().lower()
+            if not child_c or not parent_c or child_c == parent_c:
+                continue
+            if self._would_create_hypernym_cycle(lang_c, child_c, parent_c):
+                continue
+            rows.append((lang_c, child_c, parent_c, str(src or "")))
         if not rows:
             return 0
         with self._conn:
@@ -550,6 +634,188 @@ class LexicalOntologyStore:
         self._hypernyms_cache.clear()
         self._is_a_cache.clear()
         return len(rows)
+
+    def upsert_sense(
+        self,
+        *,
+        lemma: str,
+        pos: str,
+        language: str = "en",
+        synset_id: str = "",
+        sense_id: str = "",
+        definition: str = "",
+        domain: str = "general",
+        hypernyms: Iterable[str] = (),
+        thematic_frames: Iterable[str] = (),
+        confidence: float = 0.85,
+        status: str = "active",
+        provenance: str = "",
+    ) -> str:
+        """Persist a versioned, sense-keyed record independent of lemma-only collisions."""
+        clean_lemma = lemma.strip().lower()
+        clean_pos = pos.strip().lower() or "noun"
+        clean_lang = language.strip().lower() or "en"
+        eff_synset = synset_id.strip() or compute_ontology_sense_id(
+            clean_lang, clean_pos, f"{clean_lemma}|{definition.strip().lower()}"
+        )
+        eff_sense = sense_id.strip() or compute_ontology_sense_id(clean_lang, clean_pos, eff_synset)
+        hyps_j = json.dumps(
+            [str(h).strip().lower() for h in hypernyms if str(h).strip()],
+            ensure_ascii=False,
+        )
+        frames_j = json.dumps(
+            [str(r).strip() for r in thematic_frames if str(r).strip()],
+            ensure_ascii=False,
+        )
+        conf_val = max(0.0, min(1.0, float(confidence)))
+        now_ts = time.time()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO lexical_senses (
+                    sense_id, synset_id, language, lemma, pos, definition, domain,
+                    hypernyms_json, thematic_frames_json, confidence, status,
+                    provenance, revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(sense_id) DO UPDATE SET
+                    definition = CASE WHEN excluded.definition != '' THEN excluded.definition ELSE lexical_senses.definition END,
+                    hypernyms_json = CASE WHEN excluded.hypernyms_json != '[]' THEN excluded.hypernyms_json ELSE lexical_senses.hypernyms_json END,
+                    thematic_frames_json = CASE WHEN excluded.thematic_frames_json != '[]' THEN excluded.thematic_frames_json ELSE lexical_senses.thematic_frames_json END,
+                    confidence = excluded.confidence,
+                    status = excluded.status,
+                    provenance = CASE WHEN excluded.provenance != '' THEN excluded.provenance ELSE lexical_senses.provenance END,
+                    revision = lexical_senses.revision + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    eff_sense,
+                    eff_synset,
+                    clean_lang,
+                    clean_lemma,
+                    clean_pos,
+                    definition.strip(),
+                    domain.strip() or "general",
+                    hyps_j,
+                    frames_j,
+                    conf_val,
+                    status.strip().lower() or "active",
+                    provenance.strip(),
+                    now_ts,
+                ),
+            )
+        self._revision += 1
+        return eff_sense
+
+    def lookup_senses(
+        self,
+        lemma: str,
+        *,
+        language: str = "en",
+        include_deprecated: bool = False,
+    ) -> list[StoredLexicalSense]:
+        """Return distinct versioned senses for *(language, lemma)* ordered by confidence."""
+        key = lemma.strip().lower()
+        lang_c = language.strip().lower() or "en"
+        if not key:
+            return []
+        if include_deprecated:
+            rows = self._conn.execute(
+                "SELECT sense_id, synset_id, language, lemma, pos, definition, domain, "
+                "hypernyms_json, thematic_frames_json, confidence, status, provenance, revision, updated_at "
+                "FROM lexical_senses WHERE language = ? AND lemma = ? "
+                "ORDER BY confidence DESC, sense_id ASC",
+                (lang_c, key),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT sense_id, synset_id, language, lemma, pos, definition, domain, "
+                "hypernyms_json, thematic_frames_json, confidence, status, provenance, revision, updated_at "
+                "FROM lexical_senses WHERE language = ? AND lemma = ? AND status = 'active' "
+                "ORDER BY confidence DESC, sense_id ASC",
+                (lang_c, key),
+            ).fetchall()
+        return [
+            StoredLexicalSense(
+                sense_id=str(r[0]),
+                synset_id=str(r[1]),
+                language=str(r[2]),
+                lemma=str(r[3]),
+                pos=str(r[4]),
+                definition=str(r[5]),
+                domain=str(r[6]),
+                hypernyms=tuple(json.loads(r[7] or "[]")),
+                thematic_frames=tuple(json.loads(r[8] or "[]")),
+                confidence=float(r[9]),
+                status=str(r[10]),
+                provenance=str(r[11]),
+                revision=int(r[12]),
+                updated_at=float(r[13]),
+            )
+            for r in rows
+        ]
+
+    def revise_sense(
+        self,
+        sense_id: str,
+        *,
+        confidence: float | None = None,
+        status: str | None = None,
+        definition: str | None = None,
+        provenance: str | None = None,
+    ) -> bool:
+        """Non-destructively revise confidence (including decreases) or deprecate an obsolete sense."""
+        row = self._conn.execute(
+            "SELECT confidence, status, definition, provenance FROM lexical_senses WHERE sense_id = ?",
+            (sense_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        new_conf = (
+            max(0.0, min(1.0, float(confidence))) if confidence is not None else float(row[0])
+        )
+        new_status = str(status).strip().lower() if status is not None else str(row[1])
+        new_def = str(definition) if definition is not None else str(row[2])
+        new_prov = str(provenance) if provenance is not None else str(row[3])
+        with self._conn:
+            self._conn.execute(
+                "UPDATE lexical_senses SET confidence = ?, status = ?, definition = ?, "
+                "provenance = ?, revision = revision + 1, updated_at = ? WHERE sense_id = ?",
+                (new_conf, new_status, new_def, new_prov, time.time(), sense_id),
+            )
+        self._revision += 1
+        return True
+
+    def migrate_lexical_entries_to_senses(self, *, limit: int = 50_000) -> int:
+        """Idempotently backfill legacy ``lexical_entries`` into sense-keyed ``lexical_senses``."""
+        rows = self._conn.execute(
+            "SELECT language, lemma, pos, definition, hypernyms_json, thematic_roles_json, domain, source "
+            "FROM lexical_entries LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        migrated = 0
+        for lang, lemma, pos, defn, hyp_j, roles_j, domain, src in rows:
+            hyps = json.loads(hyp_j or "[]")
+            roles = json.loads(roles_j or "[]")
+            sid = compute_ontology_sense_id(str(lang), str(pos), f"{lemma}|{defn or domain}")
+            exists = self._conn.execute(
+                "SELECT 1 FROM lexical_senses WHERE sense_id = ?", (sid,)
+            ).fetchone()
+            if exists is not None:
+                continue
+            self.upsert_sense(
+                lemma=str(lemma),
+                pos=str(pos),
+                language=str(lang),
+                sense_id=sid,
+                synset_id=sid,
+                definition=str(defn or ""),
+                domain=str(domain or "general"),
+                hypernyms=hyps,
+                thematic_frames=roles,
+                provenance=str(src or "migrated"),
+            )
+            migrated += 1
+        return migrated
 
     def upsert_semantic_relations(
         self,
@@ -691,6 +957,62 @@ class LexicalOntologyStore:
             )
         self._align_cache.clear()
         return len(cleaned)
+
+    def revise_concept_alignment(
+        self,
+        *,
+        language: str,
+        lemma: str,
+        en_concept: str,
+        new_confidence: float,
+        source: str = "revision",
+    ) -> bool:
+        """Update alignment confidence monotonically up OR down; delete if ``new_confidence <= 0``."""
+        lang_c = language.strip().lower()
+        lem_c = lemma.strip().lower()
+        en_c = en_concept.strip().lower()
+        if not lang_c or not lem_c or not en_c:
+            return False
+        with self._conn:
+            if new_confidence <= 0.0:
+                cur = self._conn.execute(
+                    "DELETE FROM concept_alignments WHERE language = ? AND lemma = ? AND en_concept = ?",
+                    (lang_c, lem_c, en_c),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE concept_alignments SET confidence = ?, source = ? "
+                    "WHERE language = ? AND lemma = ? AND en_concept = ?",
+                    (max(0.0, min(1.0, float(new_confidence))), source, lang_c, lem_c, en_c),
+                )
+        self._align_cache.clear()
+        self._revision += 1
+        return bool(cur.rowcount and cur.rowcount > 0)
+
+    def list_alignments(
+        self, lemma: str, *, language: str, limit: int = 10
+    ) -> list[ConceptAlignmentCandidate]:
+        """Return all ranked alternative alignments for *(language, lemma)*."""
+        key = lemma.strip().lower()
+        lang_c = language.strip().lower()
+        if not key:
+            return []
+        rows = self._conn.execute(
+            "SELECT language, lemma, en_concept, confidence, source "
+            "FROM concept_alignments WHERE language = ? AND lemma = ? "
+            "ORDER BY confidence DESC, en_concept ASC LIMIT ?",
+            (lang_c, key, int(limit)),
+        ).fetchall()
+        return [
+            ConceptAlignmentCandidate(
+                language=str(r[0]),
+                lemma=str(r[1]),
+                en_concept=str(r[2]),
+                confidence=float(r[3]),
+                source=str(r[4]),
+            )
+            for r in rows
+        ]
 
     def align_to_english(self, lemma: str, *, language: str) -> str | None:
         """Return the highest-confidence English HCIR concept aligned to *lemma*."""

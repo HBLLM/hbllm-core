@@ -117,6 +117,9 @@ class LexicalOntologyRecord:
     synonyms: tuple[str, ...] = ()
     thematic_roles: tuple[str, ...] = ()
     domain: str = "general"
+    sense_id: str = ""
+    synset_id: str = ""
+    confidence: float = 0.85
 
 
 @dataclass
@@ -814,6 +817,21 @@ class OntologyBootstrapper:
         if workspace is None or not ws_records:
             if ontology_store is not None:
                 stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
+                if hasattr(ontology_store, "upsert_sense"):
+                    for rec in records:
+                        ontology_store.upsert_sense(
+                            lemma=rec.lemma,
+                            pos=rec.pos,
+                            language=rec.language,
+                            sense_id=getattr(rec, "sense_id", ""),
+                            synset_id=getattr(rec, "synset_id", ""),
+                            definition=rec.definition,
+                            domain=rec.domain,
+                            hypernyms=rec.hypernyms,
+                            thematic_frames=rec.thematic_roles,
+                            confidence=getattr(rec, "confidence", 0.85),
+                            provenance=source,
+                        )
                 stats.extra["store_entries_upserted"] = stored_entries
                 stats.extra["store_hypernym_edges"] = stored_edges
             stats.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -843,6 +861,8 @@ class OntologyBootstrapper:
                     "synonyms": list(rec.synonyms),
                     "thematic_roles": list(rec.thematic_roles),
                     "semantic_domain": rec.domain,
+                    "sense_id": getattr(rec, "sense_id", ""),
+                    "synset_id": getattr(rec, "synset_id", ""),
                     "source": source,
                 },
                 tags=["t1_ontology", rec.language, pos, rec.domain],
@@ -904,6 +924,21 @@ class OntologyBootstrapper:
         if all_graph_committed and ontology_store is not None:
             try:
                 stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
+                if hasattr(ontology_store, "upsert_sense"):
+                    for rec in records:
+                        ontology_store.upsert_sense(
+                            lemma=rec.lemma,
+                            pos=rec.pos,
+                            language=rec.language,
+                            sense_id=getattr(rec, "sense_id", ""),
+                            synset_id=getattr(rec, "synset_id", ""),
+                            definition=rec.definition,
+                            domain=rec.domain,
+                            hypernyms=rec.hypernyms,
+                            thematic_frames=rec.thematic_roles,
+                            confidence=getattr(rec, "confidence", 0.85),
+                            provenance=source,
+                        )
                 stats.extra["store_entries_upserted"] = stored_entries
                 stats.extra["store_hypernym_edges"] = stored_edges
                 stats.extra["store_failed"] = False
@@ -1134,11 +1169,13 @@ class OntologyBootstrapper:
         grant: Any | None = None,
         ontology_store: Any | None = None,
         workspace_limit: int | None = None,
+        max_file_bytes: int = 5_000_000,
     ) -> BootstrapStats:
-        """Extract high-frequency open vocabulary from local text/markdown files."""
+        """Extract high-frequency open vocabulary from bounded local text/markdown files."""
         root = Path(directory)
         counts: Counter[str] = Counter()
         files_scanned = 0
+        unicode_errors = 0
 
         for path in sorted(root.rglob("*")):
             if files_scanned >= max_files:
@@ -1146,7 +1183,10 @@ class OntologyBootstrapper:
             if not path.is_file() or path.suffix.lower() not in {".txt", ".md"}:
                 continue
             try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
+                if path.stat().st_size > max_file_bytes:
+                    continue
+                text = path.read_bytes().decode("utf-8", errors="replace")
+                unicode_errors += text.count("\ufffd")
             except OSError:
                 continue
             files_scanned += 1
@@ -1176,6 +1216,7 @@ class OntologyBootstrapper:
             workspace_limit=workspace_limit,
         )
         stats.extra["files_scanned"] = files_scanned
+        stats.extra["unicode_errors"] = unicode_errors
         return stats
 
     @staticmethod

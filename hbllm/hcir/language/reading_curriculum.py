@@ -192,7 +192,7 @@ _GARBAGE_OBJ = frozenset(
     "the a an if when must determines requiring every only no is are deep neural level high type kind form".split()
 )
 _INTRO_STRIP_RE = re.compile(
-    r"^(?:however|furthermore|moreover|therefore|consequently|additionally|"
+    r"^(?:however|furthermore|moreover|therefore|consequently|additionally|meanwhile|"
     r"in\s+addition|in\s+fact|in\s+general|typically|generally)\s*,\s*",
     re.IGNORECASE,
 )
@@ -254,9 +254,42 @@ def _is_valid_concept_term(term: str) -> bool:
     return True
 
 
+_SAFE_PROCEDURE_METACHAR_RE = re.compile(r"[;|&$`<>\\]")
+_BANNED_PROCEDURE_VERBS = frozenset(
+    {"rm", "sudo", "eval", "exec", "curl", "wget", "bash", "sh", "chmod", "chown", "kill", "dd"}
+)
+_TEMPORAL_SCOPE_RE = re.compile(
+    r"\b(?:in\s+(?:19\d{2}|20\d{2})|since\s+(?:19\d{2}|20\d{2})|before\s+(?:19\d{2}|20\d{2})|"
+    r"after\s+(?:19\d{2}|20\d{2})|during\s+[A-Za-z0-9_-]{3,24}|currently|today|yesterday)\b",
+    re.IGNORECASE,
+)
+_ATTRIBUTION_RE = re.compile(
+    r"^(?:according\s+to\s+(?P<src1>[^,]+),\s*(?P<body>.+)|"
+    r"(?P<src2>[A-Z][A-Za-z0-9_.\s-]{1,40})\s+(?:said|stated|claimed|reported|wrote)\s+(?:that\s+)?[\"\u201c]?(?P<q>.+?)[\"\u201d]?)$",
+    re.IGNORECASE,
+)
+_MD_TABLE_ROW_RE = re.compile(r"^\s*\|(.+)\|\s*$")
+
+
+@dataclass(frozen=True)
+class ObservationProvenance:
+    """Exact source span, attribution, temporal scope, and language of a single proposition hit."""
+
+    source_file: str
+    full_sentence: str
+    language: str = "en"
+    span_start: int = 0
+    span_end: int = 0
+    temporal_scope: str = ""
+    attribution: str = ""
+    modality: str = "direct"
+    paragraph_idx: int = 0
+    sentence_idx: int = 0
+
+
 @dataclass(frozen=True)
 class ExtractedProposition:
-    """A structured taxonomic, causal, dependency, or SVO proposition extracted from text."""
+    """A structured taxonomic, causal, dependency, or SVO proposition with full provenance."""
 
     subject: str
     relation: (
@@ -269,6 +302,13 @@ class ExtractedProposition:
     modifiers: tuple[tuple[str, str], ...] = ()
     paragraph_idx: int = 0
     sentence_idx: int = 0
+    language: str = "en"
+    temporal_scope: str = ""
+    attribution: str = ""
+    modality: str = "direct"
+    span_start: int = 0
+    span_end: int = 0
+    observations: tuple[ObservationProvenance, ...] = ()
 
 
 @dataclass
@@ -287,6 +327,9 @@ class ReadingCurriculumStats:
     spans_scanned: int = 0
     spans_skipped_resumed: int = 0
     contradictions_flagged: int = 0
+    decode_errors: int = 0
+    observations_retained: int = 0
+    rejected_procedures: int = 0
     elapsed_ms: float = 0.0
     sample_propositions: list[dict[str, str]] = field(default_factory=list)
 
@@ -636,9 +679,16 @@ def extract_propositions_from_text(
     )
 
     found: list[ExtractedProposition] = []
-    seen: set[tuple[str, str, str, bool]] = set()
+    seen_idx: dict[tuple[str, str, str, bool, str, str, str], int] = {}
     max_len = 600 if include_extended else 240
     active_parser = _get_parser(parser, ontology_store=ontology_store, language="en")
+
+    def _detect_clause_lang(s_txt: str) -> str:
+        if any("\u0d80" <= c <= "\u0dff" for c in s_txt):
+            return "si"
+        if any("\u0b80" <= c <= "\u0bff" for c in s_txt):
+            return "ta"
+        return "en"
 
     def _add(
         subj_raw: str,
@@ -650,6 +700,12 @@ def extract_propositions_from_text(
         modifiers: tuple[tuple[str, str], ...] = (),
         paragraph_idx: int = 0,
         sentence_idx: int = 0,
+        language: str | None = None,
+        temporal_scope: str = "",
+        attribution: str = "",
+        modality: str = "direct",
+        span_start: int = 0,
+        span_end: int = 0,
     ) -> bool:
         subj = _clean_term(subj_raw)
         obj = _clean_term(obj_raw)
@@ -663,24 +719,109 @@ def extract_propositions_from_text(
         ):
             return False
         final_rel = rel if polarity or rel.startswith("not_") else f"not_{rel}"
-        key = (subj, final_rel, obj, polarity)
-        if key in seen:
-            return False
-        seen.add(key)
+        eff_lang = language or _detect_clause_lang(sentence)
+        t_scope = temporal_scope
+        if not t_scope:
+            tm = _TEMPORAL_SCOPE_RE.search(sentence)
+            if tm:
+                t_scope = tm.group(0).strip()
+        eff_attr = attribution
+        eff_mod = modality
+        if not eff_attr:
+            am = _ATTRIBUTION_RE.match(sentence.strip())
+            if am:
+                eff_attr = (am.group("src1") or am.group("src2") or "").strip()
+                eff_mod = "reported"
+        if span_end <= span_start and sentence:
+            pos = text.find(sentence)
+            if pos >= 0:
+                span_start = pos
+                span_end = pos + len(sentence)
+
+        obs = ObservationProvenance(
+            source_file=source_file,
+            full_sentence=sentence,
+            language=eff_lang,
+            span_start=span_start,
+            span_end=span_end,
+            temporal_scope=t_scope,
+            attribution=eff_attr,
+            modality=eff_mod,
+            paragraph_idx=paragraph_idx,
+            sentence_idx=sentence_idx,
+        )
+        key = (subj, final_rel, obj, polarity, t_scope, eff_attr, eff_mod)
+        if key in seen_idx:
+            idx_prev = seen_idx[key]
+            prev = found[idx_prev]
+            found[idx_prev] = ExtractedProposition(
+                subject=prev.subject,
+                relation=prev.relation,
+                obj=prev.obj,
+                source_file=prev.source_file,
+                sentence=prev.sentence,
+                polarity=prev.polarity,
+                modifiers=prev.modifiers,
+                paragraph_idx=prev.paragraph_idx,
+                sentence_idx=prev.sentence_idx,
+                language=prev.language,
+                temporal_scope=prev.temporal_scope,
+                attribution=prev.attribution,
+                modality=prev.modality,
+                span_start=prev.span_start,
+                span_end=prev.span_end,
+                observations=(*prev.observations, obs),
+            )
+            return True
+        seen_idx[key] = len(found)
         found.append(
             ExtractedProposition(
                 subject=subj,
                 relation=final_rel,
                 obj=obj,
                 source_file=source_file,
-                sentence=sentence[:200],
+                sentence=sentence,
                 polarity=polarity,
                 modifiers=modifiers,
                 paragraph_idx=paragraph_idx,
                 sentence_idx=sentence_idx,
+                language=eff_lang,
+                temporal_scope=t_scope,
+                attribution=eff_attr,
+                modality=eff_mod,
+                span_start=span_start,
+                span_end=span_end,
+                observations=(obs,),
             )
         )
         return True
+
+    # Extract Markdown table row/column aligned propositions before prose splitting
+    table_headers: list[str] = []
+    for raw_ln in text.splitlines():
+        tm = _MD_TABLE_ROW_RE.match(raw_ln)
+        if not tm:
+            table_headers = []
+            continue
+        cells = [c.strip() for c in tm.group(1).split("|")]
+        if all(set(c.replace("-", "").replace(":", "").strip()) == set() for c in cells):
+            continue
+        if not table_headers:
+            table_headers = [_clean_term(c) or f"col_{i}" for i, c in enumerate(cells)]
+            continue
+        if len(cells) >= 2 and len(table_headers) >= 2:
+            row_subj = cells[0]
+            for col_i in range(1, min(len(cells), len(table_headers))):
+                col_rel = table_headers[col_i]
+                cell_val = cells[col_i]
+                if row_subj and col_rel and cell_val:
+                    _add(
+                        row_subj,
+                        col_rel,
+                        cell_val,
+                        raw_ln.strip(),
+                        language=_detect_clause_lang(raw_ln),
+                    )
 
     def _extract_clause_via_parser(
         clause: str,
@@ -923,9 +1064,13 @@ def extract_propositions_from_text(
             if len(sent) < 10 or len(sent) > max_len:
                 continue
 
-            sent_clean = (
-                _strip_intro_clause(sent) if include_extended else _INTRO_STRIP_RE.sub("", sent)
-            )
+            attrib_match = _ATTRIBUTION_RE.match(sent.strip())
+            if attrib_match is not None:
+                sent_clean = (attrib_match.group("body") or attrib_match.group("q") or sent).strip()
+            else:
+                sent_clean = (
+                    _strip_intro_clause(sent) if include_extended else _INTRO_STRIP_RE.sub("", sent)
+                )
 
             # Intra-paragraph & cross-paragraph pronoun / demonstrative / possessive coreference
             if include_extended:
@@ -1386,8 +1531,15 @@ def commit_propositions(
             tags=["t4_reading_curriculum", prop.relation, prop.source_file],
             properties={
                 "source_file": prop.source_file,
-                "sentence": prop.sentence[:160],
+                "sentence": prop.sentence,
+                "language": prop.language,
                 "polarity": prop.polarity,
+                "temporal_scope": prop.temporal_scope,
+                "attribution": prop.attribution,
+                "modality": prop.modality,
+                "span_start": prop.span_start,
+                "span_end": prop.span_end,
+                "observation_count": max(1, len(prop.observations)),
                 "modifiers": mod_dict,
             },
         )
@@ -1404,9 +1556,16 @@ def commit_propositions(
         base_props = {
             "source_file": prop.source_file,
             "relation": prop.relation,
+            "language": prop.language,
             "polarity": not is_neg,
+            "temporal_scope": prop.temporal_scope,
+            "attribution": prop.attribution,
+            "modality": prop.modality,
+            "span_start": prop.span_start,
+            "span_end": prop.span_end,
+            "observation_count": max(1, len(prop.observations)),
             "modifiers": mod_dict,
-            "sentence": prop.sentence[:160],
+            "sentence": prop.sentence,
         }
         if is_neg:
             pos_rel = prop.relation[4:] if prop.relation.startswith("not_") else prop.relation
@@ -1504,13 +1663,13 @@ def commit_propositions(
                 )
             last_event_by_para[para_key] = (prop.sentence_idx, belief.id)
 
-        if prop.relation == "is_a" and prop.polarity:
+        if prop.relation == "is_a" and prop.polarity and prop.modality != "reported":
             store_records.append(
                 LexicalOntologyRecord(
                     lemma=prop.subject.replace("_", " "),
                     pos="noun",
-                    language="en",
-                    definition=prop.sentence[:200],
+                    language=prop.language or "en",
+                    definition=prop.sentence[:240],
                     hypernyms=(prop.obj.replace("_", " "),),
                     domain="t4_reading",
                 )
@@ -1601,11 +1760,21 @@ def extract_procedural_definitions(
             rhs = m.group(3).strip()
             if not verb or verb in seen or not rhs:
                 break
+            if _SAFE_PROCEDURE_METACHAR_RE.search(verb) or _SAFE_PROCEDURE_METACHAR_RE.search(rhs):
+                continue
+            if verb in _BANNED_PROCEDURE_VERBS:
+                continue
             raw_steps = re.split(
                 r"\s*,?\s*\b(?:and\s+then|then|and)\b\s*,?\s*", rhs, flags=re.IGNORECASE
             )
             steps = [s.strip() for s in raw_steps if s.strip()]
-            if steps:
+            unsafe_step = False
+            for st in steps:
+                st_tok = _clean_term(st.split(None, 1)[0])
+                if not st_tok or st_tok in _BANNED_PROCEDURE_VERBS:
+                    unsafe_step = True
+                    break
+            if steps and not unsafe_step:
                 seen.add(verb)
                 out.append(ProceduralDefinition(verb, param_noun, steps, source_file, clean))
             break
@@ -1949,8 +2118,10 @@ class ReadingCurriculumIngestor:
             and Path(text_or_path).is_file()
         ):
             book_file = Path(text_or_path)
-            raw_text, label, stats.files_read = (
-                book_file.read_text(encoding="utf-8", errors="ignore"),
+            raw_bytes = book_file.read_bytes()[:20_000_000]
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            stats.decode_errors += raw_text.count("\ufffd")
+            label, stats.files_read = (
                 source_name or book_file.name,
                 1,
             )
