@@ -533,5 +533,91 @@
     },
     "unit_suite_0a41afee": "2276 passed, 2 skipped, 1 failed (965.18s; test_hb102 ttl=0.04 timing flake passed 1/1 on immediate isolated re-run)",
     "rust_concept_extract_tests_0a41afee": "15 passed, 0 failed (0.23s)"
+  },
+  "post_package_c": {
+    "head_commit_sha": "d4d0ac5a",
+    "commits": {
+      "c0_adr_0020": "3369c02a",
+      "c1_dialogue_lifecycle": "dc1b6b90",
+      "c2_lexical_revision_ess": "454a9b0e",
+      "c3_construction_trust_gates": "38fd2f24",
+      "c4_exit_gate_c_eval": "5351d4c1",
+      "query_purity_fix": "00fbea81",
+      "snapshot_cache_perf": "d4d0ac5a"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "manifest_sha256": "242e72d0b48ccf8eff09386ba822e6a45bfe67980c0510654bad459d3effdc36",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "baseline_passed": 180,
+      "baseline_accuracy": 0.3214,
+      "core_passed": 500,
+      "unseen_passed": 60,
+      "elapsed_ms": 1922.58,
+      "ms_per_case": 3.4332,
+      "failures": []
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "sample_efficiency_examples": 2,
+      "backward_transfer_retention": 1.0,
+      "by_track": {
+        "long_horizon": { "total": 6, "passed": 6 },
+        "lexical_revision": { "total": 3, "passed": 3 },
+        "poison_immunity": { "total": 3, "passed": 3 },
+        "compositional_learning": { "total": 1, "passed": 1 },
+        "trust_and_realization": { "total": 1, "passed": 1 }
+      },
+      "elapsed_ms": 5139.48,
+      "failures": []
+    },
+    "bench_profile_strict_d4d0ac5a": {
+      "decisional_p50_ms": 0.144,
+      "decisional_p95_ms": 0.260,
+      "wall_32x32_p50_ms": 6.52,
+      "wall_32x32_p95_ms": 26.55,
+      "wall_32x32_max_ms": 607.67,
+      "cpu_32x32_p50_ms": 4.50,
+      "cpu_32x32_p95_ms": 9.48,
+      "cpu_32x32_max_ms": 12.94,
+      "passed": true
+    },
+    "unit_suite_d4d0ac5a": "2290 passed, 2 skipped, 2 failed (954.52s; TestLA02DestinationWriteFenceLifetime waiter_ready_flag subprocess startup timeouts passed 4/4 on immediate isolated re-run in 29.65s)",
+    "rust_concept_extract_tests_d4d0ac5a": "15 passed, 0 failed (0.40s)"
   }
 }

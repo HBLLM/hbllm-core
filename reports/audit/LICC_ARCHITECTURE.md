@@ -1,6 +1,6 @@
 # HBLLM — Language Intelligence & Cognitive Communication (LICC) Architecture
 
-- **Branch & Verification Revision:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34`, Package A closure verified at `f8933a1d`/`1f859ae9`, Package B (`ADR 0019` `LICC-011`–`LICC-015`, `LICC-017` foundation) verified at `0a41afee`; **not merged into `master`**)
+- **Branch & Verification Revision:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34`, Package A closure verified at `f8933a1d`/`1f859ae9`, Package B verified at `0a41afee`, Package C (`ADR 0020`, `LICC-018`–`LICC-023`, `HB-073`) verified at `d4d0ac5a`; **not merged into `master`**)
 - **Invariants:** 100% LLM-free native runtime (`hbllm/hcir/**`), single canonical `TransactionManager` & signed `KernelTransactionEnvelope` strict-mode compatibility via `commit_authenticated_operations`, strict tenant/principal/session isolation, Meaning != Truth, Meaning != Permission.
 
 ---
@@ -63,9 +63,24 @@
 
 ---
 
-## 3. Remaining Staged Roadmap (Packages C–F)
+## 3. Work Package C Contracts (ADR 0020: Versioned Dialogue, Durable Lexical Revision & Trust Gates)
 
-- **Work Package C (`LICC-018`–`LICC-023`):** Persistent versioned discourse/task lifecycle, stable sense IDs & revision on correction (`grounded_lexicon.py`), independent-evidence scoring (`LICC-020` / `HB-073`), construction generalization & lifecycle gates.
-- **Work Package D (`LICC-023`–`LICC-025`):** Typed `ResponsePlan`, content planning, multi-paragraph grammatical realization + verifier, support-calibrated hybrid retrieval.
+### 3.1 Versioned Dialogue & Task Lifecycle (`core/dialogue_state.py`, `core/reference.py`, `runtime.py`, `dialogue_service.py`)
+- **`DialogueContextSnapshot` & `DialogueTurnEvent` (`context_version`, CAS `DialogueVersionConflictError`, `RLock`):** unifies social, assertion, query, command, clarification, correction, and retraction turns across all turn types with explicit `transition_status` (`completed`/`failed`/`partial`/`aborted`) and `memory_commit_status` (`committed`/`deferred`/`failed`/`skipped`).
+- **Session vs Opt-In Long-Term Isolation & Bounded Packing:** separates `session_only` turns from `long_term_opt_in` `EpisodeNode`s across `(tenant_id, principal_id, speaker_id, session_id)` ACLs, keeps read-only queries (`Query`/`Compare`/`without_mutation`) and `aborted` preflight turns free of working-graph mutations while maintaining O(1) snapshot cache + bounded 8-event node tail (`dialogue_p95 < 25ms`), extends `ReferenceResolver` history (`max_history=64`, `salience > 1e-6`) for 30+ turn delayed anaphors, and packs provenance-cited relevant episodes within token budgets via `retrieve_relevant_context()`.
+
+### 3.2 Durable Lexical Sense Revision & Independent Evidence (`acquisition/*`, `HB-073`)
+- **Scoped Canonical Sense Lifecycle (`grounded_lexicon.py`, `lexicon_acquisition_loop.py`):** keys committed `LexicalSense`s deterministically by `(tenant_id, language, token, target_type, target_id)` persisted as `ConceptNode(domain="lexical_sense")` across cold restarts; revises active senses monotonically with `version_history` instead of duplicating entries; synchronizes `correct_mistake()` to deprecate wrong committed senses (`NodeLifecycle.ARCHIVED` / `LexicalCandidateStatus.DEPRECATED`) across both `ground_token()` and `realize_target()` while preserving unrelated polysemous senses and archiving dependent constructions.
+- **Stable Content-Addressed Events & ESS Calibration (`lexical_hypothesis.py`, `scoring.py`, `cross_situational_learner.py`, `contrastive_learner.py`, `ostensive_teacher.py`):** computes deterministic `ev_<blake2b>` IDs bound to `(tenant, speaker, source, scene, token, lang, target, polarity, payload)`; deduplicates duplicate entities and shared scene targets once per scene; attenuates correlated repeat groups via Kish Effective Sample Size ($\rho=0.82$) and caps low-trust (`source_trust < 0.70`) single sources; validates finite weights, `target_id`/`target_type` alignment, temporal windows, and language-scoped contrasts (`HB-073` preserved).
+
+### 3.3 Compositional Constructions & Pragmatic/Generation Trust Gates (`construction_inducer.py`, `pragmatic_dialogue.py`, `synthesis_evolution.py`)
+- **`CompositionalConstructionLearner` & `ground_compositional_plan()`:** preserves multi-NP/VP/PP clause role structure without single-slot overwrites; stages induced typed `MeaningIR` constructions in strict quarantine (`NodeLifecycle.CREATED`), requires authenticated high-trust provenance, held-out compositional precision/recall (`>= 0.85`), counterexample rejection, and zero frozen-skill interference before `ACTIVE` promotion, with separate comprehension/generation metrics and atomic rollback.
+- **`PragmaticDialogueEngine` & `LearnedDiscourseRealizer` Gates:** enforces `(NodeLifecycle.ACTIVE, NodeLifecycle.VALIDATED)` lifecycle filtering, verified `SecurityLevel.SYSTEM` seed checks (closing spoofed `"construction_seed"` tag escalation), second-best act ambiguity margins, capability/tool escalation rejection, allowlisted `persist_slots`, routing guards preventing slotted social templates or unsupported questions from hijacking semantic parsing, active-template role-order & explicit polarity negation preservation, and authenticated idempotent `event_id`-bound feedback.
+
+---
+
+## 4. Remaining Staged Roadmap (Packages D–F)
+
+- **Work Package D (`LICC-024`–`LICC-025`):** Typed `ResponsePlan`, content planning, multi-paragraph grammatical realization + verifier, support-calibrated hybrid retrieval.
 - **Work Package E (`LICC-015`–`LICC-017`, `LICC-026`–`LICC-027`, `LICC-031`):** Document-structure MeaningIR extraction, sense-level bilingual ontology IDs, MeaningIR-backed translation (`LICC-016`), native Sinhala/Tamil/German/French grammar & corpus security bounds.
 - **Work Package F (`LICC-030`–`LICC-032`):** Execution/memory budgets across Rust & Python (`concept_extract`), differential parity, 2,000-case held-out benchmark & blind human rubric.
