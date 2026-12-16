@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 static TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_]+").expect("valid token regex"));
+    LazyLock::new(|| Regex::new(r"[\p{L}\p{M}\p{N}_]+").expect("valid token regex"));
 
 type ChannelTuple = (f64, f64, f64, f64, f64, Option<usize>);
 type HitTuple = (

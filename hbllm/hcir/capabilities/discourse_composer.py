@@ -134,84 +134,31 @@ class DiscourseComposer:
         if self._span_store is None or self._hybrid_span_index is None or not topic:
             return [], []
 
-        if self._hybrid_span_index.span_count(tenant_id) == 0:
-            loaded = 0
-            for tid, did in self._span_store.list_all_documents():
-                if tid != tenant_id:
-                    continue
-                for sp in self._span_store.list_document_spans(tid, did):
-                    txt = (
-                        self._span_store.read_span_text(tid, sp.span_id, include_overlap=False)
-                        or ""
-                    )
-                    if not txt.strip():
-                        continue
-                    self._hybrid_span_index.upsert_span(
-                        tenant_id=tid,
-                        span_id=sp.span_id,
-                        doc_id=sp.doc_id,
-                        ordinal=sp.ordinal,
-                        text=txt,
-                        symbols=sp.symbols,
-                        section_path=sp.section_path,
-                    )
-                    loaded += 1
-                    if loaded >= 2000:
-                        break
-                if loaded >= 2000:
-                    break
+        from hbllm.hcir.language.core.evidence_retrieval import VerifiedEvidenceRetriever
 
-        raw_toks = re.findall(r"[a-zA-Z0-9_-]{2,}", topic.lower())
-        kw_toks = [t for t in raw_toks if t not in _STOPWORDS] or raw_toks
-        kw_set = set(kw_toks)
-        proper = {
-            t.lower()
-            for t in re.findall(r"[A-Za-z][a-zA-Z0-9_-]{1,}", topic)
-            if t[0].isupper() and t.lower() not in _STOPWORDS
-        }
-        hits = self._hybrid_span_index.query(
-            tenant_id=tenant_id, query_text=" ".join(kw_toks), top_k=6
+        retriever = VerifiedEvidenceRetriever(
+            span_store=self._span_store,
+            hybrid_index=self._hybrid_span_index,
+            ontology_store=self._ontology_store,
         )
-        if not hits:
-            return [], []
-
-        ranked: list[tuple[int, float, Any, str]] = []
-        for hit in hits:
-            span_txt = (
-                self._span_store.read_span_text(tenant_id, hit.span_id, include_overlap=False) or ""
-            )
-            if not span_txt.strip():
-                continue
-            words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", span_txt.lower()))
-            score = len(kw_set & words) + 2 * len(proper & words)
-            ranked.append((score, float(getattr(hit, "score", 0.0)), hit, span_txt))
-        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
+        bundle = retriever.retrieve(
+            topic,
+            tenant_id=tenant_id,
+            target_subject=topic,
+            top_k=max(6, max_sentences * 2),
+            min_support_threshold=0.32,
+            require_anchor_match=True,
+        )
         sentences: list[str] = []
         doc_ids: list[str] = []
-        seen_sents: set[str] = set()
-        for _rank, _bm25, hit, span_txt in ranked[:2]:
-            doc_id = str(getattr(hit, "doc_id", ""))
-            if doc_id and doc_id not in doc_ids:
-                doc_ids.append(doc_id)
-            scored_sents: list[tuple[int, int, str]] = []
-            for idx, raw_sent in enumerate(_SENT_SPLIT_RE.split(span_txt)):
-                cleaned = re.sub(r"\s+", " ", raw_sent).strip()
-                if len(cleaned) < 25 or len(cleaned) > 260:
-                    continue
-                s_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", cleaned.lower()))
-                overlap = len(kw_set & s_words) + 2 * len(proper & s_words)
-                if overlap <= 0:
-                    continue
-                scored_sents.append((overlap, -idx, cleaned))
-            scored_sents.sort(reverse=True)
-            for _ov, _neg_i, s in scored_sents:
-                if s in seen_sents:
-                    continue
-                seen_sents.add(s)
-                sentences.append(s)
-                if len(sentences) >= max_sentences:
-                    return sentences, doc_ids
+        for match in bundle.supporting_hits:
+            if len(match.sentence) < 12 or len(match.sentence) > 320:
+                continue
+            sentences.append(match.sentence)
+            if match.doc_id and match.doc_id not in doc_ids:
+                doc_ids.append(match.doc_id)
+            if len(sentences) >= max_sentences:
+                break
         return sentences, doc_ids
 
     def _realize_snapshot_relations(

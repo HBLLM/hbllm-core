@@ -165,111 +165,88 @@ class DialogueService:
                         ex._explainer = None
         self.services.ontology_store = store
 
-    def _answer_from_span_store(
+    def _retrieve_evidence_bundle(
         self,
         query_text: str,
         *,
         target_subject: str | None = None,
-    ) -> tuple[str, int] | None:
-        """Retrieve grounded sentence excerpts from out-of-core spans for natural questions."""
+        language: str = "en",
+        meaning_ir: Any | None = None,
+        principal: Any | None = None,
+        turn_context: Any | None = None,
+        quote_only: bool = False,
+        top_k: int = 8,
+    ) -> Any | None:
+        """Retrieve support-calibrated evidence from out-of-core spans via VerifiedEvidenceRetriever."""
         span_store = getattr(self.services, "span_store", None)
         hybrid_index = getattr(self.services, "hybrid_span_index", None)
         if span_store is None or hybrid_index is None:
             return None
 
+        from hbllm.hcir.language.core.evidence_retrieval import VerifiedEvidenceRetriever
+
         tenant_id = getattr(self.config, "tenant_id", None) or "default"
-        if hybrid_index.span_count(tenant_id) == 0:
-            loaded = 0
-            for tid, did in span_store.list_all_documents():
-                if tid != tenant_id:
-                    continue
-                for sp in span_store.list_document_spans(tid, did):
-                    txt = span_store.read_span_text(tid, sp.span_id, include_overlap=False) or ""
-                    if not txt.strip():
-                        continue
-                    hybrid_index.upsert_span(
-                        tenant_id=tid,
-                        span_id=sp.span_id,
-                        doc_id=sp.doc_id,
-                        ordinal=sp.ordinal,
-                        text=txt,
-                        symbols=sp.symbols,
-                        section_path=sp.section_path,
-                    )
-                    loaded += 1
-                    if loaded >= 2000:
-                        break
-                if loaded >= 2000:
-                    break
-            if loaded == 0:
-                return None
+        retriever = VerifiedEvidenceRetriever(
+            span_store=span_store,
+            hybrid_index=hybrid_index,
+            ontology_store=getattr(self.services, "ontology_store", None),
+        )
+        principal_id = (
+            getattr(principal, "principal_id", None) or getattr(principal, "id", None)
+            if principal is not None
+            else None
+        )
+        auth_projects = (
+            getattr(principal, "authorized_project_ids", None) if principal is not None else None
+        )
+        session_id = getattr(turn_context, "session_id", None) if turn_context is not None else None
+        q_low = query_text.lower()
+        wants_quote = quote_only or any(
+            kw in q_low for kw in ("quote", "verbatim", "exact line", "exact excerpt")
+        )
+        return retriever.retrieve(
+            query_text,
+            tenant_id=tenant_id,
+            language=language,
+            target_subject=target_subject,
+            meaning_ir=meaning_ir,
+            authorized_project_ids=auth_projects,
+            principal_id=principal_id,
+            session_id=session_id,
+            top_k=top_k,
+            min_support_threshold=0.38,
+            quote_only=wants_quote,
+        )
 
-        raw_tokens = re.findall(r"[a-zA-Z0-9_-]{2,}", query_text.lower())
-        kw_tokens = [tok for tok in raw_tokens if tok not in _QUESTION_STOPWORDS]
-        kw_query = " ".join(kw_tokens) if kw_tokens else query_text.strip()
-        proper_nouns = {
-            tok.lower()
-            for idx, tok in enumerate(re.findall(r"[A-Za-z][a-zA-Z0-9_-]{1,}", query_text))
-            if idx > 0 and tok[0].isupper() and tok.lower() not in _QUESTION_STOPWORDS
-        }
-
-        candidates: list[str] = []
-        if kw_query:
-            candidates.append(kw_query)
-        if target_subject and target_subject.strip() and target_subject.strip() not in candidates:
-            candidates.append(target_subject.strip())
-        if query_text.strip() not in candidates:
-            candidates.append(query_text.strip())
-
-        hits: list[Any] = []
-        for search_q in candidates:
-            hits = hybrid_index.query(tenant_id=tenant_id, query_text=search_q, top_k=8)
-            if hits:
-                break
-        if not hits:
+    def _answer_from_span_store(
+        self,
+        query_text: str,
+        *,
+        target_subject: str | None = None,
+        language: str = "en",
+        principal: Any | None = None,
+        turn_context: Any | None = None,
+    ) -> tuple[str, int] | None:
+        """Retrieve verified sentence excerpts from out-of-core spans for natural questions."""
+        bundle = self._retrieve_evidence_bundle(
+            query_text,
+            target_subject=target_subject,
+            language=language,
+            principal=principal,
+            turn_context=turn_context,
+        )
+        if bundle is None:
+            return None
+        if bundle.is_contradicted:
+            return bundle.synthesized_answer, 0
+        if not bundle.is_known or not bundle.supporting_hits:
             return None
 
-        kw_set = set(kw_tokens or raw_tokens)
-        ranked_spans: list[tuple[int, float, Any, str]] = []
-        for hit in hits:
-            span_txt = (
-                span_store.read_span_text(tenant_id, hit.span_id, include_overlap=False) or ""
-            )
-            if not span_txt.strip():
-                continue
-            span_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", span_txt.lower()))
-            distinct_kw = len(kw_set & span_words)
-            proper_bonus = 2 * len(proper_nouns & span_words)
-            ranked_spans.append(
-                (distinct_kw + proper_bonus, float(getattr(hit, "score", 0.0)), hit, span_txt)
-            )
-        ranked_spans.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-        excerpts: list[str] = []
-        seen_sentences: set[str] = set()
-        for _rank, _score, hit, span_txt in ranked_spans[:2]:
-            scored_sents: list[tuple[int, int, str]] = []
-            for idx, sent in enumerate(_SENTENCE_SPLIT_RE.split(span_txt)):
-                cleaned = re.sub(r"\s+", " ", sent).strip()
-                if len(cleaned) < 20:
-                    continue
-                sent_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", cleaned.lower()))
-                overlap = len(kw_set & sent_words) + 2 * len(proper_nouns & sent_words)
-                scored_sents.append((overlap, -idx, cleaned))
-            scored_sents.sort(reverse=True)
-            chosen = (
-                [s for _, _, s in scored_sents[:2]] if scored_sents else [span_txt[:240].strip()]
-            )
-            for sent in chosen:
-                if sent in seen_sentences:
-                    continue
-                seen_sentences.add(sent)
-                snippet = sent if len(sent) <= 280 else sent[:277].rstrip() + "..."
-                excerpts.append(f"- {snippet} [Source: {hit.doc_id} ({hit.span_id})]")
-
-        if not excerpts:
-            return None
-        return "Based on ingested knowledge:\n" + "\n".join(excerpts), len(hits)
+        excerpts = [f"- {m.sentence} {m.citation}" for m in bundle.supporting_hits[:3]]
+        header = "Based on verified ingested evidence:\n" + "\n".join(excerpts)
+        if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+            header += f"\n\n[Coverage notice: {bundle.coverage.truncated_reason}]"
+        return header, len(bundle.supporting_hits)
 
     def _is_natural_question(self, text: str, *, language: str = "en") -> bool:
         """Detect interrogatives via punctuation, language profile cues, and HCIR query constructions."""
@@ -454,20 +431,61 @@ class DialogueService:
         ) or ("do not have recorded" in response_low or "no recorded knowledge" in response_low)
         if turn.is_success and is_knowledge_turn and query_unknown:
             subj = turn.epistemic_state.target_subject if turn.epistemic_state is not None else None
-            grounded = self._answer_from_span_store(turn.raw_input, target_subject=subj)
-            if grounded is not None:
-                from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+            bundle = self._retrieve_evidence_bundle(
+                turn.raw_input,
+                target_subject=subj,
+                language=turn.language,
+                meaning_ir=getattr(turn, "meaning_ir", None),
+                principal=principal,
+                turn_context=turn_context,
+            )
+            if bundle is not None and (bundle.is_known or bundle.is_contradicted):
+                from hbllm.hcir.language.core.epistemic_policy import (
+                    CognitiveEpistemicState,
+                    TruthState,
+                )
 
-                grounded_text, hit_count = grounded
+                if bundle.is_contradicted:
+                    grounded_text = bundle.synthesized_answer
+                    t_state = TruthState.CONFLICTED
+                    fresh_val = max(
+                        (h.freshness_score for h in bundle.contradicting_hits), default=1.0
+                    )
+                    sup_cnt = len(bundle.supporting_hits)
+                    con_cnt = len(bundle.contradicting_hits)
+                    conf_val = bundle.calibrated_confidence
+                    unc_val = bundle.uncertainty
+                    known_flag = False
+                else:
+                    excerpts = [f"- {m.sentence} {m.citation}" for m in bundle.supporting_hits[:3]]
+                    grounded_text = "Based on verified ingested evidence:\n" + "\n".join(excerpts)
+                    if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+                        grounded_text += (
+                            f"\n\n[Coverage notice: {bundle.coverage.truncated_reason}]"
+                        )
+                    t_state = TruthState.TRUE
+                    fresh_val = max(
+                        (h.freshness_score for h in bundle.supporting_hits), default=1.0
+                    )
+                    sup_cnt = len(bundle.supporting_hits)
+                    con_cnt = 0
+                    conf_val = bundle.calibrated_confidence
+                    unc_val = bundle.uncertainty
+                    known_flag = True
+
                 turn.response_text = grounded_text
                 if turn.epistemic_state is None:
                     turn.epistemic_state = CognitiveEpistemicState(
                         target_predicate="span_retrieval",
                         target_subject=turn.raw_input.strip(),
-                        is_known=True,
-                        confidence=0.80,
-                        uncertainty=0.20,
-                        support_count=max(1, hit_count),
+                        is_known=known_flag,
+                        confidence=conf_val,
+                        uncertainty=unc_val,
+                        support_count=sup_cnt,
+                        contradiction_count=con_cnt,
+                        freshness=fresh_val,
+                        truth_state=t_state,
+                        conflict=1.0 if bundle.is_contradicted else 0.0,
                         raw_belief_value=grounded_text,
                         provenance="out_of_core_span_store",
                     )
@@ -476,12 +494,15 @@ class DialogueService:
                         target_predicate=turn.epistemic_state.target_predicate,
                         target_subject=turn.epistemic_state.target_subject,
                         target_object=turn.epistemic_state.target_object,
-                        is_known=True,
-                        confidence=0.80,
-                        uncertainty=0.20,
-                        support_count=max(1, hit_count),
-                        freshness=turn.epistemic_state.freshness,
+                        is_known=known_flag,
+                        confidence=conf_val,
+                        uncertainty=unc_val,
+                        support_count=sup_cnt,
+                        contradiction_count=con_cnt,
+                        freshness=fresh_val,
                         source_quality=turn.epistemic_state.source_quality,
+                        truth_state=t_state,
+                        conflict=1.0 if bundle.is_contradicted else 0.0,
                         raw_belief_value=grounded_text,
                         provenance="out_of_core_span_store",
                         semantic_degree=turn.epistemic_state.semantic_degree,
@@ -887,11 +908,32 @@ class DialogueService:
             ):
                 pass
             if not turn.is_success and self._is_natural_question(text, language=language):
-                grounded = self._answer_from_span_store(text)
-                if grounded is not None:
-                    from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+                bundle = self._retrieve_evidence_bundle(
+                    text,
+                    language=language,
+                    principal=principal,
+                    turn_context=turn_ctx,
+                )
+                if bundle is not None and (bundle.is_known or bundle.is_contradicted):
+                    from hbllm.hcir.language.core.epistemic_policy import (
+                        CognitiveEpistemicState,
+                        TruthState,
+                    )
 
-                    grounded_text, hit_count = grounded
+                    if bundle.is_contradicted:
+                        grounded_text = bundle.synthesized_answer
+                    else:
+                        excerpts = [
+                            f"- {m.sentence} {m.citation}" for m in bundle.supporting_hits[:3]
+                        ]
+                        grounded_text = "Based on verified ingested evidence:\n" + "\n".join(
+                            excerpts
+                        )
+                        if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+                            grounded_text += (
+                                f"\n\n[Coverage notice: {bundle.coverage.truncated_reason}]"
+                            )
+
                     span_turn = LanguageTurnResult(
                         raw_input=text,
                         language=language,
@@ -904,10 +946,18 @@ class DialogueService:
                         epistemic_state=CognitiveEpistemicState(
                             target_predicate="span_retrieval",
                             target_subject=text.strip(),
-                            confidence=0.80,
-                            uncertainty=0.20,
-                            support_count=max(1, hit_count),
-                            is_known=True,
+                            confidence=bundle.calibrated_confidence,
+                            uncertainty=bundle.uncertainty,
+                            support_count=len(bundle.supporting_hits),
+                            contradiction_count=len(bundle.contradicting_hits),
+                            freshness=max(
+                                (h.freshness_score for h in bundle.supporting_hits), default=1.0
+                            ),
+                            truth_state=(
+                                TruthState.CONFLICTED if bundle.is_contradicted else TruthState.TRUE
+                            ),
+                            conflict=1.0 if bundle.is_contradicted else 0.0,
+                            is_known=bundle.is_known,
                             raw_belief_value=grounded_text,
                             provenance="out_of_core_span_store",
                         ),
