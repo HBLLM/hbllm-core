@@ -15,6 +15,7 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,60 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
 
 logger = logging.getLogger(__name__)
+
+
+class IngestionOrigin(StrEnum):
+    """Trust tier indicating where ingested text/propositions originated."""
+
+    TRUSTED_CURRICULUM = "trusted_curriculum"
+    DIALOGUE_PROSE = "dialogue_prose"
+    EXTERNAL_WEB = "external_web"
+    USER_ASSERTION = "user_assertion"
+
+
+@dataclass(frozen=True)
+class IngestionWritePolicy:
+    """Governance policy controlling durable commits per ingestion origin."""
+
+    allow_active_skills: bool = True
+    allow_system_grant_fallback: bool = True
+    allow_persistent_commit: bool = True
+    default_skill_lifecycle: NodeLifecycle = NodeLifecycle.ACTIVE
+
+    @classmethod
+    def for_origin(cls, origin: IngestionOrigin) -> IngestionWritePolicy:
+        if origin == IngestionOrigin.TRUSTED_CURRICULUM:
+            return cls(
+                allow_active_skills=True,
+                allow_system_grant_fallback=True,
+                allow_persistent_commit=True,
+                default_skill_lifecycle=NodeLifecycle.ACTIVE,
+            )
+        if origin == IngestionOrigin.USER_ASSERTION:
+            return cls(
+                allow_active_skills=False,
+                allow_system_grant_fallback=True,
+                allow_persistent_commit=True,
+                default_skill_lifecycle=NodeLifecycle.CREATED,
+            )
+        return cls(
+            allow_active_skills=False,
+            allow_system_grant_fallback=False,
+            allow_persistent_commit=True,
+            default_skill_lifecycle=NodeLifecycle.CREATED,
+        )
+
+
+@dataclass(frozen=True)
+class StoreReconciliationCounts:
+    """Diagnostics tracking graph-first commit and synchronized ontology store writes."""
+
+    nodes_committed: int = 0
+    edges_committed: int = 0
+    store_entries_upserted: int = 0
+    store_hypernyms_added: int = 0
+    graph_commit_failed: bool = False
+
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _IS_A_RE = re.compile(
@@ -1110,8 +1165,13 @@ def commit_propositions(
     link_temporal_events: bool = True,
     strict: bool = False,
     epistemic_modality: Any | None = None,
+    origin: IngestionOrigin = IngestionOrigin.TRUSTED_CURRICULUM,
+    policy: IngestionWritePolicy | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
+
+    Commits HCIR graph batches first and only writes secondary ontology-store
+    records when all graph batches succeed (preventing split-brain orphans).
 
     Returns ``(nodes_committed, edges_committed, store_hypernyms_added)``.
     When ``strict`` is True a rejected or raising batch raises
@@ -1131,6 +1191,7 @@ def commit_propositions(
             EpistemicModality.HYPOTHETICAL,
         ):
             return (0, 0, 0)
+    eff_policy = policy or IngestionWritePolicy.for_origin(origin)
     target_ws = (
         getattr(workspace, "persistent", None)
         if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")
@@ -1147,7 +1208,11 @@ def commit_propositions(
     effective_grant = (
         grant
         if grant is not None
-        else (getattr(workspace, "system_grant", None) or getattr(target_ws, "system_grant", None))
+        else (
+            (getattr(workspace, "system_grant", None) or getattr(target_ws, "system_grant", None))
+            if eff_policy.allow_system_grant_fallback
+            else None
+        )
     )
 
     def _qnode(nd: Any) -> None:
@@ -1372,29 +1437,34 @@ def commit_propositions(
                 )
             )
 
-    store_hypernyms_added = 0
-    if ontology_store is not None and store_records:
-        _, store_hypernyms_added = ontology_store.upsert_many(
-            store_records, source=author, preserve_existing=True
-        )
-
-    def _commit_batches(ops_list: list[TransactionOperation]) -> int:
+    def _commit_batches(ops_list: list[TransactionOperation]) -> tuple[int, bool]:
         cnt = 0
+        all_ok = True
         for i in range(0, len(ops_list), batch_size):
             batch = ops_list[i : i + batch_size]
             tx = target_ws.commit_operations(batch, author=author, grant=effective_grant)
             if getattr(tx, "is_committed", False):
                 cnt += len(batch)
-            elif strict:
-                from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+            else:
+                all_ok = False
+                if strict:
+                    from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 
-                raise HCIRPersistenceError(
-                    str(getattr(tx, "id", "") or ""),
-                    str(getattr(tx, "rejection_reason", None) or "transaction rejected"),
-                )
-        return cnt
+                    raise HCIRPersistenceError(
+                        str(getattr(tx, "id", "") or ""),
+                        str(getattr(tx, "rejection_reason", None) or "transaction rejected"),
+                    )
+        return cnt, all_ok
 
-    return _commit_batches(node_ops), _commit_batches(edge_ops), store_hypernyms_added
+    nodes_committed, nodes_ok = _commit_batches(node_ops)
+    edges_committed, edges_ok = _commit_batches(edge_ops)
+    store_hypernyms_added = 0
+    if nodes_ok and edges_ok and ontology_store is not None and store_records:
+        _, store_hypernyms_added = ontology_store.upsert_many(
+            store_records, source=author, preserve_existing=True
+        )
+
+    return nodes_committed, edges_committed, store_hypernyms_added
 
 
 @dataclass(frozen=True)
@@ -1597,10 +1667,28 @@ def commit_procedural_definitions(
     source_label: str = "reading",
     tenant_id: str | None = None,
     epistemic_modality: Any | None = None,
+    origin: IngestionOrigin = IngestionOrigin.TRUSTED_CURRICULUM,
+    policy: IngestionWritePolicy | None = None,
 ) -> int:
-    """Extract and transactionally commit procedural definitions as `SkillNode` + `ConstructionNode`."""
+    """Extract and transactionally commit procedural definitions when allowed by IngestionWritePolicy."""
     from hbllm.hcir.types import EpistemicModality
     from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    eff_origin = origin
+    if origin == IngestionOrigin.TRUSTED_CURRICULUM and source_label in (
+        "dialogue_prose",
+        "untrusted_dialogue",
+        "external_web",
+    ):
+        eff_origin = IngestionOrigin.DIALOGUE_PROSE
+    eff_policy = policy or IngestionWritePolicy.for_origin(eff_origin)
+    if not eff_policy.allow_active_skills:
+        logger.debug(
+            "Blocked untrusted active skill/construction compilation from origin=%s source=%s",
+            eff_origin.value,
+            source_label,
+        )
+        return 0
 
     if epistemic_modality is not None:
         mod_val = (
@@ -1626,7 +1714,15 @@ def commit_procedural_definitions(
     )
     if not ops:
         return 0
-    effective_grant = grant if grant is not None else (workspace.system_grant if is_tw else None)
+    effective_grant = (
+        grant
+        if grant is not None
+        else (
+            (workspace.system_grant if is_tw else None)
+            if eff_policy.allow_system_grant_fallback
+            else None
+        )
+    )
     res = target_ws.commit_operations(ops, author=author, grant=effective_grant, tenant_id=tid)
     return len(ops) if res.is_committed else 0
 

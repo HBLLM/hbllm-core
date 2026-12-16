@@ -810,13 +810,12 @@ class OntologyBootstrapper:
         t0 = time.perf_counter()
         stats = BootstrapStats(source=source, records_processed=len(records))
 
-        if ontology_store is not None:
-            stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
-            stats.extra["store_entries_upserted"] = stored_entries
-            stats.extra["store_hypernym_edges"] = stored_edges
-
         ws_records = records[:workspace_limit] if workspace_limit is not None else records
         if workspace is None or not ws_records:
+            if ontology_store is not None:
+                stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
+                stats.extra["store_entries_upserted"] = stored_entries
+                stats.extra["store_hypernym_edges"] = stored_edges
             stats.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return stats
 
@@ -883,18 +882,32 @@ class OntologyBootstrapper:
                         )
                     )
 
-        # Commit nodes first in batches, then edges in batches
+        # Commit nodes first in batches, then edges in batches (graph-first reconciliation)
+        all_graph_committed = True
         for i in range(0, len(ops), batch_size):
             batch = ops[i : i + batch_size]
             receipt = workspace.commit_operations(batch, author=author, grant=grant)
             if getattr(receipt, "is_committed", False):
                 stats.concepts_committed += len(batch)
+            else:
+                all_graph_committed = False
 
         for i in range(0, len(edge_ops), batch_size):
             batch = edge_ops[i : i + batch_size]
             receipt = workspace.commit_operations(batch, author=author, grant=grant)
             if getattr(receipt, "is_committed", False):
                 stats.edges_committed += len(batch)
+            else:
+                all_graph_committed = False
+
+        stats.extra["graph_commit_failed"] = not all_graph_committed
+        if all_graph_committed and ontology_store is not None:
+            stored_entries, stored_edges = ontology_store.upsert_many(records, source=source)
+            stats.extra["store_entries_upserted"] = stored_entries
+            stats.extra["store_hypernym_edges"] = stored_edges
+        elif ontology_store is not None:
+            stats.extra["store_entries_upserted"] = 0
+            stats.extra["store_hypernym_edges"] = 0
 
         if lexicon is not None:
             stats.lexicon_entries_added = self.hydrate_lexicon(workspace, lexicon, language="en")

@@ -354,8 +354,8 @@ class MemoryCapabilityExecutor:
             return {"ok": False, "error": f"Memory recall failed: {exc}"}
 
     async def _exec_memory_forget(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Mark a memory entry as forgotten (soft-delete via tag)."""
-        content = str(params.get("content", "")).strip()
+        """Transactionally retract matching memory entries across HCIR workspace tiers."""
+        content = str(params.get("content", params.get("query", ""))).strip()
         if not content:
             return {"ok": False, "error": "memory.forget requires 'content'"}
 
@@ -364,18 +364,76 @@ class MemoryCapabilityExecutor:
             return {"ok": False, "error": "No memory backend available"}
 
         try:
-            results = await backend.search_across_memory_types(content, limit=5)
+            results = await backend.search_across_memory_types(content, limit=25)
+            if not results:
+                normalized = content.lower()
+                for prefix in ("the ", "a ", "an ", "about ", "for "):
+                    if normalized.startswith(prefix):
+                        stripped = content[len(prefix) :].strip()
+                        results = await backend.search_across_memory_types(stripped, limit=25)
+                        if results:
+                            break
             if not results:
                 return {
                     "ok": True,
                     "action": "not_found",
+                    "matches": 0,
+                    "forgotten": 0,
                     "content": f"I have no memories matching '{content}' to forget.",
                 }
+
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+            target_ids = {str(r["id"]) for r in results if r.get("id")}
+            workspaces: list[Any] = []
+            seen_ws: set[int] = set()
+            if self._tiered_workspace is not None:
+                for tier_name in ("persistent", "brain", "working_state"):
+                    ws = getattr(self._tiered_workspace, tier_name, None)
+                    if ws is not None and id(ws) not in seen_ws:
+                        workspaces.append(ws)
+                        seen_ws.add(id(ws))
+            tenant_id = getattr(backend, "_resolve_tenant", lambda x: "default")(
+                params.get("tenant_id")
+            )
+            b_ws = backend._workspace_for(tenant_id) if hasattr(backend, "_workspace_for") else None
+            if b_ws is not None and id(b_ws) not in seen_ws:
+                workspaces.append(b_ws)
+
+            removed_ids: set[str] = set()
+            for ws in workspaces:
+                g = getattr(ws, "graph", None)
+                if g is None or not hasattr(ws, "commit_operations"):
+                    continue
+                to_remove = [nid for nid in target_ids if g.get_node(nid) is not None]
+                if not to_remove:
+                    continue
+                ops = [
+                    TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=nid)
+                    for nid in to_remove
+                ]
+                grant = getattr(self._tiered_workspace, "system_grant", None) or getattr(
+                    ws, "system_grant", None
+                )
+                tx = ws.commit_operations(
+                    ops,
+                    author="memory_forget",
+                    grant=grant,
+                    tenant_id=getattr(ws, "tenant_id", None) or tenant_id,
+                )
+                if getattr(tx, "is_committed", False):
+                    removed_ids.update(to_remove)
+
+            forgotten_count = len(removed_ids)
             return {
                 "ok": True,
-                "action": "acknowledged",
+                "action": "forgotten",
                 "matches": len(results),
-                "content": f"Acknowledged. I found {len(results)} matching memories.",
+                "forgotten": forgotten_count,
+                "forgotten_ids": sorted(removed_ids),
+                "content": (
+                    f"Acknowledged. Forgotten {forgotten_count} matching memories for '{content}'."
+                ),
             }
         except Exception as exc:
             return {"ok": False, "error": f"Memory forget failed: {exc}"}

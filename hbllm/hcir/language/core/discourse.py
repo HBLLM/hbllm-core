@@ -205,8 +205,20 @@ class ExpositoryProseProcessor:
         parser: Any | None = None,
         source_label: str = "dialogue_prose",
         turn_context: Any | None = None,
+        origin: Any | None = None,
     ) -> ExpositoryIngestionSummary:
         """Extract extended propositions and commit Concept/Belief/Edge nodes transactionally."""
+        from hbllm.hcir.language.reading_curriculum import IngestionOrigin
+
+        eff_origin = (
+            origin
+            if origin is not None
+            else (
+                IngestionOrigin.DIALOGUE_PROSE
+                if source_label in ("dialogue_prose", "untrusted_dialogue")
+                else IngestionOrigin.TRUSTED_CURRICULUM
+            )
+        )
         props = extract_propositions_from_text(
             text,
             source_file=source_label,
@@ -223,7 +235,12 @@ class ExpositoryProseProcessor:
             else getattr(workspace, "system_grant", None)
         )
         proc_committed = commit_procedural_definitions(
-            text, target_ws, grant=grant, author="discourse_expository", source_label=source_label
+            text,
+            target_ws,
+            grant=None if eff_origin == IngestionOrigin.DIALOGUE_PROSE else grant,
+            author="discourse_expository",
+            source_label=source_label,
+            origin=eff_origin,
         )
         if not props:
             if tiered_workspace is not None and proc_committed > 0:
@@ -241,6 +258,11 @@ class ExpositoryProseProcessor:
             ontology_store=ontology_store,
             grant=grant,
             author="discourse_expository",
+            origin=(
+                IngestionOrigin.USER_ASSERTION
+                if eff_origin == IngestionOrigin.DIALOGUE_PROSE
+                else eff_origin
+            ),
         )
         nodes_committed += proc_committed
         if tiered_workspace is not None and hasattr(tiered_workspace, "notify_commit"):

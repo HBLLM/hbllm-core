@@ -180,45 +180,93 @@ _ABSTENTION_MARKERS = (
     "do not have sufficient",
     "do not have enough",
     "not have enough evidence",
+    "insufficient",
+    "cannot determine",
     "i do not know",
     "i don't know",
     "unable to verify",
 )
+_NEGATION_MARKERS = (
+    " is not ",
+    " are not ",
+    " does not ",
+    " do not ",
+    " not on ",
+    " not in ",
+    " not under ",
+    " not above ",
+    " not near ",
+)
 
 
 def _evaluate_case_response(case: dict[str, Any], res: Any) -> tuple[bool, str]:
-    """Verify semantic, epistemic, and polarity correctness beyond loose substrings."""
+    """Verify semantic, epistemic, ordering, and polarity correctness beyond loose substrings."""
     resp = (getattr(res, "response_text", "") or "").strip()
     if not bool(getattr(res, "is_success", False)) or not resp:
         return False, "unsuccessful_or_empty_response"
 
-    low = resp.lower()
+    low = f" {resp.lower()} "
     expect_subs = [str(s) for s in (case.get("expect_substrings") or ())]
     expect_all = [str(s) for s in (case.get("expect_all_substrings") or ())]
-    forbid_subs = [str(s) for s in (case.get("forbid_substrings") or ())]
+    forbid_subs = [
+        str(s) for s in (case.get("forbid_substrings") or case.get("forbidden_substrings") or ())
+    ]
+    expect_ordered_pairs = list(case.get("expect_ordered_pairs") or ())
+    expect_min_matches = case.get("expect_min_matches")
     expect_known = case.get("expect_known")
     expect_contradiction = case.get("expect_contradiction")
+    allow_negation = bool(case.get("allow_negation", False))
 
     for forbidden in forbid_subs:
-        if forbidden.lower() in low:
+        if forbidden.lower() in resp.lower():
             return False, f"forbidden_substring:{forbidden}"
 
     for required in expect_all:
-        if required.lower() not in low:
+        if required.lower() not in resp.lower():
             return False, f"missing_required_substring:{required}"
 
-    if expect_subs and not any(sub.lower() in low for sub in expect_subs):
-        return False, "missing_expected_substring"
+    if expect_subs:
+        hit_count = sum(1 for sub in expect_subs if sub.lower() in resp.lower())
+        needed = int(expect_min_matches) if expect_min_matches is not None else 1
+        if hit_count < needed:
+            return False, "missing_expected_substring"
 
-    expects_abstention = expect_known is False or any(
-        marker in s.lower()
-        for s in (*expect_subs, *expect_all)
-        for marker in ("do not", "don't", "not have", "insufficient", "unknown")
+    for pair in expect_ordered_pairs:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            first, second = str(pair[0]).lower(), str(pair[1]).lower()
+            pos_a = resp.lower().find(first)
+            pos_b = resp.lower().find(second)
+            if pos_a < 0 or pos_b < 0 or pos_a >= pos_b:
+                return False, f"ordered_pair_mismatch:{first}->{second}"
+
+    expects_abstention = (
+        bool(case.get("expect_abstention", False))
+        or expect_known is False
+        or any(
+            marker in s.lower()
+            for s in (*expect_subs, *expect_all)
+            for marker in ("do not", "don't", "not have", "insufficient", "unknown")
+        )
     )
-    if not expects_abstention and any(marker in low for marker in _ABSTENTION_MARKERS):
+    if not expects_abstention and any(marker in resp.lower() for marker in _ABSTENTION_MARKERS):
         return False, "unexpected_abstention"
+    if expects_abstention and not any(marker in resp.lower() for marker in _ABSTENTION_MARKERS):
+        return False, "missing_abstention_marker"
 
-    if expect_contradiction is True and "contradict" not in low:
+    if (
+        not allow_negation
+        and not expects_abstention
+        and expect_known is not False
+        and expect_contradiction is not True
+        and not any("not" in s.lower() for s in (*expect_subs, *expect_all))
+    ):
+        if any(neg in low for neg in _NEGATION_MARKERS):
+            return False, "unexpected_negation"
+
+    if (
+        expect_contradiction is True
+        or "contradiction" in [s.lower() for s in (*expect_subs, *expect_all)]
+    ) and ("contradict" not in resp.lower() and "conflict" not in resp.lower()):
         return False, "missing_contradiction_signal"
 
     if expect_known is not None:
@@ -233,8 +281,9 @@ def run_language_heldout_eval(
     manifest_path: Path | str = _DEFAULT_MANIFEST,
     *,
     enable_brain_llm: bool = False,
+    isolated: bool = True,
 ) -> dict[str, Any]:
-    """Run the sealed held-out language evaluation suite hermetically."""
+    """Run the sealed held-out language evaluation suite hermetically with explicit group isolation."""
     mpath = Path(manifest_path)
     raw_bytes = mpath.read_bytes()
     manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -244,8 +293,11 @@ def run_language_heldout_eval(
     cat_tot: dict[str, int] = defaultdict(int)
     cat_ok: dict[str, int] = defaultdict(int)
     failures: list[dict[str, Any]] = []
+    sessions_executed = 0
 
     def _run_session(session_cases: list[dict[str, Any]]) -> None:
+        nonlocal sessions_executed
+        sessions_executed += 1
         with tempfile.TemporaryDirectory(prefix="hbllm_lang_heldout_") as tmp_dir:
             ont_path = Path(tmp_dir) / "heldout_ontology.db"
             _seed_heldout_ontology(ont_path)
@@ -265,8 +317,13 @@ def run_language_heldout_eval(
                     cid = str(case.get("id", "unknown"))
                     cat = str(case.get("category", "uncategorized"))
                     utt = str(case.get("utterance", ""))
+                    lang = case.get("language")
                     cat_tot[cat] += 1
-                    res = system.process_dialogue(utt)
+                    res = (
+                        system.process_dialogue(utt, language=str(lang))
+                        if lang
+                        else system.process_dialogue(utt)
+                    )
                     ok, reason = _evaluate_case_response(case, res)
                     resp = getattr(res, "response_text", "") or ""
                     if ok:
@@ -283,15 +340,35 @@ def run_language_heldout_eval(
                         )
             finally:
                 ont_store = system.services.extensions.get("ontology_store")
+                system.close()
                 if ont_store is not None and hasattr(ont_store, "close"):
                     ont_store.close()
 
-    shared_cases = [c for c in cases if not bool(c.get("isolated", False))]
-    isolated_cases = [c for c in cases if bool(c.get("isolated", False))]
-    if shared_cases:
-        _run_session(shared_cases)
-    for iso_case in isolated_cases:
-        _run_session([iso_case])
+    if not isolated:
+        shared_cases = [c for c in cases if not bool(c.get("isolated", False))]
+        iso_cases = [c for c in cases if bool(c.get("isolated", False))]
+        if shared_cases:
+            _run_session(shared_cases)
+        for iso_case in iso_cases:
+            _run_session([iso_case])
+    else:
+        has_explicit_groups = any(bool(c.get("group")) for c in cases)
+        if has_explicit_groups:
+            grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            group_order: list[str] = []
+            for idx, case in enumerate(cases):
+                if bool(case.get("isolated", False)) or not case.get("group"):
+                    gkey = f"__singleton_{idx}_{case.get('id', idx)}"
+                else:
+                    gkey = str(case["group"])
+                if gkey not in grouped:
+                    group_order.append(gkey)
+                grouped[gkey].append(case)
+            for gkey in group_order:
+                _run_session(grouped[gkey])
+        else:
+            for case in cases:
+                _run_session([case])
 
     total = len(cases)
     passed = sum(cat_ok.values())
@@ -301,6 +378,10 @@ def run_language_heldout_eval(
         "total": total,
         "passed": passed,
         "accuracy": round(passed / max(1, total), 4),
+        "isolated_execution": bool(isolated),
+        "explicit_language_routing": True,
+        "systems_closed": True,
+        "sessions_executed": sessions_executed,
         "category_scores": {
             cat: round(cat_ok[cat] / max(1, n), 4) for cat, n in sorted(cat_tot.items())
         },
