@@ -8,20 +8,20 @@ be seeded and trained without changing cognitive core code.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TypologyConfig(BaseModel):
     """Typological parameters governing clausal syntax and word order."""
 
-    word_order: str = "SVO"  # "SVO", "SOV", "VSO"
-    adposition_type: str = "preposition"  # "preposition" | "postposition"
-    wh_movement: str = "front"  # "front" | "in_situ"
-    yes_no_strategy: str = "inversion"  # "inversion" | "particle" | "tag"
-    copula_style: str = (
-        "explicit_verb"  # "explicit_verb" | "zero_copula" | "postpositional_particle"
+    word_order: Literal["SVO", "SOV", "VSO"] = "SVO"
+    adposition_type: Literal["preposition", "postposition"] = "preposition"
+    wh_movement: Literal["front", "in_situ"] = "front"
+    yes_no_strategy: Literal["inversion", "particle", "tag"] = "inversion"
+    copula_style: Literal["explicit_verb", "zero_copula", "postpositional_particle"] = (
+        "explicit_verb"
     )
     has_articles: bool = True
     case_marking: bool = False  # e.g., accusative/dative suffixes or postpositions
@@ -102,12 +102,43 @@ class RealizationTemplates(BaseModel):
     understood_assertion: str = "Understood."
     assertion_acknowledged: str = "Understood."
 
+    @model_validator(mode="after")
+    def _validate_template_placeholders(self) -> RealizationTemplates:
+        """Ensure template slots match safe expected variables without stray format fields."""
+        allowed = {
+            "theme",
+            "location",
+            "adposition",
+            "subject",
+            "definition",
+            "effect",
+            "cause",
+            "target",
+            "step",
+        }
+        import string
+
+        fmt = string.Formatter()
+        for fname in self.__class__.model_fields:
+            tpl = getattr(self, fname)
+            try:
+                fields = {
+                    field_name for _, field_name, _, _ in fmt.parse(tpl) if field_name is not None
+                }
+            except ValueError as exc:
+                raise ValueError(f"Invalid template format in '{fname}': {exc}") from exc
+            unknown = fields - allowed
+            if unknown:
+                raise ValueError(f"Unknown template placeholder(s) in '{fname}': {sorted(unknown)}")
+        return self
+
 
 class LanguageProfile(BaseModel):
     """Complete declarative definition of a natural language frontend for HCIR."""
 
     iso_code: str
     name: str
+    profile_version: str = "1.0.0"
     typology: TypologyConfig = Field(default_factory=TypologyConfig)
     closed_class: ClosedClassLexicon = Field(default_factory=ClosedClassLexicon)
     morphology: MorphologyConfig = Field(default_factory=MorphologyConfig)
@@ -129,3 +160,64 @@ class LanguageProfile(BaseModel):
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+
+
+LANGUAGE_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
+    "en": {
+        "parse": "compositional_meaning_ir_v1",
+        "generate": "epistemic_calibrated_templates",
+        "translate": "frame_transfer_experimental",
+        "dialogue": "verified_preflight_turn_context",
+        "morphology": "grapheme_nfc_and_affix",
+        "evaluation": "heldout_24_dev_15_b_dev",
+    },
+    "si": {
+        "parse": "profile_universal_bounded",
+        "generate": "profile_templates_verified",
+        "translate": "frame_transfer_limited",
+        "dialogue": "script_routed_basic",
+        "morphology": "unicode_grapheme_nfc",
+        "evaluation": "multilingual_heldout_subset",
+    },
+    "ta": {
+        "parse": "profile_universal_bounded",
+        "generate": "profile_templates_verified",
+        "translate": "frame_transfer_limited",
+        "dialogue": "script_routed_basic",
+        "morphology": "unicode_grapheme_nfc",
+        "evaluation": "multilingual_heldout_subset",
+    },
+    "de": {
+        "parse": "profile_experimental",
+        "generate": "profile_templates_unverified",
+        "translate": "frame_transfer_experimental",
+        "dialogue": "unsupported",
+        "morphology": "profile_stemming_only",
+        "evaluation": "p0_polarity_check_only",
+    },
+    "fr": {
+        "parse": "profile_experimental",
+        "generate": "profile_templates_unverified",
+        "translate": "frame_transfer_experimental",
+        "dialogue": "unsupported",
+        "morphology": "profile_stemming_only",
+        "evaluation": "p0_polarity_check_only",
+    },
+}
+
+
+def get_language_capabilities(iso_code: str) -> dict[str, str]:
+    """Return the verified capability matrix entry for *iso_code* without overclaiming."""
+    return dict(
+        LANGUAGE_CAPABILITY_MATRIX.get(
+            (iso_code or "").strip().lower(),
+            {
+                "parse": "unsupported",
+                "generate": "unsupported",
+                "translate": "unsupported",
+                "dialogue": "unsupported",
+                "morphology": "unsupported",
+                "evaluation": "none",
+            },
+        )
+    )

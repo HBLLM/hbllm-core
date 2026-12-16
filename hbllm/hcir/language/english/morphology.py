@@ -231,9 +231,9 @@ class EnglishMorphology:
     ) -> None:
         self._lexicon = lexicon or EnglishLexicon()
         self._normalizer = normalizer or OrthographicNormalizer(lexicon=self._lexicon)
-        self._ed_suffix_bias_cache: tuple[int, dict[tuple[bool, str], tuple[int, int]]] | None = (
-            None
-        )
+        self._ed_suffix_bias_cache: (
+            tuple[tuple[int, int], dict[tuple[bool, str], tuple[int, int]]] | None
+        ) = None
         self._irregular_verbs = {
             "is": ("be", "present", "3s"),
             "are": ("be", "present", "pl"),
@@ -330,7 +330,8 @@ class EnglishMorphology:
     def _get_ed_suffix_bias(self) -> dict[tuple[bool, str], tuple[int, int]]:
         """Compute verb-only ``(silent_e_count, bare_count)`` suffix statistics keyed by CVC shape."""
         words = self._lexicon.base_words()
-        if self._ed_suffix_bias_cache is not None and self._ed_suffix_bias_cache[0] == len(words):
+        sig = (int(getattr(self._lexicon, "revision", 0)), len(words))
+        if self._ed_suffix_bias_cache is not None and self._ed_suffix_bias_cache[0] == sig:
             return self._ed_suffix_bias_cache[1]
 
         counts: dict[tuple[bool, str], list[int]] = {}
@@ -351,7 +352,7 @@ class EnglishMorphology:
                 pair[1] += 1
 
         frozen = {k: (v[0], v[1]) for k, v in counts.items()}
-        self._ed_suffix_bias_cache = (len(words), frozen)
+        self._ed_suffix_bias_cache = (sig, frozen)
         return frozen
 
     def _infer_open_vocab_ed_stem(self, word: str) -> str:

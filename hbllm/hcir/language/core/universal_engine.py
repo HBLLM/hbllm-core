@@ -52,6 +52,12 @@ class UniversalLanguageParser:
             if clean:
                 self._dynamic_command_verbs.setdefault(clean, clean)
 
+    def set_command_verbs(self, verbs: Iterable[str]) -> None:
+        """Atomically replace dynamic command verbs so stale/removed capabilities clear."""
+        self._dynamic_command_verbs = {
+            str(v).strip().lower(): str(v).strip().lower() for v in verbs if str(v).strip()
+        }
+
     def set_dynamic_vocabulary(self, words: set[str]) -> None:
         """Update active entities and concepts for vocabulary matching."""
         self._dynamic_vocab = {w.lower() for w in words if w}

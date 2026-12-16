@@ -48,23 +48,42 @@ class EnglishLexicon:
     def __init__(self, ontology_store: Any | None = None) -> None:
         self._entries: dict[str, list[EnglishLexicalEntry]] = {}
         self._ontology_store = ontology_store
+        self._revision: int = 0
         self._init_vocabulary()
+
+    @property
+    def revision(self) -> int:
+        """Monotonic lexical mutation counter for cache invalidation."""
+        return self._revision
 
     def attach_ontology_store(self, store: Any) -> None:
         """Attach an indexed ``LexicalOntologyStore`` for O(1) open-vocabulary fallback."""
         self._ontology_store = store
+        self._revision += 1
 
     def add_entry(self, entry: EnglishLexicalEntry) -> None:
         word = entry.lemma.lower()
         if word not in self._entries:
             self._entries[word] = []
         self._entries[word].append(entry)
+        self._revision += 1
+
+    def replace_entry(self, entry: EnglishLexicalEntry) -> None:
+        """Atomically replace entries for ``entry.lemma`` and advance revision."""
+        word = entry.lemma.lower()
+        self._entries[word] = [entry]
+        self._revision += 1
+
+    def remove_word(self, word: str) -> bool:
+        """Remove a lexical entry and advance revision even on equal-count replacement."""
+        existed = self._entries.pop(word.lower(), None) is not None
+        if existed:
+            self._revision += 1
+        return existed
 
     def lookup(self, word: str) -> list[EnglishLexicalEntry]:
         key = word.lower()
-        local = self._entries.get(key)
-        if local:
-            return local
+        local = list(self._entries.get(key) or ())
         if self._ontology_store is not None:
             pos_map = {
                 "n": EnglishPOS.NOUN,
@@ -85,25 +104,31 @@ class EnglishLexicon:
             if not stored and key.isalpha() and hasattr(self._ontology_store, "lemmatize_surface"):
                 for lemma, _ in self._ontology_store.lemmatize_surface(key, language="en"):
                     local_lemma = self._entries.get(lemma)
-                    if local_lemma:
-                        return local_lemma
+                    if local_lemma and not local:
+                        local.extend(local_lemma)
                     stored = self._ontology_store.lookup(lemma, language="en")
                     if stored:
                         break
             if stored:
-                return [
-                    EnglishLexicalEntry(
-                        lemma=s.lemma,
-                        pos=pos_map.get(s.pos, EnglishPOS.NOUN),
-                        semantic_predicate=s.lemma,
-                        properties={
-                            "thematic_roles": list(s.thematic_roles),
-                            "hypernyms": list(s.hypernyms),
-                        },
+                seen_pos = {e.pos for e in local}
+                for s in stored:
+                    mapped_pos = pos_map.get(s.pos, EnglishPOS.NOUN)
+                    if local and mapped_pos in seen_pos:
+                        continue
+                    seen_pos.add(mapped_pos)
+                    local.append(
+                        EnglishLexicalEntry(
+                            lemma=s.lemma,
+                            pos=mapped_pos,
+                            semantic_predicate=s.lemma,
+                            properties={
+                                "thematic_roles": list(s.thematic_roles),
+                                "hypernyms": list(s.hypernyms),
+                                "provenance": "ontology_store",
+                            },
+                        )
                     )
-                    for s in stored
-                ]
-        return []
+        return local
 
     def has_word(self, word: str) -> bool:
         key = word.lower()

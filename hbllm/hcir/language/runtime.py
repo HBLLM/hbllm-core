@@ -137,7 +137,8 @@ class MultilingualLanguageRuntime:
             tiered_workspace=tiered_ws,
             dialogue_state=self._dialogue_state,
         )
-        self._dyn_vocab_sig: tuple[int, int] = (-1, -1)
+        self._dyn_vocab_sigs: dict[str, tuple[Any, ...]] = {}
+        self._profile_versions: dict[str, int] = {}
         self._seed_command_verbs: tuple[str, ...] | None = None
 
         if ontology_store is None:
@@ -317,16 +318,32 @@ class MultilingualLanguageRuntime:
                 logger.debug("Failed to load language profile %s: %s", json_file, exc)
 
     def register_profile(self, profile: LanguageProfile) -> None:
-        """Register a declarative LanguageProfile and instantiate its universal parser & realizer."""
-        self._profiles[profile.iso_code] = profile
-        if profile.iso_code not in self._parsers:
-            self._parsers[profile.iso_code] = UniversalLanguageParser(
+        """Register or atomically reload a declarative LanguageProfile."""
+        iso = profile.iso_code
+        prev_prof = self._profiles.get(iso)
+        self._profiles[iso] = profile
+        self._profile_versions[iso] = self._profile_versions.get(iso, 0) + 1
+        existing_parser = self._parsers.get(iso)
+        if existing_parser is None or (
+            prev_prof is not None and isinstance(existing_parser, UniversalLanguageParser)
+        ):
+            self._parsers[iso] = UniversalLanguageParser(
                 profile, ontology_store=self._ontology_store
             )
-        if profile.iso_code not in self._realizers:
-            self._realizers[profile.iso_code] = UniversalLanguageRealizer(
+        existing_realizer = self._realizers.get(iso)
+        if existing_realizer is None or (
+            prev_prof is not None and isinstance(existing_realizer, UniversalLanguageRealizer)
+        ):
+            self._realizers[iso] = UniversalLanguageRealizer(
                 profile, epistemic_policy=self._epistemic_policy
             )
+        self._dyn_vocab_sigs.pop(iso, None)
+
+    def capability_matrix(self) -> dict[str, dict[str, str]]:
+        """Return per-language tested capability matrix without claiming parity."""
+        from hbllm.hcir.language.core.profile import get_language_capabilities
+
+        return {lang: get_language_capabilities(lang) for lang in self.supported_languages}
 
     def load_profile(self, path_or_code: str | Path) -> LanguageProfile:
         """Load and register a LanguageProfile from a file path or known ISO code."""
@@ -361,18 +378,30 @@ class MultilingualLanguageRuntime:
     # ── Utterance Processing Pipeline ─────────────────────────────────
 
     def _sync_dynamic_vocabulary(self, parser: LanguageParser) -> None:
-        """Keep parser's Tier-1 typo normalizer aware of active world & persistent concepts."""
+        """Keep parser's Tier-1 typo normalizer synchronized via per-parser revision keys."""
         if not hasattr(parser, "set_dynamic_vocabulary"):
             return
         tiered_ws = self._gateway._tiered_workspace or getattr(
             self._workspace, "_tiered_workspace", None
         )
         p_graph = getattr(getattr(tiered_ws, "persistent", None), "graph", None)
-        p_count = p_graph.node_count if p_graph is not None else 0
-        sig = (self._graph.node_count, p_count)
-        if sig == self._dyn_vocab_sig:
+        p_rev = int(getattr(p_graph, "revision", p_graph.node_count if p_graph is not None else 0))
+        w_rev = int(getattr(self._graph, "revision", self._graph.node_count))
+        ont_rev = int(getattr(self._ontology_store, "revision", 0)) if self._ontology_store else 0
+        tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
+        p_lang = getattr(getattr(parser, "profile", None), "iso_code", None) or (
+            "en" if isinstance(parser, EnglishParser) else "unknown"
+        )
+        prof = self._profiles.get(p_lang)
+        prof_ver = (
+            getattr(prof, "profile_version", "1.0.0"),
+            self._profile_versions.get(p_lang, 0),
+        )
+        cache_key = f"{tenant_id}:{p_lang}:{id(parser)}"
+        sig = (w_rev, p_rev, ont_rev, prof_ver, tenant_id, p_lang)
+        if sig == self._dyn_vocab_sigs.get(cache_key):
             return
-        self._dyn_vocab_sig = sig
+        self._dyn_vocab_sigs[cache_key] = sig
 
         vocab: list[str] = []
         learned_verbs: set[str] = set()
@@ -398,13 +427,28 @@ class MultilingualLanguageRuntime:
                     vocab.append(node.label)
             for node in g_src.nodes_by_type(HCIRNodeType.CONSTRUCTION):
                 if isinstance(node, ConstructionNode):
-                    learned_verbs.update(node.trigger_tokens)
+                    # Promote triggers as command verbs ONLY for verified executable command schemas
+                    intent = str(getattr(node, "intent_type", "") or "").lower()
+                    mapping = getattr(node, "semantic_mapping", None) or {}
+                    has_exec_cap = intent == "command" or bool(mapping.get("capability"))
+                    if has_exec_cap:
+                        learned_verbs.update(node.trigger_tokens)
             for node in g_src.nodes_by_type(HCIRNodeType.SKILL):
                 if isinstance(node, SkillNode) and node.skill_name:
-                    learned_verbs.add(node.skill_name)
+                    bstream = getattr(node, "bytecode_stream", None) or {}
+                    instrs = bstream.get("instructions", []) if isinstance(bstream, dict) else []
+                    has_execute = any(
+                        str(ins.get("opcode", "")).lower() == "execute"
+                        for ins in instrs
+                        if isinstance(ins, dict)
+                    )
+                    if has_execute:
+                        learned_verbs.add(node.skill_name)
         vocab.extend(sorted(learned_verbs))
         parser.set_dynamic_vocabulary(vocab)
-        if learned_verbs and isinstance(parser, (EnglishParser, UniversalLanguageParser)):
+        if hasattr(parser, "set_command_verbs"):
+            parser.set_command_verbs(learned_verbs)
+        elif learned_verbs and isinstance(parser, (EnglishParser, UniversalLanguageParser)):
             parser.register_command_verbs(learned_verbs)
 
     def process_discourse(

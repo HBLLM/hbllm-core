@@ -115,7 +115,7 @@ class BaseOrthographicNormalizer:
         self._word_frequencies: dict[str, int] = {}
         self._tier0_words: frozenset[str] = self._closed_class_vocab | self._command_verbs
         self._index = _Delete1Index()
-        self._indexed_base_len: int = -1
+        self._indexed_base_sig: tuple[int, int] = (-1, -1)
 
     def _base_words(self) -> frozenset[str]:
         if self._lexicon is not None and hasattr(self._lexicon, "base_words"):
@@ -124,7 +124,9 @@ class BaseOrthographicNormalizer:
 
     def _ensure_index(self) -> None:
         base_words = self._base_words()
-        if self._indexed_base_len == len(base_words):
+        lex_rev = int(getattr(self._lexicon, "revision", 0)) if self._lexicon is not None else 0
+        sig = (lex_rev, len(base_words))
+        if self._indexed_base_sig == sig:
             return
         self._index.clear()
         for w in self._tier0_words:
@@ -133,7 +135,7 @@ class BaseOrthographicNormalizer:
             self._index.add_word(w, 1)
         for w in base_words:
             self._index.add_word(w, 2)
-        self._indexed_base_len = len(base_words)
+        self._indexed_base_sig = sig
 
     def set_dynamic_vocabulary(self, words: Iterable[str]) -> None:
         """Update active world/persistent entity & concept vocabulary incrementally."""
@@ -148,11 +150,11 @@ class BaseOrthographicNormalizer:
         removed = self._dynamic_vocab - cleaned
         self._dynamic_vocab = cleaned
         self._cache.clear()
-        if not removed and self._indexed_base_len >= 0:
+        if not removed and self._indexed_base_sig[0] >= 0:
             for w in added:
                 self._index.add_word(w, 1)
         else:
-            self._indexed_base_len = -1
+            self._indexed_base_sig = (-1, -1)
 
     def set_word_frequencies(self, freqs: Mapping[str, int]) -> None:
         """Register observed word frequencies; words >= frequency_threshold are never rewritten."""

@@ -61,7 +61,13 @@ class LexicalOntologyStore:
         self._align_cache: dict[tuple[str, str], str | None] = {}
         self._surface_cache: dict[tuple[str, str], list[tuple[str, str]]] = {}
         self._translit_cache: dict[tuple[str, str], list[str]] = {}
+        self._revision: int = 0
         self._init_schema()
+
+    @property
+    def revision(self) -> int:
+        """Monotonic store mutation counter for downstream vocabulary/index caches."""
+        return self._revision
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -250,6 +256,7 @@ class LexicalOntologyStore:
         self._align_cache.clear()
         self._surface_cache.clear()
         self._translit_cache.clear()
+        self._revision += 1
         return len(entry_rows), len(edge_rows)
 
     def lookup(self, lemma: str, *, language: str = "en") -> list[StoredLexicalEntry]:
@@ -912,6 +919,7 @@ class LexicalOntologyStore:
                 )
                 updated = len(rows_to_upsert)
         self._lookup_cache.clear()
+        self._revision += 1
         return updated
 
     def stats(self) -> dict[str, Any]:
