@@ -576,15 +576,17 @@ class UniversalLanguageParser:
 
         # 1. Check attached lexicon if available (e.g. SinhalaLexicon / TamilLexicon)
         if self.lexicon is not None and hasattr(self.lexicon, "lookup"):
+
+            def _is_nominal_pos(pos_val: Any) -> bool:
+                p_low = str(pos_val or "").lower()
+                return "noun" in p_low or p_low == "unknown"
+
             if len(tokens) >= 2:
                 full_phrase = " ".join(tokens)
                 stemmed_phrase = " ".join(self._apply_stemming(t) for t in tokens)
                 for cand_phrase in (full_phrase, stemmed_phrase):
                     phrase_entries = self.lexicon.lookup(cand_phrase)
-                    if (
-                        phrase_entries
-                        and "noun" in str(getattr(phrase_entries[0], "pos", "")).lower()
-                    ):
+                    if phrase_entries and _is_nominal_pos(getattr(phrase_entries[0], "pos", "")):
                         return EntityReference(
                             concept_name=phrase_entries[0].semantic_predicate,
                             properties=getattr(phrase_entries[0], "properties", {}) or {},
@@ -594,6 +596,7 @@ class UniversalLanguageParser:
 
             lex_props: dict[str, Any] = {}
             lex_concept: str | None = None
+            lex_concept_from_noun = False
             i = 0
             while i < len(clean_words):
                 matched = False
@@ -602,8 +605,11 @@ class UniversalLanguageParser:
                     bg_stem = f"{clean_words[i]} {self._apply_stemming(clean_words[i + 1])}"
                     for bg in (bg_raw, bg_stem):
                         entries = self.lexicon.lookup(bg)
-                        if entries and "noun" in str(getattr(entries[0], "pos", "")).lower():
+                        if entries and _is_nominal_pos(getattr(entries[0], "pos", "")):
                             lex_concept = entries[0].semantic_predicate
+                            lex_concept_from_noun = (
+                                "noun" in str(getattr(entries[0], "pos", "")).lower()
+                            )
                             matched = True
                             i += 2
                             break
@@ -630,14 +636,33 @@ class UniversalLanguageParser:
                         if stem_freq >= max(50, raw_freq * 5):
                             entries = stem_entries
                 if entries:
-                    e = entries[0]
+                    noun_entry = next(
+                        (
+                            cand
+                            for cand in entries
+                            if "noun" in str(getattr(cand, "pos", "")).lower()
+                        ),
+                        None,
+                    )
+                    adj_entry = next(
+                        (
+                            cand
+                            for cand in entries
+                            if "adj" in str(getattr(cand, "pos", "")).lower()
+                        ),
+                        None,
+                    )
+                    e = noun_entry or adj_entry or entries[0]
                     p_str = str(getattr(e, "pos", "")).lower()
                     if "noun" in p_str:
                         lex_concept = e.semantic_predicate
-                    elif "adj" in p_str or hasattr(e, "properties"):
+                        lex_concept_from_noun = True
+                    elif "adj" in p_str:
                         lex_props.update(getattr(e, "properties", {}) or {})
                         if e.semantic_predicate and "color" not in lex_props:
                             lex_props["color"] = e.semantic_predicate
+                    elif p_str == "unknown" and e.semantic_predicate and not lex_concept_from_noun:
+                        lex_concept = e.semantic_predicate
                 i += 1
 
             if lex_concept:
