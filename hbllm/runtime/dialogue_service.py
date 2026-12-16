@@ -554,10 +554,22 @@ class DialogueService:
                 reference_resolver_override=overlay,
             )
             if early is not None:
-                if not early.is_success and early.error_type in (
-                    LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                    LanguageErrorType.AMBIGUOUS_REFERENCE,
-                ):
+                explicit_refusal_reasons = (
+                    "quoted_or_conditional_instruction_not_executed",
+                    "conditional_or_reported_instruction_not_executed",
+                )
+                is_explicit_cmd_refusal = (
+                    getattr(early, "error_detail", "") in explicit_refusal_reasons
+                )
+                should_abort_early = (
+                    early.error_type == LanguageErrorType.AMBIGUOUS_REFERENCE
+                    or is_explicit_cmd_refusal
+                    or (
+                        len(segments) <= 1
+                        and early.error_type == LanguageErrorType.UNSUPPORTED_CONSTRUCTION
+                    )
+                )
+                if not early.is_success and should_abort_early:
                     return (
                         _LTR(
                             raw_input=raw_text,

@@ -189,8 +189,25 @@ class EnglishSyntaxParser:
             adjs.append(tokens[idx])
             idx += 1
 
-        # Check head noun (allow compound nouns up to 5 consecutive NOUN tokens)
-        if idx < len(tokens) and tokens[idx].pos == EnglishPOS.NOUN:
+        # Check head noun (allow compound nouns up to 5 consecutive NOUN tokens, or nominalized -ing gerund)
+        is_gerund_noun = (
+            idx < len(tokens)
+            and tokens[idx].pos == EnglishPOS.VERB
+            and tokens[idx].surface.lower().endswith("ing")
+            and len(tokens[idx].surface) > 4
+            and (
+                idx + 1 >= len(tokens)
+                or tokens[idx + 1].pos
+                in (
+                    EnglishPOS.PREP,
+                    EnglishPOS.CONJ,
+                    EnglishPOS.AUX,
+                    EnglishPOS.VERB,
+                    EnglishPOS.PUNCT,
+                )
+            )
+        )
+        if idx < len(tokens) and (tokens[idx].pos == EnglishPOS.NOUN or is_gerund_noun):
             compound_parts = [tokens[idx]]
             idx += 1
             while (
@@ -321,13 +338,27 @@ class EnglishSyntaxParser:
                             is_negated=is_negated,
                             consumed_token_count=next_idx,
                         )
-                vp = VerbPhrase(head_verb=verb_tok, adjective_complement=adj_tok)
+                adj_end = idx + 1
+                pps_adj: list[PrepositionalPhrase] = []
+                while adj_end < len(tokens) and tokens[adj_end].pos == EnglishPOS.PREP:
+                    prep = tokens[adj_end]
+                    p_np, p_next = self.parse_noun_phrase(tokens, adj_end + 1)
+                    if p_np:
+                        pps_adj.append(PrepositionalPhrase(preposition=prep, noun_phrase=p_np))
+                        adj_end = p_next
+                    else:
+                        break
+                vp = VerbPhrase(
+                    head_verb=verb_tok,
+                    adjective_complement=adj_tok,
+                    prepositional_phrases=pps_adj,
+                )
                 return SentenceNode(
                     construction=ConstructionType.COPULAR,
                     subject=np,
                     verb_phrase=vp,
                     is_negated=is_negated,
-                    consumed_token_count=idx + 1,
+                    consumed_token_count=adj_end,
                 )
 
             elif idx < len(tokens) and tokens[idx].pos == EnglishPOS.PREP:
