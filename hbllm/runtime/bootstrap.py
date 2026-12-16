@@ -310,11 +310,14 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                 neuromodulation=neuromod,
             )
         )
-        lex_acq = LexiconAcquisitionLoop(workspace.graph)
         services.reasoning_runtime = reasoning_rt
-        services.lexicon_acquisition = lex_acq
+        services.lexicon_acquisition = LexiconAcquisitionLoop(
+            workspace.graph,
+            workspace=workspace,
+            tiered_workspace=tiered_workspace,
+            tenant_id=cfg.tenant_id or "default",
+        )
         services.extensions["enable_fuzzy_reasoning"] = bool(cfg.enable_fuzzy_reasoning)
-
         if cfg.enable_autonomous_curiosity:
             from hbllm.hcir.capabilities.epistemic_curiosity import EpistemicCuriosityController
 
@@ -323,8 +326,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                 tiered_workspace=tiered_workspace,
                 neuromodulation=neuromod,
             )
-            services.curiosity_controller = curiosity_ctrl
-            services.epistemic_curiosity = curiosity_ctrl
+            services.curiosity_controller = services.epistemic_curiosity = curiosity_ctrl
             for cap_name in ("knowledge.explain", "knowledge.explain_why", "knowledge.explain_how"):
                 for impl in services.capability_resolver.list_implementations(cap_name):
                     if hasattr(impl.executor, "_curiosity_controller"):
@@ -344,11 +346,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             runtime.attach_library_learner(engine.library_learner)
             services.extensions["library_learner"] = engine.library_learner
 
-        logger.info(
-            "Cognitive system booted successfully (world_id=%s, seed=%s, verifier=ConstitutionalVerifier)",
-            cfg.world_id,
-            cfg.seed,
-        )
+        logger.info("Cognitive system booted (world=%s, seed=%s)", cfg.world_id, cfg.seed)
         system = CognitiveSystem(
             services=services,
             engine=engine,

@@ -1,12 +1,15 @@
-"""Epistemic Lexical Hypothesis Data Structures for A17 Grounded Language Learning.
+"""Epistemic Lexical Hypothesis Data Structures for Grounded Language Learning.
 
-Defines the epistemic candidate types, evidence source categories,
-competing hypothesis sets, and provenance-backed LexicalSense representations.
+Defines the epistemic candidate types, evidence source categories with
+content-addressed event IDs and source-independence tracking, competing
+hypothesis sets, and versioned provenance-backed LexicalSense representations
+(A17, HB-072, HB-073, LICC-019, LICC-020).
 """
 
 from __future__ import annotations
 
-import uuid
+import hashlib
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -24,7 +27,7 @@ class LexicalTargetType(str, Enum):
 
 
 class LexicalCandidateStatus(str, Enum):
-    """Lifecycle status of a lexical candidate hypothesis."""
+    """Lifecycle status of a lexical candidate or committed sense."""
 
     UNKNOWN = "unknown"
     HYPOTHESIS = "hypothesis"
@@ -48,7 +51,6 @@ class EvidenceSourceType(str, Enum):
     CONTEXTUAL = "contextual"  # Weight: 0.3 (Discourse context)
 
 
-# Source weight mapping for deterministic scoring
 SOURCE_WEIGHTS: dict[EvidenceSourceType, float] = {
     EvidenceSourceType.OSTENSIVE_POSITIVE: 1.0,
     EvidenceSourceType.OSTENSIVE_NEGATIVE: 1.2,
@@ -61,11 +63,85 @@ SOURCE_WEIGHTS: dict[EvidenceSourceType, float] = {
 }
 
 
+def compute_evidence_event_id(
+    *,
+    tenant_id: str,
+    speaker: str,
+    source_id: str,
+    scene_id: str,
+    token: str,
+    language: str,
+    target_type: LexicalTargetType,
+    target_id: str,
+    source_type: EvidenceSourceType,
+    is_positive: bool,
+    target_value: Any,
+    context_entities: list[str],
+    state_delta: dict[str, Any],
+    timestamp: float,
+) -> str:
+    """Compute a globally unique stable content-addressed evidence event ID."""
+    eff_source = source_id.strip() or speaker.strip() or "unknown_source"
+    if scene_id.strip():
+        eff_scene = f"explicit:{scene_id.strip()}"
+    else:
+        ctx_part = sorted({str(e) for e in context_entities})
+        delta_part = json.dumps(state_delta or {}, sort_keys=True, default=str)
+        eff_scene = f"auto:{','.join(ctx_part)}:{delta_part}:{round(float(timestamp), 6)}"
+
+    canonical = json.dumps(
+        {
+            "tenant_id": tenant_id,
+            "speaker": speaker,
+            "source_id": eff_source,
+            "scene": eff_scene,
+            "token": token.strip().lower(),
+            "language": language,
+            "target_type": target_type.value,
+            "target_id": target_id,
+            "source_type": source_type.value,
+            "is_positive": bool(is_positive),
+            "target_value": repr(target_value),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.blake2b(canonical.encode("utf-8"), digest_size=12).hexdigest()
+    return f"ev_{digest}"
+
+
+def compute_sense_key(
+    *,
+    tenant_id: str,
+    language: str,
+    token: str,
+    target_type: LexicalTargetType,
+    target_id: str,
+) -> str:
+    """Canonical scoped lexical sense key preventing duplicate active IDs."""
+    return json.dumps(
+        [
+            tenant_id or "default",
+            language or "en",
+            token.strip().lower(),
+            target_type.value,
+            target_id,
+        ],
+        separators=(",", ":"),
+    )
+
+
+def compute_sense_id(sense_key: str) -> str:
+    """Deterministic HCIR node/sense ID derived from canonical scoped ``sense_key``."""
+    digest = hashlib.blake2b(sense_key.encode("utf-8"), digest_size=12).hexdigest()
+    return f"sense_{digest}"
+
+
 @dataclass(frozen=True)
 class LexicalEvidence:
-    """An observation event providing evidence for/against lexical hypotheses."""
+    """An observation event providing provenance-bound evidence for/against hypotheses."""
 
-    id: str = field(default_factory=lambda: f"ev_{uuid.uuid4().hex[:8]}")
+    id: str = ""
     source_type: EvidenceSourceType = EvidenceSourceType.CROSS_SITUATIONAL
     token: str = ""
     language: str = "en"
@@ -76,9 +152,52 @@ class LexicalEvidence:
     state_delta: dict[str, Any] = field(default_factory=dict)
     speaker: str = "teacher"
     timestamp: float = 0.0
+    # Package C calibration & provenance extensions (LICC-020)
+    target_id: str = ""
+    tenant_id: str = "default"
+    source_id: str = ""
+    scene_id: str = ""
+    correlation_group: str = ""
+    source_trust: float = 1.0
+    custom_weight: float | None = None
+    valid_from: float | None = None
+    valid_until: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.id or not self.id.strip():
+            eff_target_id = self.target_id or (
+                str(self.target_value) if isinstance(self.target_value, str) else ""
+            )
+            generated = compute_evidence_event_id(
+                tenant_id=self.tenant_id,
+                speaker=self.speaker,
+                source_id=self.source_id,
+                scene_id=self.scene_id,
+                token=self.token,
+                language=self.language,
+                target_type=self.target_type,
+                target_id=eff_target_id,
+                source_type=self.source_type,
+                is_positive=self.is_positive,
+                target_value=self.target_value,
+                context_entities=list(self.context_entities),
+                state_delta=dict(self.state_delta),
+                timestamp=self.timestamp,
+            )
+            object.__setattr__(self, "id", generated)
+
+    @property
+    def scene_signature(self) -> str:
+        """Content hash of scene entities/delta ignoring timestamps for repeat detection."""
+        ctx_part = sorted({str(e) for e in self.context_entities})
+        delta_part = json.dumps(self.state_delta or {}, sort_keys=True, default=str)
+        raw = f"{self.speaker}|{self.source_id or self.speaker}|{','.join(ctx_part)}|{delta_part}"
+        return hashlib.blake2b(raw.encode("utf-8"), digest_size=8).hexdigest()
 
     @property
     def epistemic_weight(self) -> float:
+        if self.custom_weight is not None:
+            return float(self.custom_weight)
         return SOURCE_WEIGHTS.get(self.source_type, 0.4)
 
 
@@ -97,17 +216,24 @@ class LexicalCandidate:
     """A single hypothesis within a competing hypothesis set."""
 
     target_type: LexicalTargetType
-    target_id: str  # Concept ID, Entity ID, Property name, Action name, etc.
-    target_value: Any = None  # Specific prototype, property value, or state transition spec
+    target_id: str
+    target_value: Any = None
     support_weight: float = 0.0
     contradiction_weight: float = 0.0
-    predictive_score: float = 0.5  # A15 predictive utility baseline
+    predictive_score: float = 0.5
     evidence_ids: list[str] = field(default_factory=list)
     contradiction_ids: list[str] = field(default_factory=list)
     evidence_fingerprints: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     first_observed: float = 0.0
     last_updated: float = 0.0
     status: LexicalCandidateStatus = LexicalCandidateStatus.HYPOTHESIS
+    # Source-independence & correlated repeat tracking (LICC-020)
+    independent_sources: set[str] = field(default_factory=set)
+    source_support_totals: dict[str, float] = field(default_factory=dict)
+    correlated_group_counts: dict[str, int] = field(default_factory=dict)
+    scene_signature_counts: dict[str, int] = field(default_factory=dict)
+    last_scene_sig: str = ""
+    effective_positive_samples: float = 0.0
 
     @property
     def raw_score(self) -> float:
@@ -121,22 +247,38 @@ class LexicalCandidate:
         return max(0.0, min(1.0, self.raw_score))
 
     @property
+    def effective_sample_size(self) -> float:
+        """Effective independent sample size accounting for correlated observations."""
+        pos_eff = (
+            self.effective_positive_samples
+            if self.effective_positive_samples > 0.0
+            else float(len(self.evidence_ids))
+        )
+        return pos_eff + float(len(self.contradiction_ids))
+
+    @property
     def confidence(self) -> float:
-        """Quantitative confidence metric bounded in [0.0, 1.0]."""
-        total_ev = len(self.evidence_ids) + len(self.contradiction_ids)
-        if total_ev == 0:
+        """Quantitative confidence metric bounded in [0.0, 1.0] using ESS."""
+        pos_eff = (
+            self.effective_positive_samples
+            if self.effective_positive_samples > 0.0
+            else float(len(self.evidence_ids))
+        )
+        total_eff = pos_eff + float(len(self.contradiction_ids))
+        if total_eff <= 0.0:
             return 0.0
-        ratio = len(self.evidence_ids) / total_ev
+        ratio = pos_eff / total_eff
         return max(0.0, min(1.0, ratio * min(1.0, self.support_weight / 1.2)))
 
 
 @dataclass
 class LexicalHypothesisSet:
-    """A set of competing lexical candidates for a single token in a language."""
+    """A set of competing lexical candidates for a single token in a language & tenant."""
 
     token: str
     language: str
     candidates: list[LexicalCandidate] = field(default_factory=list)
+    tenant_id: str = "default"
 
     def get_candidate(
         self, target_type: LexicalTargetType, target_id: str
@@ -167,16 +309,7 @@ class LexicalHypothesisSet:
         return cand
 
     def ranked_candidates(self) -> list[LexicalCandidate]:
-        """Deterministic ranking with strict tie-breaking order:
-
-        1. Raw composite score (desc)
-        2. Predictive score (desc)
-        3. Support weight (desc)
-        4. Target type priority (asc: CONCEPT > PROPERTY > ACTION > RELATION > EVENT > INDIVIDUAL)
-        5. Contradiction count (asc)
-        6. Earliest observed timestamp (asc)
-        7. Canonical target ID (asc)
-        """
+        """Deterministic ranking with strict tie-breaking order."""
         return sorted(
             self.candidates,
             key=lambda c: (
@@ -220,9 +353,9 @@ class LexicalHypothesisSet:
 
 @dataclass
 class LexicalSense:
-    """A committed, authoritative grounded lexical entry in HCIR with full provenance."""
+    """A committed, authoritative grounded lexical entry in HCIR with revision history."""
 
-    id: str = field(default_factory=lambda: f"sense_{uuid.uuid4().hex[:8]}")
+    id: str = ""
     token: str = ""
     language: str = "en"
     target_type: LexicalTargetType = LexicalTargetType.CONCEPT
@@ -237,3 +370,24 @@ class LexicalSense:
     status: LexicalCandidateStatus = LexicalCandidateStatus.TENTATIVE
     first_observed_event: float = 0.0
     last_updated_event: float = 0.0
+    # Durable revision & independence provenance (LICC-019 / LICC-020)
+    tenant_id: str = "default"
+    sense_key: str = ""
+    revision: int = 1
+    version_history: list[dict[str, Any]] = field(default_factory=list)
+    evidence_events: list[dict[str, Any]] = field(default_factory=list)
+    independent_source_count: int = 1
+    effective_sample_size: float = 1.0
+    superseded_by: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.sense_key:
+            self.sense_key = compute_sense_key(
+                tenant_id=self.tenant_id,
+                language=self.language,
+                token=self.token,
+                target_type=self.target_type,
+                target_id=self.target_id,
+            )
+        if not self.id:
+            self.id = compute_sense_id(self.sense_key)

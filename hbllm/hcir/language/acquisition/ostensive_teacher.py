@@ -1,8 +1,4 @@
-"""Ostensive Teacher and Error Correction Interface for A17.
-
-Handles high-weight ostensive teaching ("This is a cup") and negative corrections
-("No, that is not an apple. That is a ball"), updating candidate hypothesis sets.
-"""
+"""Ostensive Teacher and Error Correction Interface (A17, HB-073, LICC-020)."""
 
 from __future__ import annotations
 
@@ -17,7 +13,7 @@ from hbllm.hcir.language.acquisition.scoring import apply_evidence_to_candidate
 
 
 class OstensiveTeacher:
-    """Processes explicit teacher demonstrations and corrections."""
+    """Processes explicit teacher demonstrations and atomic error corrections."""
 
     def __init__(self, graph: CognitiveGraph) -> None:
         self._graph = graph
@@ -30,8 +26,15 @@ class OstensiveTeacher:
         language: str = "en",
         speaker: str = "teacher",
         timestamp: float = 0.0,
+        *,
+        scene_id: str = "",
+        source_trust: float = 1.0,
     ) -> LexicalEvidence:
         """Process explicit ostensive teaching: 'This is a <token>'."""
+        if hypothesis_set.language != language:
+            raise ValueError(
+                f"hypothesis_set.language '{hypothesis_set.language}' does not match '{language}'"
+            )
         entity = self._graph.get_node(entity_id)
         if not isinstance(entity, PhysicalEntityNode) or not entity.entity_type.strip():
             raise ValueError(
@@ -42,6 +45,7 @@ class OstensiveTeacher:
         candidate = hypothesis_set.add_or_get_candidate(
             target_type=LexicalTargetType.CONCEPT,
             target_id=cat_name,
+            target_value=cat_name,
             timestamp=timestamp,
         )
 
@@ -50,10 +54,14 @@ class OstensiveTeacher:
             token=token,
             language=language,
             target_type=LexicalTargetType.CONCEPT,
+            target_id=cat_name,
             target_value=cat_name,
             is_positive=True,
             context_entities=[entity_id],
             speaker=speaker,
+            tenant_id=hypothesis_set.tenant_id,
+            scene_id=scene_id,
+            source_trust=source_trust,
             timestamp=timestamp,
         )
         apply_evidence_to_candidate(candidate, evidence)
@@ -71,11 +79,17 @@ class OstensiveTeacher:
         timestamp: float = 0.0,
         *,
         correct_hypothesis_set: LexicalHypothesisSet | None = None,
+        scene_id: str = "",
+        source_trust: float = 1.0,
     ) -> list[LexicalEvidence]:
-        """Process teacher correction atomically: validate both sets before applying mutations."""
-        if not token or hypothesis_set.token != token:
+        """Process teacher correction atomically: validate all sets before applying mutations."""
+        if not token or hypothesis_set.token != token.lower() and hypothesis_set.token != token:
             raise ValueError(
                 f"hypothesis_set.token '{hypothesis_set.token}' does not match token '{token}'"
+            )
+        if hypothesis_set.language != language:
+            raise ValueError(
+                f"hypothesis_set.language '{hypothesis_set.language}' does not match language '{language}'"
             )
 
         target_hyp_set: LexicalHypothesisSet | None = None
@@ -88,7 +102,7 @@ class OstensiveTeacher:
                         f"correct_token '{resolved_token}' differs from '{token}' "
                         "without correct_hypothesis_set"
                     )
-                if correct_hypothesis_set.token != resolved_token:
+                if correct_hypothesis_set.token.lower() != resolved_token.lower():
                     raise ValueError(
                         f"correct_hypothesis_set.token '{correct_hypothesis_set.token}' "
                         f"does not match correct_token '{resolved_token}'"
@@ -104,7 +118,7 @@ class OstensiveTeacher:
 
         evidence_list: list[LexicalEvidence] = []
 
-        # 1. Apply negative contradiction to incorrect candidate (only after all validation succeeds)
+        # 1. Negative contradiction on incorrect candidate (or materialized entry if committed)
         c_incorrect = hypothesis_set.get_candidate(LexicalTargetType.CONCEPT, incorrect_target)
         if c_incorrect is not None:
             ev_neg = LexicalEvidence(
@@ -112,19 +126,24 @@ class OstensiveTeacher:
                 token=token,
                 language=language,
                 target_type=LexicalTargetType.CONCEPT,
+                target_id=incorrect_target,
                 target_value=incorrect_target,
                 is_positive=False,
                 speaker=speaker,
+                tenant_id=hypothesis_set.tenant_id,
+                scene_id=scene_id,
+                source_trust=source_trust,
                 timestamp=timestamp,
             )
             apply_evidence_to_candidate(c_incorrect, ev_neg)
             evidence_list.append(ev_neg)
 
-        # 2. If correct target provided, strengthen the target token's own hypothesis set
+        # 2. Strengthen the validated correct token's own hypothesis set
         if correct_target and target_hyp_set is not None:
             c_correct = target_hyp_set.add_or_get_candidate(
                 target_type=LexicalTargetType.CONCEPT,
                 target_id=correct_target,
+                target_value=correct_target,
                 timestamp=timestamp,
             )
             ev_pos = LexicalEvidence(
@@ -132,9 +151,13 @@ class OstensiveTeacher:
                 token=resolved_token,
                 language=target_hyp_set.language,
                 target_type=LexicalTargetType.CONCEPT,
+                target_id=correct_target,
                 target_value=correct_target,
                 is_positive=True,
                 speaker=speaker,
+                tenant_id=target_hyp_set.tenant_id,
+                scene_id=scene_id,
+                source_trust=source_trust,
                 timestamp=timestamp,
             )
             apply_evidence_to_candidate(c_correct, ev_pos)
