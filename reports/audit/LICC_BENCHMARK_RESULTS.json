@@ -81,5 +81,96 @@
       "forget_reply": "Acknowledged. I found 1 matching memories.",
       "after_recall": "[knowledge_graph] vanadium is brittle."
     }
+  },
+  "post_package_a": {
+    "head_commit_sha": "b6aba61cb8767cabd8e3d27000f8d283039cd461",
+    "commits": {
+      "phase0_baseline": "c4dc49af",
+      "batch_a1_epistemic": "1001782c",
+      "batch_a2_grounding_isolation": "428f9ccc",
+      "batch_a3_ingestion_eval": "3fda66df",
+      "batch_a3_refinement": "b6aba61c"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "78502aea1d9289a4cb7ca989212dfe7ac27d8f741edbaaf07cd23495066b0673",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 16,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "6b08075d1fe42eaef95e1122c4a1b2a9b3f44307eb1c2087b7a41281c47fb17b",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 5,
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "appendix_scorer_probes": {
+      "sp_2_negated": {
+        "accepted": false,
+        "reason": "unexpected_negation"
+      },
+      "tax_1_nonsense": {
+        "accepted": false,
+        "reason": "missing_required_substring:glass"
+      },
+      "rev_3_inverted": {
+        "accepted": false,
+        "reason": "missing_contradiction_signal"
+      },
+      "cau_1_role_swap": {
+        "accepted": false,
+        "reason": "forbidden_substring:torque causes"
+      },
+      "cau_3_wrong_val": {
+        "accepted": false,
+        "reason": "missing_required_substring:rotational"
+      },
+      "unk_2_oov_echo": {
+        "accepted": false,
+        "reason": "missing_expected_substring"
+      }
+    },
+    "live_rev4_forget_probe": {
+      "before": "[knowledge_graph] vanadium is brittle",
+      "forget_reply": "Acknowledged. Forgotten 1 matching memories for 'vanadium'.",
+      "after_recall": "I do not have any stored memories about 'vanadium'."
+    },
+    "bench_profile_strict": {
+      "decisional_p50_ms": 0.198,
+      "decisional_p95_ms": 0.521,
+      "wall_32x32_p50_ms": 5.078,
+      "wall_32x32_p95_ms": 23.197,
+      "wall_32x32_max_ms": 67.93,
+      "cpu_32x32_p50_ms": 4.21,
+      "cpu_32x32_p95_ms": 9.75,
+      "cpu_32x32_max_ms": 11.13,
+      "passed": true
+    },
+    "rust_concept_extract_tests": "15 passed, 0 failed"
   }
 }
