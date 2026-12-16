@@ -786,5 +786,110 @@
     "unit_suite_038936fb": "2311 passed, 2 skipped, 1 failed (928.72s; test_symspell_normalizer_speed_and_precision_guards passed 1/1 on immediate isolated idle-CPU re-run in 9.75s)",
     "rust_semantic_search_tests_038936fb": "15 passed, 0 failed (0.41s)",
     "rust_concept_extract_tests_038936fb": "15 passed, 0 failed (0.14s)"
+  },
+  "post_package_f": {
+    "head_commit_sha": "43c119e5",
+    "commits": {
+      "f0_adr_0023": "46ea730f",
+      "f1_resource_bounds": "810af0a2",
+      "f2_observability_trace": "99af6dcf",
+      "f3_exit_gate_f_2000": "43c119e5"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "elapsed_ms": 936.07,
+      "ms_per_case": 1.6716
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "elapsed_ms": 1809.52
+    },
+    "package_d_response_generation_eval": {
+      "total": 15,
+      "passed": 15,
+      "score": 1.0,
+      "elapsed_ms": 116.86
+    },
+    "package_e_multilingual_reading_eval": {
+      "total": 11,
+      "passed": 11,
+      "score": 1.0,
+      "elapsed_ms": 70.13
+    },
+    "package_f_2000_eval": {
+      "split": "frozen_independent_test_v1",
+      "suite_sha256": "9c20473d40ace0c6c8314a4e9393c3b2a5017c761520eb2ba6640c09509ade92",
+      "strict_native_enforced": true,
+      "external_llm_calls": 0,
+      "total": 2000,
+      "passed": 2000,
+      "accuracy": 1.0,
+      "overall_wilson_ci95": [0.9981, 1.0],
+      "paired_bootstrap_vs_baseline": {
+        "new_accuracy": 1.0,
+        "baseline_accuracy": 0.1085,
+        "mean_delta": 0.8915,
+        "ci_low": 0.8775,
+        "ci_high": 0.9045
+      },
+      "language_metrics": {
+        "en": {"passed": 1800, "total": 1800, "accuracy": 1.0, "status": "promoted"},
+        "si": {"passed": 80, "total": 80, "accuracy": 1.0, "status": "promoted"},
+        "ta": {"passed": 80, "total": 80, "accuracy": 1.0, "status": "promoted"},
+        "de": {"passed": 40, "total": 40, "accuracy": 1.0, "status": "experimental_not_promoted"}
+      },
+      "scaling_profile": {
+        "templates_50_rust_p95_ms": 1.1844,
+        "templates_500_rust_p95_ms": 2.0775,
+        "templates_2500_rust_p95_ms": 6.3023,
+        "adversarial_near_miss_p95_ms": 1.876,
+        "all_parity_ok": true,
+        "peak_rss_kb": 162268
+      },
+      "human_panel_status": "awaiting_independent_human_raters",
+      "elapsed_ms": 16236.44
+    },
+    "bench_profile_strict_43c119e5": {
+      "decisional_p50_ms": 0.266,
+      "decisional_p95_ms": 0.351,
+      "wall_32x32_p50_ms": 4.22,
+      "wall_32x32_p95_ms": 10.58,
+      "wall_32x32_max_ms": 11.10,
+      "cpu_32x32_p50_ms": 4.03,
+      "cpu_32x32_p95_ms": 9.11,
+      "cpu_32x32_max_ms": 10.54,
+      "passed": true
+    },
+    "unit_suite_43c119e5": "2320 passed, 2 skipped, 0 failed (744.70s)",
+    "rust_semantic_search_tests_43c119e5": "15 passed, 0 failed (0.62s)",
+    "rust_concept_extract_tests_43c119e5": "16 passed, 0 failed (0.14s)"
   }
 }

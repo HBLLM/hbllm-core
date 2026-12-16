@@ -104,6 +104,19 @@
 
 ---
 
-## 6. Remaining Staged Roadmap (Package F)
+## 6. Work Package F Contracts (Bounded Matching, Sanitized Observability & Release Evaluation — [ADR 0023](../../docs/adr/0023-bounded-matching-observability-and-release-evaluation.md))
 
-- **Work Package F (`LICC-030`, `LICC-032`):** Execution/memory resource budgets across Rust & Python (`concept_extract`), differential parity, 2,000-case held-out benchmark, native `de`/`fr` promotion validation & blind human rubric.
+### 6.1 Resource-Bounded Rust & Python Surface Matching (`rust/concept_extract/src/constructions.rs`, `pragmatic_dialogue.py`, `discourse.py`, `normalizer.py`)
+- **`MatchBudget` & `MatchStats`:** Enforces identical deterministic caps (`max_input_bytes=32,768`, `max_tokens=128`, `max_template_parts=32`, `max_slots=8`, `max_templates=1,000`, `max_steps=4,096`, `max_pairs=2,000`) across Rust (`match_construction_templates_bounded`) and Python (`_py_match_construction_templates_bounded`), replaces exponential backtracking with `O(P * T^2)` memoized failed-state chart DP, rejects duplicate slot names deterministically, prevents unbounded retry on native validation/budget errors, and adds scoped revision caching (`_cxn_index_cache`) plus bounds in `DiscourseSegmenter` and `normalizer.py`.
+
+### 6.2 End-to-End Sanitized Observability & 2,000-Case Release Gate (`core/trace.py`, `runtime.py`, `dialogue_service.py`, `language_suite_f.py`, `hbllm/cli/main.py`)
+- **`TurnTrace` & `NativeExecutionAuditor`:** Attaches end-to-end redacted traces (`trace_id`, `parse_status`, `grounding_ambiguity`, `evidence_ids`, `claim_outcomes`, `response_plan_id`, `verifier_passed`, `native_path`, `external_llm_calls=0`, `latency_ms`, `peak_rss_kb`, `calibration_confidence`) with configurable `TurnTraceStore` retention & GDPR purge controls.
+- **`hbllm bench language-eval`:** Evaluates the frozen SHA-256-pinned 2,000-case independent suite (`language_licc_f_test_v1.jsonl`), reports paired bootstrap 95% CIs vs baseline, separate per-language metrics, small/medium/large graph scaling p50/p95/p99 + RSS parity, and blinded dual-rater Cohen's kappa adjudication.
+
+---
+
+## 7. Release Scope & Explicit Qualifications
+
+- **Promoted Pure-HCIR Languages:** `en`, `si`, `ta` (verified across `language_heldout`, `language_multilingual_heldout`, `language_licc_b_dev_v1`, `package_e_multilingual_reading_eval`, and the 2,000-case `language_licc_f_test_v1` suite with `0` external LLM calls).
+- **Experimental / Unpromoted Scope:** `de` and `fr` remain explicitly marked `experimental_not_promoted` in `LANGUAGE_CAPABILITY_MATRIX` until independently evaluated with full native grammar suites.
+- **Independent Human Panel Status:** The dual-rater blinded human rubric protocol (`BlindRaterScore`, `adjudicate_blind_ratings`, `cohens_kappa`) and 30-item blind review packet are implemented and unit-tested; external human panel scoring remains marked `awaiting_independent_human_raters` rather than substituting automated checks for biological raters.
