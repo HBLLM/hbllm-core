@@ -26,6 +26,7 @@ This directory contains records of key architectural decisions made for the **HB
 | [0018](0018-autonomous-micro-action-discovery-and-developmental-skill-hierarchy.md) | Autonomous Micro-Action Discovery and Developmental Skill Hierarchy | **Proposed** | 2026-12-11 |
 | [0019](0019-meaning-ir-and-compositional-language-parsing.md) | Versioned Compositional `MeaningIR`, Span-Aware Parsing & Ranked Coreference | **Accepted (Work Package B)** | 2026-12-16 |
 | [0020](0020-versioned-dialogue-state-and-verified-lexical-learning.md) | Versioned Dialogue State, Durable Lexical Revision & Verified Pragmatic Learning | **Accepted (Work Package C)** | 2026-12-16 |
+| [0021](0021-response-plan-generation-and-verified-retrieval.md) | Typed `ResponsePlan`, Multi-Modal Generation & Support-Calibrated Retrieval | **Accepted (Work Package D)** | 2026-12-17 |
 
 ## ADR Guidelines
 
