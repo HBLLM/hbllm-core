@@ -1022,3 +1022,28 @@ class UniversalLanguageRealizer:
                 return next(iter(self.profile.closed_class.adpositions.keys()))
             return effective_pred
         return ""
+
+    def realize_plan(self, plan: Any, *, seed: int | None = None) -> Any:
+        """Realize a typed ``ResponsePlan`` into verified multi-modal output."""
+        from hbllm.hcir.language.core.response_planner import ResponsePlanner
+
+        planner = ResponsePlanner()
+        eff_seed = plan.seed if seed is None else int(seed)
+        return planner.generate(
+            topic=plan.topic,
+            claims=plan.required_claims,
+            mode=plan.mode,
+            output_format=plan.output_format,
+            language=plan.language,
+            audience=plan.audience,
+            style=plan.style,
+            target_word_count=plan.target_word_count,
+            min_words=plan.min_words,
+            max_words=plan.max_words,
+            uncertainty_notes=plan.uncertainty_notes,
+            assumptions=plan.assumptions,
+            unsupported_portions=plan.unsupported_portions,
+            proof_ids=plan.proof_ids,
+            creative_mode=plan.creative_mode,
+            seed=eff_seed,
+        )

@@ -62,6 +62,34 @@ def _format_capability_result(receipt: Any) -> str:
     if not isinstance(res, dict):
         return f"Completed {getattr(receipt, 'verb', 'action')}."
 
+    if res.get("unsupported_portions"):
+        from hbllm.hcir.language.core.response_planner import (
+            AtomicClaim,
+            OutputMode,
+            ResponsePlanner,
+        )
+
+        planner = ResponsePlanner()
+        verb = str(getattr(receipt, "verb", "action") or "action")
+        status_txt = str(
+            res.get("content") or res.get("status_summary") or f"Partial execution for {verb}."
+        )
+        out = planner.generate(
+            topic=verb,
+            claims=[
+                AtomicClaim(
+                    claim_id="receipt_1",
+                    subject=verb,
+                    relation="receipt_status",
+                    obj=status_txt,
+                    text=status_txt,
+                )
+            ],
+            mode=OutputMode.TOOL_RECEIPT,
+            unsupported_portions=tuple(str(x) for x in res["unsupported_portions"]),
+        )
+        return out.text
+
     content = res.get("content")
     if isinstance(content, str) and content.strip():
         return content
@@ -1403,4 +1431,97 @@ class DialogueService:
             lang_rt.record_conversation_feedback(
                 construction_id, positive=positive, tenant_id=eff_tenant
             )
+        )
+
+    def plan_and_generate_response(
+        self,
+        query_text: str,
+        *,
+        topic: str | None = None,
+        mode: str = "grounded_answer",
+        output_format: str = "prose",
+        audience: str = "general",
+        style: str = "expository",
+        target_word_count: int = 120,
+        language: str = "en",
+        principal: Any | None = None,
+        turn_context: Any | None = None,
+        assumptions: tuple[str, ...] = (),
+        unsupported_portions: tuple[str, ...] = (),
+        seed: int = 42,
+    ) -> Any:
+        """Plan, retrieve verified evidence, realize multi-modal output, and verify claims."""
+        from hbllm.hcir.language.core.response_planner import (
+            AtomicClaim,
+            OutputFormat,
+            OutputMode,
+            ResponsePlanner,
+            TargetAudience,
+        )
+
+        eff_topic = (topic or query_text).strip() or "topic"
+        bundle = self._retrieve_evidence_bundle(
+            query_text,
+            target_subject=eff_topic,
+            language=language,
+            principal=principal,
+            turn_context=turn_context,
+        )
+
+        claims: list[AtomicClaim] = []
+        uncertainty_notes: list[str] = []
+        unsupported = list(unsupported_portions)
+
+        if bundle is not None:
+            for idx, match in enumerate(bundle.supporting_hits, 1):
+                claims.append(
+                    AtomicClaim(
+                        claim_id=f"ev_{idx}",
+                        subject=eff_topic,
+                        relation="span_evidence",
+                        obj="",
+                        text=match.sentence,
+                        evidence_ids=(f"{match.doc_id} ({match.span_id})",),
+                        confidence=match.support_score,
+                        grounded=True,
+                    )
+                )
+            if bundle.is_contradicted:
+                uncertainty_notes.append(bundle.abstention_reason)
+                for idx, cm in enumerate(bundle.contradicting_hits, 1):
+                    uncertainty_notes.append(f"Conflicting {cm.citation}: {cm.sentence}")
+            elif not bundle.is_known:
+                unsupported.append(
+                    bundle.abstention_reason or f"No verified evidence for '{eff_topic}'."
+                )
+            if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+                uncertainty_notes.append(bundle.coverage.truncated_reason)
+
+        if not claims and mode == OutputMode.CLARIFICATION.value:
+            claims.append(
+                AtomicClaim(
+                    claim_id="clarify_ctx",
+                    subject=eff_topic,
+                    relation="context",
+                    obj="",
+                    text=f"Additional detail is needed to resolve {eff_topic}.",
+                    grounded=False,
+                )
+            )
+
+        planner = ResponsePlanner()
+        return planner.generate(
+            topic=eff_topic,
+            claims=claims,
+            mode=OutputMode(mode.lower()),
+            output_format=OutputFormat(output_format.lower()),
+            language=language,
+            audience=TargetAudience(audience.lower()),
+            style=style,
+            target_word_count=target_word_count,
+            uncertainty_notes=uncertainty_notes,
+            assumptions=assumptions,
+            unsupported_portions=unsupported,
+            seed=seed,
+            evidence_bundle=bundle,
         )

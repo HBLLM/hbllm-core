@@ -303,12 +303,26 @@ class DiscourseComposer:
         tenant_id: str = "default",
         raw_text: str = "",
         verbosity: float | None = None,
+        output_format: str | None = None,
+        mode: str | None = None,
+        audience: str = "general",
+        target_word_count: int | None = None,
+        seed: int = 42,
     ) -> dict[str, Any]:
-        """Compose a grounded narrative or expository passage executing learned HCIR skills."""
+        """Compose a grounded multi-modal passage using ResponsePlanner, ResponseVerifier & HCIR skills."""
+        from hbllm.hcir.language.core.evidence_retrieval import VerifiedEvidenceRetriever
+        from hbllm.hcir.language.core.response_planner import (
+            AtomicClaim,
+            OutputFormat,
+            OutputMode,
+            ResponsePlanner,
+            TargetAudience,
+        )
         from hbllm.hcir.language.synthesis_evolution import LearnedDiscourseRealizer
 
         clean_topic = topic.strip() or raw_text.strip()
         effective_style = style
+        raw_low = raw_text.lower()
         if raw_text and effective_style == "expository":
             cues = _resolve_style_cues(self._tiered_workspace)
             _, inferred_style = extract_topic_and_style(raw_text, style_cues=cues)
@@ -316,6 +330,54 @@ class DiscourseComposer:
                 effective_style = inferred_style
         if verbosity is not None and float(verbosity) <= 0.3 and effective_style == "expository":
             effective_style = "summary"
+
+        # Resolve format and word-count overrides explicitly from arguments or raw prompt cues
+        resolved_fmt = output_format
+        if resolved_fmt is None:
+            if "json" in raw_low:
+                resolved_fmt = "json"
+            elif "table" in raw_low:
+                resolved_fmt = "table"
+            elif "bullet" in raw_low or "bulleted list" in raw_low:
+                resolved_fmt = "bullets"
+            elif "step-by-step" in raw_low or "instructions" in raw_low:
+                resolved_fmt = "instructions"
+            elif "code explanation" in raw_low:
+                resolved_fmt = "code_explanation"
+            else:
+                resolved_fmt = "prose"
+        fmt_enum = OutputFormat(str(resolved_fmt).lower())
+
+        resolved_mode_str = mode
+        if resolved_mode_str is None:
+            if effective_style == "narrative" or "creative" in raw_low or "story" in raw_low:
+                resolved_mode_str = OutputMode.CREATIVE.value
+            elif effective_style == "summary" or "rewrite" in raw_low or "formal" in raw_low:
+                resolved_mode_str = OutputMode.TRANSFORMATION.value
+            elif (target_word_count or 0) >= 240 or effective_style in (
+                "essay",
+                "article",
+                "report",
+            ):
+                resolved_mode_str = OutputMode.DOCUMENT_DRAFT.value
+            else:
+                resolved_mode_str = OutputMode.EXPLANATION.value
+        mode_enum = OutputMode(str(resolved_mode_str).lower())
+
+        eff_words = target_word_count
+        if eff_words is None and raw_text:
+            wc_match = re.search(r"\b(\d{2,4})[- ]word\b", raw_low)
+            if wc_match:
+                eff_words = max(40, min(1500, int(wc_match.group(1))))
+        if eff_words is None:
+            eff_words = 80 if effective_style == "summary" else 140
+
+        aud_enum = (
+            TargetAudience(audience.lower())
+            if audience.lower() in {a.value for a in TargetAudience}
+            else TargetAudience.GENERAL
+        )
+
         snapshot = None
         if (self._tiered_workspace is not None or self._ontology_store is not None) and clean_topic:
             from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer
@@ -326,9 +388,33 @@ class DiscourseComposer:
             )
             snapshot = explainer.gather_knowledge(clean_topic)
 
-        grounded_sents, doc_ids = self._retrieve_grounded_sentences(
-            clean_topic,
-            tenant_id=tenant_id,
+        bundle = None
+        if self._span_store is not None and self._hybrid_span_index is not None and clean_topic:
+            retriever = VerifiedEvidenceRetriever(
+                span_store=self._span_store,
+                hybrid_index=self._hybrid_span_index,
+                ontology_store=self._ontology_store,
+            )
+            bundle = retriever.retrieve(
+                clean_topic,
+                tenant_id=tenant_id,
+                target_subject=clean_topic,
+                top_k=8,
+                min_support_threshold=0.32,
+                require_anchor_match=True,
+            )
+
+        grounded_sents = [
+            m.sentence
+            for m in (bundle.supporting_hits if bundle else ())
+            if 12 <= len(m.sentence) <= 320
+        ][:6]
+        doc_ids = list(
+            dict.fromkeys(
+                m.doc_id
+                for m in (bundle.supporting_hits if bundle else ())
+                if m.doc_id and 12 <= len(m.sentence) <= 320
+            )
         )
         has_snap = snapshot is not None and snapshot.has_knowledge
         if not has_snap and not grounded_sents:
@@ -359,26 +445,139 @@ class DiscourseComposer:
             constructions_used=constructions_used,
         )
 
-        if effective_style == "narrative":
-            body = self._compose_narrative(clean_topic, snapshot, grounded_sents, learned_sents)
-        else:
-            body = self._compose_expository(
-                clean_topic,
-                snapshot,
-                grounded_sents,
-                learned_sents,
-                constructions_used,
+        # Build typed AtomicClaims from verified snapshot relations, learned constructions, and spans
+        claims: list[AtomicClaim] = []
+        claim_idx = 0
+        if has_snap and snapshot is not None and snapshot.definition:
+            claim_idx += 1
+            defn = snapshot.definition.rstrip(".")
+            disp = clean_topic[0].upper() + clean_topic[1:] if clean_topic else clean_topic
+            stmt = (
+                f"{defn}." if defn.lower().startswith(clean_topic.lower()) else f"{disp} is {defn}."
+            )
+            claims.append(
+                AtomicClaim(
+                    claim_id=f"c_{claim_idx}",
+                    subject=clean_topic,
+                    relation="definition",
+                    obj=defn,
+                    text=stmt,
+                    evidence_ids=tuple(doc_ids[:2]),
+                    confidence=0.90,
+                    grounded=True,
+                )
+            )
+        for sent in learned_sents:
+            claim_idx += 1
+            claims.append(
+                AtomicClaim(
+                    claim_id=f"c_{claim_idx}",
+                    subject=clean_topic,
+                    relation="causes" if "cause" in sent.lower() else "is_a",
+                    obj="",
+                    text=sent,
+                    evidence_ids=tuple(doc_ids[:2]),
+                    confidence=0.88,
+                    grounded=True,
+                )
+            )
+        for match in (bundle.supporting_hits if bundle else ())[:6]:
+            if len(match.sentence) < 12 or len(match.sentence) > 320:
+                continue
+            claim_idx += 1
+            claims.append(
+                AtomicClaim(
+                    claim_id=f"c_{claim_idx}",
+                    subject=clean_topic,
+                    relation="span_evidence",
+                    obj="",
+                    text=match.sentence,
+                    evidence_ids=(f"{match.doc_id} ({match.span_id})",),
+                    confidence=match.support_score,
+                    grounded=True,
+                )
+            )
+        if not claims and has_snap and snapshot is not None:
+            from hbllm.hcir.capabilities.concept_explainer import ConceptExplainer
+
+            explainer = ConceptExplainer(
+                tiered_workspace=self._tiered_workspace,
+                ontology_store=self._ontology_store,
+            )
+            fallback_txt = explainer.synthesize_discourse(snapshot)
+            if fallback_txt:
+                claim_idx += 1
+                claims.append(
+                    AtomicClaim(
+                        claim_id=f"c_{claim_idx}",
+                        subject=clean_topic,
+                        relation="definition",
+                        obj="",
+                        text=fallback_txt,
+                        evidence_ids=tuple(doc_ids[:2]),
+                        confidence=0.85,
+                        grounded=True,
+                    )
+                )
+
+        if mode_enum == OutputMode.CREATIVE:
+            claim_idx += 1
+            claims.append(
+                AtomicClaim(
+                    claim_id=f"c_{claim_idx}",
+                    subject=clean_topic,
+                    relation="creative_framing",
+                    obj="",
+                    text=f"An illustrative narrative vignette depicts {clean_topic} in action without altering underlying facts.",
+                    evidence_ids=(),
+                    confidence=1.0,
+                    grounded=False,
+                    invented=True,
+                )
             )
 
+        uncertainty_notes: list[str] = []
+        if bundle is not None and bundle.is_contradicted:
+            uncertainty_notes.append(bundle.abstention_reason)
+        if bundle is not None and not bundle.coverage.complete and bundle.coverage.truncated_reason:
+            uncertainty_notes.append(bundle.coverage.truncated_reason)
+
+        planner = ResponsePlanner()
+        realized = planner.generate(
+            topic=clean_topic,
+            claims=claims,
+            mode=mode_enum,
+            output_format=fmt_enum,
+            audience=aud_enum,
+            style=effective_style,
+            target_word_count=eff_words,
+            uncertainty_notes=uncertainty_notes,
+            creative_mode=(mode_enum == OutputMode.CREATIVE),
+            seed=seed,
+            evidence_bundle=bundle,
+        )
+
+        body = realized.text
+        # Ensure doc_id provenance summary line matches historical contract when doc_ids exist
         if doc_ids:
-            body = f"{body}\n\n[Grounded in: {', '.join(doc_ids)}]"
+            doc_tag = f"[Grounded in: {', '.join(doc_ids)}]"
+            if doc_tag not in body and fmt_enum != OutputFormat.JSON:
+                body = re.sub(r"\[Grounded in:[^\]]+\]", "", body).strip()
+                body = f"{body}\n\n{doc_tag}"
 
         return {
             "ok": True,
             "concept": clean_topic,
             "style": effective_style,
+            "output_format": fmt_enum.value,
+            "mode": mode_enum.value,
             "sources": doc_ids,
             "learned_skills_used": learned_skills_used,
             "constructions_used": constructions_used,
             "content": body,
+            "response_plan": realized.plan,
+            "verification": realized.verification,
+            "candidate_count": realized.candidate_count,
+            "seed": realized.seed,
+            "planner_version": realized.planner_version,
         }

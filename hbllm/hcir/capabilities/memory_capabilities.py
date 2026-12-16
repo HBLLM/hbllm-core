@@ -214,6 +214,13 @@ class MemoryCapabilityExecutor:
             style=style,
             tenant_id=tenant_id,
             raw_text=raw_text,
+            output_format=params.get("output_format"),
+            mode=params.get("mode"),
+            audience=str(params.get("audience") or "general"),
+            target_word_count=int(params["target_word_count"])
+            if params.get("target_word_count") is not None
+            else None,
+            seed=int(params.get("seed", 42)),
         )
         res.setdefault("action", "composed")
         return res
