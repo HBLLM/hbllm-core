@@ -133,6 +133,34 @@ class ReferenceResolver:
             ],
         )
 
+    def fork_overlay(
+        self,
+        *,
+        turn_context: TurnContext | None = None,
+        tenant_id: str = "default",
+        speaker_id: str = "human",
+        session_id: str = "default",
+    ) -> ReferenceResolver:
+        """Return an isolated private overlay containing only the scoped entity copy."""
+        scope = self._resolve_scope(
+            turn_context, tenant_id=tenant_id, speaker_id=speaker_id, session_id=session_id
+        )
+        snap = self.snapshot_scope(
+            turn_context=turn_context,
+            tenant_id=tenant_id,
+            speaker_id=speaker_id,
+            session_id=session_id,
+        )
+        overlay = ReferenceResolver(max_history=self._max_history, decay_rate=self._decay_rate)
+        overlay.restore_scope(
+            snap,
+            turn_context=turn_context,
+            tenant_id=scope[0],
+            speaker_id=scope[1],
+            session_id=scope[2],
+        )
+        return overlay
+
     @property
     def _history(self) -> list[DiscourseEntity]:
         """Default-scope entity history preserved for backwards compatibility."""

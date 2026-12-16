@@ -82,6 +82,7 @@ class LanguageTurnResult:
     pending_intervention: bool = False
     sub_results: list[LanguageTurnResult] = field(default_factory=list)
     turn_status: str = "committed"
+    pending_social_plan: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
 
 class MultilingualLanguageRuntime:
@@ -291,6 +292,7 @@ class MultilingualLanguageRuntime:
             response_text=pragmatic.response_text,
             is_success=True,
             hcir_node_id=pragmatic.episode_id,
+            pending_social_plan=pragmatic.plan_payload,
         )
 
     def attach_ontology_store(self, ontology_store: Any) -> None:
@@ -475,6 +477,7 @@ class MultilingualLanguageRuntime:
         advance_turn: bool = True,
         turn_context: TurnContext | None = None,
         commit_social: bool = True,
+        reference_resolver_override: ReferenceResolver | None = None,
     ) -> tuple[
         LanguageTurnResult | None, SemanticFrame | None, GroundedSemanticFrame | None, TurnContext
     ]:
@@ -511,6 +514,7 @@ class MultilingualLanguageRuntime:
                 turn_ctx,
             )
 
+        ref_resolver = reference_resolver_override or self._ref_resolver
         if not parser or not realizer:
             social_unknown = self._pragmatic_dialogue.handle_turn(
                 text,
@@ -525,7 +529,7 @@ class MultilingualLanguageRuntime:
             )
             if social_unknown is not None:
                 if advance_turn:
-                    self._ref_resolver.next_turn(turn_context=turn_ctx)
+                    ref_resolver.next_turn(turn_context=turn_ctx)
                 return (
                     self._build_social_turn_result(
                         raw_input=text, language=language, pragmatic=social_unknown
@@ -554,7 +558,7 @@ class MultilingualLanguageRuntime:
             )
 
         if advance_turn:
-            self._ref_resolver.next_turn(turn_context=turn_ctx)
+            ref_resolver.next_turn(turn_context=turn_ctx)
         self._sync_dynamic_vocabulary(parser)
 
         exact_social = self._pragmatic_dialogue.handle_turn(
@@ -624,7 +628,10 @@ class MultilingualLanguageRuntime:
             )
 
         grounded = self._grounding_resolver.ground_frame(
-            frame, turn_context=turn_ctx, commit_staged=False
+            frame,
+            turn_context=turn_ctx,
+            commit_staged=False,
+            reference_resolver=ref_resolver,
         )
         return None, frame, grounded, turn_ctx
 
@@ -641,7 +648,7 @@ class MultilingualLanguageRuntime:
             is_success=False,
             error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
             error_detail=detail,
-            response_text="I will not act on a quoted or conditional instruction.",
+            response_text="I will not act on a quoted, negated, reported, or conditional instruction.",
             turn_status="aborted",
         )
 
@@ -649,18 +656,39 @@ class MultilingualLanguageRuntime:
     def _conditional_or_quoted_command(
         parser: LanguageParser, text: str, frame: SemanticFrame
     ) -> bool:
-        """Structural (language-neutral) detection of embedded, non-live instructions.
-
-        * Quoted span (straight or typographic quotes) that itself parses as a COMMAND.
-        * ``<head>, <command>`` where the head clause is unparseable (a condition) and the
-          comma-separated tail parses as a COMMAND.
-        """
+        """Structural detection of non-live (quoted, conditional, negated, reported) commands."""
         import re as _re
+
+        if (
+            frame.frame_type == FrameType.COMMAND
+            and getattr(frame.metadata, "polarity", True) is False
+        ):
+            return True
 
         for m in _re.finditer(r'"([^"]+)"|\u201c([^\u201d]+)\u201d', text):
             inner = (m.group(1) or m.group(2) or "").strip()
             if inner and parser.parse(inner).frame_type == FrameType.COMMAND:
                 return True
+
+        m_neg = _re.match(r"^\s*(?:do\s+not|don't|never)\s+(.+)$", text, flags=_re.IGNORECASE)
+        if m_neg and parser.parse(m_neg.group(1).strip()).frame_type == FrameType.COMMAND:
+            return True
+
+        m_rep = _re.match(
+            r"^.+?\b(?:asked|told|said|wondered|reported|wrote)\s+(?:if|whether|that|to)\s+(.+)$",
+            text,
+            flags=_re.IGNORECASE,
+        )
+        if m_rep:
+            tail_clause = _re.sub(
+                r"^(?:you|we|they|he|she|i)\s+(?:could|would|should|can|might|may)\s+",
+                "",
+                m_rep.group(1).strip(),
+                flags=_re.IGNORECASE,
+            ).strip()
+            if tail_clause and parser.parse(tail_clause).frame_type == FrameType.COMMAND:
+                return True
+
         if frame.is_error and "," in text:
             head, tail = text.split(",", 1)
             if (
@@ -881,11 +909,16 @@ class MultilingualLanguageRuntime:
         )
 
     def _commit_pending_mentions(
-        self, grounded: GroundedSemanticFrame, turn_ctx: TurnContext
+        self,
+        grounded: GroundedSemanticFrame,
+        turn_ctx: TurnContext,
+        *,
+        reference_resolver: ReferenceResolver | None = None,
     ) -> None:
         """Register resolved entity mentions into scoped discourse memory after commit succeeds."""
+        ref_res = reference_resolver or self._ref_resolver
         for ent_id, c_name, props in grounded.pending_mentions:
-            self._ref_resolver.register_mention(
+            ref_res.register_mention(
                 entity_id=ent_id,
                 concept_name=c_name,
                 properties=props,
@@ -927,17 +960,19 @@ class MultilingualLanguageRuntime:
         grounded: Any | None = None,
         *,
         turn_context: TurnContext | None = None,
+        reference_resolver: ReferenceResolver | None = None,
     ) -> None:
         """Register concrete conceptual topics from a parsed frame into scoped ReferenceResolver."""
         from hbllm.hcir.language.core.semantic_frame import ThematicRole
 
+        ref_res = reference_resolver or self._ref_resolver
         grounded_ents = getattr(grounded, "grounded_entities", {}) if grounded is not None else {}
         for role in (ThematicRole.THEME, ThematicRole.PATIENT, ThematicRole.AGENT):
             if role in grounded_ents:
                 return
             ref = frame.get_role(role)
             if ref is not None and ref.concept_name and not is_anaphoric_term(ref.concept_name):
-                self._ref_resolver.register_topic(ref.concept_name, turn_context=turn_context)
+                ref_res.register_topic(ref.concept_name, turn_context=turn_context)
                 return
 
     # ── Interlingual Semantic Transfer ────────────────────────────────

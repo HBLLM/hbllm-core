@@ -207,6 +207,7 @@ def _evaluate_case_response(
     *,
     system: Any | None = None,
     ontology_store: Any | None = None,
+    pre_state: Any | None = None,
     pre_node_count: int | None = None,
 ) -> tuple[bool, str]:
     """Verify semantic, epistemic, ordering, script, and state-delta correctness."""
@@ -219,7 +220,7 @@ def _evaluate_case_response(
         if actual_success:
             return False, "unexpected_success_on_refusal"
         state_ok, state_reason = evaluator.verify_state_assertions(
-            case, system, pre_node_count=pre_node_count
+            case, system, pre_state=pre_state, pre_node_count=pre_node_count
         )
         if not state_ok:
             return False, state_reason
@@ -302,6 +303,7 @@ def _evaluate_case_response(
         res,
         system=system,
         ontology_store=ontology_store,
+        pre_state=pre_state,
         pre_node_count=pre_node_count,
     )
     if not sem_score.passed:
@@ -329,10 +331,16 @@ def run_language_heldout_eval(
     sessions_executed = 0
     state_assertions_checked = 0
     state_assertions_passed = 0
+    abstention_checked = 0
+    abstention_passed = 0
+    claim_checked = 0
+    claim_passed = 0
+    confusion = {"tp": 0, "fp": 0, "tn": 0, "fn": 0}
     rubric_evaluator = SemanticRubricEvaluator()
 
     def _run_session(session_cases: list[dict[str, Any]]) -> None:
         nonlocal sessions_executed, state_assertions_checked, state_assertions_passed
+        nonlocal abstention_checked, abstention_passed, claim_checked, claim_passed
         sessions_executed += 1
         with tempfile.TemporaryDirectory(prefix="hbllm_lang_heldout_") as tmp_dir:
             ont_path = Path(tmp_dir) / "heldout_ontology.db"
@@ -359,7 +367,12 @@ def run_language_heldout_eval(
                     lang = case.get("language")
                     cat_tot[cat] += 1
                     has_state_check = bool(case.get("state_assertions"))
-                    pre_nodes = rubric_evaluator.snapshot_node_count(system)
+                    has_abstention_check = bool(
+                        case.get("expect_abstention", False) or case.get("expect_known") is False
+                    )
+                    has_claim_check = bool(case.get("claim_triples"))
+                    expect_positive = bool(case.get("expect_success", True))
+                    pre_snap = rubric_evaluator.capture_state_snapshot(system)
                     res = (
                         system.process_dialogue(utt, language=str(lang))
                         if lang
@@ -370,12 +383,25 @@ def run_language_heldout_eval(
                         res,
                         system=system,
                         ontology_store=ont_store,
-                        pre_node_count=pre_nodes,
+                        pre_state=pre_snap,
+                        pre_node_count=pre_snap.node_count,
                     )
                     if has_state_check:
                         state_assertions_checked += 1
                         if ok:
                             state_assertions_passed += 1
+                    if has_abstention_check:
+                        abstention_checked += 1
+                        if ok:
+                            abstention_passed += 1
+                    if has_claim_check:
+                        claim_checked += 1
+                        if ok:
+                            claim_passed += 1
+                    if expect_positive:
+                        confusion["tp" if ok else "fn"] += 1
+                    else:
+                        confusion["tn" if ok else "fp"] += 1
                     resp = getattr(res, "response_text", "") or ""
                     if ok:
                         cat_ok[cat] += 1
@@ -423,6 +449,11 @@ def run_language_heldout_eval(
 
     total = len(cases)
     passed = sum(cat_ok.values())
+    tp = confusion["tp"]
+    fp = confusion["fp"]
+    fn = confusion["fn"]
+    claim_precision = round(tp / max(1, tp + fp), 4) if (tp + fp) else 1.0
+    claim_recall = round(tp / max(1, tp + fn), 4) if (tp + fn) else 1.0
     return {
         "split": str(manifest.get("split", "language_heldout")),
         "manifest_sha256": manifest_sha,
@@ -436,6 +467,21 @@ def run_language_heldout_eval(
         "semantic_rubric_enabled": True,
         "state_assertions_checked": state_assertions_checked,
         "state_assertions_passed": state_assertions_passed,
+        "state_integrity": (
+            round(state_assertions_passed / state_assertions_checked, 4)
+            if state_assertions_checked
+            else None
+        ),
+        "abstention_checked": abstention_checked,
+        "abstention_passed": abstention_passed,
+        "abstention_accuracy": (
+            round(abstention_passed / abstention_checked, 4) if abstention_checked else None
+        ),
+        "claim_checked": claim_checked,
+        "claim_passed": claim_passed,
+        "claim_precision": claim_precision,
+        "claim_recall": claim_recall,
+        "confusion": dict(confusion),
         "category_scores": {
             cat: round(cat_ok[cat] / max(1, n), 4) for cat, n in sorted(cat_tot.items())
         },

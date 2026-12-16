@@ -66,8 +66,22 @@ class DialogueStateManager:
             self._tiered_workspace = tiered_workspace
 
     @staticmethod
-    def context_node_id(tenant_id: str, speaker_id: str, session_id: str = "default") -> str:
-        return f"dialogue_ctx:{tenant_id}:{speaker_id}:{session_id}"
+    def context_node_id(
+        tenant_id: str,
+        speaker_id: str,
+        session_id: str = "default",
+        *,
+        principal_id: str = "",
+    ) -> str:
+        """Collision-free canonical ID isolating (tenant, principal, speaker, session)."""
+        import json as _json
+
+        canonical = _json.dumps(
+            [tenant_id, principal_id or "", speaker_id, session_id],
+            separators=(",", ":"),
+        )
+        digest = hashlib.blake2b(canonical.encode("utf-8"), digest_size=12).hexdigest()
+        return f"dialogue_ctx_{digest}"
 
     def _candidate_graphs(self) -> list[CognitiveGraph]:
         graphs: list[CognitiveGraph] = []
@@ -109,9 +123,17 @@ class DialogueStateManager:
         tenant_id: str = "default",
         speaker_id: str = "user",
         session_id: str = "default",
+        *,
+        principal_id: str = "",
+        turn_context: Any | None = None,
     ) -> DialogueContextSnapshot:
-        """Read immutable conversational snapshot strictly scoped to ``tenant_id``."""
-        ctx_id = self.context_node_id(tenant_id, speaker_id, session_id)
+        """Read immutable conversational snapshot strictly scoped to ``(tenant_id, principal_id, speaker, session)``."""
+        if turn_context is not None:
+            tenant_id = turn_context.tenant_id or tenant_id
+            speaker_id = turn_context.speaker_id or speaker_id
+            session_id = turn_context.session_id or session_id
+            principal_id = turn_context.effective_principal_id()
+        ctx_id = self.context_node_id(tenant_id, speaker_id, session_id, principal_id=principal_id)
         for g in self._candidate_graphs():
             node = g.get_node(ctx_id)
             if node is None:
@@ -120,6 +142,14 @@ class DialogueStateManager:
             if node_tenant != tenant_id:
                 continue
             props = getattr(node, "properties", {}) or {}
+            if str(props.get("tenant_id", tenant_id)) != tenant_id:
+                continue
+            if str(props.get("principal_id", "")) != (principal_id or ""):
+                continue
+            if str(props.get("speaker_id", speaker_id)) != speaker_id:
+                continue
+            if str(props.get("session_id", session_id)) != session_id:
+                continue
             raw_slots = props.get("speaker_slots")
             slots = (
                 {str(k): str(v) for k, v in raw_slots.items()}
@@ -170,7 +200,14 @@ class DialogueStateManager:
         if working_ws is None or not hasattr(working_ws, "commit_operations"):
             return None
 
-        prev = self.get_context(tenant_id=tenant_id, speaker_id=speaker_id, session_id=session_id)
+        eff_principal_id = turn_context.effective_principal_id() if turn_context is not None else ""
+        prev = self.get_context(
+            tenant_id=tenant_id,
+            speaker_id=speaker_id,
+            session_id=session_id,
+            principal_id=eff_principal_id,
+            turn_context=turn_context,
+        )
         next_turn = prev.turn_index + 1
 
         # Merge topics (bounded FIFO)
@@ -209,8 +246,16 @@ class DialogueStateManager:
         scope = Scope(tenant_id=tenant_id, security_level=SecurityLevel.USER)
         prov = Provenance(created_by="dialogue_state_manager")
 
+        ctx_id = self.context_node_id(
+            tenant_id, speaker_id, session_id, principal_id=eff_principal_id
+        )
+        prev_ctx_node = (
+            working_ws.graph.get_node(ctx_id)
+            if getattr(working_ws, "graph", None) is not None
+            else None
+        )
         ctx_node = ConceptNode(
-            id=self.context_node_id(tenant_id, speaker_id, session_id),
+            id=ctx_id,
             label=f"{speaker_id}@{session_id}",
             definition="Conversational working context",
             domain="dialogue_context",
@@ -221,6 +266,8 @@ class DialogueStateManager:
             properties={
                 "modality": "conversational_context",
                 "epistemic_origin": "conversational_context",
+                "tenant_id": tenant_id,
+                "principal_id": eff_principal_id,
                 "speaker_id": speaker_id,
                 "session_id": session_id,
                 "language": language,
@@ -236,10 +283,10 @@ class DialogueStateManager:
         )
 
         digest = hashlib.blake2b(
-            f"{tenant_id}:{speaker_id}:{session_id}:{next_turn}:{utterance}".encode(),
-            digest_size=6,
+            f"{tenant_id}\0{eff_principal_id}\0{speaker_id}\0{session_id}\0{next_turn}\0{utterance}".encode(),
+            digest_size=8,
         ).hexdigest()
-        episode_id = f"ep_conv_{tenant_id}_{speaker_id}_{next_turn}_{digest}"
+        episode_id = f"ep_conv_{digest}"
         episode_node = EpisodeNode(
             id=episode_id,
             summary=f"[{language}:{pragmatic_act}] {utterance} -> {response}",
@@ -257,6 +304,8 @@ class DialogueStateManager:
             properties={
                 "modality": "conversational_context",
                 "epistemic_origin": "conversational_context",
+                "tenant_id": tenant_id,
+                "principal_id": eff_principal_id,
                 "speaker_id": speaker_id,
                 "session_id": session_id,
                 "language": language,
@@ -308,17 +357,47 @@ class DialogueStateManager:
                     grant=grant,
                     tenant_id=tenant_id,
                 )
+                if not res_ctx.is_committed:
+                    return None
                 ep_grant = self._grant_for(episodic_ws)
-                res_ep = commit_language_operations(
-                    episodic_ws,
-                    [ep_op],
-                    turn_context=eff_turn_ctx,
-                    author="dialogue_state_manager",
-                    capability_name="dialogue.episode_write",
-                    grant=ep_grant,
-                    tenant_id=tenant_id,
-                )
-                return episode_id if (res_ctx.is_committed and res_ep.is_committed) else None
+                try:
+                    res_ep = commit_language_operations(
+                        episodic_ws,
+                        [ep_op],
+                        turn_context=eff_turn_ctx,
+                        author="dialogue_state_manager",
+                        capability_name="dialogue.episode_write",
+                        grant=ep_grant,
+                        tenant_id=tenant_id,
+                    )
+                    ep_ok = bool(res_ep.is_committed)
+                except (PermissionError, RuntimeError, ValueError, TypeError):
+                    ep_ok = False
+                if not ep_ok:
+                    # Compensate working context back so split-tier partial failure leaves 0 residue
+                    comp_op = (
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=ctx_id,
+                            node_data=prev_ctx_node.model_dump(),
+                        )
+                        if prev_ctx_node is not None
+                        else TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=ctx_id)
+                    )
+                    try:
+                        commit_language_operations(
+                            working_ws,
+                            [comp_op],
+                            turn_context=eff_turn_ctx,
+                            author="dialogue_state_manager_comp",
+                            capability_name="dialogue.context_write",
+                            grant=grant,
+                            tenant_id=tenant_id,
+                        )
+                    except (PermissionError, RuntimeError, ValueError, TypeError) as comp_exc:
+                        logger.warning("Dialogue context compensation failed: %s", comp_exc)
+                    return None
+                return episode_id
 
             res = commit_language_operations(
                 working_ws,
@@ -341,8 +420,14 @@ class DialogueStateManager:
         *,
         limit: int = 5,
         query_tokens: Sequence[str] = (),
+        principal_id: str = "",
+        turn_context: Any | None = None,
     ) -> list[EpisodeNode]:
-        """Retrieve prior conversational episodes strictly scoped to ``(tenant_id, speaker_id)``."""
+        """Retrieve prior conversational episodes strictly scoped to ``(tenant_id, principal_id, speaker_id)``."""
+        if turn_context is not None:
+            tenant_id = turn_context.tenant_id or tenant_id
+            speaker_id = turn_context.speaker_id or speaker_id
+            principal_id = turn_context.effective_principal_id()
         speaker_tag = f"speaker:{speaker_id}"
         norm_q = {t.strip().lower() for t in query_tokens if t and t.strip()}
         candidates: dict[str, tuple[int, int, EpisodeNode]] = {}
@@ -351,12 +436,19 @@ class DialogueStateManager:
             for node in g.nodes_by_type(HCIRNodeType.EPISODE):
                 if not isinstance(node, EpisodeNode):
                     continue
+                if getattr(node, "lifecycle", None) in (
+                    NodeLifecycle.FORGOTTEN,
+                    NodeLifecycle.ARCHIVED,
+                ):
+                    continue
                 node_tenant = getattr(getattr(node, "scope", None), "tenant_id", "default")
                 if node_tenant != tenant_id:
                     continue
                 if "conversational_episode" not in node.tags or speaker_tag not in node.tags:
                     continue
                 props = node.properties or {}
+                if str(props.get("principal_id", "")) != (principal_id or ""):
+                    continue
                 turn_idx = int(props.get("turn_index", 0) or 0)
                 if norm_q:
                     hay = f"{node.summary} {props.get('utterance', '')}".lower()

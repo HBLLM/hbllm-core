@@ -20,7 +20,6 @@ from hbllm.hcir.graph import (
     HCIRNodeType,
     PhysicalEntityNode,
 )
-from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState, TruthState
 from hbllm.hcir.language.core.semantic_frame import (
     GroundedSemanticFrame,
@@ -442,9 +441,10 @@ class HCIRGateway:
                             )
                         )
 
+        from hbllm.hcir.kernel.contracts import HCIRPersistenceError
         from hbllm.hcir.language.core.turn_context import commit_language_operations
 
-        def _commit_working_tier() -> None:
+        def _commit_working_tier(*, require_strict: bool = False) -> None:
             try:
                 tx = commit_language_operations(
                     self._workspace,
@@ -461,7 +461,7 @@ class HCIRGateway:
             self._check_commit(
                 tx,
                 persistent=False,
-                strict=self._is_strict_workspace(self._workspace),
+                strict=require_strict or self._is_strict_workspace(self._workspace),
             )
             logger.debug(
                 "HCIRGateway: Atomically ingested language assertion as EvidenceNode %s (%s)",
@@ -497,6 +497,12 @@ class HCIRGateway:
         concept_rel = (
             "has_property" if frame.predicate == "is_property" else (frame.predicate or "")
         )
+        persistent_comp_ws: Any | None = None
+        persistent_comp_grant: Any | None = None
+        pre_p_nodes: dict[str, Any] = {}
+        pre_p_edges: dict[str, Any] = {}
+        pre_p_node_ids: set[str] = set()
+        pre_p_edge_ids: set[str] = set()
         if (
             concept_rel
             and not is_spatial_only
@@ -504,8 +510,24 @@ class HCIRGateway:
             and effective_obj
             and self._tiered_workspace is not None
         ):
+            p_ws = getattr(self._tiered_workspace, "persistent", None) or self._workspace
+            p_graph_snap = getattr(p_ws, "graph", None)
+            if p_ws is not None and p_ws is not self._workspace and p_graph_snap is not None:
+                persistent_comp_ws = p_ws
+                persistent_comp_grant = getattr(self._tiered_workspace, "system_grant", None)
+                pre_p_node_ids = set(getattr(p_graph_snap, "nodes", {}).keys())
+                pre_p_edge_ids = set(getattr(p_graph_snap, "edges", {}).keys())
+                pre_p_nodes = {
+                    nid: n.model_copy(deep=True)
+                    for nid, n in getattr(p_graph_snap, "nodes", {}).items()
+                    if subject_name.lower().replace(" ", "_") in nid
+                    or effective_obj.lower().replace(" ", "_") in nid
+                }
+                pre_p_edges = {
+                    eid: e.model_copy(deep=True)
+                    for eid, e in getattr(p_graph_snap, "edges", {}).items()
+                }
             try:
-                p_ws = getattr(self._tiered_workspace, "persistent", None) or self._workspace
                 if p_ws is not None and hasattr(p_ws, "commit_operations"):
                     grant = self._tiered_workspace.system_grant
                     raw_sent = getattr(frame.metadata, "raw_text", "") or claim_str
@@ -803,10 +825,62 @@ class HCIRGateway:
             except HCIRPersistenceError:
                 raise
             except Exception as exc:
-                logger.debug("HCIRGateway: conceptual proposition commit skipped: %s", exc)
+                raise HCIRPersistenceError(
+                    "", f"conceptual persistent commit failed: {exc}"
+                ) from exc
 
-        # Cross-tier atomicity: working tier commits only AFTER persistent tier accepted
-        _commit_working_tier()
+        # Cross-tier saga: working tier commits only AFTER persistent tier accepted;
+        # if working tier rejects or raises, compensate persistent tier back cleanly.
+        try:
+            _commit_working_tier(require_strict=persistent_comp_ws is not None)
+        except HCIRPersistenceError:
+            if persistent_comp_ws is not None:
+                p_graph_cur = getattr(persistent_comp_ws, "graph", None)
+                if p_graph_cur is not None:
+                    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+                    comp_ops: list[TransactionOperation] = []
+                    cur_node_ids = set(getattr(p_graph_cur, "nodes", {}).keys())
+                    cur_edge_ids = set(getattr(p_graph_cur, "edges", {}).keys())
+                    for added_eid in cur_edge_ids - pre_p_edge_ids:
+                        comp_ops.append(
+                            TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=added_eid)
+                        )
+                    for removed_eid in pre_p_edge_ids - cur_edge_ids:
+                        if removed_eid in pre_p_edges:
+                            comp_ops.append(
+                                TransactionOperation(
+                                    op=TransactionOp.UPSERT_EDGE,
+                                    edge=pre_p_edges[removed_eid],
+                                )
+                            )
+                    for added_nid in cur_node_ids - pre_p_node_ids:
+                        comp_ops.append(
+                            TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=added_nid)
+                        )
+                    for orig_nid, orig_node in pre_p_nodes.items():
+                        cur_n = p_graph_cur.get_node(orig_nid)
+                        if cur_n is None or cur_n.model_dump() != orig_node.model_dump():
+                            comp_ops.append(
+                                TransactionOperation(
+                                    op=TransactionOp.UPSERT_NODE,
+                                    node_id=orig_nid,
+                                    node_data=orig_node.model_dump(),
+                                )
+                            )
+                    if comp_ops:
+                        try:
+                            self._persistent_commit(
+                                persistent_comp_ws,
+                                comp_ops,
+                                grant=persistent_comp_grant,
+                                turn_context=turn_context,
+                            )
+                        except Exception as comp_exc:
+                            logger.error(
+                                "HCIRGateway: persistent compensation failed: %s", comp_exc
+                            )
+            raise
         return evidence
 
     # ── Query: Epistemic State Resolution ─────────────────────────────

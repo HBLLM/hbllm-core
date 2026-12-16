@@ -10,6 +10,7 @@ Zero LLM dependencies; 100% deterministic CPU execution.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -86,21 +87,83 @@ class StoreReconciliationCounts:
     pending_repair_records: tuple[Any, ...] = ()
 
 
-_PENDING_STORE_REPAIRS: list[Any] = []
+@dataclass
+class PendingStoreRepairEntry:
+    """Scoped graph-to-ontology store reconciliation record."""
+
+    repair_key: str
+    tenant_id: str
+    store_id: str
+    content_hash: str
+    records: list[Any]
+    retry_count: int = 0
+    status: str = "pending"
 
 
-def repair_pending_store_records(ontology_store: Any) -> int:
-    """Idempotently replay ontology-store records that failed after a graph commit."""
+_PENDING_STORE_REPAIRS: dict[str, PendingStoreRepairEntry] = {}
+
+
+def _resolve_store_id(ontology_store: Any, store_id: str | None = None) -> str:
+    if store_id:
+        return str(store_id).strip()
+    if ontology_store is None:
+        return "default"
+    sid = getattr(ontology_store, "store_id", None) or getattr(ontology_store, "db_path", None)
+    return str(sid).strip() if sid else "default"
+
+
+def queue_pending_store_repair(
+    records: Sequence[Any],
+    *,
+    tenant_id: str = "default",
+    store_id: str = "default",
+) -> str:
+    """Record failed ontology-store upserts under a scoped dedup key."""
+    if not records:
+        return ""
+    lemmas = sorted(str(getattr(r, "lemma", r)) for r in records)
+    content_hash = hashlib.blake2b(
+        f"{tenant_id}\0{store_id}\0{'|'.join(lemmas)}".encode(), digest_size=12
+    ).hexdigest()
+    key = f"{tenant_id}:{store_id}:{content_hash}"
+    _PENDING_STORE_REPAIRS[key] = PendingStoreRepairEntry(
+        repair_key=key,
+        tenant_id=str(tenant_id or "default"),
+        store_id=str(store_id or "default"),
+        content_hash=content_hash,
+        records=list(records),
+    )
+    return key
+
+
+def repair_pending_store_records(
+    ontology_store: Any,
+    *,
+    tenant_id: str | None = None,
+    store_id: str | None = None,
+) -> int:
+    """Idempotently replay scoped ontology-store records matching (tenant_id, store_id)."""
     if ontology_store is None or not _PENDING_STORE_REPAIRS:
         return 0
-    batch = list(_PENDING_STORE_REPAIRS)
-    try:
-        ontology_store.upsert_many(batch, source="store_repair", preserve_existing=True)
-    except Exception as exc:
-        logger.warning("Ontology store repair still failing: %s", exc)
-        return 0
-    _PENDING_STORE_REPAIRS.clear()
-    return len(batch)
+    eff_store_id = _resolve_store_id(ontology_store, store_id=store_id)
+    matching_keys = [
+        k
+        for k, entry in _PENDING_STORE_REPAIRS.items()
+        if (tenant_id is None or entry.tenant_id == tenant_id)
+        and (store_id is None or entry.store_id == eff_store_id)
+        and entry.status == "pending"
+    ]
+    replayed = 0
+    for key in matching_keys:
+        entry = _PENDING_STORE_REPAIRS[key]
+        try:
+            ontology_store.upsert_many(entry.records, source="store_repair", preserve_existing=True)
+            replayed += len(entry.records)
+            _PENDING_STORE_REPAIRS.pop(key, None)
+        except Exception as exc:
+            entry.retry_count += 1
+            logger.warning("Ontology store repair still failing for %s: %s", key, exc)
+    return replayed
 
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -1497,7 +1560,10 @@ def commit_propositions(
 
                 raise HCIRPersistenceError("", f"ontology store write failed: {exc}") from exc
     if store_failed and ontology_store is not None:
-        _PENDING_STORE_REPAIRS.extend(store_records)
+        raw_t = getattr(target_ws, "tenant_id", None)
+        eff_t = raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+        eff_s = _resolve_store_id(ontology_store)
+        queue_pending_store_repair(store_records, tenant_id=eff_t, store_id=eff_s)
 
     return nodes_committed, edges_committed, store_hypernyms_added
 

@@ -319,6 +319,8 @@ class DialogueService:
         *,
         principal: Any | None = None,
         turn_context: Any | None = None,
+        expected_revision: tuple[int, int] | None = None,
+        frozen_capability: str | None = None,
     ) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
         if not turn.is_success:
@@ -405,6 +407,8 @@ class DialogueService:
                         turn.semantic_frame,
                         principal=principal,
                         turn_context=turn_context,
+                        expected_revision=expected_revision,
+                        frozen_capability=frozen_capability,
                     )
                 )
                 if receipt.success:
@@ -498,7 +502,22 @@ class DialogueService:
 
         return turn
 
-    def _preflight_segments(
+    def _get_command_dispatcher(self) -> Any:
+        from hbllm.hcir.kernel.command_dispatcher import CommandDispatcher
+
+        dispatcher = self.services.command_dispatcher or self.services.extensions.get(
+            "command_dispatcher"
+        )
+        if dispatcher is None:
+            dispatcher = CommandDispatcher(
+                self.services.capability_resolver,
+                workspace=self.workspace,
+                intervention_service=getattr(self.services, "intervention_service", None),
+            )
+            self.services.command_dispatcher = dispatcher
+        return dispatcher
+
+    def _preflight_and_freeze(
         self,
         lang_rt: Any,
         segments: list[str],
@@ -508,90 +527,201 @@ class DialogueService:
         session_id: str,
         turn_ctx: Any,
         raw_text: str,
-    ) -> Any | None:
-        """Pure turn-wide preflight: abort the whole turn before any write or execution.
-
-        Analyses and authorizes every segment against a scoped discourse snapshot that is
-        always restored afterwards. Only COMMAND/QUERY failures (unresolved/ambiguous
-        references, refused quoted/conditional instructions, denied plans) abort the turn.
-        """
+        principal: Any | None = None,
+    ) -> tuple[Any | None, list[dict[str, Any]]]:
+        """Pure turn-wide preflight on a private overlay, freezing validated plans."""
         from hbllm.hcir.language.core.semantic_frame import FrameType as _FT
         from hbllm.hcir.language.core.semantic_frame import LanguageErrorType
         from hbllm.hcir.language.runtime import LanguageTurnResult as _LTR
 
-        resolver = lang_rt._ref_resolver
-        snap = resolver.snapshot_scope(turn_context=turn_ctx)
+        overlay = lang_rt._ref_resolver.fork_overlay(turn_context=turn_ctx)
         staged_concepts: set[str] = set()
-        try:
-            resolver.next_turn(turn_context=turn_ctx)
-            for seg in segments:
-                early, frame, grounded, _ = lang_rt.analyze_turn(
-                    seg,
-                    language=language,
-                    speaker=speaker,
-                    session_id=session_id,
-                    advance_turn=False,
-                    turn_context=turn_ctx,
-                    commit_social=False,
+        dispatcher = self._get_command_dispatcher()
+        frozen_plans: list[dict[str, Any]] = []
+        any_command = False
+        first_parse_failure: Any | None = None
+
+        overlay.next_turn(turn_context=turn_ctx)
+        for seg in segments:
+            early, frame, grounded, _ = lang_rt.analyze_turn(
+                seg,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                advance_turn=False,
+                turn_context=turn_ctx,
+                commit_social=False,
+                reference_resolver_override=overlay,
+            )
+            if early is not None:
+                if (
+                    not early.is_success
+                    and early.error_type == LanguageErrorType.UNSUPPORTED_CONSTRUCTION
+                ):
+                    return (
+                        _LTR(
+                            raw_input=raw_text,
+                            language=language,
+                            semantic_frame=early.semantic_frame,
+                            grounded_frame=early.grounded_frame,
+                            is_success=False,
+                            error_type=early.error_type,
+                            error_detail=early.error_detail,
+                            response_text=early.response_text,
+                            turn_status="aborted",
+                        ),
+                        [],
+                    )
+                if not early.is_success and first_parse_failure is None:
+                    first_parse_failure = early
+                frozen_plans.append(
+                    {
+                        "seg": seg,
+                        "early": early,
+                        "frame": None,
+                        "grounded": None,
+                        "reground": False,
+                        "frozen_capability": None,
+                        "revision": None,
+                    }
                 )
-                failure: Any | None = None
-                if early is not None:
-                    if (
-                        not early.is_success
-                        and early.error_type == LanguageErrorType.UNSUPPORTED_CONSTRUCTION
-                    ):
-                        failure = early
-                elif frame is not None and grounded is not None:
-                    denied = lang_rt.authorize_plan(
-                        seg, frame, grounded, turn_ctx, commit_social=False
+                continue
+
+            assert frame is not None and grounded is not None
+            if frame.frame_type == _FT.COMMAND:
+                any_command = True
+            denied = lang_rt.authorize_plan(seg, frame, grounded, turn_ctx, commit_social=False)
+            reground = False
+            if denied is not None and not denied.is_success:
+                needed_targets = [
+                    ref.concept_name.strip().lower()
+                    for ref in frame.arguments.values()
+                    if ref is not None and ref.concept_name
+                ]
+                staged_hit = (
+                    frame.frame_type == _FT.QUERY
+                    and denied.error_type == LanguageErrorType.GROUNDING_FAILED
+                    and not lang_rt._has_anaphoric_argument(frame)
+                    and bool(needed_targets)
+                    and all(t in staged_concepts for t in needed_targets)
+                )
+                if staged_hit:
+                    reground = True
+                elif frame.frame_type in (_FT.COMMAND, _FT.QUERY):
+                    return (
+                        _LTR(
+                            raw_input=raw_text,
+                            language=language,
+                            semantic_frame=denied.semantic_frame,
+                            grounded_frame=denied.grounded_frame,
+                            is_success=False,
+                            error_type=denied.error_type,
+                            error_detail=denied.error_detail,
+                            response_text=denied.response_text,
+                            turn_status="aborted",
+                        ),
+                        [],
                     )
-                    if (
-                        denied is not None
-                        and not denied.is_success
-                        and frame.frame_type in (_FT.COMMAND, _FT.QUERY)
-                    ):
-                        # If a prior ASSERTION in the same turn staged the queried entity,
-                        # Phase 2 will materialize it before this QUERY executes.
-                        needed_targets = [
-                            ref.concept_name.strip().lower()
-                            for ref in frame.arguments.values()
-                            if ref is not None and ref.concept_name
-                        ]
-                        staged_hit = (
-                            frame.frame_type == _FT.QUERY
-                            and denied.error_type == LanguageErrorType.GROUNDING_FAILED
-                            and not lang_rt._has_anaphoric_argument(frame)
-                            and bool(needed_targets)
-                            and all(t in staged_concepts for t in needed_targets)
-                        )
-                        if not staged_hit:
-                            failure = denied
-                    elif denied is None:
-                        lang_rt._commit_pending_mentions(grounded, turn_ctx)
-                        if frame.frame_type != _FT.COMMAND:
-                            lang_rt._register_frame_topics(frame, grounded, turn_context=turn_ctx)
-                        if frame.frame_type == _FT.ASSERTION:
-                            for _, c_name, _ in grounded.pending_mentions:
-                                if c_name and str(c_name).strip():
-                                    staged_concepts.add(str(c_name).strip().lower())
-                            for ref in frame.arguments.values():
-                                if ref is not None and ref.concept_name:
-                                    staged_concepts.add(str(ref.concept_name).strip().lower())
-                if failure is not None:
-                    return _LTR(
-                        raw_input=raw_text,
-                        language=language,
-                        semantic_frame=failure.semantic_frame,
-                        grounded_frame=failure.grounded_frame,
-                        is_success=False,
-                        error_type=failure.error_type,
-                        error_detail=failure.error_detail,
-                        response_text=failure.response_text,
-                        turn_status="aborted",
+                elif any_command or first_parse_failure is None:
+                    first_parse_failure = denied
+            elif (
+                frame.frame_type == _FT.QUERY
+                and not grounded.grounded_entities
+                and any(
+                    ref.concept_name.strip().lower() in staged_concepts
+                    for ref in frame.arguments.values()
+                    if ref is not None and ref.concept_name
+                )
+            ):
+                reground = True
+
+            # Check failed ASSERTION grounding when turn includes a command
+            if (
+                frame.frame_type == _FT.ASSERTION
+                and not grounded.grounding_success
+                and first_parse_failure is None
+            ):
+                first_parse_failure = _LTR(
+                    raw_input=seg,
+                    language=language,
+                    semantic_frame=frame,
+                    grounded_frame=grounded,
+                    is_success=False,
+                    error_type=grounded.grounding_error or LanguageErrorType.GROUNDING_FAILED,
+                    error_detail=grounded.grounding_error_detail,
+                    response_text="I could not ground all entities in that assertion.",
+                    turn_status="aborted",
+                )
+
+            frozen_cap: str | None = None
+            rev: tuple[int, int] | None = None
+            if frame.frame_type == _FT.COMMAND:
+                preflight = dispatcher.preflight_check(frame, principal=principal)
+                grounded_ents = getattr(grounded, "grounded_entities", {}) or {}
+                if (
+                    not preflight.allowed
+                    and not preflight.requires_confirmation
+                    and not (not preflight.capability and bool(grounded_ents))
+                ):
+                    return (
+                        _LTR(
+                            raw_input=raw_text,
+                            language=language,
+                            semantic_frame=frame,
+                            grounded_frame=grounded,
+                            is_success=False,
+                            error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                            error_detail=preflight.reason,
+                            response_text=preflight.reason or "Command authorization failed.",
+                            turn_status="aborted",
+                        ),
+                        [],
                     )
-            return None
-        finally:
-            resolver.restore_scope(snap, turn_context=turn_ctx)
+                frozen_cap = preflight.capability or None
+                rev = preflight.revision
+
+            lang_rt._commit_pending_mentions(grounded, turn_ctx, reference_resolver=overlay)
+            if frame.frame_type != _FT.COMMAND:
+                lang_rt._register_frame_topics(
+                    frame, grounded, turn_context=turn_ctx, reference_resolver=overlay
+                )
+            if frame.frame_type == _FT.ASSERTION:
+                for _, c_name, _ in grounded.pending_mentions:
+                    if c_name and str(c_name).strip():
+                        staged_concepts.add(str(c_name).strip().lower())
+                for ref in frame.arguments.values():
+                    if ref is not None and ref.concept_name:
+                        staged_concepts.add(str(ref.concept_name).strip().lower())
+
+            frozen_plans.append(
+                {
+                    "seg": seg,
+                    "early": None,
+                    "frame": frame,
+                    "grounded": grounded,
+                    "reground": reground,
+                    "frozen_capability": frozen_cap,
+                    "revision": rev,
+                }
+            )
+
+        if any_command and first_parse_failure is not None:
+            return (
+                _LTR(
+                    raw_input=raw_text,
+                    language=language,
+                    semantic_frame=first_parse_failure.semantic_frame,
+                    grounded_frame=first_parse_failure.grounded_frame,
+                    is_success=False,
+                    error_type=first_parse_failure.error_type,
+                    error_detail=first_parse_failure.error_detail,
+                    response_text=first_parse_failure.response_text,
+                    turn_status="aborted",
+                ),
+                [],
+            )
+
+        return None, frozen_plans
 
     def process_dialogue(
         self,
@@ -696,13 +826,40 @@ class DialogueService:
             )
 
         if len(segments) <= 1:
-            turn = lang_rt.process_utterance(
-                text,
+            preflight_fail, frozen_plans = self._preflight_and_freeze(
+                lang_rt,
+                [text],
                 language=language,
                 speaker=speaker,
                 session_id=session_id,
-                turn_context=turn_ctx,
+                turn_ctx=turn_ctx,
+                raw_text=text,
+                principal=principal,
             )
+            if preflight_fail is not None:
+                turn = preflight_fail
+            else:
+                plan = frozen_plans[0]
+                if plan["early"] is not None:
+                    turn = plan["early"]
+                    if getattr(turn, "pending_social_plan", None) is not None and turn.is_success:
+                        lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
+                        turn.hcir_node_id = lang_rt._pragmatic_dialogue.commit_planned_turn(
+                            turn.pending_social_plan,
+                            turn_context=turn_ctx,
+                        )
+                        turn.pending_social_plan = None
+                else:
+                    lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
+                    turn = lang_rt.execute_plan(
+                        plan["seg"], plan["frame"], plan["grounded"], turn_ctx
+                    )
+            if (
+                turn.is_success
+                and turn.semantic_frame.frame_type == FrameType.COMMAND
+                and turn.hcir_node_id is not None
+            ):
+                pass
             if not turn.is_success and self._is_natural_question(text, language=language):
                 grounded = self._answer_from_span_store(text)
                 if grounded is not None:
@@ -768,12 +925,19 @@ class DialogueService:
                     )
             if turn.is_success:
                 if turn.semantic_frame.frame_type != FrameType.SOCIAL:
+                    f_cap = None
+                    f_rev = None
+                    if len(segments) <= 1 and frozen_plans:
+                        f_cap = frozen_plans[0].get("frozen_capability")
+                        f_rev = frozen_plans[0].get("revision")
                     turn = self.execute_language_turn(
                         turn,
                         lang_rt,
                         speaker,
                         principal=principal,
                         turn_context=turn_ctx,
+                        expected_revision=f_rev,
+                        frozen_capability=f_cap,
                     )
                 else:
                     pers_svc = getattr(self.services, "personalization_service", None)
@@ -785,7 +949,10 @@ class DialogueService:
                         turn.response_text = pers_svc.apply_response_style(
                             turn.response_text, profile
                         )
-            elif turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE:
+            elif (
+                turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE
+                and getattr(turn, "turn_status", "") != "aborted"
+            ):
                 pragmatic_eng = getattr(lang_rt, "_pragmatic_dialogue", None)
                 if pragmatic_eng is not None:
                     eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
@@ -796,6 +963,7 @@ class DialogueService:
                         tenant_id=eff_tenant,
                         session_id=session_id,
                         allow_fallback=True,
+                        turn_context=turn_ctx,
                     )
                     if curiosity is not None:
                         turn = lang_rt._build_social_turn_result(
@@ -814,7 +982,7 @@ class DialogueService:
                                 turn.response_text, profile
                             )
         else:
-            preflight_fail = self._preflight_segments(
+            preflight_fail, frozen_plans = self._preflight_and_freeze(
                 lang_rt,
                 segments,
                 language=language,
@@ -822,6 +990,7 @@ class DialogueService:
                 session_id=session_id,
                 turn_ctx=turn_ctx,
                 raw_text=text,
+                principal=principal,
             )
             if preflight_fail is not None:
                 turn = preflight_fail
@@ -829,15 +998,25 @@ class DialogueService:
                 eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
                 lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
                 sub_turns: list[LanguageTurnResult] = []
-                for seg in segments:
-                    sub = lang_rt.process_utterance(
-                        seg,
-                        language=language,
-                        speaker=speaker,
-                        session_id=session_id,
-                        advance_turn=False,
-                        turn_context=turn_ctx,
-                    )
+                for plan in frozen_plans:
+                    seg = plan["seg"]
+                    if plan["early"] is not None:
+                        sub = plan["early"]
+                        if getattr(sub, "pending_social_plan", None) is not None and sub.is_success:
+                            sub.hcir_node_id = lang_rt._pragmatic_dialogue.commit_planned_turn(
+                                sub.pending_social_plan,
+                                turn_context=turn_ctx,
+                            )
+                            sub.pending_social_plan = None
+                    else:
+                        eff_grounded = plan["grounded"]
+                        if plan["reground"]:
+                            eff_grounded = lang_rt._grounding_resolver.ground_frame(
+                                plan["frame"],
+                                turn_context=turn_ctx,
+                                commit_staged=False,
+                            )
+                        sub = lang_rt.execute_plan(seg, plan["frame"], eff_grounded, turn_ctx)
                     if sub.is_success:
                         sub = self.execute_language_turn(
                             sub,
@@ -845,20 +1024,31 @@ class DialogueService:
                             speaker,
                             principal=principal,
                             turn_context=turn_ctx,
+                            expected_revision=plan.get("revision"),
+                            frozen_capability=plan.get("frozen_capability"),
                         )
                         sub_turns.append(sub)
                     else:
-                        summary = prose_proc.ingest_prose(
-                            seg,
-                            workspace=self.workspace,
-                            tiered_workspace=self.tiered_workspace,
-                            ontology_store=lang_rt._ontology_store,
-                            reference_resolver=lang_rt._ref_resolver,
-                            parser=active_parser,
-                            source_label="user_dialogue",
-                            turn_context=turn_ctx,
+                        has_prior_cmd = any(
+                            p.get("frame") is not None
+                            and p["frame"].frame_type == FrameType.COMMAND
+                            for p in frozen_plans
                         )
-                        if summary.propositions:
+                        summary = (
+                            None
+                            if has_prior_cmd
+                            else prose_proc.ingest_prose(
+                                seg,
+                                workspace=self.workspace,
+                                tiered_workspace=self.tiered_workspace,
+                                ontology_store=lang_rt._ontology_store,
+                                reference_resolver=lang_rt._ref_resolver,
+                                parser=active_parser,
+                                source_label="user_dialogue",
+                                turn_context=turn_ctx,
+                            )
+                        )
+                        if summary is not None and summary.propositions and summary.is_success:
                             from hbllm.hcir.language.core.epistemic_policy import (
                                 CognitiveEpistemicState,
                             )

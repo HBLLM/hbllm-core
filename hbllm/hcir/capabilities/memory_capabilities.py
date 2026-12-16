@@ -387,29 +387,23 @@ class MemoryCapabilityExecutor:
             from hbllm.hcir.nodes import NodeLifecycle
             from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
-            # Only user-owned memory types may be forgotten; shared concepts/skills are protected.
             forgettable_types = {"belief", "episode", "evidence"}
             principal_id = str(params.get("principal_id", "") or "").strip()
-            protected = [r for r in results if str(r.get("type", "")) not in forgettable_types]
-            candidates = [r for r in results if str(r.get("type", "")) in forgettable_types]
-            foreign = [
-                r
-                for r in candidates
-                if str(r.get("owner_principal_id", "") or "") not in ("", principal_id)
-                or (not principal_id and str(r.get("owner_principal_id", "") or ""))
-            ]
-            owned = [r for r in candidates if r not in foreign]
-            if not owned:
-                status = "forbidden" if (foreign or protected) else "not_found"
-                return {
-                    "ok": False,
-                    "status": status,
-                    "action": status,
-                    "matches": len(results),
-                    "forgotten": 0,
-                    "content": f"I cannot forget memories matching '{content}' ({status}).",
-                }
-            target_ids = {str(r["id"]) for r in owned if r.get("id")}
+            tenant_id = getattr(backend, "_resolve_tenant", lambda x: "default")(
+                params.get("tenant_id")
+            )
+            admin_override = bool(params.get("admin_override", False))
+
+            def _is_owner_authorized(node_owner: str) -> bool:
+                if admin_override:
+                    return True
+                if principal_id:
+                    # Authenticated principals only own records explicitly bound to them (blank is shared/legacy)
+                    return node_owner == principal_id
+                # Local unauthenticated single-user sessions may forget unowned/local records, never principal-owned
+                return node_owner in ("", "__local__")
+
+            candidate_ids = {str(r["id"]) for r in results if r.get("id")}
             workspaces: list[Any] = []
             seen_ws: set[int] = set()
             if self._tiered_workspace is not None:
@@ -418,27 +412,41 @@ class MemoryCapabilityExecutor:
                     if ws is not None and id(ws) not in seen_ws:
                         workspaces.append(ws)
                         seen_ws.add(id(ws))
-            tenant_id = getattr(backend, "_resolve_tenant", lambda x: "default")(
-                params.get("tenant_id")
-            )
             b_ws = backend._workspace_for(tenant_id) if hasattr(backend, "_workspace_for") else None
             if b_ws is not None and id(b_ws) not in seen_ws:
                 workspaces.append(b_ws)
 
+            saw_forbidden = False
+            attempted_ws = 0
+            failed_ws = 0
             removed_ids: set[str] = set()
             for ws in workspaces:
                 g = getattr(ws, "graph", None)
                 if g is None or not hasattr(ws, "commit_operations"):
                     continue
-                to_remove = [nid for nid in target_ids if g.get_node(nid) is not None]
-                if not to_remove:
-                    continue
-                ops = []
-                for nid in to_remove:
-                    existing = g.get_node(nid)
-                    if existing is None:
+                ops: list[TransactionOperation] = []
+                ws_target_ids: list[str] = []
+                for nid in candidate_ids:
+                    live = g.get_node(nid)
+                    if live is None:
                         continue
-                    tomb = existing.model_copy(update={"lifecycle": NodeLifecycle.FORGOTTEN})
+                    live_lc = getattr(live, "lifecycle", None)
+                    if live_lc in (NodeLifecycle.FORGOTTEN, NodeLifecycle.ARCHIVED):
+                        continue
+                    live_type = getattr(getattr(live, "node_type", None), "value", "")
+                    if live_type not in forgettable_types:
+                        saw_forbidden = True
+                        continue
+                    live_tenant = getattr(getattr(live, "scope", None), "tenant_id", "default")
+                    if live_tenant != tenant_id:
+                        saw_forbidden = True
+                        continue
+                    live_props = getattr(live, "properties", None) or {}
+                    live_owner = str(live_props.get("owner_principal_id", "") or "").strip()
+                    if not _is_owner_authorized(live_owner):
+                        saw_forbidden = True
+                        continue
+                    tomb = live.model_copy(update={"lifecycle": NodeLifecycle.FORGOTTEN})
                     ops.append(
                         TransactionOperation(
                             op=TransactionOp.UPSERT_NODE,
@@ -446,27 +454,49 @@ class MemoryCapabilityExecutor:
                             node_data=tomb.model_dump(),
                         )
                     )
+                    ws_target_ids.append(nid)
+                if not ops:
+                    continue
+                attempted_ws += 1
                 grant = getattr(self._tiered_workspace, "system_grant", None) or getattr(
                     ws, "system_grant", None
                 )
-                tx = ws.commit_operations(
-                    ops,
-                    author="memory_forget",
-                    grant=grant,
-                    tenant_id=getattr(ws, "tenant_id", None) or tenant_id,
-                )
-                if getattr(tx, "is_committed", False):
-                    removed_ids.update(to_remove)
+                try:
+                    tx = ws.commit_operations(
+                        ops,
+                        author="memory_forget",
+                        grant=grant,
+                        tenant_id=getattr(ws, "tenant_id", None) or tenant_id,
+                    )
+                    committed = bool(getattr(tx, "is_committed", False))
+                except Exception:
+                    committed = False
+                if committed:
+                    removed_ids.update(ws_target_ids)
+                else:
+                    failed_ws += 1
 
             forgotten_count = len(removed_ids)
-            if forgotten_count == 0:
+            if attempted_ws == 0:
+                status = "forbidden" if saw_forbidden else "not_found"
                 return {
-                    "ok": False,
-                    "status": "commit_failed",
-                    "action": "commit_failed",
+                    "ok": False if saw_forbidden else True,
+                    "status": status,
+                    "action": status,
                     "matches": len(results),
                     "forgotten": 0,
-                    "content": f"I could not forget memories matching '{content}'.",
+                    "content": f"I cannot forget memories matching '{content}' ({status}).",
+                }
+            if failed_ws > 0:
+                status = "partial" if forgotten_count > 0 else "commit_failed"
+                return {
+                    "ok": False,
+                    "status": status,
+                    "action": status,
+                    "matches": len(results),
+                    "forgotten": forgotten_count,
+                    "forgotten_ids": sorted(removed_ids),
+                    "content": f"Memory forget incomplete ({status}) for '{content}'.",
                 }
             return {
                 "ok": True,

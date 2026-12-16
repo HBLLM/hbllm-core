@@ -908,7 +908,16 @@ class OntologyBootstrapper:
                 stats.extra["store_hypernym_edges"] = stored_edges
                 stats.extra["store_failed"] = False
             except Exception as exc:
+                from hbllm.hcir.language.reading_curriculum import (
+                    _resolve_store_id,
+                    queue_pending_store_repair,
+                )
+
                 logger.warning("Ontology store write failed after graph commit: %s", exc)
+                raw_t = getattr(workspace, "tenant_id", None)
+                eff_t = raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                eff_s = _resolve_store_id(ontology_store)
+                queue_pending_store_repair(records, tenant_id=eff_t, store_id=eff_s)
                 stats.extra["store_failed"] = True
                 stats.extra["store_error"] = str(exc)
                 stats.extra["store_entries_upserted"] = 0

@@ -111,6 +111,7 @@ class GroundingResolver:
         *,
         turn_context: Any | None = None,
         commit_staged: bool = False,
+        reference_resolver: Any | None = None,
     ) -> GroundedSemanticFrame:
         """Ground all entity references within a SemanticFrame against HCIR state.
 
@@ -149,9 +150,8 @@ class GroundingResolver:
                 ref.concept_name
                 and ref.concept_name.lower() in {"it", "this", "that", "they", "them"}
             ):
-                resolved_mention = self._ref_resolver.resolve_anaphor(
-                    ref, turn_context=turn_context
-                )
+                ref_res = reference_resolver or self._ref_resolver
+                resolved_mention = ref_res.resolve_anaphor(ref, turn_context=turn_context)
                 if resolved_mention and self._graph.get_node(resolved_mention.entity_id):
                     grounded.grounded_entities[role] = resolved_mention.entity_id
                     continue
@@ -389,8 +389,9 @@ class GroundingResolver:
                     tenant_id=tenant_id,
                 )
                 grounded.staged_entity_nodes.clear()
+            ref_res = reference_resolver or self._ref_resolver
             for ent_id, c_name, props in new_mentions:
-                self._ref_resolver.register_mention(
+                ref_res.register_mention(
                     entity_id=ent_id,
                     concept_name=c_name,
                     properties=props,

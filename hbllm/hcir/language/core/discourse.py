@@ -69,6 +69,12 @@ class ExpositoryIngestionSummary:
     nodes_committed: int = 0
     edges_committed: int = 0
     summary_text: str = ""
+    status: str = "committed"
+    is_success: bool = True
+    proposed: int = 0
+    committed: int = 0
+    failed: int = 0
+    store_failed: bool = False
 
 
 class DiscourseSegmenter:
@@ -249,6 +255,10 @@ class ExpositoryProseProcessor:
                 summary_text=f"Learned {proc_committed // 2} procedural constructions."
                 if proc_committed
                 else "",
+                status="committed" if proc_committed else "empty",
+                is_success=True,
+                proposed=0,
+                committed=proc_committed,
             )
 
         nodes_committed, edges_committed, _ = commit_propositions(
@@ -262,6 +272,21 @@ class ExpositoryProseProcessor:
         nodes_committed += proc_committed
         if tiered_workspace is not None and hasattr(tiered_workspace, "notify_commit"):
             tiered_workspace.notify_commit()
+
+        proposed_count = len(props)
+        if nodes_committed == 0 and edges_committed == 0:
+            return ExpositoryIngestionSummary(
+                propositions=props,
+                concepts=[],
+                nodes_committed=0,
+                edges_committed=0,
+                summary_text="Failed to store extracted facts in memory.",
+                status="failed",
+                is_success=False,
+                proposed=proposed_count,
+                committed=0,
+                failed=proposed_count,
+            )
 
         # Collect distinct concepts and register them for follow-up coreference
         concepts: list[str] = []
@@ -288,4 +313,9 @@ class ExpositoryProseProcessor:
             nodes_committed=nodes_committed,
             edges_committed=edges_committed,
             summary_text=summary,
+            status="committed",
+            is_success=True,
+            proposed=proposed_count,
+            committed=proposed_count,
+            failed=0,
         )

@@ -17,7 +17,7 @@ import logging
 import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
@@ -314,6 +314,7 @@ class PragmaticTurnResult:
     bindings: dict[str, str]
     is_fallback: bool
     episode_id: str | None
+    plan_payload: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
 
 class PragmaticDialogueEngine:
@@ -553,10 +554,14 @@ class PragmaticDialogueEngine:
         allow_fallback: bool = False,
         topic_hint: str = "",
         exact_only: bool = False,
+        turn_context: Any | None = None,
     ) -> tuple[PragmaticTurnResult, dict[str, Any]] | None:
         """Pure side-effect-free turn matching and realization against DialogueStateManager."""
         ctx = self._dialogue_state.get_context(
-            tenant_id=tenant_id, speaker_id=speaker_id, session_id=session_id
+            tenant_id=tenant_id,
+            speaker_id=speaker_id,
+            session_id=session_id,
+            turn_context=turn_context,
         )
 
         match = self.match_utterance(
@@ -668,12 +673,22 @@ class PragmaticDialogueEngine:
             allow_fallback=allow_fallback,
             topic_hint=topic_hint,
             exact_only=exact_only,
+            turn_context=turn_context,
         )
         if planned is None:
             return None
         result, payload = planned
         if not commit:
-            return result
+            return PragmaticTurnResult(
+                pragmatic_act=result.pragmatic_act,
+                response_text=result.response_text,
+                construction_id=result.construction_id,
+                score=result.score,
+                bindings=result.bindings,
+                is_fallback=result.is_fallback,
+                episode_id=None,
+                plan_payload=payload,
+            )
         ep_id = self.commit_planned_turn(payload, turn_context=turn_context)
         return PragmaticTurnResult(
             pragmatic_act=result.pragmatic_act,
