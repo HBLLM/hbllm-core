@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from hbllm.benchmarks.semantic_eval import SemanticRubricEvaluator
 from hbllm.hcir.graph import ConceptNode, HCIREdge, HCIREdgeType
 from hbllm.hcir.language.ontology_bootstrap import OntologyBootstrapper
 from hbllm.hcir.stores.ontology_store import LexicalOntologyStore, StoredLexicalEntry
@@ -179,6 +180,7 @@ def _seed_heldout_graph_chains(system: Any) -> None:
 _ABSTENTION_MARKERS = (
     "do not have sufficient",
     "do not have enough",
+    "do not have any stored memories",
     "not have enough evidence",
     "insufficient",
     "cannot determine",
@@ -199,10 +201,31 @@ _NEGATION_MARKERS = (
 )
 
 
-def _evaluate_case_response(case: dict[str, Any], res: Any) -> tuple[bool, str]:
-    """Verify semantic, epistemic, ordering, and polarity correctness beyond loose substrings."""
+def _evaluate_case_response(
+    case: dict[str, Any],
+    res: Any,
+    *,
+    system: Any | None = None,
+    ontology_store: Any | None = None,
+    pre_node_count: int | None = None,
+) -> tuple[bool, str]:
+    """Verify semantic, epistemic, ordering, script, and state-delta correctness."""
     resp = (getattr(res, "response_text", "") or "").strip()
-    if not bool(getattr(res, "is_success", False)) or not resp:
+    expect_success = bool(case.get("expect_success", True))
+    actual_success = bool(getattr(res, "is_success", False))
+    evaluator = SemanticRubricEvaluator()
+
+    if not expect_success:
+        if actual_success:
+            return False, "unexpected_success_on_refusal"
+        state_ok, state_reason = evaluator.verify_state_assertions(
+            case, system, pre_node_count=pre_node_count
+        )
+        if not state_ok:
+            return False, state_reason
+        return True, ""
+
+    if not actual_success or not resp:
         return False, "unsuccessful_or_empty_response"
 
     low = f" {resp.lower()} "
@@ -274,6 +297,16 @@ def _evaluate_case_response(case: dict[str, Any], res: Any) -> tuple[bool, str]:
         if ep is None or bool(getattr(ep, "is_known", None)) != bool(expect_known):
             return False, "epistemic_known_mismatch"
 
+    sem_score = evaluator.evaluate(
+        case,
+        res,
+        system=system,
+        ontology_store=ontology_store,
+        pre_node_count=pre_node_count,
+    )
+    if not sem_score.passed:
+        return False, sem_score.reason
+
     return True, ""
 
 
@@ -294,9 +327,12 @@ def run_language_heldout_eval(
     cat_ok: dict[str, int] = defaultdict(int)
     failures: list[dict[str, Any]] = []
     sessions_executed = 0
+    state_assertions_checked = 0
+    state_assertions_passed = 0
+    rubric_evaluator = SemanticRubricEvaluator()
 
     def _run_session(session_cases: list[dict[str, Any]]) -> None:
-        nonlocal sessions_executed
+        nonlocal sessions_executed, state_assertions_checked, state_assertions_passed
         sessions_executed += 1
         with tempfile.TemporaryDirectory(prefix="hbllm_lang_heldout_") as tmp_dir:
             ont_path = Path(tmp_dir) / "heldout_ontology.db"
@@ -313,18 +349,33 @@ def run_language_heldout_eval(
             )
             try:
                 _seed_heldout_graph_chains(system)
+                ont_store = system.services.extensions.get("ontology_store") or getattr(
+                    system.services, "ontology_store", None
+                )
                 for case in session_cases:
                     cid = str(case.get("id", "unknown"))
                     cat = str(case.get("category", "uncategorized"))
                     utt = str(case.get("utterance", ""))
                     lang = case.get("language")
                     cat_tot[cat] += 1
+                    has_state_check = bool(case.get("state_assertions"))
+                    pre_nodes = rubric_evaluator.snapshot_node_count(system)
                     res = (
                         system.process_dialogue(utt, language=str(lang))
                         if lang
                         else system.process_dialogue(utt)
                     )
-                    ok, reason = _evaluate_case_response(case, res)
+                    ok, reason = _evaluate_case_response(
+                        case,
+                        res,
+                        system=system,
+                        ontology_store=ont_store,
+                        pre_node_count=pre_nodes,
+                    )
+                    if has_state_check:
+                        state_assertions_checked += 1
+                        if ok:
+                            state_assertions_passed += 1
                     resp = getattr(res, "response_text", "") or ""
                     if ok:
                         cat_ok[cat] += 1
@@ -382,6 +433,9 @@ def run_language_heldout_eval(
         "explicit_language_routing": True,
         "systems_closed": True,
         "sessions_executed": sessions_executed,
+        "semantic_rubric_enabled": True,
+        "state_assertions_checked": state_assertions_checked,
+        "state_assertions_passed": state_assertions_passed,
         "category_scores": {
             cat: round(cat_ok[cat] / max(1, n), 4) for cat, n in sorted(cat_tot.items())
         },

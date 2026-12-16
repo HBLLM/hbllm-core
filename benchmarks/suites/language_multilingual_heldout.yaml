@@ -15,6 +15,7 @@ cases:
     category: multilingual_si
     utterance: "බෝලය කොහෙද?"
     expect_all_substrings: ["මේසය", "මත"]
+    expect_native_script: true
     expect_known: true
 
   # ── 2. Tamil Spatial Grounding (2) ────────────────────────────────────────
@@ -31,6 +32,7 @@ cases:
     category: multilingual_ta
     utterance: "பந்து எங்கே?"
     expect_all_substrings: ["மேசை", "மீது"]
+    expect_native_script: true
     expect_known: true
 
   # ── 3. Fuzzy Hedges & Gradable Relations (2) ──────────────────────────────

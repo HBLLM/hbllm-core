@@ -8,6 +8,8 @@ cases:
     utterance: "The silver compass is on the bench."
     expect_substrings: ["understood"]
     expect_known: true
+    state_assertions:
+      expect_active_entity_tokens: ["compass", "bench"]
   - id: sp_2
     group: sp_compass
     category: spatial_grounding
@@ -34,6 +36,10 @@ cases:
     category: taxonomic_knowledge
     utterance: "Explain prism"
     expect_all_substrings: ["optical", "glass", "instrument"]
+    expected_claims:
+      - {subject: "prism", relation: "is_a", obj: "instrument"}
+    forbidden_claims:
+      - {subject: "prism", relation: "is_a", obj: "animal"}
     expect_known: true
   - id: tax_2
     category: taxonomic_knowledge
@@ -134,6 +140,9 @@ cases:
     expect_all_substrings: ["acknowledged", "vanadium", "memor"]
     forbid_substrings: ["i found 1 matching memories"]
     expect_known: true
+    state_assertions:
+      expect_tombstone_tokens: ["vanadium"]
+      forbid_active_belief_tokens: ["vanadium"]
 
   # ── 6. Out-of-Vocabulary Epistemic Abstention (4) ─────────────────────────
   - id: abs_1
