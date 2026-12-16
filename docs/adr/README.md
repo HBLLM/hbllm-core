@@ -28,6 +28,7 @@ This directory contains records of key architectural decisions made for the **HB
 | [0020](0020-versioned-dialogue-state-and-verified-lexical-learning.md) | Versioned Dialogue State, Durable Lexical Revision & Verified Pragmatic Learning | **Accepted (Work Package C)** | 2026-12-16 |
 | [0021](0021-response-plan-generation-and-verified-retrieval.md) | Typed `ResponsePlan`, Multi-Modal Generation & Support-Calibrated Retrieval | **Accepted (Work Package D)** | 2026-12-17 |
 | [0022](0022-multilingual-translation-ontology-senses-and-reading-provenance.md) | MeaningIR Translation, Sense-First Ontology, Provenance Reading & Bounded Ingest | **Accepted (Work Package E)** | 2026-12-17 |
+| [0023](0023-bounded-matching-observability-and-release-evaluation.md) | Resource-Bounded Construction Matching, Sanitized Observability & Release Evaluation | **Accepted (Work Package F)** | 2026-12-17 |
 
 ## ADR Guidelines
 
