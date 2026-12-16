@@ -180,6 +180,7 @@ class CommandDispatcher:
         turn_context: Any | None = None,
         expected_revision: tuple[int, int] | None = None,
         frozen_capability: str | None = None,
+        expected_meaning_digest: str | None = None,
     ) -> CommandExecutionReceipt:
         """Dispatch a single COMMAND SemanticFrame to the appropriate capability.
 
@@ -192,6 +193,24 @@ class CommandDispatcher:
         command_id = f"cmd_{uuid.uuid4().hex[:8]}"
         verb = frame.predicate or "act"
         t0 = time.monotonic()
+
+        if expected_meaning_digest is not None:
+            mir = getattr(frame, "meaning_ir", None)
+            actual_digest = (
+                mir.canonical_digest()
+                if mir is not None and hasattr(mir, "canonical_digest")
+                else None
+            )
+            if actual_digest != expected_meaning_digest:
+                return CommandExecutionReceipt(
+                    command_id=command_id,
+                    verb=verb,
+                    capability=frozen_capability or "",
+                    target=self._extract_target(frame),
+                    success=False,
+                    error="Frozen MeaningIR digest drifted before dispatch; refusing execution.",
+                    latency_ms=(time.monotonic() - t0) * 1000,
+                )
 
         if expected_revision is not None:
             current_rev = self._policy_revision()

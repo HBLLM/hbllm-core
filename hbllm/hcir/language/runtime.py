@@ -83,6 +83,8 @@ class LanguageTurnResult:
     sub_results: list[LanguageTurnResult] = field(default_factory=list)
     turn_status: str = "committed"
     pending_social_plan: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    meaning_ir: Any | None = None
+    parse_result: Any | None = None
 
 
 class MultilingualLanguageRuntime:
@@ -582,7 +584,118 @@ class MultilingualLanguageRuntime:
                 turn_ctx,
             )
 
-        frame = parser.parse(text)
+        parse_res = None
+        if hasattr(parser, "parse_meaning"):
+            parse_res = parser.parse_meaning(text)
+            from hbllm.hcir.language.core.meaning_ir import (
+                ConditionalClause,
+                ConditionalKind,
+                IllocutionaryAct,
+                InstructionPlanIR,
+                ParseStatus,
+                QuotationAttribution,
+            )
+
+            if parse_res.status == ParseStatus.AMBIGUOUS:
+                frame = parse_res.to_semantic_frame_or_error()
+                return (
+                    LanguageTurnResult(
+                        raw_input=text,
+                        language=language,
+                        semantic_frame=frame,
+                        is_success=False,
+                        error_type=LanguageErrorType.AMBIGUOUS_REFERENCE,
+                        error_detail="; ".join(parse_res.diagnostics),
+                        response_text="Your phrasing has multiple possible meanings; please clarify the attachment or target.",
+                        turn_status="aborted",
+                        meaning_ir=parse_res.primary_meaning,
+                        parse_result=parse_res,
+                    ),
+                    None,
+                    None,
+                    turn_ctx,
+                )
+            if parse_res.status == ParseStatus.PARTIAL:
+                frame = parse_res.to_semantic_frame_or_error()
+                return (
+                    LanguageTurnResult(
+                        raw_input=text,
+                        language=language,
+                        semantic_frame=frame,
+                        is_success=False,
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail=frame.error_detail,
+                        response_text="I only understood part of that sentence and cannot execute or store a truncated meaning.",
+                        turn_status="aborted",
+                        meaning_ir=parse_res.primary_meaning,
+                        parse_result=parse_res,
+                    ),
+                    None,
+                    None,
+                    turn_ctx,
+                )
+            if (
+                parse_res.status == ParseStatus.COMPLETE
+                and parse_res.primary_meaning is not None
+                and parse_res.primary_meaning.is_lossy_for_semantic_frame
+            ):
+                mir = parse_res.primary_meaning
+                # Refuse commands inside reported speech without executing
+                is_hypothetical_command = (
+                    isinstance(mir.root, ConditionalClause)
+                    and mir.root.kind
+                    in (
+                        ConditionalKind.IF,
+                        ConditionalKind.UNLESS,
+                    )
+                    and (
+                        isinstance(mir.root.consequent, InstructionPlanIR)
+                        or isinstance(mir.root.alternative, InstructionPlanIR)
+                    )
+                )
+                if is_hypothetical_command or (
+                    isinstance(mir.root, QuotationAttribution)
+                    and isinstance(mir.root.embedded_meaning, InstructionPlanIR)
+                ):
+                    err_q = SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="conditional_or_reported_instruction_not_executed",
+                        metadata=LanguageMetadata(language=language, raw_text=text),
+                        meaning_ir=mir,
+                    )
+                    refusal = self._non_executing_refusal(text, language, err_q)
+                    refusal.meaning_ir = mir
+                    refusal.parse_result = parse_res
+                    return refusal, None, None, turn_ctx
+
+                comp_ftype = (
+                    FrameType.QUERY
+                    if mir.illocutionary_act in (IllocutionaryAct.QUERY, IllocutionaryAct.COMPARE)
+                    else FrameType.ASSERTION
+                )
+                comp_frame = SemanticFrame(
+                    frame_type=comp_ftype,
+                    predicate="meaning_ir_compositional",
+                    metadata=LanguageMetadata(language=language, raw_text=text),
+                    provenance=mir.schema_version,
+                    meaning_ir=mir,
+                    parse_status=ParseStatus.COMPLETE.value,
+                )
+                grounded_comp = GroundedSemanticFrame(frame=comp_frame, grounding_success=True)
+                return None, comp_frame, grounded_comp, turn_ctx
+
+        frame = (
+            parse_res.legacy_frame
+            if parse_res is not None and getattr(parse_res, "legacy_frame", None) is not None
+            else parser.parse(text)
+        )
+        if (
+            parse_res is not None
+            and frame.meaning_ir is None
+            and getattr(parse_res, "primary_meaning", None) is not None
+        ):
+            frame.meaning_ir = parse_res.primary_meaning
         if self._conditional_or_quoted_command(parser, text, frame):
             return (
                 self._non_executing_refusal(text, language, frame),
@@ -792,6 +905,39 @@ class MultilingualLanguageRuntime:
     ) -> LanguageTurnResult:
         """Execute authorized ASSERTION, COMMAND, or QUERY plan and update scoped mentions."""
         realizer = self._realizers[turn_ctx.language]
+        if frame.meaning_ir is not None and frame.meaning_ir.is_lossy_for_semantic_frame:
+            from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+            try:
+                resp_text, ep_state, node_id = self._gateway.process_meaning_ir(
+                    frame.meaning_ir, turn_context=turn_ctx
+                )
+            except (HCIRPersistenceError, ValueError) as exc:
+                return LanguageTurnResult(
+                    raw_input=text,
+                    language=turn_ctx.language,
+                    semantic_frame=frame,
+                    grounded_frame=grounded,
+                    is_success=False,
+                    error_type=LanguageErrorType.PERSISTENCE_FAILED,
+                    error_detail=str(exc),
+                    response_text="I could not process that compositional statement.",
+                    meaning_ir=frame.meaning_ir,
+                )
+            self._commit_pending_mentions(grounded, turn_ctx)
+            self._register_frame_topics(frame, grounded, turn_context=turn_ctx)
+            return LanguageTurnResult(
+                raw_input=text,
+                language=turn_ctx.language,
+                semantic_frame=frame,
+                grounded_frame=grounded,
+                epistemic_state=ep_state,
+                is_success=True,
+                hcir_node_id=node_id,
+                response_text=resp_text,
+                meaning_ir=frame.meaning_ir,
+            )
+
         if frame.frame_type == FrameType.ASSERTION:
             from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 

@@ -92,6 +92,8 @@ class SemanticFrame:
     error_type: LanguageErrorType | None = None
     error_detail: str = ""
     provenance: str = ""
+    meaning_ir: Any | None = None
+    parse_status: str = "complete"
 
     @property
     def is_error(self) -> bool:

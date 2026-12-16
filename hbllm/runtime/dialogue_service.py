@@ -554,9 +554,9 @@ class DialogueService:
                 reference_resolver_override=overlay,
             )
             if early is not None:
-                if (
-                    not early.is_success
-                    and early.error_type == LanguageErrorType.UNSUPPORTED_CONSTRUCTION
+                if not early.is_success and early.error_type in (
+                    LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    LanguageErrorType.AMBIGUOUS_REFERENCE,
                 ):
                     return (
                         _LTR(
@@ -569,6 +569,8 @@ class DialogueService:
                             error_detail=early.error_detail,
                             response_text=early.response_text,
                             turn_status="aborted",
+                            meaning_ir=getattr(early, "meaning_ir", None),
+                            parse_result=getattr(early, "parse_result", None),
                         ),
                         [],
                     )
@@ -619,6 +621,8 @@ class DialogueService:
                             error_detail=denied.error_detail,
                             response_text=denied.response_text,
                             turn_status="aborted",
+                            meaning_ir=getattr(denied, "meaning_ir", None),
+                            parse_result=getattr(denied, "parse_result", None),
                         ),
                         [],
                     )
@@ -717,6 +721,8 @@ class DialogueService:
                     error_detail=first_parse_failure.error_detail,
                     response_text=first_parse_failure.response_text,
                     turn_status="aborted",
+                    meaning_ir=getattr(first_parse_failure, "meaning_ir", None),
+                    parse_result=getattr(first_parse_failure, "parse_result", None),
                 ),
                 [],
             )
@@ -894,10 +900,17 @@ class DialogueService:
             )
             if (
                 not turn.is_success
+                and getattr(turn, "turn_status", "") != "aborted"
                 and turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE
                 and len(text.split()) >= 5
             ) or (
                 turn.is_success
+                and not (
+                    getattr(turn.semantic_frame, "meaning_ir", None) is not None
+                    and getattr(
+                        turn.semantic_frame.meaning_ir, "is_lossy_for_semantic_frame", False
+                    )
+                )
                 and turn.semantic_frame.frame_type == FrameType.ASSERTION
                 and has_complex_clause
             ):

@@ -638,6 +638,7 @@ class EnglishLexicon:
             "return",
             "arrive",
             "depart",
+            "leave",
             "hide",
             "seek",
             "chase",
