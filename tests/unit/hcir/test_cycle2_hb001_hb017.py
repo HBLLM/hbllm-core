@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from typing import Any
+import time
+from typing import Any, cast
 
 import pytest
 
@@ -24,6 +25,7 @@ from hbllm.hcir.kernel.capability_sandboxing import (
 )
 from hbllm.hcir.kernel.commit_authority import CommitAuthorityRegistry
 from hbllm.hcir.kernel.governance.constitutional_verifier import ConstitutionalVerifier
+from hbllm.hcir.kernel.normative import PrincipalContext
 from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
 from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
@@ -39,7 +41,7 @@ from hbllm.hcir.replay_debugger import ReplayDebugger, ReplayStatus
 from hbllm.hcir.stream_verifier import verify_stream
 from hbllm.hcir.tier_types import WorkspaceTier
 from hbllm.hcir.transactions import HCIRTransaction, TransactionOp, TransactionOperation
-from hbllm.hcir.types import Scope
+from hbllm.hcir.types import Scope, TrustTier
 from hbllm.hcir.workspace import HCIRWorkspaceState, ResourceBudget
 
 
@@ -955,7 +957,10 @@ def test_r2_02_authority_envelope_token_and_bidirectional_default_tenant() -> No
             ],
         )
 
-    ctx_a = HCIRExecutionContext(tenant_scope=Scope(tenant_id="tenant_a"))
+    ctx_a = HCIRExecutionContext(
+        tenant_scope=Scope(tenant_id="tenant_a", user_id="planner"),
+        metadata={"principal_id": "planner"},
+    )
 
     # 1. Absent context & bare HCIRExecutionContext rejected under strict verified boundary
     assert not tm_strict.commit(_new_tx(), context=None).is_committed
@@ -964,23 +969,26 @@ def test_r2_02_authority_envelope_token_and_bidirectional_default_tenant() -> No
     # 2. Forged un-issued KernelTransactionEnvelope (even matching tenant) rejected when registry enforces envelopes
     forged_env = KernelTransactionEnvelope(
         execution_context=ctx_a,
-        authority_chain=CognitiveAuthorityChain(tenant="tenant_a", requestor="forged_user"),
+        authority_chain=CognitiveAuthorityChain(tenant="tenant_a", requestor="planner"),
     )
     assert not tm_strict.commit(_new_tx(), context=forged_env).is_committed
 
     # 3. auth_tenant="default" for non-default ctx_tenant="tenant_a" rejected even with issued token unless system grant
     default_auth_spoof = KernelTransactionEnvelope(
         execution_context=ctx_a,
-        authority_chain=CognitiveAuthorityChain(tenant="default"),
+        authority_chain=CognitiveAuthorityChain(tenant="default", requestor="planner"),
     )
     assert not tm_strict.commit(_new_tx(), context=default_auth_spoof).is_committed
 
     # 4. Kernel-issued envelope with matching tenant succeeds; tampered actor rejected
+    tx_valid_r2 = _new_tx()
     issued_env = auth_reg.issue_envelope(
         execution_context=ctx_a,
         authority_chain=CognitiveAuthorityChain(tenant="tenant_a", requestor="planner"),
+        transaction=tx_valid_r2,
+        workspace=ws,
     )
-    assert tm_strict.commit(_new_tx(), context=issued_env).is_committed
+    assert tm_strict.commit(tx_valid_r2, context=issued_env).is_committed
 
     issued_env.authority_chain.requestor = "escalated_root"
     assert not tm_strict.commit(_new_tx(), context=issued_env).is_committed
@@ -1499,7 +1507,7 @@ async def test_r2_f01_factory_and_serving_envelope_authority(tmp_path: Any) -> N
     assert tm.commit(_tx("n_replay_unused"), context=env_valid).is_committed is False
 
     # (i) Explicit session-scoped envelope works across multiple commits within workspace/TTL, then expires/revokes
-    live_grant = reg.issue("sess", {WorkspaceTier.WORKING})
+    live_grant = reg.issue("sess", {WorkspaceTier.WORKING}, session_scope=True)
     env_sess = reg.issue_envelope(
         ctx_ok,
         authority_chain=chain_ok,
@@ -1582,14 +1590,27 @@ async def test_r2_f01_factory_and_serving_envelope_authority(tmp_path: Any) -> N
     assert res_auth.is_committed is True
 
     # Real Studio ingress workspace uses CommitAuthorityRegistry + strict envelope commits
-    _state.pop("studio_workspace", None)
-    studio_ws = resolve_studio_workspace()
-    assert getattr(studio_ws.transaction_manager, "_authority_registry", None) is not None
-    client = TestClient(app)
-    resp_unauth = client.post(
-        "/studio/canvas/de-render", json={"scene_id": "s1", "image_b64": "AA=="}
-    )
-    assert resp_unauth.status_code in (401, 403, 422)
+    prev_sws = _state.pop("studio_workspace", None)
+    prev_ssvc = _state.pop("studio_services", None)
+    prev_sgrant = _state.pop("studio_seed_grant", None)
+    try:
+        studio_ws = resolve_studio_workspace()
+        assert getattr(studio_ws.transaction_manager, "_authority_registry", None) is not None
+        client = TestClient(app)
+        resp_unauth = client.post(
+            "/studio/canvas/de-render", json={"scene_id": "s1", "image_b64": "AA=="}
+        )
+        assert resp_unauth.status_code in (401, 403, 422)
+    finally:
+        _state.pop("studio_workspace", None)
+        _state.pop("studio_services", None)
+        _state.pop("studio_seed_grant", None)
+        if prev_sws is not None:
+            _state["studio_workspace"] = prev_sws
+        if prev_ssvc is not None:
+            _state["studio_services"] = prev_ssvc
+        if prev_sgrant is not None:
+            _state["studio_seed_grant"] = prev_sgrant
 
 
 @pytest.mark.asyncio
@@ -2010,3 +2031,642 @@ async def test_r2_f04_privileged_retirement_and_replay_math_isolation() -> None:
         allow_live_math_alu=True,
     )
     assert "timed out" in str(slow_seq[0].syscall_result.get("error", "")).lower()
+
+
+@pytest.mark.asyncio
+async def test_gate01_single_commit_authority_quarantine_logs_rollback_and_concurrency(
+    tmp_path: Any,
+) -> None:
+    """GATE-01: Default/strict factories & serving ingress share one canonical TransactionManager."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    import jwt
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+    from hbllm.serving.auth import JWTAuthMiddleware
+    from hbllm.serving.cognitive_registry import CognitiveSystemRegistry
+    from hbllm.serving.mcp_server import HBLLMMcpServer
+    from hbllm.serving.routes.memory import router as memory_router
+    from hbllm.serving.state import _state
+    from hbllm.serving.studio.helpers import (
+        commit_studio_request_operations,
+        resolve_studio_workspace,
+    )
+
+    def _op(nid: str, *, tenant: str = "tenant_g1") -> TransactionOperation:
+        return TransactionOperation(
+            op=TransactionOp.UPSERT_NODE,
+            node_id=nid,
+            node_data=ConceptNode(id=nid, label=nid, scope=Scope(tenant_id=tenant)).model_dump(),
+        )
+
+    # 1. Default factory: authenticated commits run through the SAME canonical TransactionManager
+    ws_def = HCIRWorkspaceState(tenant_id="tenant_g1")
+    svc_def = KernelServices.create_default(ws_def)
+    canonical_tm = svc_def.transaction_manager
+    assert ws_def.transaction_manager is canonical_tm
+
+    tx_ext = commit_authenticated_operations(
+        ws_def,
+        [_op("n_ext_1")],
+        tenant_id="tenant_g1",
+        principal_id="user_a",
+        author="api",
+        capability_name="api.upsert",
+    )
+    assert tx_ext.is_committed is True
+    assert ws_def.get_node("n_ext_1") is not None
+    assert canonical_tm.committed_count == 1
+    assert canonical_tm.committed_log[-1].id == tx_ext.id
+
+    # Rollback ownership remains visible through the canonical manager
+    rb_tx = canonical_tm.rollback(tx_ext.id)
+    assert rb_tx is not None and rb_tx.is_committed is True
+    assert ws_def.get_node("n_ext_1") is None
+
+    # Rejected ingress commit is recorded on canonical manager's rejected_log
+    bad_op = _op("bad_cross_tenant", tenant="other_tenant")
+    tx_bad = commit_authenticated_operations(
+        ws_def,
+        [bad_op],
+        tenant_id="tenant_g1",
+        principal_id="user_a",
+        author="api",
+        capability_name="api.upsert",
+    )
+    assert tx_bad.is_committed is False
+    assert any(t.id == tx_bad.id for t in canonical_tm.rejected_log)
+
+    # Concurrency: internal ws.commit_operations & external commit_authenticated_operations serialize
+    barrier = threading.Barrier(12)
+    conc_results: list[tuple[str, bool]] = []
+    conc_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        if idx % 2 == 0:
+            res = ws_def.commit_operations(
+                [_op(f"n_int_{idx}")], author="internal", tenant_id="tenant_g1"
+            )
+        else:
+            res = commit_authenticated_operations(
+                ws_def,
+                [_op(f"n_ext_{idx}")],
+                tenant_id="tenant_g1",
+                principal_id=f"user_{idx}",
+                author="api",
+                capability_name="api.conc",
+            )
+        with conc_lock:
+            conc_results.append((res.id, res.is_committed))
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert len(conc_results) == 12
+    assert all(ok for _, ok in conc_results)
+    assert ws_def.transaction_manager is canonical_tm
+    committed_ids = {t.id for t in canonical_tm.committed_log}
+    for tid, _ in conc_results:
+        assert tid in committed_ids
+
+    # Quarantine on canonical default manager blocks signed ingress commit fail-closed
+    ver_before_q = ws_def.snapshot_manager.current_version
+    hash_before_q = ws_def.graph.canonical_state_hash()
+    canonical_tm.mark_quarantined("simulated revert failure")
+    tx_q = commit_authenticated_operations(
+        ws_def,
+        [_op("n_after_q")],
+        tenant_id="tenant_g1",
+        principal_id="user_a",
+        author="api",
+        capability_name="api.upsert",
+    )
+    assert tx_q.is_committed is False
+    assert "quarantined" in (tx_q.rejection_reason or "").lower()
+    assert ws_def.get_node("n_after_q") is None
+    assert ws_def.snapshot_manager.current_version == ver_before_q
+    assert ws_def.graph.canonical_state_hash() == hash_before_q
+    assert any(t.id == tx_q.id for t in canonical_tm.rejected_log)
+
+    # Missing/unwired/mismatched registry raises PermissionError (never AttributeError)
+    with pytest.raises(PermissionError, match="TransactionManager"):
+        commit_authenticated_operations(
+            SimpleNamespace(transaction_manager=None),
+            [_op("n_no_tm")],
+            tenant_id="tenant_g1",
+            principal_id="user_a",
+            author="api",
+            capability_name="api.upsert",
+        )
+    ws_unwired = HCIRWorkspaceState(tenant_id="tenant_g1")
+    with pytest.raises(PermissionError, match="CommitAuthorityRegistry"):
+        commit_authenticated_operations(
+            ws_unwired,
+            [_op("n_no_reg")],
+            tenant_id="tenant_g1",
+            principal_id="user_a",
+            author="api",
+            capability_name="api.upsert",
+        )
+    other_reg = CommitAuthorityRegistry()
+    ws_healthy = HCIRWorkspaceState(tenant_id="tenant_g1")
+    svc_healthy = KernelServices.create_default(ws_healthy)
+    with pytest.raises(PermissionError, match="does not match"):
+        commit_authenticated_operations(
+            ws_healthy,
+            [_op("n_mm_reg")],
+            tenant_id="tenant_g1",
+            principal_id="user_a",
+            author="api",
+            capability_name="api.upsert",
+            authority_registry=other_reg,
+        )
+    assert not svc_healthy.transaction_manager.commit(
+        HCIRTransaction(author="a", tenant_id="tenant_g1", operations=[_op("n_mm2")]),
+        authority_registry=other_reg,
+    ).is_committed
+
+    # 2. Strict factory: per-call flags cannot downgrade manager; quarantine blocks ingress
+    ws_strict = HCIRWorkspaceState(tenant_id="tenant_g1")
+    svc_strict = KernelServices.create_strict(ws_strict)
+    strict_tm = svc_strict.transaction_manager
+    assert (
+        strict_tm.commit(
+            HCIRTransaction(author="a", tenant_id="tenant_g1", operations=[_op("n_downgrade")]),
+            context=None,
+            require_context=False,
+            require_envelope=False,
+        ).is_committed
+        is False
+    )
+    strict_tm.mark_quarantined("strict halt")
+    assert (
+        commit_authenticated_operations(
+            ws_strict,
+            [_op("n_strict_q")],
+            tenant_id="tenant_g1",
+            principal_id="user_a",
+            author="api",
+            capability_name="api.upsert",
+        ).is_committed
+        is False
+    )
+    assert ws_strict.get_node("n_strict_q") is None
+
+    # 3. Real memory & Studio HTTP routes + MCP identity tool use canonical manager
+    cog_reg = CognitiveSystemRegistry(base_memory_dir=tmp_path / "cog_g1", enable_grounding=False)
+    old_cog_reg = _state.get("cognitive_registry")
+    _state["cognitive_registry"] = cog_reg
+    old_cog_sys = _state.pop("cognitive_system", None)
+    old_brain = _state.pop("brain", None)
+    old_studio_ws = _state.pop("studio_workspace", None)
+    old_studio_svc = _state.pop("studio_services", None)
+    old_studio_grant = _state.pop("studio_seed_grant", None)
+    try:
+        secret = "gate01-secret-material-32bytes-min"
+        app_mem = FastAPI()
+        app_mem.add_middleware(JWTAuthMiddleware, secret_key=secret)
+        app_mem.include_router(memory_router)
+        tok = jwt.encode(
+            {"tenant_id": "tenant_srv", "user_id": "jwt_user_1", "exp": int(time.time()) + 3600},
+            secret,
+            algorithm="HS256",
+        )
+        mem_client = TestClient(app_mem)
+        sys_srv = cog_reg.get_or_create("tenant_srv")
+        srv_tm = sys_srv.services.transaction_manager
+        assert sys_srv.workspace.transaction_manager is srv_tm
+        base_committed = srv_tm.committed_count
+
+        r_ep = mem_client.post(
+            "/v1/sync/episodic",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"memories": [{"summary": "edge sync ep"}]},
+        )
+        assert r_ep.status_code == 200
+        assert srv_tm.committed_count == base_committed + 1
+
+        r_sem = mem_client.post(
+            "/v1/sync/semantic",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"knowledge_items": [{"claim": "edge sync sem"}]},
+        )
+        assert r_sem.status_code == 200
+        assert srv_tm.committed_count == base_committed + 2
+
+        # MCP hbllm_identity_set uses canonical manager & ignores caller principal_id
+        mcp = HBLLMMcpServer(
+            bus=AsyncMock(has_subscribers=MagicMock(return_value=False)),
+            cognitive_registry=cog_reg,
+            bound_tenant_id="tenant_srv",
+            bound_principal_id="mcp_auth_principal",
+        )
+        mcp_res = await mcp._tool_hbllm_identity_set(
+            mcp.bus,  # type: ignore[arg-type]
+            {
+                "tenant_id": "tenant_srv",
+                "persona_name": "AgentOne",
+                "principal_id": "spoofed_root",
+            },
+        )
+        assert mcp_res["updated"] is True
+        assert srv_tm.committed_count == base_committed + 3
+        ident_tx = srv_tm.committed_log[-1]
+        assert any("mcp_auth_principal" in ann.assertion for ann in ident_tx.annotations)
+        assert not any("spoofed_root" in ann.assertion for ann in ident_tx.annotations)
+        with pytest.raises(PermissionError, match="Tenant mismatch"):
+            await mcp._tool_hbllm_identity_set(
+                mcp.bus,  # type: ignore[arg-type]
+                {"tenant_id": "tenant_other", "persona_name": "X"},
+            )
+
+        # Quarantine tenant_srv's canonical manager -> both memory sync & MCP reject fail-closed
+        srv_tm.mark_quarantined("tenant_srv fault")
+        r_ep_q = mem_client.post(
+            "/v1/sync/episodic",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"memories": [{"summary": "blocked ep"}]},
+        )
+        assert r_ep_q.status_code == 403
+        mcp_q = await mcp._tool_hbllm_identity_set(
+            mcp.bus,  # type: ignore[arg-type]
+            {"tenant_id": "tenant_srv", "persona_name": "BlockedBot"},
+        )
+        assert mcp_q["updated"] is False
+
+        # Studio ingress commits through studio_services.transaction_manager and obeys quarantine
+        studio_ws = resolve_studio_workspace()
+        studio_svc = _state["studio_services"]
+        studio_tm = studio_svc.transaction_manager
+        req_mock = SimpleNamespace(
+            state=SimpleNamespace(
+                tenant_id="tenant_studio",
+                user_id="studio_user_1",
+                principal=PrincipalContext(
+                    principal_id="studio_user_1",
+                    role_tag="member",
+                    trust_tier=TrustTier.MEMBER,
+                    auth_method="jwt",
+                    auth_confidence=1.0,
+                ),
+            )
+        )
+        st_tx = commit_studio_request_operations(
+            studio_ws,
+            [_op("n_studio_ok", tenant="tenant_studio")],
+            tenant_id="tenant_studio",
+            request=req_mock,
+            author="studio_test",
+            capability_name="studio.test",
+        )
+        assert st_tx.is_committed is True
+        assert any(t.id == st_tx.id for t in studio_tm.committed_log)
+        st_rb = studio_tm.rollback(st_tx.id)
+        assert st_rb is not None and st_rb.is_committed is True
+        assert studio_ws.get_node("n_studio_ok") is None
+
+        studio_tm.mark_quarantined("studio fault")
+        st_q = commit_studio_request_operations(
+            studio_ws,
+            [_op("n_studio_q", tenant="tenant_studio")],
+            tenant_id="tenant_studio",
+            request=req_mock,
+            author="studio_test",
+            capability_name="studio.test",
+        )
+        assert st_q.is_committed is False
+        assert studio_ws.get_node("n_studio_q") is None
+    finally:
+        cog_reg.clear()
+        if old_cog_reg is not None:
+            _state["cognitive_registry"] = old_cog_reg
+        else:
+            _state.pop("cognitive_registry", None)
+        if old_cog_sys is not None:
+            _state["cognitive_system"] = old_cog_sys
+        if old_brain is not None:
+            _state["brain"] = old_brain
+        _state.pop("studio_workspace", None)
+        _state.pop("studio_services", None)
+        _state.pop("studio_seed_grant", None)
+        if old_studio_ws is not None:
+            _state["studio_workspace"] = old_studio_ws
+        if old_studio_svc is not None:
+            _state["studio_services"] = old_studio_svc
+        if old_studio_grant is not None:
+            _state["studio_seed_grant"] = old_studio_grant
+
+
+def test_gate02_nonce_retention_atomic_replay_complete_binding_and_session_policy() -> None:
+    """GATE-02: Identical-tx replay, unexpired nonce retention, concurrency, binding, workspace, session, provenance."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from hbllm.hcir.kernel.commit_authority import (
+        KERNEL_POST_VERIFICATION_METADATA_KEYS,
+        canonical_transaction_binding,
+    )
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    assert CommitAuthorityRegistry().max_used_nonces == 10_000
+
+    ws = HCIRWorkspaceState(tenant_id="tenant_g2")
+    reg = CommitAuthorityRegistry(max_used_nonces=20, max_session_ttl_seconds=120.0)
+    tm = TransactionManager(
+        ws,
+        verification_stages=create_default_pipeline(
+            constitutional_verifier=ConstitutionalVerifier(authority_registry=reg),
+            default_scope=Scope(tenant_id="tenant_g2"),
+        ),
+        authority_registry=reg,
+        require_context=True,
+        require_envelope=True,
+    )
+    ctx = HCIRExecutionContext(
+        tenant_scope=Scope(tenant_id="tenant_g2", user_id="alice"),
+        metadata={"principal_id": "alice"},
+    )
+    chain = CognitiveAuthorityChain(requestor="alice", tenant="tenant_g2")
+
+    def _fresh_tx(
+        nid: str = "n_same",
+        meta: dict[str, Any] | None = None,
+        *,
+        node_data: dict[str, Any] | None = None,
+    ) -> HCIRTransaction:
+        nd = (
+            dict(node_data)
+            if node_data is not None
+            else ConceptNode(id=nid, label="lbl", scope=Scope(tenant_id="tenant_g2")).model_dump()
+        )
+        return HCIRTransaction(
+            author="alice",
+            tenant_id="tenant_g2",
+            operations=[
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=nid,
+                    node_data=nd,
+                )
+            ],
+            metadata=dict(meta or {}),
+        )
+
+    # 1. Replay identical fresh proposed transaction (same digest, same envelope, different HCIRTransaction)
+    ident_nd = ConceptNode(
+        id="n_ident", label="lbl", scope=Scope(tenant_id="tenant_g2")
+    ).model_dump()
+    tx1 = _fresh_tx("n_ident", {"reason": "create", "supersedes": "v0"}, node_data=ident_nd)
+    tx2 = _fresh_tx("n_ident", {"reason": "create", "supersedes": "v0"}, node_data=ident_nd)
+    assert tx1.id != tx2.id
+    assert canonical_transaction_binding(tx1) == canonical_transaction_binding(tx2)
+    env_ident = reg.issue_envelope(ctx, authority_chain=chain, transaction=tx1, workspace=ws)
+    assert tm.commit(tx1, context=env_ident).is_committed is True
+    rep_tx2 = tm.commit(tx2, context=env_ident)
+    assert rep_tx2.is_committed is False
+    assert "nonce" in (rep_tx2.rejection_reason or "").lower()
+
+    # 2. Unexpired spent nonces are NEVER evicted; capacity fails closed until entries expire
+    cap0_nd = ConceptNode(
+        id="n_cap_0", label="lbl", scope=Scope(tenant_id="tenant_g2")
+    ).model_dump()
+    tx0 = _fresh_tx("n_cap_0", node_data=cap0_nd)
+    tx0_clone = _fresh_tx("n_cap_0", node_data=cap0_nd)
+    env0 = reg.issue_envelope(ctx, authority_chain=chain, transaction=tx0, workspace=ws)
+    assert tm.commit(tx0, context=env0).is_committed is True
+
+    filler_nonces: list[str] = []
+    for i in range(18):  # 2 already used + 18 = 20 (max_used_nonces)
+        tx_f = _fresh_tx(f"n_fill_{i}")
+        env_f = reg.issue_envelope(
+            ctx, authority_chain=chain, transaction=tx_f, workspace=ws, ttl_seconds=60.0
+        )
+        assert tm.commit(tx_f, context=env_f).is_committed is True
+        filler_nonces.append(env_f.nonce)
+
+    # At capacity=20: env0 STILL blocked AND a 21st commit fails closed!
+    assert tm.commit(tx0_clone, context=env0).is_committed is False
+    tx_over = _fresh_tx("n_over")
+    env_over = reg.issue_envelope(ctx, authority_chain=chain, transaction=tx_over, workspace=ws)
+    res_over = tm.commit(tx_over, context=env_over)
+    assert res_over.is_committed is False
+    assert "capacity" in (res_over.rejection_reason or "").lower()
+
+    # Expire only filler nonces; expired entries prune away while unexpired env0 remains spent
+    past = time.time() - 10.0
+    for fn in filler_nonces:
+        reg._used_nonces[fn] = past
+    assert tm.commit(tx0_clone, context=env0).is_committed is False
+    tx_over2 = _fresh_tx("n_over2")
+    env_over2 = reg.issue_envelope(ctx, authority_chain=chain, transaction=tx_over2, workspace=ws)
+    assert tm.commit(tx_over2, context=env_over2).is_committed is True
+
+    # 3. Concurrent identical replay submissions: exactly 1 succeeds, 7 fail
+    reg_conc = CommitAuthorityRegistry()
+    ws_conc = HCIRWorkspaceState(tenant_id="tenant_g2")
+    tm_conc = TransactionManager(
+        ws_conc,
+        verification_stages=create_default_pipeline(
+            constitutional_verifier=ConstitutionalVerifier(authority_registry=reg_conc),
+            default_scope=Scope(tenant_id="tenant_g2"),
+        ),
+        authority_registry=reg_conc,
+        require_context=True,
+        require_envelope=True,
+    )
+    race_nd = ConceptNode(id="n_race", label="lbl", scope=Scope(tenant_id="tenant_g2")).model_dump()
+    tx_template = _fresh_tx("n_race", node_data=race_nd)
+    env_race = reg_conc.issue_envelope(
+        ctx, authority_chain=chain, transaction=tx_template, workspace=ws_conc
+    )
+    race_barrier = threading.Barrier(8)
+    race_outcomes: list[bool] = []
+    race_lock = threading.Lock()
+
+    def _race_submit() -> None:
+        tx_local = _fresh_tx("n_race", node_data=race_nd)
+        race_barrier.wait(timeout=5.0)
+        res = tm_conc.commit(tx_local, context=env_race)
+        with race_lock:
+            race_outcomes.append(res.is_committed)
+
+    race_threads = [threading.Thread(target=_race_submit) for _ in range(8)]
+    for rt in race_threads:
+        rt.start()
+    for rt in race_threads:
+        rt.join(timeout=10.0)
+    assert race_outcomes.count(True) == 1
+    assert race_outcomes.count(False) == 7
+
+    # 4. Complete metadata binding + bool/int distinction + kernel post-verification exclusion
+    meta_nd = ConceptNode(id="n_meta", label="lbl", scope=Scope(tenant_id="tenant_g2")).model_dump()
+    tx_meta_base = _fresh_tx("n_meta", {"supersedes": "skill_v1", "flag": True}, node_data=meta_nd)
+    env_meta = reg_conc.issue_envelope(
+        ctx, authority_chain=chain, transaction=tx_meta_base, workspace=ws_conc
+    )
+    tx_meta_changed = _fresh_tx(
+        "n_meta", {"supersedes": "skill_v2", "flag": True}, node_data=meta_nd
+    )
+    assert not tm_conc.commit(tx_meta_changed, context=env_meta).is_committed
+    tx_meta_bypass = _fresh_tx(
+        "n_meta",
+        {"supersedes": "skill_v1", "flag": True, "supersedes_verified": True},
+        node_data=meta_nd,
+    )
+    assert not tm_conc.commit(tx_meta_bypass, context=env_meta).is_committed
+    tx_bool_int = _fresh_tx("n_meta", {"supersedes": "skill_v1", "flag": 1}, node_data=meta_nd)
+    assert canonical_transaction_binding(tx_meta_base) != canonical_transaction_binding(tx_bool_int)
+    for k in KERNEL_POST_VERIFICATION_METADATA_KEYS:
+        tx_post = _fresh_tx(
+            "n_meta", {"supersedes": "skill_v1", "flag": True, k: "post"}, node_data=meta_nd
+        )
+        assert canonical_transaction_binding(tx_post) == canonical_transaction_binding(tx_meta_base)
+
+    # 5. Missing workspace binding, wrong tier, wrong instance rejected
+    with pytest.raises(ValueError, match="workspace"):
+        reg_conc.issue_envelope(ctx, authority_chain=chain, transaction=tx_template, workspace=None)
+
+    tx_ws = _fresh_tx("n_ws")
+    env_empty_ws = reg_conc.issue_envelope(
+        ctx, authority_chain=chain, transaction=tx_ws, workspace=ws_conc
+    )
+    env_empty_ws.workspace_id = ""
+    reg_conc.seal_envelope(env_empty_ws)
+    assert reg_conc.verify_envelope(env_empty_ws, transaction=tx_ws, workspace=ws_conc) is False
+    assert not tm_conc.commit(tx_ws, context=env_empty_ws).is_committed
+
+    ws_pers = HCIRWorkspaceState(tenant_id="tenant_g2", tier=WorkspaceTier.PERSISTENT)
+    tm_pers = TransactionManager(
+        ws_pers,
+        verification_stages=create_default_pipeline(
+            constitutional_verifier=ConstitutionalVerifier(authority_registry=reg_conc),
+            default_scope=Scope(tenant_id="tenant_g2"),
+        ),
+        authority_registry=reg_conc,
+        require_context=True,
+        require_envelope=True,
+    )
+    env_working = reg_conc.issue_envelope(
+        ctx, authority_chain=chain, transaction=tx_ws, workspace=ws_conc
+    )
+    assert not tm_pers.commit(tx_ws, context=env_working).is_committed
+
+    ws_clone = HCIRWorkspaceState(tenant_id="tenant_g2", tier=WorkspaceTier.WORKING)
+    assert ws_clone.instance_id != ws_conc.instance_id
+    tm_clone = TransactionManager(
+        ws_clone,
+        verification_stages=create_default_pipeline(
+            constitutional_verifier=ConstitutionalVerifier(authority_registry=reg_conc),
+            default_scope=Scope(tenant_id="tenant_g2"),
+        ),
+        authority_registry=reg_conc,
+        require_context=True,
+        require_envelope=True,
+    )
+    assert not tm_clone.commit(tx_ws, context=env_working).is_committed
+
+    # 6. Explicit session scope policy
+    non_session_grant = reg_conc.issue("app_nosess", {WorkspaceTier.WORKING})
+    with pytest.raises(PermissionError, match="session_scope"):
+        reg_conc.issue_envelope(
+            ctx,
+            authority_chain=chain,
+            grant_id=non_session_grant.grant_id,
+            workspace=ws_conc,
+            authority_scope="session",
+        )
+    with pytest.raises(PermissionError, match="session_scope"):
+        reg_conc.issue_envelope(
+            ctx, authority_chain=chain, grant_id=None, workspace=ws_conc, authority_scope="session"
+        )
+    sess_grant = reg_conc.issue("app_sess", {WorkspaceTier.WORKING}, session_scope=True)
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        reg_conc.issue_envelope(
+            ctx,
+            authority_chain=chain,
+            grant_id=sess_grant.grant_id,
+            workspace=ws_conc,
+            authority_scope="session",
+            ttl_seconds=reg_conc.max_session_ttl_seconds + 60.0,
+        )
+    env_sess = reg_conc.issue_envelope(
+        ctx,
+        authority_chain=chain,
+        grant_id=sess_grant.grant_id,
+        workspace=ws_conc,
+        authority_scope="session",
+        ttl_seconds=60.0,
+    )
+    assert (
+        tm_conc.commit(
+            _fresh_tx("n_s_ok1", {"commit_grant": sess_grant.grant_id}), context=env_sess
+        ).is_committed
+        is True
+    )
+    assert (
+        tm_clone.commit(
+            _fresh_tx("n_s_wrong_ws", {"commit_grant": sess_grant.grant_id}), context=env_sess
+        ).is_committed
+        is False
+    )
+
+    # 7. Principal provenance on envelopes & HTTP auth helper
+    ctx_bob = HCIRExecutionContext(
+        tenant_scope=Scope(tenant_id="tenant_g2", user_id="bob"),
+        metadata={"principal_id": "bob"},
+    )
+    tx_spoof_p = _fresh_tx("n_spoof_p")
+    env_spoof_p = reg_conc.issue_envelope(
+        ctx_bob,
+        authority_chain=CognitiveAuthorityChain(requestor="alice", tenant="tenant_g2"),
+        transaction=tx_spoof_p,
+        workspace=ws_conc,
+    )
+    assert not tm_conc.commit(tx_spoof_p, context=env_spoof_p).is_committed
+
+    ctx_anon = HCIRExecutionContext(
+        tenant_scope=Scope(tenant_id="tenant_g2", user_id="anonymous"),
+        metadata={"principal_id": "anonymous"},
+    )
+    tx_anon = _fresh_tx("n_anon")
+    env_anon = reg_conc.issue_envelope(
+        ctx_anon,
+        authority_chain=CognitiveAuthorityChain(requestor="anonymous", tenant="tenant_g2"),
+        transaction=tx_anon,
+        workspace=ws_conc,
+    )
+    assert not tm_conc.commit(tx_anon, context=env_anon).is_committed
+
+    with pytest.raises(HTTPException):
+        resolve_authenticated_principal(
+            cast(Any, SimpleNamespace(state=SimpleNamespace())), "tenant_g2"
+        )
+    assert (
+        resolve_authenticated_principal(
+            cast(
+                Any,
+                SimpleNamespace(
+                    state=SimpleNamespace(
+                        tenant_id="tenant_g2",
+                        user_id="alice",
+                        principal=PrincipalContext(
+                            principal_id="alice",
+                            role_tag="member",
+                            trust_tier=TrustTier.MEMBER,
+                            auth_method="jwt",
+                            auth_confidence=1.0,
+                        ),
+                    )
+                ),
+            ),
+            "tenant_g2",
+        )
+        == "alice"
+    )

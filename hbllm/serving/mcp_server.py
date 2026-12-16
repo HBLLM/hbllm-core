@@ -222,9 +222,14 @@ class HBLLMMcpServer:
         self,
         bus: MessageBus | None = None,
         cognitive_registry: Any | None = None,
+        *,
+        bound_tenant_id: str | None = None,
+        bound_principal_id: str | None = None,
     ) -> None:
         self.bus = bus
         self._cognitive_registry = cognitive_registry
+        self._bound_tenant_id = bound_tenant_id
+        self._bound_principal_id = bound_principal_id
         self._initialized = False
         self._server_info = {
             "name": "hbllm-mcp-server",
@@ -354,13 +359,15 @@ class HBLLMMcpServer:
 
     # ─── Tool Implementations ─────────────────────────────────────────────
 
-    @staticmethod
-    def _require_tenant_id(args: dict[str, Any]) -> str:
-        """Fail closed unless explicit non-empty tenant_id is supplied by caller."""
+    def _require_tenant_id(self, args: dict[str, Any]) -> str:
+        """Fail closed unless explicit non-empty tenant_id matches bound MCP session."""
         tenant_id = args.get("tenant_id")
         if not tenant_id or not isinstance(tenant_id, str) or not tenant_id.strip():
             raise ValueError("Missing required 'tenant_id' for multi-tenant isolation")
-        return tenant_id.strip()
+        clean = tenant_id.strip()
+        if self._bound_tenant_id is not None and clean != self._bound_tenant_id:
+            raise PermissionError("Tenant mismatch against bound MCP session")
+        return clean
 
     async def _tool_hbllm_chat(self, bus: MessageBus, args: dict[str, Any]) -> dict[str, Any]:
         """Cognitive pipeline inference via bus subscriber or Pure-HCIR CognitiveSystem."""
@@ -486,7 +493,7 @@ class HBLLMMcpServer:
     ) -> dict[str, Any]:
         """Update identity profile."""
         tenant_id = self._require_tenant_id(args)
-        payload = {k: v for k, v in args.items() if k != "tenant_id"}
+        payload = {k: v for k, v in args.items() if k not in ("tenant_id", "principal_id")}
         if self._has_bus_handler(bus, "identity.update"):
             msg = Message(
                 type=MessageType.EVENT,
@@ -513,6 +520,11 @@ class HBLLMMcpServer:
             )
             from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
 
+            session_principal = (
+                self._bound_principal_id.strip()
+                if isinstance(self._bound_principal_id, str) and self._bound_principal_id.strip()
+                else f"mcp_session:{tenant_id}"
+            )
             tx = commit_authenticated_operations(
                 system.workspace,
                 [
@@ -521,7 +533,7 @@ class HBLLMMcpServer:
                     )
                 ],
                 tenant_id=tenant_id,
-                principal_id=str(args.get("principal_id") or tenant_id),
+                principal_id=session_principal,
                 author="mcp_server",
                 capability_name="mcp.identity_set",
                 metadata={"reason": "identity_set"},

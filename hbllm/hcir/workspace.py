@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -124,6 +125,7 @@ class HCIRWorkspaceState:
         self._query_engine = InMemoryQueryEngine(self._graph)
         self._branch_mode = branch_mode
         self._branch_name = branch_name
+        self._instance_id: str = uuid.uuid4().hex[:16]
 
         # Runtime context
         self._global_attention = Attention()
@@ -160,6 +162,11 @@ class HCIRWorkspaceState:
     @property
     def branch_mode(self) -> BranchMode:
         return self._branch_mode
+
+    @property
+    def instance_id(self) -> str:
+        """Unique immutable instance identifier for authority envelope binding."""
+        return self._instance_id
 
     @property
     def graph(self) -> CognitiveGraph:

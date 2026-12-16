@@ -152,9 +152,9 @@ def commit_studio_request_operations(
 ) -> Any:
     """Commit Studio ingress operations using a signed single-use transaction envelope."""
     from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+    from hbllm.serving.auth import resolve_authenticated_principal
 
-    req_state = getattr(request, "state", None)
-    principal_id = str(getattr(req_state, "user_id", None) or tenant_id).strip() or tenant_id
+    principal_id = resolve_authenticated_principal(request, tenant_id)
     return commit_authenticated_operations(
         ws,
         operations,

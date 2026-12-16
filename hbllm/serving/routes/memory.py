@@ -278,12 +278,14 @@ async def sync_episodic(api_req: Request, request: SyncEpisodicRequest) -> Any:
                     )
                 )
             from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+            from hbllm.serving.auth import resolve_authenticated_principal
 
+            principal_id = resolve_authenticated_principal(api_req, tenant_id)
             tx = commit_authenticated_operations(
                 system.workspace,
                 ops,
                 tenant_id=tenant_id,
-                principal_id=str(user_id),
+                principal_id=principal_id,
                 author="edge_sync",
                 capability_name="memory.sync_episodic",
                 metadata={"reason": "sync_episodic"},
@@ -371,12 +373,14 @@ async def sync_semantic(api_req: Request, request: SyncSemanticRequest) -> Any:
                     )
                 )
             from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+            from hbllm.serving.auth import resolve_authenticated_principal
 
+            principal_id = resolve_authenticated_principal(api_req, tenant_id)
             tx = commit_authenticated_operations(
                 system.workspace,
                 ops,
                 tenant_id=tenant_id,
-                principal_id=str(user_id),
+                principal_id=principal_id,
                 author="edge_sync",
                 capability_name="memory.sync_semantic",
                 metadata={"reason": "sync_semantic"},

@@ -401,7 +401,7 @@ async def sys_merge(
     if workspace.get_branch(branch_name) is None:
         return {"error": f"Branch '{branch_name}' not found"}
     ops = workspace.diff_branch(branch_name)
-    author = str(ins.params.get("author", "merge"))
+    author = str(ins.params.get("author", "merge")).strip() or "merge"
     env = None
     reg = getattr(services, "commit_authority_registry", None) or getattr(
         services.transaction_manager, "_authority_registry", None
