@@ -12,6 +12,7 @@ The unified orchestrator connecting natural language utterances to HCIR cognitio
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,14 @@ from hbllm.hcir.language.core.semantic_frame import (
     LanguageErrorType,
     LanguageMetadata,
     SemanticFrame,
+)
+from hbllm.hcir.language.core.trace import (
+    ClaimEvalOutcome,
+    NativeExecutionAuditor,
+    TurnTrace,
+    TurnTraceStore,
+    current_peak_rss_kb,
+    redact_sensitive_content,
 )
 from hbllm.hcir.language.core.turn_context import TurnContext
 from hbllm.hcir.language.core.universal_engine import (
@@ -88,6 +97,7 @@ class LanguageTurnResult:
     pending_social_plan: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     meaning_ir: Any | None = None
     parse_result: Any | None = None
+    trace: TurnTrace | None = None
 
 
 class MultilingualLanguageRuntime:
@@ -143,6 +153,7 @@ class MultilingualLanguageRuntime:
         self._dyn_vocab_sigs: dict[str, tuple[Any, ...]] = {}
         self._profile_versions: dict[str, int] = {}
         self._seed_command_verbs: tuple[str, ...] | None = None
+        self._trace_store = TurnTraceStore(max_traces=512)
 
         if ontology_store is None:
             from hbllm.hcir.language.ontology_store import (
@@ -1150,6 +1161,107 @@ class MultilingualLanguageRuntime:
             res.context_version = receipt.context_version
         return res
 
+    def get_turn_traces(
+        self, *, tenant_id: str | None = None, session_id: str | None = None
+    ) -> list[TurnTrace]:
+        """Return bounded sanitized TurnTrace records scoped by tenant and session."""
+        return self._trace_store.list_traces(tenant_id=tenant_id, session_id=session_id)
+
+    def purge_turn_traces(
+        self,
+        *,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        before_timestamp: float | None = None,
+    ) -> int:
+        """Delete stored turn traces matching retention criteria."""
+        return self._trace_store.purge(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            before_timestamp=before_timestamp,
+        )
+
+    def _finalize_turn_trace(
+        self,
+        res: LanguageTurnResult,
+        *,
+        text: str,
+        turn_ctx: TurnContext,
+        elapsed_ms: float,
+    ) -> LanguageTurnResult:
+        if res.trace is not None:
+            return res
+        pr = res.parse_result
+        cand_count = 1 if pr is not None else 0
+        if pr is not None and hasattr(pr, "candidates") and pr.candidates:
+            cand_count = len(pr.candidates)
+        parse_status = (
+            str(getattr(pr, "status", "complete").value)
+            if (pr is not None and hasattr(getattr(pr, "status", None), "value"))
+            else ("error" if not res.is_success else "complete")
+        )
+        gf = res.grounded_frame
+        ambig_list = list(getattr(gf, "unresolved_ambiguities", ()) or ()) if gf else []
+        ambig_score = min(1.0, len(ambig_list) * 0.5) if ambig_list else 0.0
+        ep = res.epistemic_state
+        evidence_ids = tuple(str(x) for x in (getattr(ep, "supporting_evidence_ids", ()) or ()))
+        if not evidence_ids and res.hcir_node_id:
+            evidence_ids = (str(res.hcir_node_id),)
+        conf = float(ep.confidence or 0.0) if ep is not None else 0.0
+        corr_events = int(ep.contradiction_count) if ep is not None else 0
+        claim_outcomes: tuple[ClaimEvalOutcome, ...] = ()
+        if ep is not None and ep.target_subject:
+            ts_obj = ep.truth_state
+            ts_str = (
+                str(ts_obj.value)
+                if hasattr(ts_obj, "value")
+                else (str(ts_obj) if ts_obj is not None else "unknown")
+            )
+            claim_outcomes = (
+                ClaimEvalOutcome(
+                    claim_id=f"turn_claim_{self._trace_store.next_seq()}",
+                    subject=str(ep.target_subject),
+                    relation=str(ep.target_predicate),
+                    obj="",
+                    truth_state=ts_str,
+                    supported=bool(ep.is_known),
+                    verified=bool(res.is_success),
+                    evidence_ids=evidence_ids,
+                ),
+            )
+        seq = self._trace_store.next_seq()
+        try:
+            import hbllm_concept_extract  # noqa: F401
+
+            native_path = "rust+hcir"
+        except ImportError:
+            native_path = "python+hcir"
+        trace = TurnTrace(
+            trace_id=TurnTrace.build_id(turn_ctx.tenant_id, turn_ctx.session_id, text, seq),
+            tenant_id=turn_ctx.tenant_id,
+            session_id=turn_ctx.session_id,
+            speaker_id=turn_ctx.speaker_id,
+            input_language=res.language,
+            redacted_input=redact_sensitive_content(text),
+            parse_candidates_count=cand_count,
+            parse_status=parse_status,
+            ambiguity_count=len(ambig_list),
+            grounding_ambiguity=round(ambig_score, 4),
+            evidence_ids=evidence_ids,
+            claim_outcomes=claim_outcomes,
+            committed_node_ids=((str(res.hcir_node_id),) if res.hcir_node_id else ()),
+            native_path=native_path,
+            external_llm_calls=NativeExecutionAuditor.current_calls(),
+            latency_ms=round(max(0.0, elapsed_ms), 4),
+            peak_rss_kb=current_peak_rss_kb(),
+            calibration_confidence=round(conf, 4),
+            correction_events=corr_events,
+            operational_success=bool(res.is_success),
+            error_detail=redact_sensitive_content(res.error_detail),
+        )
+        res.trace = self._trace_store.record(trace)
+        return res
+
     def process_utterance(
         self,
         text: str,
@@ -1164,6 +1276,7 @@ class MultilingualLanguageRuntime:
         preference_conflict_policy: str = "latest_wins",
     ) -> LanguageTurnResult:
         """Process a natural language utterance through analyze -> authorize -> execute."""
+        t0 = time.perf_counter()
         early_result, frame, grounded, turn_ctx = self.analyze_turn(
             text,
             language=language,
@@ -1175,7 +1288,13 @@ class MultilingualLanguageRuntime:
         if early_result is not None or frame is None or grounded is None:
             assert early_result is not None
             if early_result.semantic_frame.frame_type == FrameType.SOCIAL:
-                return self._sync_social_receipt(early_result, turn_ctx)
+                out_social = self._sync_social_receipt(early_result, turn_ctx)
+                return self._finalize_turn_trace(
+                    out_social,
+                    text=text,
+                    turn_ctx=turn_ctx,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             if advance_turn:
                 self._dialogue_state.record_language_turn(
                     early_result,
@@ -1184,12 +1303,23 @@ class MultilingualLanguageRuntime:
                     session_only=session_only,
                     preference_conflict_policy=preference_conflict_policy,
                 )
-            return early_result
+            return self._finalize_turn_trace(
+                early_result,
+                text=text,
+                turn_ctx=turn_ctx,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
         denied = self.authorize_plan(text, frame, grounded, turn_ctx)
         if denied is not None:
             if denied.semantic_frame.frame_type == FrameType.SOCIAL:
-                return self._sync_social_receipt(denied, turn_ctx)
+                out_denied_social = self._sync_social_receipt(denied, turn_ctx)
+                return self._finalize_turn_trace(
+                    out_denied_social,
+                    text=text,
+                    turn_ctx=turn_ctx,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             if advance_turn:
                 self._dialogue_state.record_language_turn(
                     denied,
@@ -1198,7 +1328,12 @@ class MultilingualLanguageRuntime:
                     session_only=session_only,
                     preference_conflict_policy=preference_conflict_policy,
                 )
-            return denied
+            return self._finalize_turn_trace(
+                denied,
+                text=text,
+                turn_ctx=turn_ctx,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
         result = self.execute_plan(text, frame, grounded, turn_ctx)
         if advance_turn:
@@ -1209,7 +1344,12 @@ class MultilingualLanguageRuntime:
                 session_only=session_only,
                 preference_conflict_policy=preference_conflict_policy,
             )
-        return result
+        return self._finalize_turn_trace(
+            result,
+            text=text,
+            turn_ctx=turn_ctx,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
 
     def _register_frame_topics(
         self,

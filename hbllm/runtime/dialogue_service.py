@@ -1337,12 +1337,18 @@ class DialogueService:
         if neuromod is not None and hasattr(neuromod, "signal_novelty"):
             neuromod.signal_novelty(0.3)
 
+        if getattr(turn, "trace", None) is None and hasattr(lang_rt, "_finalize_turn_trace"):
+            lang_rt._finalize_turn_trace(turn, text=text, turn_ctx=turn_ctx, elapsed_ms=0.0)
+
         scaffold = self.services.extensions.get("llm_scaffold")
         if (
             scaffold is not None
             and not getattr(scaffold, "retired", False)
             and self.config.enable_brain_llm
         ):
+            from hbllm.hcir.language.core.trace import NativeExecutionAuditor
+
+            NativeExecutionAuditor.record_external_call("llm_scaffold")
             scaffold_res = scaffold.advise_and_distill(text, self.workspace, speaker_id=speaker)
             if not hasattr(metrics, "record_parse"):
                 metrics["shadow_invocations"] += 1
@@ -1509,8 +1515,19 @@ class DialogueService:
                 )
             )
 
+        import time
+
+        from hbllm.hcir.language.core.trace import (
+            ClaimEvalOutcome,
+            NativeExecutionAuditor,
+            TurnTrace,
+            current_peak_rss_kb,
+            redact_sensitive_content,
+        )
+
+        t0 = time.perf_counter()
         planner = ResponsePlanner()
-        return planner.generate(
+        realized = planner.generate(
             topic=eff_topic,
             claims=claims,
             mode=OutputMode(mode.lower()),
@@ -1524,4 +1541,69 @@ class DialogueService:
             unsupported_portions=unsupported,
             seed=seed,
             evidence_bundle=bundle,
+        )
+        lang_rt = self._ensure_language_runtime()
+        trace_store = getattr(lang_rt, "_trace_store", None)
+        if trace_store is not None:
+            tenant_id = getattr(self.workspace, "tenant_id", None) or "default"
+            claim_outcomes = tuple(
+                ClaimEvalOutcome(
+                    claim_id=c.claim_id,
+                    subject=c.subject,
+                    relation=c.relation,
+                    obj=c.obj,
+                    truth_state="true" if c.grounded else "unknown",
+                    supported=bool(c.grounded),
+                    verified=bool(realized.verification.passed),
+                    evidence_ids=c.evidence_ids,
+                )
+                for c in realized.plan.required_claims
+            )
+            trace = TurnTrace(
+                trace_id=TurnTrace.build_id(
+                    tenant_id, "response_planner", query_text, trace_store.next_seq()
+                ),
+                tenant_id=tenant_id,
+                session_id="response_planner",
+                speaker_id="dialogue_service",
+                input_language=language,
+                redacted_input=redact_sensitive_content(query_text),
+                parse_candidates_count=1,
+                parse_status="planned",
+                evidence_ids=realized.plan.evidence_ids,
+                claim_outcomes=claim_outcomes,
+                response_plan_id=realized.plan.plan_id,
+                verifier_passed=realized.verification.passed,
+                native_path="native_hcir",
+                external_llm_calls=NativeExecutionAuditor.current_calls(),
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                peak_rss_kb=current_peak_rss_kb(),
+                calibration_confidence=float(realized.verification.claim_precision),
+                operational_success=bool(realized.verification.passed),
+            )
+            trace_store.record(trace)
+        return realized
+
+    def get_turn_traces(
+        self, *, tenant_id: str | None = None, session_id: str | None = None
+    ) -> list[Any]:
+        """Return sanitized TurnTrace history scoped by tenant and session."""
+        lang_rt = self._ensure_language_runtime()
+        return list(lang_rt.get_turn_traces(tenant_id=tenant_id, session_id=session_id))
+
+    def purge_turn_traces(
+        self,
+        *,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        before_timestamp: float | None = None,
+    ) -> int:
+        """Purge TurnTrace history for retention or GDPR deletion."""
+        lang_rt = self._ensure_language_runtime()
+        return int(
+            lang_rt.purge_turn_traces(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                before_timestamp=before_timestamp,
+            )
         )
