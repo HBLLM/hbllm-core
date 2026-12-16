@@ -1,6 +1,6 @@
 # HBLLM — Language Intelligence & Cognitive Communication (LICC) Architecture
 
-- **Branch & Verification Revision:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34`, Package A closure gates verified at `f8933a1d` + `1f859ae9`; **not merged into `master`**)
+- **Branch & Verification Revision:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34`, Package A closure verified at `f8933a1d`/`1f859ae9`, Package B (`ADR 0019` `LICC-011`–`LICC-015`, `LICC-017` foundation) verified at `0a41afee`; **not merged into `master`**)
 - **Invariants:** 100% LLM-free native runtime (`hbllm/hcir/**`), single canonical `TransactionManager` & signed `KernelTransactionEnvelope` strict-mode compatibility via `commit_authenticated_operations`, strict tenant/principal/session isolation, Meaning != Truth, Meaning != Permission.
 
 ---
@@ -45,10 +45,27 @@
 
 ---
 
-## 2. Staged Roadmap Beyond Work Package A (Future Packages B–F)
+## 2. Work Package B Contracts (ADR 0019: Compositional MeaningIR, Ranked Coreference & Cache Lifecycle)
 
-- **Work Package B (`LICC-011`–`LICC-017`):** Versioned compositional `MeaningIR`, full token-span parser with bounded ambiguity and partial parse reporting, typed referent ranking, revision-keyed vocabulary/profile invalidation.
+### 2.1 Versioned Immutable `MeaningIR` & Lossless Tokenization (`core/meaning_ir.py`, `core/tokenization.py`, `core/meaning_lowering.py`)
+- **`MeaningIR` (`schema_version="meaning_ir/v1"`):** immutable compositional AST (`PropositionIR`, `ConditionalClause`, `QuotationAttribution`, `CompoundClause`, `QuestionSpec`, `ComparisonSpec`, `InstructionPlanIR`, `QuantifierScope`, `EntitySpec`, `InstructionConstraint`) with canonical BLAKE2b digests, alpha-renaming equivalence (`alpha_equivalent`), deterministic JSON round-trip, and strict non-executing invariant on hypothetical/negated/reported `InstructionPlanIR`.
+- **Lossless Compatibility Adapter:** `to_semantic_frame()` converts flat representable clauses cleanly and returns `None` (`is_lossy_for_semantic_frame == True`) for nested, quantified/exceptive, conditional, comparative, quoted, constrained, or compound structures.
+- **`tokenize_lossless()`:** Unicode NFC normalization with exact raw-offset mapping, grapheme clustering, protected literals (`url`, `path`, `code`, `identifier`, `quantity`), and multi-candidate lexical hypotheses.
+- **`lower_meaning_ir()` (`meaning_lowering.py`):** executes strictly read-only comparisons (`ComparisonSpec`, `QuestionSpec(body=ComparisonSpec)`), stores reported speech as non-executing provenance (`QuotationAttribution`), lowers `ConditionalClause(IF/UNLESS)` with `InstructionPlanIR` as non-executing refusals, and lowers `Universal/Except` and `CompoundClause` structures atomically.
+
+### 2.2 Span-Audited Compositional Parsing & Ranked Grounding (`english/syntax.py`, `english/compositional.py`, `core/reference.py`, `core/grounding.py`)
+- **Zero Silent Prefix Truncation (`ParseResult`):** every syntax branch records `consumed_token_count`; unparsed non-punctuation tails emit `ParseStatus.PARTIAL` with exact `UnconsumedSpan` and `token_coverage < 1.0`; PP/relative attachment ambiguity emits `ParseStatus.AMBIGUOUS` with bounded `ParseCandidate` alternatives. Multi-sentence expository paragraphs without commands defer `PARTIAL` expository sentences to `ExpositoryProseProcessor`, while single-turn partials/ambiguities/conditional commands abort with `0` writes.
+- **Ranked Coreference & Collision Gating (`ReferenceResolver.resolve_anaphor_ranked`, `GroundingResolver`):** ranks candidates using salience, grammatical role prominence, gender/animacy, plurality, and recency; fails closed with `AMBIGUOUS_REFERENCE` on close same-turn antecedent ties, equidistant fuzzy candidates across distinct entity types, or multi-match indefinite command targets (`Move a red ball`).
+
+### 2.3 Revision-Keyed Cache Lifecycle & Capability Matrix (`graph.py`, `ontology_store.py`, `lexicon.py`, `morphology.py`, `normalizer.py`, `profile.py`, `runtime.py`)
+- **`CognitiveGraph.revision`, `LexicalOntologyStore.revision`, `EnglishLexicon.revision`:** monotonic counters incremented on all mutations (preserved across `CognitiveGraph.fork()`), invalidating `_dyn_vocab_sigs` per `(w_rev, p_rev, ont_rev, prof_ver, tenant_id, lang)`, morphology `_ed_suffix_bias_cache`, and normalizer `_indexed_base_sig` even on equal-count edits or `en -> si -> ta` switches.
+- **Executable Command Scoping & `LanguageProfile` Matrix:** `_sync_dynamic_vocabulary` restricts dynamic command verbs to `ConstructionNode(intent_type="command" | capability)` and `SkillNode`s carrying `EXECUTE` bytecode (`set_command_verbs` removes stale deleted skills); `LanguageProfile` validates typology literals and format placeholders; `LANGUAGE_CAPABILITY_MATRIX` reports exact tested levels across `en`, `si`, `ta`, `de`, and `fr`.
+
+---
+
+## 3. Remaining Staged Roadmap (Packages C–F)
+
 - **Work Package C (`LICC-018`–`LICC-023`):** Persistent versioned discourse/task lifecycle, stable sense IDs & revision on correction (`grounded_lexicon.py`), independent-evidence scoring (`LICC-020` / `HB-073`), construction generalization & lifecycle gates.
 - **Work Package D (`LICC-023`–`LICC-025`):** Typed `ResponsePlan`, content planning, multi-paragraph grammatical realization + verifier, support-calibrated hybrid retrieval.
-- **Work Package E (`LICC-015`–`LICC-017`, `LICC-026`–`LICC-027`, `LICC-031`):** Document-structure MeaningIR extraction, sense-level bilingual ontology IDs, native Sinhala/Tamil grammar & corpus security bounds.
-- **Work Package F (`LICC-030`–`LICC-032`):** Execution/memory budgets across Rust & Python (`concept_extract`), differential parity, 500/2,000-case independent benchmark & blind human rubric.
+- **Work Package E (`LICC-015`–`LICC-017`, `LICC-026`–`LICC-027`, `LICC-031`):** Document-structure MeaningIR extraction, sense-level bilingual ontology IDs, MeaningIR-backed translation (`LICC-016`), native Sinhala/Tamil/German/French grammar & corpus security bounds.
+- **Work Package F (`LICC-030`–`LICC-032`):** Execution/memory budgets across Rust & Python (`concept_extract`), differential parity, 2,000-case held-out benchmark & blind human rubric.

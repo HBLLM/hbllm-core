@@ -430,5 +430,108 @@
     "unit_suite_f8933a1d": "2265 passed, 2 skipped, 0 failed (799.91s)",
     "gate_tests_1f859ae9": "4 passed, 0 failed (5.77s)",
     "rust_concept_extract_tests_f8933a1d": "15 passed, 0 failed (0.13s)"
+  },
+  "post_package_b": {
+    "head_commit_sha": "0a41afee",
+    "commits": {
+      "b0_adr0019": "207eb758",
+      "b1_meaning_ir": "6790fd11",
+      "b2_coreference_grounding": "1eeda12c",
+      "b3_revision_lifecycle": "bf9d6c78",
+      "b4_dev_suite_560": "b99ae825",
+      "b5_fork_rev_and_fz2": "3d957f4e",
+      "b6_stabilization": "0a41afee"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_assertions_checked": 2,
+      "state_assertions_passed": 2,
+      "state_integrity": 1.0,
+      "abstention_checked": 4,
+      "abstention_passed": 4,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 1,
+      "claim_passed": 1,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_assertions_checked": 6,
+      "state_assertions_passed": 6,
+      "state_integrity": 1.0,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "manifest_sha256": "242e72d0b48ccf8eff09386ba822e6a45bfe67980c0510654bad459d3effdc36",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "baseline_passed": 180,
+      "baseline_accuracy": 0.3214,
+      "core_total": 500,
+      "core_passed": 500,
+      "core_accuracy": 1.0,
+      "unseen_total": 60,
+      "unseen_passed": 60,
+      "unseen_accuracy": 1.0,
+      "elapsed_ms": 1106.87,
+      "ms_per_case": 1.9765,
+      "category_scores": {
+        "comparative_and_constraints": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "conditional_if_unless": { "total": 60, "baseline": 0.0, "new": 1.0 },
+        "coordinated_clauses": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "copular_and_taxonomic": { "total": 60, "baseline": 1.0, "new": 1.0 },
+        "partial_and_ambiguity": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "quantifier_and_exception": { "total": 60, "baseline": 0.0, "new": 1.0 },
+        "reported_quotation": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "simple_spatial_assertion": { "total": 60, "baseline": 1.0, "new": 1.0 },
+        "unseen_compositions": { "total": 60, "baseline": 0.0, "new": 1.0 },
+        "wh_and_yesno_queries": { "total": 60, "baseline": 1.0, "new": 1.0 }
+      },
+      "status_confusion": {
+        "ambiguous->ambiguous": 25,
+        "complete->complete": 510,
+        "partial->partial": 25
+      },
+      "failures": []
+    },
+    "bench_profile_strict_0a41afee": {
+      "decisional_p50_ms": 0.273,
+      "decisional_p95_ms": 0.517,
+      "wall_32x32_p50_ms": 4.62,
+      "wall_32x32_p95_ms": 10.37,
+      "wall_32x32_max_ms": 14.61,
+      "cpu_32x32_p50_ms": 4.26,
+      "cpu_32x32_p95_ms": 9.44,
+      "cpu_32x32_max_ms": 11.69,
+      "passed": true
+    },
+    "unit_suite_0a41afee": "2276 passed, 2 skipped, 1 failed (965.18s; test_hb102 ttl=0.04 timing flake passed 1/1 on immediate isolated re-run)",
+    "rust_concept_extract_tests_0a41afee": "15 passed, 0 failed (0.23s)"
   }
 }
