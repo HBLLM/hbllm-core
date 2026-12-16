@@ -1,6 +1,6 @@
 # HBLLM — Language Intelligence & Cognitive Communication (LICC) Architecture
 
-- **Branch & Verification Revision:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34`, Package A closure verified at `f8933a1d`/`1f859ae9`, Package B verified at `0a41afee`, Package C (`ADR 0020`, `LICC-018`–`LICC-023`, `HB-073`) verified at `d4d0ac5a`; **not merged into `master`**)
+- **Branch & Verification Revision:** `fix/licc-language-intelligence` (code baseline `9d347b6b`, merged `master` `adf38d34`, Package A closure verified at `f8933a1d`/`1f859ae9`, Package B verified at `0a41afee`, Package C (`ADR 0020`, `LICC-018`–`LICC-023`, `HB-073`) verified at `d4d0ac5a`, Package D (`ADR 0021`, `LICC-024`, `LICC-025`) verified at `032793f4`; **not merged into `master`**)
 - **Invariants:** 100% LLM-free native runtime (`hbllm/hcir/**`), single canonical `TransactionManager` & signed `KernelTransactionEnvelope` strict-mode compatibility via `commit_authenticated_operations`, strict tenant/principal/session isolation, Meaning != Truth, Meaning != Permission.
 
 ---
@@ -79,8 +79,20 @@
 
 ---
 
-## 4. Remaining Staged Roadmap (Packages D–F)
+## 4. Work Package D Contracts (Multi-Modal Response Planning & Verified Retrieval — [ADR 0021](../../docs/adr/0021-response-plan-generation-and-verified-retrieval.md))
 
-- **Work Package D (`LICC-024`–`LICC-025`):** Typed `ResponsePlan`, content planning, multi-paragraph grammatical realization + verifier, support-calibrated hybrid retrieval.
+### 4.1 Support-Calibrated Evidence Retrieval (`core/evidence_retrieval.py`, `stores/hybrid_span_index.py`, `rust/semantic_search`)
+- **Unicode Rust/Python Parity:** `rust/semantic_search/src/hybrid_index.rs` (`TOKEN_RE = [\p{L}\p{M}\p{N}_]+`) and Python `_iter_word_tokens()` handle Latin, Sinhala (`\u0D80-\u0DFF`), Tamil (`\u0B80-\u0BFF`), combining vowel marks, and code identifiers identically across native Rust and Python backends.
+- **`VerifiedEvidenceRetriever` & `VerifiedEvidenceBundle`:** Enforces fail-closed tenant, project ACL (`authorized_project_ids`), principal (`allowed_principals`), `session_id`, `ApprovalStatus.REJECTED` / `SUPERSEDED` lifecycle gating, source freshness decay, deduplication (`duplicate_count`), bounded-index disclosure (`CoverageReport`), verbatim quotes vs synthesized answers (`[Source: doc_id (span_id)]`), query-specific entity-anchor + numeric/polarity entailment verification, and inter-source contradiction detection (`TruthState.CONFLICTED`, removing blind `confidence=0.80, is_known=True` stamping).
+
+### 4.2 Typed `ResponsePlan`, Multi-Modal Formats & Independent Verifier (`core/response_planner.py`, `discourse_composer.py`, `realizer.py`, `dialogue_service.py`)
+- **`ResponsePlan` & `ContentPlanner`:** Separates content selection (`AtomicClaim`s, `evidence_ids`, `proof_ids`, `ResponseSection`s with `DiscourseRelation`, `OutputMode`, `OutputFormat`, `TargetAudience`, `min_words`/`max_words`, `uncertainty_notes`, `assumptions`, `unsupported_portions`, `creative_mode`, deterministic `seed`, `planner_version`) from surface realization.
+- **Multi-Format, Transformation & Creative Realization:** Scales coherently across 100/500/1,000-word prose budgets via referring-expression variation and analytical cross-claim synthesis; renders `prose`, `bullets`, `table`, `json` (`json.loads`-validated), `code_explanation` (preserving backtick identifiers verbatim), and numbered `instructions`; supports faithful style rewrites, explicit `[Grounded Facts]` vs `[Creative / Invented Narrative]` boundaries, clarification, and honest `TOOL_RECEIPT` disclosers.
+- **`ResponseVerifier`:** Independently inspects multi-candidate realizations for unsupported factual assertions, duplicate sections, non-local contradictions across paragraphs, format/schema compliance, and creative attribution, automatically repairing or flagging violations before returning `RealizationOutput`.
+
+---
+
+## 5. Remaining Staged Roadmap (Packages E–F)
+
 - **Work Package E (`LICC-015`–`LICC-017`, `LICC-026`–`LICC-027`, `LICC-031`):** Document-structure MeaningIR extraction, sense-level bilingual ontology IDs, MeaningIR-backed translation (`LICC-016`), native Sinhala/Tamil/German/French grammar & corpus security bounds.
 - **Work Package F (`LICC-030`–`LICC-032`):** Execution/memory budgets across Rust & Python (`concept_extract`), differential parity, 2,000-case held-out benchmark & blind human rubric.
