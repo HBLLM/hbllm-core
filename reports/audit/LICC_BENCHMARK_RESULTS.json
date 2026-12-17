@@ -974,5 +974,74 @@
     "rust_workspace_tests_2fe3a24d": "112 passed across 7 pure-Rust crates; semantic_search=15 passed; concept_extract=16 passed",
     "graphify_cb796866": {"nodes": 35178, "edges": 98689, "communities": 1079},
     "agents_md_bytes": 22379
+  },
+  "final_followup_f0e30eb0": {
+    "head_commit_sha": "f0e30eb0",
+    "findings_closed": ["FR-01", "FR-02", "FR-03"],
+    "licc_final_evaluation_v1": {
+      "split": "licc_final_release_certification_v1",
+      "suite_sha256": "b39796e035214518793bd8229c86b3f9e415c28d5b8675cc7685c6ac8b65a6bc",
+      "strict_native_enforced": true,
+      "external_llm_calls": 0,
+      "network_canary_triggered": false,
+      "total": 25,
+      "passed": 25,
+      "overall_accuracy": 1.0,
+      "tracks": {
+        "semantic_ast": {"passed": 11, "total": 11, "accuracy": 1.0},
+        "e2e_reasoning_state_delta": {"passed": 5, "total": 5, "accuracy": 1.0},
+        "negative_mutation_controls": {"detected": 6, "total": 6, "detection_rate": 1.0},
+        "multilingual_promoted": {"passed": 2, "total": 2, "accuracy": 1.0}
+      },
+      "e2e_scaling_profile_tiers": [
+        {"facts": 10, "queries": 10, "p50_ms": 11.784, "p95_ms": 57.82, "peak_rss_kb": 141980},
+        {"facts": 50, "queries": 10, "p50_ms": 7.384, "p95_ms": 25.558, "peak_rss_kb": 147060},
+        {"facts": 200, "queries": 10, "p50_ms": 7.409, "p95_ms": 66.055, "peak_rss_kb": 153896}
+      ],
+      "human_panel_status": "awaiting_independent_human_raters",
+      "elapsed_ms": 26709.91
+    },
+    "reverified_suites_f0e30eb0": {
+      "language_heldout": {"passed": 24, "total": 24, "accuracy": 1.0},
+      "language_multilingual_heldout": {"passed": 8, "total": 8, "accuracy": 1.0},
+      "language_licc_dev_v1": {"passed": 15, "total": 15, "accuracy": 1.0},
+      "meaning_ir_eval_560": {"passed": 560, "total": 560, "accuracy": 1.0, "elapsed_ms": 853.57},
+      "dialogue_learning_eval": {"passed": 14, "total": 14, "accuracy": 1.0, "elapsed_ms": 3143.46},
+      "response_generation_eval": {"passed": 15, "total": 15, "accuracy": 1.0, "elapsed_ms": 302.44},
+      "multilingual_reading_eval": {"passed": 11, "total": 11, "accuracy": 1.0, "elapsed_ms": 152.38},
+      "package_f_2000_eval": {"passed": 2000, "total": 2000, "accuracy": 1.0, "elapsed_ms": 30832.38}
+    },
+    "full_repo_pytest_f0e30eb0": {
+      "command": "HBLLM_DATABASE_URL=\"\" .venv/bin/pytest tests/ plugins/ -q --tb=short -rs",
+      "summary": "3698 passed, 5 skipped, 6 failed (3375.40s / 56m15s)",
+      "skips": [
+        "test_modular_mimo_solver.py (legacy purged solver)",
+        "test_skill_acquisition.py (legacy purged solver)",
+        "test_postgres_stores_live.py x2 (live PostgreSQL not configured)",
+        "test_plugin_bundle.py (sentinel-shield plugin unavailable)"
+      ],
+      "contention_timeout_flakes_rerun_results": {
+        "rerun_1_targeted_6": "4 passed, 2 failed (test_tiered_workspace.py LA-02 cold python subprocess 15s timeout)",
+        "rerun_2_tiered_la02_3": "3 passed, 0 failed (80.62s on idle CPU)",
+        "language_architecture_security_plugin_failures": 0
+      }
+    },
+    "bench_profile_strict_f0e30eb0": {
+      "decisional_p50_ms": 0.406,
+      "decisional_p95_ms": 0.482,
+      "wall_32x32_p50_ms": 6.98,
+      "wall_32x32_p95_ms": 15.15,
+      "wall_32x32_max_ms": 29.35,
+      "cpu_32x32_p50_ms": 6.52,
+      "cpu_32x32_p95_ms": 12.00,
+      "cpu_32x32_max_ms": 14.56,
+      "crates_compiled": "10/10",
+      "passed": true,
+      "note": "First run had transient host wall-clock pause (wall p95=89.06ms while cpu p95=14.47ms); immediate idle rerun passed wall p95=15.15ms <= 45.0ms."
+    },
+    "rust_tests_f0e30eb0": "semantic_search=15 passed (0.35s); concept_extract=16 passed (0.23s)",
+    "graphify_f0e30eb0": {"nodes": 35234, "edges": 98903, "communities": 1111},
+    "agents_md_bytes": 22379,
+    "ci_workflow_check": "gh CLI unauthenticated on host; workflow 49991370734 & final remote CI not queried locally"
   }
 }
