@@ -1,0 +1,528 @@
+"""Regression and integrity tests for NCIO-1A (NCIO-001, NCIO-002, NCIO-023).
+
+Verifies:
+- Conflict preservation and order-independent deterministic merge (never overwriting).
+- Dependent shared-evidence deduplication vs independent evidence noisy-OR fusion.
+- Paired best_action / action_id atomic propagation.
+- Scope, multi-tenant, principal ACL, and tombstone/superseded isolation across
+  FrozenGraphView, UnifiedReasoningRuntime, and VM Opcode.UNIFY.
+- Zero existence oracle for unauthorized explicit IDs and pre-materialization budget gate.
+- Precondition and snapshot revalidation before commit (`revalidate_and_commit`).
+- Non-atomic VM write failures skip binding and double result emission.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+from hbllm.hcir.graph import BeliefNode, CognitiveGraph, FactNode
+from hbllm.hcir.interpreter import HCIRInterpreter
+from hbllm.hcir.kernel.capability_resolver import CapabilityResolver
+from hbllm.hcir.kernel.event_bus import KernelEventBus
+from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
+from hbllm.hcir.kernel.services import KernelServices
+from hbllm.hcir.kernel.transaction_manager import TransactionManager
+from hbllm.hcir.kernel.verification import create_default_pipeline
+from hbllm.hcir.nodes import NodeLifecycle
+from hbllm.hcir.reasoning.operators.base import (
+    CanonicalConclusionIdentity,
+    CognitiveContext,
+    CognitiveResult,
+    ConclusionKind,
+    EpistemicTruthValue,
+    FrozenGraphView,
+    ProblemType,
+    ReasoningBudget,
+    ReasoningProblem,
+    ResourceCost,
+    ResultStatus,
+    TypedConclusion,
+)
+from hbllm.hcir.reasoning.operators.registry import OperatorRegistry
+from hbllm.hcir.reasoning.unified_runtime import RuntimeConfig, UnifiedReasoningRuntime
+from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import Scope, SecurityLevel
+from hbllm.hcir.workspace import HCIRWorkspaceState
+
+
+class _StubOperator:
+    def __init__(self, op_id: str, result: CognitiveResult) -> None:
+        self._id = op_id
+        self._result = result
+
+    @property
+    def operator_id(self) -> str:
+        return self._id
+
+    @property
+    def operator_name(self) -> str:
+        return self._id
+
+    @property
+    def prerequisites(self) -> tuple[str, ...]:
+        return ()
+
+    def can_handle(self, problem: ReasoningProblem, context: CognitiveContext) -> float:
+        return 0.9
+
+    def estimated_cost(self, problem: ReasoningProblem, context: CognitiveContext) -> ResourceCost:
+        return ResourceCost(wall_clock_ms=1.0, operators_invoked=1)
+
+    def execute(self, problem: ReasoningProblem, context: CognitiveContext) -> CognitiveResult:
+        return self._result
+
+
+def _runtime_with_ops(*ops: _StubOperator) -> UnifiedReasoningRuntime:
+    reg = OperatorRegistry()
+    for op in ops:
+        reg.register(op)
+    return UnifiedReasoningRuntime(
+        registry=reg,
+        config=RuntimeConfig(),
+    )
+
+
+def test_ncio_001_conflicting_operators_order_independent_and_suppressed() -> None:
+    g = CognitiveGraph()
+    fact = FactNode(claim="sensor_a triggered", scope=Scope(tenant_id="t1"))
+    g.add_node(fact)
+
+    ident_pos = CanonicalConclusionIdentity(
+        subject="valve_1", predicate="is_safe", object_value="true", polarity=True
+    )
+    ident_neg = CanonicalConclusionIdentity(
+        subject="valve_1", predicate="is_safe", object_value="true", polarity=False
+    )
+
+    tx_pos = TransactionOperation(
+        op=TransactionOp.UPSERT_NODE,
+        node_id="valve_claim_pos",
+        node_data=BeliefNode(claim="valve_1 is safe", scope=Scope(tenant_id="t1")).model_dump(
+            mode="json"
+        ),
+    )
+    tx_neg = TransactionOperation(
+        op=TransactionOp.UPSERT_NODE,
+        node_id="valve_claim_neg",
+        node_data=BeliefNode(claim="valve_1 is unsafe", scope=Scope(tenant_id="t1")).model_dump(
+            mode="json"
+        ),
+    )
+
+    res_a = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="op_a",
+        confidence=0.82,
+        conclusions={"best_action": "open_valve", "action_id": "act_open", "safe": True},
+        typed_conclusions=[
+            TypedConclusion(
+                identity=ident_pos,
+                truth_value=EpistemicTruthValue.TRUE,
+                kind=ConclusionKind.ACTION_RECOMMENDATION,
+                confidence=0.82,
+                evidence_ids=("ev1",),
+                observation_source_ids=("src_1",),
+                operator_id="op_a",
+                proposed_transitions=(tx_pos,),
+            )
+        ],
+        proposed_transitions=[tx_pos],
+    )
+    res_b = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="op_b",
+        confidence=0.79,
+        conclusions={"best_action": "close_valve", "action_id": "act_close", "safe": False},
+        typed_conclusions=[
+            TypedConclusion(
+                identity=ident_neg,
+                truth_value=EpistemicTruthValue.FALSE,
+                kind=ConclusionKind.ACTION_RECOMMENDATION,
+                confidence=0.79,
+                evidence_ids=("ev2",),
+                observation_source_ids=("src_2",),
+                operator_id="op_b",
+                proposed_transitions=(tx_neg,),
+            )
+        ],
+        proposed_transitions=[tx_neg],
+    )
+
+    problem = ReasoningProblem(
+        problem_id="p_conflict",
+        problem_type=ProblemType.CUSTOM,
+        description="Should valve_1 be opened?",
+        focus_node_ids=(fact.id,),
+    )
+
+    rt_ab = _runtime_with_ops(_StubOperator("op_a", res_a), _StubOperator("op_b", res_b))
+    rt_ba = _runtime_with_ops(_StubOperator("op_b", res_b), _StubOperator("op_a", res_a))
+
+    trace_ab = rt_ab.reason(g, problem, scope=Scope(tenant_id="t1"))
+    trace_ba = rt_ba.reason(g, problem, scope=Scope(tenant_id="t1"))
+
+    assert trace_ab.final_result is not None and trace_ba.final_result is not None
+    final_ab, final_ba = trace_ab.final_result, trace_ba.final_result
+
+    # Conflict is surfaced and never silently overwritten
+    assert final_ab.status_detail == "conflicted"
+    assert final_ba.status_detail == "conflicted"
+    assert final_ab.conflicts
+    assert any(
+        tc.truth_value == EpistemicTruthValue.CONFLICTED and len(tc.alternatives) == 2
+        for tc in final_ab.typed_conclusions
+    )
+    # Order-independent equivalence
+    assert final_ab.conclusions == final_ba.conclusions
+    assert [
+        (tc.identity.canonical_digest(), tc.truth_value, len(tc.alternatives))
+        for tc in final_ab.typed_conclusions
+    ] == [
+        (tc.identity.canonical_digest(), tc.truth_value, len(tc.alternatives))
+        for tc in final_ba.typed_conclusions
+    ]
+    # Disputed transitions suppressed and commit refused
+    assert final_ab.proposed_transitions == []
+    ws = HCIRWorkspaceState(graph=g, tenant_id="t1")
+    ok, reason = UnifiedReasoningRuntime.revalidate_and_commit(trace_ab, ws)
+    assert not ok
+    assert reason in ("no_proposed_transaction", "ineligible_result_status:conflicted")
+
+
+def test_ncio_001_evidence_dedup_and_paired_action_id() -> None:
+    ident = CanonicalConclusionIdentity(subject="room", predicate="has_power", object_value="true")
+    # Same underlying observation source -> must NOT compound confidence
+    shared_1 = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="op_low_action",
+        confidence=0.60,
+        conclusions={"best_action": "wait", "action_id": "act_wait"},
+        typed_conclusions=[
+            TypedConclusion(
+                identity=ident,
+                confidence=0.60,
+                evidence_ids=("e_copy_1",),
+                observation_source_ids=("sensor_shared",),
+                operator_id="op_low_action",
+            )
+        ],
+    )
+    shared_2 = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="op_high_action",
+        confidence=0.80,
+        conclusions={"best_action": "reset_breaker", "action_id": "act_reset"},
+        typed_conclusions=[
+            TypedConclusion(
+                identity=ident,
+                confidence=0.80,
+                evidence_ids=("e_copy_2",),
+                observation_source_ids=("sensor_shared",),
+                operator_id="op_high_action",
+            )
+        ],
+    )
+    # Independent observation source -> raises fused confidence cleanly via noisy-OR
+    indep = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="op_indep",
+        confidence=0.50,
+        conclusions={},
+        typed_conclusions=[
+            TypedConclusion(
+                identity=ident,
+                confidence=0.50,
+                evidence_ids=("e_indep",),
+                observation_source_ids=("sensor_independent",),
+                operator_id="op_indep",
+            )
+        ],
+    )
+
+    rt = _runtime_with_ops(
+        _StubOperator("op_low_action", shared_1),
+        _StubOperator("op_high_action", shared_2),
+    )
+    merged_shared = rt._merge_results(
+        [shared_1, shared_2],
+        ReasoningProblem(problem_id="p1", problem_type=ProblemType.CUSTOM),
+    )
+    # Shared source maxes at 0.80 rather than noisy-OR (1 - 0.4 * 0.2 = 0.92)
+    assert merged_shared.typed_conclusions[0].confidence == pytest.approx(0.80, abs=1e-6)
+    # best_action stays atomically paired with op_high_action's action_id
+    assert merged_shared.conclusions["best_action"] == "reset_breaker"
+    assert merged_shared.conclusions["action_id"] == "act_reset"
+
+    merged_with_indep = rt._merge_results(
+        [shared_1, shared_2, indep],
+        ReasoningProblem(problem_id="p2", problem_type=ProblemType.CUSTOM),
+    )
+    # Now two independent clusters: 1 - (1 - 0.80) * (1 - 0.50) = 0.90
+    assert merged_with_indep.typed_conclusions[0].confidence == pytest.approx(0.90, abs=1e-6)
+
+
+def test_ncio_001_revalidate_and_commit_rejects_post_analysis_revocation() -> None:
+    g = CognitiveGraph()
+    ev = FactNode(claim="evidence valid at t0", scope=Scope(tenant_id="t1"))
+    g.add_node(ev)
+    ws = HCIRWorkspaceState(graph=g, tenant_id="t1")
+
+    proposed_node = FactNode(claim="derived conclusion", scope=Scope(tenant_id="t1"))
+    op = TransactionOperation(
+        op=TransactionOp.UPSERT_NODE,
+        node_id=proposed_node.id,
+        node_data=proposed_node.model_dump(mode="json"),
+    )
+    stub = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="deducer",
+        confidence=0.9,
+        conclusions={"answer": "derived conclusion"},
+        evidence_refs=[ev.id],
+        proposed_transitions=[op],
+    )
+    rt = _runtime_with_ops(_StubOperator("deducer", stub))
+    problem = ReasoningProblem(
+        problem_id="p_rev",
+        problem_type=ProblemType.CUSTOM,
+        evidence_node_ids=(ev.id,),
+    )
+    trace = rt.reason(g, problem, scope=Scope(tenant_id="t1"), strict_scope=True)
+    assert trace.proposed_transaction is not None
+
+    # Revoke / forget the referenced evidence node before commit via TransactionManager
+    revoked_ev = ev.model_copy(update={"lifecycle": NodeLifecycle.FORGOTTEN})
+    tm = TransactionManager(ws, verification_stages=create_default_pipeline())
+    ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id=ev.id,
+                node_data=revoked_ev.model_dump(mode="json"),
+            )
+        ],
+        author="test_revoker",
+    )
+
+    ok, reason = UnifiedReasoningRuntime.revalidate_and_commit(
+        trace, ws, transaction_manager=tm, scope=Scope(tenant_id="t1"), require_snapshot_match=False
+    )
+    assert not ok
+    assert reason == "referenced_node_revoked_or_unavailable"
+    assert not g.has_node(proposed_node.id)
+
+    # Also test snapshot mismatch when another node mutates even without evidence revocation
+    ev2 = FactNode(claim="second independent fact", scope=Scope(tenant_id="t1"))
+    g2 = CognitiveGraph()
+    g2.add_node(ev2)
+    ws2 = HCIRWorkspaceState(graph=g2, tenant_id="t1")
+    tm2 = TransactionManager(ws2, verification_stages=create_default_pipeline())
+    rt2 = _runtime_with_ops(
+        _StubOperator(
+            "deducer",
+            CognitiveResult(
+                status=ResultStatus.SUCCESS,
+                operator_id="deducer",
+                confidence=0.9,
+                conclusions={"answer": "derived conclusion 2"},
+                evidence_refs=[ev2.id],
+                proposed_transitions=[op],
+            ),
+        )
+    )
+    trace2 = rt2.reason(
+        g2,
+        ReasoningProblem(
+            problem_id="p_snap",
+            problem_type=ProblemType.CUSTOM,
+            evidence_node_ids=(ev2.id,),
+        ),
+        scope=Scope(tenant_id="t1"),
+        strict_scope=True,
+    )
+    ws2.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node=FactNode(claim="concurrent update", scope=Scope(tenant_id="t1")),
+            )
+        ],
+        author="concurrent_writer",
+    )
+    ok2, reason2 = UnifiedReasoningRuntime.revalidate_and_commit(
+        trace2,
+        ws2,
+        transaction_manager=tm2,
+        scope=Scope(tenant_id="t1"),
+        require_snapshot_match=True,
+    )
+    assert not ok2
+    assert reason2 == "snapshot_hash_mismatch"
+
+
+def test_ncio_002_scope_acl_tombstones_no_oracle_and_budget_gate() -> None:
+    g = CognitiveGraph()
+    t1_pub = FactNode(claim="tenant1 public fact", scope=Scope(tenant_id="t1"))
+    t2_secret = FactNode(claim="tenant2 secret fact", scope=Scope(tenant_id="t2"))
+    t1_private = FactNode(
+        claim="tenant1 private fact",
+        scope=Scope(tenant_id="t1", security_level=SecurityLevel.USER),
+        properties={"acl_principals": ["alice"], "visibility": "private"},
+    )
+    t1_forgotten = FactNode(
+        claim="tenant1 forgotten fact",
+        scope=Scope(tenant_id="t1"),
+        lifecycle=NodeLifecycle.FORGOTTEN,
+    )
+    t1_superseded = FactNode(
+        claim="tenant1 superseded fact",
+        scope=Scope(tenant_id="t1"),
+        properties={"superseded": True, "superseded_by": t1_pub.id},
+    )
+    for n in (t1_pub, t2_secret, t1_private, t1_forgotten, t1_superseded):
+        g.add_node(n)
+
+    # Scoped FrozenGraphView must exclude cross-tenant, unauthorized private, forgotten, superseded
+    view_bob = FrozenGraphView.from_graph(
+        g, scope=Scope(tenant_id="t1"), principal_id="bob", include_default_tenant=False
+    )
+    assert view_bob.has_node(t1_pub.id)
+    assert not view_bob.has_node(t2_secret.id)
+    assert not view_bob.has_node(t1_private.id)
+    assert not view_bob.has_node(t1_forgotten.id)
+    assert not view_bob.has_node(t1_superseded.id)
+
+    # Authorized principal sees own ACL node
+    view_alice = FrozenGraphView.from_graph(
+        g, scope=Scope(tenant_id="t1"), principal_id="alice", include_default_tenant=False
+    )
+    assert view_alice.has_node(t1_private.id)
+
+    # FrozenGraphView immutability (MappingProxyType + __setattr__ guard)
+    assert len(view_alice.all_node_ids()) >= 2
+    with pytest.raises(AttributeError):
+        view_alice.content_hash = "tampered"  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        view_alice._nodes["tampered"] = t1_pub  # type: ignore[index]
+
+    # Zero-existence-oracle: querying cross-tenant node vs non-existent ID yields identical denied response
+    ok_res = CognitiveResult(
+        status=ResultStatus.SUCCESS,
+        operator_id="noop",
+        confidence=0.9,
+        conclusions={"ok": True},
+    )
+    rt = _runtime_with_ops(_StubOperator("noop", ok_res))
+
+    trace_cross = rt.reason(
+        g,
+        ReasoningProblem(
+            problem_id="p_cross",
+            problem_type=ProblemType.CUSTOM,
+            evidence_node_ids=(t2_secret.id,),
+        ),
+        scope=Scope(tenant_id="t1"),
+        strict_scope=True,
+    )
+    trace_missing = rt.reason(
+        g,
+        ReasoningProblem(
+            problem_id="p_missing",
+            problem_type=ProblemType.CUSTOM,
+            evidence_node_ids=("nonexistent_node_xyz",),
+        ),
+        scope=Scope(tenant_id="t1"),
+        strict_scope=True,
+    )
+    assert trace_cross.final_result is not None and trace_missing.final_result is not None
+    assert trace_cross.final_result.status == ResultStatus.ERROR
+    assert trace_missing.final_result.status == ResultStatus.ERROR
+    assert trace_cross.final_result.status_detail == "denied"
+    assert trace_missing.final_result.status_detail == "denied"
+    assert trace_cross.final_result.metadata == trace_missing.final_result.metadata
+
+    # Pre-materialization zero-budget gate
+    trace_exhausted = rt.reason(
+        g,
+        ReasoningProblem(
+            problem_id="p_budget",
+            problem_type=ProblemType.CUSTOM,
+            focus_node_ids=(t1_pub.id,),
+        ),
+        budget=ReasoningBudget(compute_ms=0, max_operators=1),
+        scope=Scope(tenant_id="t1"),
+    )
+    assert trace_exhausted.final_result is not None
+    assert trace_exhausted.final_result.status == ResultStatus.BUDGET_EXCEEDED
+    assert trace_exhausted.final_result.status_detail == "exhausted"
+    assert trace_exhausted.context_hash == ""
+
+
+@pytest.mark.asyncio
+async def test_ncio_023_vm_unify_tenant_tombstone_and_atomic_false_integrity() -> None:
+    g = CognitiveGraph()
+    t1_node = FactNode(claim="alpha visible", scope=Scope(tenant_id="tenant_a"))
+    t2_node = FactNode(claim="alpha secret", scope=Scope(tenant_id="tenant_b"))
+    t1_dead = FactNode(
+        claim="alpha dead",
+        scope=Scope(tenant_id="tenant_a"),
+        lifecycle=NodeLifecycle.FORGOTTEN,
+    )
+    for n in (t1_node, t2_node, t1_dead):
+        g.add_node(n)
+
+    ws = HCIRWorkspaceState(
+        graph=g,
+        tenant_id="tenant_a",
+    )
+    tm = TransactionManager(ws, verification_stages=create_default_pipeline())
+    services = KernelServices(
+        workspace=ws,
+        transaction_manager=tm,
+        capability_resolver=CapabilityResolver(),
+        scheduler=KernelInstructionScheduler(),
+        event_bus=KernelEventBus(),
+    )
+    interp = HCIRInterpreter(ws, services)
+
+    stream = InstructionStream(
+        author="ncio_test",
+        instructions=[
+            Instruction(
+                opcode=Opcode.UNIFY,
+                params={
+                    "pattern": {"nodes": [{"var": "?n", "node_type": "fact"}]},
+                    "bind": "$r0",
+                },
+            ),
+            # Rejected ASSERT with atomic=False (cross-tenant violation rejected by constitutional verifier)
+            Instruction(
+                opcode=Opcode.ASSERT,
+                params={
+                    "node_data": {
+                        "node_type": "belief",
+                        "claim": "cross tenant injection",
+                        "scope": {"tenant_id": "tenant_b"},
+                    },
+                    "bind": "$r1",
+                    "atomic": False,
+                },
+            ),
+            Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+        ],
+    )
+
+    res = await interp.execute(stream, atomic=False)
+    evt = res.events[0]
+    step_results = evt["results"]
+    unify_out = step_results[0]
+    matched_ids = {m["?n"] for m in unify_out.get("matches", [])}
+    assert t1_node.id in matched_ids
+    assert t2_node.id not in matched_ids
+    assert t1_dead.id not in matched_ids
+
+    # Exactly one ASSERT result record, never duplicated and $r1 not bound on rejection
+    assert len(step_results) == 3
+    assert step_results[1].get("committed") is False
+    assert "$r1" not in evt["registers"]

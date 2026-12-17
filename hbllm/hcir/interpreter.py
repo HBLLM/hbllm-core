@@ -534,6 +534,16 @@ def _has_fuzzy_unify(pattern: Any, params: Mapping[str, Any], default_fuzzy: boo
 
 
 def _node_visible_for_tenant(node: Any, tenant: str | None) -> bool:
+    # Enforce lifecycle tombstones alongside tenant isolation
+    lc = getattr(node, "lifecycle", None)
+    lc_val = str(getattr(lc, "value", lc) or "").strip().lower()
+    if lc_val in ("forgotten", "archived", "superseded"):
+        return False
+    props = getattr(node, "properties", None)
+    if isinstance(props, dict) and (
+        props.get("forgotten") or props.get("superseded") or props.get("superseded_by")
+    ):
+        return False
     if not tenant:
         return True
     scope = getattr(node, "scope", None)
@@ -1301,6 +1311,14 @@ class HCIRInterpreter:
                                 min_degree=min_degree,
                                 limit=limit,
                             )
+                            if active_ws.tenant_id and hasattr(target, "get_node"):
+                                graded_list = [
+                                    m
+                                    for m in graded_list
+                                    if _filter_matches_by_tenant(
+                                        [dict(m.bindings)], active_ws, target
+                                    )
+                                ]
                             matches = [
                                 {
                                     **m.bindings,
@@ -1310,12 +1328,16 @@ class HCIRInterpreter:
                                 for m in graded_list
                             ]
                         else:
-                            matches = unify_pattern(
+                            matches = _filter_matches_by_tenant(
+                                unify_pattern(
+                                    target,
+                                    pattern,
+                                    initial_bindings=frame.bindings,
+                                    registers=frame.registers,
+                                    limit=limit,
+                                ),
+                                active_ws,
                                 target,
-                                pattern,
-                                initial_bindings=frame.bindings,
-                                registers=frame.registers,
-                                limit=limit,
                             )
                         first = matches[0] if matches else {}
                         top_deg = (
@@ -1554,7 +1576,15 @@ class HCIRInterpreter:
                                 annotations,
                                 [_terminal_event("stream_aborted")],
                             )
-                    if "error" not in result and "bind" in eff_ins.params:
+                        frame.pc += 1
+                        last_result = result
+                        total_tokens += raw_ins.cost_estimate
+                        continue
+                    if (
+                        "error" not in result
+                        and result.get("committed") is not False
+                        and "bind" in eff_ins.params
+                    ):
                         bind_val = (
                             result.get("matches")
                             if eff_ins.opcode == Opcode.QUERY

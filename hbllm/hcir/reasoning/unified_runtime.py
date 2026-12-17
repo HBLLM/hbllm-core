@@ -22,6 +22,7 @@ Design notes:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ from hbllm.hcir.kernel.capability_resolver import CapabilityImplementation, Capa
 from hbllm.hcir.reasoning.operators.base import (
     CognitiveContext,
     CognitiveResult,
+    ConclusionKind,
+    EpistemicTruthValue,
     FrozenGraphView,
     OperatorInvocation,
     OperatorTrace,
@@ -41,6 +44,9 @@ from hbllm.hcir.reasoning.operators.base import (
     ReasoningProblem,
     ResourceCost,
     ResultStatus,
+    TypedConclusion,
+    is_node_visible,
+    sanitize_unit_float,
 )
 from hbllm.hcir.reasoning.operators.registry import OperatorRegistry
 from hbllm.hcir.transactions import (
@@ -170,6 +176,9 @@ class UnifiedReasoningRuntime:
         description: str,
         goal_node_ids: tuple[str, ...] = (),
         snapshot_sequence: int = 0,
+        scope: Scope | None = None,
+        principal_id: str | None = None,
+        strict_scope: bool = False,
     ) -> OperatorTrace:
         """Execute a predictive reasoning pass for an executive cognitive cycle."""
         problem = ReasoningProblem(
@@ -181,6 +190,9 @@ class UnifiedReasoningRuntime:
         return self.reason(
             graph=graph,
             problem=problem,
+            scope=scope,
+            principal_id=principal_id,
+            strict_scope=strict_scope,
             snapshot_sequence=snapshot_sequence,
         )
 
@@ -195,53 +207,110 @@ class UnifiedReasoningRuntime:
         cognitive_mode: str = "standard",
         node_ids: set[str] | None = None,
         snapshot_sequence: int = 0,
+        *,
+        principal_id: str | None = None,
+        strict_scope: bool = False,
+        max_view_nodes: int | None = None,
     ) -> OperatorTrace:
         """Execute reasoning over HCIR state.
 
         This is the main entry point.  It:
-        1. Creates an immutable FrozenGraphView from the live graph.
-        2. Builds a CognitiveContext.
-        3. Selects and executes operators.
-        4. Assembles an OperatorTrace with a proposed transaction.
-
-        Args:
-            graph: The live CognitiveGraph (read-only access — a frozen
-                snapshot is taken immediately).
-            problem: What to reason about.
-            budget: Resource constraints.
-            scope: Tenant/workspace isolation.
-            cognitive_mode: Reasoning mode (standard, discovery, etc.).
-            node_ids: Optional subset of HCIR nodes to include in the
-                frozen view.  If None, relevant nodes are auto-selected
-                from the problem definition.
-            snapshot_sequence: Event-log sequence number for the snapshot.
-
-        Returns:
-            A complete OperatorTrace with deterministic replay data and
-            a proposed HCIRTransaction (if any conclusions were reached).
+        1. Validates resource budget BEFORE materializing any graph snapshot.
+        2. Validates scoped visibility (tenant, principal ACL, lifecycle) and
+           rejects unauthorized/missing explicit IDs without disclosing existence.
+        3. Creates a deeply immutable, scoped FrozenGraphView.
+        4. Selects and executes operators within remaining budgets.
+        5. Merges typed conclusions preserving conflicts and paired actions.
         """
         start_mono = time.monotonic()
 
         _budget = budget or ReasoningBudget()
         _scope = scope or Scope()
 
-        # ── Step 1: Build bounded frozen view ────────────────────────
-        view_node_ids = self._compute_view_boundary(graph, problem, node_ids)
-        frozen_view = FrozenGraphView.from_graph(graph, view_node_ids, snapshot_sequence)
-
-        # ── Step 0: Pre-execution budget admission gate ──────────────
+        # ── Step 0: Pre-materialization budget admission gate ────────
         if _budget.compute_ms <= 0 or _budget.max_operators <= 0:
-            trace = OperatorTrace(
+            return OperatorTrace(
                 problem=problem,
-                context_hash=frozen_view.content_hash,
+                context_hash="",
                 final_result=CognitiveResult(
                     status=ResultStatus.BUDGET_EXCEEDED,
+                    status_detail="exhausted",
                     operator_id="unified_runtime",
+                    confidence=0.0,
                     metadata={"reason": "Zero or exhausted compute/operator budget at admission"},
                 ),
                 total_wall_clock_ms=(time.monotonic() - start_mono) * 1000.0,
             )
-            return trace
+
+        # ── Step 1: Scoped visibility validation & bounded frozen view ──
+        include_default = (
+            str(getattr(_scope, "tenant_id", "") or "default") == "default" and not strict_scope
+        )
+        enforce_explicit_vis = strict_scope or scope is not None or principal_id is not None
+
+        # Check explicit requested IDs without disclosing whether a denied ID exists in another tenant
+        requested_ids: set[str] = set()
+        if node_ids is not None:
+            requested_ids.update(node_ids)
+        requested_ids.update(problem.goal_node_ids)
+        requested_ids.update(problem.evidence_node_ids)
+        requested_ids.update(problem.constraint_node_ids)
+        requested_ids.update(problem.focus_node_ids)
+
+        if enforce_explicit_vis and requested_ids:
+            for req_id in sorted(requested_ids):
+                req_node = graph.get_node(req_id)
+                if req_node is None or not is_node_visible(
+                    req_node,
+                    _scope,
+                    principal_id=principal_id,
+                    include_default_tenant=include_default,
+                ):
+                    return OperatorTrace(
+                        problem=problem,
+                        context_hash="",
+                        final_result=CognitiveResult(
+                            status=ResultStatus.ERROR,
+                            status_detail="denied",
+                            operator_id="unified_runtime",
+                            confidence=0.0,
+                            metadata={"reason": "Requested node(s) unavailable or unauthorized"},
+                        ),
+                        total_wall_clock_ms=(time.monotonic() - start_mono) * 1000.0,
+                    )
+
+        view_node_ids = self._compute_view_boundary(
+            graph,
+            problem,
+            node_ids,
+            scope=_scope,
+            principal_id=principal_id,
+            include_default_tenant=include_default,
+            strict_scope=strict_scope,
+        )
+        if strict_scope and view_node_ids is None:
+            return OperatorTrace(
+                problem=problem,
+                context_hash="",
+                final_result=CognitiveResult(
+                    status=ResultStatus.ERROR,
+                    status_detail="denied",
+                    operator_id="unified_runtime",
+                    confidence=0.0,
+                    metadata={"reason": "Unscoped full-graph fallback is disabled in strict_scope"},
+                ),
+                total_wall_clock_ms=(time.monotonic() - start_mono) * 1000.0,
+            )
+
+        frozen_view = FrozenGraphView.from_graph(
+            graph,
+            view_node_ids,
+            snapshot_sequence,
+            scope=_scope,
+            principal_id=principal_id,
+            include_default_tenant=include_default,
+            max_nodes=max_view_nodes,
+        )
 
         # ── Step 2: Build immutable context ──────────────────────────
         context = CognitiveContext(
@@ -324,6 +393,7 @@ class UnifiedReasoningRuntime:
                 memory_bytes=_budget.memory_bytes,
                 max_operators=max(0, _budget.max_operators - operators_run),
                 operator_depth=_budget.operator_depth,
+                uncertainty_tolerance=_budget.uncertainty_tolerance,
             )
             step_context = CognitiveContext(
                 graph_view=frozen_view,
@@ -391,20 +461,36 @@ class UnifiedReasoningRuntime:
         if not results and budget_exhausted:
             final_result = CognitiveResult(
                 status=ResultStatus.BUDGET_EXCEEDED,
+                status_detail="exhausted",
+                confidence=0.0,
                 operator_id="unified_runtime",
                 metadata={"reason": "Compute or simulation budget exhausted"},
             )
         else:
             final_result = self._merge_results(results, problem)
+            if budget_exhausted and final_result.status == ResultStatus.SUCCESS:
+                final_result.status = ResultStatus.PARTIAL
+                if not final_result.status_detail:
+                    final_result.status_detail = "exhausted"
         trace.final_result = final_result
 
-        # ── Step 6: Assemble proposed transaction (eligible results only) ──
+        # ── Step 6: Assemble proposed transaction (verified non-disputed transitions only) ──
         if (
             final_result.status in (ResultStatus.SUCCESS, ResultStatus.PARTIAL)
             and final_result.proposed_transitions
         ):
+            referenced_ids = sorted(
+                {
+                    *final_result.evidence_refs,
+                    *problem.goal_node_ids,
+                    *problem.evidence_node_ids,
+                    *problem.constraint_node_ids,
+                    *problem.focus_node_ids,
+                }
+            )
             transaction = HCIRTransaction(
                 author=f"reasoning_runtime:{problem.problem_id}",
+                tenant_id=_scope.tenant_id,
                 parent_snapshot_hash=frozen_view.content_hash,
                 operations=final_result.proposed_transitions,
                 provenance=Provenance(
@@ -413,6 +499,14 @@ class UnifiedReasoningRuntime:
                     reason=f"Reasoning result for {problem.problem_type}",
                     source_type="inferred",
                 ),
+                metadata={
+                    "reasoning_preconditions": {
+                        "expected_snapshot_hash": frozen_view.content_hash,
+                        "tenant_id": _scope.tenant_id,
+                        "principal_id": principal_id or "",
+                        "referenced_node_ids": referenced_ids,
+                    }
+                },
             )
             trace.proposed_transaction = transaction
 
@@ -435,43 +529,116 @@ class UnifiedReasoningRuntime:
         graph: CognitiveGraph,
         problem: ReasoningProblem,
         explicit_ids: set[str] | None,
+        *,
+        scope: Scope | None = None,
+        principal_id: str | None = None,
+        include_default_tenant: bool = True,
+        strict_scope: bool = False,
     ) -> set[str] | None:
-        """Determine which HCIR nodes to include in the frozen view.
+        """Determine which visible HCIR nodes to include in the frozen view.
 
-        If explicit_ids is provided, use those.
-        Otherwise, auto-select from problem definition.
-        If no node IDs are specified anywhere, return None (full graph).
+        If explicit_ids is provided, filter to visible nodes in those IDs.
+        Otherwise, auto-select from problem definition (and PLANNING action/entity
+        spaces scoped to visible nodes).
         """
         if explicit_ids is not None:
-            return explicit_ids
+            return {
+                nid
+                for nid in explicit_ids
+                if (node := graph.get_node(nid)) is not None
+                and is_node_visible(
+                    node,
+                    scope,
+                    principal_id=principal_id,
+                    include_default_tenant=include_default_tenant,
+                )
+            }
 
         # Auto-select from problem definition
         auto_ids: set[str] = set()
-        auto_ids.update(problem.goal_node_ids)
-        auto_ids.update(problem.evidence_node_ids)
-        auto_ids.update(problem.constraint_node_ids)
-        auto_ids.update(problem.focus_node_ids)
+        for nid in (
+            *problem.goal_node_ids,
+            *problem.evidence_node_ids,
+            *problem.constraint_node_ids,
+            *problem.focus_node_ids,
+        ):
+            node = graph.get_node(nid)
+            if node is not None and is_node_visible(
+                node,
+                scope,
+                principal_id=principal_id,
+                include_default_tenant=include_default_tenant,
+            ):
+                auto_ids.add(nid)
 
-        # For planning problems, the action affordances and physical entities form the decision space
+        # For planning problems, include visible action affordances and physical entities
         if problem.problem_type == ProblemType.PLANNING:
             for act in graph.nodes_by_type(HCIRNodeType.ACTION):
-                auto_ids.add(act.id)
+                if is_node_visible(
+                    act,
+                    scope,
+                    principal_id=principal_id,
+                    include_default_tenant=include_default_tenant,
+                ):
+                    auto_ids.add(act.id)
             for ent in graph.nodes_by_type(HCIRNodeType.PHYSICAL_ENTITY):
-                auto_ids.add(ent.id)
+                if is_node_visible(
+                    ent,
+                    scope,
+                    principal_id=principal_id,
+                    include_default_tenant=include_default_tenant,
+                ):
+                    auto_ids.add(ent.id)
 
         if not auto_ids:
-            return None  # Full graph view
+            return None  # Caller decides whether full-graph scoped scan is allowed (denied in strict_scope)
 
-        # Expand to include 1-hop neighbors for context
+        # Expand to include 1-hop visible neighbors for context
         expanded: set[str] = set(auto_ids)
-        for nid in auto_ids:
+        for nid in sorted(auto_ids):
             for edge in graph.edges_from(nid):
-                expanded.update(edge.targets)
-                expanded.add(edge.id)  # Not a node, but keep edge refs
+                if all(
+                    (n := graph.get_node(s)) is not None
+                    and is_node_visible(
+                        n,
+                        scope,
+                        principal_id=principal_id,
+                        include_default_tenant=include_default_tenant,
+                    )
+                    for s in edge.sources
+                ) and all(
+                    (n := graph.get_node(t)) is not None
+                    and is_node_visible(
+                        n,
+                        scope,
+                        principal_id=principal_id,
+                        include_default_tenant=include_default_tenant,
+                    )
+                    for t in edge.targets
+                ):
+                    expanded.update(edge.targets)
             for edge in graph.edges_to(nid):
-                expanded.update(edge.sources)
+                if all(
+                    (n := graph.get_node(s)) is not None
+                    and is_node_visible(
+                        n,
+                        scope,
+                        principal_id=principal_id,
+                        include_default_tenant=include_default_tenant,
+                    )
+                    for s in edge.sources
+                ) and all(
+                    (n := graph.get_node(t)) is not None
+                    and is_node_visible(
+                        n,
+                        scope,
+                        principal_id=principal_id,
+                        include_default_tenant=include_default_tenant,
+                    )
+                    for t in edge.targets
+                ):
+                    expanded.update(edge.sources)
 
-        # Filter to actual nodes
         return {nid for nid in expanded if graph.has_node(nid)}
 
     # ── Pipeline Helpers ─────────────────────────────────────────────
@@ -492,104 +659,425 @@ class UnifiedReasoningRuntime:
         }
         return all(p in completed for p in prerequisites)
 
+    @staticmethod
+    def _fuse_dependent_confidences(
+        items: list[tuple[float, frozenset[str]]],
+    ) -> float:
+        """Fuse confidences while deduplicating dependent shared-evidence clusters.
+
+        Items sharing any non-empty evidence ID belong to the same dependence
+        cluster (combined conservatively via ``max`` so duplicated evidence
+        never inflates confidence). Independent clusters combine via noisy-OR
+        bounded strictly in ``[0.0, 1.0]``.
+        """
+        if not items:
+            return 0.0
+        # Build union-find clusters over items sharing >= 1 non-empty evidence ref
+        n = len(items)
+        parent = list(range(n))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a: int, b: int) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        ref_owner: dict[str, int] = {}
+        for idx, (_conf, refs) in enumerate(items):
+            for ref in sorted(refs):
+                if not ref:
+                    continue
+                if ref in ref_owner:
+                    _union(idx, ref_owner[ref])
+                else:
+                    ref_owner[ref] = idx
+
+        # Items with empty evidence sets cannot be certified independent of other empty sets:
+        # group empty-evidence items together by operator-independent cap.
+        empty_indices = [idx for idx, (_c, refs) in enumerate(items) if not any(refs)]
+        for j in range(1, len(empty_indices)):
+            _union(empty_indices[0], empty_indices[j])
+
+        clusters: dict[int, list[float]] = {}
+        for idx, (conf, _refs) in enumerate(items):
+            c_val = sanitize_unit_float(conf, default=0.0, field_name="confidence")
+            clusters.setdefault(_find(idx), []).append(c_val)
+
+        cluster_confs = [max(vals) for vals in clusters.values()]
+        if len(cluster_confs) == 1:
+            return cluster_confs[0]
+        # Independent evidence clusters: noisy-OR bounded <= 0.999 unless exact 1.0 exists
+        if any(c >= 1.0 for c in cluster_confs):
+            return 1.0
+        surviving_uncert = 1.0
+        for c in cluster_confs:
+            surviving_uncert *= 1.0 - c
+        return max(0.0, min(1.0, 1.0 - surviving_uncert))
+
+    @staticmethod
+    def _canonical_json(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+
     def _merge_results(
         self,
         results: list[CognitiveResult],
         problem: ReasoningProblem,
     ) -> CognitiveResult:
-        """Merge multiple operator results into a final result.
+        """Merge multiple operator results deterministically with conflict preservation.
 
-        Strategy:
-        - Conclusions from all operators are merged (later overrides earlier
-          for same key).
-        - Confidence is the weighted average by applicability.
-        - Evidence refs are unioned.
-        - Assumptions are unioned.
-        - Proposed transitions are concatenated.
-        - Provenance chains are collected.
-        - Resource costs are summed.
+        - Order-independent merge sorted by ``(operator_id, canonical conclusions)``.
+        - Detects incompatible conclusion values/polarities and preserves all
+          alternatives under ``EpistemicTruthValue.CONFLICTED``.
+        - Keeps ``best_action`` paired atomically with its own ``action_id``.
+        - Deduplicates common source evidence so duplicated observations do not
+          inflate confidence.
+        - Suppresses disputed mutations from ``proposed_transitions``.
         """
         if not results:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
+                status_detail="no_result",
+                confidence=0.0,
                 metadata={"reason": "No operator results to merge"},
             )
 
-        if len(results) == 1:
-            return results[0]
+        # Single-result fast-path when no internal conflicts exist
+        if len(results) == 1 and not results[0].conflicts:
+            single = results[0]
+            if not single.status_detail:
+                single.status_detail = (
+                    "complete" if single.status == ResultStatus.SUCCESS else single.status.value
+                )
+            return single
 
-        # Merge
-        merged_conclusions: dict[str, Any] = {}
-        merged_evidence: list[str] = []
-        merged_assumptions: list[str] = []
-        merged_transitions: list[TransactionOperation] = []
-        merged_provenance: list[ProvenanceChain] = []
         total_cost = ResourceCost()
-        confidences: list[float] = []
-
-        seen_evidence: set[str] = set()
-        seen_assumptions: set[str] = set()
-        best_action_conf = -1.0
         error_messages: list[str] = []
-
+        eligible: list[CognitiveResult] = []
         for result in results:
             total_cost.wall_clock_ms += result.resource_cost.wall_clock_ms
             total_cost.operators_invoked += 1
             total_cost.simulation_steps_used += result.resource_cost.simulation_steps_used
             total_cost.nodes_read += result.resource_cost.nodes_read
             total_cost.edges_read += result.resource_cost.edges_read
-
-            if result.status not in (ResultStatus.SUCCESS, ResultStatus.PARTIAL):
+            if result.status in (ResultStatus.SUCCESS, ResultStatus.PARTIAL):
+                eligible.append(result)
+            else:
                 err = result.metadata.get("error") if isinstance(result.metadata, dict) else None
                 if err:
                     error_messages.append(f"{result.operator_id}: {err}")
-                continue
 
-            for k, v in result.conclusions.items():
-                if k == "best_action":
-                    if v and result.confidence > best_action_conf:
-                        merged_conclusions["best_action"] = v
-                        best_action_conf = result.confidence
-                        if "action_id" in result.conclusions:
-                            merged_conclusions["action_id"] = result.conclusions["action_id"]
-                elif k == "action_id":
-                    if not merged_conclusions.get("action_id"):
-                        merged_conclusions["action_id"] = v
-                else:
-                    merged_conclusions[k] = v
+        # Deterministic permutation-invariant order
+        eligible.sort(
+            key=lambda r: (
+                r.operator_id,
+                self._canonical_json(r.conclusions),
+                r.result_id,
+            )
+        )
 
-            confidences.append(result.confidence)
+        merged_evidence: list[str] = []
+        seen_evidence: set[str] = set()
+        merged_assumptions: list[str] = []
+        seen_assumptions: set[str] = set()
+        merged_provenance: list[ProvenanceChain] = []
+        conflicts: list[dict[str, Any]] = []
 
-            for ref in result.evidence_refs:
+        # ── 1. TypedConclusions merge (order-independent) ────────────
+        tc_groups: dict[str, list[TypedConclusion]] = {}
+        disputed_tx_digests: set[str] = set()
+
+        for res in eligible:
+            for c_rec in res.conflicts:
+                conflicts.append(dict(c_rec))
+            for tc in res.typed_conclusions:
+                p_dig = tc.identity.proposition_digest()
+                tc_groups.setdefault(p_dig, []).append(tc)
+
+        merged_typed: list[TypedConclusion] = []
+        for p_dig in sorted(tc_groups.keys()):
+            group = tc_groups[p_dig]
+            signatures = {
+                (tc.truth_value.value, tc.identity.polarity, tc.identity.object_value.strip())
+                for tc in group
+            }
+            all_ev = tuple(sorted({eid for tc in group for eid in tc.evidence_ids if eid}))
+            all_obs = tuple(
+                sorted({oid for tc in group for oid in tc.observation_source_ids if oid})
+            )
+            all_deriv = tuple(sorted({did for tc in group for did in tc.derivation_ids if did}))
+            conf_items = [
+                (
+                    tc.confidence,
+                    frozenset(tc.observation_source_ids or tc.evidence_ids),
+                )
+                for tc in group
+            ]
+            fused_conf = self._fuse_dependent_confidences(conf_items)
+
+            if len(signatures) > 1 or any(
+                tc.truth_value == EpistemicTruthValue.CONFLICTED for tc in group
+            ):
+                alts = tuple(
+                    sorted(
+                        (
+                            {
+                                "operator_id": tc.operator_id,
+                                "truth_value": tc.truth_value.value,
+                                "polarity": tc.identity.polarity,
+                                "object_value": tc.identity.object_value,
+                                "confidence": tc.confidence,
+                                "evidence_ids": list(tc.evidence_ids),
+                            }
+                            for tc in group
+                        ),
+                        key=lambda d: (
+                            str(d["operator_id"]),
+                            str(d["truth_value"]),
+                            str(d["object_value"]),
+                        ),
+                    )
+                )
+                rep = group[0]
+                merged_typed.append(
+                    TypedConclusion(
+                        identity=rep.identity,
+                        truth_value=EpistemicTruthValue.CONFLICTED,
+                        kind=ConclusionKind.CONFLICT_RECORD,
+                        confidence=fused_conf,
+                        evidence_ids=all_ev,
+                        observation_source_ids=all_obs,
+                        derivation_ids=all_deriv,
+                        operator_id=",".join(
+                            sorted({tc.operator_id for tc in group if tc.operator_id})
+                        ),
+                        alternatives=alts,
+                        proposed_transitions=(),
+                    )
+                )
+                conflicts.append(
+                    {
+                        "type": "typed_conclusion_conflict",
+                        "proposition_digest": p_dig,
+                        "subject": rep.identity.subject,
+                        "predicate": rep.identity.predicate,
+                        "alternatives": list(alts),
+                    }
+                )
+                for tc in group:
+                    for op in tc.proposed_transitions:
+                        disputed_tx_digests.add(self._canonical_json(op.model_dump(mode="json")))
+            else:
+                rep = group[0]
+                non_disputed_ops = tuple(op for tc in group for op in tc.proposed_transitions)
+                merged_typed.append(
+                    TypedConclusion(
+                        identity=rep.identity,
+                        truth_value=rep.truth_value,
+                        kind=rep.kind,
+                        confidence=fused_conf,
+                        probability=rep.probability,
+                        utility=rep.utility,
+                        reliability=rep.reliability,
+                        applicability=rep.applicability,
+                        evidence_ids=all_ev,
+                        observation_source_ids=all_obs,
+                        derivation_ids=all_deriv,
+                        operator_id=",".join(
+                            sorted({tc.operator_id for tc in group if tc.operator_id})
+                        ),
+                        alternatives=(),
+                        proposed_transitions=non_disputed_ops,
+                    )
+                )
+
+        # ── 2. Legacy conclusions dict merge + paired best_action ────
+        merged_conclusions: dict[str, Any] = {}
+        key_entries: dict[str, list[tuple[CognitiveResult, Any]]] = {}
+        action_candidates: list[tuple[float, str, Any, Any]] = []
+
+        for res in eligible:
+            for ref in res.evidence_refs:
                 if ref not in seen_evidence:
                     merged_evidence.append(ref)
                     seen_evidence.add(ref)
-
-            for assumption in result.assumptions:
+            for assumption in res.assumptions:
                 if assumption not in seen_assumptions:
                     merged_assumptions.append(assumption)
                     seen_assumptions.add(assumption)
+            merged_provenance.extend(res.provenance_chains)
 
-            merged_transitions.extend(result.proposed_transitions)
-            merged_provenance.extend(result.provenance_chains)
+            if "best_action" in res.conclusions and res.conclusions["best_action"]:
+                action_candidates.append(
+                    (
+                        sanitize_unit_float(res.confidence, default=0.0),
+                        res.operator_id,
+                        res.conclusions["best_action"],
+                        res.conclusions.get("action_id"),
+                    )
+                )
+            for k, v in res.conclusions.items():
+                if k in ("best_action", "action_id", "conflicts"):
+                    continue
+                key_entries.setdefault(k, []).append((res, v))
 
-        # Average confidence across eligible results only
-        avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
+        if action_candidates:
+            # Highest confidence wins deterministically; action_id comes ONLY from winner
+            action_candidates.sort(
+                key=lambda item: (-item[0], item[1], self._canonical_json(item[2]))
+            )
+            win_conf, win_op, win_act, win_aid = action_candidates[0]
+            merged_conclusions["best_action"] = win_act
+            if win_aid is not None:
+                merged_conclusions["action_id"] = win_aid
+            distinct_acts = {self._canonical_json(c[2]) for c in action_candidates}
+            if len(distinct_acts) > 1:
+                merged_conclusions["action_alternatives"] = [
+                    {
+                        "operator_id": c[1],
+                        "best_action": c[2],
+                        "action_id": c[3],
+                        "confidence": c[0],
+                    }
+                    for c in action_candidates
+                ]
 
-        # Truthful aggregate status
+        for k in sorted(key_entries.keys()):
+            entries = key_entries[k]
+            distinct_vals = {self._canonical_json(v) for _r, v in entries}
+            if len(distinct_vals) == 1:
+                merged_conclusions[k] = entries[0][1]
+            else:
+                alts = [
+                    {
+                        "operator_id": r.operator_id,
+                        "value": v,
+                        "confidence": r.confidence,
+                        "evidence_refs": list(r.evidence_refs),
+                    }
+                    for r, v in entries
+                ]
+                conflicts.append(
+                    {
+                        "type": "conclusion_conflict",
+                        "key": k,
+                        "status": "conflicted",
+                        "truth_value": EpistemicTruthValue.CONFLICTED.value,
+                        "alternatives": alts,
+                    }
+                )
+                merged_conclusions[k] = {
+                    "status": "conflicted",
+                    "truth_value": EpistemicTruthValue.CONFLICTED.value,
+                    "alternatives": alts,
+                }
+
+        if conflicts:
+            merged_conclusions["conflicts"] = conflicts
+
+        # ── 3. Proposed transitions conflict detection & suppression ──
+        target_ops: dict[str, list[tuple[CognitiveResult, TransactionOperation, str]]] = {}
+        passthrough_ops: list[TransactionOperation] = []
+        for res in eligible:
+            for op in res.proposed_transitions:
+                op_dig = self._canonical_json(op.model_dump(mode="json"))
+                if op_dig in disputed_tx_digests:
+                    continue
+                target_id = op.node_id or (
+                    str(op.node_data.get("id", "")) if isinstance(op.node_data, dict) else ""
+                )
+                edge_id = op.edge_id or (
+                    str(op.edge_data.get("id", "")) if isinstance(op.edge_data, dict) else ""
+                )
+                tkey = f"node:{target_id}" if target_id else (f"edge:{edge_id}" if edge_id else "")
+                if tkey:
+                    target_ops.setdefault(tkey, []).append((res, op, op_dig))
+                else:
+                    passthrough_ops.append(op)
+
+        merged_transitions: list[TransactionOperation] = []
+        seen_op_digests: set[str] = set()
+        for tkey in sorted(target_ops.keys()):
+            ops_for_target = target_ops[tkey]
+            distinct_ops = {op_dig for _r, _op, op_dig in ops_for_target}
+            if len(distinct_ops) > 1:
+                conflicts.append(
+                    {
+                        "type": "transition_conflict",
+                        "target": tkey,
+                        "status": "conflicted",
+                        "operators": sorted({r.operator_id for r, _o, _d in ops_for_target}),
+                    }
+                )
+                continue
+            _, chosen_op, chosen_dig = ops_for_target[0]
+            if chosen_dig not in seen_op_digests:
+                seen_op_digests.add(chosen_dig)
+                merged_transitions.append(chosen_op)
+
+        for op in passthrough_ops:
+            op_dig = self._canonical_json(op.model_dump(mode="json"))
+            if op_dig not in seen_op_digests:
+                seen_op_digests.add(op_dig)
+                merged_transitions.append(op)
+
+        # Suppress all transitions if the entire conclusion set is conflicted and no unconflicted keys remain
+        if conflicts:
+            merged_conclusions["conflicts"] = conflicts
+
+        # ── 4. Independent-evidence-aware overall confidence ─────────
+        if eligible:
+            conf_items_all = [(res.confidence, frozenset(res.evidence_refs)) for res in eligible]
+            if merged_typed:
+                overall_confidence = self._fuse_dependent_confidences(
+                    [
+                        (
+                            tc.confidence,
+                            frozenset(tc.observation_source_ids or tc.evidence_ids),
+                        )
+                        for tc in merged_typed
+                    ]
+                )
+            elif len(eligible) == 1:
+                overall_confidence = eligible[0].confidence
+            else:
+                # Avoid inflation across conflicting operators: reduce when conflicts present
+                base_conf = self._fuse_dependent_confidences(conf_items_all)
+                overall_confidence = (
+                    min(base_conf, max(0.0, 1.0 - 0.25 * len(conflicts)))
+                    if conflicts
+                    else base_conf
+                )
+        else:
+            overall_confidence = 0.0
+
+        # ── 5. Truthful aggregate status ─────────────────────────────
         statuses = [r.status for r in results]
-        if all(s == ResultStatus.SUCCESS for s in statuses):
+        if conflicts:
+            final_status = ResultStatus.PARTIAL
+            status_detail = "conflicted"
+        elif all(s == ResultStatus.SUCCESS for s in statuses):
             final_status = ResultStatus.SUCCESS
+            status_detail = "complete"
         elif any(s in (ResultStatus.SUCCESS, ResultStatus.PARTIAL) for s in statuses):
             final_status = ResultStatus.PARTIAL
+            status_detail = "partial"
         elif any(s == ResultStatus.ERROR for s in statuses):
             final_status = ResultStatus.ERROR
+            status_detail = "error"
         elif any(s == ResultStatus.BUDGET_EXCEEDED for s in statuses):
             final_status = ResultStatus.BUDGET_EXCEEDED
+            status_detail = "exhausted"
         elif all(s == ResultStatus.NO_RESULT for s in statuses):
             final_status = ResultStatus.NO_RESULT
+            status_detail = "no_result"
         else:
             final_status = ResultStatus.ERROR
+            status_detail = "error"
 
         meta: dict[str, Any] = {}
         if error_messages:
@@ -597,8 +1085,9 @@ class UnifiedReasoningRuntime:
 
         return CognitiveResult(
             status=final_status,
+            status_detail=status_detail,
             conclusions=merged_conclusions,
-            confidence=avg_confidence,
+            confidence=overall_confidence,
             evidence_refs=merged_evidence,
             assumptions=merged_assumptions,
             proposed_transitions=merged_transitions,
@@ -606,7 +1095,78 @@ class UnifiedReasoningRuntime:
             operator_id="unified_runtime_merged",
             resource_cost=total_cost,
             metadata=meta,
+            typed_conclusions=merged_typed,
+            conflicts=conflicts,
         )
+
+    @staticmethod
+    def revalidate_and_commit(
+        trace: OperatorTrace,
+        workspace: Any,
+        *,
+        transaction_manager: Any | None = None,
+        scope: Scope | None = None,
+        principal_id: str | None = None,
+        require_snapshot_match: bool = False,
+        context: Any | None = None,
+    ) -> tuple[bool, str]:
+        """Revalidate snapshot, tenant, ACL, and evidence lifecycle before publishing a trace transaction."""
+        tx = trace.proposed_transaction
+        if tx is None or not tx.operations:
+            return False, "no_proposed_transaction"
+        final = trace.final_result
+        if final is not None and final.status_detail in ("denied", "conflicted", "exhausted"):
+            return False, f"ineligible_result_status:{final.status_detail}"
+
+        graph = getattr(workspace, "graph", None)
+        if graph is None:
+            return False, "missing_workspace_graph"
+
+        preconds = (
+            tx.metadata.get("reasoning_preconditions", {}) if isinstance(tx.metadata, dict) else {}
+        )
+        eff_scope = scope or Scope(
+            tenant_id=str(preconds.get("tenant_id") or tx.tenant_id or "default")
+        )
+        eff_principal = (
+            principal_id if principal_id is not None else str(preconds.get("principal_id") or "")
+        )
+        include_default = str(eff_scope.tenant_id) == "default"
+
+        for nid in preconds.get("referenced_node_ids") or ():
+            node = graph.get_node(nid)
+            if node is None or not is_node_visible(
+                node,
+                eff_scope,
+                principal_id=eff_principal or None,
+                include_default_tenant=include_default,
+            ):
+                if final is not None:
+                    final.status_detail = "denied"
+                return False, "referenced_node_revoked_or_unavailable"
+
+        if require_snapshot_match:
+            expected_hash = str(preconds.get("expected_snapshot_hash") or trace.context_hash or "")
+            current_view = FrozenGraphView.from_graph(
+                graph,
+                scope=eff_scope,
+                principal_id=eff_principal or None,
+                include_default_tenant=include_default,
+            )
+            if expected_hash and current_view.content_hash != expected_hash:
+                if final is not None:
+                    final.status_detail = "stale_snapshot"
+                return False, "snapshot_hash_mismatch"
+
+        tm = transaction_manager or getattr(workspace, "transaction_manager", None)
+        if tm is None:
+            return False, "missing_transaction_manager"
+        committed_tx = tm.commit(tx, context=context) if context is not None else tm.commit(tx)
+        if not getattr(committed_tx, "is_committed", False):
+            if final is not None:
+                final.status_detail = "denied"
+            return False, "commit_rejected"
+        return True, str(committed_tx.id)
 
     async def execute_homoiconic_program(
         self,
@@ -630,8 +1190,8 @@ class UnifiedReasoningRuntime:
         from hbllm.hcir.workspace import HCIRWorkspaceState
 
         start_mono = time.monotonic()
-        frozen_view = FrozenGraphView.from_graph(graph)
         eff_scope = scope or Scope()
+        frozen_view = FrozenGraphView.from_graph(graph, scope=eff_scope)
         fork_graph = graph.fork()
         base_ids = set(graph.nodes.keys())
         base_edge_ids = set(graph.edges.keys())

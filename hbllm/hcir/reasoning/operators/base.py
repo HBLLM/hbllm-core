@@ -32,11 +32,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import struct
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -47,6 +49,7 @@ from hbllm.hcir.graph import (
     HCIREdge,
     HCIRNode,
     HCIRNodeType,
+    NodeLifecycle,
 )
 from hbllm.hcir.transactions import (
     HCIRTransaction,
@@ -126,6 +129,100 @@ class ReasoningProblem:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def sanitize_unit_float(value: Any, *, default: float = 0.0, field_name: str = "value") -> float:
+    """Validate and clamp a unit-interval scalar [0.0, 1.0], rejecting bools and NaN/Inf."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a real number, got bool")
+    val = float(value) if value is not None else float(default)
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return max(0.0, min(1.0, val))
+
+
+def is_finite_number(value: Any) -> bool:
+    """Return True iff *value* is an int/float (not bool) and finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def is_node_visible(
+    node: HCIRNode | None,
+    scope: Scope | None = None,
+    *,
+    principal_id: str | None = None,
+    include_system: bool = True,
+    include_default_tenant: bool = False,
+) -> bool:
+    """Canonical visibility gate checking lifecycle, tenant isolation, consent, and principal ACL.
+
+    Used before freezing graph snapshots, expanding neighborhoods, or committing
+    derived conclusions so forgotten/superseded/cross-tenant/private nodes never
+    leak into reasoning.
+    """
+    if node is None:
+        return False
+
+    # 1. Lifecycle / tombstone check
+    lc = getattr(node, "lifecycle", None)
+    lc_val = str(getattr(lc, "value", lc) or "").strip().lower()
+    if lc_val in (
+        NodeLifecycle.FORGOTTEN.value,
+        NodeLifecycle.ARCHIVED.value,
+        "superseded",
+    ):
+        return False
+
+    props = getattr(node, "properties", None)
+    if isinstance(props, dict):
+        if (
+            props.get("forgotten")
+            or props.get("superseded")
+            or props.get("superseded_by")
+            or props.get("consent_revoked")
+        ):
+            return False
+
+    # 2. Principal / ACL / privacy check
+    eff_principal = (principal_id or "").strip()
+    if not eff_principal and scope is not None:
+        uid = str(getattr(scope, "user_id", "") or "").strip()
+        if uid and uid != "default":
+            eff_principal = uid
+
+    if isinstance(props, dict):
+        acl = props.get("acl_principals") or props.get("acl") or props.get("allowed_principals")
+        allowed_acl = (
+            {str(p).strip() for p in acl if str(p).strip()}
+            if isinstance(acl, (list, tuple, set)) and acl
+            else set()
+        )
+        if allowed_acl and eff_principal not in allowed_acl:
+            return False
+        owner = str(props.get("owner_principal_id", "") or "").strip()
+        is_private = bool(props.get("private_to_principal")) or (
+            str(props.get("visibility", "")).strip().lower() == "private"
+        )
+        if is_private and ((owner and eff_principal != owner) or (not owner and not allowed_acl)):
+            return False
+
+    # 3. Tenant / Scope check
+    if scope is not None:
+        req_tenant = str(getattr(scope, "tenant_id", "") or "").strip()
+        if req_tenant:
+            node_scope = getattr(node, "scope", None)
+            node_tenant = str(getattr(node_scope, "tenant_id", "") or "default").strip()
+            sec = getattr(node_scope, "security_level", None)
+            sec_val = str(getattr(sec, "value", sec) or "").strip().lower()
+            if sec_val == "system" and include_system:
+                return True
+            if node_tenant != req_tenant:
+                if not (include_default_tenant and node_tenant == "default"):
+                    return False
+
+    return True
+
+
 @dataclass(frozen=True)
 class ReasoningBudget:
     """Resource constraints for a reasoning execution.
@@ -154,6 +251,25 @@ class ReasoningBudget:
     uncertainty_tolerance: float = 0.7
     max_operators: int = 5
 
+    def __post_init__(self) -> None:
+        if isinstance(self.compute_ms, bool) or not math.isfinite(float(self.compute_ms)):
+            raise ValueError(f"compute_ms must be finite, got {self.compute_ms!r}")
+        if isinstance(self.memory_bytes, bool) or not math.isfinite(float(self.memory_bytes)):
+            raise ValueError(f"memory_bytes must be finite, got {self.memory_bytes!r}")
+        if isinstance(self.operator_depth, bool) or not math.isfinite(float(self.operator_depth)):
+            raise ValueError(f"operator_depth must be finite, got {self.operator_depth!r}")
+        if isinstance(self.simulation_steps, bool) or not math.isfinite(
+            float(self.simulation_steps)
+        ):
+            raise ValueError(f"simulation_steps must be finite, got {self.simulation_steps!r}")
+        if isinstance(self.max_operators, bool) or not math.isfinite(float(self.max_operators)):
+            raise ValueError(f"max_operators must be finite, got {self.max_operators!r}")
+        object.__setattr__(
+            self,
+            "uncertainty_tolerance",
+            sanitize_unit_float(self.uncertainty_tolerance, field_name="uncertainty_tolerance"),
+        )
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Immutable Cognitive Context (frozen HCIR view)
@@ -175,10 +291,11 @@ class FrozenGraphView:
     is unaffected.
     """
 
-    _nodes: dict[str, HCIRNode]
-    _edges: dict[str, HCIREdge]
+    _nodes: MappingProxyType[str, HCIRNode]
+    _edges: MappingProxyType[str, HCIREdge]
     _snapshot_sequence: int
     _content_hash: str
+    _scope: Scope | None
     _frozen: bool
 
     def __init__(
@@ -186,19 +303,18 @@ class FrozenGraphView:
         nodes: dict[str, HCIRNode],
         edges: dict[str, HCIREdge],
         snapshot_sequence: int = 0,
+        *,
+        scope: Scope | None = None,
     ) -> None:
-        # Deep-copy via Pydantic serialization for true immutability
-        object.__setattr__(
-            self,
-            "_nodes",
-            {nid: node.model_copy(deep=True) for nid, node in nodes.items()},
-        )
-        object.__setattr__(
-            self,
-            "_edges",
-            {eid: edge.model_copy(deep=True) for eid, edge in edges.items()},
-        )
+        # Deep-copy via Pydantic serialization and wrap in MappingProxyType for true immutability
+        copied_nodes = {nid: node.model_copy(deep=True) for nid, node in nodes.items()}
+        copied_edges = {eid: edge.model_copy(deep=True) for eid, edge in edges.items()}
+        object.__setattr__(self, "_nodes", MappingProxyType(copied_nodes))
+        object.__setattr__(self, "_edges", MappingProxyType(copied_edges))
         object.__setattr__(self, "_snapshot_sequence", snapshot_sequence)
+        object.__setattr__(
+            self, "_scope", scope.model_copy(deep=True) if scope is not None else None
+        )
         object.__setattr__(self, "_content_hash", self._compute_hash())
         object.__setattr__(self, "_frozen", True)
 
@@ -213,47 +329,88 @@ class FrozenGraphView:
         graph: CognitiveGraph,
         node_ids: set[str] | None = None,
         snapshot_sequence: int = 0,
+        *,
+        scope: Scope | None = None,
+        principal_id: str | None = None,
+        include_default_tenant: bool | None = None,
+        max_nodes: int | None = None,
     ) -> FrozenGraphView:
-        """Create a frozen view from a live CognitiveGraph.
+        """Create a deeply immutable, visibility-scoped frozen view from a live CognitiveGraph.
 
-        Args:
-            graph: The live graph to snapshot.
-            node_ids: Optional subset of node IDs to include.
-                If None, includes all nodes.
-            snapshot_sequence: Event-log sequence number at snapshot time.
-
-        Returns:
-            An immutable view of the specified graph state.
+        Excludes forgotten, archived, superseded, consent-revoked, ACL-restricted,
+        and out-of-tenant nodes, and retains hyperedges only when ALL source and
+        target endpoints are visible in the snapshot.
         """
+        eff_include_default = (
+            (scope is None or str(getattr(scope, "tenant_id", "") or "default") == "default")
+            if include_default_tenant is None
+            else bool(include_default_tenant)
+        )
+        enforce_visibility = scope is not None or principal_id is not None
+
         if node_ids is not None:
-            nodes = {
-                nid: node
-                for nid, node in ((nid, graph.get_node(nid)) for nid in node_ids)
-                if node is not None
-            }
-            # Include edges ONLY where every source and target endpoint is inside the view
-            relevant_edge_ids: set[str] = set()
-            for nid in node_ids:
+            nodes: dict[str, HCIRNode] = {}
+            for nid in sorted(node_ids):
+                if max_nodes is not None and len(nodes) >= max_nodes:
+                    break
+                node = graph.get_node(nid)
+                if node is None:
+                    continue
+                if not is_node_visible(
+                    node,
+                    scope,
+                    principal_id=principal_id,
+                    include_default_tenant=eff_include_default,
+                ):
+                    continue
+                nodes[nid] = node
+        else:
+            nodes = {}
+            for n in sorted(graph.all_nodes(), key=lambda item: item.id):
+                if max_nodes is not None and len(nodes) >= max_nodes:
+                    break
+                if enforce_visibility:
+                    if not is_node_visible(
+                        n,
+                        scope,
+                        principal_id=principal_id,
+                        include_default_tenant=eff_include_default,
+                    ):
+                        continue
+                else:
+                    # Even unscoped views never materialize forgotten/archived/superseded nodes
+                    if not is_node_visible(n, None):
+                        continue
+                nodes[n.id] = n
+
+        visible_ids = set(nodes.keys())
+        relevant_edge_ids: set[str] = set()
+        if node_ids is not None or enforce_visibility:
+            for nid in visible_ids:
                 for edge in graph.edges_from(nid):
-                    if all(s in node_ids for s in edge.sources) and all(
-                        t in node_ids for t in edge.targets
+                    if all(s in visible_ids for s in edge.sources) and all(
+                        t in visible_ids for t in edge.targets
                     ):
                         relevant_edge_ids.add(edge.id)
                 for edge in graph.edges_to(nid):
-                    if all(s in node_ids for s in edge.sources) and all(
-                        t in node_ids for t in edge.targets
+                    if all(s in visible_ids for s in edge.sources) and all(
+                        t in visible_ids for t in edge.targets
                     ):
                         relevant_edge_ids.add(edge.id)
             edges = {
                 eid: edge
-                for eid, edge in ((eid, graph.get_edge(eid)) for eid in relevant_edge_ids)
-                if edge is not None
+                for eid in sorted(relevant_edge_ids)
+                if (edge := graph.get_edge(eid)) is not None
             }
         else:
-            nodes = {n.id: n for n in graph.all_nodes()}
-            edges = {e.id: e for e in graph.all_edges()}
+            edges = {
+                e.id: e
+                for e in graph.all_edges()
+                if all(s in visible_ids for s in e.sources)
+                and all(t in visible_ids for t in e.targets)
+            }
 
-        return cls(nodes, edges, snapshot_sequence)
+        return cls(nodes, edges, snapshot_sequence, scope=scope)
 
     def _compute_hash(self) -> str:
         """Canonical, length-prefixed content-addressable hash of the graph state."""
@@ -355,20 +512,22 @@ class FrozenGraphView:
         """Edges where node_id is a target."""
         return [e.model_copy(deep=True) for e in self._edges.values() if node_id in e.targets]
 
-    def to_workspace(self) -> HCIRWorkspaceState:
+    def to_workspace(self, scope: Scope | None = None) -> HCIRWorkspaceState:
         """Construct an active HCIRWorkspaceState container initialized with the frozen graph content."""
         from hbllm.hcir.workspace import HCIRWorkspaceState
 
         g = CognitiveGraph()
-        for nid in self.all_node_ids():
+        for nid in sorted(self.all_node_ids()):
             n = self.get_node(nid)
             if n is not None:
                 g.add_node(n)
-        for eid in self.all_edge_ids():
+        for eid in sorted(self.all_edge_ids()):
             e = self.get_edge(eid)
             if e is not None:
                 g.add_edge(e)
-        return HCIRWorkspaceState(graph=g)
+        eff_scope = scope or self._scope
+        tenant = str(getattr(eff_scope, "tenant_id", "") or "default") if eff_scope else "default"
+        return HCIRWorkspaceState(graph=g, tenant_id=tenant)
 
     def __repr__(self) -> str:
         return (
@@ -419,6 +578,134 @@ class ResultStatus(StrEnum):
     ERROR = "error"
 
 
+class EpistemicTruthValue(StrEnum):
+    """Four-valued epistemic truth classification (never collapses conflict or unknown)."""
+
+    TRUE = "true"
+    FALSE = "false"
+    UNKNOWN = "unknown"
+    CONFLICTED = "conflicted"
+
+
+class ConclusionKind(StrEnum):
+    """Semantic distinction separating logical facts from hypotheses, heuristics, and utilities."""
+
+    FACT = "fact"
+    INFERENCE = "inference"
+    HYPOTHESIS = "hypothesis"
+    CAUSAL_CLAIM = "causal_claim"
+    ACTION_RECOMMENDATION = "action_recommendation"
+    SENSITIVITY = "sensitivity"
+    INTERVENTION_OUTCOME = "intervention_outcome"
+    ANALOGICAL_PROPOSAL = "analogical_proposal"
+    RISK_ADVISORY = "risk_advisory"
+    CONFLICT_RECORD = "conflict_record"
+
+
+@dataclass(frozen=True)
+class CanonicalConclusionIdentity:
+    """Canonical semantic identity for a conclusion (never a raw string key)."""
+
+    subject: str
+    predicate: str
+    object_value: str = ""
+    role: str = ""
+    direction: str = "forward"
+    polarity: bool = True
+    quantification: str = "ground"
+    time_scope: str = ""
+    context_scope: str = ""
+    modality: str = "observed"
+    authority: str = "inferred"
+
+    def proposition_key_fields(self) -> tuple[str, ...]:
+        """Return fields identifying the underlying proposition independent of polarity."""
+        return (
+            self.subject.strip(),
+            self.predicate.strip(),
+            self.object_value.strip(),
+            self.role.strip(),
+            self.direction.strip(),
+            self.quantification.strip(),
+            self.time_scope.strip(),
+            self.context_scope.strip(),
+        )
+
+    def proposition_digest(self) -> str:
+        """Length-framed canonical digest for conflict detection across polarities."""
+        h = hashlib.sha256()
+        for part in self.proposition_key_fields():
+            b = part.encode("utf-8")
+            h.update(struct.pack(">I", len(b)))
+            h.update(b)
+        return h.hexdigest()
+
+    def canonical_digest(self) -> str:
+        """Length-framed canonical SHA-256 digest of the complete typed conclusion identity."""
+        h = hashlib.sha256()
+        fields = (
+            *self.proposition_key_fields(),
+            "1" if self.polarity else "0",
+            self.modality.strip(),
+            self.authority.strip(),
+        )
+        for part in fields:
+            b = part.encode("utf-8")
+            h.update(struct.pack(">I", len(b)))
+            h.update(b)
+        return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class TypedConclusion:
+    """Conclusion-scoped truth, probability/confidence, evidence, and proposed transitions."""
+
+    identity: CanonicalConclusionIdentity
+    truth_value: EpistemicTruthValue = EpistemicTruthValue.TRUE
+    kind: ConclusionKind = ConclusionKind.INFERENCE
+    confidence: float = 0.5
+    probability: float | None = None
+    utility: float | None = None
+    reliability: float | None = None
+    applicability: float | None = None
+    evidence_ids: tuple[str, ...] = ()
+    observation_source_ids: tuple[str, ...] = ()
+    derivation_ids: tuple[str, ...] = ()
+    operator_id: str = ""
+    alternatives: tuple[dict[str, Any], ...] = ()
+    proposed_transitions: tuple[TransactionOperation, ...] = ()
+    metadata: tuple[tuple[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "confidence",
+            sanitize_unit_float(self.confidence, field_name="TypedConclusion.confidence"),
+        )
+        if self.probability is not None:
+            object.__setattr__(
+                self,
+                "probability",
+                sanitize_unit_float(self.probability, field_name="TypedConclusion.probability"),
+            )
+        if self.reliability is not None:
+            object.__setattr__(
+                self,
+                "reliability",
+                sanitize_unit_float(self.reliability, field_name="TypedConclusion.reliability"),
+            )
+        if self.applicability is not None:
+            object.__setattr__(
+                self,
+                "applicability",
+                sanitize_unit_float(self.applicability, field_name="TypedConclusion.applicability"),
+            )
+        if self.utility is not None and (
+            isinstance(self.utility, bool) or not math.isfinite(float(self.utility))
+        ):
+            raise ValueError(f"TypedConclusion.utility must be finite, got {self.utility!r}")
+
+
 @dataclass
 class ProvenanceChain:
     """Full provenance for a single conclusion.
@@ -436,6 +723,11 @@ class ProvenanceChain:
     reasoning_steps: list[str] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
     confidence: float = 0.5
+
+    def __post_init__(self) -> None:
+        self.confidence = sanitize_unit_float(
+            self.confidence, default=0.0, field_name="ProvenanceChain.confidence"
+        )
 
 
 @dataclass
@@ -455,20 +747,6 @@ class CognitiveResult:
 
     Operators produce these; the runtime collects them and proposes
     HCIR transactions.  A CognitiveResult NEVER directly modifies HCIR.
-
-    Attributes:
-        result_id: Unique identifier.
-        status: Outcome status.
-        conclusions: Structured conclusions keyed by label.
-        confidence: Overall confidence in the result [0.0, 1.0].
-        evidence_refs: HCIR node IDs used as evidence.
-        assumptions: Explicit assumptions made during reasoning.
-        proposed_transitions: HCIR transaction operations to commit.
-        provenance_chains: Full provenance for each conclusion.
-        operator_id: Which operator produced this.
-        resource_cost: Actual resources consumed.
-        metadata: Additional operator-specific data.
-        timestamp: When the result was produced.
     """
 
     result_id: str = field(default_factory=lambda: f"res_{uuid.uuid4().hex[:12]}")
@@ -483,6 +761,14 @@ class CognitiveResult:
     resource_cost: ResourceCost = field(default_factory=ResourceCost)
     metadata: dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    typed_conclusions: list[TypedConclusion] = field(default_factory=list)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    status_detail: str = ""
+
+    def __post_init__(self) -> None:
+        self.confidence = sanitize_unit_float(
+            self.confidence, default=0.0, field_name="CognitiveResult.confidence"
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -573,13 +859,26 @@ class OperatorSelectionScore:
         Simple multiplicative model.  A19 can eventually learn custom
         weighting or a non-linear combination.
         """
+        factors = (
+            self.applicability,
+            self.reliability,
+            self.expected_info_gain,
+            self.expected_utility,
+            self.budget_fit,
+            self.prerequisite_satisfaction,
+        )
+        if any(
+            isinstance(v, bool) or not math.isfinite(float(v)) or float(v) < 0.0 for v in factors
+        ):
+            self.composite_score = 0.0
+            return 0.0
         self.composite_score = (
-            self.applicability
-            * self.reliability
-            * self.expected_info_gain
-            * self.expected_utility
-            * self.budget_fit
-            * self.prerequisite_satisfaction
+            float(self.applicability)
+            * float(self.reliability)
+            * float(self.expected_info_gain)
+            * float(self.expected_utility)
+            * float(self.budget_fit)
+            * float(self.prerequisite_satisfaction)
         )
         return self.composite_score
 
