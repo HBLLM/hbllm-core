@@ -1407,6 +1407,9 @@ def commit_propositions(
     on_batch_prepare: Callable[[list[TransactionOperation]], Any] | None = None,
     on_batch_committed: Callable[[list[TransactionOperation], Any, Any], None] | None = None,
     on_store_committed: Callable[[dict[str, Any], str], None] | None = None,
+    on_batch_precondition: Callable[[list[TransactionOperation], str], Any] | None = None,
+    on_store_prepare: Callable[[dict[str, Any], str], None] | None = None,
+    saga_metadata: dict[str, Any] | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
 
@@ -1692,11 +1695,33 @@ def commit_propositions(
             )
 
     def _commit_batches(ops_list: list[TransactionOperation]) -> tuple[int, bool]:
+        import uuid
+
         cnt = 0
         all_ok = True
         for i in range(0, len(ops_list), batch_size):
             batch = ops_list[i : i + batch_size]
-            prep_state = on_batch_prepare(batch) if on_batch_prepare is not None else None
+            step_tag = f"rc_{uuid.uuid4().hex[:8]}"
+            prep_box: dict[str, Any] = {}
+            prep_state: Any = None
+            precond_fn = None
+            if on_batch_precondition is not None:
+
+                def _step_precond(
+                    _b: list[TransactionOperation] = batch,
+                    _tag: str = step_tag,
+                    _box: dict[str, Any] = prep_box,
+                ) -> None:
+                    _box["entries"] = on_batch_precondition(_b, _tag)
+
+                precond_fn = _step_precond
+            elif on_batch_prepare is not None:
+                prep_state = on_batch_prepare(batch)
+
+            tx_meta = dict(saga_metadata or {})
+            if saga_metadata:
+                tx_meta["language_tx_step_tag"] = step_tag
+
             if turn_context is not None:
                 from hbllm.hcir.language.core.turn_context import commit_language_operations
 
@@ -1707,12 +1732,21 @@ def commit_propositions(
                     author=author,
                     capability_name="language.persistent_write",
                     grant=effective_grant,
+                    metadata=tx_meta or None,
+                    storage_precondition=precond_fn,
                 )
             else:
-                tx = target_ws.commit_operations(batch, author=author, grant=effective_grant)
+                tx = target_ws.commit_operations(
+                    batch,
+                    author=author,
+                    grant=effective_grant,
+                    metadata=tx_meta or None,
+                    storage_precondition=precond_fn,
+                )
             if getattr(tx, "is_committed", False):
+                final_prep = prep_box.get("entries", prep_state)
                 if on_batch_committed is not None:
-                    on_batch_committed(batch, prep_state, tx)
+                    on_batch_committed(batch, final_prep, tx)
                 cnt += len(batch)
             else:
                 all_ok = False
@@ -1737,14 +1771,17 @@ def commit_propositions(
         and eff_policy.allow_ontology_store_write
     ):
         try:
-            store_snaps = (
-                ontology_store.snapshot_records(store_records)
-                if on_store_committed is not None
-                and callable(getattr(ontology_store, "snapshot_records", None))
-                else {}
-            )
+            store_snaps: dict[str, Any] = {}
+            want_snaps = bool(on_store_committed is not None or on_store_prepare is not None)
+            if want_snaps and callable(getattr(ontology_store, "snapshot_records", None)):
+                store_snaps = ontology_store.snapshot_records(store_records)
+                if on_store_prepare is not None and store_snaps:
+                    on_store_prepare(store_snaps, author)
             _, store_hypernyms_added = ontology_store.upsert_many(
-                store_records, source=author, preserve_existing=True
+                store_records,
+                source=author,
+                preserve_existing=True,
+                snapshot_out=store_snaps if want_snaps else None,
             )
             if on_store_committed is not None and store_snaps:
                 on_store_committed(store_snaps, author)

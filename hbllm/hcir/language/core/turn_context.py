@@ -137,6 +137,7 @@ def commit_language_operations(
     return workspace.commit_operations(
         list(operations),
         author=author,
+        metadata=metadata,
         tenant_id=eff_tenant,
         grant=grant,
         storage_precondition=storage_precondition,

@@ -53,6 +53,56 @@ _NEGATION_WORDS = frozenset(
         "refutes",
     }
 )
+_SPATIAL_PREPS = frozenset(
+    {
+        "on",
+        "in",
+        "at",
+        "inside",
+        "within",
+        "under",
+        "underneath",
+        "beneath",
+        "below",
+        "above",
+        "over",
+        "near",
+        "beside",
+        "between",
+        "outside",
+        "onto",
+        "into",
+    }
+)
+_TEMPORAL_PREPS = frozenset(
+    {
+        "before",
+        "after",
+        "during",
+        "until",
+        "since",
+        "prior",
+        "following",
+        "previously",
+        "formerly",
+        "currently",
+    }
+)
+_QUANTIFIER_WORDS: dict[str, str] = {
+    "all": "universal",
+    "every": "universal",
+    "each": "universal",
+    "always": "universal",
+    "some": "existential",
+    "several": "existential",
+    "few": "existential",
+    "many": "existential",
+    "most": "existential",
+    "sometimes": "existential",
+    "no": "negative_universal",
+    "none": "negative_universal",
+    "never": "negative_universal",
+}
 _STOPWORDS = frozenset(
     {
         "a",
@@ -76,9 +126,6 @@ _STOPWORDS = frozenset(
         "may",
         "might",
         "of",
-        "in",
-        "on",
-        "at",
         "to",
         "for",
         "with",
@@ -90,11 +137,6 @@ _STOPWORDS = frozenset(
         "that",
         "which",
         "who",
-        "under",
-        "into",
-        "across",
-        "during",
-        "within",
         "both",
         "this",
         "these",
@@ -111,13 +153,151 @@ _STOPWORDS = frozenset(
 )
 _CLAUSE_SPLIT_VERBS = re.compile(
     r"\b(?:is|are|was|were|has|have|had|uses|use|used|requires|require|required|"
-    r"causes|cause|caused|enables|enable|enabled|holds|hold|held|orbits|orbit|"
-    r"produces|produce|produced|exhibits|exhibit|melts|boils|cools|delegates|calls|restores|"
-    r"resists|rotates|rotate)\b",
+    r"needs|need|needed|depends|depend|causes|cause|caused|triggers|trigger|triggered|"
+    r"induces|induce|enables|enable|enabled|allows|allow|allowed|supports|support|"
+    r"holds|hold|held|orbits|orbit|orbited|produces|produce|produced|generates|generate|"
+    r"exhibits|exhibit|exhibited|contains|contain|contained|includes|include|included|"
+    r"melts|melt|melted|boils|boil|boiled|cools|cool|cooled|delegates|delegate|"
+    r"calls|call|called|restores|restore|restored|resists|resist|resisted|"
+    r"rotates|rotate|rotated|operates|operate|operated|opens|open|opened|"
+    r"closes|close|closed|leaks|leak|leaked|prevents|prevent|inhibits|inhibit|"
+    r"stabilizes|stabilize|acts|act|threaded|isolate|measure|record)\b",
     re.IGNORECASE,
 )
 _MODALITY_CUES = frozenset(
-    {"reported", "said", "told", "asked", "if", "unless", "might", "may", "could", "allegedly"}
+    {
+        "reported",
+        "said",
+        "told",
+        "asked",
+        "if",
+        "unless",
+        "might",
+        "may",
+        "could",
+        "would",
+        "allegedly",
+        "claimed",
+        "possibly",
+        "probably",
+        "likely",
+    }
+)
+_REPORTED_MODALITY = frozenset({"reported", "said", "told", "asked", "allegedly", "claimed"})
+_CONDITIONAL_MODALITY = frozenset({"if", "unless"})
+_HEDGED_MODALITY = frozenset({"might", "may", "could", "would", "possibly", "probably", "likely"})
+
+_VERB_CANON: dict[str, str] = {
+    "cause": "causes",
+    "causes": "causes",
+    "caused": "causes",
+    "trigger": "triggers",
+    "triggers": "triggers",
+    "triggered": "triggers",
+    "induce": "induces",
+    "induces": "induces",
+    "require": "requires",
+    "requires": "requires",
+    "required": "requires",
+    "need": "needs",
+    "needs": "needs",
+    "needed": "needs",
+    "use": "uses",
+    "uses": "uses",
+    "used": "uses",
+    "enable": "enables",
+    "enables": "enables",
+    "enabled": "enables",
+    "allow": "allows",
+    "allows": "allows",
+    "allowed": "allows",
+    "support": "supports",
+    "supports": "supports",
+    "produce": "produces",
+    "produces": "produces",
+    "produced": "produces",
+    "generate": "generates",
+    "generates": "generates",
+    "contain": "contains",
+    "contains": "contains",
+    "contained": "contains",
+    "include": "includes",
+    "includes": "includes",
+    "included": "includes",
+    "has": "has",
+    "have": "has",
+    "had": "has",
+    "hold": "holds",
+    "holds": "holds",
+    "held": "holds",
+    "orbit": "orbits",
+    "orbits": "orbits",
+    "orbited": "orbits",
+    "exhibit": "exhibits",
+    "exhibits": "exhibits",
+    "exhibited": "exhibits",
+    "melt": "melts",
+    "melts": "melts",
+    "melted": "melts",
+    "boil": "boils",
+    "boils": "boils",
+    "boiled": "boils",
+    "cool": "cools",
+    "cools": "cools",
+    "cooled": "cools",
+    "delegate": "delegates",
+    "delegates": "delegates",
+    "call": "calls",
+    "calls": "calls",
+    "called": "calls",
+    "restore": "restores",
+    "restores": "restores",
+    "restored": "restores",
+    "resist": "resists",
+    "resists": "resists",
+    "resisted": "resists",
+    "rotate": "rotates",
+    "rotates": "rotates",
+    "rotated": "rotates",
+    "operate": "operates",
+    "operates": "operates",
+    "operated": "operates",
+    "open": "opens",
+    "opens": "opens",
+    "opened": "opens",
+    "close": "closes",
+    "closes": "closes",
+    "closed": "closes",
+    "leak": "leaks",
+    "leaks": "leaks",
+    "leaked": "leaks",
+    "prevent": "prevents",
+    "prevents": "prevents",
+    "inhibit": "inhibits",
+    "inhibits": "inhibits",
+    "stabilize": "stabilizes",
+    "stabilizes": "stabilizes",
+    "act": "acts",
+    "acts": "acts",
+}
+
+# Explicit licensed directional relation equivalences (NO symmetric/opposite conflation!)
+_RELATION_EQUIV_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"located:in", "located:inside", "located:within"}),
+    frozenset({"located:under", "located:underneath", "located:beneath"}),
+    frozenset({"located:above", "located:over"}),
+    frozenset({"is_a", "type_of", "kind_of", "instance_of", "acts_as"}),
+    frozenset({"has_part", "contains", "includes"}),
+    frozenset({"causes", "triggers", "induces", "leads_to"}),
+    frozenset({"requires", "needs", "depends_on"}),
+    frozenset({"enables", "allows"}),
+    frozenset({"produces", "generates"}),
+    frozenset({"has_property", "exhibits"}),
+)
+_SPATIAL_EQUIV: tuple[frozenset[str], ...] = (
+    frozenset({"in", "inside", "within"}),
+    frozenset({"under", "underneath", "beneath"}),
+    frozenset({"above", "over"}),
 )
 
 
@@ -136,6 +316,12 @@ class ExtractedTypedClaim:
     code_literals: tuple[str, ...]
     citations: tuple[str, ...]
     modality_cues: frozenset[str]
+    relation: str = ""
+    relation_lemma: str = ""
+    spatial_rel: str = ""
+    temporal_cues: frozenset[str] = frozenset()
+    quantifier: str = ""
+    modality_strength: str = "certain"
 
 
 def _clean_for_nlp(text: str) -> str:
@@ -151,6 +337,123 @@ def _norm_tok(t: str) -> str:
     return low
 
 
+def _norm_verb(v: str) -> str:
+    low = v.lower().strip()
+    if low in _VERB_CANON:
+        return _VERB_CANON[low]
+    if len(low) > 4 and low.endswith("ies"):
+        return low[:-3] + "ys"
+    if len(low) > 4 and low.endswith("ed"):
+        return low[:-2] + "s" if not low.endswith("eed") else low[:-2]
+    if len(low) > 3 and low.endswith("s") and not low.endswith("ss"):
+        return low
+    return low
+
+
+def _extract_relation_and_parts(cleaned_role: str) -> tuple[str, str, str, str, str]:
+    """Extract (relation, relation_lemma, spatial_rel, subj_part, tail_part) deterministically."""
+    low_clean = cleaned_role.lower()
+
+    # 1. Explicit spatial copula / locative relation
+    m_sp = re.search(
+        r"\b(?:is|are|was|were|located|positioned|placed|mounted|installed|rests|sits)\s+"
+        r"(?:not\s+)?"
+        r"(inside|within|underneath|under|beneath|below|above|over|beside|near|between|outside|onto|into|on|in|at)\b",
+        low_clean,
+    )
+    if m_sp:
+        prep = m_sp.group(1).lower()
+        return (
+            f"located:{prep}",
+            f"located:{prep}",
+            prep,
+            cleaned_role[: m_sp.start()],
+            cleaned_role[m_sp.end() :],
+        )
+
+    # 2. Taxonomic copula: "is a/an", "type of", "kind of", "acts as"
+    m_tax = re.search(
+        r"\b(?:is|are|was|were)\s+(?:not\s+)?(?:a|an|a\s+kind\s+of|a\s+type\s+of|an\s+instance\s+of)\b",
+        low_clean,
+    )
+    if m_tax:
+        return (
+            "is_a",
+            "is_a",
+            "",
+            cleaned_role[: m_tax.start()],
+            cleaned_role[m_tax.end() :],
+        )
+    m_acts = re.search(r"\bacts?\s+as(?:\s+a|\s+an)?\b", low_clean)
+    if m_acts:
+        return (
+            "acts_as",
+            "acts_as",
+            "",
+            cleaned_role[: m_acts.start()],
+            cleaned_role[m_acts.end() :],
+        )
+
+    # 3. Finite clause verb split
+    m_split = _CLAUSE_SPLIT_VERBS.search(cleaned_role)
+    if m_split:
+        verb_raw = m_split.group(0).lower()
+        subj_p = cleaned_role[: m_split.start()]
+        tail_p = cleaned_role[m_split.end() :]
+        if verb_raw in ("is", "are", "was", "were"):
+            rel = "has_property"
+            # Check passive verb immediately after copula ("is operated by", "is opened by")
+            m_pas = re.match(
+                r"^\s*(?:not\s+)?([a-z]+ed)\s+(?:by|before|after|under|with)\b", tail_p.lower()
+            )
+            if m_pas:
+                rel = _norm_verb(m_pas.group(1))
+        else:
+            rel = _norm_verb(verb_raw)
+        # Check for spatial preposition inside short tail immediately following verb/copula
+        m_tail_prep = re.search(
+            r"^\s*(inside|within|underneath|under|beneath|below|above|over|beside|near|between|outside|onto|into|on|in|at)\b",
+            tail_p.lower(),
+        )
+        sp_rel = m_tail_prep.group(1).lower() if m_tail_prep else ""
+        if rel == "has_property" and sp_rel:
+            rel = f"located:{sp_rel}"
+        return rel, rel, sp_rel, subj_p, tail_p
+
+    # 4. Fallback positional verb heuristic for unseen regular English predicates ("<NP> <Verb> [<Prep> <Obj>]")
+    toks = unicode_word_tokens(cleaned_role)
+    if len(toks) >= 2:
+        # Skip quantifier / article to find first content noun, then take following finite verb if present
+        non_q = [
+            (idx, t)
+            for idx, t in enumerate(toks)
+            if t.lower() not in _STOPWORDS
+            and t.lower() not in _QUANTIFIER_WORDS
+            and t.lower() not in _NEGATION_WORDS
+            and t.lower() not in _TEMPORAL_PREPS
+            and t.lower() not in _SPATIAL_PREPS
+        ]
+        if len(non_q) >= 2:
+            # Prefer a candidate token followed by temporal prep / noun or ending -s/-ed
+            cand_idx, cand_tok = non_q[1]
+            for j in range(1, len(non_q)):
+                idx_j, t_j = non_q[j]
+                t_low = t_j.lower()
+                next_is_prep = (idx_j + 1 < len(toks)) and (
+                    toks[idx_j + 1].lower() in (_TEMPORAL_PREPS | _SPATIAL_PREPS)
+                )
+                if t_low.endswith(("s", "ed")) or next_is_prep or j == 1:
+                    cand_idx, cand_tok = idx_j, t_j
+                    if t_low.endswith(("s", "ed")) or next_is_prep:
+                        break
+            rel = _norm_verb(cand_tok)
+            subj_str = " ".join(toks[:cand_idx])
+            tail_str = " ".join(toks[cand_idx + 1 :])
+            return rel, rel, "", subj_str, tail_str
+
+    return "", "", "", cleaned_role, cleaned_role
+
+
 def extract_typed_claim(
     text: str,
     *,
@@ -158,7 +461,7 @@ def extract_typed_claim(
     topic: str = "",
     explicit_polarity: bool | None = None,
 ) -> ExtractedTypedClaim:
-    """Extract subject/tail roles, polarity, quantities/units, years, code spans, and citations."""
+    """Extract predicate, subject/tail roles, polarity, quantifier, modality, quantities, years, and citations."""
     citations: list[str] = []
     for m in _CITATION_RE.finditer(text):
         raw_c = (m.group(1) or m.group(2) or "").strip()
@@ -189,6 +492,17 @@ def extract_typed_claim(
         (not has_neg) if explicit_polarity is None else bool(explicit_polarity and not has_neg)
     )
 
+    # Quantifier extraction ("not all" stays distinct from universal/no)
+    low_role = cleaned_role.lower()
+    if re.search(r"\bnot\s+(?:all|every)\b", low_role):
+        quantifier = "not_all"
+    else:
+        quantifier = ""
+        for t in all_toks:
+            if t in _QUANTIFIER_WORDS:
+                quantifier = _QUANTIFIER_WORDS[t]
+                break
+
     # Extract years & numeric quantities (keeping years separate from general measurements)
     years = tuple(_YEAR_RE.findall(cleaned))
     year_set = set(years)
@@ -202,25 +516,43 @@ def extract_typed_claim(
         except ValueError:
             continue
 
-    m_split = _CLAUSE_SPLIT_VERBS.search(cleaned_role)
-    if m_split:
-        subj_part = cleaned_role[: m_split.start()]
-        tail_part = cleaned_role[m_split.end() :]
-    else:
-        subj_part = cleaned_role
-        tail_part = cleaned_role
+    relation, relation_lemma, spatial_rel, subj_part, tail_part = _extract_relation_and_parts(
+        cleaned_role
+    )
+    temporal_cues = frozenset(t for t in all_toks if t in _TEMPORAL_PREPS)
+    if not spatial_rel:
+        for t in all_toks:
+            if t in _SPATIAL_PREPS:
+                spatial_rel = t
+                break
+
+    excluded_toks = (
+        _STOPWORDS
+        | _NEGATION_WORDS
+        | _SPATIAL_PREPS
+        | _TEMPORAL_PREPS
+        | set(_QUANTIFIER_WORDS.keys())
+    )
 
     def _cset(chunk: str) -> frozenset[str]:
         return frozenset(
             _norm_tok(t)
             for t in unicode_word_tokens(chunk)
-            if len(t) >= 2 and t.lower() not in _STOPWORDS and t.lower() not in _NEGATION_WORDS
+            if len(t) >= 2 and t.lower() not in excluded_toks
         )
 
     subj_toks = _cset(subj_part)
     tail_toks = _cset(tail_part)
     content_toks = _cset(cleaned_role)
     mod_cues = frozenset(t for t in all_toks if t in _MODALITY_CUES)
+    if mod_cues & _REPORTED_MODALITY:
+        mod_strength = "reported"
+    elif mod_cues & _CONDITIONAL_MODALITY:
+        mod_strength = "conditional"
+    elif mod_cues & _HEDGED_MODALITY:
+        mod_strength = "hedged"
+    else:
+        mod_strength = "certain"
 
     return ExtractedTypedClaim(
         raw_text=text.strip(),
@@ -234,16 +566,79 @@ def extract_typed_claim(
         code_literals=code_lits,
         citations=tuple(citations),
         modality_cues=mod_cues,
+        relation=relation,
+        relation_lemma=relation_lemma,
+        spatial_rel=spatial_rel,
+        temporal_cues=temporal_cues,
+        quantifier=quantifier,
+        modality_strength=mod_strength,
     )
 
 
+def _split_coordinated_clauses(sentence: str) -> list[str]:
+    """Split compound multi-clause sentences only when each side contains its own predicate."""
+    # Always split explicit semicolon clauses
+    semi_parts = [p.strip() for p in re.split(r"\s*;\s*", sentence) if p.strip()]
+    out_clauses: list[str] = []
+    for sp in semi_parts:
+        # Check for " ... and <Subject> <Verb> ..." or " ... and <Verb> ..."
+        parts = re.split(r",?\s+(?:and|but)\s+", sp)
+        if len(parts) <= 1:
+            out_clauses.append(sp)
+            continue
+        # Merge consecutive parts if right-hand side lacks its own finite verb (noun phrase coordination)
+        merged: list[str] = [parts[0]]
+        for nxt in parts[1:]:
+            if _CLAUSE_SPLIT_VERBS.search(nxt) or re.search(
+                r"\b(?:is|are|was|were)\b", nxt, re.IGNORECASE
+            ):
+                merged.append(nxt)
+            else:
+                merged[-1] = f"{merged[-1]} and {nxt}"
+        out_clauses.extend(m.strip() for m in merged if m.strip())
+    return out_clauses
+
+
 def _quantity_matches(q: tuple[float, str], allowed: tuple[tuple[float, str], ...]) -> bool:
+    from hbllm.hcir.language.core.meaning_reasoning import normalize_measurement
+
     val, unit = q
+    norm_q = normalize_measurement(val, unit) if unit else None
     for a_val, a_unit in allowed:
         if abs(val - a_val) <= 1e-6 * max(1.0, abs(a_val)):
             if not unit or not a_unit or unit == a_unit:
                 return True
+        if norm_q is not None and a_unit:
+            norm_a = normalize_measurement(a_val, a_unit)
+            if norm_a is not None and norm_q.dimension == norm_a.dimension:
+                if abs(norm_q.si_value - norm_a.si_value) <= 1e-6 * max(1.0, abs(norm_a.si_value)):
+                    return True
     return False
+
+
+def _relations_compatible(out_rel: str, auth_rel: str) -> tuple[bool, frozenset[str]]:
+    """Verify predicate relation identity or explicitly licensed directional equivalence."""
+    if not out_rel and not auth_rel:
+        return True, frozenset()
+    if out_rel == auth_rel:
+        return True, frozenset()
+    for grp in _RELATION_EQUIV_GROUPS:
+        if out_rel in grp and auth_rel in grp:
+            syn_toks = frozenset(
+                _norm_tok(t) for g in (out_rel, auth_rel) for t in g.split(":")[-1].split("_")
+            )
+            return True, syn_toks
+    return False, frozenset()
+
+
+def _spatial_rels_compatible(out_sp: str, auth_sp: str) -> bool:
+    if out_sp == auth_sp:
+        return True
+    if not out_sp and not auth_sp:
+        return True
+    if bool(out_sp) != bool(auth_sp):
+        return False
+    return any(out_sp in grp and auth_sp in grp for grp in _SPATIAL_EQUIV)
 
 
 def _strip_exact_structural_prefix(sentence: str, plan: ResponsePlan) -> str:
@@ -368,57 +763,106 @@ def _matches_authorized_claim(
     for raw_claim, auth_cl in auth_list:
         if not auth_cl.content_tokens:
             continue
+        # Token overlap ONLY nominates candidates — never approves!
         inter = out_cl.content_tokens & auth_cl.content_tokens
         if not inter:
             continue
 
-        # Coverage relative to BOTH output tokens and claim tokens: blocks smuggling extra predicates!
-        out_cov = len(inter) / float(max(1, len(out_cl.content_tokens)))
-        claim_cov = len(inter) / float(max(1, len(auth_cl.content_tokens)))
-        if out_cov < 0.55 and claim_cov < 0.65:
-            best_fail_reason = "insufficient_claim_alignment"
-            continue
-
-        # Disallow unverified new non-stopword predicates/nouns beyond claim + topic + connector words
-        unmatched_out = out_cl.content_tokens - auth_cl.content_tokens - topic_toks
-        max_allowed_extra = (
-            1 if len(out_cl.content_tokens) <= 8 else max(1, len(out_cl.content_tokens) // 5)
-        )
-        if len(unmatched_out) > max_allowed_extra:
-            best_fail_reason = f"ungrounded_extra_terms:{sorted(unmatched_out)[:4]}"
-            continue
-
-        # Strict polarity equality
+        # 1. Strict polarity equality
         if out_cl.polarity != auth_cl.polarity:
             best_fail_reason = "polarity_mismatch"
             continue
 
-        # Strict numeric / unit equality
+        # 2. Strict predicate / relation equivalence or exact typed match
+        rel_ok, rel_syn_toks = _relations_compatible(out_cl.relation, auth_cl.relation)
+        if not rel_ok:
+            best_fail_reason = f"predicate_mismatch:{out_cl.relation}!={auth_cl.relation}"
+            continue
+
+        # 3. Strict spatial preposition equivalence (blocks on/under, above/below, on/in)
+        if not _spatial_rels_compatible(out_cl.spatial_rel, auth_cl.spatial_rel):
+            best_fail_reason = (
+                f"spatial_relation_mismatch:{out_cl.spatial_rel}!={auth_cl.spatial_rel}"
+            )
+            continue
+
+        # 4. Strict temporal relation preservation (blocks before/after/during mutations)
+        if out_cl.temporal_cues != auth_cl.temporal_cues:
+            best_fail_reason = f"temporal_relation_mismatch:{sorted(out_cl.temporal_cues)}!={sorted(auth_cl.temporal_cues)}"
+            continue
+
+        # 5. Strict quantifier preservation (blocks some -> all, all -> no, etc.)
+        if out_cl.quantifier != auth_cl.quantifier:
+            best_fail_reason = f"quantifier_mismatch:{out_cl.quantifier}!={auth_cl.quantifier}"
+            continue
+
+        # 6. Strict modality strength preservation (reported/conditional/hedged cannot become certain)
+        if (
+            auth_cl.modality_strength != "certain"
+            and out_cl.modality_strength != auth_cl.modality_strength
+        ):
+            best_fail_reason = f"modality_strength_escalated:{auth_cl.modality_strength}->{out_cl.modality_strength}"
+            continue
+        if auth_cl.modality_cues and not (out_cl.modality_cues & auth_cl.modality_cues):
+            if {"reported", "said", "told", "if", "unless"} & auth_cl.modality_cues:
+                best_fail_reason = "modality_or_attribution_dropped"
+                continue
+
+        # 7. Coverage and zero unmatched non-synonym terms (blocks smuggling extra predicates!)
+        unit_toks = (
+            frozenset(_norm_tok(u) for _v, u in (*out_cl.quantities, *auth_cl.quantities) if u)
+            if out_cl.quantities and auth_cl.quantities
+            else frozenset()
+        )
+        # Numeric tokens from converted units (e.g., 100 cm == 1 m) allowed only when quantities verify equal
+        qty_verified = bool(
+            out_cl.quantities
+            and auth_cl.quantities
+            and all(_quantity_matches(q, auth_cl.quantities) for q in out_cl.quantities)
+        )
+        num_toks = (
+            frozenset(_norm_tok(f"{v:g}") for v, _u in (*out_cl.quantities, *auth_cl.quantities))
+            if qty_verified
+            else frozenset()
+        )
+        out_cov = len(inter) / float(max(1, len(out_cl.content_tokens)))
+        claim_cov = len(inter) / float(max(1, len(auth_cl.content_tokens)))
+        if not qty_verified and out_cov < 0.55 and claim_cov < 0.65:
+            best_fail_reason = "insufficient_claim_alignment"
+            continue
+
+        unmatched_out = (
+            out_cl.content_tokens
+            - auth_cl.content_tokens
+            - topic_toks
+            - rel_syn_toks
+            - unit_toks
+            - num_toks
+        )
+        if unmatched_out:
+            best_fail_reason = f"ungrounded_extra_terms:{sorted(unmatched_out)[:4]}"
+            continue
+
+        # 8. Strict numeric / SI unit equality
         if out_cl.quantities:
             if not all(_quantity_matches(q, auth_cl.quantities) for q in out_cl.quantities):
                 best_fail_reason = "quantity_or_unit_mismatch"
                 continue
 
-        # Strict year / date equality
+        # 9. Strict year / date equality
         if out_cl.years:
             if not all(y in auth_cl.years for y in out_cl.years):
                 best_fail_reason = "year_mismatch"
                 continue
 
-        # Code literals preservation
+        # 10. Code literals preservation
         if out_cl.code_literals:
             allowed_code = set(auth_cl.code_literals) | {topic.strip("`")}
             if not all(lit in allowed_code for lit in out_cl.code_literals):
                 best_fail_reason = "unknown_code_literal"
                 continue
 
-        # Modality preservation: reported/conditional source cannot be promoted to unqualified assertion
-        if auth_cl.modality_cues and not (out_cl.modality_cues & auth_cl.modality_cues):
-            if {"reported", "said", "told", "if", "unless"} & auth_cl.modality_cues:
-                best_fail_reason = "modality_or_attribution_dropped"
-                continue
-
-        # Subject vs tail role alignment (reject swapped subject <-> object like "Apollo uses Vault" vs "Vault uses Apollo")
+        # 11. Directional Subject vs Tail role alignment
         if (
             out_cl.subject_tokens
             and auth_cl.subject_tokens
@@ -507,34 +951,38 @@ def verify_response_output(
         current = "\n\n".join(clean_paras)
 
     # Prepare authorized claims (keeping invented claims strictly isolated for creative sections)
-    non_invented_auth: list[tuple[AtomicClaim, ExtractedTypedClaim]] = [
-        (
-            c,
-            extract_typed_claim(
-                f"{c.subject} {c.relation.replace('_', ' ')} {c.obj}. {c.text}",
-                section_kind="authorized",
-                topic=plan.topic,
-                explicit_polarity=c.polarity,
-            ),
-        )
-        for c in plan.required_claims
-        if not c.invented
-    ]
-    # Also retain bare-text typed claim for tighter precision matching
-    bare_auth: list[tuple[AtomicClaim, ExtractedTypedClaim]] = [
-        (
-            c,
-            extract_typed_claim(
-                c.text,
-                section_kind="authorized",
-                topic=plan.topic,
-                explicit_polarity=c.polarity,
-            ),
-        )
-        for c in plan.required_claims
-        if not c.invented
-    ]
-    auth_pairs = bare_auth + non_invented_auth
+    non_invented_auth: list[tuple[AtomicClaim, ExtractedTypedClaim]] = []
+    for c in plan.required_claims:
+        if c.invented:
+            continue
+        if c.text and c.text.strip():
+            # Split authorized claim text if it itself contains valid coordinated clauses
+            for clause_txt in _split_coordinated_clauses(c.text.strip()) or [c.text.strip()]:
+                non_invented_auth.append(
+                    (
+                        c,
+                        extract_typed_claim(
+                            clause_txt,
+                            section_kind="authorized",
+                            topic=plan.topic,
+                            explicit_polarity=c.polarity,
+                        ),
+                    )
+                )
+        else:
+            synth = f"{c.subject} {c.relation.replace('_', ' ')} {c.obj}".strip()
+            non_invented_auth.append(
+                (
+                    c,
+                    extract_typed_claim(
+                        synth,
+                        section_kind="authorized",
+                        topic=plan.topic,
+                        explicit_polarity=c.polarity,
+                    ),
+                )
+            )
+    auth_pairs = non_invented_auth
     creative_auth: list[tuple[AtomicClaim, ExtractedTypedClaim]] = [
         (
             c,
@@ -565,6 +1013,38 @@ def verify_response_output(
             repaired = True
             creative_violations.clear()
 
+    def _verify_single_statement(
+        stmt_text: str,
+        *,
+        section_kind: str,
+        target_auth: list[tuple[AtomicClaim, ExtractedTypedClaim]],
+        explicit_pol: bool | None = None,
+    ) -> tuple[bool, str, ExtractedTypedClaim]:
+        clauses = _split_coordinated_clauses(stmt_text)
+        if not clauses:
+            clauses = [stmt_text]
+        first_ex: ExtractedTypedClaim | None = None
+        last_reason = "matched"
+        for cl_txt in clauses:
+            ex = extract_typed_claim(
+                cl_txt,
+                section_kind=section_kind,
+                topic=plan.topic,
+                explicit_polarity=explicit_pol,
+            )
+            if first_ex is None:
+                first_ex = ex
+            ok, reason = _matches_authorized_claim(
+                ex, target_auth, allowed_evidence_ids=allowed_ev, topic=plan.topic
+            )
+            if not ok:
+                return False, reason, ex
+            last_reason = reason
+        assert first_ex is not None
+        return True, last_reason, first_ex
+
+    remaining_unrepaired: list[str] = []
+
     # 3. Format-specific structural & typed claim verification
     if plan.output_format == OutputFormat.JSON:
         try:
@@ -574,7 +1054,13 @@ def verify_response_output(
             else:
                 if str(parsed.get("topic", "")) != plan.topic:
                     format_violations.append("JSON topic mismatch.")
+                for root_ev in parsed.get("evidence_ids") or []:
+                    re_s = str(root_ev).strip()
+                    if re_s and re_s not in allowed_ev:
+                        unsupported.append(f"json_root_ev_fabricated:{re_s}")
+                        remaining_unrepaired.append(f"json_root_ev_fabricated:{re_s}")
                 raw_claims = parsed.get("claims") or []
+                kept_json_claims: list[Any] = []
                 for idx, item in enumerate(raw_claims):
                     total_checked += 1
                     stmt = str(item.get("statement", "") or "")
@@ -582,23 +1068,45 @@ def verify_response_output(
                     inv = bool(item.get("invented", False))
                     if inv and not plan.creative_mode:
                         unsupported.append(f"json_claim[{idx}]:invented_in_factual_mode")
+                        repaired = True if auto_repair else repaired
+                        continue
+                    item_evs = item.get("evidence_ids") or item.get("source_ids") or []
+                    bad_ev = next(
+                        (
+                            str(eid).strip()
+                            for eid in item_evs
+                            if str(eid).strip() and str(eid).strip() not in allowed_ev
+                        ),
+                        None,
+                    )
+                    if bad_ev is not None:
+                        unsupported.append(f"json_claim[{idx}]:fabricated_citation:{bad_ev}")
+                        if auto_repair:
+                            repaired = True
+                            continue
+                        kept_json_claims.append(item)
                         continue
                     target_auth = creative_auth if inv else auth_pairs
-                    ex = extract_typed_claim(
+                    ok, reason, _ex = _verify_single_statement(
                         stmt,
                         section_kind="json_claim",
-                        topic=plan.topic,
-                        explicit_polarity=pol,
-                    )
-                    ok, reason = _matches_authorized_claim(
-                        ex, target_auth, allowed_evidence_ids=allowed_ev, topic=plan.topic
+                        target_auth=target_auth,
+                        explicit_pol=pol,
                     )
                     if ok:
                         supported_count += 1
                         if reason.startswith("matched:"):
                             matched_claim_ids.add(reason.split(":", 1)[1])
+                        kept_json_claims.append(item)
                     else:
                         unsupported.append(f"json_claim[{idx}]:{reason}:{stmt[:60]}")
+                        if auto_repair:
+                            repaired = True
+                            continue
+                        kept_json_claims.append(item)
+                if auto_repair and repaired:
+                    parsed["claims"] = kept_json_claims
+                    current = json.dumps(parsed, indent=2, ensure_ascii=False)
         except json.JSONDecodeError as exc:
             format_violations.append(f"Invalid JSON payload: {exc}")
 
@@ -637,9 +1145,8 @@ def verify_response_output(
                 if not detail_cell and auto_repair:
                     continue
                 target_auth = creative_auth if is_inv_row else auth_pairs
-                ex = extract_typed_claim(detail_cell, section_kind="table_row", topic=plan.topic)
-                ok, reason = _matches_authorized_claim(
-                    ex, target_auth, allowed_evidence_ids=allowed_ev, topic=plan.topic
+                ok, reason, _ex = _verify_single_statement(
+                    detail_cell, section_kind="table_row", target_auth=target_auth
                 )
                 if ok:
                     supported_count += 1
@@ -688,7 +1195,6 @@ def verify_response_output(
                         if auto_repair:
                             repaired = True
                             continue
-                    # Verify lines after creative marker against creative_auth + allowed_notes
                     kept_paras.append(para)
                     continue
                 if p_strip.startswith("[Grounded Facts]"):
@@ -735,12 +1241,9 @@ def verify_response_output(
                         kept_lines_block.append(s_clean)
                         continue
                     total_checked += 1
-                    ex = extract_typed_claim(
-                        s_fact, section_kind=plan.output_format.value, topic=plan.topic
-                    )
                     target_auth = creative_auth if is_invented_line else auth_pairs
-                    ok, reason = _matches_authorized_claim(
-                        ex, target_auth, allowed_evidence_ids=allowed_ev, topic=plan.topic
+                    ok, reason, ex = _verify_single_statement(
+                        s_fact, section_kind=plan.output_format.value, target_auth=target_auth
                     )
                     if not ok:
                         if reason == "polarity_mismatch":
@@ -825,6 +1328,7 @@ def verify_response_output(
         "creative_violations": tuple(creative_violations),
         "claim_precision": claim_precision,
         "claim_coverage": claim_coverage,
+        "remaining_unrepaired": tuple(remaining_unrepaired),
     }
 
 

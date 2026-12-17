@@ -226,3 +226,216 @@ def test_final03_tool_receipt_honesty_and_dialogue_service_entrypoint() -> None:
         assert len(out.text.split()) < 150
     finally:
         sys_obj.close()
+
+
+def test_fr02_predicate_argument_minimal_mutations_and_paraphrases() -> None:
+    """Reject changed predicates, spatial/temporal inversions, quantifiers, modalities & swapped roles."""
+    from hbllm.hcir.language.core.claim_verifier import (
+        _matches_authorized_claim,
+        extract_typed_claim,
+    )
+
+    planner = ResponsePlanner()
+    verifier = ResponseVerifier()
+
+    minimal_rejections = [
+        (
+            "motor",
+            "causes",
+            "vibration",
+            "The motor causes vibration.",
+            "The motor requires vibration.",
+        ),
+        (
+            "sensor",
+            "located_above",
+            "valve",
+            "The sensor is above the valve.",
+            "The sensor is below the valve.",
+        ),
+        (
+            "motor",
+            "located_on",
+            "platform",
+            "The motor is on the platform.",
+            "The motor is under the platform.",
+        ),
+        (
+            "motor",
+            "located_on",
+            "housing",
+            "The motor is on the housing.",
+            "The motor is in the housing.",
+        ),
+        ("lathe", "has", "chuck", "A lathe has a chuck.", "A lathe is a chuck."),
+        ("valve", "opens", "startup", "Valve opens before startup.", "Valve opens after startup."),
+        ("pump", "leak", "", "Some pumps leak.", "All pumps leak."),
+        ("beam", "length", "10 m", "Beam length is 10 m.", "Beam length is 100 m."),
+        (
+            "titanium",
+            "melts",
+            "1668 C",
+            "Titanium might melt at 1668 C.",
+            "Titanium melts at 1668 C.",
+        ),
+        (
+            "motor",
+            "causes",
+            "vibration",
+            "The motor causes vibration.",
+            "The motor causes vibration and the pump leaks oil.",
+        ),
+    ]
+    for idx, (subj, rel, obj, auth_txt, mutated_txt) in enumerate(minimal_rejections):
+        ac = AtomicClaim(
+            claim_id=f"c_{idx}",
+            subject=subj,
+            relation=rel,
+            obj=obj,
+            text=auth_txt,
+            evidence_ids=("doc_1",),
+            confidence=0.9,
+        )
+        auth_cl = extract_typed_claim(auth_txt, topic=subj, explicit_polarity=True)
+        out_cl = extract_typed_claim(mutated_txt, topic=subj)
+        # Direct matcher (on single-clause) + full ResponseVerifier path (handles multi-clause)
+        if " and " not in mutated_txt:
+            ok_dir, _ = _matches_authorized_claim(
+                out_cl, [(ac, auth_cl)], allowed_evidence_ids={"doc_1"}, topic=subj
+            )
+            assert not ok_dir, f"Direct matcher must reject: {auth_txt!r} vs {mutated_txt!r}"
+        plan = planner.content_planner.build_plan(
+            topic=subj, claims=[ac], output_format=OutputFormat.PROSE
+        )
+        _txt, rep = verifier.verify(mutated_txt, plan, auto_repair=False)
+        assert not rep.passed, f"ResponseVerifier must reject: {mutated_txt!r}"
+        assert rep.unsupported_claims
+
+    # Licensed paraphrases & SI unit conversion accepted cleanly
+    paraphrases = [
+        ("beam", "length", "1 m", "Beam length is 1 m.", "Beam length is 100 cm."),
+        (
+            "sensor",
+            "located_in",
+            "chamber",
+            "Sensor is in the chamber.",
+            "Sensor is inside the chamber.",
+        ),
+    ]
+    for subj, rel, obj, auth_txt, para_txt in paraphrases:
+        ac = AtomicClaim(
+            claim_id="p_ok",
+            subject=subj,
+            relation=rel,
+            obj=obj,
+            text=auth_txt,
+            evidence_ids=("doc_p",),
+            confidence=0.92,
+        )
+        plan = planner.content_planner.build_plan(
+            topic=subj, claims=[ac], output_format=OutputFormat.PROSE
+        )
+        _txt, rep = verifier.verify(para_txt, plan, auto_repair=False)
+        assert rep.passed, f"Licensed paraphrase rejected: {para_txt!r} ({rep})"
+
+
+def test_fr02_formats_json_repair_headings_rewrite_and_swapped_clauses() -> None:
+    """Swapped multi-clause values, JSON source_ids/claims repair, tables, headings & style rewrites."""
+    planner = ResponsePlanner()
+    verifier = ResponseVerifier()
+    claims = [
+        AtomicClaim(
+            claim_id="c_he",
+            subject="Helium",
+            relation="boils_at",
+            obj="4.2 K",
+            text="Helium boils at 4.2 K.",
+            evidence_ids=("doc_he",),
+        ),
+        AtomicClaim(
+            claim_id="c_ti",
+            subject="Titanium",
+            relation="melts_at",
+            obj="1668 C",
+            text="Titanium melts at 1668 C.",
+            evidence_ids=("doc_ti",),
+        ),
+    ]
+
+    # 1. Swapped values across two clauses MUST be rejected
+    prose_plan = planner.content_planner.build_plan(
+        topic="Cryogenics", claims=claims, output_format=OutputFormat.PROSE
+    )
+    swapped = "Helium boils at 1668 C and Titanium melts at 4.2 K."
+    _t, s_rep = verifier.verify(swapped, prose_plan, auto_repair=False)
+    assert not s_rep.passed
+    assert s_rep.unsupported_claims
+
+    # 2. JSON verification checks item source_ids and strips bad items on auto_repair=True
+    json_plan = planner.content_planner.build_plan(
+        topic="Cryogenics", claims=claims, output_format=OutputFormat.JSON
+    )
+    bad_json = json.dumps(
+        {
+            "topic": "Cryogenics",
+            "evidence_ids": ["doc_he", "doc_ti"],
+            "claims": [
+                {
+                    "id": "c_he",
+                    "statement": "Helium boils at 4.2 K.",
+                    "polarity": True,
+                    "invented": False,
+                    "evidence_ids": ["doc_he"],
+                },
+                {
+                    "id": "c_fake_src",
+                    "statement": "Titanium melts at 1668 C.",
+                    "polarity": True,
+                    "invented": False,
+                    "evidence_ids": ["doc_forged"],
+                },
+                {
+                    "id": "c_bad_pred",
+                    "statement": "Helium requires 4.2 K.",
+                    "polarity": True,
+                    "invented": False,
+                    "evidence_ids": ["doc_he"],
+                },
+            ],
+        }
+    )
+    _jt, j_unrep = verifier.verify(bad_json, json_plan, auto_repair=False)
+    assert not j_unrep.passed
+    repaired_j, j_rep = verifier.verify(bad_json, json_plan, auto_repair=True)
+    assert j_rep.repaired is True
+    assert j_rep.passed is True
+    parsed_repaired = json.loads(repaired_j)
+    assert len(parsed_repaired["claims"]) == 1
+    assert parsed_repaired["claims"][0]["id"] == "c_he"
+
+    # 3. Markdown TABLE & heading mutation rejection + formal style generation parity
+    tbl_plan = planner.content_planner.build_plan(
+        topic="Cryogenics", claims=claims, output_format=OutputFormat.TABLE
+    )
+    bad_tbl = (
+        "| Subject | Relation | Statement / Detail | Evidence |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Helium | boils | Helium requires 4.2 K. | doc_he |\n"
+        "| Titanium | melts | Titanium melts at 1668 C. | doc_ti |"
+    )
+    rep_t, t_rep = verifier.verify(bad_tbl, tbl_plan, auto_repair=True)
+    assert t_rep.unsupported_claims
+    assert "requires" not in rep_t
+    assert "Titanium melts at 1668 C." in rep_t
+
+    bad_head = "### Helium requires 4.2 K\nHelium boils at 4.2 K."
+    rep_h, h_rep = verifier.verify(bad_head, prose_plan, auto_repair=True)
+    assert h_rep.unsupported_claims
+    assert "requires" not in rep_h
+    assert "Helium boils at 4.2 K." in rep_h
+
+    formal_out = planner.generate(
+        topic="Cryogenics", claims=claims, style="formal", output_format=OutputFormat.PROSE
+    )
+    assert formal_out.verification.passed is True
+    assert formal_out.verification.claim_precision == 1.0

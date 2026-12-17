@@ -415,8 +415,59 @@ def build_meaning_ir_evidence_properties(
 # ── 3. Typed Query & Comparison Engine ──────────────────────────────────
 
 
-def _iter_tenant_meaning_nodes(gateway: Any, tenant_id: str) -> list[tuple[Any, MeaningIR]]:
-    """Collect persisted MeaningIR records strictly partitioned by *tenant_id*."""
+def _is_node_blocked_lifecycle(node: Any) -> bool:
+    """True when *node* is forgotten, archived, or superseded."""
+    lc = getattr(node, "lifecycle", None)
+    lc_val = str(getattr(lc, "value", lc) or "").strip().lower()
+    if lc_val in ("forgotten", "archived", "superseded"):
+        return True
+    props = getattr(node, "properties", None)
+    if isinstance(props, dict):
+        if props.get("forgotten") or props.get("superseded") or props.get("superseded_by"):
+            return True
+    return False
+
+
+def _is_node_acl_visible(node: Any, principal_id: str) -> bool:
+    """Enforce principal ACL/visibility scoping on EvidenceNodes."""
+    props = getattr(node, "properties", None)
+    if not isinstance(props, dict):
+        return True
+    acl = props.get("acl_principals") or props.get("acl")
+    if isinstance(acl, (list, tuple, set)) and acl:
+        allowed = {str(p).strip() for p in acl if str(p).strip()}
+        if allowed and principal_id not in allowed:
+            return False
+    owner = str(props.get("owner_principal_id", "") or "").strip()
+    is_private = bool(props.get("private_to_principal")) or (
+        str(props.get("visibility", "")).strip().lower() == "private"
+    )
+    if is_private and owner and principal_id != owner:
+        return False
+    return True
+
+
+def _is_grounding_valid(props: dict[str, Any], mir: MeaningIR) -> bool:
+    """Verify stored MeaningIR passed grounding before allowing logical reasoning."""
+    g_status = (
+        str(props.get("grounding_status") or getattr(mir, "grounding_status", "") or "")
+        .strip()
+        .lower()
+    )
+    if g_status in ("unresolved", "failed"):
+        return False
+    if props.get("grounding_error"):
+        return False
+    return True
+
+
+def _iter_tenant_meaning_nodes(
+    gateway: Any,
+    tenant_id: str,
+    *,
+    principal_id: str = "",
+) -> list[tuple[Any, MeaningIR]]:
+    """Collect active, grounded, ACL-visible persisted MeaningIR records for *tenant_id*."""
     graphs: list[Any] = [gateway._graph]
     tw = getattr(gateway, "_tiered_workspace", None)
     if tw is not None:
@@ -425,14 +476,24 @@ def _iter_tenant_meaning_nodes(gateway: Any, tenant_id: str) -> list[tuple[Any, 
             if g is not None and g not in graphs:
                 graphs.append(g)
 
+    # Pass 1: collect any node marked forgotten/archived/superseded in ANY tier so
+    # an active copy in another tier cannot resurrect a forgotten memory.
+    blocked_ids: set[str] = set()
+    for g in graphs:
+        for node in g.nodes_by_type(HCIRNodeType.EVIDENCE):
+            if _is_node_blocked_lifecycle(node):
+                blocked_ids.add(node.id)
+
     results: list[tuple[Any, MeaningIR]] = []
     seen_ids: set[str] = set()
     for g in graphs:
         for node in g.nodes_by_type(HCIRNodeType.EVIDENCE):
-            if node.id in seen_ids:
+            if node.id in seen_ids or node.id in blocked_ids:
                 continue
             node_tenant = getattr(getattr(node, "scope", None), "tenant_id", "default") or "default"
             if tenant_id and node_tenant != tenant_id:
+                continue
+            if not _is_node_acl_visible(node, principal_id):
                 continue
             props = getattr(node, "properties", None)
             if not isinstance(props, dict):
@@ -440,11 +501,13 @@ def _iter_tenant_meaning_nodes(gateway: Any, tenant_id: str) -> list[tuple[Any, 
             raw_json = props.get("meaning_ir_json")
             if not isinstance(raw_json, str) or not raw_json:
                 continue
-            seen_ids.add(node.id)
             try:
                 mir = MeaningIR.from_canonical_json(raw_json)
             except Exception:
                 continue
+            if not _is_grounding_valid(props, mir):
+                continue
+            seen_ids.add(node.id)
             results.append((node, mir))
     return results
 
@@ -455,6 +518,7 @@ def _collect_measurements_for_entity(
     *,
     desired_dim: str,
     tenant_id: str,
+    principal_id: str = "",
 ) -> list[NormalizedMeasurement]:
     target_norm = _norm_term(term)
     if not target_norm:
@@ -462,7 +526,7 @@ def _collect_measurements_for_entity(
     target_toks = _term_tokens(term)
     found: list[NormalizedMeasurement] = []
 
-    for node, mir in _iter_tenant_meaning_nodes(gateway, tenant_id):
+    for node, mir in _iter_tenant_meaning_nodes(gateway, tenant_id, principal_id=principal_id):
         props = node.properties or {}
         if not props.get("embedded_truth_asserted", True):
             continue
@@ -494,6 +558,7 @@ def evaluate_comparison_query(
     cmp_node: ComparisonSpec,
     *,
     tenant_id: str = "default",
+    principal_id: str = "",
 ) -> tuple[str, CognitiveEpistemicState]:
     """Compare two entities via SI-normalized dimensional evidence (zero substring cheats)."""
     left_term = (cmp_node.left_ref.concept_name or cmp_node.left_ref.raw_text or "").strip()
@@ -504,10 +569,10 @@ def evaluate_comparison_query(
     )
     desired_dim = canonical_dimension(cmp_node.dimension)
     left_meas = _collect_measurements_for_entity(
-        gateway, left_term, desired_dim="", tenant_id=tenant_id
+        gateway, left_term, desired_dim="", tenant_id=tenant_id, principal_id=principal_id
     )
     right_meas = _collect_measurements_for_entity(
-        gateway, right_term, desired_dim="", tenant_id=tenant_id
+        gateway, right_term, desired_dim="", tenant_id=tenant_id, principal_id=principal_id
     )
     is_read_only = any(c.negated_side_effect for c in cmp_node.constraints)
 
@@ -731,7 +796,11 @@ def _preds_compatible(q_pred: str, a_pred: str) -> bool:
     spatial_b = a_pred.replace("located ", "").strip()
     if spatial_a == spatial_b and spatial_a in ("on", "in", "at", "under", "above", "near"):
         return True
-    prop_family = {"is property", "is a", "has property", "property", "a"}
+    # Keep taxonomic identity ("is a" / "type of") strictly separate from property ("is property" / "has property")
+    tax_family = {"is a", "is_a", "a", "type of", "type_of", "kind of", "kind_of", "instance of"}
+    if q_pred in tax_family and a_pred in tax_family:
+        return True
+    prop_family = {"is property", "is_property", "has property", "has_property", "property"}
     q_is_prop = q_pred in prop_family or q_pred.startswith("property ")
     a_is_prop = a_pred in prop_family or a_pred.startswith("property ")
     if q_is_prop and a_is_prop:
@@ -775,23 +844,32 @@ def evaluate_meaning_query(
     meaning: MeaningIR | None = None,
     frame: SemanticFrame | None = None,
     tenant_id: str = "default",
+    principal_id: str = "",
 ) -> tuple[str, CognitiveEpistemicState] | None:
     """Evaluate compositional or standard queries against persisted lossless MeaningIR nodes."""
     # 1. Compositional QuestionSpec / ComparisonSpec routing
     if meaning is not None:
         root = meaning.root
         if isinstance(root, ComparisonSpec):
-            return evaluate_comparison_query(gateway, root, tenant_id=tenant_id)
+            return evaluate_comparison_query(
+                gateway, root, tenant_id=tenant_id, principal_id=principal_id
+            )
         if isinstance(root, QuestionSpec) and isinstance(root.body, ComparisonSpec):
-            return evaluate_comparison_query(gateway, root.body, tenant_id=tenant_id)
+            return evaluate_comparison_query(
+                gateway, root.body, tenant_id=tenant_id, principal_id=principal_id
+            )
         if isinstance(root, QuestionSpec) and isinstance(root.body, QuotationAttribution):
-            return _evaluate_quotation_question(gateway, root.body, tenant_id=tenant_id)
+            return _evaluate_quotation_question(
+                gateway, root.body, tenant_id=tenant_id, principal_id=principal_id
+            )
         if (
             isinstance(root, QuestionSpec)
             and root.question_kind == "wh"
             and isinstance(root.body, PropositionIR)
         ):
-            res_wh = _evaluate_wh_quotation_fallback(gateway, meaning.raw_text, tenant_id=tenant_id)
+            res_wh = _evaluate_wh_quotation_fallback(
+                gateway, meaning.raw_text, tenant_id=tenant_id, principal_id=principal_id
+            )
             if res_wh is not None:
                 return res_wh
 
@@ -819,7 +897,9 @@ def evaluate_meaning_query(
         return None
 
     # Special WH quotation check for "What did Alice say?" when parsed via legacy SemanticFrame
-    wh_rep = _evaluate_wh_quotation_fallback(gateway, q_raw_text, tenant_id=tenant_id)
+    wh_rep = _evaluate_wh_quotation_fallback(
+        gateway, q_raw_text, tenant_id=tenant_id, principal_id=principal_id
+    )
     if wh_rep is not None:
         return wh_rep
 
@@ -827,7 +907,7 @@ def evaluate_meaning_query(
         return None
 
     q_temporal = extract_temporal_markers(q_raw_text, q_tense)
-    mir_nodes = _iter_tenant_meaning_nodes(gateway, tenant_id)
+    mir_nodes = _iter_tenant_meaning_nodes(gateway, tenant_id, principal_id=principal_id)
     if not mir_nodes:
         return None
 
@@ -1108,7 +1188,7 @@ def evaluate_meaning_query(
 
 
 def _evaluate_quotation_question(
-    gateway: Any, query_q: QuotationAttribution, *, tenant_id: str
+    gateway: Any, query_q: QuotationAttribution, *, tenant_id: str, principal_id: str = ""
 ) -> tuple[str, CognitiveEpistemicState]:
     target_spk = _norm_term(query_q.speaker_ref.concept_name or query_q.speaker_ref.raw_text)
     target_emb = (
@@ -1116,7 +1196,7 @@ def _evaluate_quotation_question(
         if isinstance(query_q.embedded_meaning, PropositionIR)
         else None
     )
-    for _ev, mir in _iter_tenant_meaning_nodes(gateway, tenant_id):
+    for _ev, mir in _iter_tenant_meaning_nodes(gateway, tenant_id, principal_id=principal_id):
         if not isinstance(mir.root, QuotationAttribution):
             continue
         spk = _norm_term(mir.root.speaker_ref.concept_name or mir.root.speaker_ref.raw_text)
@@ -1151,7 +1231,7 @@ def _evaluate_quotation_question(
 
 
 def _evaluate_wh_quotation_fallback(
-    gateway: Any, raw_text: str, *, tenant_id: str
+    gateway: Any, raw_text: str, *, tenant_id: str, principal_id: str = ""
 ) -> tuple[str, CognitiveEpistemicState] | None:
     m = re.match(
         r"^\s*what\s+(?:did|does)\s+([a-zA-Z0-9_-]+)\s+(?:say|tell|report|mention|ask)\b",
@@ -1162,7 +1242,7 @@ def _evaluate_wh_quotation_fallback(
         return None
     target_spk = _norm_term(m.group(1))
     reports: list[str] = []
-    for _ev, mir in _iter_tenant_meaning_nodes(gateway, tenant_id):
+    for _ev, mir in _iter_tenant_meaning_nodes(gateway, tenant_id, principal_id=principal_id):
         if isinstance(mir.root, QuotationAttribution):
             spk = _norm_term(mir.root.speaker_ref.concept_name or mir.root.speaker_ref.raw_text)
             if spk == target_spk:

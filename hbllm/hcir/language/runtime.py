@@ -1114,7 +1114,7 @@ class MultilingualLanguageRuntime:
             )
 
         if frame.frame_type == FrameType.QUERY:
-            epistemic_state = self._gateway.process_query(grounded)
+            epistemic_state = self._gateway.process_query(grounded, turn_context=turn_ctx)
             response_text = realizer.realize(epistemic_state, original_frame=frame)
             self._commit_pending_mentions(grounded, turn_ctx)
             self._register_frame_topics(frame, grounded, turn_context=turn_ctx)

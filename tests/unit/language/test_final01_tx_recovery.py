@@ -369,3 +369,353 @@ def test_final01_strict_signed_compensation_and_cross_tenant_rejection() -> None
 
     assert p_ws.graph.get_node("t4_concept_titanium") is None
     assert not gw.pending_repairs
+
+
+def test_fr01_subprocess_crash_after_sqlite_commit_before_post_batch_record_recovers(
+    tmp_path: Path,
+) -> None:
+    """Real subprocess os._exit immediately after persistent SQLite batch commit must undo via atomic WAL."""
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "persistent_wal.db"
+    # Pre-seed an unrelated node cleanly in parent
+    tw0 = TieredWorkspace(persistent_store=SQLiteEventStore(str(db_path)))
+    seed_n = ConceptNode(id="t4_concept_unrelated_seed", label="unrelated seed", domain="seed")
+    tw0.persistent.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE, node_id=seed_n.id, node_data=seed_n.model_dump()
+            )
+        ],
+        author="seed",
+        grant=tw0.system_grant,
+    )
+    tw0.persistent.event_store.close()  # type: ignore[union-attr]
+
+    # Child subprocess: begins saga, runs commit_propositions which commits SQLite batch_cm + WAL atomically,
+    # then dies via os._exit(1) inside record_committed_batch BEFORE emitting PERSISTENT_COMMITTED.
+    child_code = f"""
+import os
+from hbllm.hcir.language.core.gateway import HCIRGateway
+from hbllm.hcir.language.core.semantic_frame import GroundedSemanticFrame
+from hbllm.hcir.language.core.turn_context import TurnContext
+from hbllm.hcir.language.english.parser import EnglishParser
+from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+tw = TieredWorkspace(persistent_store=SQLiteEventStore({str(db_path)!r}))
+gw = HCIRGateway(tw.working_state.graph, workspace=tw.working_state, tiered_workspace=tw)
+def _crash_before_post_record(*args, **kwargs):
+    os._exit(1)
+gw.tx_coordinator.record_committed_batch = _crash_before_post_record
+frame = EnglishParser().parse("Cobalt is a metal.")
+ctx = TurnContext(tenant_id="default", speaker_id="alice", idempotency_key="crash-wal-1")
+gw.process_assertion(GroundedSemanticFrame(frame=frame, grounding_success=True), turn_context=ctx)
+"""
+    proc = subprocess.run([sys.executable, "-c", child_code], check=False)
+    assert proc.returncode != 0
+
+    # Fresh parent restart reads persistent_wal.db: must detect WAL PREPARED_BATCH and undo Cobalt while preserving seed!
+    tw_rec = TieredWorkspace(persistent_store=SQLiteEventStore(str(db_path)))
+    try:
+        from hbllm.hcir.language.core.tx_journal import CrossTierSagaCoordinator
+
+        assert tw_rec.persistent.graph.get_node("t4_concept_cobalt") is not None
+        coord_rec = CrossTierSagaCoordinator()
+        summary = coord_rec.reconcile_incomplete_sagas(
+            tw_rec.persistent,
+            working_ws=tw_rec.working_state,
+            grant=tw_rec.system_grant,
+        )
+        assert summary["compensated"] == 1
+        assert summary["repair_required"] == 0
+        assert tw_rec.persistent.graph.get_node("t4_concept_cobalt") is None
+        assert tw_rec.persistent.graph.get_node("t4_concept_unrelated_seed") is not None
+    finally:
+        tw_rec.persistent.event_store.close()  # type: ignore[union-attr]
+
+
+def test_fr01_subprocess_crash_after_working_commit_before_terminal_event_completes(
+    tmp_path: Path,
+) -> None:
+    """Crash after durable working commit before terminal mark_committed must recognize committed EvidenceNode."""
+    import subprocess
+    import sys
+
+    p_db = tmp_path / "p_done.db"
+    w_db = tmp_path / "w_done.db"
+    child_code = f"""
+import os
+from hbllm.hcir.language.core.gateway import HCIRGateway
+from hbllm.hcir.language.core.semantic_frame import GroundedSemanticFrame
+from hbllm.hcir.language.core.turn_context import TurnContext
+from hbllm.hcir.language.english.parser import EnglishParser
+from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
+from hbllm.hcir.tier_types import WorkspaceTier
+from hbllm.hcir.workspace import HCIRWorkspaceState
+from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+tw = TieredWorkspace(persistent_store=SQLiteEventStore({str(p_db)!r}))
+w_ws = HCIRWorkspaceState(tier=WorkspaceTier.WORKING, event_store=SQLiteEventStore({str(w_db)!r}))
+gw = HCIRGateway(w_ws.graph, workspace=w_ws, tiered_workspace=tw)
+def _crash_before_mark_committed(*args, **kwargs):
+    os._exit(1)
+gw.tx_coordinator.mark_committed = _crash_before_mark_committed
+frame = EnglishParser().parse("Nickel is a metal.")
+ctx = TurnContext(tenant_id="default", speaker_id="alice", idempotency_key="crash-term-1")
+gw.process_assertion(GroundedSemanticFrame(frame=frame, grounding_success=True), turn_context=ctx)
+"""
+    proc = subprocess.run([sys.executable, "-c", child_code], check=False)
+    assert proc.returncode != 0
+
+    from hbllm.hcir.language.core.tx_journal import CrossTierSagaCoordinator
+    from hbllm.hcir.tier_types import WorkspaceTier
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    tw_rec = TieredWorkspace(persistent_store=SQLiteEventStore(str(p_db)))
+    w_rec = HCIRWorkspaceState(tier=WorkspaceTier.WORKING, event_store=SQLiteEventStore(str(w_db)))
+    try:
+        coord_rec = CrossTierSagaCoordinator()
+        summary = coord_rec.reconcile_incomplete_sagas(
+            tw_rec.persistent,
+            working_ws=w_rec,
+            grant=tw_rec.system_grant,
+        )
+        assert summary["committed"] == 1
+        assert summary["compensated"] == 0
+        assert tw_rec.persistent.graph.get_node("t4_concept_nickel") is not None
+        gw_rec = HCIRGateway(w_rec.graph, workspace=w_rec, tiered_workspace=tw_rec)
+        retry_ev = gw_rec.process_assertion(
+            _build_grounded("Nickel is a metal."),
+            turn_context=TurnContext(
+                tenant_id="default", speaker_id="alice", idempotency_key="crash-term-1"
+            ),
+        )
+        assert retry_ev.properties.get("tx_saga_id")
+    finally:
+        tw_rec.persistent.event_store.close()  # type: ignore[union-attr]
+        w_rec.event_store.close()  # type: ignore[union-attr]
+
+
+def test_fr01_ledger_unavailable_idempotency_conflict_and_concurrent_writer_b(
+    tmp_path: Path,
+) -> None:
+    """Prove durable ledger errors fail closed, conflicting idempotency digests reject, and concurrent writer B is caught."""
+    tw = _make_tiered(tmp_path, persistent_sqlite=True)
+    try:
+        gw = HCIRGateway(tw.working_state.graph, workspace=tw.working_state, tiered_workspace=tw)
+
+        # 1. Durable ledger write failure must NOT succeed silently
+        orig_rec = tw.persistent.snapshot_manager.record_kernel_event
+
+        def _broken_ledger(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("disk full on saga ledger")
+
+        tw.persistent.snapshot_manager.record_kernel_event = _broken_ledger  # type: ignore[method-assign]
+        try:
+            with pytest.raises(HCIRPersistenceError, match="ledger write failed"):
+                gw.process_assertion(
+                    _build_grounded("Zinc is a metal."),
+                    turn_context=TurnContext(
+                        tenant_id="default", speaker_id="alice", idempotency_key="k-ledger-fail"
+                    ),
+                )
+        finally:
+            tw.persistent.snapshot_manager.record_kernel_event = orig_rec  # type: ignore[method-assign]
+
+        # 2. Idempotency key reused with DIFFERENT payload digest must raise conflict
+        ev1 = gw.process_assertion(
+            _build_grounded("Zinc is a metal."),
+            turn_context=TurnContext(
+                tenant_id="default", speaker_id="alice", idempotency_key="k-idem-payload"
+            ),
+        )
+        assert ev1 is not None
+        with pytest.raises(HCIRPersistenceError, match="conflicting payload digest"):
+            gw.process_assertion(
+                _build_grounded("Zinc is a gas."),
+                turn_context=TurnContext(
+                    tenant_id="default", speaker_id="alice", idempotency_key="k-idem-payload"
+                ),
+            )
+
+        # 3. Same-item concurrent writer B caught by expected_before_digests inside batch lock BEFORE mutating
+        b_node = ConceptNode(id="t4_concept_race_item", label="original", domain="seed")
+        tw.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=b_node.id, node_data=b_node.model_dump()
+                )
+            ],
+            author="writer_a",
+            grant=tw.system_grant,
+        )
+        from hbllm.hcir.language.core.tx_journal import _serialize_model, canonical_item_digest
+
+        stale_digest = canonical_item_digest(_serialize_model(b_node))
+        # Writer B mutates node before Writer A enters persistent commit
+        b_mut = b_node.model_copy(update={"label": "writer_b_won"})
+        tw.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=b_mut.id, node_data=b_mut.model_dump()
+                )
+            ],
+            author="writer_b",
+            grant=tw.system_grant,
+        )
+        saga_race = gw.tx_coordinator.begin_saga(
+            tw.persistent, tenant_id="default", idempotency_key="k-race-lock"
+        )
+        with pytest.raises(HCIRPersistenceError, match="concurrent_modification_before_commit"):
+            gw._persistent_commit(
+                tw.persistent,
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=b_node.id,
+                        node_data=b_node.model_copy(
+                            update={"label": "writer_a_stale"}
+                        ).model_dump(),
+                    )
+                ],
+                grant=tw.system_grant,
+                saga=saga_race,
+                expected_before_digests={("node", b_node.id): stale_digest},
+            )
+        cur = tw.persistent.graph.get_node("t4_concept_race_item")
+        assert cur is not None and cur.label == "writer_b_won"
+    finally:
+        tw.persistent.event_store.close()  # type: ignore[union-attr]
+
+
+def test_fr01_edge_only_op_inverse_crash_and_same_source_ontology_cas(tmp_path: Path) -> None:
+    """Prove edge-only ops (edge without edge_id), post-inverse crash recovery, and full-row ontology CAS."""
+    tw = _make_tiered(tmp_path, persistent_sqlite=True)
+    onto = LexicalOntologyStore(tmp_path / "onto_cas.db")
+    try:
+        gw = HCIRGateway(
+            tw.working_state.graph,
+            workspace=tw.working_state,
+            tiered_workspace=tw,
+            ontology_store=onto,
+        )
+        # 1. Edge-only TransactionOperation(edge=HCIREdge(...), edge_id=None) is captured & compensated
+        n1 = ConceptNode(id="t4_concept_e1", label="e1", domain="test")
+        n2 = ConceptNode(id="t4_concept_e2", label="e2", domain="test")
+        tw.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=n1.id, node_data=n1.model_dump()
+                ),
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE, node_id=n2.id, node_data=n2.model_dump()
+                ),
+            ],
+            author="seed",
+            grant=tw.system_grant,
+        )
+        edge_only = HCIREdge(
+            id="t4_edge_only_case",
+            edge_type=HCIREdgeType.CAUSES,
+            sources=[n1.id],
+            targets=[n2.id],
+        )
+        saga_e = gw.tx_coordinator.begin_saga(
+            tw.persistent, tenant_id="default", idempotency_key="edge-only-1"
+        )
+        gw._persistent_commit(
+            tw.persistent,
+            [TransactionOperation(op=TransactionOp.UPSERT_EDGE, edge=edge_only)],
+            grant=tw.system_grant,
+            saga=saga_e,
+        )
+        assert tw.persistent.graph.get_edge("t4_edge_only_case") is not None
+        ok_comp, _ = gw.tx_coordinator.compensate_saga(tw.persistent, saga_e, grant=tw.system_grant)
+        assert ok_comp
+        assert tw.persistent.graph.get_edge("t4_edge_only_case") is None
+
+        # 2. Simulate post-INVERSE_COMMITTED crash followed by unrelated third writer update
+        # (compensation in COMPENSATING state must NOT clobber later writes when original entry already absent)
+        saga_inv = gw.tx_coordinator.begin_saga(
+            tw.persistent, tenant_id="default", idempotency_key="inv-crash-1"
+        )
+        third_node = ConceptNode(id="t4_concept_third", label="third_v1", domain="test")
+        gw._persistent_commit(
+            tw.persistent,
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=third_node.id,
+                    node_data=third_node.model_dump(),
+                )
+            ],
+            grant=tw.system_grant,
+            saga=saga_inv,
+        )
+        # Inverse runs atomically, then third writer writes the node cleanly with new label
+        ok_c2, _ = gw.tx_coordinator.compensate_saga(tw.persistent, saga_inv, grant=tw.system_grant)
+        assert ok_c2
+        writer3 = ConceptNode(id="t4_concept_third", label="third_v3_keep", domain="test")
+        tw.persistent.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=writer3.id,
+                    node_data=writer3.model_dump(),
+                )
+            ],
+            author="third_writer",
+            grant=tw.system_grant,
+        )
+        # Force saga back into COMPENSATING and replay reconciliation -> must NOT delete writer3
+        saga_inv.state = SagaState.COMPENSATING
+        saga_inv.inverse_committed = True
+        ok_c3, rep3 = gw.tx_coordinator.compensate_saga(
+            tw.persistent, saga_inv, grant=tw.system_grant
+        )
+        assert not ok_c3 and rep3
+        kept = tw.persistent.graph.get_node("t4_concept_third")
+        assert kept is not None and kept.label == "third_v3_keep"
+
+        # 3. Same-source concurrent modification in ontology_store caught by full-row CAS
+        from types import SimpleNamespace
+
+        rec_a = SimpleNamespace(
+            language="en",
+            lemma="xenon_cas",
+            pos="noun",
+            hypernyms=[],
+            synonyms=[],
+            thematic_roles=[],
+            definition="writer A def",
+            domain="t4",
+            frequency=0,
+        )
+        snaps: dict[str, Any] = {}
+        onto.upsert_many([rec_a], source="hcir_language_gateway", snapshot_out=snaps)
+        # Another writer using the EXACT SAME source label modifies the definition
+        rec_b = SimpleNamespace(
+            language="en",
+            lemma="xenon_cas",
+            pos="noun",
+            hypernyms=[],
+            synonyms=[],
+            thematic_roles=[],
+            definition="writer B same-source override",
+            domain="t4",
+            frequency=0,
+        )
+        onto.upsert_many([rec_b], source="hcir_language_gateway", preserve_existing=False)
+        reverted, o_conflicts = onto.compensate_records(
+            snaps, expected_source="hcir_language_gateway"
+        )
+        assert reverted == 0
+        assert any(c["item_kind"] == "ontology_entry" for c in o_conflicts)
+        assert (
+            onto.lookup("xenon_cas", language="en")[0].definition == "writer B same-source override"
+        )
+    finally:
+        onto.close()
+        tw.persistent.event_store.close()  # type: ignore[union-attr]

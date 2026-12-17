@@ -820,6 +820,13 @@ class ResponseVerifier:
         repaired_flag = bool(res["repaired"])
         claim_prec = float(res["claim_precision"])
         claim_cov = float(res["claim_coverage"])
+        remaining_unrepaired = list(res.get("remaining_unrepaired") or ())
+        if auto_repair and (repaired_flag or unsupported or contradictions):
+            post_res = verify_response_output(current, plan, auto_repair=False)
+            remaining_unrepaired.extend(post_res["unsupported_claims"])
+            remaining_unrepaired.extend(post_res["contradictions"])
+            remaining_unrepaired.extend(post_res["format_violations"])
+            claim_cov = float(post_res["claim_coverage"])
 
         # Length bounds check: enforce max_words strictly; enforce min_words only up to claim capacity (no fake padding)
         length_violations: list[str] = []
@@ -834,11 +841,13 @@ class ResponseVerifier:
                 length_violations.append(f"Word count {wc} exceeds max_words={plan.max_words}")
 
         checks_total = 5
+        eff_unsupported = remaining_unrepaired if auto_repair else unsupported
+        eff_contradictions = [] if auto_repair else contradictions
         failed_dims = sum(
             bool(x)
             for x in (
-                unsupported if not auto_repair else [],
-                contradictions if not auto_repair else [],
+                eff_unsupported,
+                eff_contradictions,
                 format_violations,
                 creative_violations,
                 length_violations,
@@ -849,8 +858,9 @@ class ResponseVerifier:
             format_violations
             or creative_violations
             or length_violations
-            or (unsupported and not auto_repair)
-            or (contradictions and not auto_repair)
+            or eff_unsupported
+            or eff_contradictions
+            or (bool(plan.required_claims) and claim_cov <= 0.0 and claim_prec <= 0.0)
         )
         return current, ResponseVerificationReport(
             passed=passed,

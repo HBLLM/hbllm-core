@@ -226,12 +226,14 @@ class LexicalOntologyStore:
         *,
         source: str = "",
         preserve_existing: bool = False,
+        snapshot_out: dict[str, Any] | None = None,
     ) -> tuple[int, int]:
         """Bulk-upsert lexical records and hypernym edges in one SQLite transaction."""
+        records_list = list(records)
         entry_rows: list[tuple[str, str, str, str, str, str, str, str, str, int]] = []
         edge_rows: list[tuple[str, str, str, str]] = []
 
-        for rec in records:
+        for rec in records_list:
             lemma = str(rec.lemma).strip().lower()
             if not lemma:
                 continue
@@ -289,6 +291,7 @@ class LexicalOntologyStore:
         )
 
         with self._conn:
+            before_snaps = self.snapshot_records(records_list) if snapshot_out is not None else None
             self._conn.executemany(
                 f"""
                 INSERT INTO lexical_entries (
@@ -307,6 +310,27 @@ class LexicalOntologyStore:
                     """,
                     edge_rows,
                 )
+            if snapshot_out is not None and before_snaps is not None:
+                after_snaps = self.snapshot_records(records_list)
+                after_entries = {tuple(x["key"]): x["before"] for x in after_snaps["entries"]}
+                after_edges = {tuple(x["key"]): x["before"] for x in after_snaps["edges"]}
+                snapshot_out.clear()
+                snapshot_out["entries"] = [
+                    {
+                        "key": x["key"],
+                        "before": x["before"],
+                        "after": after_entries.get(tuple(x["key"])),
+                    }
+                    for x in before_snaps["entries"]
+                ]
+                snapshot_out["edges"] = [
+                    {
+                        "key": x["key"],
+                        "before": x["before"],
+                        "after": after_edges.get(tuple(x["key"])),
+                    }
+                    for x in before_snaps["edges"]
+                ]
         self._trusted_cache.clear()
         self._freq_cache.clear()
         self._lookup_cache.clear()
@@ -388,6 +412,7 @@ class LexicalOntologyStore:
             for item in snapshots.get("edges", []):
                 lang, child, parent = item["key"]
                 before = item.get("before")
+                after = item.get("after")
                 cur_row = self._conn.execute(
                     "SELECT language, child, parent, source FROM hypernym_edges WHERE language = ? AND child = ? AND parent = ?",
                     (lang, child, parent),
@@ -395,7 +420,17 @@ class LexicalOntologyStore:
                 if before is None:
                     if cur_row is None:
                         continue
-                    if str(cur_row[3]) != expected_source:
+                    if after is not None:
+                        if list(cur_row) != list(after):
+                            conflicts.append(
+                                {
+                                    "item_kind": "ontology_edge",
+                                    "item_id": f"{lang}:{child}->{parent}",
+                                    "reason": "cas_conflict:concurrent_ontology_edge_write",
+                                }
+                            )
+                            continue
+                    elif str(cur_row[3]) != expected_source:
                         conflicts.append(
                             {
                                 "item_kind": "ontology_edge",
@@ -404,14 +439,16 @@ class LexicalOntologyStore:
                             }
                         )
                         continue
-                    self._conn.execute(
+                    res_del = self._conn.execute(
                         "DELETE FROM hypernym_edges WHERE language = ? AND child = ? AND parent = ? AND source = ?",
-                        (lang, child, parent, expected_source),
+                        (lang, child, parent, str(cur_row[3])),
                     )
-                    reverted += 1
+                    if res_del.rowcount:
+                        reverted += 1
             for item in snapshots.get("entries", []):
                 lang, lemma, pos = item["key"]
                 before = item.get("before")
+                after = item.get("after")
                 cur_row = self._conn.execute(
                     """
                     SELECT language, lemma, pos, definition, hypernyms_json, synonyms_json,
@@ -423,7 +460,17 @@ class LexicalOntologyStore:
                 if before is None:
                     if cur_row is None:
                         continue
-                    if str(cur_row[8]) != expected_source:
+                    if after is not None:
+                        if list(cur_row) != list(after):
+                            conflicts.append(
+                                {
+                                    "item_kind": "ontology_entry",
+                                    "item_id": f"{lang}:{lemma}:{pos}",
+                                    "reason": "cas_conflict:concurrent_ontology_entry_write",
+                                }
+                            )
+                            continue
+                    elif str(cur_row[8]) != expected_source:
                         conflicts.append(
                             {
                                 "item_kind": "ontology_entry",
@@ -432,15 +479,31 @@ class LexicalOntologyStore:
                             }
                         )
                         continue
-                    self._conn.execute(
-                        "DELETE FROM lexical_entries WHERE language = ? AND lemma = ? AND pos = ? AND source = ?",
-                        (lang, lemma, pos, expected_source),
+                    res_del = self._conn.execute(
+                        """
+                        DELETE FROM lexical_entries
+                        WHERE language = ? AND lemma = ? AND pos = ?
+                          AND definition = ? AND hypernyms_json = ? AND synonyms_json = ?
+                          AND thematic_roles_json = ? AND domain = ? AND source = ? AND frequency = ?
+                        """,
+                        tuple(cur_row),
                     )
-                    reverted += 1
+                    if res_del.rowcount:
+                        reverted += 1
                 else:
-                    if cur_row is not None and list(cur_row) != list(before):
-                        # Only restore if our source owns current row or restore preserved fields
-                        if str(cur_row[8]) not in (expected_source, str(before[8])):
+                    if cur_row is None:
+                        conflicts.append(
+                            {
+                                "item_kind": "ontology_entry",
+                                "item_id": f"{lang}:{lemma}:{pos}",
+                                "reason": "cas_conflict:concurrent_ontology_entry_delete",
+                            }
+                        )
+                        continue
+                    if list(cur_row) == list(before):
+                        continue
+                    if after is not None:
+                        if list(cur_row) != list(after):
                             conflicts.append(
                                 {
                                     "item_kind": "ontology_entry",
@@ -449,27 +512,36 @@ class LexicalOntologyStore:
                                 }
                             )
                             continue
-                        self._conn.execute(
-                            """
-                            UPDATE lexical_entries
-                            SET definition = ?, hypernyms_json = ?, synonyms_json = ?,
-                                thematic_roles_json = ?, domain = ?, source = ?, frequency = ?
-                            WHERE language = ? AND lemma = ? AND pos = ?
-                            """,
-                            (
-                                before[3],
-                                before[4],
-                                before[5],
-                                before[6],
-                                before[7],
-                                before[8],
-                                int(before[9]),
-                                lang,
-                                lemma,
-                                pos,
-                            ),
+                    elif str(cur_row[8]) not in (expected_source, str(before[8])):
+                        conflicts.append(
+                            {
+                                "item_kind": "ontology_entry",
+                                "item_id": f"{lang}:{lemma}:{pos}",
+                                "reason": "cas_conflict:concurrent_ontology_entry_update",
+                            }
                         )
-                        reverted += 1
+                        continue
+                    self._conn.execute(
+                        """
+                        UPDATE lexical_entries
+                        SET definition = ?, hypernyms_json = ?, synonyms_json = ?,
+                            thematic_roles_json = ?, domain = ?, source = ?, frequency = ?
+                        WHERE language = ? AND lemma = ? AND pos = ?
+                        """,
+                        (
+                            before[3],
+                            before[4],
+                            before[5],
+                            before[6],
+                            before[7],
+                            before[8],
+                            int(before[9]),
+                            lang,
+                            lemma,
+                            pos,
+                        ),
+                    )
+                    reverted += 1
         if reverted:
             self._clear_all_caches()
             self._revision += 1

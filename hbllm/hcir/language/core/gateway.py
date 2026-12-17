@@ -187,12 +187,36 @@ class HCIRGateway:
         grant: Any = None,
         turn_context: Any | None = None,
         saga: LanguageTxSagaRecord | None = None,
+        expected_before_digests: dict[tuple[str, str], str] | None = None,
     ) -> Any:
         """Commit to a persistent-tier workspace, raising ``HCIRPersistenceError`` on failure."""
+        import uuid as _uuid
+
         from hbllm.hcir.kernel.contracts import HCIRPersistenceError
         from hbllm.hcir.language.core.turn_context import commit_language_operations
 
-        prepared = self._tx_coordinator.capture_before_images(p_ws, ops) if saga is not None else []
+        prep_box: dict[str, Any] = {}
+        step_tag = f"gw_{_uuid.uuid4().hex[:8]}"
+        precond_fn = None
+        tx_meta: dict[str, Any] | None = None
+        if saga is not None:
+            tx_meta = {
+                "language_tx_saga_id": saga.saga_id,
+                "language_tx_step_tag": step_tag,
+                "idempotency_key": saga.idempotency_key,
+            }
+
+            def _locked_prepare() -> None:
+                prep_box["entries"] = self._tx_coordinator.prepare_batch_in_lock(
+                    p_ws,
+                    saga,
+                    ops,
+                    expected_before_digests=expected_before_digests,
+                    step_tag=step_tag,
+                )
+
+            precond_fn = _locked_prepare
+
         try:
             tx = commit_language_operations(
                 p_ws,
@@ -201,12 +225,15 @@ class HCIRGateway:
                 author="hcir_language_gateway",
                 capability_name="language.persistent_write",
                 grant=grant,
+                metadata=tx_meta,
+                storage_precondition=precond_fn,
             )
         except HCIRPersistenceError:
             raise
         except Exception as exc:
             raise HCIRPersistenceError("", f"persistent commit raised: {exc}") from exc
         self._check_commit(tx, persistent=True, strict=self._is_strict_workspace(p_ws))
+        prepared = prep_box.get("entries") or []
         if saga is not None and prepared:
             self._tx_coordinator.record_committed_batch(p_ws, saga, prepared, tx)
         return tx
@@ -519,7 +546,20 @@ class HCIRGateway:
         from hbllm.hcir.kernel.contracts import HCIRPersistenceError
         from hbllm.hcir.language.core.turn_context import commit_language_operations
 
-        def _commit_working_tier(*, require_strict: bool = False) -> None:
+        def _commit_working_tier(
+            *, require_strict: bool = False, saga_rec: LanguageTxSagaRecord | None = None
+        ) -> None:
+            w_meta: dict[str, Any] | None = None
+            if saga_rec is not None:
+                evidence.properties["tx_saga_id"] = saga_rec.saga_id
+                if isinstance(working_ops[0].node_data, dict):
+                    working_ops[0].node_data.setdefault("properties", {})["tx_saga_id"] = (
+                        saga_rec.saga_id
+                    )
+                w_meta = {
+                    "language_tx_saga_id": saga_rec.saga_id,
+                    "planned_evidence_id": evidence.id,
+                }
             try:
                 tx = commit_language_operations(
                     self._workspace,
@@ -528,6 +568,7 @@ class HCIRGateway:
                     author="hcir_language_gateway",
                     capability_name="language.assert",
                     tenant_id=tenant_id,
+                    metadata=w_meta,
                 )
             except HCIRPersistenceError:
                 raise
@@ -572,6 +613,10 @@ class HCIRGateway:
         concept_rel = (
             "has_property" if frame.predicate == "is_property" else (frame.predicate or "")
         )
+        from contextlib import nullcontext
+
+        from hbllm.hcir.language.core.tx_journal import canonical_request_digest
+
         saga: LanguageTxSagaRecord | None = None
         persistent_comp_ws: Any | None = None
         persistent_comp_grant: Any | None = None
@@ -580,405 +625,127 @@ class HCIRGateway:
             if turn_context is not None
             else ""
         )
+        eff_principal = (
+            turn_context.effective_principal_id()
+            if turn_context is not None
+            and callable(getattr(turn_context, "effective_principal_id", None))
+            else ""
+        )
         p_ws_candidate = (
             getattr(self._tiered_workspace, "persistent", None)
             if self._tiered_workspace is not None
             else None
         )
-        if p_ws_candidate is not None and eff_idempotency:
-            existing_ev = self._tx_coordinator.check_idempotent(
-                p_ws_candidate,
-                self._workspace,
-                idempotency_key=eff_idempotency,
+        req_digest = canonical_request_digest(
+            {
+                "tenant_id": tenant_id,
+                "principal_id": eff_principal,
+                "speaker": speaker,
+                "claim": claim_str,
+                "predicate": frame.predicate or "",
+                "polarity": bool(getattr(frame.metadata, "polarity", True)),
+                "subject": subject_name,
+                "obj": effective_obj,
+                "raw_text": getattr(frame.metadata, "raw_text", "") or claim_str,
+            }
+        )
+        idem_cm = (
+            self._tx_coordinator.key_lock(
                 tenant_id=tenant_id,
-                ontology_store=self._ontology_store,
-                grant=getattr(self._tiered_workspace, "system_grant", None),
-                turn_context=turn_context,
+                principal_id=eff_principal,
+                workspace_id=self._tx_coordinator._ws_id(p_ws_candidate or self._workspace),
+                idempotency_key=eff_idempotency,
             )
-            if existing_ev is not None:
-                return existing_ev  # type: ignore[return-value]
+            if (p_ws_candidate is not None and eff_idempotency)
+            else nullcontext()
+        )
+        with idem_cm:
+            if p_ws_candidate is not None and eff_idempotency:
+                existing_ev = self._tx_coordinator.check_idempotent(
+                    p_ws_candidate,
+                    self._workspace,
+                    idempotency_key=eff_idempotency,
+                    tenant_id=tenant_id,
+                    principal_id=eff_principal,
+                    request_digest=req_digest,
+                    ontology_store=self._ontology_store,
+                    grant=getattr(self._tiered_workspace, "system_grant", None),
+                    turn_context=turn_context,
+                )
+                if existing_ev is not None:
+                    return existing_ev  # type: ignore[return-value]
 
-        try:
-            if (
-                concept_rel
-                and not is_spatial_only
-                and subject_name
-                and effective_obj
-                and self._tiered_workspace is not None
-            ):
-                p_ws = p_ws_candidate or self._workspace
-                grant = self._tiered_workspace.system_grant
+            try:
                 if (
-                    p_ws is not None
-                    and p_ws is not self._workspace
-                    and hasattr(p_ws, "commit_operations")
+                    concept_rel
+                    and not is_spatial_only
+                    and subject_name
+                    and effective_obj
+                    and self._tiered_workspace is not None
                 ):
-                    persistent_comp_ws = p_ws
-                    persistent_comp_grant = grant
-                    saga = self._tx_coordinator.begin_saga(
-                        p_ws,
-                        tenant_id=tenant_id,
-                        idempotency_key=eff_idempotency,
-                        author="hcir_language_gateway",
-                    )
-                if p_ws is not None and hasattr(p_ws, "commit_operations"):
-                    raw_sent = getattr(frame.metadata, "raw_text", "") or claim_str
-                    is_negated = not getattr(frame.metadata, "polarity", True)
-                    from hbllm.hcir.language.english.morphology import singularize_noun
-                    from hbllm.hcir.language.reading_curriculum import _extract_np_modifiers
-
-                    s_raw_clean = subject_name.lower().replace(" ", "_")
-                    subj_raw_surface = (getattr(subject_ref, "raw_text", "") or "").strip()
-                    is_proper_s_name = bool(
-                        subj_raw_surface
-                        and subj_raw_surface[0].isupper()
-                        and not subj_raw_surface.lower().startswith(("a ", "an ", "the "))
-                        and s_raw_clean.endswith(("as", "os"))
-                    )
-                    s_clean = s_raw_clean if is_proper_s_name else singularize_noun(s_raw_clean)
-                    o_raw_clean = effective_obj.lower().replace(" ", "_")
-                    o_clean = (
-                        o_raw_clean
-                        if concept_rel == "has_property"
-                        else singularize_noun(o_raw_clean)
-                    )
-
-                    mod_pairs: list[tuple[str, str]] = []
-                    if concept_rel == "is_a" and object_ref and object_ref.raw_text:
-                        mod_pairs.extend(_extract_np_modifiers(object_ref.raw_text))
-                    if concept_rel != "has_property":
-                        for extra_ref in (
-                            frame.get_role(ThematicRole.LOCATION),
-                            frame.get_role(ThematicRole.DESTINATION),
-                            frame.get_role(ThematicRole.INSTRUMENT),
-                        ):
-                            if extra_ref and extra_ref.concept_name:
-                                prep = str(extra_ref.properties.get("prep", "")).strip().lower()
-                                tgt_c = singularize_noun(
-                                    extra_ref.concept_name.lower().replace(" ", "_")
-                                )
-                                if prep and tgt_c:
-                                    mod_pairs.append((prep, tgt_c))
-
-                    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-
-                    if not is_negated:
-                        # Retract any prior contradiction edges or negative beliefs for clean belief revision
-                        p_graph = getattr(p_ws, "graph", None)
-                        if p_graph is not None:
-                            src_id = f"t4_concept_{s_clean}"
-                            dst_id = f"t4_concept_{o_clean}"
-                            retract_ops: list[TransactionOperation] = []
-                            foreign_neg = False
-                            for edge in list(p_graph.edges_from(src_id)):
-                                if any(t == dst_id for t in edge.targets):
-                                    rel = str(edge.properties.get("relation", "")).lower()
-                                    etype = getattr(
-                                        edge.edge_type, "value", str(edge.edge_type)
-                                    ).lower()
-                                    ed_spk = str(edge.properties.get("speaker", "") or "")
-                                    if etype == "contradicts" and ed_spk not in ("", speaker):
-                                        foreign_neg = True
-                                        continue
-                                    if (
-                                        etype == "contradicts"
-                                        or rel == f"not_{concept_rel}"
-                                        or rel == concept_rel
-                                    ):
-                                        retract_ops.append(
-                                            TransactionOperation(
-                                                op=TransactionOp.REMOVE_EDGE,
-                                                edge_id=edge.id,
-                                            )
-                                        )
-                            # Also check reverse edges for contradiction
-                            for edge in list(p_graph.edges_from(dst_id)):
-                                if any(t == src_id for t in edge.targets):
-                                    etype = getattr(
-                                        edge.edge_type, "value", str(edge.edge_type)
-                                    ).lower()
-                                    ed_spk = str(edge.properties.get("speaker", "") or "")
-                                    if etype == "contradicts" and ed_spk not in ("", speaker):
-                                        foreign_neg = True
-                                        continue
-                                    if etype == "contradicts":
-                                        retract_ops.append(
-                                            TransactionOperation(
-                                                op=TransactionOp.REMOVE_EDGE,
-                                                edge_id=edge.id,
-                                            )
-                                        )
-                            for c_eid in (
-                                f"t4_contradicts_{src_id}__{dst_id}",
-                                f"t4_contradicts_{src_id}__{dst_id}__not_{concept_rel}",
-                            ):
-                                c_edge = (
-                                    p_graph.get_edge(c_eid)
-                                    if getattr(p_graph, "get_edge", None)
-                                    else None
-                                )
-                                if c_edge is not None and str(
-                                    c_edge.properties.get("speaker", "") or ""
-                                ) in ("", speaker):
-                                    retract_ops.append(
-                                        TransactionOperation(
-                                            op=TransactionOp.REMOVE_EDGE,
-                                            edge_id=c_eid,
-                                        )
-                                    )
-                            neg_b_id = f"t4_belief_{s_clean}_not_{concept_rel}_{o_clean}"
-                            if p_graph.get_node(neg_b_id) is not None and not foreign_neg:
-                                retract_ops.append(
-                                    TransactionOperation(
-                                        op=TransactionOp.REMOVE_NODE,
-                                        node_id=neg_b_id,
-                                    )
-                                )
-                            if retract_ops:
-                                self._persistent_commit(
-                                    p_ws,
-                                    retract_ops,
-                                    grant=grant,
-                                    turn_context=turn_context,
-                                    saga=saga,
-                                )
-
-                        from hbllm.hcir.language.reading_curriculum import (
-                            ExtractedProposition,
-                            commit_propositions,
-                        )
-
-                        props_to_commit = [
-                            ExtractedProposition(
-                                subject=s_clean,
-                                relation=concept_rel,
-                                obj=o_clean,
-                                source_file="dialogue_assertion",
-                                sentence=raw_sent,
-                                polarity=True,
-                                modifiers=tuple(mod_pairs),
-                            )
-                        ]
-                        inf_verb = (
-                            str(object_ref.properties.get("infinitive_verb", "")).strip().lower()
-                            if object_ref and object_ref.properties
-                            else ""
-                        )
-                        if inf_verb and concept_rel == "causes":
-                            props_to_commit.append(
-                                ExtractedProposition(
-                                    subject=s_clean,
-                                    relation="causes",
-                                    obj=f"{o_clean}_{inf_verb}",
-                                    source_file="dialogue_assertion",
-                                    sentence=raw_sent,
-                                )
-                            )
-                            props_to_commit.append(
-                                ExtractedProposition(
-                                    subject=s_clean,
-                                    relation="causes",
-                                    obj=inf_verb,
-                                    source_file="dialogue_assertion",
-                                    sentence=raw_sent,
-                                )
-                            )
-
-                        try:
-                            active_saga = saga
-                            active_pws = p_ws
-                            commit_propositions(
-                                props_to_commit,
-                                active_pws,
-                                ontology_store=self._ontology_store,
-                                grant=grant,
-                                author="hcir_language_gateway",
-                                strict=True,
-                                turn_context=turn_context,
-                                on_batch_prepare=(
-                                    (
-                                        lambda ops, _ws=active_pws: (
-                                            self._tx_coordinator.capture_before_images(_ws, ops)
-                                        )
-                                    )
-                                    if active_saga is not None
-                                    else None
-                                ),
-                                on_batch_committed=(
-                                    (
-                                        lambda _ops, prep, tx, _ws=active_pws, _sg=active_saga: (
-                                            self._tx_coordinator.record_committed_batch(
-                                                _ws, _sg, prep, tx
-                                            )
-                                        )
-                                    )
-                                    if active_saga is not None
-                                    else None
-                                ),
-                                on_store_committed=(
-                                    (
-                                        lambda snaps, src, _ws=active_pws, _sg=active_saga: (
-                                            self._tx_coordinator.record_ontology_write(
-                                                _ws, _sg, snaps, src
-                                            )
-                                        )
-                                    )
-                                    if active_saga is not None
-                                    else None
-                                ),
-                            )
-                        except HCIRPersistenceError:
-                            raise
-                        except Exception as exc:
-                            raise HCIRPersistenceError(
-                                "", f"proposition commit failed: {exc}"
-                            ) from exc
-                    else:
-                        from hbllm.hcir.graph import BeliefNode, ConceptNode
-
-                        src_id = f"t4_concept_{s_clean}"
-                        dst_id = f"t4_concept_{o_clean}"
-                        tx_ops: list[TransactionOperation] = []
-
-                        # Ensure concept nodes exist (without erasing existing definitions)
-                        p_graph = getattr(p_ws, "graph", None)
-                        for term, cid in ((s_clean, src_id), (o_clean, dst_id)):
-                            display = term.replace("_", " ")
-                            existing_n = p_graph.get_node(cid) if p_graph is not None else None
-                            existing_def = (
-                                getattr(existing_n, "definition", None)
-                                if existing_n is not None
-                                else None
-                            )
-                            if existing_def:
-                                continue
-                            cnode = ConceptNode(
-                                id=cid,
-                                label=display,
-                                domain="dialogue_negation",
-                                tags=["t4_negation", display],
-                            )
-                            tx_ops.append(
-                                TransactionOperation(
-                                    op=TransactionOp.UPSERT_NODE,
-                                    node_id=cnode.id,
-                                    node_data=cnode.model_dump(),
-                                )
-                            )
-
-                        # Retract existing positive edges between src_id and dst_id, but never
-                        # another speaker's assertion and never a different predicate.
-                        foreign_pos = self._has_foreign_positive_evidence(
-                            subject_name, frame.predicate or "", obj_desc, speaker
-                        )
-                        if p_graph is not None and not foreign_pos:
-                            for edge in list(p_graph.edges_from(src_id)):
-                                if any(t == dst_id for t in edge.targets):
-                                    rel = str(edge.properties.get("relation", "")).lower()
-                                    etype = getattr(
-                                        edge.edge_type, "value", str(edge.edge_type)
-                                    ).lower()
-                                    mapped = self._predicate_to_edge_type(concept_rel)
-                                    mapped_val = (
-                                        getattr(mapped, "value", "").lower() if mapped else ""
-                                    )
-                                    if (rel and rel == concept_rel) or (
-                                        not rel and mapped_val and etype == mapped_val
-                                    ):
-                                        tx_ops.append(
-                                            TransactionOperation(
-                                                op=TransactionOp.REMOVE_EDGE,
-                                                edge_id=edge.id,
-                                            )
-                                        )
-
-                        # Retract existing positive belief node if any (same-speaker revision only)
-                        belief_id = f"t4_belief_{s_clean}_{concept_rel}_{o_clean}"
-                        if (
-                            p_graph is not None
-                            and not foreign_pos
-                            and p_graph.get_node(belief_id) is not None
-                        ):
-                            tx_ops.append(
-                                TransactionOperation(
-                                    op=TransactionOp.REMOVE_NODE,
-                                    node_id=belief_id,
-                                )
-                            )
-
-                        # Commit speaker-attributed contradiction edge
-                        edge_id = (
-                            f"t4_contradicts_{src_id}__{dst_id}__{speaker}"
-                            if foreign_pos
-                            else f"t4_contradicts_{src_id}__{dst_id}"
-                        )
-                        contra_edge = HCIREdge(
-                            id=edge_id,
-                            edge_type=HCIREdgeType.CONTRADICTS,
-                            sources=[src_id],
-                            targets=[dst_id],
-                            weight=1.0,
-                            properties={
-                                "relation": f"not_{concept_rel}",
-                                "polarity": False,
-                                "source_file": "dialogue_assertion",
-                                "sentence": raw_sent,
-                                "speaker": speaker,
-                            },
-                        )
-                        tx_ops.append(
-                            TransactionOperation(
-                                op=TransactionOp.UPSERT_EDGE,
-                                edge=contra_edge,
-                            )
-                        )
-
-                        # Commit negative belief node
-                        bnode = BeliefNode(
-                            id=f"t4_belief_{s_clean}_not_{concept_rel}_{o_clean}",
-                            statement=f"{s_clean.replace('_', ' ')} not_{concept_rel} {o_clean.replace('_', ' ')}",
-                            confidence=0.98,
-                            tags=["t4_negation", f"not_{concept_rel}"],
-                            properties={"sentence": raw_sent},
-                        )
-                        tx_ops.append(
-                            TransactionOperation(
-                                op=TransactionOp.UPSERT_NODE,
-                                node_id=bnode.id,
-                                node_data=bnode.model_dump(),
-                            )
-                        )
-
-                        self._persistent_commit(
+                    p_ws = p_ws_candidate or self._workspace
+                    grant = self._tiered_workspace.system_grant
+                    if (
+                        p_ws is not None
+                        and p_ws is not self._workspace
+                        and hasattr(p_ws, "commit_operations")
+                    ):
+                        persistent_comp_ws = p_ws
+                        persistent_comp_grant = grant
+                        saga = self._tx_coordinator.begin_saga(
                             p_ws,
-                            tx_ops,
+                            tenant_id=tenant_id,
+                            idempotency_key=eff_idempotency,
+                            principal_id=eff_principal,
+                            request_digest=req_digest,
+                            planned_evidence_id=evidence.id,
+                            author="hcir_language_gateway",
+                        )
+                    if p_ws is not None and hasattr(p_ws, "commit_operations"):
+                        from hbllm.hcir.language.core.tx_journal import persist_conceptual_assertion
+
+                        persist_conceptual_assertion(
+                            self,
+                            p_ws,
+                            subject_name=subject_name,
+                            subject_ref=subject_ref,
+                            effective_obj=effective_obj,
+                            object_ref=object_ref,
+                            obj_desc=obj_desc,
+                            concept_rel=concept_rel,
+                            raw_sent=getattr(frame.metadata, "raw_text", "") or claim_str,
+                            is_negated=not getattr(frame.metadata, "polarity", True),
+                            speaker=speaker,
+                            frame=frame,
                             grant=grant,
                             turn_context=turn_context,
                             saga=saga,
                         )
-            _commit_working_tier(require_strict=persistent_comp_ws is not None)
-            if persistent_comp_ws is not None and saga is not None:
-                self._tx_coordinator.mark_committed(
-                    persistent_comp_ws, saga, evidence_id=evidence.id
-                )
-        except Exception as exc:
-            if persistent_comp_ws is not None and saga is not None:
-                comp_ok, _repairs = self._tx_coordinator.compensate_saga(
-                    persistent_comp_ws,
-                    saga,
-                    ontology_store=self._ontology_store,
-                    grant=persistent_comp_grant,
-                    turn_context=turn_context,
-                    reason=str(exc) or "cross_tier_commit_failed",
-                )
-                if not comp_ok:
-                    raise HCIRPersistenceError(
-                        str(getattr(exc, "tx_id", "") or ""),
-                        f"{exc}; compensation_failed=REPAIR_REQUIRED({saga.saga_id}): {saga.error_detail}",
-                    ) from exc
-            if isinstance(exc, HCIRPersistenceError):
-                raise
-            raise HCIRPersistenceError("", f"conceptual persistent commit failed: {exc}") from exc
+                _commit_working_tier(require_strict=persistent_comp_ws is not None, saga_rec=saga)
+                if persistent_comp_ws is not None and saga is not None:
+                    self._tx_coordinator.mark_committed(
+                        persistent_comp_ws, saga, evidence_id=evidence.id
+                    )
+            except Exception as exc:
+                if persistent_comp_ws is not None and saga is not None:
+                    comp_ok, _repairs = self._tx_coordinator.compensate_saga(
+                        persistent_comp_ws,
+                        saga,
+                        ontology_store=self._ontology_store,
+                        grant=persistent_comp_grant,
+                        turn_context=turn_context,
+                        reason=str(exc) or "cross_tier_commit_failed",
+                    )
+                    if not comp_ok:
+                        raise HCIRPersistenceError(
+                            str(getattr(exc, "tx_id", "") or ""),
+                            f"{exc}; compensation_failed=REPAIR_REQUIRED({saga.saga_id}): {saga.error_detail}",
+                        ) from exc
+                if isinstance(exc, HCIRPersistenceError):
+                    raise
+                raise HCIRPersistenceError(
+                    "", f"conceptual persistent commit failed: {exc}"
+                ) from exc
         return evidence
 
     # ── Compositional MeaningIR Lowering (ADR 0019 / Work Package B) ──
@@ -1011,6 +778,14 @@ class HCIRGateway:
                     graphs.append(g)
         for g in graphs:
             for node in g.nodes_by_type(HCIRNodeType.EVIDENCE):
+                lc_val = str(
+                    getattr(
+                        getattr(node, "lifecycle", None), "value", getattr(node, "lifecycle", "")
+                    )
+                    or ""
+                ).lower()
+                if lc_val in ("forgotten", "archived", "superseded"):
+                    continue
                 if getattr(node, "claim_id", "") != claim:
                     continue
                 tags = list(getattr(node, "tags", []) or [])
@@ -1022,7 +797,9 @@ class HCIRGateway:
 
     # ── Query: Epistemic State Resolution ─────────────────────────────
 
-    def process_query(self, grounded: GroundedSemanticFrame) -> CognitiveEpistemicState:
+    def process_query(
+        self, grounded: GroundedSemanticFrame, *, turn_context: Any | None = None
+    ) -> CognitiveEpistemicState:
         """Query HCIR world model and epistemics for a grounded question."""
         frame = grounded.frame
 
@@ -1031,12 +808,23 @@ class HCIRGateway:
 
         from hbllm.hcir.language.core.meaning_reasoning import evaluate_meaning_query
 
-        tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
+        tenant_id = (
+            (getattr(turn_context, "tenant_id", None) if turn_context is not None else None)
+            or getattr(self._workspace, "tenant_id", None)
+            or "default"
+        )
+        principal_id = (
+            turn_context.effective_principal_id()
+            if turn_context is not None
+            and callable(getattr(turn_context, "effective_principal_id", None))
+            else ""
+        )
         mir_eval = evaluate_meaning_query(
             self,
             meaning=getattr(frame, "meaning_ir", None),
             frame=frame,
             tenant_id=tenant_id,
+            principal_id=principal_id,
         )
         if mir_eval is not None:
             ans_text, ep_res = mir_eval
@@ -1275,10 +1063,20 @@ class HCIRGateway:
         cand_ids = {
             pfx for form in forms for pfx in (f"t4_concept_{form}", f"concept_{form}", form)
         }
+        blocked_cids: set[str] = set()
         for g in graphs:
             for cid in cand_ids:
-                if g.get_node(cid) is not None:
-                    ids.add(cid)
+                n = g.get_node(cid)
+                if n is not None:
+                    lc_val = str(
+                        getattr(getattr(n, "lifecycle", None), "value", getattr(n, "lifecycle", ""))
+                        or ""
+                    ).lower()
+                    if lc_val in ("forgotten", "archived", "superseded"):
+                        blocked_cids.add(cid)
+                    else:
+                        ids.add(cid)
+        ids -= blocked_cids
         if ids:
             return ids
 
@@ -1287,6 +1085,15 @@ class HCIRGateway:
         sing_sp = sing.replace("_", " ")
         for g in graphs:
             for node in g.nodes_by_type(HCIRNodeType.CONCEPT):
+                lc_val = str(
+                    getattr(
+                        getattr(node, "lifecycle", None), "value", getattr(node, "lifecycle", "")
+                    )
+                    or ""
+                ).lower()
+                if lc_val in ("forgotten", "archived", "superseded"):
+                    blocked_cids.add(node.id)
+                    continue
                 lbl = (
                     (getattr(node, "label", "") or getattr(node, "concept_name", "") or "")
                     .lower()
@@ -1294,7 +1101,7 @@ class HCIRGateway:
                 )
                 if lbl in (clean, clean_sp, sing, sing_sp):
                     ids.add(node.id)
-        return ids
+        return ids - blocked_cids
 
     def _collect_is_a_ancestors(
         self, seed_ids: set[str], graphs: list[Any], max_depth: int = 4

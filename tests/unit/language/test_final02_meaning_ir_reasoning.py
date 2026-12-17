@@ -225,3 +225,167 @@ def test_final02_temporal_qualifiers_and_attributed_reports() -> None:
         assert r_rep.epistemic_state.is_known is True
     finally:
         sys_obj.close()
+
+
+def test_fr03_forgotten_superseded_acl_grounding_and_relation_separation(tmp_path: Any) -> None:
+    """FR-03: Forgotten/superseded/ungrounded/ACL-restricted MeaningIR nodes never resurrect (even across restart); is_a != property."""
+    from pathlib import Path
+
+    from hbllm.hcir.graph import EvidenceNode
+    from hbllm.hcir.language.core.meaning_ir import (
+        EntitySpec,
+        IllocutionaryAct,
+        MeaningIR,
+        PropositionIR,
+    )
+    from hbllm.hcir.language.core.meaning_reasoning import (
+        _iter_tenant_meaning_nodes,
+        _preds_compatible,
+        build_meaning_ir_evidence_properties,
+    )
+    from hbllm.hcir.nodes import NodeLifecycle
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+
+    # 1. Relation family separation: "is a" must NOT conflate with "is property" / "has property"
+    assert _preds_compatible("is_a", "is a") is True
+    assert _preds_compatible("has_property", "is property") is True
+    assert _preds_compatible("is_a", "is property") is False
+    assert _preds_compatible("is a", "has property") is False
+
+    # 2. Assert quantified & compound MeaningIR facts into persistent-backed CognitiveSystem
+    mem_dir = Path(tmp_path) / "fr03_mem"
+    sys1 = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="fr03_w", tenant_id="t1", memory_dir=str(mem_dir), enable_grounding=False
+        )
+    )
+    try:
+        sys1.process_dialogue("All pumps use oil.", language="en")
+        r1 = sys1.process_dialogue("Do all pumps use oil?", language="en")
+        assert r1.epistemic_state is not None
+        assert r1.epistemic_state.is_known is True
+
+        # Persist MeaningIR EvidenceNode also to persistent store + forget in working/persistent
+        assert sys1.tiered_workspace is not None
+        lang_rt1 = sys1.services.language_runtime or sys1.services.extensions["language_runtime"]
+        mir_nodes = _iter_tenant_meaning_nodes(lang_rt1._gateway, "t1")
+        assert mir_nodes
+        p_ws = sys1.tiered_workspace.persistent
+        w_ws = sys1.workspace
+        for node, _mir in mir_nodes:
+            p_ws.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=node.id,
+                        node_data=node.model_dump(),
+                    )
+                ],
+                author="seed_mir",
+                grant=sys1.tiered_workspace.system_grant,
+            )
+            tomb = node.model_copy(update={"lifecycle": NodeLifecycle.FORGOTTEN})
+            w_ws.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=tomb.id,
+                        node_data=tomb.model_dump(),
+                    )
+                ],
+                author="memory_forget",
+                grant=sys1.tiered_workspace.system_grant,
+            )
+            p_ws.commit_operations(
+                [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=tomb.id,
+                        node_data=tomb.model_dump(),
+                    )
+                ],
+                author="memory_forget",
+                grant=sys1.tiered_workspace.system_grant,
+            )
+
+        r_after_forget = sys1.process_dialogue("Do all pumps use oil?", language="en")
+        assert r_after_forget.epistemic_state is not None
+        assert r_after_forget.epistemic_state.is_known is False
+    finally:
+        sys1.close()
+
+    # 3. Verify across full SQLite reboot: forgotten MeaningIR node remains absent / not resurrected
+    sys2 = build_cognitive_system(
+        CognitiveSystemConfig(
+            world_id="fr03_w", tenant_id="t1", memory_dir=str(mem_dir), enable_grounding=False
+        )
+    )
+    try:
+        r_reboot = sys2.process_dialogue("Do all pumps use oil?", language="en")
+        assert r_reboot.epistemic_state is not None
+        assert r_reboot.epistemic_state.is_known is False
+
+        # 4. Also check ACL principal scoping & unresolved grounding status exclusion
+        lang_rt2 = sys2.services.language_runtime or sys2.services.extensions["language_runtime"]
+        gw2 = lang_rt2._gateway
+        assert sys2.tiered_workspace is not None
+        dummy_mir = MeaningIR(
+            meaning_id="mir_acl_1",
+            illocutionary_act=IllocutionaryAct.ASSERT,
+            raw_text="Pump X uses oil.",
+            language="en",
+            root=PropositionIR(
+                prop_id="p1",
+                predicate="use",
+                roles=(
+                    ("theme", EntitySpec(ref_id="e1", concept_name="pump x")),
+                    ("patient", EntitySpec(ref_id="e2", concept_name="oil")),
+                ),
+            ),
+        )
+        priv_props = build_meaning_ir_evidence_properties(dummy_mir, grounding_status="grounded")
+        priv_props["owner_principal_id"] = "alice_p"
+        priv_props["private_to_principal"] = True
+        priv_ev = EvidenceNode(
+            id="ev_priv_alice",
+            claim_id="Pump X uses oil",
+            methodology="test",
+            confidence=0.9,
+            properties=priv_props,
+            scope=Scope(tenant_id="t1"),
+        )
+        bad_props = build_meaning_ir_evidence_properties(dummy_mir, grounding_status="unresolved")
+        bad_ev = EvidenceNode(
+            id="ev_unresolved",
+            claim_id="Pump X uses oil",
+            methodology="test",
+            confidence=0.9,
+            properties=bad_props,
+            scope=Scope(tenant_id="t1"),
+        )
+        sys2.workspace.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=priv_ev.id,
+                    node_data=priv_ev.model_dump(),
+                ),
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=bad_ev.id,
+                    node_data=bad_ev.model_dump(),
+                ),
+            ],
+            author="test_acl",
+            grant=sys2.tiered_workspace.system_grant,
+        )
+        alice_nodes = [
+            n.id for n, _m in _iter_tenant_meaning_nodes(gw2, "t1", principal_id="alice_p")
+        ]
+        bob_nodes = [n.id for n, _m in _iter_tenant_meaning_nodes(gw2, "t1", principal_id="bob_p")]
+        assert "ev_priv_alice" in alice_nodes
+        assert "ev_priv_alice" not in bob_nodes
+        assert "ev_unresolved" not in alice_nodes
+    finally:
+        sys2.close()

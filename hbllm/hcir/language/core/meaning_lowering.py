@@ -44,6 +44,12 @@ def lower_meaning_ir(
         or getattr(gateway._workspace, "tenant_id", None)
         or "default"
     )
+    eff_principal = (
+        turn_context.effective_principal_id()
+        if turn_context is not None
+        and callable(getattr(turn_context, "effective_principal_id", None))
+        else ""
+    )
     speaker = getattr(turn_context, "speaker_id", "human") if turn_context is not None else "human"
     bindings = (
         dict(getattr(grounded, "meaning_ir_bindings", {}) or {}) if grounded is not None else {}
@@ -64,6 +70,8 @@ def lower_meaning_ir(
             grounding_status=grounding_status,
             unresolved_mentions=unresolved,
         )
+        if eff_principal:
+            full_props.setdefault("owner_principal_id", eff_principal)
         full_props.update(props)
         ev = EvidenceNode(
             claim_id=claim,
@@ -80,7 +88,9 @@ def lower_meaning_ir(
     root = meaning.root
 
     if isinstance(root, (ComparisonSpec, QuestionSpec)):
-        res = evaluate_meaning_query(gateway, meaning=meaning, tenant_id=tenant_id)
+        res = evaluate_meaning_query(
+            gateway, meaning=meaning, tenant_id=tenant_id, principal_id=eff_principal
+        )
         if res is not None:
             return res[0], res[1], None
         ep_unk = CognitiveEpistemicState(
