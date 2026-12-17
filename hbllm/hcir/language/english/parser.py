@@ -225,7 +225,22 @@ class EnglishParser:
         # Reject immediately if followed by an auxiliary/verb ("Focus is ...", "Plants absorb ...")
         # or if first token is inflected (plural/3s/past/progressive) or typo-guessed in long prose.
         if first.lemma not in ("why", "how"):
-            if has_question_mark:
+            if has_question_mark and (
+                first.features.get("corrected_from")
+                or first.lemma
+                not in (
+                    "explain",
+                    "describe",
+                    "define",
+                    "tell",
+                    "summarize",
+                    "list",
+                    "show",
+                    "verify",
+                    "check",
+                    "analyze",
+                )
+            ):
                 return None
             if (
                 first.features.get("number") == "plural"

@@ -1,4 +1,11 @@
-"""Independent Package B MeaningIR & Compositional Benchmark Evaluator (500+ Dev Cases)."""
+"""Synthetic Package B MeaningIR & Compositional Dev/Regression Evaluator (560 Cases).
+
+Note (FINAL-04 methodology clarification):
+    - ``language_licc_b_dev_v1.jsonl`` is a synthetic deterministic dev/regression suite,
+      not an external unseen benchmark.
+    - The baseline figure compares ``parser._parse_with_span_audit`` on the current tree
+      rather than an execution of historical commit ``9d347b6b``.
+"""
 
 from __future__ import annotations
 
@@ -145,6 +152,10 @@ def run_meaning_ir_dev_eval(
     base_passed_total = sum(cat_base_ok.values())
     return {
         "split": "language_licc_b_dev_v1",
+        "suite_role": "synthetic_regression_and_dev_coverage",
+        "is_independent_unseen_eval": False,
+        "unseen_label_note": "Reclassified under FINAL-04 as synthetic compositional regression subset (not held-out unseen external eval).",
+        "baseline_comparison_note": "Runs legacy _parse_with_span_audit on current code; historical 9d347b6b metrics recorded separately.",
         "manifest_sha256": manifest_sha,
         "total": total,
         "new_passed": new_passed,

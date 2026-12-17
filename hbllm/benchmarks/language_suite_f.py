@@ -1,14 +1,11 @@
-"""Work Package F Independent 2,000-Case Evaluation, Scaling & Rubric Suite (Exit Gate F).
+"""Work Package F 2,000-Case Synthetic Coverage, Regression, Scaling & Rubric Suite.
 
-Provides:
-- Deterministic, zero-leakage generation of the 2,000-case frozen independent suite
-  (``benchmarks/suites/language_licc_f_test_v1.jsonl``) spanning all 9 §6.1 categories.
-- Native-only Pure-HCIR evaluation (``external_llm_calls == 0`` enforced via
-  ``NativeExecutionAuditor``) compared against a shared-fixture shallow baseline with
-  paired bootstrap 95% confidence intervals and separate per-language reporting.
-- Fixed-hardware small/medium/large graph/corpus scaling benchmarks (p50/p95/p99 & RSS)
-  checking Rust vs Python parity and bounded adversarial rejection.
-- Blinded dual-rater human evaluation rubric packet & Cohen's kappa adjudication helpers.
+Note (FINAL-04 methodology clarification):
+- ``language_licc_f_test_v1.jsonl`` is a deterministic synthetic regression & coverage suite
+  separated from genuine independent certification (see ``hbllm.benchmarks.final_release_eval``).
+- Provides deterministic synthetic 2,000-case generation spanning all 9 §6.1 categories,
+  native-only Pure-HCIR checks (``external_llm_calls == 0``), fixed-hardware scaling benchmarks,
+  and blinded human evaluation rubric packets (status: ``awaiting_independent_human_raters``).
 """
 
 from __future__ import annotations
@@ -1102,7 +1099,11 @@ def run_licc_f_eval(
         }
 
     return {
-        "split": "frozen_independent_test_v1",
+        "split": "synthetic_coverage_regression_v1",
+        "legacy_split_alias": "frozen_independent_test_v1",
+        "is_independent_release_eval": False,
+        "suite_role": "synthetic_coverage_regression_and_scaling",
+        "baseline_comparison_note": "Current-tree shallow baseline proxy; actual historical 9d347b6b comparison recorded in LICC_FINAL_EVALUATION.json.",
         "suite_sha256": suite_sha,
         "strict_native_enforced": bool(strict_native),
         "external_llm_calls": ext_calls,

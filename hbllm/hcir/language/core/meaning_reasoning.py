@@ -553,7 +553,7 @@ def evaluate_comparison_query(
         )
         prefix = "Read-only comparison: " if is_read_only else ""
         return (
-            f"{prefix}I do not have sufficient verified dimensional evidence for both '{left_term}' and '{right_term}'.",
+            f"{prefix}I do not have enough verified dimensional evidence for both '{left_term}' and '{right_term}'.",
             ep,
         )
 
