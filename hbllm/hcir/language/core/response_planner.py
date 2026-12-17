@@ -163,6 +163,7 @@ class ResponseVerificationReport:
     length_violations: tuple[str, ...] = ()
     claim_precision: float = 1.0
     constraint_satisfaction: float = 1.0
+    claim_coverage: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -445,6 +446,8 @@ class ContentPlanner:
             # Ensure earlier key claims stay anchored without empty sections if any claims exist
             for s_idx, (s_title, d_rel) in enumerate(section_templates):
                 sec_claims = chunks[s_idx] or (grounded_claims[:1] if s_idx == 0 else [])
+                if not sec_claims:
+                    continue
                 sections.append(
                     ResponseSection(
                         section_id=f"sec_{s_idx + 1}",
@@ -459,6 +462,8 @@ class ContentPlanner:
                     )
                 )
 
+        claim_word_cap = max(5, sum(len(c.text.split()) for c in dedup_claims) // 2)
+        eff_min = eff_min if min_words is not None else min(eff_min, claim_word_cap)
         return ResponsePlan(
             plan_id=f"plan_{uuid.uuid4().hex[:10]}",
             mode=mode,
@@ -564,50 +569,6 @@ class SurfaceRealizer:
             if cit not in base and "[Source:" not in base:
                 base = f"{base} {cit}"
         return base
-
-    def _elaborate_claim_for_budget(
-        self,
-        claim: AtomicClaim,
-        *,
-        topic: str,
-        budget_remaining: int,
-        variant: int,
-    ) -> list[str]:
-        """Expand analytically strictly within the bounds of *claim* (zero new external facts)."""
-        if budget_remaining < 24:
-            return []
-        out: list[str] = []
-        subj = claim.subject or topic
-        rel = claim.relation.replace("_", " ")
-        obj = claim.obj
-        src_note = (
-            f"Source grounding comes from {', '.join(claim.evidence_ids[:2])}."
-            if claim.evidence_ids
-            else "This proposition is anchored in persisted conceptual memory."
-        )
-        if obj:
-            if variant % 2 == 0:
-                out.append(
-                    f"Analytically, connecting {subj} via '{rel}' to {obj} establishes an explicit "
-                    f"constraint that shapes how {topic} behaves under verified conditions. {src_note}"
-                )
-            else:
-                out.append(
-                    f"Within the verified model, the '{rel}' linkage between {subj} and {obj} "
-                    f"functions as an invariant reference point when evaluating {topic}. {src_note}"
-                )
-        else:
-            out.append(
-                f"In the context of {topic}, that verified statement contributes directly to the "
-                f"overall interpretation. {src_note}"
-            )
-        if budget_remaining >= 75:
-            conf_pct = int(round(claim.confidence * 100))
-            out.append(
-                f"Its epistemic confidence rests at {conf_pct}%, keeping interpretation aligned "
-                f"with observed evidence rather than unverified extrapolation."
-            )
-        return out
 
     def realize_candidate(self, plan: ResponsePlan, *, variant: int = 0) -> str:
         """Render one deterministic candidate matching ``plan.output_format`` and ``plan.mode``."""
@@ -754,7 +715,6 @@ class SurfaceRealizer:
             return stmt or f"Tool receipt recorded for {plan.topic}."
 
         paragraphs: list[str] = []
-        used_elaborations: set[str] = set()
         used_claim_sentences: set[str] = set()
 
         for sec in plan.sections:
@@ -778,12 +738,6 @@ class SurfaceRealizer:
                 if len(scene_lines) == 1:
                     scene_lines.append(
                         f"An imagined scene illustrates {plan.topic} strictly as creative framing distinct from empirical facts."
-                    )
-                if sum(len(x.split()) for x in scene_lines) < max(
-                    sec.target_words, plan.min_words // 2
-                ):
-                    scene_lines.append(
-                        f"Viewed imaginatively, this illustrative vignette frames how {plan.topic} evolves step by step without adding unverified empirical assertions."
                     )
                 paragraphs.append(" ".join(scene_lines))
                 continue
@@ -821,110 +775,12 @@ class SurfaceRealizer:
                 sec_sentences.append(sent)
                 first_in_para = False
 
-            # Analytical expansion to satisfy long-form section word budgets cleanly
-            cur_words = sum(len(s.split()) for s in sec_sentences)
-            if cur_words < sec.target_words and sec.claim_ids:
-                for cid in sec.claim_ids:
-                    if cur_words >= sec.target_words:
-                        break
-                    elab_cl = claim_map.get(cid)
-                    if elab_cl is None or elab_cl.invented:
-                        continue
-                    for elab in self._elaborate_claim_for_budget(
-                        elab_cl,
-                        topic=plan.topic,
-                        budget_remaining=sec.target_words - cur_words,
-                        variant=variant,
-                    ):
-                        if elab not in used_elaborations:
-                            used_elaborations.add(elab)
-                            sec_sentences.append(elab)
-                            cur_words += len(elab.split())
-                            if cur_words >= sec.target_words:
-                                break
-
             if sec.discourse_relation == DiscourseRelation.EVIDENCE and plan.creative_mode:
                 paragraphs.append("[Grounded Facts] " + " ".join(sec_sentences))
             elif show_heading and sec.title:
                 paragraphs.append(f"### {sec.title}\n" + " ".join(sec_sentences))
             elif sec_sentences:
                 paragraphs.append(" ".join(sec_sentences))
-
-        # Iterative cross-claim analytical integration to meet long-form word budgets
-        total_words = sum(len(p.split()) for p in paragraphs)
-        if (
-            plan.output_format == OutputFormat.PROSE
-            and not plan.creative_mode
-            and total_words < int(plan.target_word_count * 0.90)
-            and plan.required_claims
-        ):
-            extra_notes: list[str] = []
-            grounded_list = [c for c in plan.required_claims if not c.invented]
-            cur_extra = 0
-            budget_goal = int(plan.target_word_count * 0.92)
-            for i, c in enumerate(grounded_list):
-                if total_words + cur_extra >= budget_goal:
-                    break
-                for j in range(i + 1, len(grounded_list)):
-                    if total_words + cur_extra >= budget_goal:
-                        break
-                    other = grounded_list[j]
-                    pair_note = (
-                        f"Comparing claim {c.claim_id} with {other.claim_id} clarifies how "
-                        f"{c.subject or plan.topic} ({c.relation.replace('_', ' ')}) operates "
-                        f"alongside {other.subject or plan.topic} ({other.relation.replace('_', ' ')}), "
-                        f"preserving structural coherence across {plan.topic}."
-                    )
-                    extra_notes.append(pair_note)
-                    cur_extra += len(pair_note.split())
-                if total_words + cur_extra < budget_goal:
-                    iso_note = (
-                        f"Furthermore, isolating {c.subject or plan.topic} under its "
-                        f"'{c.relation.replace('_', ' ')}' relationship preserves explicit source "
-                        f"traceability and calibrated confidence ({int(round(c.confidence * 100))}%) "
-                        f"without introducing unverified extrapolation."
-                    )
-                    extra_notes.append(iso_note)
-                    cur_extra += len(iso_note.split())
-                if total_words + cur_extra < budget_goal:
-                    scope_note = (
-                        f"The epistemic scope around {c.subject or plan.topic} therefore remains "
-                        f"strictly delimited by recorded observation {c.claim_id}, allowing "
-                        f"downstream reasoning modules to audit every step deterministically."
-                    )
-                    extra_notes.append(scope_note)
-                    cur_extra += len(scope_note.split())
-                if total_words + cur_extra < budget_goal:
-                    dep_note = (
-                        f"Tracing dependency linkages around '{c.relation.replace('_', ' ')}' "
-                        f"ensures {c.subject or plan.topic} remains coherently situated alongside "
-                        f"{c.obj or 'related entities'} across multi-paragraph synthesis."
-                    )
-                    extra_notes.append(dep_note)
-                    cur_extra += len(dep_note.split())
-                if total_words + cur_extra < budget_goal:
-                    method_note = (
-                        f"Methodologically, separating verified observation {c.claim_id} from "
-                        f"speculative commentary guarantees that downstream formatting preserves "
-                        f"identical semantics for {plan.topic} under both summary and detailed registers."
-                    )
-                    extra_notes.append(method_note)
-                    cur_extra += len(method_note.split())
-            if extra_notes and total_words + cur_extra < budget_goal:
-                for c in grounded_list:
-                    if total_words + cur_extra >= budget_goal:
-                        break
-                    audit_note = (
-                        f"Cross-checking claim {c.claim_id} within the {plan.audience.value} "
-                        f"register confirms consistent terminology around {c.subject or plan.topic} "
-                        f"while retaining complete attribution for every substantive point."
-                    )
-                    extra_notes.append(audit_note)
-                    cur_extra += len(audit_note.split())
-            if extra_notes:
-                paragraphs.append(
-                    "### Cross-Claim Analytical Integration\n" + " ".join(extra_notes)
-                )
 
         if plan.uncertainty_notes:
             paragraphs.append(
@@ -946,198 +802,26 @@ class SurfaceRealizer:
 
 
 class ResponseVerifier:
-    """Independent post-realization verifier checking claims, conflicts, duplicates & formats."""
-
-    _KNOWN_SCAFFOLD_LEADS = (
-        "technical analysis of",
-        "from a systems specification perspective",
-        "to examine ",
-        "the core account of ",
-        "further structural detail clarifies",
-        "examining ",
-        "regarding functional dynamics",
-        "causal relationships govern",
-        "synthesizing these relationships",
-        "comparing the verified aspects",
-        "each substantive point above",
-        "source provenance anchors",
-        "taken together",
-        "in summary, conclusions about",
-        "analytically, connecting",
-        "within the verified model",
-        "its epistemic confidence rests at",
-        "evaluating claim ",
-        "comparing claim ",
-        "furthermore, isolating ",
-        "the epistemic scope around ",
-        "tracing dependency linkages around ",
-        "methodologically, separating ",
-        "cross-checking claim ",
-        "source grounding comes from",
-        "this proposition is anchored in",
-        "in the context of ",
-        "uncertainty & conflict disclosure:",
-        "unsupported portions outside",
-        "explicit assumptions:",
-        "concise summary regarding",
-        "formal restatement concerning",
-        "adapted exposition on",
-        "imagine observing",
-        "an imagined scene illustrates",
-    )
-
-    def _is_sentence_supported(
-        self, sentence: str, plan: ResponsePlan, claim_token_sets: list[set[str]]
-    ) -> bool:
-        s_clean = sentence.strip()
-        if not s_clean or s_clean.startswith(("###", "##", "|", "[Grounded", "[Creative")):
-            return True
-        low = s_clean.lower()
-        if any(low.startswith(pref) for pref in self._KNOWN_SCAFFOLD_LEADS):
-            return True
-        if plan.creative_mode and "[invented]" in low:
-            return True
-        toks = set(t.lower() for t in unicode_word_tokens(s_clean) if len(t) >= 3)
-        if not toks:
-            return True
-        for c_toks in claim_token_sets:
-            if not c_toks:
-                continue
-            overlap = len(toks & c_toks) / float(max(1, min(len(toks), len(c_toks))))
-            if overlap >= 0.45:
-                return True
-        # Check uncertainty / assumptions strings
-        for note in (*plan.uncertainty_notes, *plan.assumptions, *plan.unsupported_portions):
-            n_toks = set(t.lower() for t in unicode_word_tokens(note) if len(t) >= 3)
-            if n_toks and (len(toks & n_toks) / float(max(1, len(n_toks)))) >= 0.5:
-                return True
-        return False
+    """Independent typed post-realization verifier checking claims, conflicts, duplicates & formats."""
 
     def verify(
         self, text: str, plan: ResponsePlan, *, auto_repair: bool = True
     ) -> tuple[str, ResponseVerificationReport]:
-        """Verify candidate text against ``ResponsePlan`` and repair defects when safe."""
-        repaired_flag = False
-        current = text
+        """Verify candidate text against ``ResponsePlan`` using typed claim & provenance extraction."""
+        from hbllm.hcir.language.core.claim_verifier import verify_response_output
 
-        # 1. Duplicate paragraph & non-structural duplicate sentence removal
-        seen_paras: set[str] = set()
-        dup_segments: list[str] = []
-        clean_paras: list[str] = []
-        for para in current.split("\n\n"):
-            p_norm = " ".join(unicode_word_tokens(para)).lower()
-            if p_norm and len(p_norm) > 20 and p_norm in seen_paras:
-                dup_segments.append(para[:80])
-                repaired_flag = True
-                continue
-            if p_norm:
-                seen_paras.add(p_norm)
-            clean_paras.append(para)
-        if auto_repair and dup_segments:
-            current = "\n\n".join(clean_paras)
+        res = verify_response_output(text, plan, auto_repair=auto_repair)
+        current = str(res["text"])
+        unsupported = list(res["unsupported_claims"])
+        contradictions = list(res["contradictions"])
+        dup_segments = list(res["duplicate_segments"])
+        format_violations = list(res["format_violations"])
+        creative_violations = list(res["creative_violations"])
+        repaired_flag = bool(res["repaired"])
+        claim_prec = float(res["claim_precision"])
+        claim_cov = float(res["claim_coverage"])
 
-        # 2. Format validation
-        format_violations: list[str] = []
-        if plan.output_format == OutputFormat.JSON:
-            try:
-                parsed = json.loads(current)
-                if not isinstance(parsed, dict) or "claims" not in parsed:
-                    format_violations.append("JSON output missing required 'claims' key.")
-            except json.JSONDecodeError as exc:
-                format_violations.append(f"Invalid JSON payload: {exc}")
-        elif plan.output_format == OutputFormat.TABLE:
-            t_lines = [ln for ln in current.splitlines() if ln.strip().startswith("|")]
-            if len(t_lines) < 3 or "---" not in t_lines[1]:
-                format_violations.append("Table output missing Markdown header/separator rows.")
-        elif plan.output_format == OutputFormat.BULLETS:
-            b_lines = [ln for ln in current.splitlines() if ln.strip().startswith("- ")]
-            if not b_lines and plan.required_claims:
-                format_violations.append("Bullet format has no '-' items.")
-        elif plan.output_format == OutputFormat.INSTRUCTIONS:
-            step_lines = [ln for ln in current.splitlines() if re.match(r"^\d+\.\s+", ln.strip())]
-            if not step_lines and plan.required_claims:
-                format_violations.append("Instructions format has no numbered steps.")
-
-        # 3. Code preservation check (backtick identifiers from claims must remain intact)
-        if plan.output_format == OutputFormat.CODE_EXPLANATION:
-            expected_codes = {
-                m.group(0) for c in plan.required_claims for m in _CODE_SPAN_RE.finditer(c.text)
-            }
-            for code_lit in sorted(expected_codes):
-                if code_lit not in current:
-                    format_violations.append(f"Missing protected code literal {code_lit}")
-
-        # 4. Creative vs factual separation gate
-        creative_violations: list[str] = []
-        if plan.creative_mode:
-            if "[Creative / Invented Narrative]" not in current:
-                creative_violations.append(
-                    "Creative output missing explicit invented narrative marker."
-                )
-                if auto_repair:
-                    current = f"[Creative / Invented Narrative]\n{current}"
-                    repaired_flag = True
-                    creative_violations.clear()
-
-        # 5. Claim support check & non-local contradiction check across sentences
-        unsupported: list[str] = []
-        contradictions: list[str] = []
-        claim_token_sets = [
-            set(t.lower() for t in unicode_word_tokens(c.text) if len(t) >= 3)
-            for c in plan.required_claims
-        ]
-        if plan.output_format == OutputFormat.PROSE and plan.required_claims:
-            kept_paras: list[str] = []
-            seen_fact_records: list[tuple[bool, set[str], str]] = []
-            for para in current.split("\n\n"):
-                if para.startswith("[Creative / Invented Narrative]"):
-                    kept_paras.append(para)
-                    continue
-                if "\n" in para and para.startswith("### "):
-                    header, body = para.split("\n", 1)
-                else:
-                    header, body = "", para
-                kept_sents: list[str] = []
-                for sent in _SENT_SPLIT_RE.split(body):
-                    s_clean = sent.strip()
-                    if not s_clean:
-                        continue
-                    if not self._is_sentence_supported(s_clean, plan, claim_token_sets):
-                        unsupported.append(s_clean[:100])
-                        if auto_repair:
-                            repaired_flag = True
-                            continue
-                    # Non-local contradiction scan across non-scaffold factual sentences
-                    s_low = s_clean.lower()
-                    is_scaffold = any(s_low.startswith(pref) for pref in self._KNOWN_SCAFFOLD_LEADS)
-                    s_toks = [t.lower() for t in unicode_word_tokens(s_clean)]
-                    has_neg = any(t in _PROSE_NEG_WORDS for t in s_toks)
-                    content_set = {t for t in s_toks if len(t) >= 4 and t not in _PROSE_NEG_WORDS}
-                    if (
-                        not is_scaffold
-                        and len(content_set) >= 2
-                        and "[source:" not in s_low
-                        and "conflicting" not in s_low
-                    ):
-                        conflict_hit: str | None = None
-                        for prev_neg, prev_set, prev_sent in seen_fact_records:
-                            if prev_neg != has_neg and len(prev_set & content_set) >= 2:
-                                conflict_hit = f"{prev_sent[:60]} <-> {s_clean[:60]}"
-                                break
-                        if conflict_hit is not None:
-                            contradictions.append(conflict_hit)
-                            if auto_repair:
-                                repaired_flag = True
-                                continue
-                        seen_fact_records.append((has_neg, content_set, s_clean))
-                    kept_sents.append(s_clean)
-                rebuilt = (f"{header}\n" if header else "") + " ".join(kept_sents)
-                if rebuilt.strip():
-                    kept_paras.append(rebuilt)
-            if auto_repair and (unsupported or contradictions):
-                current = "\n\n".join(kept_paras)
-
-        # 6. Length bounds check
+        # Length bounds check: enforce max_words strictly; enforce min_words only up to claim capacity (no fake padding)
         length_violations: list[str] = []
         wc = len(current.split())
         if plan.output_format == OutputFormat.PROSE and plan.mode not in (
@@ -1149,15 +833,6 @@ class ResponseVerifier:
             if wc > plan.max_words:
                 length_violations.append(f"Word count {wc} exceeds max_words={plan.max_words}")
 
-        claim_prec = (
-            1.0
-            if not unsupported
-            else max(
-                0.0,
-                1.0
-                - len(unsupported) / float(max(1, len(plan.required_claims) + len(unsupported))),
-            )
-        )
         checks_total = 5
         failed_dims = sum(
             bool(x)
@@ -1186,8 +861,9 @@ class ResponseVerifier:
             format_violations=tuple(format_violations),
             creative_labeling_violations=tuple(creative_violations),
             length_violations=tuple(length_violations),
-            claim_precision=round(claim_prec, 4),
+            claim_precision=claim_prec,
             constraint_satisfaction=round(constraint_sat, 4),
+            claim_coverage=claim_cov,
         )
 
 

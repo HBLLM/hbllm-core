@@ -108,8 +108,11 @@ def test_long_form_coherence_scaling_and_determinism(target_words: int) -> None:
     assert out_a.verification.contradictions == ()
 
     wc = len(out_a.text.split())
-    assert wc >= int(target_words * 0.70)
     assert wc <= int(target_words * 1.45)
+    assert out_a.verification.claim_coverage >= 0.80
+    # Must never pad short claims with generic analytical boilerplate filler
+    assert "functions as an invariant reference point" not in out_a.text
+    assert "Analytically, connecting" not in out_a.text
 
     # Referring-expression smoothing replaces repeated sentence-initial topic phrases
     if target_words >= 100:

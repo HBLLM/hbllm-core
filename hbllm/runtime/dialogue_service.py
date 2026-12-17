@@ -58,9 +58,19 @@ def _load_language_question_cues(language: str) -> tuple[frozenset[str], frozens
 
 def _format_capability_result(receipt: Any) -> str:
     """Format a CapabilityDispatcher receipt safely without leaking raw Python dicts or enums."""
+    if getattr(receipt, "success", True) is False:
+        verb = str(getattr(receipt, "verb", "command") or "command")
+        err = str(getattr(receipt, "error", None) or "execution_failed")
+        return f"Command '{verb}' failed: {err}"
     res = getattr(receipt, "result", None)
     if not isinstance(res, dict):
         return f"Completed {getattr(receipt, 'verb', 'action')}."
+    if res.get("ok") is False or (
+        isinstance(res.get("exit_code"), int) and int(res["exit_code"]) != 0
+    ):
+        verb = str(getattr(receipt, "verb", "command") or "command")
+        err = str(res.get("error") or res.get("stderr") or f"exit_code={res.get('exit_code')}")
+        return f"Command '{verb}' failed: {err}"
 
     if res.get("unsupported_portions"):
         from hbllm.hcir.language.core.response_planner import (

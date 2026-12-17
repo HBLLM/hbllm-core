@@ -908,7 +908,11 @@ def run_licc_f_eval(
                             output_format=OutputFormat.PROSE,
                             target_word_count=300,
                         )
-                        passed = out.verification.passed and len(out.text.split()) >= 150
+                        passed = (
+                            out.verification.passed
+                            and out.verification.claim_precision >= 0.99
+                            and len(out.text.split()) <= 435
+                        )
                     else:
                         out = planner.generate(
                             topic=s,

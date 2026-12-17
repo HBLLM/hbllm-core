@@ -255,7 +255,7 @@ def run_response_generation_eval() -> dict[str, Any]:
         ),
     ]
 
-    # 2a. 100 / 500 / 1000-word coherent documents
+    # 2a. Grounded output fidelity under 100 / 500 / 1000-word budgets (no boilerplate padding)
     length_scores: dict[int, float] = {}
     for target_wc in (100, 500, 1000):
         res = planner.generate(
@@ -272,7 +272,9 @@ def run_response_generation_eval() -> dict[str, Any]:
         ok_len = (
             res.verification.passed
             and res.verification.claim_precision >= 0.99
-            and int(target_wc * 0.70) <= wc <= int(target_wc * 1.45)
+            and res.verification.claim_coverage >= 0.75
+            and wc <= int(target_wc * 1.45)
+            and "Analytically, connecting" not in res.text
         )
         checks.append(("generation", f"long_form_{target_wc}_words", ok_len))
 
