@@ -42,7 +42,7 @@ from hbllm.hcir.reasoning.operators.base import (
 from hbllm.hcir.reasoning.operators.registry import OperatorRegistry
 from hbllm.hcir.reasoning.unified_runtime import RuntimeConfig, UnifiedReasoningRuntime
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-from hbllm.hcir.types import Scope, SecurityLevel
+from hbllm.hcir.types import Scope, SecurityLevel, UncertaintyVector
 from hbllm.hcir.workspace import HCIRWorkspaceState
 
 
@@ -526,3 +526,280 @@ async def test_ncio_023_vm_unify_tenant_tombstone_and_atomic_false_integrity() -
     assert len(step_results) == 3
     assert step_results[1].get("committed") is False
     assert "$r1" not in evt["registers"]
+
+
+def test_ncio_003_deduction_soundness_units_syllogisms_exceptions_and_proof_dag() -> None:
+    from hbllm.hcir.reasoning.operators.deduction import DeductionOperator, verify_proof_dag
+
+    ded = DeductionOperator()
+
+    # 1. Fact containing "all " substring ("ball") MUST NOT be dropped; zero confidence MUST NOT become 1.0
+    g = CognitiveGraph()
+    g.add_node(FactNode(claim="the red ball rolls", confidence=0.95))
+    g.add_node(FactNode(claim="zero conf signal is active", confidence=0.0))
+    g.add_node(
+        BeliefNode(
+            claim="if the red ball rolls then ball hits pin",
+            uncertainty=UncertaintyVector(confidence=0.9),
+        )
+    )
+    g.add_node(
+        BeliefNode(
+            claim="if zero conf signal is active then false alarm",
+            uncertainty=UncertaintyVector(confidence=0.9),
+        )
+    )
+    # Quantified variable conjunction + exception
+    g.add_node(
+        BeliefNode(
+            claim="if ?x is conductor and ?x is wet unless ?x is insulated then ?x is hazardous",
+            uncertainty=UncertaintyVector(confidence=0.9),
+        )
+    )
+    g.add_node(FactNode(claim="wire_1 is conductor", confidence=1.0))
+    g.add_node(FactNode(claim="wire_1 is wet", confidence=1.0))
+    g.add_node(FactNode(claim="wire_2 is conductor", confidence=1.0))
+    g.add_node(FactNode(claim="wire_2 is wet", confidence=1.0))
+    g.add_node(FactNode(claim="wire_2 is insulated", confidence=1.0))
+    # Invalid syllogism: all A are B + some B are C MUST NOT derive all/some A are C
+    g.add_node(
+        BeliefNode(
+            claim="all mammals are warmblooded", uncertainty=UncertaintyVector(confidence=0.95)
+        )
+    )
+    g.add_node(
+        BeliefNode(
+            claim="some warmblooded are flyers", uncertainty=UncertaintyVector(confidence=0.95)
+        )
+    )
+    g.add_node(FactNode(claim="dog is mammal", confidence=1.0))
+    # Reverse rule A -> B must NEVER fire on B alone
+    g.add_node(
+        BeliefNode(
+            claim="if rain falls then ground is wet", uncertainty=UncertaintyVector(confidence=0.95)
+        )
+    )
+    g.add_node(FactNode(claim="ground is wet", confidence=1.0))
+    # SI unit rule + compatible measurement (1500 g > 1 kg)
+    g.add_node(FactNode(claim="box mass = 1500 g", confidence=1.0))
+    g.add_node(
+        BeliefNode(
+            claim="if box mass > 1 kg then box is heavy",
+            uncertainty=UncertaintyVector(confidence=0.95),
+        )
+    )
+
+    prob = ReasoningProblem(problem_type=ProblemType.CONSTRAINT)
+    ctx = CognitiveContext(graph_view=FrozenGraphView.from_graph(g), problem=prob)
+    res = ded.execute(prob, ctx)
+
+    assert res.status == ResultStatus.SUCCESS
+    derived = set(res.conclusions["derived_claims"])
+    assert "ball hits pin" in derived
+    assert "false alarm" not in derived
+    assert "wire_1 is hazardous" in derived
+    assert "wire_2 is hazardous" not in derived
+    assert "dog is warmblooded" in derived
+    assert "dog is flyers" not in derived
+    assert "rain falls" not in derived
+    assert "box is heavy" in derived
+    assert any(tc.kind == ConclusionKind.INFERENCE for tc in res.typed_conclusions)
+
+    ok, why = verify_proof_dag(
+        res.conclusions["proof_dag"],
+        {
+            "the red ball rolls",
+            "wire_1 is conductor",
+            "wire_1 is wet",
+            "dog is mammal",
+            "ground is wet",
+            "box mass = 1500 g",
+        },
+    )
+    assert ok, why
+
+    # Corrupted cyclic proof DAG fails independent verification
+    bad_ok, bad_why = verify_proof_dag(
+        [{"conclusion": "p", "antecedents": ["p"], "confidence": 0.9, "semantic_degree": 1.0}],
+        set(),
+    )
+    assert not bad_ok
+    assert "self_loop" in bad_why or "ungrounded" in bad_why
+
+    # 2. Contradiction suppression: P and not P derived -> emits CONFLICT_RECORD, not TRUE
+    g_con = CognitiveGraph()
+    g_con.add_node(FactNode(claim="switch_a is active", confidence=1.0))
+    g_con.add_node(FactNode(claim="relay_1 is not open", confidence=1.0))
+    g_con.add_node(
+        BeliefNode(
+            claim="if switch_a is active then relay_1 is open",
+            uncertainty=UncertaintyVector(confidence=0.95),
+        )
+    )
+    ctx_con = CognitiveContext(graph_view=FrozenGraphView.from_graph(g_con), problem=prob)
+    res_con = ded.execute(prob, ctx_con)
+    assert res_con.conflicts
+    assert any(tc.truth_value == EpistemicTruthValue.CONFLICTED for tc in res_con.typed_conclusions)
+
+
+def test_ncio_004_induction_calibration_relation_types_and_cluster_dedup() -> None:
+    from hbllm.hcir.reasoning.operators.induction import InductionOperator
+
+    ind = InductionOperator()
+
+    # Correlated duplicate copies from 1 dependency_group must NOT inflate support to 5 independent entities
+    g_dup = CognitiveGraph()
+    for idx in range(5):
+        g_dup.add_node(
+            BeliefNode(
+                claim=f"copy_{idx} is shiny",
+                uncertainty=UncertaintyVector(confidence=0.9),
+                properties={"dependency_group": "single_sensor_feed"},
+            )
+        )
+        g_dup.add_node(
+            BeliefNode(
+                claim=f"copy_{idx} has value",
+                uncertainty=UncertaintyVector(confidence=0.9),
+                properties={"dependency_group": "single_sensor_feed"},
+            )
+        )
+    prob = ReasoningProblem(problem_type=ProblemType.GENERALIZATION)
+    res_dup = ind.execute(
+        prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g_dup), problem=prob)
+    )
+    assert res_dup.status == ResultStatus.NO_RESULT
+
+    # True independent entities (5 positive + 1 contrasting): relation verbs preserved, confidence < 1.0, typed HYPOTHESIS
+    g_real = CognitiveGraph()
+    for i in range(5):
+        g_real.add_node(
+            BeliefNode(claim=f"bird_{i} has wings", uncertainty=UncertaintyVector(confidence=0.95))
+        )
+        g_real.add_node(
+            BeliefNode(claim=f"bird_{i} can fly", uncertainty=UncertaintyVector(confidence=0.95))
+        )
+    g_real.add_node(
+        BeliefNode(claim="rock_0 is dense", uncertainty=UncertaintyVector(confidence=0.95))
+    )
+    g_real.add_node(
+        BeliefNode(claim="rock_0 cannot fly", uncertainty=UncertaintyVector(confidence=0.95))
+    )
+
+    res_real = ind.execute(
+        prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g_real), problem=prob)
+    )
+    assert res_real.status == ResultStatus.SUCCESS
+    assert res_real.conclusions["patterns_found"] >= 1
+    assert all(0.0 < g["confidence"] < 1.0 for g in res_real.conclusions["generalization_details"])
+    assert any("has:wings" in c and "can:fly" in c for c in res_real.conclusions["generalizations"])
+    assert all(tc.kind == ConclusionKind.HYPOTHESIS for tc in res_real.typed_conclusions)
+
+
+def test_ncio_005_abduction_mechanism_vs_overlap_counterevidence_circularity() -> None:
+    from hbllm.hcir.graph import HCIREdge, HCIREdgeType, PredictionErrorNode
+    from hbllm.hcir.reasoning.operators.abduction import AbductionOperator
+
+    abd = AbductionOperator()
+    prob = ReasoningProblem(problem_type=ProblemType.EXPLANATION)
+
+    # 1. Retrieval-only overlap without causal edges MUST NOT claim SUCCESS or propose committed hypotheses
+    g_overlap = CognitiveGraph()
+    pe = PredictionErrorNode(
+        predicted_value="pressure nominal",
+        observed_value="pressure dropped suddenly",
+        delta=1.0,
+        error_magnitude=1.0,
+    )
+    g_overlap.add_node(pe)
+    g_overlap.add_node(
+        BeliefNode(
+            claim="pressure gauge dropped during maintenance",
+            uncertainty=UncertaintyVector(confidence=0.9),
+        )
+    )
+    res_ov = abd.execute(
+        prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g_overlap), problem=prob)
+    )
+    assert res_ov.status != ResultStatus.SUCCESS
+    assert res_ov.conclusions.get("has_mechanism_support") is False
+    assert res_ov.proposed_transitions == []
+
+    # 2. Mechanism-backed competing hypotheses + counterevidence + circular self-edge rejection + discriminating check
+    g_mech = CognitiveGraph()
+    pe2 = PredictionErrorNode(
+        predicted_value="lit",
+        observed_value="dark",
+        delta=1.0,
+        error_magnitude=1.0,
+    )
+    c_breaker = BeliefNode(
+        claim="circuit breaker tripped", uncertainty=UncertaintyVector(confidence=0.85)
+    )
+    c_bulb = BeliefNode(claim="filament burned out", uncertainty=UncertaintyVector(confidence=0.85))
+    disconfirm_bulb = BeliefNode(
+        claim="filament is not burned out", uncertainty=UncertaintyVector(confidence=0.9)
+    )
+    pred_other_room = FactNode(claim="other room lights also off")
+    g_mech.add_node(pe2)
+    g_mech.add_node(c_breaker)
+    g_mech.add_node(c_bulb)
+    g_mech.add_node(disconfirm_bulb)
+    g_mech.add_node(pred_other_room)
+    # Self-circular edge pe2 -> pe2 must be rejected
+    g_mech.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=[pe2.id], targets=[pe2.id], weight=1.0)
+    )
+    g_mech.add_edge(
+        HCIREdge(
+            edge_type=HCIREdgeType.CAUSES, sources=[c_breaker.id], targets=[pe2.id], weight=0.85
+        )
+    )
+    g_mech.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=[c_bulb.id], targets=[pe2.id], weight=0.85)
+    )
+    g_mech.add_edge(
+        HCIREdge(
+            edge_type=HCIREdgeType.CONTRADICTS,
+            sources=[disconfirm_bulb.id],
+            targets=[c_bulb.id],
+            weight=0.9,
+        )
+    )
+    g_mech.add_edge(
+        HCIREdge(
+            edge_type=HCIREdgeType.PREDICTS,
+            sources=[c_breaker.id],
+            targets=[pred_other_room.id],
+            weight=0.9,
+        )
+    )
+
+    res_mech = abd.execute(
+        prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g_mech), problem=prob)
+    )
+    assert res_mech.status == ResultStatus.SUCCESS
+    assert res_mech.conclusions["has_mechanism_support"] is True
+    # c_breaker ranks strictly above contradicted c_bulb, and pe2 self-loop absent
+    hyps = res_mech.conclusions["hypotheses"]
+    assert hyps[0]["claim"] == "circuit breaker tripped"
+    assert all("Expected lit" not in h["claim"] for h in hyps)
+    assert res_mech.conclusions["discriminating_observations"]
+
+
+def test_ncio_026_registry_rejects_nan_can_handle() -> None:
+    class _NanOperator(_StubOperator):
+        def can_handle(self, problem: ReasoningProblem, context: CognitiveContext) -> float:
+            return float("nan")
+
+    reg = OperatorRegistry()
+    reg.register(
+        _NanOperator(
+            "nan_op",
+            CognitiveResult(status=ResultStatus.SUCCESS, operator_id="nan_op", confidence=0.9),
+        )
+    )
+    g = CognitiveGraph()
+    prob = ReasoningProblem(problem_id="p_nan", problem_type=ProblemType.CUSTOM)
+    ctx = CognitiveContext(graph_view=FrozenGraphView.from_graph(g), problem=prob)
+    assert reg.select(prob, ctx) == []

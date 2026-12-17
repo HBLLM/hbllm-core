@@ -1,20 +1,13 @@
 """
 Abduction Operator — inference to best explanation over HCIR.
 
-Given a surprising observation, generates candidate explanations
-ranked by parsimony (fewer assumptions), coverage (explains more
-observations), and consistency with existing beliefs.
+Given surprising observations, prediction errors, or contradictions, generates
+candidate causal explanations, checks counterevidence and circularity, ranks
+competing hypotheses explicitly, and identifies discriminating observations
+capable of separating tied or close alternatives.
 
-Example::
-
-    Surprising observation: "entity_17 stopped moving"
-    Candidate explanations:
-        1. "entity_17 collided with a wall"     (parsimony=1, coverage=0.8)
-        2. "entity_17 ran out of energy"         (parsimony=1, coverage=0.6)
-        3. "entity_17 was grasped by entity_22"  (parsimony=2, coverage=0.9)
-
-This is the complement of deduction: where deduction goes
-    premises → conclusion, abduction goes observation → best premise.
+Distinguishes mechanism-backed causal candidates from retrieval-only lexical
+overlap so ungrounded overlap is never promoted as authoritative truth.
 
 Independence Level: L1 (no LLM execution)
 """
@@ -22,6 +15,7 @@ Independence Level: L1 (no LLM execution)
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,24 +23,62 @@ from typing import Any
 from hbllm.hcir.graph import (
     BeliefNode,
     ContradictionNode,
+    FactNode,
     HCIREdgeType,
     HCIRNodeType,
     HypothesisNode,
     PredictionErrorNode,
 )
 from hbllm.hcir.reasoning.operators.base import (
+    CanonicalConclusionIdentity,
     CognitiveContext,
     CognitiveResult,
+    ConclusionKind,
+    EpistemicTruthValue,
     ProblemType,
     ProvenanceChain,
     ReasoningProblem,
     ResourceCost,
     ResultStatus,
+    TypedConclusion,
+    sanitize_unit_float,
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_text(raw: str) -> str:
+    return re.sub(r"\s+", " ", (raw or "").strip().lower()).rstrip(".")
+
+
+def _negated_variants(claim: str) -> set[str]:
+    clean = _normalize_text(claim)
+    if not clean:
+        return set()
+    variants = {f"not {clean}", f"not ({clean})", f"¬{clean}"}
+    for pos_rel, neg_rel in (
+        (" is ", " is not "),
+        (" are ", " are not "),
+        (" can ", " cannot "),
+        (" has ", " has no "),
+    ):
+        if pos_rel in clean:
+            subj, obj = clean.split(pos_rel, 1)
+            variants.add(f"{subj.strip()}{neg_rel}{obj.strip()}")
+    if clean.startswith("not "):
+        variants.add(clean[4:].strip())
+    for neg_rel, pos_rel in (
+        (" is not ", " is "),
+        (" are not ", " are "),
+        (" cannot ", " can "),
+        (" has no ", " has "),
+    ):
+        if neg_rel in clean:
+            subj, obj = clean.split(neg_rel, 1)
+            variants.add(f"{subj.strip()}{pos_rel}{obj.strip()}")
+    return variants
 
 
 @dataclass
@@ -55,29 +87,30 @@ class CandidateExplanation:
 
     claim: str
     parsimony: int  # Number of new assumptions required (lower = better)
-    coverage: float  # Fraction of observations explained [0, 1]
-    consistency: float  # Consistency with existing beliefs [0, 1]
-    evidence_for: list[str] = field(default_factory=list)  # Supporting node IDs
-    evidence_against: list[str] = field(default_factory=list)  # Contradicting node IDs
+    coverage: float  # Fraction of observations explained / causal strength [0, 1]
+    consistency: float  # Consistency with beliefs & counterevidence [0, 1]
+    evidence_for: list[str] = field(default_factory=list)
+    evidence_against: list[str] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
+    source_node_id: str = ""
+    has_mechanism_support: bool = True
+    support_mode: str = "causal_mechanism"
 
     @property
     def composite_score(self) -> float:
-        """Rank candidates: coverage × consistency / (1 + parsimony)."""
-        return self.coverage * self.consistency / (1 + self.parsimony)
+        """Rank candidates: calibrated coverage * consistency / (1 + parsimony)."""
+        cov = max(0.0, min(1.0, float(self.coverage)))
+        cons = max(0.0, min(1.0, float(self.consistency)))
+        score = cov * cons / (1 + max(0, int(self.parsimony)))
+        if self.evidence_against:
+            # Explicit counterevidence penalizes plausibility monotonically
+            penalty = 1.0 / (1.0 + len(self.evidence_against))
+            score *= penalty
+        return max(0.0, min(1.0, score))
 
 
 class AbductionOperator:
-    """Inference to best explanation over HCIR state.
-
-    Strategy:
-        1. Identify the explanandum — what needs explaining.
-        2. Search HCIR for causal/supports/predicts edges pointing
-           toward similar observations.
-        3. Generate candidate explanations from causal predecessors.
-        4. Rank by parsimony, coverage, consistency.
-        5. Propose top-N as HypothesisNodes.
-    """
+    """Inference to best explanation over HCIR state."""
 
     @property
     def operator_id(self) -> str:
@@ -104,9 +137,7 @@ class AbductionOperator:
             ProblemType.PREDICTION: 0.3,
         }
         base = type_scores.get(problem.problem_type, 0.1)
-
         view = context.graph_view
-        # Abduction needs something to explain — observations, prediction errors, contradictions
         n_explainable = (
             len(view.nodes_by_type(HCIRNodeType.OBSERVATION))
             + len(view.nodes_by_type(HCIRNodeType.PREDICTION_ERROR))
@@ -114,7 +145,6 @@ class AbductionOperator:
         )
         if n_explainable == 0 and not problem.focus_node_ids:
             return 0.0
-
         return min(1.0, base + min(0.2, n_explainable * 0.03))
 
     def estimated_cost(
@@ -134,14 +164,12 @@ class AbductionOperator:
         problem: ReasoningProblem,
         context: CognitiveContext,
     ) -> CognitiveResult:
-        """Generate ranked explanations for surprising observations."""
+        """Generate ranked causal explanations or report ungrounded retrieval-only hints."""
         start = time.time()
         view = context.graph_view
-        max_hypotheses = min(5, context.budget.max_operators + 2)
+        max_hypotheses = min(5, max(1, context.budget.max_operators) + 2)
 
-        # ── Step 1: Identify the explanandum ─────────────────────────
         explananda = self._identify_explananda(view, problem)
-
         if not explananda:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
@@ -153,34 +181,121 @@ class AbductionOperator:
                 ),
             )
 
-        # ── Step 2: Generate candidate explanations ──────────────────
         candidates = self._generate_candidates(view, explananda)
-
         if not candidates:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
                 operator_id=self.operator_id,
                 conclusions={"explananda_count": len(explananda)},
-                metadata={"reason": "No candidate explanations found"},
+                metadata={"reason": "No non-circular candidate explanations found"},
                 resource_cost=ResourceCost(
                     wall_clock_ms=(time.time() - start) * 1000,
                     nodes_read=view.node_count,
                 ),
             )
 
-        # ── Step 3: Rank and select top-N ────────────────────────────
-        candidates.sort(key=lambda c: c.composite_score, reverse=True)
+        # Deterministic sorting by composite score desc, counterevidence asc, parsimony asc, claim asc
+        candidates.sort(
+            key=lambda c: (
+                -c.composite_score,
+                len(c.evidence_against),
+                c.parsimony,
+                c.claim.lower(),
+            )
+        )
         top = candidates[:max_hypotheses]
 
-        # ── Step 4: Build result ─────────────────────────────────────
+        mechanism_backed = [c for c in top if c.has_mechanism_support]
+        if not mechanism_backed:
+            # Never certify retrieval-only lexical overlap as SUCCESS truth
+            discriminating = self._find_discriminating_observations(view, top)
+            elapsed_ms = (time.time() - start) * 1000
+            return CognitiveResult(
+                status=ResultStatus.PARTIAL,
+                status_detail="retrieval_overlap_only",
+                operator_id=self.operator_id,
+                conclusions={
+                    "hypotheses_count": len(top),
+                    "has_mechanism_support": False,
+                    "support_mode": "retrieval_overlap_only",
+                    "hypotheses": [
+                        {
+                            "claim": c.claim,
+                            "score": round(c.composite_score, 4),
+                            "parsimony": c.parsimony,
+                            "has_mechanism_support": False,
+                            "support_mode": c.support_mode,
+                        }
+                        for c in top
+                    ],
+                    "competing_alternatives": [
+                        {"claim": c.claim, "score": round(c.composite_score, 4)} for c in top
+                    ],
+                    "discriminating_observations": discriminating,
+                    "total_candidates": len(candidates),
+                },
+                typed_conclusions=[
+                    TypedConclusion(
+                        identity=CanonicalConclusionIdentity(
+                            subject=explananda[0]["node_id"],
+                            predicate="possibly_explained_by",
+                            object_value=c.claim[:120],
+                            polarity=True,
+                            modality="retrieval_hint",
+                            authority="unverified",
+                        ),
+                        truth_value=EpistemicTruthValue.UNKNOWN,
+                        kind=ConclusionKind.HYPOTHESIS,
+                        confidence=min(0.35, c.composite_score),
+                        evidence_ids=(),
+                        operator_id=self.operator_id,
+                    )
+                    for c in top
+                ],
+                confidence=min(0.35, top[0].composite_score),
+                evidence_refs=[],
+                assumptions=[
+                    "No causal mechanism edge found; lexical overlap requires verification"
+                ],
+                proposed_transitions=[],
+                provenance_chains=[],
+                resource_cost=ResourceCost(
+                    wall_clock_ms=elapsed_ms,
+                    nodes_read=view.node_count,
+                    edges_read=view.edge_count,
+                ),
+            )
+
+        # Preserve tied or close competing hypotheses explicitly
+        best_score = mechanism_backed[0].composite_score
+        competing = [
+            {
+                "claim": c.claim,
+                "score": round(c.composite_score, 4),
+                "evidence_for": list(c.evidence_for),
+                "evidence_against": list(c.evidence_against),
+            }
+            for c in mechanism_backed
+            if (best_score - c.composite_score) <= 0.10
+        ]
+        discriminating = self._find_discriminating_observations(view, mechanism_backed)
+
         proposed_ops: list[TransactionOperation] = []
         provenance_chains: list[ProvenanceChain] = []
         evidence_refs: list[str] = []
+        typed_conclusions: list[TypedConclusion] = []
 
-        for rank, candidate in enumerate(top):
+        for rank, candidate in enumerate(mechanism_backed):
+            score = candidate.composite_score
             hyp = HypothesisNode(
                 claim=candidate.claim,
                 origin="abduction",
+                properties={
+                    "support_mode": candidate.support_mode,
+                    "has_mechanism_support": True,
+                    "evidence_against": list(candidate.evidence_against),
+                    "rank": rank + 1,
+                },
                 provenance=Provenance(
                     created_by=self.operator_id,
                     source_type="inferred",
@@ -188,39 +303,65 @@ class AbductionOperator:
                         f"Abductive hypothesis #{rank + 1}: "
                         f"parsimony={candidate.parsimony}, "
                         f"coverage={candidate.coverage:.2f}, "
-                        f"consistency={candidate.consistency:.2f}"
+                        f"consistency={candidate.consistency:.2f}, "
+                        f"counterevidence={len(candidate.evidence_against)}"
                     ),
                 ),
             )
             hyp = hyp.model_copy(
                 update={
-                    "plausibility": min(1.0, candidate.composite_score),
+                    "plausibility": score,
                     "novelty": 0.5,
                 }
             )
-            hyp.uncertainty.confidence = candidate.composite_score
+            hyp.uncertainty.confidence = score
 
-            proposed_ops.append(
-                TransactionOperation(
-                    op=TransactionOp.ADD_NODE,
-                    node_data=hyp.model_dump(),
+            tx_op = TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=hyp.model_dump(),
+            )
+            proposed_ops.append(tx_op)
+
+            typed_conclusions.append(
+                TypedConclusion(
+                    identity=CanonicalConclusionIdentity(
+                        subject=explananda[0]["node_id"],
+                        predicate="explained_by",
+                        object_value=candidate.claim[:120],
+                        polarity=True,
+                        modality="abductive",
+                        authority="hypothesis",
+                    ),
+                    truth_value=(
+                        EpistemicTruthValue.CONFLICTED
+                        if len(competing) > 1
+                        else EpistemicTruthValue.UNKNOWN
+                    ),
+                    kind=ConclusionKind.HYPOTHESIS,
+                    confidence=score,
+                    evidence_ids=tuple(candidate.evidence_for),
+                    observation_source_ids=tuple(candidate.evidence_for),
+                    operator_id=self.operator_id,
+                    alternatives=tuple(competing) if len(competing) > 1 else (),
+                    proposed_transitions=(tx_op,),
                 )
             )
 
             provenance_chains.append(
                 ProvenanceChain(
                     conclusion=candidate.claim,
-                    evidence_node_ids=candidate.evidence_for,
+                    evidence_node_ids=list(candidate.evidence_for),
                     operator_id=self.operator_id,
                     reasoning_steps=[
-                        f"Rank #{rank + 1} of {len(candidates)} candidates",
+                        f"Rank #{rank + 1} of {len(mechanism_backed)} mechanism-backed candidates",
                         f"Parsimony: {candidate.parsimony}",
                         f"Coverage: {candidate.coverage:.3f}",
                         f"Consistency: {candidate.consistency:.3f}",
-                        f"Composite: {candidate.composite_score:.3f}",
+                        f"Counterevidence count: {len(candidate.evidence_against)}",
+                        f"Composite score: {score:.3f}",
                     ],
                     assumptions=candidate.assumptions,
-                    confidence=candidate.composite_score,
+                    confidence=score,
                 )
             )
             evidence_refs.extend(candidate.evidence_for)
@@ -230,21 +371,29 @@ class AbductionOperator:
 
         return CognitiveResult(
             status=ResultStatus.SUCCESS,
+            status_detail="ambiguous_alternatives" if len(competing) > 1 else "complete",
             conclusions={
-                "hypotheses_count": len(top),
+                "hypotheses_count": len(mechanism_backed),
+                "has_mechanism_support": True,
+                "support_mode": "causal_mechanism",
                 "hypotheses": [
                     {
                         "claim": c.claim,
                         "score": round(c.composite_score, 4),
                         "parsimony": c.parsimony,
+                        "evidence_against_count": len(c.evidence_against),
+                        "has_mechanism_support": True,
                     }
-                    for c in top
+                    for c in mechanism_backed
                 ],
+                "competing_alternatives": competing,
+                "discriminating_observations": discriminating,
                 "total_candidates": len(candidates),
             },
-            confidence=top[0].composite_score if top else 0.0,
+            typed_conclusions=typed_conclusions,
+            confidence=mechanism_backed[0].composite_score if mechanism_backed else 0.0,
             evidence_refs=evidence_refs,
-            assumptions=["Best-explanation ranking is heuristic"],
+            assumptions=["Abductive explanations are hypotheses subject to discriminating tests"],
             proposed_transitions=proposed_ops,
             provenance_chains=provenance_chains,
             operator_id=self.operator_id,
@@ -262,13 +411,14 @@ class AbductionOperator:
         view: Any,
         problem: ReasoningProblem,
     ) -> list[dict[str, Any]]:
-        """Find things that need explaining."""
+        """Find surprising observations, prediction errors, contradictions, and focus nodes."""
         explananda: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
 
-        # Focus nodes from the problem
         for nid in problem.focus_node_ids:
             node = view.get_node(nid)
-            if node is not None:
+            if node is not None and nid not in seen_ids:
+                seen_ids.add(nid)
                 explananda.append(
                     {
                         "node_id": nid,
@@ -279,9 +429,13 @@ class AbductionOperator:
                     }
                 )
 
-        # Prediction errors — something unexpected happened
-        for node in view.nodes_by_type(HCIRNodeType.PREDICTION_ERROR):
-            if isinstance(node, PredictionErrorNode) and node.error_magnitude > 0.1:
+        for node in sorted(view.nodes_by_type(HCIRNodeType.PREDICTION_ERROR), key=lambda n: n.id):
+            if (
+                isinstance(node, PredictionErrorNode)
+                and node.error_magnitude > 0.1
+                and node.id not in seen_ids
+            ):
+                seen_ids.add(node.id)
                 explananda.append(
                     {
                         "node_id": node.id,
@@ -292,9 +446,9 @@ class AbductionOperator:
                     }
                 )
 
-        # Contradictions — beliefs in conflict
-        for node in view.nodes_by_type(HCIRNodeType.CONTRADICTION):
-            if isinstance(node, ContradictionNode):
+        for node in sorted(view.nodes_by_type(HCIRNodeType.CONTRADICTION), key=lambda n: n.id):
+            if isinstance(node, ContradictionNode) and node.id not in seen_ids:
+                seen_ids.add(node.id)
                 explananda.append(
                     {
                         "node_id": node.id,
@@ -310,39 +464,48 @@ class AbductionOperator:
         view: Any,
         explananda: list[dict[str, Any]],
     ) -> list[CandidateExplanation]:
-        """Generate candidate explanations from HCIR structure.
-
-        Strategy:
-            - Follow CAUSES, SUPPORTS, PREDICTS edges backward from
-              the explanandum to find potential causes.
-            - Each causal predecessor becomes a candidate explanation.
-            - Score by consistency with other beliefs.
-        """
+        """Generate candidate explanations, rejecting circularity and tracking counterevidence."""
         candidates: list[CandidateExplanation] = []
-        seen_claims: set[str] = set()
+        by_claim: dict[str, CandidateExplanation] = {}
 
-        # Collect all beliefs for consistency checking
-        all_beliefs: dict[str, float] = {}
-        for node in view.nodes_by_type(HCIRNodeType.BELIEF):
+        all_claims: list[tuple[str, str, float]] = []
+        for node in sorted(view.nodes_by_type(HCIRNodeType.BELIEF), key=lambda n: n.id):
             if isinstance(node, BeliefNode):
-                all_beliefs[node.claim.strip().lower()] = node.uncertainty.confidence
+                c_norm = _normalize_text(node.claim)
+                conf = sanitize_unit_float(node.uncertainty.confidence, default=0.0)
+                if c_norm and conf > 0.0:
+                    all_claims.append((node.id, c_norm, conf))
+        for node in sorted(view.nodes_by_type(HCIRNodeType.FACT), key=lambda n: n.id):
+            if isinstance(node, FactNode):
+                c_norm = _normalize_text(node.claim)
+                raw_c = getattr(node, "confidence", None)
+                conf = sanitize_unit_float(1.0 if raw_c is None else raw_c, default=1.0)
+                if c_norm and conf > 0.0:
+                    all_claims.append((node.id, c_norm, conf))
 
         causal_edge_types = {
             HCIREdgeType.CAUSES,
             HCIREdgeType.SUPPORTS,
             HCIREdgeType.PREDICTS,
         }
+        explanandum_ids = {e["node_id"] for e in explananda}
+        explanandum_descs = {_normalize_text(e["description"]) for e in explananda}
 
         for explanandum in explananda:
             nid = explanandum["node_id"]
+            incoming_edges = sorted(view.edges_to(nid), key=lambda e: e.id)
 
-            # Look for edges pointing TO this node (causes of the observation)
-            incoming_edges = view.edges_to(nid)
             for edge in incoming_edges:
                 if edge.edge_type not in causal_edge_types:
                     continue
+                edge_weight = sanitize_unit_float(edge.weight, default=0.5)
+                if edge_weight <= 0.0:
+                    continue
 
-                for source_id in edge.sources:
+                for source_id in sorted(edge.sources):
+                    # Reject trivial self-circular explanations
+                    if source_id == nid or source_id in explanandum_ids:
+                        continue
                     source_node = view.get_node(source_id)
                     if source_node is None:
                         continue
@@ -350,67 +513,150 @@ class AbductionOperator:
                     claim = (
                         getattr(source_node, "claim", "")
                         or getattr(source_node, "description", "")
-                        or f"node {source_id} caused {explanandum['description']}"
+                        or f"node {source_id} explains {explanandum['description']}"
                     )
-                    claim_lower = claim.strip().lower()
-
-                    if claim_lower in seen_claims:
+                    claim_norm = _normalize_text(claim)
+                    if not claim_norm or claim_norm in explanandum_descs:
+                        # Reject tautological re-statement of the explanandum itself
                         continue
-                    seen_claims.add(claim_lower)
 
-                    # Consistency with existing beliefs
-                    consistency = 0.5  # Neutral default
+                    if claim_norm in by_claim:
+                        existing = by_claim[claim_norm]
+                        if source_id not in existing.evidence_for:
+                            existing.evidence_for.append(source_id)
+                        existing.coverage = max(existing.coverage, edge_weight)
+                        continue
+
+                    # Consistency & explicit counterevidence analysis
+                    src_conf = sanitize_unit_float(
+                        getattr(getattr(source_node, "uncertainty", None), "confidence", 0.5),
+                        default=0.5,
+                    )
+                    consistency = max(0.5, src_conf)
                     evidence_for: list[str] = [source_id]
                     evidence_against: list[str] = []
 
-                    for belief_claim, belief_conf in all_beliefs.items():
-                        if claim_lower in belief_claim or belief_claim in claim_lower:
-                            consistency = max(consistency, belief_conf)
-                            evidence_for.append(source_id)
+                    # Check CONTRADICTS edges touching source_id
+                    for c_edge in view.edges_to(source_id):
+                        if c_edge.edge_type == HCIREdgeType.CONTRADICTS:
+                            for cs in c_edge.sources:
+                                if cs not in evidence_against:
+                                    evidence_against.append(cs)
+                    for c_edge in view.edges_from(source_id):
+                        if c_edge.edge_type == HCIREdgeType.CONTRADICTS:
+                            for ct in c_edge.targets:
+                                if ct not in evidence_against:
+                                    evidence_against.append(ct)
 
-                    candidates.append(
-                        CandidateExplanation(
-                            claim=claim,
-                            parsimony=1,  # Single-cause explanation
-                            coverage=edge.weight if edge.weight > 0 else 0.5,
-                            consistency=consistency,
-                            evidence_for=evidence_for,
-                            evidence_against=evidence_against,
-                            assumptions=[
-                                f"Assumes {source_id} causally explains "
-                                f"{explanandum['description']}"
-                            ],
-                        )
+                    neg_forms = _negated_variants(claim_norm)
+                    for b_id, b_claim, b_conf in all_claims:
+                        if b_id == source_id:
+                            continue
+                        if b_claim == claim_norm:
+                            consistency = max(consistency, b_conf)
+                            if b_id not in evidence_for:
+                                evidence_for.append(b_id)
+                        elif b_claim in neg_forms:
+                            if b_id not in evidence_against:
+                                evidence_against.append(b_id)
+                            consistency = min(consistency, max(0.05, 1.0 - b_conf))
+
+                    cand = CandidateExplanation(
+                        claim=claim,
+                        parsimony=1,
+                        coverage=edge_weight,
+                        consistency=consistency,
+                        evidence_for=evidence_for,
+                        evidence_against=evidence_against,
+                        assumptions=[
+                            f"Assumes {source_id} causally explains {explanandum['description']}"
+                        ],
+                        source_node_id=source_id,
+                        has_mechanism_support=True,
+                        support_mode="causal_mechanism",
                     )
+                    by_claim[claim_norm] = cand
+                    candidates.append(cand)
 
-        # If no structural candidates found, generate from
-        # high-confidence beliefs that could explain the observation
+        # Fallback: retrieval-only lexical overlap (strictly labeled non-causal)
         if not candidates:
+            stop = {"the", "a", "an", "is", "are", "was", "were", "has", "have", "of", "to"}
             for explanandum in explananda:
-                desc = explanandum["description"].lower()
-                for belief_claim, belief_conf in all_beliefs.items():
-                    if belief_conf >= 0.6:
-                        # Check for any semantic overlap (very simple)
-                        words_desc = set(desc.split())
-                        words_belief = set(belief_claim.split())
-                        overlap = words_desc & words_belief - {
-                            "the",
-                            "a",
-                            "is",
-                            "are",
-                            "was",
-                            "has",
-                        }
-                        if len(overlap) >= 2:
-                            candidates.append(
-                                CandidateExplanation(
-                                    claim=f"possibly explained by: {belief_claim}",
-                                    parsimony=2,
-                                    coverage=len(overlap) / max(1, len(words_desc)),
-                                    consistency=belief_conf,
-                                    evidence_for=[],
-                                    assumptions=["Weak semantic overlap as proxy for explanation"],
-                                )
+                desc = _normalize_text(explanandum["description"])
+                words_desc = set(desc.split()) - stop
+                for b_id, belief_claim, belief_conf in all_claims:
+                    if belief_conf < 0.6 or b_id == explanandum["node_id"]:
+                        continue
+                    if belief_claim in explanandum_descs:
+                        continue
+                    words_belief = set(belief_claim.split()) - stop
+                    overlap = words_desc & words_belief
+                    if len(overlap) >= 2:
+                        candidates.append(
+                            CandidateExplanation(
+                                claim=f"possibly related (unverified overlap): {belief_claim}",
+                                parsimony=2,
+                                coverage=min(0.4, len(overlap) / max(1, len(words_desc))),
+                                consistency=belief_conf,
+                                evidence_for=[],
+                                evidence_against=[],
+                                assumptions=[
+                                    "Weak lexical overlap only; no causal mechanism edge verified"
+                                ],
+                                source_node_id=b_id,
+                                has_mechanism_support=False,
+                                support_mode="retrieval_overlap_only",
                             )
+                        )
 
         return candidates
+
+    @staticmethod
+    def _find_discriminating_observations(
+        view: Any,
+        ranked: list[CandidateExplanation],
+    ) -> list[dict[str, str]]:
+        """Suggest observable consequences that distinguish top competing explanations."""
+        if len(ranked) < 2:
+            return []
+        cand_preds: list[tuple[CandidateExplanation, dict[str, str]]] = []
+        for cand in ranked[:3]:
+            preds: dict[str, str] = {}
+            if cand.source_node_id:
+                for edge in view.edges_from(cand.source_node_id):
+                    if edge.edge_type in (HCIREdgeType.PREDICTS, HCIREdgeType.CAUSES):
+                        for tid in edge.targets:
+                            tnode = view.get_node(tid)
+                            tdesc = (
+                                (
+                                    getattr(tnode, "claim", "")
+                                    or getattr(tnode, "description", "")
+                                    or tid
+                                )
+                                if tnode is not None
+                                else tid
+                            )
+                            preds[tid] = tdesc
+            cand_preds.append((cand, preds))
+
+        discriminating: list[dict[str, str]] = []
+        if len(cand_preds) >= 2:
+            c0, p0 = cand_preds[0]
+            c1, p1 = cand_preds[1]
+            for tid in sorted(set(p0.keys()) - set(p1.keys())):
+                discriminating.append(
+                    {
+                        "distinguishes": f"{c0.claim} vs {c1.claim}",
+                        "check_node_id": tid,
+                        "expected_if_primary": p0[tid],
+                    }
+                )
+            for tid in sorted(set(p1.keys()) - set(p0.keys())):
+                discriminating.append(
+                    {
+                        "distinguishes": f"{c1.claim} vs {c0.claim}",
+                        "check_node_id": tid,
+                        "expected_if_alternative": p1[tid],
+                    }
+                )
+        return discriminating

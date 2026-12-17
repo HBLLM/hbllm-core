@@ -26,6 +26,7 @@ from hbllm.hcir.reasoning.operators.base import (
     ReasoningBudget,
     ReasoningOperator,
     ReasoningProblem,
+    sanitize_unit_float,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,14 +146,19 @@ class OperatorRegistry:
         """
         scores: list[OperatorSelectionScore] = []
 
-        for oid, operator in self._operators.items():
+        for oid in sorted(self._operators.keys()):
+            operator = self._operators[oid]
             # 1. Applicability — does the operator think it can handle this?
             try:
                 raw_app = operator.can_handle(problem, context)
-                applicability = float(raw_app) if raw_app is not None else 0.0
+                applicability = (
+                    sanitize_unit_float(raw_app, default=0.0, field_name=f"{oid}.can_handle")
+                    if raw_app is not None
+                    else 0.0
+                )
             except Exception:
                 logger.warning(
-                    "Operator '%s' raised during can_handle; skipping",
+                    "Operator '%s' raised or returned non-finite score during can_handle; skipping",
                     oid,
                     exc_info=True,
                 )
@@ -215,8 +221,8 @@ class OperatorRegistry:
             score.compute_composite()
             scores.append(score)
 
-        # Sort by composite score, descending
-        scores.sort(key=lambda s: s.composite_score, reverse=True)
+        # Sort deterministically by composite score desc, then operator_id asc
+        scores.sort(key=lambda s: (-s.composite_score, s.operator_id))
 
         if scores:
             logger.info(
