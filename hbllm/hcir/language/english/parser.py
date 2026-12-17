@@ -221,9 +221,12 @@ class EnglishParser:
         if len(content) < 2:
             return None
         first = content[0]
+        has_question_mark = bool(tokens and tokens[-1].surface == "?")
         # Reject immediately if followed by an auxiliary/verb ("Focus is ...", "Plants absorb ...")
         # or if first token is inflected (plural/3s/past/progressive) or typo-guessed in long prose.
         if first.lemma not in ("why", "how"):
+            if has_question_mark:
+                return None
             if (
                 first.features.get("number") == "plural"
                 or first.features.get("person") == "3s"

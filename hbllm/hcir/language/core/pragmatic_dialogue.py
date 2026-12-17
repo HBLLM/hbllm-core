@@ -569,15 +569,18 @@ class PragmaticDialogueEngine:
         return None, None
 
     @staticmethod
-    def _is_verified_system_seed(node: ConstructionNode) -> bool:
+    def _is_verified_system_seed(node: ConstructionNode, *, tenant_id: str | None = None) -> bool:
         """Accept system seeds ONLY when tenant/security/provenance are all verified."""
         node_scope = getattr(node, "scope", None)
         node_tenant = getattr(node_scope, "tenant_id", "default")
         sec_level = getattr(node_scope, "security_level", SecurityLevel.USER)
         author = str(getattr(getattr(node, "provenance", None), "created_by", "") or "")
+        allowed_tenants = {"default", "system"}
+        if tenant_id:
+            allowed_tenants.add(tenant_id)
         return (
             sec_level == SecurityLevel.SYSTEM
-            and node_tenant == "default"
+            and node_tenant in allowed_tenants
             and author in _TRUSTED_SEED_AUTHORS
             and "quarantined_construction" not in node.tags
         )
@@ -659,7 +662,11 @@ class PragmaticDialogueEngine:
             has_triggers = any(str(t).strip() for t in (cxn.trigger_tokens or ()))
             if lit_cnt == 0 and not has_triggers and not is_fb:
                 continue
-            if literal_or_seed_only and slot_cnt > 0 and not self._is_verified_system_seed(cxn):
+            if (
+                literal_or_seed_only
+                and slot_cnt > 0
+                and not self._is_verified_system_seed(cxn, tenant_id=tenant_id)
+            ):
                 continue
             cxn_by_id[cxn.id] = cxn
             tpl_inputs.append(

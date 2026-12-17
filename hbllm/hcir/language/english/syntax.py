@@ -146,10 +146,12 @@ class EnglishSyntaxParser:
                 and any(t.pos in (EnglishPOS.AUX, EnglishPOS.VERB) for t in clean_tokens[1:])
             )
         )
+        has_question_mark = bool(tokens and tokens[-1].surface == "?")
         if (
             first_tok.pos == EnglishPOS.VERB
             and not first_inflected_non_imp
             and not has_later_predicate
+            and not has_question_mark
         ):
             return self._parse_imperative(clean_tokens)
 
