@@ -891,5 +891,88 @@
     "unit_suite_43c119e5": "2320 passed, 2 skipped, 0 failed (744.70s)",
     "rust_semantic_search_tests_43c119e5": "15 passed, 0 failed (0.62s)",
     "rust_concept_extract_tests_43c119e5": "16 passed, 0 failed (0.14s)"
+  },
+  "methodology_corrections_final04": {
+    "package_b_560_reclassification": "language_licc_b_dev_v1 reclassified as synthetic_regression_and_dev_coverage (is_independent_unseen_eval=false); legacy comparison runs current-tree _parse_with_span_audit.",
+    "package_f_2000_reclassification": "language_licc_f_test_v1 reclassified as synthetic_coverage_regression_v1 (is_independent_release_eval=false); baseline_accuracy=0.1085 runs current-tree shallow proxy, replaced for release claims by actual 9d347b6b comparison in LICC_FINAL_EVALUATION.json.",
+    "unverified_gaps_disclosed": [
+      "Independent human evaluation panel remains awaiting_independent_human_raters.",
+      "German (de) and French (fr) remain experimental_not_promoted.",
+      "Live PostgreSQL server and Linux bubblewrap execution were not run on macOS host (Darwin 24.6.0); SQLite + event-store backed tests passed.",
+      ".venv/bin/mkdocs absent on environment during FINAL release pass (mkdocs CLI exit 127)."
+    ]
+  },
+  "final_release_certification": {
+    "head_commit_sha": "cb796866",
+    "commits": {
+      "home_assistant_ci_fix": "b07f8fad",
+      "final_01_tx_recovery": "da645585",
+      "final_02_meaning_ir_reasoning": "3b09eedb",
+      "final_03_output_verification": "2fe3a24d",
+      "final_04_and_suite_closure": "cb796866"
+    },
+    "licc_final_evaluation_v1": {
+      "split": "licc_final_release_certification_v1",
+      "suite_sha256": "b39796e035214518793bd8229c86b3f9e415c28d5b8675cc7685c6ac8b65a6bc",
+      "strict_native_enforced": true,
+      "external_llm_calls": 0,
+      "network_canary_triggered": false,
+      "total": 25,
+      "passed": 25,
+      "overall_accuracy": 1.0,
+      "tracks": {
+        "semantic_ast": {"passed": 11, "total": 11, "accuracy": 1.0},
+        "e2e_reasoning_state_delta": {"passed": 5, "total": 5, "accuracy": 1.0},
+        "negative_mutation_controls": {"detected": 6, "total": 6, "detection_rate": 1.0},
+        "multilingual_promoted": {"passed": 2, "total": 2, "accuracy": 1.0}
+      },
+      "historical_baseline_9d347b6b": {
+        "commit_sha": "9d347b6b22402e35ae8c19f4bd97f9a76a767b1e",
+        "ast_method_present": false,
+        "ast_complete_count": 5,
+        "e2e_checks": {
+          "conjunction_true": true,
+          "disjunction_uncertain": true,
+          "report_not_auto_true": true
+        },
+        "status": "executed_on_9d347b6b"
+      },
+      "e2e_scaling_profile_tiers": [
+        {"facts": 10, "queries": 10, "p50_ms": 4.87, "p95_ms": 17.717, "peak_rss_kb": 142268},
+        {"facts": 50, "queries": 10, "p50_ms": 6.209, "p95_ms": 29.089, "peak_rss_kb": 147168},
+        {"facts": 200, "queries": 10, "p50_ms": 7.941, "p95_ms": 60.293, "peak_rss_kb": 154776}
+      ],
+      "human_panel_status": "awaiting_independent_human_raters",
+      "elapsed_ms": 22382.29
+    },
+    "reverified_suites_cb796866": {
+      "language_heldout": {"passed": 24, "total": 24, "accuracy": 1.0, "state_integrity": 1.0, "abstention_accuracy": 1.0},
+      "language_multilingual_heldout": {"passed": 8, "total": 8, "accuracy": 1.0, "abstention_accuracy": 1.0},
+      "language_licc_dev_v1": {"passed": 15, "total": 15, "accuracy": 1.0, "state_integrity": 1.0, "abstention_accuracy": 1.0},
+      "meaning_ir_dev_560": {"new_passed": 560, "total": 560, "new_accuracy": 1.0, "suite_role": "synthetic_regression_and_dev_coverage", "is_independent_unseen_eval": false, "elapsed_ms": 802.16},
+      "dialogue_learning_eval": {"passed": 14, "total": 14, "overall_accuracy": 1.0, "elapsed_ms": 1936.88},
+      "response_generation_eval": {"passed": 15, "total": 15, "score": 1.0, "elapsed_ms": 136.54},
+      "multilingual_reading_eval": {"passed": 11, "total": 11, "score": 1.0, "elapsed_ms": 89.54},
+      "package_f_2000_eval": {"passed": 2000, "total": 2000, "accuracy": 1.0, "split": "synthetic_coverage_regression_v1", "is_independent_release_eval": false, "elapsed_ms": 13469.44, "peak_rss_kb": 163360}
+    },
+    "bench_profile_strict_pre_cb796866_msg_tweak": {
+      "measured_on_tree_at_sha": "2fe3a24d+FINAL04",
+      "decisional_p50_ms": 0.233,
+      "decisional_p95_ms": 0.252,
+      "wall_32x32_p50_ms": 4.11,
+      "wall_32x32_p95_ms": 9.04,
+      "wall_32x32_max_ms": 9.93,
+      "cpu_32x32_p50_ms": 4.08,
+      "cpu_32x32_p95_ms": 9.10,
+      "cpu_32x32_max_ms": 9.50,
+      "crates_compiled": "10/10",
+      "passed": true
+    },
+    "full_repo_pytest_pre_final_fix_2fe3a24d": "3695 passed, 5 skipped, 2 failed (1790.76s; failures in test_robust_discourse_and_normalization and test_package_d_eval_d3 resolved in cb796866)",
+    "release_gate_pytest_matrix_cb796866": "905 passed, 0 skipped, 0 failed (395.06s; language + architecture + security + serving + home_assistant + 8 language-adjacent hcir suites)",
+    "targeted_verification_suite_pre_msg_tweak": "106 passed, 0 failed (200.91s; test_robust_discourse_and_normalization, test_package_d_eval_d3, test_home_assistant_plugin, test_final01..04, architecture)",
+    "rust_workspace_tests_2fe3a24d": "112 passed across 7 pure-Rust crates; semantic_search=15 passed; concept_extract=16 passed",
+    "graphify_cb796866": {"nodes": 35178, "edges": 98689, "communities": 1079},
+    "agents_md_bytes": 22379
   }
 }
