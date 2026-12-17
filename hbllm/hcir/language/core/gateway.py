@@ -25,6 +25,11 @@ from hbllm.hcir.language.core.semantic_frame import (
     GroundedSemanticFrame,
     ThematicRole,
 )
+from hbllm.hcir.language.core.tx_journal import (
+    CrossTierSagaCoordinator,
+    LanguageTxSagaRecord,
+    SagaRepairItem,
+)
 from hbllm.hcir.nodes import HCIREdgeType
 
 logger = logging.getLogger(__name__)
@@ -94,6 +99,55 @@ class HCIRGateway:
         self._workspace = workspace
         self._ontology_store = ontology_store
         self._tiered_workspace = tiered_workspace
+        self._tx_coordinator = CrossTierSagaCoordinator()
+        p_ws = (
+            getattr(tiered_workspace, "persistent", None) if tiered_workspace is not None else None
+        )
+        if p_ws is not None:
+            self._tx_coordinator.hydrate_from_workspace(p_ws)
+            if (
+                not self._is_strict_workspace(p_ws)
+                or getattr(p_ws, "system_grant", None) is not None
+            ):
+                self._tx_coordinator.reconcile_incomplete_sagas(
+                    p_ws,
+                    working_ws=self._workspace,
+                    ontology_store=self._ontology_store,
+                    grant=getattr(p_ws, "system_grant", None),
+                )
+
+    @property
+    def tx_coordinator(self) -> CrossTierSagaCoordinator:
+        """Return transaction-scoped cross-tier saga coordinator."""
+        return self._tx_coordinator
+
+    @property
+    def pending_repairs(self) -> list[SagaRepairItem]:
+        """Return unresolved cross-tier saga repair items awaiting reconciliation."""
+        return self._tx_coordinator.repair_queue
+
+    def reconcile_pending_sagas(
+        self,
+        *,
+        turn_context: Any | None = None,
+        grant: Any | None = None,
+    ) -> dict[str, int]:
+        """Recover interrupted cross-tier language sagas from persistent EventStore."""
+        p_ws = (
+            getattr(self._tiered_workspace, "persistent", None)
+            if self._tiered_workspace is not None
+            else None
+        )
+        if p_ws is None:
+            return {"committed": 0, "compensated": 0, "repair_required": 0}
+        eff_grant = grant if grant is not None else getattr(p_ws, "system_grant", None)
+        return self._tx_coordinator.reconcile_incomplete_sagas(
+            p_ws,
+            working_ws=self._workspace,
+            ontology_store=self._ontology_store,
+            grant=eff_grant,
+            turn_context=turn_context,
+        )
 
     # ── Commit result checking ────────────────────────────────────────
 
@@ -132,11 +186,13 @@ class HCIRGateway:
         *,
         grant: Any = None,
         turn_context: Any | None = None,
+        saga: LanguageTxSagaRecord | None = None,
     ) -> Any:
         """Commit to a persistent-tier workspace, raising ``HCIRPersistenceError`` on failure."""
         from hbllm.hcir.kernel.contracts import HCIRPersistenceError
         from hbllm.hcir.language.core.turn_context import commit_language_operations
 
+        prepared = self._tx_coordinator.capture_before_images(p_ws, ops) if saga is not None else []
         try:
             tx = commit_language_operations(
                 p_ws,
@@ -151,6 +207,8 @@ class HCIRGateway:
         except Exception as exc:
             raise HCIRPersistenceError("", f"persistent commit raised: {exc}") from exc
         self._check_commit(tx, persistent=True, strict=self._is_strict_workspace(p_ws))
+        if saga is not None and prepared:
+            self._tx_coordinator.record_committed_batch(p_ws, saga, prepared, tx)
         return tx
 
     def _commit_node(
@@ -207,6 +265,7 @@ class HCIRGateway:
         speaker: str = "human",
         *,
         turn_context: Any | None = None,
+        idempotency_key: str = "",
     ) -> EvidenceNode:
         """Ingest a linguistic assertion atomically into HCIR working and conceptual state.
 
@@ -497,39 +556,56 @@ class HCIRGateway:
         concept_rel = (
             "has_property" if frame.predicate == "is_property" else (frame.predicate or "")
         )
+        saga: LanguageTxSagaRecord | None = None
         persistent_comp_ws: Any | None = None
         persistent_comp_grant: Any | None = None
-        pre_p_nodes: dict[str, Any] = {}
-        pre_p_edges: dict[str, Any] = {}
-        pre_p_node_ids: set[str] = set()
-        pre_p_edge_ids: set[str] = set()
-        if (
-            concept_rel
-            and not is_spatial_only
-            and subject_name
-            and effective_obj
-            and self._tiered_workspace is not None
-        ):
-            p_ws = getattr(self._tiered_workspace, "persistent", None) or self._workspace
-            p_graph_snap = getattr(p_ws, "graph", None)
-            if p_ws is not None and p_ws is not self._workspace and p_graph_snap is not None:
-                persistent_comp_ws = p_ws
-                persistent_comp_grant = getattr(self._tiered_workspace, "system_grant", None)
-                pre_p_node_ids = set(getattr(p_graph_snap, "nodes", {}).keys())
-                pre_p_edge_ids = set(getattr(p_graph_snap, "edges", {}).keys())
-                pre_p_nodes = {
-                    nid: n.model_copy(deep=True)
-                    for nid, n in getattr(p_graph_snap, "nodes", {}).items()
-                    if subject_name.lower().replace(" ", "_") in nid
-                    or effective_obj.lower().replace(" ", "_") in nid
-                }
-                pre_p_edges = {
-                    eid: e.model_copy(deep=True)
-                    for eid, e in getattr(p_graph_snap, "edges", {}).items()
-                }
-            try:
+        eff_idempotency = idempotency_key.strip() or (
+            str(getattr(turn_context, "idempotency_key", "") or "").strip()
+            if turn_context is not None
+            else ""
+        )
+        p_ws_candidate = (
+            getattr(self._tiered_workspace, "persistent", None)
+            if self._tiered_workspace is not None
+            else None
+        )
+        if p_ws_candidate is not None and eff_idempotency:
+            existing_ev = self._tx_coordinator.check_idempotent(
+                p_ws_candidate,
+                self._workspace,
+                idempotency_key=eff_idempotency,
+                tenant_id=tenant_id,
+                ontology_store=self._ontology_store,
+                grant=getattr(self._tiered_workspace, "system_grant", None),
+                turn_context=turn_context,
+            )
+            if existing_ev is not None:
+                return existing_ev  # type: ignore[return-value]
+
+        try:
+            if (
+                concept_rel
+                and not is_spatial_only
+                and subject_name
+                and effective_obj
+                and self._tiered_workspace is not None
+            ):
+                p_ws = p_ws_candidate or self._workspace
+                grant = self._tiered_workspace.system_grant
+                if (
+                    p_ws is not None
+                    and p_ws is not self._workspace
+                    and hasattr(p_ws, "commit_operations")
+                ):
+                    persistent_comp_ws = p_ws
+                    persistent_comp_grant = grant
+                    saga = self._tx_coordinator.begin_saga(
+                        p_ws,
+                        tenant_id=tenant_id,
+                        idempotency_key=eff_idempotency,
+                        author="hcir_language_gateway",
+                    )
                 if p_ws is not None and hasattr(p_ws, "commit_operations"):
-                    grant = self._tiered_workspace.system_grant
                     raw_sent = getattr(frame.metadata, "raw_text", "") or claim_str
                     is_negated = not getattr(frame.metadata, "polarity", True)
                     from hbllm.hcir.language.english.morphology import singularize_noun
@@ -644,7 +720,11 @@ class HCIRGateway:
                                 )
                             if retract_ops:
                                 self._persistent_commit(
-                                    p_ws, retract_ops, grant=grant, turn_context=turn_context
+                                    p_ws,
+                                    retract_ops,
+                                    grant=grant,
+                                    turn_context=turn_context,
+                                    saga=saga,
                                 )
 
                         from hbllm.hcir.language.reading_curriculum import (
@@ -689,13 +769,47 @@ class HCIRGateway:
                             )
 
                         try:
+                            active_saga = saga
+                            active_pws = p_ws
                             commit_propositions(
                                 props_to_commit,
-                                p_ws,
+                                active_pws,
                                 ontology_store=self._ontology_store,
                                 grant=grant,
                                 author="hcir_language_gateway",
                                 strict=True,
+                                turn_context=turn_context,
+                                on_batch_prepare=(
+                                    (
+                                        lambda ops, _ws=active_pws: (
+                                            self._tx_coordinator.capture_before_images(_ws, ops)
+                                        )
+                                    )
+                                    if active_saga is not None
+                                    else None
+                                ),
+                                on_batch_committed=(
+                                    (
+                                        lambda _ops, prep, tx, _ws=active_pws, _sg=active_saga: (
+                                            self._tx_coordinator.record_committed_batch(
+                                                _ws, _sg, prep, tx
+                                            )
+                                        )
+                                    )
+                                    if active_saga is not None
+                                    else None
+                                ),
+                                on_store_committed=(
+                                    (
+                                        lambda snaps, src, _ws=active_pws, _sg=active_saga: (
+                                            self._tx_coordinator.record_ontology_write(
+                                                _ws, _sg, snaps, src
+                                            )
+                                        )
+                                    )
+                                    if active_saga is not None
+                                    else None
+                                ),
                             )
                         except HCIRPersistenceError:
                             raise
@@ -820,67 +934,35 @@ class HCIRGateway:
                         )
 
                         self._persistent_commit(
-                            p_ws, tx_ops, grant=grant, turn_context=turn_context
+                            p_ws,
+                            tx_ops,
+                            grant=grant,
+                            turn_context=turn_context,
+                            saga=saga,
                         )
-            except HCIRPersistenceError:
-                raise
-            except Exception as exc:
-                raise HCIRPersistenceError(
-                    "", f"conceptual persistent commit failed: {exc}"
-                ) from exc
-
-        # Cross-tier saga: working tier commits only AFTER persistent tier accepted;
-        # if working tier rejects or raises, compensate persistent tier back cleanly.
-        try:
             _commit_working_tier(require_strict=persistent_comp_ws is not None)
-        except HCIRPersistenceError:
-            if persistent_comp_ws is not None:
-                p_graph_cur = getattr(persistent_comp_ws, "graph", None)
-                if p_graph_cur is not None:
-                    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-
-                    comp_ops: list[TransactionOperation] = []
-                    cur_node_ids = set(getattr(p_graph_cur, "nodes", {}).keys())
-                    cur_edge_ids = set(getattr(p_graph_cur, "edges", {}).keys())
-                    for added_eid in cur_edge_ids - pre_p_edge_ids:
-                        comp_ops.append(
-                            TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=added_eid)
-                        )
-                    for removed_eid in pre_p_edge_ids - cur_edge_ids:
-                        if removed_eid in pre_p_edges:
-                            comp_ops.append(
-                                TransactionOperation(
-                                    op=TransactionOp.UPSERT_EDGE,
-                                    edge=pre_p_edges[removed_eid],
-                                )
-                            )
-                    for added_nid in cur_node_ids - pre_p_node_ids:
-                        comp_ops.append(
-                            TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=added_nid)
-                        )
-                    for orig_nid, orig_node in pre_p_nodes.items():
-                        cur_n = p_graph_cur.get_node(orig_nid)
-                        if cur_n is None or cur_n.model_dump() != orig_node.model_dump():
-                            comp_ops.append(
-                                TransactionOperation(
-                                    op=TransactionOp.UPSERT_NODE,
-                                    node_id=orig_nid,
-                                    node_data=orig_node.model_dump(),
-                                )
-                            )
-                    if comp_ops:
-                        try:
-                            self._persistent_commit(
-                                persistent_comp_ws,
-                                comp_ops,
-                                grant=persistent_comp_grant,
-                                turn_context=turn_context,
-                            )
-                        except Exception as comp_exc:
-                            logger.error(
-                                "HCIRGateway: persistent compensation failed: %s", comp_exc
-                            )
-            raise
+            if persistent_comp_ws is not None and saga is not None:
+                self._tx_coordinator.mark_committed(
+                    persistent_comp_ws, saga, evidence_id=evidence.id
+                )
+        except Exception as exc:
+            if persistent_comp_ws is not None and saga is not None:
+                comp_ok, _repairs = self._tx_coordinator.compensate_saga(
+                    persistent_comp_ws,
+                    saga,
+                    ontology_store=self._ontology_store,
+                    grant=persistent_comp_grant,
+                    turn_context=turn_context,
+                    reason=str(exc) or "cross_tier_commit_failed",
+                )
+                if not comp_ok:
+                    raise HCIRPersistenceError(
+                        str(getattr(exc, "tx_id", "") or ""),
+                        f"{exc}; compensation_failed=REPAIR_REQUIRED({saga.saga_id}): {saga.error_detail}",
+                    ) from exc
+            if isinstance(exc, HCIRPersistenceError):
+                raise
+            raise HCIRPersistenceError("", f"conceptual persistent commit failed: {exc}") from exc
         return evidence
 
     # ── Compositional MeaningIR Lowering (ADR 0019 / Work Package B) ──

@@ -17,7 +17,7 @@ import math
 import secrets
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -497,6 +497,7 @@ def commit_authenticated_operations(
     grant: CommitGrant | None = None,
     authority_registry: CommitAuthorityRegistry | None = None,
     ttl_seconds: float = 60.0,
+    storage_precondition: Callable[[], None] | None = None,
 ) -> Any:
     """Commit external/API operations through the workspace's canonical TransactionManager."""
     from hbllm.hcir.context import HCIRExecutionContext
@@ -560,4 +561,5 @@ def commit_authenticated_operations(
         require_context=True,
         require_envelope=True,
         authority_registry=tm_reg,
+        storage_precondition=storage_precondition,
     )

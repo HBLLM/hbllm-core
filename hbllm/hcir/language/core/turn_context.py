@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +17,7 @@ class TurnContext:
     language: str = "en"
     principal: Any | None = None
     authority_registry: Any | None = None
+    idempotency_key: str = ""
 
     def effective_principal_id(self) -> str:
         """Return authenticated non-anonymous principal_id, or empty string."""
@@ -68,6 +69,7 @@ def commit_language_operations(
     metadata: dict[str, Any] | None = None,
     grant: Any | None = None,
     authority_registry: Any | None = None,
+    storage_precondition: Callable[[], None] | None = None,
 ) -> Any:
     """Commit language writes via signed authority envelope when required or authenticated."""
     from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
@@ -115,6 +117,7 @@ def commit_language_operations(
             capability_name=capability_name,
             metadata=metadata,
             authority_registry=provided_reg or tm_reg,
+            storage_precondition=storage_precondition,
         )
 
     if pid and tm_reg is not None:
@@ -128,6 +131,7 @@ def commit_language_operations(
             metadata=metadata,
             grant=grant,
             authority_registry=tm_reg,
+            storage_precondition=storage_precondition,
         )
 
     return workspace.commit_operations(
@@ -135,4 +139,5 @@ def commit_language_operations(
         author=author,
         tenant_id=eff_tenant,
         grant=grant,
+        storage_precondition=storage_precondition,
     )

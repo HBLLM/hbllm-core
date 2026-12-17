@@ -14,7 +14,7 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -1403,6 +1403,10 @@ def commit_propositions(
     epistemic_modality: Any | None = None,
     origin: IngestionOrigin = IngestionOrigin.TRUSTED_CURRICULUM,
     policy: IngestionWritePolicy | None = None,
+    turn_context: Any | None = None,
+    on_batch_prepare: Callable[[list[TransactionOperation]], Any] | None = None,
+    on_batch_committed: Callable[[list[TransactionOperation], Any, Any], None] | None = None,
+    on_store_committed: Callable[[dict[str, Any], str], None] | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
 
@@ -1692,8 +1696,23 @@ def commit_propositions(
         all_ok = True
         for i in range(0, len(ops_list), batch_size):
             batch = ops_list[i : i + batch_size]
-            tx = target_ws.commit_operations(batch, author=author, grant=effective_grant)
+            prep_state = on_batch_prepare(batch) if on_batch_prepare is not None else None
+            if turn_context is not None:
+                from hbllm.hcir.language.core.turn_context import commit_language_operations
+
+                tx = commit_language_operations(
+                    target_ws,
+                    batch,
+                    turn_context=turn_context,
+                    author=author,
+                    capability_name="language.persistent_write",
+                    grant=effective_grant,
+                )
+            else:
+                tx = target_ws.commit_operations(batch, author=author, grant=effective_grant)
             if getattr(tx, "is_committed", False):
+                if on_batch_committed is not None:
+                    on_batch_committed(batch, prep_state, tx)
                 cnt += len(batch)
             else:
                 all_ok = False
@@ -1718,9 +1737,17 @@ def commit_propositions(
         and eff_policy.allow_ontology_store_write
     ):
         try:
+            store_snaps = (
+                ontology_store.snapshot_records(store_records)
+                if on_store_committed is not None
+                and callable(getattr(ontology_store, "snapshot_records", None))
+                else {}
+            )
             _, store_hypernyms_added = ontology_store.upsert_many(
                 store_records, source=author, preserve_existing=True
             )
+            if on_store_committed is not None and store_snaps:
+                on_store_committed(store_snaps, author)
         except Exception as exc:
             store_failed = True
             logger.warning(
