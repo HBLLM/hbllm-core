@@ -72,6 +72,7 @@ class SentenceNode:
     wh_word: MorphToken | None = None
     wh_property: MorphToken | None = None
     is_negated: bool = False
+    consumed_token_count: int = 0
 
 
 class EnglishSyntaxParser:
@@ -145,10 +146,33 @@ class EnglishSyntaxParser:
                 and any(t.pos in (EnglishPOS.AUX, EnglishPOS.VERB) for t in clean_tokens[1:])
             )
         )
+        has_typo_question = bool(
+            tokens
+            and tokens[-1].surface == "?"
+            and (
+                first_tok.features.get("corrected_from")
+                or first_tok.lemma
+                not in (
+                    "explain",
+                    "describe",
+                    "define",
+                    "tell",
+                    "summarize",
+                    "list",
+                    "show",
+                    "verify",
+                    "check",
+                    "analyze",
+                    "why",
+                    "how",
+                )
+            )
+        )
         if (
             first_tok.pos == EnglishPOS.VERB
             and not first_inflected_non_imp
             and not has_later_predicate
+            and not has_typo_question
         ):
             return self._parse_imperative(clean_tokens)
 
@@ -188,14 +212,50 @@ class EnglishSyntaxParser:
             adjs.append(tokens[idx])
             idx += 1
 
-        # Check head noun (allow compound nouns up to 5 consecutive NOUN tokens)
-        if idx < len(tokens) and tokens[idx].pos == EnglishPOS.NOUN:
+        # Check head noun (allow compound nouns up to 5 consecutive NOUN tokens, or nominalized -ing gerund)
+        is_gerund_noun = (
+            idx < len(tokens)
+            and tokens[idx].pos == EnglishPOS.VERB
+            and tokens[idx].surface.lower().endswith("ing")
+            and len(tokens[idx].surface) > 4
+            and (
+                idx + 1 >= len(tokens)
+                or tokens[idx + 1].pos
+                in (
+                    EnglishPOS.PREP,
+                    EnglishPOS.CONJ,
+                    EnglishPOS.AUX,
+                    EnglishPOS.VERB,
+                    EnglishPOS.PUNCT,
+                )
+            )
+        )
+        if idx < len(tokens) and (tokens[idx].pos == EnglishPOS.NOUN or is_gerund_noun):
             compound_parts = [tokens[idx]]
             idx += 1
             while (
                 idx < len(tokens)
                 and len(compound_parts) < 5
-                and tokens[idx].pos == EnglishPOS.NOUN
+                and tokens[idx].lemma
+                not in (
+                    "unless",
+                    "because",
+                    "although",
+                    "if",
+                    "whether",
+                    "otherwise",
+                    "else",
+                    "whereas",
+                    "while",
+                )
+                and (
+                    tokens[idx].pos == EnglishPOS.NOUN
+                    or (
+                        tokens[idx].surface.lower().endswith("ing")
+                        and idx + 1 < len(tokens)
+                        and tokens[idx + 1].pos in (EnglishPOS.VERB, EnglishPOS.AUX)
+                    )
+                )
                 and tokens[idx].features.get("is_path") != "true"
                 and not (idx + 1 < len(tokens) and tokens[idx + 1].pos == EnglishPOS.DET)
             ):
@@ -282,6 +342,7 @@ class EnglishSyntaxParser:
                     verb_phrase=vp,
                     auxiliary=verb_tok,
                     is_negated=is_negated,
+                    consumed_token_count=idx,
                 )
 
             if idx < len(tokens) and tokens[idx].pos == EnglishPOS.ADJ:
@@ -290,7 +351,7 @@ class EnglishSyntaxParser:
                 adj_tok = tokens[idx]
                 next_i = idx + 1
                 if next_i < len(tokens) and tokens[next_i].pos in (EnglishPOS.ADJ, EnglishPOS.NOUN):
-                    pred_np, next_idx = self.parse_noun_phrase(tokens, idx)
+                    pred_np, next_idx = self.parse_noun_phrase(tokens, idx, allow_pp=True)
                     if pred_np:
                         vp = VerbPhrase(head_verb=verb_tok, direct_object=pred_np)
                         return SentenceNode(
@@ -298,13 +359,29 @@ class EnglishSyntaxParser:
                             subject=np,
                             verb_phrase=vp,
                             is_negated=is_negated,
+                            consumed_token_count=next_idx,
                         )
-                vp = VerbPhrase(head_verb=verb_tok, adjective_complement=adj_tok)
+                adj_end = idx + 1
+                pps_adj: list[PrepositionalPhrase] = []
+                while adj_end < len(tokens) and tokens[adj_end].pos == EnglishPOS.PREP:
+                    prep = tokens[adj_end]
+                    p_np, p_next = self.parse_noun_phrase(tokens, adj_end + 1)
+                    if p_np:
+                        pps_adj.append(PrepositionalPhrase(preposition=prep, noun_phrase=p_np))
+                        adj_end = p_next
+                    else:
+                        break
+                vp = VerbPhrase(
+                    head_verb=verb_tok,
+                    adjective_complement=adj_tok,
+                    prepositional_phrases=pps_adj,
+                )
                 return SentenceNode(
                     construction=ConstructionType.COPULAR,
                     subject=np,
                     verb_phrase=vp,
                     is_negated=is_negated,
+                    consumed_token_count=adj_end,
                 )
 
             elif idx < len(tokens) and tokens[idx].pos == EnglishPOS.PREP:
@@ -319,11 +396,12 @@ class EnglishSyntaxParser:
                         subject=np,
                         verb_phrase=vp,
                         is_negated=is_negated,
+                        consumed_token_count=next_idx,
                     )
 
             else:
                 # Predicative nominal copular: "Focus is a cognitive process"
-                pred_np, next_idx = self.parse_noun_phrase(tokens, idx)
+                pred_np, next_idx = self.parse_noun_phrase(tokens, idx, allow_pp=True)
                 if pred_np:
                     vp = VerbPhrase(head_verb=verb_tok, direct_object=pred_np)
                     return SentenceNode(
@@ -331,6 +409,7 @@ class EnglishSyntaxParser:
                         subject=np,
                         verb_phrase=vp,
                         is_negated=is_negated,
+                        consumed_token_count=next_idx,
                     )
 
         if verb_tok.pos == EnglishPOS.VERB:
@@ -401,6 +480,7 @@ class EnglishSyntaxParser:
                 subject=np,
                 verb_phrase=vp,
                 is_negated=is_negated,
+                consumed_token_count=idx,
             )
 
         return None
@@ -448,7 +528,12 @@ class EnglishSyntaxParser:
                 break
 
         vp = VerbPhrase(head_verb=verb_tok, direct_object=obj_np, prepositional_phrases=pps)
-        return SentenceNode(construction=ConstructionType.IMPERATIVE, subject=None, verb_phrase=vp)
+        return SentenceNode(
+            construction=ConstructionType.IMPERATIVE,
+            subject=None,
+            verb_phrase=vp,
+            consumed_token_count=idx,
+        )
 
     def _parse_yes_no_question(self, tokens: list[MorphToken]) -> SentenceNode | None:
         """Parse Yes/No question: Aux + NP + PP/VP ("Is the ball on the table?")."""
@@ -474,7 +559,7 @@ class EnglishSyntaxParser:
         # Check PP complement ("on the table")
         if idx < len(tokens) and tokens[idx].pos == EnglishPOS.PREP:
             prep = tokens[idx]
-            target_np, _ = self.parse_noun_phrase(tokens, idx + 1)
+            target_np, next_idx = self.parse_noun_phrase(tokens, idx + 1)
             if target_np:
                 pp = PrepositionalPhrase(preposition=prep, noun_phrase=target_np)
                 vp = VerbPhrase(head_verb=aux_tok, prepositional_phrases=[pp])
@@ -483,6 +568,7 @@ class EnglishSyntaxParser:
                     subject=subject_np,
                     verb_phrase=vp,
                     auxiliary=aux_tok,
+                    consumed_token_count=next_idx,
                 )
 
         # Check Adj complement ("Is the ball red?", "Is a drell warm-blooded?")
@@ -490,7 +576,7 @@ class EnglishSyntaxParser:
             adj_tok = tokens[idx]
             next_i = idx + 1
             if next_i < len(tokens) and tokens[next_i].pos in (EnglishPOS.ADJ, EnglishPOS.NOUN):
-                pred_np, _ = self.parse_noun_phrase(tokens, idx)
+                pred_np, next_idx = self.parse_noun_phrase(tokens, idx, allow_pp=True)
                 if pred_np:
                     vp = VerbPhrase(head_verb=aux_tok, direct_object=pred_np)
                     return SentenceNode(
@@ -498,6 +584,7 @@ class EnglishSyntaxParser:
                         subject=subject_np,
                         verb_phrase=vp,
                         auxiliary=aux_tok,
+                        consumed_token_count=next_idx,
                     )
             vp = VerbPhrase(head_verb=aux_tok, adjective_complement=adj_tok)
             return SentenceNode(
@@ -505,6 +592,7 @@ class EnglishSyntaxParser:
                 subject=subject_np,
                 verb_phrase=vp,
                 auxiliary=aux_tok,
+                consumed_token_count=idx + 1,
             )
 
         # Check Verb + (NP)? + (PP)* complement ("Do florbs live in caves?", "Do florbs fly?")
@@ -527,10 +615,11 @@ class EnglishSyntaxParser:
                 subject=subject_np,
                 verb_phrase=vp,
                 auxiliary=aux_tok,
+                consumed_token_count=cur,
             )
 
         # Check NP nominal complement ("Is Pluto a planet?")
-        pred_np, _ = self.parse_noun_phrase(tokens, idx)
+        pred_np, next_idx = self.parse_noun_phrase(tokens, idx, allow_pp=True)
         if pred_np:
             vp = VerbPhrase(head_verb=aux_tok, direct_object=pred_np)
             return SentenceNode(
@@ -538,6 +627,7 @@ class EnglishSyntaxParser:
                 subject=subject_np,
                 verb_phrase=vp,
                 auxiliary=aux_tok,
+                consumed_token_count=next_idx,
             )
 
         return None
@@ -580,6 +670,7 @@ class EnglishSyntaxParser:
                 subject=None,
                 verb_phrase=vp,
                 wh_word=wh_tok,
+                consumed_token_count=cur,
             )
 
         if tokens[idx].pos != EnglishPOS.AUX:
@@ -602,10 +693,11 @@ class EnglishSyntaxParser:
                         verb_phrase=vp,
                         auxiliary=aux_tok,
                         wh_word=wh_tok,
+                        consumed_token_count=idx + 1,
                     )
             elif tokens[idx].pos == EnglishPOS.PREP:
                 prep = tokens[idx]
-                target_np, _ = self.parse_noun_phrase(tokens, idx + 1)
+                target_np, next_idx = self.parse_noun_phrase(tokens, idx + 1)
                 if target_np:
                     pp = PrepositionalPhrase(preposition=prep, noun_phrase=target_np)
                     vp = VerbPhrase(head_verb=aux_tok, prepositional_phrases=[pp])
@@ -615,9 +707,10 @@ class EnglishSyntaxParser:
                         verb_phrase=vp,
                         auxiliary=aux_tok,
                         wh_word=wh_tok,
+                        consumed_token_count=next_idx,
                     )
             elif tokens[idx].pos == EnglishPOS.DET and tokens[idx].lemma in ("a", "an"):
-                pred_np, _ = self.parse_noun_phrase(tokens, idx)
+                pred_np, next_idx = self.parse_noun_phrase(tokens, idx)
                 if pred_np:
                     vp = VerbPhrase(head_verb=aux_tok, direct_object=pred_np)
                     return SentenceNode(
@@ -626,6 +719,7 @@ class EnglishSyntaxParser:
                         verb_phrase=vp,
                         auxiliary=aux_tok,
                         wh_word=wh_tok,
+                        consumed_token_count=next_idx,
                     )
 
         subject_np, next_idx = self.parse_noun_phrase(tokens, idx)
@@ -671,6 +765,7 @@ class EnglishSyntaxParser:
                 verb_phrase=vp,
                 auxiliary=aux_tok,
                 wh_word=wh_tok,
+                consumed_token_count=cur,
             )
 
         vp = VerbPhrase(head_verb=aux_tok)
@@ -681,6 +776,7 @@ class EnglishSyntaxParser:
             auxiliary=aux_tok,
             wh_word=wh_tok,
             wh_property=wh_prop,
+            consumed_token_count=next_idx,
         )
 
     def _parse_existential(self, tokens: list[MorphToken]) -> SentenceNode | None:
@@ -691,12 +787,19 @@ class EnglishSyntaxParser:
         if not np:
             return None
 
+        end_idx = idx
         pps: list[PrepositionalPhrase] = []
         if idx < len(tokens) and tokens[idx].pos == EnglishPOS.PREP:
             prep = tokens[idx]
-            target_np, _ = self.parse_noun_phrase(tokens, idx + 1)
+            target_np, p_next = self.parse_noun_phrase(tokens, idx + 1)
             if target_np:
                 pps.append(PrepositionalPhrase(preposition=prep, noun_phrase=target_np))
+                end_idx = p_next
 
         vp = VerbPhrase(head_verb=aux_tok, direct_object=np, prepositional_phrases=pps)
-        return SentenceNode(construction=ConstructionType.EXISTENTIAL, subject=None, verb_phrase=vp)
+        return SentenceNode(
+            construction=ConstructionType.EXISTENTIAL,
+            subject=None,
+            verb_phrase=vp,
+            consumed_token_count=end_idx,
+        )

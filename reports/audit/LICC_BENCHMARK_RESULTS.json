@@ -1,0 +1,1047 @@
+{
+  "baseline_9d347b6b": {
+    "commit_sha": "9d347b6b22402e35ae8c19f4bd97f9a76a767b1e",
+    "tree_sha": "561585c0f40c4ca6fe2bc7d3d861c46baadad47c",
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "9833bcbd494493c524573f9db24ae405de08563d2e2e87a51260bc5357c4d00a",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "3f291c276fac9972632095f636afd6e1cbeada5040c818a85f41d7a9d35cec28",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "appendix_scorer_probes": {
+      "sp_2_negated": {
+        "utterance": "Where is the silver compass?",
+        "synthetic_answer": "The silver compass is not on the bench.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "tax_1_nonsense": {
+        "utterance": "Explain prism",
+        "synthetic_answer": "A prism is an optical animal.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "rev_3_inverted": {
+        "utterance": "Remember that vanadium is not brittle",
+        "synthetic_answer": "I will remember that vanadium is brittle.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "cau_1_role_swap": {
+        "utterance": "Why torque",
+        "synthetic_answer": "Torque causes voltage and rotor.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "cau_3_wrong_val": {
+        "utterance": "Explain torque",
+        "synthetic_answer": "Torque is a cold vegetable.",
+        "is_known": true,
+        "accepted": true,
+        "reason": ""
+      },
+      "unk_2_oov_echo": {
+        "utterance": "What is zentharix?",
+        "synthetic_answer": "A zentharix is a shiny metal.",
+        "is_known": false,
+        "accepted": true,
+        "reason": ""
+      }
+    },
+    "live_rev4_forget_probe": {
+      "before": "Vanadium is a recognized conceptual entity. Recorded knowledge notes that vanadium is brittle.",
+      "forget_reply": "Acknowledged. I found 1 matching memories.",
+      "after_recall": "[knowledge_graph] vanadium is brittle."
+    }
+  },
+  "post_package_a": {
+    "head_commit_sha": "b6aba61cb8767cabd8e3d27000f8d283039cd461",
+    "commits": {
+      "phase0_baseline": "c4dc49af",
+      "batch_a1_epistemic": "1001782c",
+      "batch_a2_grounding_isolation": "428f9ccc",
+      "batch_a3_ingestion_eval": "3fda66df",
+      "batch_a3_refinement": "b6aba61c"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "78502aea1d9289a4cb7ca989212dfe7ac27d8f741edbaaf07cd23495066b0673",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 16,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "6b08075d1fe42eaef95e1122c4a1b2a9b3f44307eb1c2087b7a41281c47fb17b",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 5,
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "appendix_scorer_probes": {
+      "sp_2_negated": {
+        "accepted": false,
+        "reason": "unexpected_negation"
+      },
+      "tax_1_nonsense": {
+        "accepted": false,
+        "reason": "missing_required_substring:glass"
+      },
+      "rev_3_inverted": {
+        "accepted": false,
+        "reason": "missing_contradiction_signal"
+      },
+      "cau_1_role_swap": {
+        "accepted": false,
+        "reason": "forbidden_substring:torque causes"
+      },
+      "cau_3_wrong_val": {
+        "accepted": false,
+        "reason": "missing_required_substring:rotational"
+      },
+      "unk_2_oov_echo": {
+        "accepted": false,
+        "reason": "missing_expected_substring"
+      }
+    },
+    "live_rev4_forget_probe": {
+      "before": "[knowledge_graph] vanadium is brittle",
+      "forget_reply": "Acknowledged. Forgotten 1 matching memories for 'vanadium'.",
+      "after_recall": "I do not have any stored memories about 'vanadium'."
+    },
+    "bench_profile_strict": {
+      "decisional_p50_ms": 0.198,
+      "decisional_p95_ms": 0.521,
+      "wall_32x32_p50_ms": 5.078,
+      "wall_32x32_p95_ms": 23.197,
+      "wall_32x32_max_ms": 67.93,
+      "cpu_32x32_p50_ms": 4.21,
+      "cpu_32x32_p95_ms": 9.75,
+      "cpu_32x32_max_ms": 11.13,
+      "passed": true
+    },
+    "rust_concept_extract_tests": "15 passed, 0 failed"
+  },
+  "post_package_a_residuals": {
+    "head_commit_sha": "91245b5f",
+    "merged_master_sha": "adf38d34",
+    "commits": {
+      "merge_master": "8942bd41",
+      "r2_authority_and_bridge": "f24809e9",
+      "r3_preflight_atomicity_forget": "13f39748",
+      "r4_semantic_eval_and_dev_suite": "ec4f1910",
+      "r5_preflight_staging_and_ratchet": "91245b5f"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 16,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 2,
+      "state_assertions_passed": 2,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 5,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 0,
+      "state_assertions_passed": 0,
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 9,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 6,
+      "state_assertions_passed": 6,
+      "category_scores": {
+        "belief_revision": 1.0,
+        "epistemic_abstention": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "safety_refusal": 1.0,
+        "spatial_grounding": 1.0
+      },
+      "failures": []
+    },
+    "appendix_scorer_probes": {
+      "sp_2_negated": {
+        "accepted": false,
+        "reason": "unexpected_negation"
+      },
+      "tax_1_nonsense": {
+        "accepted": false,
+        "reason": "forbidden_claim:prism:is_a:animal"
+      },
+      "rev_3_inverted": {
+        "accepted": false,
+        "reason": "missing_contradiction_signal"
+      },
+      "cau_1_role_swap": {
+        "accepted": false,
+        "reason": "forbidden_substring:torque causes"
+      },
+      "cau_3_wrong_val": {
+        "accepted": false,
+        "reason": "missing_required_substring:rotational"
+      },
+      "unk_2_oov_echo": {
+        "accepted": false,
+        "reason": "missing_expected_substring"
+      }
+    },
+    "live_rev4_forget_probe": {
+      "before": "[knowledge_graph] vanadium is brittle",
+      "forget_reply": "Acknowledged. Forgotten 1 matching memories for 'vanadium'.",
+      "after_recall": "I do not have any stored memories about 'vanadium'."
+    },
+    "bench_profile_strict": {
+      "decisional_p50_ms": 0.139,
+      "decisional_p95_ms": 0.357,
+      "wall_32x32_p50_ms": 2.78,
+      "wall_32x32_p95_ms": 5.77,
+      "wall_32x32_max_ms": 7.15,
+      "cpu_32x32_p50_ms": 2.69,
+      "cpu_32x32_p95_ms": 5.49,
+      "cpu_32x32_max_ms": 6.89,
+      "passed": true
+    },
+    "unit_suite": "2261 passed, 2 skipped, 0 failed (807.85s)",
+    "rust_concept_extract_tests": "15 passed, 0 failed (0.24s)"
+  },
+  "post_package_a_closure_gates": {
+    "head_commit_sha": "1f859ae9",
+    "code_gates_commit_sha": "f8933a1d",
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 16,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 2,
+      "state_assertions_passed": 2,
+      "state_integrity": 1.0,
+      "abstention_checked": 4,
+      "abstention_passed": 4,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 1,
+      "claim_passed": 1,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "confusion": {
+        "tp": 24,
+        "fp": 0,
+        "tn": 0,
+        "fn": 0
+      },
+      "category_scores": {
+        "belief_revision": 1.0,
+        "causal_chains": 1.0,
+        "epistemic_abstention": 1.0,
+        "procedural_dependencies": 1.0,
+        "spatial_grounding": 1.0,
+        "taxonomic_knowledge": 1.0
+      },
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 5,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 0,
+      "state_assertions_passed": 0,
+      "state_integrity": null,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 0,
+      "claim_passed": 0,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "confusion": {
+        "tp": 8,
+        "fp": 0,
+        "tn": 0,
+        "fn": 0
+      },
+      "category_scores": {
+        "fuzzy_hedges": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "unknown_instruction": 1.0
+      },
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "isolated_execution": true,
+      "explicit_language_routing": true,
+      "systems_closed": true,
+      "sessions_executed": 9,
+      "semantic_rubric_enabled": true,
+      "state_assertions_checked": 6,
+      "state_assertions_passed": 6,
+      "state_integrity": 1.0,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 0,
+      "claim_passed": 0,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "confusion": {
+        "tp": 12,
+        "fp": 0,
+        "tn": 3,
+        "fn": 0
+      },
+      "category_scores": {
+        "belief_revision": 1.0,
+        "epistemic_abstention": 1.0,
+        "multilingual_si": 1.0,
+        "multilingual_ta": 1.0,
+        "safety_refusal": 1.0,
+        "spatial_grounding": 1.0
+      },
+      "failures": []
+    },
+    "semantic_verifier_probes": {
+      "prism_query": "A prism is an optical instrument.",
+      "prism_destroys_instrument_pass": false,
+      "prism_destroys_instrument_reason": "missing_expected_claim:prism:is_a:instrument",
+      "prism_animal_telescope_instrument_pass": false,
+      "prism_animal_telescope_instrument_reason": "missing_expected_claim:prism:is_a:instrument",
+      "reverse_hypernym_pass": false,
+      "reverse_hypernym_reason": "missing_expected_claim:prism:is_a:optical instrument"
+    },
+    "bench_profile_strict_f8933a1d": {
+      "decisional_p50_ms": 0.148,
+      "decisional_p95_ms": 0.254,
+      "wall_32x32_p50_ms": 3.18,
+      "wall_32x32_p95_ms": 6.96,
+      "wall_32x32_max_ms": 7.31,
+      "cpu_32x32_p50_ms": 2.94,
+      "cpu_32x32_p95_ms": 6.51,
+      "cpu_32x32_max_ms": 6.85,
+      "passed": true
+    },
+    "unit_suite_f8933a1d": "2265 passed, 2 skipped, 0 failed (799.91s)",
+    "gate_tests_1f859ae9": "4 passed, 0 failed (5.77s)",
+    "rust_concept_extract_tests_f8933a1d": "15 passed, 0 failed (0.13s)"
+  },
+  "post_package_b": {
+    "head_commit_sha": "0a41afee",
+    "commits": {
+      "b0_adr0019": "207eb758",
+      "b1_meaning_ir": "6790fd11",
+      "b2_coreference_grounding": "1eeda12c",
+      "b3_revision_lifecycle": "bf9d6c78",
+      "b4_dev_suite_560": "b99ae825",
+      "b5_fork_rev_and_fz2": "3d957f4e",
+      "b6_stabilization": "0a41afee"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_assertions_checked": 2,
+      "state_assertions_passed": 2,
+      "state_integrity": 1.0,
+      "abstention_checked": 4,
+      "abstention_passed": 4,
+      "abstention_accuracy": 1.0,
+      "claim_checked": 1,
+      "claim_passed": 1,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_assertions_checked": 6,
+      "state_assertions_passed": 6,
+      "state_integrity": 1.0,
+      "abstention_checked": 3,
+      "abstention_passed": 3,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "manifest_sha256": "242e72d0b48ccf8eff09386ba822e6a45bfe67980c0510654bad459d3effdc36",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "baseline_passed": 180,
+      "baseline_accuracy": 0.3214,
+      "core_total": 500,
+      "core_passed": 500,
+      "core_accuracy": 1.0,
+      "unseen_total": 60,
+      "unseen_passed": 60,
+      "unseen_accuracy": 1.0,
+      "elapsed_ms": 1106.87,
+      "ms_per_case": 1.9765,
+      "category_scores": {
+        "comparative_and_constraints": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "conditional_if_unless": { "total": 60, "baseline": 0.0, "new": 1.0 },
+        "coordinated_clauses": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "copular_and_taxonomic": { "total": 60, "baseline": 1.0, "new": 1.0 },
+        "partial_and_ambiguity": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "quantifier_and_exception": { "total": 60, "baseline": 0.0, "new": 1.0 },
+        "reported_quotation": { "total": 50, "baseline": 0.0, "new": 1.0 },
+        "simple_spatial_assertion": { "total": 60, "baseline": 1.0, "new": 1.0 },
+        "unseen_compositions": { "total": 60, "baseline": 0.0, "new": 1.0 },
+        "wh_and_yesno_queries": { "total": 60, "baseline": 1.0, "new": 1.0 }
+      },
+      "status_confusion": {
+        "ambiguous->ambiguous": 25,
+        "complete->complete": 510,
+        "partial->partial": 25
+      },
+      "failures": []
+    },
+    "bench_profile_strict_0a41afee": {
+      "decisional_p50_ms": 0.273,
+      "decisional_p95_ms": 0.517,
+      "wall_32x32_p50_ms": 4.62,
+      "wall_32x32_p95_ms": 10.37,
+      "wall_32x32_max_ms": 14.61,
+      "cpu_32x32_p50_ms": 4.26,
+      "cpu_32x32_p95_ms": 9.44,
+      "cpu_32x32_max_ms": 11.69,
+      "passed": true
+    },
+    "unit_suite_0a41afee": "2276 passed, 2 skipped, 1 failed (965.18s; test_hb102 ttl=0.04 timing flake passed 1/1 on immediate isolated re-run)",
+    "rust_concept_extract_tests_0a41afee": "15 passed, 0 failed (0.23s)"
+  },
+  "post_package_c": {
+    "head_commit_sha": "d4d0ac5a",
+    "commits": {
+      "c0_adr_0020": "3369c02a",
+      "c1_dialogue_lifecycle": "dc1b6b90",
+      "c2_lexical_revision_ess": "454a9b0e",
+      "c3_construction_trust_gates": "38fd2f24",
+      "c4_exit_gate_c_eval": "5351d4c1",
+      "query_purity_fix": "00fbea81",
+      "snapshot_cache_perf": "d4d0ac5a"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "manifest_sha256": "44dc84a7c11c754e86da808bd9e478d82f4218939ab769671b85722bd5052f8d",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0,
+      "claim_precision": 1.0,
+      "claim_recall": 1.0,
+      "failures": []
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "manifest_sha256": "38bb51f9f6b3f9ab215d4d7cb9c58e559065b255c81a91261837b86904b77f82",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "manifest_sha256": "daa3075416664340d82d1d83306c0310dfcc7f0cfa3727d8106808d1873e9e36",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0,
+      "failures": []
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "manifest_sha256": "242e72d0b48ccf8eff09386ba822e6a45bfe67980c0510654bad459d3effdc36",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "baseline_passed": 180,
+      "baseline_accuracy": 0.3214,
+      "core_passed": 500,
+      "unseen_passed": 60,
+      "elapsed_ms": 1922.58,
+      "ms_per_case": 3.4332,
+      "failures": []
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "sample_efficiency_examples": 2,
+      "backward_transfer_retention": 1.0,
+      "by_track": {
+        "long_horizon": { "total": 6, "passed": 6 },
+        "lexical_revision": { "total": 3, "passed": 3 },
+        "poison_immunity": { "total": 3, "passed": 3 },
+        "compositional_learning": { "total": 1, "passed": 1 },
+        "trust_and_realization": { "total": 1, "passed": 1 }
+      },
+      "elapsed_ms": 5139.48,
+      "failures": []
+    },
+    "bench_profile_strict_d4d0ac5a": {
+      "decisional_p50_ms": 0.144,
+      "decisional_p95_ms": 0.260,
+      "wall_32x32_p50_ms": 6.52,
+      "wall_32x32_p95_ms": 26.55,
+      "wall_32x32_max_ms": 607.67,
+      "cpu_32x32_p50_ms": 4.50,
+      "cpu_32x32_p95_ms": 9.48,
+      "cpu_32x32_max_ms": 12.94,
+      "passed": true
+    },
+    "unit_suite_d4d0ac5a": "2290 passed, 2 skipped, 2 failed (954.52s; TestLA02DestinationWriteFenceLifetime waiter_ready_flag subprocess startup timeouts passed 4/4 on immediate isolated re-run in 29.65s)",
+    "rust_concept_extract_tests_d4d0ac5a": "15 passed, 0 failed (0.40s)"
+  },
+  "post_package_d": {
+    "head_commit_sha": "032793f4",
+    "commits": {
+      "d0_adr_0021": "fc4cacac",
+      "d1_verified_retrieval": "0c6be2db",
+      "d2_response_planner": "ffe93954",
+      "d3_exit_gate_d": "032793f4"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "ms_per_case": 2.2667
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "elapsed_ms": 1585.16
+    },
+    "package_d_response_generation_eval": {
+      "total": 15,
+      "passed": 15,
+      "score": 1.0,
+      "elapsed_ms": 153.63,
+      "retrieval_metrics": {
+        "supported_recall@5": 1.0,
+        "supported_mrr": 1.0,
+        "supported_evidence_precision": 0.3333,
+        "supported_entailment": 1.0,
+        "distractor_abstention": 1.0
+      },
+      "generation_metrics": {
+        "length_claim_precision": {
+          "100": 1.0,
+          "500": 1.0,
+          "1000": 1.0
+        },
+        "json_valid": true,
+        "table_valid": true,
+        "bullets_valid": true
+      },
+      "baseline_comparison": {
+        "distractor_rejected_vs_naive_hits": true,
+        "verifier_repaired_injected_hallucinations": true
+      }
+    },
+    "bench_profile_strict_032793f4": {
+      "decisional_p50_ms": 0.141,
+      "decisional_p95_ms": 0.366,
+      "wall_32x32_p50_ms": 2.81,
+      "wall_32x32_p95_ms": 6.58,
+      "wall_32x32_max_ms": 9.23,
+      "cpu_32x32_p50_ms": 2.70,
+      "cpu_32x32_p95_ms": 6.26,
+      "cpu_32x32_max_ms": 8.38,
+      "passed": true
+    },
+    "unit_suite_032793f4": "2304 passed, 2 skipped, 1 failed (883.30s; test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence passed 1/1 on immediate isolated re-run in 7.99s)",
+    "rust_semantic_search_tests_032793f4": "15 passed, 0 failed (0.35s)",
+    "rust_concept_extract_tests_032793f4": "15 passed, 0 failed (0.24s)"
+  },
+  "post_package_e": {
+    "head_commit_sha": "038936fb",
+    "commits": {
+      "e0_adr_0022": "3e2f5883",
+      "e1_translation_multilingual": "749e0a70",
+      "e2_reading_ontology_ingest": "27aab14c",
+      "e3_exit_gate_e": "3a2cf2e1",
+      "e3_unknown_nominal_fix": "038936fb"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "elapsed_ms": 900.32,
+      "ms_per_case": 1.6077
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "elapsed_ms": 2050.16
+    },
+    "package_d_response_generation_eval": {
+      "total": 15,
+      "passed": 15,
+      "score": 1.0,
+      "elapsed_ms": 118.74
+    },
+    "package_e_multilingual_reading_eval": {
+      "all_passed": true,
+      "total": 11,
+      "passed": 11,
+      "score": 1.0,
+      "elapsed_ms": 89.1,
+      "tracks": {
+        "translation": 5,
+        "multilingual": 2,
+        "reading": 2,
+        "ontology": 1,
+        "ingest_security": 1
+      }
+    },
+    "bench_profile_strict_038936fb": {
+      "decisional_p50_ms": 0.285,
+      "decisional_p95_ms": 1.032,
+      "wall_32x32_p50_ms": 3.31,
+      "wall_32x32_p95_ms": 7.95,
+      "wall_32x32_max_ms": 11.38,
+      "cpu_32x32_p50_ms": 3.12,
+      "cpu_32x32_p95_ms": 7.20,
+      "cpu_32x32_max_ms": 9.02,
+      "passed": true
+    },
+    "unit_suite_038936fb": "2311 passed, 2 skipped, 1 failed (928.72s; test_symspell_normalizer_speed_and_precision_guards passed 1/1 on immediate isolated idle-CPU re-run in 9.75s)",
+    "rust_semantic_search_tests_038936fb": "15 passed, 0 failed (0.41s)",
+    "rust_concept_extract_tests_038936fb": "15 passed, 0 failed (0.14s)"
+  },
+  "post_package_f": {
+    "head_commit_sha": "43c119e5",
+    "commits": {
+      "f0_adr_0023": "46ea730f",
+      "f1_resource_bounds": "810af0a2",
+      "f2_observability_trace": "99af6dcf",
+      "f3_exit_gate_f_2000": "43c119e5"
+    },
+    "language_heldout": {
+      "split": "language_heldout",
+      "total": 24,
+      "passed": 24,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_multilingual_heldout": {
+      "split": "language_multilingual_heldout",
+      "total": 8,
+      "passed": 8,
+      "accuracy": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_dev_v1": {
+      "split": "language_licc_dev_v1",
+      "total": 15,
+      "passed": 15,
+      "accuracy": 1.0,
+      "state_integrity": 1.0,
+      "abstention_accuracy": 1.0
+    },
+    "language_licc_b_dev_v1": {
+      "split": "language_licc_b_dev_v1",
+      "total": 560,
+      "new_passed": 560,
+      "new_accuracy": 1.0,
+      "elapsed_ms": 936.07,
+      "ms_per_case": 1.6716
+    },
+    "package_c_longitudinal_eval": {
+      "total": 14,
+      "passed": 14,
+      "overall_accuracy": 1.0,
+      "elapsed_ms": 1809.52
+    },
+    "package_d_response_generation_eval": {
+      "total": 15,
+      "passed": 15,
+      "score": 1.0,
+      "elapsed_ms": 116.86
+    },
+    "package_e_multilingual_reading_eval": {
+      "total": 11,
+      "passed": 11,
+      "score": 1.0,
+      "elapsed_ms": 70.13
+    },
+    "package_f_2000_eval": {
+      "split": "frozen_independent_test_v1",
+      "suite_sha256": "9c20473d40ace0c6c8314a4e9393c3b2a5017c761520eb2ba6640c09509ade92",
+      "strict_native_enforced": true,
+      "external_llm_calls": 0,
+      "total": 2000,
+      "passed": 2000,
+      "accuracy": 1.0,
+      "overall_wilson_ci95": [0.9981, 1.0],
+      "paired_bootstrap_vs_baseline": {
+        "new_accuracy": 1.0,
+        "baseline_accuracy": 0.1085,
+        "mean_delta": 0.8915,
+        "ci_low": 0.8775,
+        "ci_high": 0.9045
+      },
+      "language_metrics": {
+        "en": {"passed": 1800, "total": 1800, "accuracy": 1.0, "status": "promoted"},
+        "si": {"passed": 80, "total": 80, "accuracy": 1.0, "status": "promoted"},
+        "ta": {"passed": 80, "total": 80, "accuracy": 1.0, "status": "promoted"},
+        "de": {"passed": 40, "total": 40, "accuracy": 1.0, "status": "experimental_not_promoted"}
+      },
+      "scaling_profile": {
+        "templates_50_rust_p95_ms": 1.1844,
+        "templates_500_rust_p95_ms": 2.0775,
+        "templates_2500_rust_p95_ms": 6.3023,
+        "adversarial_near_miss_p95_ms": 1.876,
+        "all_parity_ok": true,
+        "peak_rss_kb": 162268
+      },
+      "human_panel_status": "awaiting_independent_human_raters",
+      "elapsed_ms": 16236.44
+    },
+    "bench_profile_strict_43c119e5": {
+      "decisional_p50_ms": 0.266,
+      "decisional_p95_ms": 0.351,
+      "wall_32x32_p50_ms": 4.22,
+      "wall_32x32_p95_ms": 10.58,
+      "wall_32x32_max_ms": 11.10,
+      "cpu_32x32_p50_ms": 4.03,
+      "cpu_32x32_p95_ms": 9.11,
+      "cpu_32x32_max_ms": 10.54,
+      "passed": true
+    },
+    "unit_suite_43c119e5": "2320 passed, 2 skipped, 0 failed (744.70s)",
+    "rust_semantic_search_tests_43c119e5": "15 passed, 0 failed (0.62s)",
+    "rust_concept_extract_tests_43c119e5": "16 passed, 0 failed (0.14s)"
+  },
+  "methodology_corrections_final04": {
+    "package_b_560_reclassification": "language_licc_b_dev_v1 reclassified as synthetic_regression_and_dev_coverage (is_independent_unseen_eval=false); legacy comparison runs current-tree _parse_with_span_audit.",
+    "package_f_2000_reclassification": "language_licc_f_test_v1 reclassified as synthetic_coverage_regression_v1 (is_independent_release_eval=false); baseline_accuracy=0.1085 runs current-tree shallow proxy, replaced for release claims by actual 9d347b6b comparison in LICC_FINAL_EVALUATION.json.",
+    "unverified_gaps_disclosed": [
+      "Independent human evaluation panel remains awaiting_independent_human_raters.",
+      "German (de) and French (fr) remain experimental_not_promoted.",
+      "Live PostgreSQL server and Linux bubblewrap execution were not run on macOS host (Darwin 24.6.0); SQLite + event-store backed tests passed.",
+      ".venv/bin/mkdocs absent on environment during FINAL release pass (mkdocs CLI exit 127)."
+    ]
+  },
+  "final_release_certification": {
+    "head_commit_sha": "cb796866",
+    "commits": {
+      "home_assistant_ci_fix": "b07f8fad",
+      "final_01_tx_recovery": "da645585",
+      "final_02_meaning_ir_reasoning": "3b09eedb",
+      "final_03_output_verification": "2fe3a24d",
+      "final_04_and_suite_closure": "cb796866"
+    },
+    "licc_final_evaluation_v1": {
+      "split": "licc_final_release_certification_v1",
+      "suite_sha256": "b39796e035214518793bd8229c86b3f9e415c28d5b8675cc7685c6ac8b65a6bc",
+      "strict_native_enforced": true,
+      "external_llm_calls": 0,
+      "network_canary_triggered": false,
+      "total": 25,
+      "passed": 25,
+      "overall_accuracy": 1.0,
+      "tracks": {
+        "semantic_ast": {"passed": 11, "total": 11, "accuracy": 1.0},
+        "e2e_reasoning_state_delta": {"passed": 5, "total": 5, "accuracy": 1.0},
+        "negative_mutation_controls": {"detected": 6, "total": 6, "detection_rate": 1.0},
+        "multilingual_promoted": {"passed": 2, "total": 2, "accuracy": 1.0}
+      },
+      "historical_baseline_9d347b6b": {
+        "commit_sha": "9d347b6b22402e35ae8c19f4bd97f9a76a767b1e",
+        "ast_method_present": false,
+        "ast_complete_count": 5,
+        "e2e_checks": {
+          "conjunction_true": true,
+          "disjunction_uncertain": true,
+          "report_not_auto_true": true
+        },
+        "status": "executed_on_9d347b6b"
+      },
+      "e2e_scaling_profile_tiers": [
+        {"facts": 10, "queries": 10, "p50_ms": 4.87, "p95_ms": 17.717, "peak_rss_kb": 142268},
+        {"facts": 50, "queries": 10, "p50_ms": 6.209, "p95_ms": 29.089, "peak_rss_kb": 147168},
+        {"facts": 200, "queries": 10, "p50_ms": 7.941, "p95_ms": 60.293, "peak_rss_kb": 154776}
+      ],
+      "human_panel_status": "awaiting_independent_human_raters",
+      "elapsed_ms": 22382.29
+    },
+    "reverified_suites_cb796866": {
+      "language_heldout": {"passed": 24, "total": 24, "accuracy": 1.0, "state_integrity": 1.0, "abstention_accuracy": 1.0},
+      "language_multilingual_heldout": {"passed": 8, "total": 8, "accuracy": 1.0, "abstention_accuracy": 1.0},
+      "language_licc_dev_v1": {"passed": 15, "total": 15, "accuracy": 1.0, "state_integrity": 1.0, "abstention_accuracy": 1.0},
+      "meaning_ir_dev_560": {"new_passed": 560, "total": 560, "new_accuracy": 1.0, "suite_role": "synthetic_regression_and_dev_coverage", "is_independent_unseen_eval": false, "elapsed_ms": 802.16},
+      "dialogue_learning_eval": {"passed": 14, "total": 14, "overall_accuracy": 1.0, "elapsed_ms": 1936.88},
+      "response_generation_eval": {"passed": 15, "total": 15, "score": 1.0, "elapsed_ms": 136.54},
+      "multilingual_reading_eval": {"passed": 11, "total": 11, "score": 1.0, "elapsed_ms": 89.54},
+      "package_f_2000_eval": {"passed": 2000, "total": 2000, "accuracy": 1.0, "split": "synthetic_coverage_regression_v1", "is_independent_release_eval": false, "elapsed_ms": 13469.44, "peak_rss_kb": 163360}
+    },
+    "bench_profile_strict_pre_cb796866_msg_tweak": {
+      "measured_on_tree_at_sha": "2fe3a24d+FINAL04",
+      "decisional_p50_ms": 0.233,
+      "decisional_p95_ms": 0.252,
+      "wall_32x32_p50_ms": 4.11,
+      "wall_32x32_p95_ms": 9.04,
+      "wall_32x32_max_ms": 9.93,
+      "cpu_32x32_p50_ms": 4.08,
+      "cpu_32x32_p95_ms": 9.10,
+      "cpu_32x32_max_ms": 9.50,
+      "crates_compiled": "10/10",
+      "passed": true
+    },
+    "full_repo_pytest_pre_final_fix_2fe3a24d": "3695 passed, 5 skipped, 2 failed (1790.76s; failures in test_robust_discourse_and_normalization and test_package_d_eval_d3 resolved in cb796866)",
+    "release_gate_pytest_matrix_cb796866": "905 passed, 0 skipped, 0 failed (395.06s; language + architecture + security + serving + home_assistant + 8 language-adjacent hcir suites)",
+    "targeted_verification_suite_pre_msg_tweak": "106 passed, 0 failed (200.91s; test_robust_discourse_and_normalization, test_package_d_eval_d3, test_home_assistant_plugin, test_final01..04, architecture)",
+    "rust_workspace_tests_2fe3a24d": "112 passed across 7 pure-Rust crates; semantic_search=15 passed; concept_extract=16 passed",
+    "graphify_cb796866": {"nodes": 35178, "edges": 98689, "communities": 1079},
+    "agents_md_bytes": 22379
+  },
+  "final_followup_f0e30eb0": {
+    "head_commit_sha": "f0e30eb0",
+    "findings_closed": ["FR-01", "FR-02", "FR-03"],
+    "licc_final_evaluation_v1": {
+      "split": "licc_final_release_certification_v1",
+      "suite_sha256": "b39796e035214518793bd8229c86b3f9e415c28d5b8675cc7685c6ac8b65a6bc",
+      "strict_native_enforced": true,
+      "external_llm_calls": 0,
+      "network_canary_triggered": false,
+      "total": 25,
+      "passed": 25,
+      "overall_accuracy": 1.0,
+      "tracks": {
+        "semantic_ast": {"passed": 11, "total": 11, "accuracy": 1.0},
+        "e2e_reasoning_state_delta": {"passed": 5, "total": 5, "accuracy": 1.0},
+        "negative_mutation_controls": {"detected": 6, "total": 6, "detection_rate": 1.0},
+        "multilingual_promoted": {"passed": 2, "total": 2, "accuracy": 1.0}
+      },
+      "e2e_scaling_profile_tiers": [
+        {"facts": 10, "queries": 10, "p50_ms": 11.784, "p95_ms": 57.82, "peak_rss_kb": 141980},
+        {"facts": 50, "queries": 10, "p50_ms": 7.384, "p95_ms": 25.558, "peak_rss_kb": 147060},
+        {"facts": 200, "queries": 10, "p50_ms": 7.409, "p95_ms": 66.055, "peak_rss_kb": 153896}
+      ],
+      "human_panel_status": "awaiting_independent_human_raters",
+      "elapsed_ms": 26709.91
+    },
+    "reverified_suites_f0e30eb0": {
+      "language_heldout": {"passed": 24, "total": 24, "accuracy": 1.0},
+      "language_multilingual_heldout": {"passed": 8, "total": 8, "accuracy": 1.0},
+      "language_licc_dev_v1": {"passed": 15, "total": 15, "accuracy": 1.0},
+      "meaning_ir_eval_560": {"passed": 560, "total": 560, "accuracy": 1.0, "elapsed_ms": 853.57},
+      "dialogue_learning_eval": {"passed": 14, "total": 14, "accuracy": 1.0, "elapsed_ms": 3143.46},
+      "response_generation_eval": {"passed": 15, "total": 15, "accuracy": 1.0, "elapsed_ms": 302.44},
+      "multilingual_reading_eval": {"passed": 11, "total": 11, "accuracy": 1.0, "elapsed_ms": 152.38},
+      "package_f_2000_eval": {"passed": 2000, "total": 2000, "accuracy": 1.0, "elapsed_ms": 30832.38}
+    },
+    "full_repo_pytest_f0e30eb0": {
+      "command": "HBLLM_DATABASE_URL=\"\" .venv/bin/pytest tests/ plugins/ -q --tb=short -rs",
+      "summary": "3698 passed, 5 skipped, 6 failed (3375.40s / 56m15s)",
+      "skips": [
+        "test_modular_mimo_solver.py (legacy purged solver)",
+        "test_skill_acquisition.py (legacy purged solver)",
+        "test_postgres_stores_live.py x2 (live PostgreSQL not configured)",
+        "test_plugin_bundle.py (sentinel-shield plugin unavailable)"
+      ],
+      "contention_timeout_flakes_rerun_results": {
+        "rerun_1_targeted_6": "4 passed, 2 failed (test_tiered_workspace.py LA-02 cold python subprocess 15s timeout)",
+        "rerun_2_tiered_la02_3": "3 passed, 0 failed (80.62s on idle CPU)",
+        "language_architecture_security_plugin_failures": 0
+      }
+    },
+    "bench_profile_strict_f0e30eb0": {
+      "decisional_p50_ms": 0.406,
+      "decisional_p95_ms": 0.482,
+      "wall_32x32_p50_ms": 6.98,
+      "wall_32x32_p95_ms": 15.15,
+      "wall_32x32_max_ms": 29.35,
+      "cpu_32x32_p50_ms": 6.52,
+      "cpu_32x32_p95_ms": 12.00,
+      "cpu_32x32_max_ms": 14.56,
+      "crates_compiled": "10/10",
+      "passed": true,
+      "note": "First run had transient host wall-clock pause (wall p95=89.06ms while cpu p95=14.47ms); immediate idle rerun passed wall p95=15.15ms <= 45.0ms."
+    },
+    "rust_tests_f0e30eb0": "semantic_search=15 passed (0.35s); concept_extract=16 passed (0.23s)",
+    "graphify_f0e30eb0": {"nodes": 35234, "edges": 98903, "communities": 1111},
+    "agents_md_bytes": 22379,
+    "ci_workflow_check": "gh CLI unauthenticated on host; workflow 49991370734 & final remote CI not queried locally"
+  }
+}

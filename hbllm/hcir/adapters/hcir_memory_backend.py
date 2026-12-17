@@ -41,6 +41,7 @@ from hbllm.hcir.graph import (
     SkillNode,
     ValueNode,
 )
+from hbllm.hcir.nodes import NodeLifecycle
 from hbllm.hcir.query import GraphQuery
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
@@ -462,6 +463,11 @@ class HCIRMemoryBackend:
                 reason="Knowledge graph belief storage",
             ),
             tags=["knowledge_graph", "belief", "hcir_native"],
+            properties=(
+                {"owner_principal_id": str(kwargs["owner_principal_id"])}
+                if kwargs.get("owner_principal_id")
+                else {}
+            ),
         )
         self._commit_persistent(
             [
@@ -533,7 +539,18 @@ class HCIRMemoryBackend:
 
         results: list[dict[str, Any]] = []
         for node in result.nodes:
-            entry: dict[str, Any] = {"id": node.id, "type": node.node_type.value}
+            if getattr(node, "lifecycle", None) in (
+                NodeLifecycle.FORGOTTEN,
+                NodeLifecycle.ARCHIVED,
+            ):
+                continue
+            entry: dict[str, Any] = {
+                "id": node.id,
+                "type": node.node_type.value,
+                "owner_principal_id": str(
+                    (getattr(node, "properties", None) or {}).get("owner_principal_id", "") or ""
+                ),
+            }
             if isinstance(node, EpisodeNode):
                 entry["content"] = node.summary
                 entry["memory_type"] = "episodic"

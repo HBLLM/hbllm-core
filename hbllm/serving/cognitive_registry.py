@@ -232,7 +232,7 @@ class CognitiveSystemRegistry:
             self._submit(
                 tenant_id,
                 lambda system: system.process_dialogue(
-                    text, speaker_id=speaker_id, principal=principal
+                    text, speaker_id=speaker_id, session_id=session_id, principal=principal
                 ),
             )
         )

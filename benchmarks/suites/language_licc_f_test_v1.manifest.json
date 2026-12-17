@@ -1,0 +1,35 @@
+{
+  "category_counts": {
+    "adversarial_safety_robustness": 100,
+    "autonomous_learning_transfer": 200,
+    "grounded_qa_reasoning": 250,
+    "grounding_ambiguity_coref": 200,
+    "longform_generation_transform": 250,
+    "multilingual_translation": 200,
+    "multiturn_dialogue_instruction": 250,
+    "reading_document_summarization": 200,
+    "syntax_scope_meaning": 350
+  },
+  "experimental_languages": [
+    "en",
+    "si",
+    "ta",
+    "de",
+    "fr"
+  ],
+  "language_counts": {
+    "de": 40,
+    "en": 1800,
+    "si": 80,
+    "ta": 80
+  },
+  "promoted_languages": [
+    "en",
+    "si",
+    "ta"
+  ],
+  "split": "frozen_independent_test_v1",
+  "suite_sha256": "9c20473d40ace0c6c8314a4e9393c3b2a5017c761520eb2ba6640c09509ade92",
+  "total_cases": 2000,
+  "version": "1.0.0"
+}

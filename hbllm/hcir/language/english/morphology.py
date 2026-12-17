@@ -231,9 +231,9 @@ class EnglishMorphology:
     ) -> None:
         self._lexicon = lexicon or EnglishLexicon()
         self._normalizer = normalizer or OrthographicNormalizer(lexicon=self._lexicon)
-        self._ed_suffix_bias_cache: tuple[int, dict[tuple[bool, str], tuple[int, int]]] | None = (
-            None
-        )
+        self._ed_suffix_bias_cache: (
+            tuple[tuple[int, int], dict[tuple[bool, str], tuple[int, int]]] | None
+        ) = None
         self._irregular_verbs = {
             "is": ("be", "present", "3s"),
             "are": ("be", "present", "pl"),
@@ -330,7 +330,8 @@ class EnglishMorphology:
     def _get_ed_suffix_bias(self) -> dict[tuple[bool, str], tuple[int, int]]:
         """Compute verb-only ``(silent_e_count, bare_count)`` suffix statistics keyed by CVC shape."""
         words = self._lexicon.base_words()
-        if self._ed_suffix_bias_cache is not None and self._ed_suffix_bias_cache[0] == len(words):
+        sig = (int(getattr(self._lexicon, "revision", 0)), len(words))
+        if self._ed_suffix_bias_cache is not None and self._ed_suffix_bias_cache[0] == sig:
             return self._ed_suffix_bias_cache[1]
 
         counts: dict[tuple[bool, str], list[int]] = {}
@@ -351,7 +352,7 @@ class EnglishMorphology:
                 pair[1] += 1
 
         frozen = {k: (v[0], v[1]) for k, v in counts.items()}
-        self._ed_suffix_bias_cache = (len(words), frozen)
+        self._ed_suffix_bias_cache = (sig, frozen)
         return frozen
 
     def _infer_open_vocab_ed_stem(self, word: str) -> str:
@@ -693,18 +694,52 @@ class EnglishMorphology:
             if self._has_alt_pos(first, EnglishPOS.NOUN) or first.surface.lower().endswith("s"):
                 out[first_i] = self._with_pos(first, EnglishPOS.NOUN)
 
-        # 2. Determiner + noun / inflected noun phrase head: word right after DET (or DET Adj*)
+        # 2. Determiner (+ Adj*) + noun / nominalized-verb disambiguation
         for k, idx in enumerate(content_idxs):
             tok = out[idx]
-            if k > 0 and out[content_idxs[k - 1]].pos == EnglishPOS.DET:
-                if self._has_alt_pos(tok, EnglishPOS.NOUN):
-                    # Unless followed immediately by another noun that this modifies as ADJ
+            prev_k = k - 1
+            while prev_k >= 0 and out[content_idxs[prev_k]].pos == EnglishPOS.ADJ:
+                prev_k -= 1
+            if prev_k >= 0 and out[content_idxs[prev_k]].pos == EnglishPOS.DET:
+                # Never allow typo normalization to turn a DET-framed noun into a non-nominal word ("the crate" -> "create", "a tool" -> "too")
+                if tok.features.get("corrected_from") and tok.pos not in (
+                    EnglishPOS.NOUN,
+                    EnglishPOS.ADJ,
+                ):
+                    out[idx] = MorphToken(
+                        surface=tok.surface,
+                        lemma=str(tok.features["corrected_from"]).lower(),
+                        pos=EnglishPOS.NOUN,
+                        features={},
+                    )
+                    continue
+                if (
+                    k + 1 < len(content_idxs)
+                    and out[content_idxs[k + 1]].pos == EnglishPOS.NOUN
+                    and (
+                        tok.pos == EnglishPOS.ADJ
+                        or self._has_alt_pos(tok, EnglishPOS.ADJ)
+                        or (tok.pos == EnglishPOS.VERB and tok.features.get("tense") == "past")
+                    )
+                ):
+                    out[idx] = self._with_pos(tok, EnglishPOS.ADJ)
+                    continue
+                if self._has_alt_pos(tok, EnglishPOS.NOUN) or tok.pos == EnglishPOS.VERB:
                     next_is_noun = (
                         k + 1 < len(content_idxs)
                         and out[content_idxs[k + 1]].pos == EnglishPOS.NOUN
                         and tok.pos == EnglishPOS.ADJ
                     )
-                    if not next_is_noun:
+                    next_is_pred = k + 1 >= len(content_idxs) or out[content_idxs[k + 1]].pos in (
+                        EnglishPOS.AUX,
+                        EnglishPOS.VERB,
+                        EnglishPOS.PREP,
+                        EnglishPOS.CONJ,
+                        EnglishPOS.PUNCT,
+                    )
+                    if not next_is_noun and (
+                        self._has_alt_pos(tok, EnglishPOS.NOUN) or next_is_pred
+                    ):
                         out[idx] = self._with_pos(tok, EnglishPOS.NOUN)
 
         # 2b. Mid-sentence capitalized proper names after prepositions/verbs ("to Bob", "told Mark")
@@ -724,6 +759,12 @@ class EnglishMorphology:
                     EnglishPOS.PRON,
                     EnglishPOS.WH,
                 )
+            ):
+                out[idx] = self._with_pos(tok, EnglishPOS.NOUN)
+            elif (
+                prev_tok.pos == EnglishPOS.NOUN
+                and tok.surface in ("A", "B", "C", "D", "X", "Y", "Z")
+                and tok.surface.isupper()
             ):
                 out[idx] = self._with_pos(tok, EnglishPOS.NOUN)
 

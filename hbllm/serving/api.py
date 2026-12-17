@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import logging
 import os
 import uuid
@@ -735,8 +736,16 @@ async def _try_pure_hcir_chat_result(
     try:
         override_system = _state.get("cognitive_system")
         if override_system is not None:
+            sig = inspect.signature(override_system.process_dialogue)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            call_kw: dict[str, Any] = {}
+            if accepts_var_kw or "principal" in params:
+                call_kw["principal"] = principal
+            if accepts_var_kw or "session_id" in params:
+                call_kw["session_id"] = session_id
             hcir_result = await run_in_threadpool(
-                lambda: override_system.process_dialogue(text, principal=principal)
+                lambda: override_system.process_dialogue(text, **call_kw)
             )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")

@@ -78,33 +78,54 @@ class EnglishParser:
             if clean:
                 self._dynamic_command_verbs.add(clean)
 
+    def set_command_verbs(self, verbs: Iterable[str]) -> None:
+        """Atomically replace active dynamic command verbs (removing stale capabilities)."""
+        self._dynamic_command_verbs = {str(v).strip().lower() for v in verbs if str(v).strip()}
+
     def set_dynamic_vocabulary(self, words: Iterable[str]) -> None:
         """Update active world/persistent entity & concept vocabulary for typo recovery."""
         self._morphology._normalizer.set_dynamic_vocabulary(words)
 
-    def parse(self, text: str) -> SemanticFrame:
-        """Parse raw English text into a language-neutral SemanticFrame."""
+    def parse_meaning(self, text: str) -> Any:
+        """Parse raw English text into a span-audited compositional ParseResult & MeaningIR."""
+        from hbllm.hcir.language.english.compositional import analyze_english_meaning
+
+        return analyze_english_meaning(self, text)
+
+    def _parse_with_span_audit(self, text: str) -> tuple[SemanticFrame, int | None, int, bool]:
+        """Run legacy syntax/imperative/recovery path returning consumed MorphToken count."""
         cleaned_text, wrappers = extract_conversational_wrappers(text)
         meta = LanguageMetadata(
             language="en",
             raw_text=text,
             conversational_wrappers=wrappers,
         )
-        _ = strip_conversational_wrappers  # preserve module import surface
+        _ = strip_conversational_wrappers
 
-        # 1. Morphological analysis, tokenization & typo normalization
         tokens = self._morphology.lemmatize_sequence(cleaned_text or text)
         if not tokens:
-            return SemanticFrame(
-                frame_type=FrameType.ERROR,
-                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
-                error_detail="Empty utterance.",
-                metadata=meta,
+            return (
+                SemanticFrame(
+                    frame_type=FrameType.ERROR,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail="Empty utterance.",
+                    metadata=meta,
+                ),
+                0,
+                0,
+                False,
             )
 
-        # Priority check for specialized info/memory/web imperative commands
-        # (prevents generic syntax parser from truncating "tell me about", "remember that", etc.)
         content = [t for t in tokens if t.pos != EnglishPOS.PUNCT]
+        c_len = len(content)
+        neg_quant_lifted = bool(
+            c_len >= 2
+            and (
+                content[0].lemma in ("every", "all", "each", "no", "none")
+                or (content[0].lemma == "not" and content[1].lemma == "all")
+            )
+        )
+
         if content:
             first_lemma = content[0].lemma
             first_surface = content[0].surface.lower()
@@ -116,35 +137,76 @@ class EnglishParser:
             ) and (not is_copular_noun or first_lemma in ("why", "how")):
                 imp_priority = self._try_parse_imperative_command(tokens, meta)
                 if imp_priority is not None:
-                    return imp_priority
+                    return imp_priority, c_len, c_len, neg_quant_lifted
 
-        # 2. Strict syntactic parsing
         ast = self._syntax.parse(tokens)
         if not ast:
             imp_frame = self._try_parse_imperative_command(tokens, meta)
             if imp_frame is not None:
-                return imp_frame
+                return imp_frame, c_len, c_len, neg_quant_lifted
             rec_frame = self._try_recover_ungrammatical(tokens, meta)
             if rec_frame is not None:
-                return rec_frame
-            return SemanticFrame(
-                frame_type=FrameType.ERROR,
-                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
-                error_detail=f"Syntactic parsing failed for: '{text}'",
-                metadata=meta,
+                return rec_frame, c_len, c_len, neg_quant_lifted
+            return (
+                SemanticFrame(
+                    frame_type=FrameType.ERROR,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=f"Syntactic parsing failed for: '{text}'",
+                    metadata=meta,
+                ),
+                0,
+                c_len,
+                neg_quant_lifted,
             )
 
-        # 3. Semantic translation into language-neutral frame
         try:
-            return self._ast_to_semantic_frame(ast, meta)
+            frame = self._ast_to_semantic_frame(ast, meta)
+            consumed = (
+                ast.consumed_token_count if getattr(ast, "consumed_token_count", 0) > 0 else c_len
+            )
+            return frame, consumed, c_len, neg_quant_lifted
         except Exception as e:
             logger.debug("EnglishParser error in semantic mapping: %s", e)
+            return (
+                SemanticFrame(
+                    frame_type=FrameType.ERROR,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=str(e),
+                    metadata=meta,
+                ),
+                0,
+                c_len,
+                neg_quant_lifted,
+            )
+
+    def parse(self, text: str) -> SemanticFrame:
+        """Parse raw English text into a language-neutral SemanticFrame (no silent truncation)."""
+        from hbllm.hcir.language.core.meaning_ir import ParseStatus
+
+        res = self.parse_meaning(text)
+        if res.status == ParseStatus.COMPLETE and res.legacy_frame is not None:
+            return res.legacy_frame
+        if res.status == ParseStatus.COMPLETE and res.primary_meaning is not None:
+            adapted = res.primary_meaning.to_semantic_frame()
+            if adapted is not None:
+                adapted.meaning_ir = res.primary_meaning
+                adapted.parse_status = ParseStatus.COMPLETE.value
+                return adapted
+            # Compositional MeaningIR is valid cleanly in MeaningIR space; refuse silent lossy collapse.
             return SemanticFrame(
                 frame_type=FrameType.ERROR,
-                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
-                error_detail=str(e),
-                metadata=meta,
+                error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                error_detail="compositional_meaning_ir_requires_native_lowering",
+                metadata=LanguageMetadata(language="en", raw_text=text),
+                provenance=res.primary_meaning.schema_version,
+                meaning_ir=res.primary_meaning,
+                parse_status=ParseStatus.COMPLETE.value,
             )
+
+        err_frame = res.to_semantic_frame_or_error()
+        err_frame.meaning_ir = res.primary_meaning
+        err_frame.parse_status = res.status.value
+        return err_frame
 
     def parse_discourse(self, text: str) -> list[SemanticFrame]:
         """Parse multi-sentence / multi-clause English discourse into ordered SemanticFrames."""
@@ -159,9 +221,27 @@ class EnglishParser:
         if len(content) < 2:
             return None
         first = content[0]
+        has_question_mark = bool(tokens and tokens[-1].surface == "?")
         # Reject immediately if followed by an auxiliary/verb ("Focus is ...", "Plants absorb ...")
         # or if first token is inflected (plural/3s/past/progressive) or typo-guessed in long prose.
         if first.lemma not in ("why", "how"):
+            if has_question_mark and (
+                first.features.get("corrected_from")
+                or first.lemma
+                not in (
+                    "explain",
+                    "describe",
+                    "define",
+                    "tell",
+                    "summarize",
+                    "list",
+                    "show",
+                    "verify",
+                    "check",
+                    "analyze",
+                )
+            ):
+                return None
             if (
                 first.features.get("number") == "plural"
                 or first.features.get("person") == "3s"

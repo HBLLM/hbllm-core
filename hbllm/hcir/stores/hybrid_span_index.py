@@ -13,6 +13,7 @@ import math
 import re
 import sqlite3
 import threading
+import unicodedata
 from array import array
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
@@ -31,6 +32,7 @@ except ImportError:
     _RustHybridSpanIndex = None
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_COMBINING_CATEGORIES = frozenset({"Mn", "Mc", "Me"})
 _RRF_WEIGHTS: tuple[tuple[str, float], ...] = (
     ("exact", 1.5),
     ("symbol", 1.25),
@@ -40,8 +42,27 @@ _RRF_WEIGHTS: tuple[tuple[str, float], ...] = (
 )
 
 
+def _iter_word_tokens(text: str) -> list[str]:
+    """Extract Unicode-aware word/identifier tokens matching Rust ``[\\p{L}\\p{M}\\p{N}_]+``."""
+    if not text:
+        return []
+    if text.isascii():
+        return _TOKEN_RE.findall(text)
+    tokens: list[str] = []
+    cur: list[str] = []
+    for ch in text:
+        if ch == "_" or ch.isalnum() or unicodedata.category(ch) in _COMBINING_CATEGORIES:
+            cur.append(ch)
+        elif cur:
+            tokens.append("".join(cur))
+            cur.clear()
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
 def _tokenize_lower(text: str) -> list[str]:
-    return [m.group(0).lower() for m in _TOKEN_RE.finditer(text)]
+    return [tok.lower() for tok in _iter_word_tokens(text)]
 
 
 def _split_identifier_parts(ident: str) -> list[str]:
@@ -74,8 +95,7 @@ def _extract_symbol_keys(symbols: Sequence[str], text: str) -> tuple[str, ...]:
     keys: set[str] = set()
     for sym in symbols:
         keys.update(_split_identifier_parts(sym))
-    for m in _TOKEN_RE.finditer(text):
-        tok = m.group(0)
+    for tok in _iter_word_tokens(text):
         if "_" in tok or any(ch.isupper() for ch in tok[1:]):
             keys.update(_split_identifier_parts(tok))
     return tuple(sorted(keys))
@@ -151,8 +171,8 @@ def _score_candidate_entries(
         q_tf[tok] = q_tf.get(tok, 0) + 1
 
     sym_parts: list[str] = []
-    for m in _TOKEN_RE.finditer(q_trim):
-        for p in _split_identifier_parts(m.group(0)):
+    for tok in _iter_word_tokens(q_trim):
+        for p in _split_identifier_parts(tok):
             if p not in sym_parts:
                 sym_parts.append(p)
 
@@ -438,8 +458,8 @@ class _PyTenantIndex:
             if smap is not None:
                 candidates.update(smap)
 
-        for m in _TOKEN_RE.finditer(q_trim):
-            for p in _split_identifier_parts(m.group(0)):
+        for tok in _iter_word_tokens(q_trim):
+            for p in _split_identifier_parts(tok):
                 smap = self.symbol_postings.get(p)
                 if smap is not None:
                     candidates.update(smap)
@@ -1026,8 +1046,8 @@ class PythonHybridSpanIndex:
             else uniq_toks
         )
         sym_terms: list[str] = list(sym_base)
-        for m in _TOKEN_RE.finditer(q_trim):
-            for p in _split_identifier_parts(m.group(0)):
+        for tok in _iter_word_tokens(q_trim):
+            for p in _split_identifier_parts(tok):
                 if p not in sym_terms and (
                     total_active <= 5_000
                     or not vocab_df

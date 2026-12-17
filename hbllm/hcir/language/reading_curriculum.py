@@ -10,11 +10,13 @@ Zero LLM dependencies; 100% deterministic CPU execution.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,138 @@ from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
 
 logger = logging.getLogger(__name__)
+
+
+class IngestionOrigin(StrEnum):
+    """Trust tier indicating where ingested text/propositions originated."""
+
+    TRUSTED_CURRICULUM = "trusted_curriculum"
+    DIALOGUE_PROSE = "dialogue_prose"
+    EXTERNAL_WEB = "external_web"
+    USER_ASSERTION = "user_assertion"
+
+
+@dataclass(frozen=True)
+class IngestionWritePolicy:
+    """Governance policy controlling durable commits per ingestion origin."""
+
+    allow_active_skills: bool = True
+    allow_system_grant_fallback: bool = True
+    allow_persistent_commit: bool = True
+    allow_ontology_store_write: bool = True
+    default_skill_lifecycle: NodeLifecycle = NodeLifecycle.ACTIVE
+
+    @classmethod
+    def for_origin(cls, origin: IngestionOrigin) -> IngestionWritePolicy:
+        if origin == IngestionOrigin.TRUSTED_CURRICULUM:
+            return cls(
+                allow_active_skills=True,
+                allow_system_grant_fallback=True,
+                allow_persistent_commit=True,
+                allow_ontology_store_write=True,
+                default_skill_lifecycle=NodeLifecycle.ACTIVE,
+            )
+        return cls(
+            allow_active_skills=False,
+            allow_system_grant_fallback=False,
+            allow_persistent_commit=True,
+            allow_ontology_store_write=False,
+            default_skill_lifecycle=NodeLifecycle.CREATED,
+        )
+
+
+@dataclass(frozen=True)
+class StoreReconciliationCounts:
+    """Diagnostics tracking graph-first commit and synchronized ontology store writes."""
+
+    nodes_committed: int = 0
+    edges_committed: int = 0
+    store_entries_upserted: int = 0
+    store_hypernyms_added: int = 0
+    graph_commit_failed: bool = False
+    store_failed: bool = False
+    store_error: str = ""
+    pending_repair_records: tuple[Any, ...] = ()
+
+
+@dataclass
+class PendingStoreRepairEntry:
+    """Scoped graph-to-ontology store reconciliation record."""
+
+    repair_key: str
+    tenant_id: str
+    store_id: str
+    content_hash: str
+    records: list[Any]
+    retry_count: int = 0
+    status: str = "pending"
+
+
+_PENDING_STORE_REPAIRS: dict[str, PendingStoreRepairEntry] = {}
+
+
+def _resolve_store_id(ontology_store: Any, store_id: str | None = None) -> str:
+    if store_id:
+        return str(store_id).strip()
+    if ontology_store is None:
+        return "default"
+    sid = getattr(ontology_store, "store_id", None) or getattr(ontology_store, "db_path", None)
+    return str(sid).strip() if sid else "default"
+
+
+def queue_pending_store_repair(
+    records: Sequence[Any],
+    *,
+    tenant_id: str = "default",
+    store_id: str = "default",
+) -> str:
+    """Record failed ontology-store upserts under a scoped dedup key."""
+    if not records:
+        return ""
+    lemmas = sorted(str(getattr(r, "lemma", r)) for r in records)
+    content_hash = hashlib.blake2b(
+        f"{tenant_id}\0{store_id}\0{'|'.join(lemmas)}".encode(), digest_size=12
+    ).hexdigest()
+    key = f"{tenant_id}:{store_id}:{content_hash}"
+    _PENDING_STORE_REPAIRS[key] = PendingStoreRepairEntry(
+        repair_key=key,
+        tenant_id=str(tenant_id or "default"),
+        store_id=str(store_id or "default"),
+        content_hash=content_hash,
+        records=list(records),
+    )
+    return key
+
+
+def repair_pending_store_records(
+    ontology_store: Any,
+    *,
+    tenant_id: str | None = None,
+    store_id: str | None = None,
+) -> int:
+    """Idempotently replay scoped ontology-store records matching (tenant_id, store_id)."""
+    if ontology_store is None or not _PENDING_STORE_REPAIRS:
+        return 0
+    eff_store_id = _resolve_store_id(ontology_store, store_id=store_id)
+    matching_keys = [
+        k
+        for k, entry in _PENDING_STORE_REPAIRS.items()
+        if (tenant_id is None or entry.tenant_id == tenant_id)
+        and (store_id is None or entry.store_id == eff_store_id)
+        and entry.status == "pending"
+    ]
+    replayed = 0
+    for key in matching_keys:
+        entry = _PENDING_STORE_REPAIRS[key]
+        try:
+            ontology_store.upsert_many(entry.records, source="store_repair", preserve_existing=True)
+            replayed += len(entry.records)
+            _PENDING_STORE_REPAIRS.pop(key, None)
+        except Exception as exc:
+            entry.retry_count += 1
+            logger.warning("Ontology store repair still failing for %s: %s", key, exc)
+    return replayed
+
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _IS_A_RE = re.compile(
@@ -58,7 +192,7 @@ _GARBAGE_OBJ = frozenset(
     "the a an if when must determines requiring every only no is are deep neural level high type kind form".split()
 )
 _INTRO_STRIP_RE = re.compile(
-    r"^(?:however|furthermore|moreover|therefore|consequently|additionally|"
+    r"^(?:however|furthermore|moreover|therefore|consequently|additionally|meanwhile|"
     r"in\s+addition|in\s+fact|in\s+general|typically|generally)\s*,\s*",
     re.IGNORECASE,
 )
@@ -120,9 +254,47 @@ def _is_valid_concept_term(term: str) -> bool:
     return True
 
 
+_SAFE_PROCEDURE_METACHAR_RE = re.compile(r"[;|&$`<>\\]")
+_BANNED_PROCEDURE_VERBS = frozenset(
+    {"rm", "sudo", "eval", "exec", "curl", "wget", "bash", "sh", "chmod", "chown", "kill", "dd"}
+)
+_TEMPORAL_SCOPE_RE = re.compile(
+    r"\b(?:in\s+(?:19\d{2}|20\d{2})|since\s+(?:19\d{2}|20\d{2})|before\s+(?:19\d{2}|20\d{2})|"
+    r"after\s+(?:19\d{2}|20\d{2})|during\s+[A-Za-z0-9_-]{3,24}|currently|today|yesterday)\b",
+    re.IGNORECASE,
+)
+_TEMPORAL_LEAD_RE = re.compile(
+    r"^(?:in\s+(?:19\d{2}|20\d{2})|since\s+(?:19\d{2}|20\d{2})|before\s+(?:19\d{2}|20\d{2})|"
+    r"after\s+(?:19\d{2}|20\d{2})|during\s+[A-Za-z0-9_-]{3,24}|currently|today|yesterday)\s*,\s*",
+    re.IGNORECASE,
+)
+_ATTRIBUTION_RE = re.compile(
+    r"^(?:according\s+to\s+(?P<src1>[^,]+),\s*(?P<body>.+)|"
+    r"(?P<src2>[A-Z][A-Za-z0-9_.\s-]{1,40})\s+(?:said|stated|claimed|reported|wrote)\s+(?:that\s+)?[\"\u201c]?(?P<q>.+?)[\"\u201d]?)$",
+    re.IGNORECASE,
+)
+_MD_TABLE_ROW_RE = re.compile(r"^\s*\|(.+)\|\s*$")
+
+
+@dataclass(frozen=True)
+class ObservationProvenance:
+    """Exact source span, attribution, temporal scope, and language of a single proposition hit."""
+
+    source_file: str
+    full_sentence: str
+    language: str = "en"
+    span_start: int = 0
+    span_end: int = 0
+    temporal_scope: str = ""
+    attribution: str = ""
+    modality: str = "direct"
+    paragraph_idx: int = 0
+    sentence_idx: int = 0
+
+
 @dataclass(frozen=True)
 class ExtractedProposition:
-    """A structured taxonomic, causal, dependency, or SVO proposition extracted from text."""
+    """A structured taxonomic, causal, dependency, or SVO proposition with full provenance."""
 
     subject: str
     relation: (
@@ -135,6 +307,13 @@ class ExtractedProposition:
     modifiers: tuple[tuple[str, str], ...] = ()
     paragraph_idx: int = 0
     sentence_idx: int = 0
+    language: str = "en"
+    temporal_scope: str = ""
+    attribution: str = ""
+    modality: str = "direct"
+    span_start: int = 0
+    span_end: int = 0
+    observations: tuple[ObservationProvenance, ...] = ()
 
 
 @dataclass
@@ -153,6 +332,9 @@ class ReadingCurriculumStats:
     spans_scanned: int = 0
     spans_skipped_resumed: int = 0
     contradictions_flagged: int = 0
+    decode_errors: int = 0
+    observations_retained: int = 0
+    rejected_procedures: int = 0
     elapsed_ms: float = 0.0
     sample_propositions: list[dict[str, str]] = field(default_factory=list)
 
@@ -502,9 +684,16 @@ def extract_propositions_from_text(
     )
 
     found: list[ExtractedProposition] = []
-    seen: set[tuple[str, str, str, bool]] = set()
+    seen_idx: dict[tuple[str, str, str, bool, str, str, str], int] = {}
     max_len = 600 if include_extended else 240
     active_parser = _get_parser(parser, ontology_store=ontology_store, language="en")
+
+    def _detect_clause_lang(s_txt: str) -> str:
+        if any("\u0d80" <= c <= "\u0dff" for c in s_txt):
+            return "si"
+        if any("\u0b80" <= c <= "\u0bff" for c in s_txt):
+            return "ta"
+        return "en"
 
     def _add(
         subj_raw: str,
@@ -516,12 +705,20 @@ def extract_propositions_from_text(
         modifiers: tuple[tuple[str, str], ...] = (),
         paragraph_idx: int = 0,
         sentence_idx: int = 0,
+        language: str | None = None,
+        temporal_scope: str = "",
+        attribution: str = "",
+        modality: str = "direct",
+        span_start: int = 0,
+        span_end: int = 0,
+        allow_numeric_obj: bool = False,
     ) -> bool:
         subj = _clean_term(subj_raw)
         obj = _clean_term(obj_raw)
+        obj_valid = _is_valid_concept_term(obj) or (allow_numeric_obj and obj.isdigit())
         if (
             not _is_valid_concept_term(subj)
-            or not _is_valid_concept_term(obj)
+            or not obj_valid
             or subj == obj
             or not rel
             or len(rel) < 2
@@ -529,24 +726,111 @@ def extract_propositions_from_text(
         ):
             return False
         final_rel = rel if polarity or rel.startswith("not_") else f"not_{rel}"
-        key = (subj, final_rel, obj, polarity)
-        if key in seen:
-            return False
-        seen.add(key)
+        eff_lang = language or _detect_clause_lang(sentence)
+        t_scope = temporal_scope
+        if not t_scope:
+            tm = _TEMPORAL_SCOPE_RE.search(sentence)
+            if tm:
+                t_scope = tm.group(0).strip()
+        eff_attr = attribution
+        eff_mod = modality
+        if not eff_attr:
+            sent_for_attr = _TEMPORAL_LEAD_RE.sub("", sentence.strip()).strip()
+            am = _ATTRIBUTION_RE.match(sentence.strip()) or _ATTRIBUTION_RE.match(sent_for_attr)
+            if am:
+                eff_attr = (am.group("src1") or am.group("src2") or "").strip()
+                eff_mod = "reported"
+        if span_end <= span_start and sentence:
+            pos = text.find(sentence)
+            if pos >= 0:
+                span_start = pos
+                span_end = pos + len(sentence)
+
+        obs = ObservationProvenance(
+            source_file=source_file,
+            full_sentence=sentence,
+            language=eff_lang,
+            span_start=span_start,
+            span_end=span_end,
+            temporal_scope=t_scope,
+            attribution=eff_attr,
+            modality=eff_mod,
+            paragraph_idx=paragraph_idx,
+            sentence_idx=sentence_idx,
+        )
+        key = (subj, final_rel, obj, polarity, t_scope, eff_attr, eff_mod)
+        if key in seen_idx:
+            idx_prev = seen_idx[key]
+            prev = found[idx_prev]
+            found[idx_prev] = ExtractedProposition(
+                subject=prev.subject,
+                relation=prev.relation,
+                obj=prev.obj,
+                source_file=prev.source_file,
+                sentence=prev.sentence,
+                polarity=prev.polarity,
+                modifiers=prev.modifiers,
+                paragraph_idx=prev.paragraph_idx,
+                sentence_idx=prev.sentence_idx,
+                language=prev.language,
+                temporal_scope=prev.temporal_scope,
+                attribution=prev.attribution,
+                modality=prev.modality,
+                span_start=prev.span_start,
+                span_end=prev.span_end,
+                observations=(*prev.observations, obs),
+            )
+            return True
+        seen_idx[key] = len(found)
         found.append(
             ExtractedProposition(
                 subject=subj,
                 relation=final_rel,
                 obj=obj,
                 source_file=source_file,
-                sentence=sentence[:200],
+                sentence=sentence,
                 polarity=polarity,
                 modifiers=modifiers,
                 paragraph_idx=paragraph_idx,
                 sentence_idx=sentence_idx,
+                language=eff_lang,
+                temporal_scope=t_scope,
+                attribution=eff_attr,
+                modality=eff_mod,
+                span_start=span_start,
+                span_end=span_end,
+                observations=(obs,),
             )
         )
         return True
+
+    # Extract Markdown table row/column aligned propositions before prose splitting
+    table_headers: list[str] = []
+    for raw_ln in text.splitlines():
+        tm = _MD_TABLE_ROW_RE.match(raw_ln)
+        if not tm:
+            table_headers = []
+            continue
+        cells = [c.strip() for c in tm.group(1).split("|")]
+        if all(set(c.replace("-", "").replace(":", "").strip()) == set() for c in cells):
+            continue
+        if not table_headers:
+            table_headers = [_clean_term(c) or f"col_{i}" for i, c in enumerate(cells)]
+            continue
+        if len(cells) >= 2 and len(table_headers) >= 2:
+            row_subj = cells[0]
+            for col_i in range(1, min(len(cells), len(table_headers))):
+                col_rel = table_headers[col_i]
+                cell_val = cells[col_i]
+                if row_subj and col_rel and cell_val:
+                    _add(
+                        row_subj,
+                        col_rel,
+                        cell_val,
+                        raw_ln.strip(),
+                        language=_detect_clause_lang(raw_ln),
+                        allow_numeric_obj=True,
+                    )
 
     def _extract_clause_via_parser(
         clause: str,
@@ -789,9 +1073,16 @@ def extract_propositions_from_text(
             if len(sent) < 10 or len(sent) > max_len:
                 continue
 
-            sent_clean = (
-                _strip_intro_clause(sent) if include_extended else _INTRO_STRIP_RE.sub("", sent)
+            sent_no_temp = _TEMPORAL_LEAD_RE.sub("", sent.strip()).strip()
+            attrib_match = _ATTRIBUTION_RE.match(sent.strip()) or _ATTRIBUTION_RE.match(
+                sent_no_temp
             )
+            if attrib_match is not None:
+                sent_clean = (attrib_match.group("body") or attrib_match.group("q") or sent).strip()
+            else:
+                sent_clean = (
+                    _strip_intro_clause(sent) if include_extended else _INTRO_STRIP_RE.sub("", sent)
+                )
 
             # Intra-paragraph & cross-paragraph pronoun / demonstrative / possessive coreference
             if include_extended:
@@ -1110,8 +1401,20 @@ def commit_propositions(
     link_temporal_events: bool = True,
     strict: bool = False,
     epistemic_modality: Any | None = None,
+    origin: IngestionOrigin = IngestionOrigin.TRUSTED_CURRICULUM,
+    policy: IngestionWritePolicy | None = None,
+    turn_context: Any | None = None,
+    on_batch_prepare: Callable[[list[TransactionOperation]], Any] | None = None,
+    on_batch_committed: Callable[[list[TransactionOperation], Any, Any], None] | None = None,
+    on_store_committed: Callable[[dict[str, Any], str], None] | None = None,
+    on_batch_precondition: Callable[[list[TransactionOperation], str], Any] | None = None,
+    on_store_prepare: Callable[[dict[str, Any], str], None] | None = None,
+    saga_metadata: dict[str, Any] | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
+
+    Commits HCIR graph batches first and only writes secondary ontology-store
+    records when all graph batches succeed (preventing split-brain orphans).
 
     Returns ``(nodes_committed, edges_committed, store_hypernyms_added)``.
     When ``strict`` is True a rejected or raising batch raises
@@ -1131,6 +1434,7 @@ def commit_propositions(
             EpistemicModality.HYPOTHETICAL,
         ):
             return (0, 0, 0)
+    eff_policy = policy or IngestionWritePolicy.for_origin(origin)
     target_ws = (
         getattr(workspace, "persistent", None)
         if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")
@@ -1147,7 +1451,11 @@ def commit_propositions(
     effective_grant = (
         grant
         if grant is not None
-        else (getattr(workspace, "system_grant", None) or getattr(target_ws, "system_grant", None))
+        else (
+            (getattr(workspace, "system_grant", None) or getattr(target_ws, "system_grant", None))
+            if eff_policy.allow_system_grant_fallback
+            else None
+        )
     )
 
     def _qnode(nd: Any) -> None:
@@ -1242,8 +1550,15 @@ def commit_propositions(
             tags=["t4_reading_curriculum", prop.relation, prop.source_file],
             properties={
                 "source_file": prop.source_file,
-                "sentence": prop.sentence[:160],
+                "sentence": prop.sentence,
+                "language": prop.language,
                 "polarity": prop.polarity,
+                "temporal_scope": prop.temporal_scope,
+                "attribution": prop.attribution,
+                "modality": prop.modality,
+                "span_start": prop.span_start,
+                "span_end": prop.span_end,
+                "observation_count": max(1, len(prop.observations)),
                 "modifiers": mod_dict,
             },
         )
@@ -1260,9 +1575,16 @@ def commit_propositions(
         base_props = {
             "source_file": prop.source_file,
             "relation": prop.relation,
+            "language": prop.language,
             "polarity": not is_neg,
+            "temporal_scope": prop.temporal_scope,
+            "attribution": prop.attribution,
+            "modality": prop.modality,
+            "span_start": prop.span_start,
+            "span_end": prop.span_end,
+            "observation_count": max(1, len(prop.observations)),
             "modifiers": mod_dict,
-            "sentence": prop.sentence[:160],
+            "sentence": prop.sentence,
         }
         if is_neg:
             pos_rel = prop.relation[4:] if prop.relation.startswith("not_") else prop.relation
@@ -1360,41 +1682,125 @@ def commit_propositions(
                 )
             last_event_by_para[para_key] = (prop.sentence_idx, belief.id)
 
-        if prop.relation == "is_a" and prop.polarity:
+        if prop.relation == "is_a" and prop.polarity and prop.modality != "reported":
             store_records.append(
                 LexicalOntologyRecord(
                     lemma=prop.subject.replace("_", " "),
                     pos="noun",
-                    language="en",
-                    definition=prop.sentence[:200],
+                    language=prop.language or "en",
+                    definition=prop.sentence[:240],
                     hypernyms=(prop.obj.replace("_", " "),),
                     domain="t4_reading",
                 )
             )
 
-    store_hypernyms_added = 0
-    if ontology_store is not None and store_records:
-        _, store_hypernyms_added = ontology_store.upsert_many(
-            store_records, source=author, preserve_existing=True
-        )
+    def _commit_batches(ops_list: list[TransactionOperation]) -> tuple[int, bool]:
+        import uuid
 
-    def _commit_batches(ops_list: list[TransactionOperation]) -> int:
         cnt = 0
+        all_ok = True
         for i in range(0, len(ops_list), batch_size):
             batch = ops_list[i : i + batch_size]
-            tx = target_ws.commit_operations(batch, author=author, grant=effective_grant)
+            step_tag = f"rc_{uuid.uuid4().hex[:8]}"
+            prep_box: dict[str, Any] = {}
+            prep_state: Any = None
+            precond_fn = None
+            if on_batch_precondition is not None:
+
+                def _step_precond(
+                    _b: list[TransactionOperation] = batch,
+                    _tag: str = step_tag,
+                    _box: dict[str, Any] = prep_box,
+                ) -> None:
+                    _box["entries"] = on_batch_precondition(_b, _tag)
+
+                precond_fn = _step_precond
+            elif on_batch_prepare is not None:
+                prep_state = on_batch_prepare(batch)
+
+            tx_meta = dict(saga_metadata or {})
+            if saga_metadata:
+                tx_meta["language_tx_step_tag"] = step_tag
+
+            if turn_context is not None:
+                from hbllm.hcir.language.core.turn_context import commit_language_operations
+
+                tx = commit_language_operations(
+                    target_ws,
+                    batch,
+                    turn_context=turn_context,
+                    author=author,
+                    capability_name="language.persistent_write",
+                    grant=effective_grant,
+                    metadata=tx_meta or None,
+                    storage_precondition=precond_fn,
+                )
+            else:
+                tx = target_ws.commit_operations(
+                    batch,
+                    author=author,
+                    grant=effective_grant,
+                    metadata=tx_meta or None,
+                    storage_precondition=precond_fn,
+                )
             if getattr(tx, "is_committed", False):
+                final_prep = prep_box.get("entries", prep_state)
+                if on_batch_committed is not None:
+                    on_batch_committed(batch, final_prep, tx)
                 cnt += len(batch)
-            elif strict:
+            else:
+                all_ok = False
+                if strict:
+                    from hbllm.hcir.kernel.contracts import HCIRPersistenceError
+
+                    raise HCIRPersistenceError(
+                        str(getattr(tx, "id", "") or ""),
+                        str(getattr(tx, "rejection_reason", None) or "transaction rejected"),
+                    )
+        return cnt, all_ok
+
+    nodes_committed, nodes_ok = _commit_batches(node_ops)
+    edges_committed, edges_ok = _commit_batches(edge_ops)
+    store_hypernyms_added = 0
+    store_failed = False
+    if (
+        nodes_ok
+        and edges_ok
+        and ontology_store is not None
+        and store_records
+        and eff_policy.allow_ontology_store_write
+    ):
+        try:
+            store_snaps: dict[str, Any] = {}
+            want_snaps = bool(on_store_committed is not None or on_store_prepare is not None)
+            if want_snaps and callable(getattr(ontology_store, "snapshot_records", None)):
+                store_snaps = ontology_store.snapshot_records(store_records)
+                if on_store_prepare is not None and store_snaps:
+                    on_store_prepare(store_snaps, author)
+            _, store_hypernyms_added = ontology_store.upsert_many(
+                store_records,
+                source=author,
+                preserve_existing=True,
+                snapshot_out=store_snaps if want_snaps else None,
+            )
+            if on_store_committed is not None and store_snaps:
+                on_store_committed(store_snaps, author)
+        except Exception as exc:
+            store_failed = True
+            logger.warning(
+                "Ontology store write failed after graph commit (pending repair): %s", exc
+            )
+            if strict:
                 from hbllm.hcir.kernel.contracts import HCIRPersistenceError
 
-                raise HCIRPersistenceError(
-                    str(getattr(tx, "id", "") or ""),
-                    str(getattr(tx, "rejection_reason", None) or "transaction rejected"),
-                )
-        return cnt
+                raise HCIRPersistenceError("", f"ontology store write failed: {exc}") from exc
+    if store_failed and ontology_store is not None:
+        raw_t = getattr(target_ws, "tenant_id", None)
+        eff_t = raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+        eff_s = _resolve_store_id(ontology_store)
+        queue_pending_store_repair(store_records, tenant_id=eff_t, store_id=eff_s)
 
-    return _commit_batches(node_ops), _commit_batches(edge_ops), store_hypernyms_added
+    return nodes_committed, edges_committed, store_hypernyms_added
 
 
 @dataclass(frozen=True)
@@ -1430,11 +1836,21 @@ def extract_procedural_definitions(
             rhs = m.group(3).strip()
             if not verb or verb in seen or not rhs:
                 break
+            if _SAFE_PROCEDURE_METACHAR_RE.search(verb) or _SAFE_PROCEDURE_METACHAR_RE.search(rhs):
+                continue
+            if verb in _BANNED_PROCEDURE_VERBS:
+                continue
             raw_steps = re.split(
                 r"\s*,?\s*\b(?:and\s+then|then|and)\b\s*,?\s*", rhs, flags=re.IGNORECASE
             )
             steps = [s.strip() for s in raw_steps if s.strip()]
-            if steps:
+            unsafe_step = False
+            for st in steps:
+                st_tok = _clean_term(st.split(None, 1)[0])
+                if not st_tok or st_tok in _BANNED_PROCEDURE_VERBS:
+                    unsafe_step = True
+                    break
+            if steps and not unsafe_step:
                 seen.add(verb)
                 out.append(ProceduralDefinition(verb, param_noun, steps, source_file, clean))
             break
@@ -1597,10 +2013,29 @@ def commit_procedural_definitions(
     source_label: str = "reading",
     tenant_id: str | None = None,
     epistemic_modality: Any | None = None,
+    origin: IngestionOrigin = IngestionOrigin.TRUSTED_CURRICULUM,
+    policy: IngestionWritePolicy | None = None,
 ) -> int:
-    """Extract and transactionally commit procedural definitions as `SkillNode` + `ConstructionNode`."""
+    """Extract and transactionally commit procedural definitions when allowed by IngestionWritePolicy."""
     from hbllm.hcir.types import EpistemicModality
     from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    eff_origin = origin
+    if origin == IngestionOrigin.TRUSTED_CURRICULUM and source_label in (
+        "dialogue_prose",
+        "user_dialogue",
+        "untrusted_dialogue",
+        "external_web",
+    ):
+        eff_origin = IngestionOrigin.DIALOGUE_PROSE
+    eff_policy = policy or IngestionWritePolicy.for_origin(eff_origin)
+    if not eff_policy.allow_active_skills:
+        logger.debug(
+            "Blocked untrusted active skill/construction compilation from origin=%s source=%s",
+            eff_origin.value,
+            source_label,
+        )
+        return 0
 
     if epistemic_modality is not None:
         mod_val = (
@@ -1626,7 +2061,15 @@ def commit_procedural_definitions(
     )
     if not ops:
         return 0
-    effective_grant = grant if grant is not None else (workspace.system_grant if is_tw else None)
+    effective_grant = (
+        grant
+        if grant is not None
+        else (
+            (workspace.system_grant if is_tw else None)
+            if eff_policy.allow_system_grant_fallback
+            else None
+        )
+    )
     res = target_ws.commit_operations(ops, author=author, grant=effective_grant, tenant_id=tid)
     return len(ops) if res.is_committed else 0
 
@@ -1751,8 +2194,10 @@ class ReadingCurriculumIngestor:
             and Path(text_or_path).is_file()
         ):
             book_file = Path(text_or_path)
-            raw_text, label, stats.files_read = (
-                book_file.read_text(encoding="utf-8", errors="ignore"),
+            raw_bytes = book_file.read_bytes()[:20_000_000]
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            stats.decode_errors += raw_text.count("\ufffd")
+            label, stats.files_read = (
                 source_name or book_file.name,
                 1,
             )

@@ -1,0 +1,80 @@
+{
+  "split": "licc_final_release_certification_v1",
+  "suite_sha256": "b39796e035214518793bd8229c86b3f9e415c28d5b8675cc7685c6ac8b65a6bc",
+  "strict_native_enforced": true,
+  "external_llm_calls": 0,
+  "network_canary_triggered": false,
+  "total": 25,
+  "passed": 25,
+  "overall_accuracy": 1.0,
+  "tracks": {
+    "semantic_ast": {
+      "passed": 11,
+      "total": 11,
+      "accuracy": 1.0
+    },
+    "e2e_reasoning_state_delta": {
+      "passed": 5,
+      "total": 5,
+      "accuracy": 1.0
+    },
+    "negative_mutation_controls": {
+      "detected": 6,
+      "total": 6,
+      "detection_rate": 1.0
+    },
+    "multilingual_promoted": {
+      "passed": 2,
+      "total": 2,
+      "accuracy": 1.0
+    }
+  },
+  "promoted_languages": [
+    "en",
+    "si",
+    "ta"
+  ],
+  "experimental_languages": {
+    "de": "experimental_not_promoted",
+    "fr": "experimental_not_promoted"
+  },
+  "human_panel_status": "awaiting_independent_human_raters",
+  "historical_baseline_9d347b6b": {
+    "ast_method_present": false,
+    "ast_complete_count": 5,
+    "e2e_checks": {
+      "conjunction_true": true,
+      "disjunction_uncertain": true,
+      "report_not_auto_true": true
+    },
+    "status": "executed_on_9d347b6b",
+    "commit_sha": "9d347b6b22402e35ae8c19f4bd97f9a76a767b1e"
+  },
+  "e2e_scaling_profile": {
+    "tiers": [
+      {
+        "facts": 10,
+        "queries": 10,
+        "p50_ms": 11.784,
+        "p95_ms": 57.82,
+        "peak_rss_kb": 141980
+      },
+      {
+        "facts": 50,
+        "queries": 10,
+        "p50_ms": 7.384,
+        "p95_ms": 25.558,
+        "peak_rss_kb": 147060
+      },
+      {
+        "facts": 200,
+        "queries": 10,
+        "p50_ms": 7.409,
+        "p95_ms": 66.055,
+        "peak_rss_kb": 153896
+      }
+    ]
+  },
+  "elapsed_ms": 26709.91,
+  "failures": []
+}

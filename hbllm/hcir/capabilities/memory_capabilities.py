@@ -214,6 +214,13 @@ class MemoryCapabilityExecutor:
             style=style,
             tenant_id=tenant_id,
             raw_text=raw_text,
+            output_format=params.get("output_format"),
+            mode=params.get("mode"),
+            audience=str(params.get("audience") or "general"),
+            target_word_count=int(params["target_word_count"])
+            if params.get("target_word_count") is not None
+            else None,
+            seed=int(params.get("seed", 42)),
         )
         res.setdefault("action", "composed")
         return res
@@ -251,6 +258,7 @@ class MemoryCapabilityExecutor:
                 belief_type="user_stated",
                 evidence_sources=["user_dialogue"],
                 confidence=confidence,
+                owner_principal_id=str(params.get("principal_id", "") or ""),
             )
 
             conflicts_summary = ""
@@ -354,8 +362,8 @@ class MemoryCapabilityExecutor:
             return {"ok": False, "error": f"Memory recall failed: {exc}"}
 
     async def _exec_memory_forget(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Mark a memory entry as forgotten (soft-delete via tag)."""
-        content = str(params.get("content", "")).strip()
+        """Transactionally retract matching memory entries across HCIR workspace tiers."""
+        content = str(params.get("content", params.get("query", ""))).strip()
         if not content:
             return {"ok": False, "error": "memory.forget requires 'content'"}
 
@@ -364,18 +372,149 @@ class MemoryCapabilityExecutor:
             return {"ok": False, "error": "No memory backend available"}
 
         try:
-            results = await backend.search_across_memory_types(content, limit=5)
+            results = await backend.search_across_memory_types(content, limit=25)
+            if not results:
+                normalized = content.lower()
+                for prefix in ("the ", "a ", "an ", "about ", "for "):
+                    if normalized.startswith(prefix):
+                        stripped = content[len(prefix) :].strip()
+                        results = await backend.search_across_memory_types(stripped, limit=25)
+                        if results:
+                            break
             if not results:
                 return {
                     "ok": True,
+                    "status": "not_found",
                     "action": "not_found",
+                    "matches": 0,
+                    "forgotten": 0,
                     "content": f"I have no memories matching '{content}' to forget.",
+                }
+
+            from hbllm.hcir.nodes import NodeLifecycle
+            from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+            forgettable_types = {"belief", "episode", "evidence"}
+            principal_id = str(params.get("principal_id", "") or "").strip()
+            tenant_id = getattr(backend, "_resolve_tenant", lambda x: "default")(
+                params.get("tenant_id")
+            )
+            admin_override = bool(params.get("admin_override", False))
+
+            def _is_owner_authorized(node_owner: str) -> bool:
+                if admin_override:
+                    return True
+                if principal_id:
+                    # Authenticated principals only own records explicitly bound to them (blank is shared/legacy)
+                    return node_owner == principal_id
+                # Local unauthenticated single-user sessions may forget unowned/local records, never principal-owned
+                return node_owner in ("", "__local__")
+
+            candidate_ids = {str(r["id"]) for r in results if r.get("id")}
+            workspaces: list[Any] = []
+            seen_ws: set[int] = set()
+            if self._tiered_workspace is not None:
+                for tier_name in ("persistent", "brain", "working_state"):
+                    ws = getattr(self._tiered_workspace, tier_name, None)
+                    if ws is not None and id(ws) not in seen_ws:
+                        workspaces.append(ws)
+                        seen_ws.add(id(ws))
+            b_ws = backend._workspace_for(tenant_id) if hasattr(backend, "_workspace_for") else None
+            if b_ws is not None and id(b_ws) not in seen_ws:
+                workspaces.append(b_ws)
+
+            saw_forbidden = False
+            attempted_ws = 0
+            failed_ws = 0
+            removed_ids: set[str] = set()
+            for ws in workspaces:
+                g = getattr(ws, "graph", None)
+                if g is None or not hasattr(ws, "commit_operations"):
+                    continue
+                ops: list[TransactionOperation] = []
+                ws_target_ids: list[str] = []
+                for nid in candidate_ids:
+                    live = g.get_node(nid)
+                    if live is None:
+                        continue
+                    live_lc = getattr(live, "lifecycle", None)
+                    if live_lc in (NodeLifecycle.FORGOTTEN, NodeLifecycle.ARCHIVED):
+                        continue
+                    live_type = getattr(getattr(live, "node_type", None), "value", "")
+                    if live_type not in forgettable_types:
+                        saw_forbidden = True
+                        continue
+                    live_tenant = getattr(getattr(live, "scope", None), "tenant_id", "default")
+                    if live_tenant != tenant_id:
+                        saw_forbidden = True
+                        continue
+                    live_props = getattr(live, "properties", None) or {}
+                    live_owner = str(live_props.get("owner_principal_id", "") or "").strip()
+                    if not _is_owner_authorized(live_owner):
+                        saw_forbidden = True
+                        continue
+                    tomb = live.model_copy(update={"lifecycle": NodeLifecycle.FORGOTTEN})
+                    ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=nid,
+                            node_data=tomb.model_dump(),
+                        )
+                    )
+                    ws_target_ids.append(nid)
+                if not ops:
+                    continue
+                attempted_ws += 1
+                grant = getattr(self._tiered_workspace, "system_grant", None) or getattr(
+                    ws, "system_grant", None
+                )
+                try:
+                    tx = ws.commit_operations(
+                        ops,
+                        author="memory_forget",
+                        grant=grant,
+                        tenant_id=getattr(ws, "tenant_id", None) or tenant_id,
+                    )
+                    committed = bool(getattr(tx, "is_committed", False))
+                except Exception:
+                    committed = False
+                if committed:
+                    removed_ids.update(ws_target_ids)
+                else:
+                    failed_ws += 1
+
+            forgotten_count = len(removed_ids)
+            if attempted_ws == 0:
+                status = "forbidden" if saw_forbidden else "not_found"
+                return {
+                    "ok": False if saw_forbidden else True,
+                    "status": status,
+                    "action": status,
+                    "matches": len(results),
+                    "forgotten": 0,
+                    "content": f"I cannot forget memories matching '{content}' ({status}).",
+                }
+            if failed_ws > 0:
+                status = "partial" if forgotten_count > 0 else "commit_failed"
+                return {
+                    "ok": False,
+                    "status": status,
+                    "action": status,
+                    "matches": len(results),
+                    "forgotten": forgotten_count,
+                    "forgotten_ids": sorted(removed_ids),
+                    "content": f"Memory forget incomplete ({status}) for '{content}'.",
                 }
             return {
                 "ok": True,
-                "action": "acknowledged",
+                "status": "forgotten",
+                "action": "forgotten",
                 "matches": len(results),
-                "content": f"Acknowledged. I found {len(results)} matching memories.",
+                "forgotten": forgotten_count,
+                "forgotten_ids": sorted(removed_ids),
+                "content": (
+                    f"Acknowledged. Forgotten {forgotten_count} matching memories for '{content}'."
+                ),
             }
         except Exception as exc:
             return {"ok": False, "error": f"Memory forget failed: {exc}"}

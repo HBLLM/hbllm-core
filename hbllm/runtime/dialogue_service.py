@@ -58,9 +58,47 @@ def _load_language_question_cues(language: str) -> tuple[frozenset[str], frozens
 
 def _format_capability_result(receipt: Any) -> str:
     """Format a CapabilityDispatcher receipt safely without leaking raw Python dicts or enums."""
+    if getattr(receipt, "success", True) is False:
+        verb = str(getattr(receipt, "verb", "command") or "command")
+        err = str(getattr(receipt, "error", None) or "execution_failed")
+        return f"Command '{verb}' failed: {err}"
     res = getattr(receipt, "result", None)
     if not isinstance(res, dict):
         return f"Completed {getattr(receipt, 'verb', 'action')}."
+    if res.get("ok") is False or (
+        isinstance(res.get("exit_code"), int) and int(res["exit_code"]) != 0
+    ):
+        verb = str(getattr(receipt, "verb", "command") or "command")
+        err = str(res.get("error") or res.get("stderr") or f"exit_code={res.get('exit_code')}")
+        return f"Command '{verb}' failed: {err}"
+
+    if res.get("unsupported_portions"):
+        from hbllm.hcir.language.core.response_planner import (
+            AtomicClaim,
+            OutputMode,
+            ResponsePlanner,
+        )
+
+        planner = ResponsePlanner()
+        verb = str(getattr(receipt, "verb", "action") or "action")
+        status_txt = str(
+            res.get("content") or res.get("status_summary") or f"Partial execution for {verb}."
+        )
+        out = planner.generate(
+            topic=verb,
+            claims=[
+                AtomicClaim(
+                    claim_id="receipt_1",
+                    subject=verb,
+                    relation="receipt_status",
+                    obj=status_txt,
+                    text=status_txt,
+                )
+            ],
+            mode=OutputMode.TOOL_RECEIPT,
+            unsupported_portions=tuple(str(x) for x in res["unsupported_portions"]),
+        )
+        return out.text
 
     content = res.get("content")
     if isinstance(content, str) and content.strip():
@@ -165,111 +203,88 @@ class DialogueService:
                         ex._explainer = None
         self.services.ontology_store = store
 
-    def _answer_from_span_store(
+    def _retrieve_evidence_bundle(
         self,
         query_text: str,
         *,
         target_subject: str | None = None,
-    ) -> tuple[str, int] | None:
-        """Retrieve grounded sentence excerpts from out-of-core spans for natural questions."""
+        language: str = "en",
+        meaning_ir: Any | None = None,
+        principal: Any | None = None,
+        turn_context: Any | None = None,
+        quote_only: bool = False,
+        top_k: int = 8,
+    ) -> Any | None:
+        """Retrieve support-calibrated evidence from out-of-core spans via VerifiedEvidenceRetriever."""
         span_store = getattr(self.services, "span_store", None)
         hybrid_index = getattr(self.services, "hybrid_span_index", None)
         if span_store is None or hybrid_index is None:
             return None
 
+        from hbllm.hcir.language.core.evidence_retrieval import VerifiedEvidenceRetriever
+
         tenant_id = getattr(self.config, "tenant_id", None) or "default"
-        if hybrid_index.span_count(tenant_id) == 0:
-            loaded = 0
-            for tid, did in span_store.list_all_documents():
-                if tid != tenant_id:
-                    continue
-                for sp in span_store.list_document_spans(tid, did):
-                    txt = span_store.read_span_text(tid, sp.span_id, include_overlap=False) or ""
-                    if not txt.strip():
-                        continue
-                    hybrid_index.upsert_span(
-                        tenant_id=tid,
-                        span_id=sp.span_id,
-                        doc_id=sp.doc_id,
-                        ordinal=sp.ordinal,
-                        text=txt,
-                        symbols=sp.symbols,
-                        section_path=sp.section_path,
-                    )
-                    loaded += 1
-                    if loaded >= 2000:
-                        break
-                if loaded >= 2000:
-                    break
-            if loaded == 0:
-                return None
+        retriever = VerifiedEvidenceRetriever(
+            span_store=span_store,
+            hybrid_index=hybrid_index,
+            ontology_store=getattr(self.services, "ontology_store", None),
+        )
+        principal_id = (
+            getattr(principal, "principal_id", None) or getattr(principal, "id", None)
+            if principal is not None
+            else None
+        )
+        auth_projects = (
+            getattr(principal, "authorized_project_ids", None) if principal is not None else None
+        )
+        session_id = getattr(turn_context, "session_id", None) if turn_context is not None else None
+        q_low = query_text.lower()
+        wants_quote = quote_only or any(
+            kw in q_low for kw in ("quote", "verbatim", "exact line", "exact excerpt")
+        )
+        return retriever.retrieve(
+            query_text,
+            tenant_id=tenant_id,
+            language=language,
+            target_subject=target_subject,
+            meaning_ir=meaning_ir,
+            authorized_project_ids=auth_projects,
+            principal_id=principal_id,
+            session_id=session_id,
+            top_k=top_k,
+            min_support_threshold=0.38,
+            quote_only=wants_quote,
+        )
 
-        raw_tokens = re.findall(r"[a-zA-Z0-9_-]{2,}", query_text.lower())
-        kw_tokens = [tok for tok in raw_tokens if tok not in _QUESTION_STOPWORDS]
-        kw_query = " ".join(kw_tokens) if kw_tokens else query_text.strip()
-        proper_nouns = {
-            tok.lower()
-            for idx, tok in enumerate(re.findall(r"[A-Za-z][a-zA-Z0-9_-]{1,}", query_text))
-            if idx > 0 and tok[0].isupper() and tok.lower() not in _QUESTION_STOPWORDS
-        }
-
-        candidates: list[str] = []
-        if kw_query:
-            candidates.append(kw_query)
-        if target_subject and target_subject.strip() and target_subject.strip() not in candidates:
-            candidates.append(target_subject.strip())
-        if query_text.strip() not in candidates:
-            candidates.append(query_text.strip())
-
-        hits: list[Any] = []
-        for search_q in candidates:
-            hits = hybrid_index.query(tenant_id=tenant_id, query_text=search_q, top_k=8)
-            if hits:
-                break
-        if not hits:
+    def _answer_from_span_store(
+        self,
+        query_text: str,
+        *,
+        target_subject: str | None = None,
+        language: str = "en",
+        principal: Any | None = None,
+        turn_context: Any | None = None,
+    ) -> tuple[str, int] | None:
+        """Retrieve verified sentence excerpts from out-of-core spans for natural questions."""
+        bundle = self._retrieve_evidence_bundle(
+            query_text,
+            target_subject=target_subject,
+            language=language,
+            principal=principal,
+            turn_context=turn_context,
+        )
+        if bundle is None:
+            return None
+        if bundle.is_contradicted:
+            return bundle.synthesized_answer, 0
+        if not bundle.is_known or not bundle.supporting_hits:
             return None
 
-        kw_set = set(kw_tokens or raw_tokens)
-        ranked_spans: list[tuple[int, float, Any, str]] = []
-        for hit in hits:
-            span_txt = (
-                span_store.read_span_text(tenant_id, hit.span_id, include_overlap=False) or ""
-            )
-            if not span_txt.strip():
-                continue
-            span_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", span_txt.lower()))
-            distinct_kw = len(kw_set & span_words)
-            proper_bonus = 2 * len(proper_nouns & span_words)
-            ranked_spans.append(
-                (distinct_kw + proper_bonus, float(getattr(hit, "score", 0.0)), hit, span_txt)
-            )
-        ranked_spans.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-        excerpts: list[str] = []
-        seen_sentences: set[str] = set()
-        for _rank, _score, hit, span_txt in ranked_spans[:2]:
-            scored_sents: list[tuple[int, int, str]] = []
-            for idx, sent in enumerate(_SENTENCE_SPLIT_RE.split(span_txt)):
-                cleaned = re.sub(r"\s+", " ", sent).strip()
-                if len(cleaned) < 20:
-                    continue
-                sent_words = set(re.findall(r"[a-zA-Z0-9_-]{2,}", cleaned.lower()))
-                overlap = len(kw_set & sent_words) + 2 * len(proper_nouns & sent_words)
-                scored_sents.append((overlap, -idx, cleaned))
-            scored_sents.sort(reverse=True)
-            chosen = (
-                [s for _, _, s in scored_sents[:2]] if scored_sents else [span_txt[:240].strip()]
-            )
-            for sent in chosen:
-                if sent in seen_sentences:
-                    continue
-                seen_sentences.add(sent)
-                snippet = sent if len(sent) <= 280 else sent[:277].rstrip() + "..."
-                excerpts.append(f"- {snippet} [Source: {hit.doc_id} ({hit.span_id})]")
-
-        if not excerpts:
-            return None
-        return "Based on ingested knowledge:\n" + "\n".join(excerpts), len(hits)
+        excerpts = [f"- {m.sentence} {m.citation}" for m in bundle.supporting_hits[:3]]
+        header = "Based on verified ingested evidence:\n" + "\n".join(excerpts)
+        if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+            header += f"\n\n[Coverage notice: {bundle.coverage.truncated_reason}]"
+        return header, len(bundle.supporting_hits)
 
     def _is_natural_question(self, text: str, *, language: str = "en") -> bool:
         """Detect interrogatives via punctuation, language profile cues, and HCIR query constructions."""
@@ -318,6 +333,9 @@ class DialogueService:
         speaker: str,
         *,
         principal: Any | None = None,
+        turn_context: Any | None = None,
+        expected_revision: tuple[int, int] | None = None,
+        frozen_capability: str | None = None,
     ) -> Any:
         """Execute post-parse cognitive actions (curiosity fallback & command dispatch)."""
         if not turn.is_success:
@@ -400,7 +418,13 @@ class DialogueService:
 
             try:
                 receipt = self._run_async(
-                    dispatcher.dispatch(turn.semantic_frame, principal=principal)
+                    dispatcher.dispatch(
+                        turn.semantic_frame,
+                        principal=principal,
+                        turn_context=turn_context,
+                        expected_revision=expected_revision,
+                        frozen_capability=frozen_capability,
+                    )
                 )
                 if receipt.success:
                     result_summary = _format_capability_result(receipt)
@@ -445,23 +469,83 @@ class DialogueService:
         ) or ("do not have recorded" in response_low or "no recorded knowledge" in response_low)
         if turn.is_success and is_knowledge_turn and query_unknown:
             subj = turn.epistemic_state.target_subject if turn.epistemic_state is not None else None
-            grounded = self._answer_from_span_store(turn.raw_input, target_subject=subj)
-            if grounded is not None:
-                from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+            bundle = self._retrieve_evidence_bundle(
+                turn.raw_input,
+                target_subject=subj,
+                language=turn.language,
+                meaning_ir=getattr(turn, "meaning_ir", None),
+                principal=principal,
+                turn_context=turn_context,
+            )
+            if bundle is not None and (bundle.is_known or bundle.is_contradicted):
+                from hbllm.hcir.language.core.epistemic_policy import (
+                    CognitiveEpistemicState,
+                    TruthState,
+                )
 
-                grounded_text, hit_count = grounded
+                if bundle.is_contradicted:
+                    grounded_text = bundle.synthesized_answer
+                    t_state = TruthState.CONFLICTED
+                    fresh_val = max(
+                        (h.freshness_score for h in bundle.contradicting_hits), default=1.0
+                    )
+                    sup_cnt = len(bundle.supporting_hits)
+                    con_cnt = len(bundle.contradicting_hits)
+                    conf_val = bundle.calibrated_confidence
+                    unc_val = bundle.uncertainty
+                    known_flag = False
+                else:
+                    excerpts = [f"- {m.sentence} {m.citation}" for m in bundle.supporting_hits[:3]]
+                    grounded_text = "Based on verified ingested evidence:\n" + "\n".join(excerpts)
+                    if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+                        grounded_text += (
+                            f"\n\n[Coverage notice: {bundle.coverage.truncated_reason}]"
+                        )
+                    t_state = TruthState.TRUE
+                    fresh_val = max(
+                        (h.freshness_score for h in bundle.supporting_hits), default=1.0
+                    )
+                    sup_cnt = len(bundle.supporting_hits)
+                    con_cnt = 0
+                    conf_val = bundle.calibrated_confidence
+                    unc_val = bundle.uncertainty
+                    known_flag = True
+
                 turn.response_text = grounded_text
                 if turn.epistemic_state is None:
                     turn.epistemic_state = CognitiveEpistemicState(
                         target_predicate="span_retrieval",
                         target_subject=turn.raw_input.strip(),
+                        is_known=known_flag,
+                        confidence=conf_val,
+                        uncertainty=unc_val,
+                        support_count=sup_cnt,
+                        contradiction_count=con_cnt,
+                        freshness=fresh_val,
+                        truth_state=t_state,
+                        conflict=1.0 if bundle.is_contradicted else 0.0,
+                        raw_belief_value=grounded_text,
+                        provenance="out_of_core_span_store",
                     )
-                turn.epistemic_state.is_known = True
-                turn.epistemic_state.confidence = 0.80
-                turn.epistemic_state.uncertainty = 0.20
-                turn.epistemic_state.support_count = max(1, hit_count)
-                turn.epistemic_state.raw_belief_value = grounded_text
-                turn.epistemic_state.provenance = "out_of_core_span_store"
+                else:
+                    turn.epistemic_state = CognitiveEpistemicState(
+                        target_predicate=turn.epistemic_state.target_predicate,
+                        target_subject=turn.epistemic_state.target_subject,
+                        target_object=turn.epistemic_state.target_object,
+                        is_known=known_flag,
+                        confidence=conf_val,
+                        uncertainty=unc_val,
+                        support_count=sup_cnt,
+                        contradiction_count=con_cnt,
+                        freshness=fresh_val,
+                        source_quality=turn.epistemic_state.source_quality,
+                        truth_state=t_state,
+                        conflict=1.0 if bundle.is_contradicted else 0.0,
+                        raw_belief_value=grounded_text,
+                        provenance="out_of_core_span_store",
+                        semantic_degree=turn.epistemic_state.semantic_degree,
+                        degree_hedge=turn.epistemic_state.degree_hedge,
+                    )
 
         pers_svc = getattr(self.services, "personalization_service", None)
         if (
@@ -477,13 +561,256 @@ class DialogueService:
 
         return turn
 
+    def _get_command_dispatcher(self) -> Any:
+        from hbllm.hcir.kernel.command_dispatcher import CommandDispatcher
+
+        dispatcher = self.services.command_dispatcher or self.services.extensions.get(
+            "command_dispatcher"
+        )
+        if dispatcher is None:
+            dispatcher = CommandDispatcher(
+                self.services.capability_resolver,
+                workspace=self.workspace,
+                intervention_service=getattr(self.services, "intervention_service", None),
+            )
+            self.services.command_dispatcher = dispatcher
+        return dispatcher
+
+    def _preflight_and_freeze(
+        self,
+        lang_rt: Any,
+        segments: list[str],
+        *,
+        language: str,
+        speaker: str,
+        session_id: str,
+        turn_ctx: Any,
+        raw_text: str,
+        principal: Any | None = None,
+    ) -> tuple[Any | None, list[dict[str, Any]]]:
+        """Pure turn-wide preflight on a private overlay, freezing validated plans."""
+        from hbllm.hcir.language.core.semantic_frame import FrameType as _FT
+        from hbllm.hcir.language.core.semantic_frame import LanguageErrorType
+        from hbllm.hcir.language.runtime import LanguageTurnResult as _LTR
+
+        overlay = lang_rt._ref_resolver.fork_overlay(turn_context=turn_ctx)
+        staged_concepts: set[str] = set()
+        dispatcher = self._get_command_dispatcher()
+        frozen_plans: list[dict[str, Any]] = []
+        any_command = False
+        first_parse_failure: Any | None = None
+
+        overlay.next_turn(turn_context=turn_ctx)
+        for seg in segments:
+            early, frame, grounded, _ = lang_rt.analyze_turn(
+                seg,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                advance_turn=False,
+                turn_context=turn_ctx,
+                commit_social=False,
+                reference_resolver_override=overlay,
+            )
+            if early is not None:
+                explicit_refusal_reasons = (
+                    "quoted_or_conditional_instruction_not_executed",
+                    "conditional_or_reported_instruction_not_executed",
+                )
+                is_explicit_cmd_refusal = (
+                    getattr(early, "error_detail", "") in explicit_refusal_reasons
+                )
+                should_abort_early = (
+                    early.error_type == LanguageErrorType.AMBIGUOUS_REFERENCE
+                    or is_explicit_cmd_refusal
+                    or (
+                        len(segments) <= 1
+                        and early.error_type == LanguageErrorType.UNSUPPORTED_CONSTRUCTION
+                    )
+                )
+                if not early.is_success and should_abort_early:
+                    return (
+                        _LTR(
+                            raw_input=raw_text,
+                            language=language,
+                            semantic_frame=early.semantic_frame,
+                            grounded_frame=early.grounded_frame,
+                            is_success=False,
+                            error_type=early.error_type,
+                            error_detail=early.error_detail,
+                            response_text=early.response_text,
+                            turn_status="aborted",
+                            meaning_ir=getattr(early, "meaning_ir", None),
+                            parse_result=getattr(early, "parse_result", None),
+                        ),
+                        [],
+                    )
+                if not early.is_success and first_parse_failure is None:
+                    first_parse_failure = early
+                frozen_plans.append(
+                    {
+                        "seg": seg,
+                        "early": early,
+                        "frame": None,
+                        "grounded": None,
+                        "reground": False,
+                        "frozen_capability": None,
+                        "revision": None,
+                    }
+                )
+                continue
+
+            assert frame is not None and grounded is not None
+            if frame.frame_type == _FT.COMMAND:
+                any_command = True
+            denied = lang_rt.authorize_plan(seg, frame, grounded, turn_ctx, commit_social=False)
+            reground = False
+            if denied is not None and not denied.is_success:
+                needed_targets = [
+                    ref.concept_name.strip().lower()
+                    for ref in frame.arguments.values()
+                    if ref is not None and ref.concept_name
+                ]
+                staged_hit = (
+                    frame.frame_type == _FT.QUERY
+                    and denied.error_type == LanguageErrorType.GROUNDING_FAILED
+                    and not lang_rt._has_anaphoric_argument(frame)
+                    and bool(needed_targets)
+                    and all(t in staged_concepts for t in needed_targets)
+                )
+                if staged_hit:
+                    reground = True
+                elif frame.frame_type in (_FT.COMMAND, _FT.QUERY):
+                    return (
+                        _LTR(
+                            raw_input=raw_text,
+                            language=language,
+                            semantic_frame=denied.semantic_frame,
+                            grounded_frame=denied.grounded_frame,
+                            is_success=False,
+                            error_type=denied.error_type,
+                            error_detail=denied.error_detail,
+                            response_text=denied.response_text,
+                            turn_status="aborted",
+                            meaning_ir=getattr(denied, "meaning_ir", None),
+                            parse_result=getattr(denied, "parse_result", None),
+                        ),
+                        [],
+                    )
+                elif any_command or first_parse_failure is None:
+                    first_parse_failure = denied
+            elif (
+                frame.frame_type == _FT.QUERY
+                and not grounded.grounded_entities
+                and any(
+                    ref.concept_name.strip().lower() in staged_concepts
+                    for ref in frame.arguments.values()
+                    if ref is not None and ref.concept_name
+                )
+            ):
+                reground = True
+
+            # Check failed ASSERTION grounding when turn includes a command
+            if (
+                frame.frame_type == _FT.ASSERTION
+                and not grounded.grounding_success
+                and first_parse_failure is None
+            ):
+                first_parse_failure = _LTR(
+                    raw_input=seg,
+                    language=language,
+                    semantic_frame=frame,
+                    grounded_frame=grounded,
+                    is_success=False,
+                    error_type=grounded.grounding_error or LanguageErrorType.GROUNDING_FAILED,
+                    error_detail=grounded.grounding_error_detail,
+                    response_text="I could not ground all entities in that assertion.",
+                    turn_status="aborted",
+                )
+
+            frozen_cap: str | None = None
+            rev: tuple[int, int] | None = None
+            if frame.frame_type == _FT.COMMAND:
+                preflight = dispatcher.preflight_check(frame, principal=principal)
+                grounded_ents = getattr(grounded, "grounded_entities", {}) or {}
+                if (
+                    not preflight.allowed
+                    and not preflight.requires_confirmation
+                    and not (not preflight.capability and bool(grounded_ents))
+                ):
+                    return (
+                        _LTR(
+                            raw_input=raw_text,
+                            language=language,
+                            semantic_frame=frame,
+                            grounded_frame=grounded,
+                            is_success=False,
+                            error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                            error_detail=preflight.reason,
+                            response_text=preflight.reason or "Command authorization failed.",
+                            turn_status="aborted",
+                        ),
+                        [],
+                    )
+                frozen_cap = preflight.capability or None
+                rev = preflight.revision
+
+            lang_rt._commit_pending_mentions(grounded, turn_ctx, reference_resolver=overlay)
+            if frame.frame_type != _FT.COMMAND:
+                lang_rt._register_frame_topics(
+                    frame, grounded, turn_context=turn_ctx, reference_resolver=overlay
+                )
+            if frame.frame_type == _FT.ASSERTION:
+                for _, c_name, _ in grounded.pending_mentions:
+                    if c_name and str(c_name).strip():
+                        staged_concepts.add(str(c_name).strip().lower())
+                for ref in frame.arguments.values():
+                    if ref is not None and ref.concept_name:
+                        staged_concepts.add(str(ref.concept_name).strip().lower())
+
+            frozen_plans.append(
+                {
+                    "seg": seg,
+                    "early": None,
+                    "frame": frame,
+                    "grounded": grounded,
+                    "reground": reground,
+                    "frozen_capability": frozen_cap,
+                    "revision": rev,
+                }
+            )
+
+        if any_command and first_parse_failure is not None:
+            return (
+                _LTR(
+                    raw_input=raw_text,
+                    language=language,
+                    semantic_frame=first_parse_failure.semantic_frame,
+                    grounded_frame=first_parse_failure.grounded_frame,
+                    is_success=False,
+                    error_type=first_parse_failure.error_type,
+                    error_detail=first_parse_failure.error_detail,
+                    response_text=first_parse_failure.response_text,
+                    turn_status="aborted",
+                    meaning_ir=getattr(first_parse_failure, "meaning_ir", None),
+                    parse_result=getattr(first_parse_failure, "parse_result", None),
+                ),
+                [],
+            )
+
+        return None, frozen_plans
+
     def process_dialogue(
         self,
         dialogue: Any,
         speaker_id: str = "user",
         language: str | None = None,
         *,
+        session_id: str = "default",
         principal: Any | None = None,
+        persist_long_term: bool = True,
+        session_only: bool = False,
+        preference_conflict_policy: str = "latest_wins",
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
         from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
@@ -500,6 +827,8 @@ class DialogueService:
 
         if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None:
             return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
+
+        social_recorded = False
 
         text = (
             str(dialogue.metadata.get("text", ""))
@@ -549,15 +878,101 @@ class DialogueService:
         segments = DiscourseSegmenter.segment(text)
         prose_proc = ExpositoryProseProcessor()
 
-        if len(segments) <= 1:
-            turn = lang_rt.process_utterance(text, language=language, speaker=speaker)
-            if not turn.is_success and self._is_natural_question(text, language=language):
-                grounded = self._answer_from_span_store(text)
-                if grounded is not None:
-                    from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+        eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+        from hbllm.hcir.language.core.turn_context import TurnContext
 
-                    grounded_text, hit_count = grounded
-                    return LanguageTurnResult(
+        turn_ctx = TurnContext(
+            tenant_id=eff_tenant,
+            speaker_id=speaker,
+            session_id=session_id,
+            language=language,
+            principal=principal,
+            authority_registry=getattr(self.services, "commit_authority_registry", None),
+        )
+        try:
+            turn_ctx.validate_principal_tenant(eff_tenant)
+        except PermissionError as exc:
+            return LanguageTurnResult(
+                raw_input=text,
+                language=language,
+                semantic_frame=SemanticFrame(
+                    frame_type=FrameType.ERROR,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=str(exc),
+                    metadata=LanguageMetadata(language=language, raw_text=text),
+                ),
+                is_success=False,
+                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                error_detail=str(exc),
+                response_text="Permission denied for principal tenant scope.",
+            )
+
+        if len(segments) <= 1:
+            preflight_fail, frozen_plans = self._preflight_and_freeze(
+                lang_rt,
+                [text],
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                turn_ctx=turn_ctx,
+                raw_text=text,
+                principal=principal,
+            )
+            if preflight_fail is not None:
+                turn = preflight_fail
+            else:
+                plan = frozen_plans[0]
+                if plan["early"] is not None:
+                    turn = plan["early"]
+                    if getattr(turn, "pending_social_plan", None) is not None and turn.is_success:
+                        lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
+                        turn.hcir_node_id = lang_rt._pragmatic_dialogue.commit_planned_turn(
+                            turn.pending_social_plan,
+                            turn_context=turn_ctx,
+                            persist_long_term=persist_long_term,
+                            session_only=session_only,
+                        )
+                        turn.pending_social_plan = None
+                        social_recorded = True
+                else:
+                    lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
+                    turn = lang_rt.execute_plan(
+                        plan["seg"], plan["frame"], plan["grounded"], turn_ctx
+                    )
+            if (
+                turn.is_success
+                and turn.semantic_frame.frame_type == FrameType.COMMAND
+                and turn.hcir_node_id is not None
+            ):
+                pass
+            if not turn.is_success and self._is_natural_question(text, language=language):
+                bundle = self._retrieve_evidence_bundle(
+                    text,
+                    language=language,
+                    principal=principal,
+                    turn_context=turn_ctx,
+                )
+                if bundle is not None and (bundle.is_known or bundle.is_contradicted):
+                    from hbllm.hcir.language.core.epistemic_policy import (
+                        CognitiveEpistemicState,
+                        TruthState,
+                    )
+
+                    if bundle.is_contradicted:
+                        grounded_text = bundle.synthesized_answer
+                    else:
+                        excerpts = [
+                            f"- {m.sentence} {m.citation}" for m in bundle.supporting_hits[:3]
+                        ]
+                        grounded_text = "Based on verified ingested evidence:\n" + "\n".join(
+                            excerpts
+                        )
+                        if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+                            grounded_text += (
+                                f"\n\n[Coverage notice: {bundle.coverage.truncated_reason}]"
+                            )
+
+                    span_turn = LanguageTurnResult(
                         raw_input=text,
                         language=language,
                         semantic_frame=SemanticFrame(
@@ -569,26 +984,51 @@ class DialogueService:
                         epistemic_state=CognitiveEpistemicState(
                             target_predicate="span_retrieval",
                             target_subject=text.strip(),
-                            confidence=0.80,
-                            uncertainty=0.20,
-                            support_count=max(1, hit_count),
-                            is_known=True,
+                            confidence=bundle.calibrated_confidence,
+                            uncertainty=bundle.uncertainty,
+                            support_count=len(bundle.supporting_hits),
+                            contradiction_count=len(bundle.contradicting_hits),
+                            freshness=max(
+                                (h.freshness_score for h in bundle.supporting_hits), default=1.0
+                            ),
+                            truth_state=(
+                                TruthState.CONFLICTED if bundle.is_contradicted else TruthState.TRUE
+                            ),
+                            conflict=1.0 if bundle.is_contradicted else 0.0,
+                            is_known=bundle.is_known,
                             raw_belief_value=grounded_text,
                             provenance="out_of_core_span_store",
                         ),
                         response_text=grounded_text,
                         is_success=True,
                     )
+                    dialogue_state = getattr(lang_rt, "_dialogue_state", None)
+                    if dialogue_state is not None:
+                        dialogue_state.record_language_turn(
+                            span_turn,
+                            turn_context=turn_ctx,
+                            persist_long_term=persist_long_term,
+                            session_only=session_only,
+                            preference_conflict_policy=preference_conflict_policy,
+                        )
+                    return span_turn
             has_complex_clause = any(
                 kw in text.lower()
                 for kw in (" and ", " because ", " that ", " which ", " who ", " to ")
             )
             if (
                 not turn.is_success
+                and getattr(turn, "turn_status", "") != "aborted"
                 and turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE
                 and len(text.split()) >= 5
             ) or (
                 turn.is_success
+                and not (
+                    getattr(turn.semantic_frame, "meaning_ir", None) is not None
+                    and getattr(
+                        turn.semantic_frame.meaning_ir, "is_lossy_for_semantic_frame", False
+                    )
+                )
                 and turn.semantic_frame.frame_type == FrameType.ASSERTION
                 and has_complex_clause
             ):
@@ -599,6 +1039,8 @@ class DialogueService:
                     ontology_store=lang_rt._ontology_store,
                     reference_resolver=lang_rt._ref_resolver,
                     parser=active_parser,
+                    source_label="user_dialogue",
+                    turn_context=turn_ctx,
                 )
                 if summary.propositions and not turn.is_success:
                     turn = LanguageTurnResult(
@@ -614,7 +1056,20 @@ class DialogueService:
                     )
             if turn.is_success:
                 if turn.semantic_frame.frame_type != FrameType.SOCIAL:
-                    turn = self.execute_language_turn(turn, lang_rt, speaker, principal=principal)
+                    f_cap = None
+                    f_rev = None
+                    if len(segments) <= 1 and frozen_plans:
+                        f_cap = frozen_plans[0].get("frozen_capability")
+                        f_rev = frozen_plans[0].get("revision")
+                    turn = self.execute_language_turn(
+                        turn,
+                        lang_rt,
+                        speaker,
+                        principal=principal,
+                        turn_context=turn_ctx,
+                        expected_revision=f_rev,
+                        frozen_capability=f_cap,
+                    )
                 else:
                     pers_svc = getattr(self.services, "personalization_service", None)
                     if pers_svc is not None and principal is not None and bool(turn.response_text):
@@ -625,7 +1080,11 @@ class DialogueService:
                         turn.response_text = pers_svc.apply_response_style(
                             turn.response_text, profile
                         )
-            elif turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE:
+            elif (
+                turn.error_type == LanguageErrorType.UNRESOLVED_LANGUAGE
+                and getattr(turn, "turn_status", "") != "aborted"
+                and not self._is_natural_question(text, language=language)
+            ):
                 pragmatic_eng = getattr(lang_rt, "_pragmatic_dialogue", None)
                 if pragmatic_eng is not None:
                     eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
@@ -634,12 +1093,15 @@ class DialogueService:
                         language=language,
                         speaker_id=speaker,
                         tenant_id=eff_tenant,
+                        session_id=session_id,
                         allow_fallback=True,
+                        turn_context=turn_ctx,
                     )
                     if curiosity is not None:
                         turn = lang_rt._build_social_turn_result(
                             raw_input=text, language=language, pragmatic=curiosity
                         )
+                        social_recorded = True
                         pers_svc = getattr(self.services, "personalization_service", None)
                         if (
                             pers_svc is not None
@@ -653,135 +1115,188 @@ class DialogueService:
                                 turn.response_text, profile
                             )
         else:
-            lang_rt._ref_resolver.next_turn()
-            sub_turns: list[LanguageTurnResult] = []
-            for seg in segments:
-                sub = lang_rt.process_utterance(
-                    seg, language=language, speaker=speaker, advance_turn=False
-                )
-                if sub.is_success:
-                    sub = self.execute_language_turn(sub, lang_rt, speaker, principal=principal)
-                    sub_turns.append(sub)
-                else:
-                    summary = prose_proc.ingest_prose(
-                        seg,
+            preflight_fail, frozen_plans = self._preflight_and_freeze(
+                lang_rt,
+                segments,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                turn_ctx=turn_ctx,
+                raw_text=text,
+                principal=principal,
+            )
+            if preflight_fail is not None:
+                turn = preflight_fail
+            else:
+                eff_tenant = getattr(self.workspace, "tenant_id", None) or "default"
+                lang_rt._ref_resolver.next_turn(turn_context=turn_ctx)
+                sub_turns: list[LanguageTurnResult] = []
+                for plan in frozen_plans:
+                    seg = plan["seg"]
+                    if plan["early"] is not None:
+                        sub = plan["early"]
+                        if getattr(sub, "pending_social_plan", None) is not None and sub.is_success:
+                            sub.hcir_node_id = lang_rt._pragmatic_dialogue.commit_planned_turn(
+                                sub.pending_social_plan,
+                                turn_context=turn_ctx,
+                            )
+                            sub.pending_social_plan = None
+                    else:
+                        eff_grounded = plan["grounded"]
+                        if plan["reground"]:
+                            eff_grounded = lang_rt._grounding_resolver.ground_frame(
+                                plan["frame"],
+                                turn_context=turn_ctx,
+                                commit_staged=False,
+                            )
+                        sub = lang_rt.execute_plan(seg, plan["frame"], eff_grounded, turn_ctx)
+                    if sub.is_success:
+                        sub = self.execute_language_turn(
+                            sub,
+                            lang_rt,
+                            speaker,
+                            principal=principal,
+                            turn_context=turn_ctx,
+                            expected_revision=plan.get("revision"),
+                            frozen_capability=plan.get("frozen_capability"),
+                        )
+                        sub_turns.append(sub)
+                    else:
+                        has_prior_cmd = any(
+                            p.get("frame") is not None
+                            and p["frame"].frame_type == FrameType.COMMAND
+                            for p in frozen_plans
+                        )
+                        summary = (
+                            None
+                            if has_prior_cmd
+                            else prose_proc.ingest_prose(
+                                seg,
+                                workspace=self.workspace,
+                                tiered_workspace=self.tiered_workspace,
+                                ontology_store=lang_rt._ontology_store,
+                                reference_resolver=lang_rt._ref_resolver,
+                                parser=active_parser,
+                                source_label="user_dialogue",
+                                turn_context=turn_ctx,
+                            )
+                        )
+                        if summary is not None and summary.propositions and summary.is_success:
+                            from hbllm.hcir.language.core.epistemic_policy import (
+                                CognitiveEpistemicState,
+                            )
+
+                            sub_turns.append(
+                                LanguageTurnResult(
+                                    raw_input=seg,
+                                    language="en",
+                                    semantic_frame=SemanticFrame(
+                                        frame_type=FrameType.ASSERTION,
+                                        predicate="expository_prose",
+                                        metadata=LanguageMetadata(language="en", raw_text=seg),
+                                    ),
+                                    epistemic_state=CognitiveEpistemicState(
+                                        target_predicate="expository_prose",
+                                        target_subject="prose",
+                                        confidence=0.96,
+                                        uncertainty=0.04,
+                                        support_count=len(summary.propositions),
+                                        is_known=True,
+                                    ),
+                                    response_text=summary.summary_text,
+                                    is_success=True,
+                                )
+                            )
+                        else:
+                            sub_turns.append(sub)
+
+                actionable = [
+                    t
+                    for t in sub_turns
+                    if t.semantic_frame.frame_type in (FrameType.QUERY, FrameType.COMMAND)
+                ]
+                assertions = [
+                    t for t in sub_turns if t.semantic_frame.frame_type == FrameType.ASSERTION
+                ]
+                if assertions and len(actionable) == 0:
+                    holistic = prose_proc.ingest_prose(
+                        text,
                         workspace=self.workspace,
                         tiered_workspace=self.tiered_workspace,
                         ontology_store=lang_rt._ontology_store,
                         reference_resolver=lang_rt._ref_resolver,
                         parser=active_parser,
+                        source_label="user_dialogue",
+                        turn_context=turn_ctx,
                     )
-                    if summary.propositions:
-                        from hbllm.hcir.language.core.epistemic_policy import (
-                            CognitiveEpistemicState,
-                        )
-
-                        sub_turns.append(
-                            LanguageTurnResult(
-                                raw_input=seg,
-                                language="en",
-                                semantic_frame=SemanticFrame(
-                                    frame_type=FrameType.ASSERTION,
-                                    predicate="expository_prose",
-                                    metadata=LanguageMetadata(language="en", raw_text=seg),
-                                ),
-                                epistemic_state=CognitiveEpistemicState(
-                                    target_predicate="expository_prose",
-                                    target_subject="prose",
-                                    confidence=0.96,
-                                    uncertainty=0.04,
-                                    support_count=len(summary.propositions),
-                                    is_known=True,
-                                ),
-                                response_text=summary.summary_text,
-                                is_success=True,
-                            )
-                        )
-                    else:
-                        sub_turns.append(sub)
-
-            actionable = [
-                t
-                for t in sub_turns
-                if t.semantic_frame.frame_type in (FrameType.QUERY, FrameType.COMMAND)
-            ]
-            assertions = [
-                t for t in sub_turns if t.semantic_frame.frame_type == FrameType.ASSERTION
-            ]
-            if assertions and len(actionable) == 0:
-                holistic = prose_proc.ingest_prose(
-                    text,
-                    workspace=self.workspace,
-                    tiered_workspace=self.tiered_workspace,
-                    ontology_store=lang_rt._ontology_store,
-                    reference_resolver=lang_rt._ref_resolver,
-                    parser=active_parser,
-                )
-            else:
-                holistic = None
-
-            if actionable:
-                if len(actionable) == 1:
-                    response_text = actionable[0].response_text
                 else:
-                    response_text = "\n\n".join(
-                        f"[Step {idx}] {t.response_text}" for idx, t in enumerate(actionable, 1)
+                    holistic = None
+
+                if actionable:
+                    if len(actionable) == 1:
+                        response_text = actionable[0].response_text
+                    else:
+                        response_text = "\n\n".join(
+                            f"[Step {idx}] {t.response_text}" for idx, t in enumerate(actionable, 1)
+                        )
+                    overall_success = all(t.is_success for t in actionable)
+                    rep = actionable[-1]
+                elif holistic is not None and holistic.propositions:
+                    response_text = holistic.summary_text
+                    overall_success = True
+                    rep = next((t for t in reversed(sub_turns) if t.is_success), sub_turns[-1])
+                elif all(t.is_success for t in sub_turns):
+                    ok_resps = [
+                        t.response_text for t in sub_turns if t.is_success and t.response_text
+                    ]
+                    response_text = ok_resps[-1] if len(ok_resps) == 1 else " ".join(ok_resps)
+                    overall_success = True
+                    rep = next(t for t in reversed(sub_turns) if t.is_success)
+                else:
+                    response_text = sub_turns[0].response_text or "I did not understand that input."
+                    overall_success = False
+                    rep = sub_turns[0]
+
+                overall_ep = rep.epistemic_state
+                if overall_ep is None and overall_success:
+                    from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+
+                    overall_ep = CognitiveEpistemicState(
+                        target_predicate="composite_utterance",
+                        target_subject="composite",
+                        confidence=0.96,
+                        uncertainty=0.04,
+                        support_count=len(sub_turns),
+                        is_known=True,
                     )
-                overall_success = all(t.is_success for t in actionable)
-                rep = actionable[-1]
-            elif holistic is not None and holistic.propositions:
-                response_text = holistic.summary_text
-                overall_success = True
-                rep = next((t for t in reversed(sub_turns) if t.is_success), sub_turns[-1])
-            elif any(t.is_success for t in sub_turns):
-                ok_resps = [t.response_text for t in sub_turns if t.is_success and t.response_text]
-                response_text = ok_resps[-1] if len(ok_resps) == 1 else " ".join(ok_resps)
-                overall_success = True
-                rep = next(t for t in reversed(sub_turns) if t.is_success)
-            else:
-                response_text = sub_turns[0].response_text or "I did not understand that input."
-                overall_success = False
-                rep = sub_turns[0]
 
-            overall_ep = rep.epistemic_state
-            if overall_ep is None and overall_success:
-                from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
-
-                overall_ep = CognitiveEpistemicState(
-                    target_predicate="composite_utterance",
-                    target_subject="composite",
-                    confidence=0.96,
-                    uncertainty=0.04,
-                    support_count=len(sub_turns),
-                    is_known=True,
+                turn = LanguageTurnResult(
+                    raw_input=text,
+                    language=rep.language,
+                    semantic_frame=rep.semantic_frame,
+                    grounded_frame=rep.grounded_frame,
+                    epistemic_state=overall_ep,
+                    response_text=response_text,
+                    is_success=overall_success,
+                    error_type=None if overall_success else rep.error_type,
+                    error_detail="" if overall_success else rep.error_detail,
+                    hcir_node_id=rep.hcir_node_id,
+                    sub_results=sub_turns,
                 )
-
-            turn = LanguageTurnResult(
-                raw_input=text,
-                language=rep.language,
-                semantic_frame=rep.semantic_frame,
-                grounded_frame=rep.grounded_frame,
-                epistemic_state=overall_ep,
-                response_text=response_text,
-                is_success=overall_success,
-                error_type=None if overall_success else rep.error_type,
-                error_detail="" if overall_success else rep.error_detail,
-                hcir_node_id=rep.hcir_node_id,
-                sub_results=sub_turns,
-            )
-            # A persistence failure in any sub-turn must not be hidden by
-            # sibling successes — the turn as a whole failed durably.
-            persist_failed = next(
-                (t for t in sub_turns if t.error_type == LanguageErrorType.PERSISTENCE_FAILED),
-                None,
-            )
-            if persist_failed is not None:
-                turn.is_success = False
-                turn.error_type = LanguageErrorType.PERSISTENCE_FAILED
-                turn.error_detail = persist_failed.error_detail
-                turn.response_text = (
-                    persist_failed.response_text or "I could not store that in memory right now."
+                # A persistence failure in any sub-turn must not be hidden by
+                # sibling successes — the turn as a whole failed durably.
+                persist_failed = next(
+                    (t for t in sub_turns if t.error_type == LanguageErrorType.PERSISTENCE_FAILED),
+                    None,
                 )
+                if persist_failed is not None:
+                    turn.is_success = False
+                    turn.error_type = LanguageErrorType.PERSISTENCE_FAILED
+                    turn.error_detail = persist_failed.error_detail
+                    turn.response_text = (
+                        persist_failed.response_text
+                        or "I could not store that in memory right now."
+                    )
 
         ext_metrics = self.services.extensions.get("autonomy_metrics")
         metrics = ext_metrics if ext_metrics is not None else self.services.autonomy_metrics
@@ -806,6 +1321,23 @@ class DialogueService:
             if turn.is_success and turn.response_text:
                 metrics["realize_hcir_success"] += 1
 
+        dialogue_state = getattr(lang_rt, "_dialogue_state", None)
+        if dialogue_state is not None:
+            if social_recorded:
+                receipt = dialogue_state.last_receipt(turn_context=turn_ctx)
+                if receipt is not None and hasattr(turn, "memory_commit_status"):
+                    turn.transition_status = receipt.transition_status
+                    turn.memory_commit_status = receipt.memory_commit_status
+                    turn.context_version = receipt.context_version
+            else:
+                dialogue_state.record_language_turn(
+                    turn,
+                    turn_context=turn_ctx,
+                    persist_long_term=persist_long_term,
+                    session_only=session_only,
+                    preference_conflict_policy=preference_conflict_policy,
+                )
+
         neuromod = self.services.neuromodulation or self.services.extensions.get("neuromodulation")
         if turn.is_success:
             if neuromod is not None and hasattr(neuromod, "signal_reward"):
@@ -815,12 +1347,18 @@ class DialogueService:
         if neuromod is not None and hasattr(neuromod, "signal_novelty"):
             neuromod.signal_novelty(0.3)
 
+        if getattr(turn, "trace", None) is None and hasattr(lang_rt, "_finalize_turn_trace"):
+            lang_rt._finalize_turn_trace(turn, text=text, turn_ctx=turn_ctx, elapsed_ms=0.0)
+
         scaffold = self.services.extensions.get("llm_scaffold")
         if (
             scaffold is not None
             and not getattr(scaffold, "retired", False)
             and self.config.enable_brain_llm
         ):
+            from hbllm.hcir.language.core.trace import NativeExecutionAuditor
+
+            NativeExecutionAuditor.record_external_call("llm_scaffold")
             scaffold_res = scaffold.advise_and_distill(text, self.workspace, speaker_id=speaker)
             if not hasattr(metrics, "record_parse"):
                 metrics["shadow_invocations"] += 1
@@ -908,5 +1446,174 @@ class DialogueService:
         return bool(
             lang_rt.record_conversation_feedback(
                 construction_id, positive=positive, tenant_id=eff_tenant
+            )
+        )
+
+    def plan_and_generate_response(
+        self,
+        query_text: str,
+        *,
+        topic: str | None = None,
+        mode: str = "grounded_answer",
+        output_format: str = "prose",
+        audience: str = "general",
+        style: str = "expository",
+        target_word_count: int = 120,
+        language: str = "en",
+        principal: Any | None = None,
+        turn_context: Any | None = None,
+        assumptions: tuple[str, ...] = (),
+        unsupported_portions: tuple[str, ...] = (),
+        seed: int = 42,
+    ) -> Any:
+        """Plan, retrieve verified evidence, realize multi-modal output, and verify claims."""
+        from hbllm.hcir.language.core.response_planner import (
+            AtomicClaim,
+            OutputFormat,
+            OutputMode,
+            ResponsePlanner,
+            TargetAudience,
+        )
+
+        eff_topic = (topic or query_text).strip() or "topic"
+        bundle = self._retrieve_evidence_bundle(
+            query_text,
+            target_subject=eff_topic,
+            language=language,
+            principal=principal,
+            turn_context=turn_context,
+        )
+
+        claims: list[AtomicClaim] = []
+        uncertainty_notes: list[str] = []
+        unsupported = list(unsupported_portions)
+
+        if bundle is not None:
+            for idx, match in enumerate(bundle.supporting_hits, 1):
+                claims.append(
+                    AtomicClaim(
+                        claim_id=f"ev_{idx}",
+                        subject=eff_topic,
+                        relation="span_evidence",
+                        obj="",
+                        text=match.sentence,
+                        evidence_ids=(f"{match.doc_id} ({match.span_id})",),
+                        confidence=match.support_score,
+                        grounded=True,
+                    )
+                )
+            if bundle.is_contradicted:
+                uncertainty_notes.append(bundle.abstention_reason)
+                for idx, cm in enumerate(bundle.contradicting_hits, 1):
+                    uncertainty_notes.append(f"Conflicting {cm.citation}: {cm.sentence}")
+            elif not bundle.is_known:
+                unsupported.append(
+                    bundle.abstention_reason or f"No verified evidence for '{eff_topic}'."
+                )
+            if not bundle.coverage.complete and bundle.coverage.truncated_reason:
+                uncertainty_notes.append(bundle.coverage.truncated_reason)
+
+        if not claims and mode == OutputMode.CLARIFICATION.value:
+            claims.append(
+                AtomicClaim(
+                    claim_id="clarify_ctx",
+                    subject=eff_topic,
+                    relation="context",
+                    obj="",
+                    text=f"Additional detail is needed to resolve {eff_topic}.",
+                    grounded=False,
+                )
+            )
+
+        import time
+
+        from hbllm.hcir.language.core.trace import (
+            ClaimEvalOutcome,
+            NativeExecutionAuditor,
+            TurnTrace,
+            current_peak_rss_kb,
+            redact_sensitive_content,
+        )
+
+        t0 = time.perf_counter()
+        planner = ResponsePlanner()
+        realized = planner.generate(
+            topic=eff_topic,
+            claims=claims,
+            mode=OutputMode(mode.lower()),
+            output_format=OutputFormat(output_format.lower()),
+            language=language,
+            audience=TargetAudience(audience.lower()),
+            style=style,
+            target_word_count=target_word_count,
+            uncertainty_notes=uncertainty_notes,
+            assumptions=assumptions,
+            unsupported_portions=unsupported,
+            seed=seed,
+            evidence_bundle=bundle,
+        )
+        lang_rt = self._ensure_language_runtime()
+        trace_store = getattr(lang_rt, "_trace_store", None)
+        if trace_store is not None:
+            tenant_id = getattr(self.workspace, "tenant_id", None) or "default"
+            claim_outcomes = tuple(
+                ClaimEvalOutcome(
+                    claim_id=c.claim_id,
+                    subject=c.subject,
+                    relation=c.relation,
+                    obj=c.obj,
+                    truth_state="true" if c.grounded else "unknown",
+                    supported=bool(c.grounded),
+                    verified=bool(realized.verification.passed),
+                    evidence_ids=c.evidence_ids,
+                )
+                for c in realized.plan.required_claims
+            )
+            trace = TurnTrace(
+                trace_id=TurnTrace.build_id(
+                    tenant_id, "response_planner", query_text, trace_store.next_seq()
+                ),
+                tenant_id=tenant_id,
+                session_id="response_planner",
+                speaker_id="dialogue_service",
+                input_language=language,
+                redacted_input=redact_sensitive_content(query_text),
+                parse_candidates_count=1,
+                parse_status="planned",
+                evidence_ids=realized.plan.evidence_ids,
+                claim_outcomes=claim_outcomes,
+                response_plan_id=realized.plan.plan_id,
+                verifier_passed=realized.verification.passed,
+                native_path="native_hcir",
+                external_llm_calls=NativeExecutionAuditor.current_calls(),
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                peak_rss_kb=current_peak_rss_kb(),
+                calibration_confidence=float(realized.verification.claim_precision),
+                operational_success=bool(realized.verification.passed),
+            )
+            trace_store.record(trace)
+        return realized
+
+    def get_turn_traces(
+        self, *, tenant_id: str | None = None, session_id: str | None = None
+    ) -> list[Any]:
+        """Return sanitized TurnTrace history scoped by tenant and session."""
+        lang_rt = self._ensure_language_runtime()
+        return list(lang_rt.get_turn_traces(tenant_id=tenant_id, session_id=session_id))
+
+    def purge_turn_traces(
+        self,
+        *,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        before_timestamp: float | None = None,
+    ) -> int:
+        """Purge TurnTrace history for retention or GDPR deletion."""
+        lang_rt = self._ensure_language_runtime()
+        return int(
+            lang_rt.purge_turn_traces(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                before_timestamp=before_timestamp,
             )
         )

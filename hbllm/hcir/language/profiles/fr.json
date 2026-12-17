@@ -158,13 +158,33 @@
   },
   "templates": {
     "location_known": "Le {theme} est {adposition} la {location}.",
+    "location_probable": "Le {theme} est probablement {adposition} la {location}.",
+    "location_plausible": "Je pense que le {theme} pourrait être {adposition} la {location}.",
+    "location_uncertain": "Je ne suis pas certain de l'endroit où se trouve le {theme}.",
     "location_unknown": "Je ne sais pas où est le {theme}.",
+    "insufficient_evidence": "Il n'y a pas assez de preuves pour déterminer où est le {theme}.",
+    "insufficient_evidence_general": "Il n'y a pas assez de preuves concernant {theme}.",
+    "contradicted_evidence": "Il existe des preuves contradictoires concernant {theme}.",
     "verification_true": "Oui, le {theme} est {adposition} la {location}.",
+    "verification_true_probable": "Oui, le {theme} est probablement {adposition} la {location}.",
+    "verification_true_plausible": "Je pense que le {theme} pourrait être {adposition} la {location}.",
     "verification_false": "Non, le {theme} n'est pas {adposition} la {location}.",
+    "verification_false_probable": "Non, le {theme} n'est probablement pas {adposition} la {location}.",
+    "verification_false_plausible": "Je ne pense pas que le {theme} soit {adposition} la {location}.",
+    "verification_uncertain": "Je ne suis pas certain que le {theme} soit {adposition} la {location}.",
+    "verification_unknown": "Je ne sais pas si le {theme} est {adposition} la {location}.",
+    "verification_contradicted": "Il existe des preuves contradictoires quant à savoir si le {theme} est {adposition} la {location}.",
     "definition_template": "{subject} est {definition}.",
     "cause_template": "{effect} se produit parce que {cause} se produit.",
     "procedure_template": "{target} nécessite {step}.",
     "command_receipt": "Compris. Objectif accepté.",
-    "understood_assertion": "Compris."
+    "understood_assertion": "Compris.",
+    "assertion_acknowledged": "Compris."
+  },
+  "localized_messages": {
+    "unsupported_language": "La langue '{language}' n'est pas prise en charge.",
+    "permission_denied": "Autorisation refusée pour cet espace locataire.",
+    "parse_error": "Cette phrase n'a pas pu être interprétée clairement.",
+    "clarification_needed": "Veuillez préciser l'entité ou l'action souhaitée."
   }
 }

@@ -52,6 +52,12 @@ class UniversalLanguageParser:
             if clean:
                 self._dynamic_command_verbs.setdefault(clean, clean)
 
+    def set_command_verbs(self, verbs: Iterable[str]) -> None:
+        """Atomically replace dynamic command verbs so stale/removed capabilities clear."""
+        self._dynamic_command_verbs = {
+            str(v).strip().lower(): str(v).strip().lower() for v in verbs if str(v).strip()
+        }
+
     def set_dynamic_vocabulary(self, words: set[str]) -> None:
         """Update active entities and concepts for vocabulary matching."""
         self._dynamic_vocab = {w.lower() for w in words if w}
@@ -570,15 +576,17 @@ class UniversalLanguageParser:
 
         # 1. Check attached lexicon if available (e.g. SinhalaLexicon / TamilLexicon)
         if self.lexicon is not None and hasattr(self.lexicon, "lookup"):
+
+            def _is_nominal_pos(pos_val: Any) -> bool:
+                p_low = str(pos_val or "").lower()
+                return "noun" in p_low or p_low == "unknown"
+
             if len(tokens) >= 2:
                 full_phrase = " ".join(tokens)
                 stemmed_phrase = " ".join(self._apply_stemming(t) for t in tokens)
                 for cand_phrase in (full_phrase, stemmed_phrase):
                     phrase_entries = self.lexicon.lookup(cand_phrase)
-                    if (
-                        phrase_entries
-                        and "noun" in str(getattr(phrase_entries[0], "pos", "")).lower()
-                    ):
+                    if phrase_entries and _is_nominal_pos(getattr(phrase_entries[0], "pos", "")):
                         return EntityReference(
                             concept_name=phrase_entries[0].semantic_predicate,
                             properties=getattr(phrase_entries[0], "properties", {}) or {},
@@ -588,6 +596,7 @@ class UniversalLanguageParser:
 
             lex_props: dict[str, Any] = {}
             lex_concept: str | None = None
+            lex_concept_from_noun = False
             i = 0
             while i < len(clean_words):
                 matched = False
@@ -596,8 +605,11 @@ class UniversalLanguageParser:
                     bg_stem = f"{clean_words[i]} {self._apply_stemming(clean_words[i + 1])}"
                     for bg in (bg_raw, bg_stem):
                         entries = self.lexicon.lookup(bg)
-                        if entries and "noun" in str(getattr(entries[0], "pos", "")).lower():
+                        if entries and _is_nominal_pos(getattr(entries[0], "pos", "")):
                             lex_concept = entries[0].semantic_predicate
+                            lex_concept_from_noun = (
+                                "noun" in str(getattr(entries[0], "pos", "")).lower()
+                            )
                             matched = True
                             i += 2
                             break
@@ -624,14 +636,33 @@ class UniversalLanguageParser:
                         if stem_freq >= max(50, raw_freq * 5):
                             entries = stem_entries
                 if entries:
-                    e = entries[0]
+                    noun_entry = next(
+                        (
+                            cand
+                            for cand in entries
+                            if "noun" in str(getattr(cand, "pos", "")).lower()
+                        ),
+                        None,
+                    )
+                    adj_entry = next(
+                        (
+                            cand
+                            for cand in entries
+                            if "adj" in str(getattr(cand, "pos", "")).lower()
+                        ),
+                        None,
+                    )
+                    e = noun_entry or adj_entry or entries[0]
                     p_str = str(getattr(e, "pos", "")).lower()
                     if "noun" in p_str:
                         lex_concept = e.semantic_predicate
-                    elif "adj" in p_str or hasattr(e, "properties"):
+                        lex_concept_from_noun = True
+                    elif "adj" in p_str:
                         lex_props.update(getattr(e, "properties", {}) or {})
                         if e.semantic_predicate and "color" not in lex_props:
                             lex_props["color"] = e.semantic_predicate
+                    elif p_str == "unknown" and e.semantic_predicate and not lex_concept_from_noun:
+                        lex_concept = e.semantic_predicate
                 i += 1
 
             if lex_concept:
@@ -758,50 +789,71 @@ class UniversalLanguageRealizer:
         original_frame: SemanticFrame | None = None,
     ) -> str:
         """Verbalize CognitiveEpistemicState into natural language text."""
-        from hbllm.hcir.language.core.epistemic_policy import EpistemicVerbalizationLevel
+        from hbllm.hcir.language.core.epistemic_policy import (
+            EpistemicVerbalizationLevel,
+            TruthState,
+        )
 
-        level, deg_hedge = self.policy.evaluate_two_dimensional(epistemic_state)
-        subj = epistemic_state.target_subject
-        obj = epistemic_state.target_object or ""
-        pred = epistemic_state.target_predicate
         target = (
             original_frame.query_target
             if original_frame and original_frame.query_target
-            else ("location" if obj else "definition")
+            else ("location" if epistemic_state.target_object else "definition")
         )
+        is_verification = target == "verification"
+        decision = self.policy.decide(epistemic_state, is_verification=is_verification)
+        level = decision.level
+        deg_hedge = decision.degree_hedge
+
+        subj = epistemic_state.target_subject
+        obj = epistemic_state.target_object or ""
+        pred = epistemic_state.target_predicate
 
         subj_str = self.profile.closed_class.concept_map.get(subj, subj)
         obj_str = self.profile.closed_class.concept_map.get(obj, obj)
         adp_word = self._get_adposition_for_predicate(pred, location=obj_str or obj)
-        if deg_hedge is not None:
+        if deg_hedge is not None and adp_word:
             from hbllm.hcir.seed.loader import load_constructions_spec
 
             lang_rules = load_constructions_spec(self.profile.iso_code).get("lexical_rules", {})
             loc_hedge = str((lang_rules.get("degree_realization") or {}).get(deg_hedge, deg_hedge))
             adp_word = f"{loc_hedge} {adp_word}".strip()
 
-        # 0. Discourse explanation / long answers (definition, causes, requires)
-        if pred in ("definition", "causes", "requires") and obj:
-            if ("." in obj or "\n" in obj) and len(obj) > 30:
-                return obj
-            if target == "cause":
-                tmpl = self.profile.templates.cause_template
-                return tmpl.format(effect=subj_str, cause=obj_str)
-            elif target == "procedure":
-                tmpl = self.profile.templates.procedure_template
-                return tmpl.format(target=subj_str, step=obj_str)
-            else:
-                tmpl = self.profile.templates.definition_template
-                return tmpl.format(subject=subj_str, definition=obj_str)
-
-        # 1. Contradiction / Insufficient Evidence
-        if level == EpistemicVerbalizationLevel.CONTRADICTED:
+        # 0. Epistemic Gating FIRST: Contradiction / Insufficient Evidence / Uncertainty
+        if level == EpistemicVerbalizationLevel.CONTRADICTED or decision.is_contradicted:
+            if is_verification and obj_str:
+                tmpl = (
+                    self.profile.templates.verification_contradicted
+                    or self.profile.templates.contradicted_evidence
+                )
+                return " ".join(
+                    tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+                )
             return self.profile.templates.contradicted_evidence.format(theme=subj_str)
 
         if (
             level == EpistemicVerbalizationLevel.INSUFFICIENT_EVIDENCE
+            or decision.truth_state == TruthState.UNKNOWN
             or not epistemic_state.is_known
         ):
+            if is_verification:
+                tmpl = (
+                    self.profile.templates.verification_unknown
+                    or self.profile.templates.insufficient_evidence_general
+                    or self.profile.templates.insufficient_evidence
+                    or self.profile.templates.location_unknown
+                )
+                return " ".join(
+                    tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+                )
+            if pred in ("definition", "causes", "enables", "requires", "is_a", "identity") or (
+                target in ("definition", "identity", "cause", "procedure", "property")
+            ):
+                tmpl = (
+                    self.profile.templates.insufficient_evidence_general
+                    or self.profile.templates.insufficient_evidence
+                    or self.profile.templates.location_unknown
+                )
+                return tmpl.format(theme=subj_str)
             tmpl = (
                 self.profile.templates.insufficient_evidence
                 if self.profile.templates.insufficient_evidence
@@ -809,46 +861,100 @@ class UniversalLanguageRealizer:
             )
             return tmpl.format(theme=subj_str)
 
-        # 2. Verification queries (Yes / No)
-        if target == "verification":
-            if epistemic_state.raw_belief_value is True or epistemic_state.is_known:
+        if level == EpistemicVerbalizationLevel.UNCERTAIN:
+            if is_verification:
+                tmpl = (
+                    self.profile.templates.verification_uncertain
+                    or self.profile.templates.verification_unknown
+                    or self.profile.templates.insufficient_evidence_general
+                )
+                return " ".join(
+                    tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+                )
+            tmpl = (
+                self.profile.templates.location_uncertain or self.profile.templates.location_unknown
+            )
+            return tmpl.format(theme=subj_str)
+
+        # 1. Verification queries (Yes / No) strictly gated by TruthState
+        if is_verification:
+            if decision.truth_state == TruthState.FALSE:
+                if level == EpistemicVerbalizationLevel.PROBABLE:
+                    tmpl = (
+                        self.profile.templates.verification_false_probable
+                        or self.profile.templates.verification_false
+                    )
+                elif level == EpistemicVerbalizationLevel.PLAUSIBLE:
+                    tmpl = (
+                        self.profile.templates.verification_false_plausible
+                        or self.profile.templates.verification_false
+                    )
+                else:
+                    tmpl = self.profile.templates.verification_false
+            else:
                 if level == EpistemicVerbalizationLevel.PROBABLE:
                     tmpl = self.profile.templates.verification_true_probable
                 elif level == EpistemicVerbalizationLevel.PLAUSIBLE:
                     tmpl = self.profile.templates.verification_true_plausible
                 else:
                     tmpl = self.profile.templates.verification_true
-            else:
-                tmpl = self.profile.templates.verification_false
-            return tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str)
+            return " ".join(
+                tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split()
+            )
 
-        # 3. Location queries
+        # 2. Discourse explanation / long answers (only when truth is known and verified)
+        if pred in ("definition", "causes", "requires") and obj:
+            if ("." in obj or "\n" in obj) and len(obj) > 30:
+                return obj
+            if target == "cause":
+                tmpl = self.profile.templates.cause_template
+                return tmpl.format(cause=subj_str, effect=obj_str)
+            elif target == "procedure":
+                tmpl = self.profile.templates.procedure_template
+                return tmpl.format(target=subj_str, step=obj_str)
+            else:
+                tmpl = self.profile.templates.definition_template
+                return tmpl.format(subject=subj_str, definition=obj_str)
+
+        # 3. Location / general state queries
+        if not obj_str:
+            tmpl = self.profile.templates.location_unknown
+            return tmpl.format(theme=subj_str)
         if level == EpistemicVerbalizationLevel.PROBABLE:
             tmpl = self.profile.templates.location_probable
         elif level == EpistemicVerbalizationLevel.PLAUSIBLE:
             tmpl = self.profile.templates.location_plausible
         else:
             tmpl = self.profile.templates.location_known
-        return tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str)
+        return " ".join(tmpl.format(theme=subj_str, adposition=adp_word, location=obj_str).split())
 
     def realize_frame(self, frame: SemanticFrame) -> str:
-        """Verbalize a SemanticFrame directly (e.g. for interlingual translation)."""
-        theme_ref = frame.get_role(ThematicRole.THEME) or frame.get_role(ThematicRole.AGENT)
-        loc_ref = frame.get_role(ThematicRole.LOCATION) or frame.get_role(ThematicRole.DESTINATION)
+        """Verbalize a SemanticFrame preserving illocution, polarity, predicates & typology."""
+        theme_ref = (
+            frame.get_role(ThematicRole.THEME)
+            or frame.get_role(ThematicRole.AGENT)
+            or frame.get_role(ThematicRole.PATIENT)
+        )
+        loc_ref = (
+            frame.get_role(ThematicRole.LOCATION)
+            or frame.get_role(ThematicRole.DESTINATION)
+            or frame.get_role(ThematicRole.PATIENT)
+        )
+        if loc_ref is theme_ref:
+            loc_ref = frame.get_role(ThematicRole.LOCATION) or frame.get_role(
+                ThematicRole.DESTINATION
+            )
         theme_name: str = (
-            (theme_ref.concept_name or "entity")
-            if theme_ref and theme_ref.concept_name
-            else "entity"
+            (theme_ref.concept_name or theme_ref.raw_text or "entity") if theme_ref else "entity"
         )
-        loc_name: str = (
-            (loc_ref.concept_name or "location") if loc_ref and loc_ref.concept_name else "location"
-        )
+        loc_name: str = (loc_ref.concept_name or loc_ref.raw_text or "") if loc_ref else ""
 
         concept_map = self.profile.closed_class.concept_map
         color_map = self.profile.closed_class.color_map
+        is_neg = frame.metadata is not None and frame.metadata.polarity is False
 
         theme_surface = concept_map.get(theme_name, theme_name)
-        loc_surface = concept_map.get(loc_name, loc_name)
+        loc_surface = concept_map.get(loc_name, loc_name) if loc_name else ""
 
         if theme_ref and theme_ref.properties.get("color"):
             color_val = str(theme_ref.properties["color"])
@@ -857,7 +963,9 @@ class UniversalLanguageRealizer:
         else:
             theme_with_color = theme_surface
 
-        if self.profile.typology.has_articles:
+        if self.profile.typology.has_articles and not (
+            theme_surface[:1].isupper() or any(ch.isdigit() for ch in theme_surface)
+        ):
             spec_word = next(iter(self.profile.closed_class.specifiers.keys()), "the")
             loc_lower = self.profile.templates.location_known.lower()
             if not any(
@@ -865,14 +973,31 @@ class UniversalLanguageRealizer:
                 for art in ("the ", "le ", "la ", "l'", "der ", "die ", "das ")
             ):
                 theme_with_color = f"{spec_word} {theme_with_color}".strip()
-                loc_surface = f"{spec_word} {loc_surface}".strip()
+                if loc_surface and not (
+                    loc_surface[:1].isupper() or any(ch.isdigit() for ch in loc_surface)
+                ):
+                    loc_surface = f"{spec_word} {loc_surface}".strip()
+
+        if frame.frame_type == FrameType.COMMAND:
+            pred_low = (frame.predicate or "").lower()
+            cmd_surf = next(
+                (
+                    k
+                    for k, v in self.profile.closed_class.command_verbs.items()
+                    if v.lower() == pred_low
+                ),
+                pred_low or "act",
+            )
+            target_surf = loc_surface or theme_with_color
+            if self.profile.typology.word_order == "SOV":
+                return f"{target_surf} {cmd_surf}.".strip()
+            return f"{cmd_surf} {target_surf}.".strip()
 
         if frame.frame_type == FrameType.QUERY:
-            if frame.query_target == "location":
-                # Find query marker for location
+            if frame.query_target == "location" or not loc_surface:
                 marker = "Where"
                 for m, spec in self.profile.closed_class.question_markers.items():
-                    if spec.get("target") == "location":
+                    if spec.get("target") == (frame.query_target or "location"):
                         marker = m
                         break
                 if self.profile.typology.wh_movement == "front":
@@ -883,12 +1008,39 @@ class UniversalLanguageRealizer:
                     )
                     marker_cap = marker.capitalize()
                     return f"{marker_cap} {cop} {theme_with_color}?"
-                else:
-                    return f"{theme_with_color} {marker}?"
+                return f"{theme_with_color} {marker}?"
+            adp_word = self._get_adposition_for_predicate(
+                frame.predicate or "located_on", location=loc_surface
+            )
+            tmpl = (
+                self.profile.templates.verification_false
+                if is_neg
+                else self.profile.templates.verification_true
+            )
+            return tmpl.format(theme=theme_with_color, adposition=adp_word, location=loc_surface)
 
-        # Default spatial assertion realization
-        rel_pred = frame.predicate or "located_on"
+        rel_pred = (frame.predicate or "located_on").lower()
+        if rel_pred == "causes" and loc_surface:
+            return self.profile.templates.cause_template.format(
+                cause=theme_with_color, effect=loc_surface
+            )
+        if rel_pred == "requires" and loc_surface:
+            return self.profile.templates.procedure_template.format(
+                target=theme_with_color, step=loc_surface
+            )
+        if rel_pred in ("is_a", "definition", "identity") and loc_surface:
+            return self.profile.templates.definition_template.format(
+                subject=theme_with_color, definition=loc_surface
+            )
+
         adp_word = self._get_adposition_for_predicate(rel_pred, location=loc_surface)
+        if not adp_word and rel_pred not in ("located_on", "located_in"):
+            # Preserve non-spatial predicate directly instead of fabricating a spatial relation
+            return f"{theme_with_color} {'not ' if is_neg else ''}{rel_pred.replace('_', ' ')} {loc_surface}.".strip()
+        if is_neg:
+            return self.profile.templates.verification_false.format(
+                theme=theme_with_color, adposition=adp_word, location=loc_surface
+            )
         tmpl = self.profile.templates.location_known
         return tmpl.format(theme=theme_with_color, adposition=adp_word, location=loc_surface)
 
@@ -923,7 +1075,55 @@ class UniversalLanguageRealizer:
         for adp, pred in self.profile.closed_class.adpositions.items():
             if pred == predicate:
                 return adp
-        # Fallback to first available adposition or predicate
-        if self.profile.closed_class.adpositions:
-            return next(iter(self.profile.closed_class.adpositions.keys()))
-        return effective_pred
+        # Only fall back to spatial adpositions for spatial predicates
+        spatial_preds = frozenset(
+            {
+                "located_on",
+                "located_in",
+                "located_at",
+                "located_under",
+                "located_beneath",
+                "located_above",
+                "located_near",
+                "located_beside",
+                "on",
+                "in",
+                "at",
+                "under",
+                "below",
+                "beneath",
+                "above",
+                "near",
+                "beside",
+            }
+        )
+        if predicate in spatial_preds or effective_pred in spatial_preds:
+            if self.profile.closed_class.adpositions:
+                return next(iter(self.profile.closed_class.adpositions.keys()))
+            return effective_pred
+        return ""
+
+    def realize_plan(self, plan: Any, *, seed: int | None = None) -> Any:
+        """Realize a typed ``ResponsePlan`` into verified multi-modal output."""
+        from hbllm.hcir.language.core.response_planner import ResponsePlanner
+
+        planner = ResponsePlanner()
+        eff_seed = plan.seed if seed is None else int(seed)
+        return planner.generate(
+            topic=plan.topic,
+            claims=plan.required_claims,
+            mode=plan.mode,
+            output_format=plan.output_format,
+            language=plan.language,
+            audience=plan.audience,
+            style=plan.style,
+            target_word_count=plan.target_word_count,
+            min_words=plan.min_words,
+            max_words=plan.max_words,
+            uncertainty_notes=plan.uncertainty_notes,
+            assumptions=plan.assumptions,
+            unsupported_portions=plan.unsupported_portions,
+            proof_ids=plan.proof_ids,
+            creative_mode=plan.creative_mode,
+            seed=eff_seed,
+        )

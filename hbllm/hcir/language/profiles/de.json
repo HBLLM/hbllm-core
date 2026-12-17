@@ -138,13 +138,33 @@
   },
   "templates": {
     "location_known": "Der {theme} ist {adposition} dem {location}.",
+    "location_probable": "Der {theme} ist wahrscheinlich {adposition} dem {location}.",
+    "location_plausible": "Ich glaube, der {theme} könnte {adposition} dem {location} sein.",
+    "location_uncertain": "Ich bin nicht sicher, wo der {theme} ist.",
     "location_unknown": "Ich weiß nicht, wo der {theme} ist.",
+    "insufficient_evidence": "Es liegen nicht genügend Belege vor, um zu bestimmen, wo der {theme} ist.",
+    "insufficient_evidence_general": "Es liegen nicht genügend Belege zu {theme} vor.",
+    "contradicted_evidence": "Es liegen widersprüchliche Belege zu {theme} vor.",
     "verification_true": "Ja, der {theme} ist {adposition} dem {location}.",
+    "verification_true_probable": "Ja, der {theme} ist wahrscheinlich {adposition} dem {location}.",
+    "verification_true_plausible": "Ich glaube, der {theme} könnte {adposition} dem {location} sein.",
     "verification_false": "Nein, der {theme} ist nicht {adposition} dem {location}.",
+    "verification_false_probable": "Nein, der {theme} ist wahrscheinlich nicht {adposition} dem {location}.",
+    "verification_false_plausible": "Ich glaube nicht, dass der {theme} {adposition} dem {location} ist.",
+    "verification_uncertain": "Ich bin nicht sicher, ob der {theme} {adposition} dem {location} ist.",
+    "verification_unknown": "Ich weiß nicht, ob der {theme} {adposition} dem {location} ist.",
+    "verification_contradicted": "Es liegen widersprüchliche Belege vor, ob der {theme} {adposition} dem {location} ist.",
     "definition_template": "{subject} ist {definition}.",
     "cause_template": "{effect} tritt auf, weil {cause} auftritt.",
     "procedure_template": "{target} erfordert {step}.",
     "command_receipt": "Verstanden. Ziel akzeptiert.",
-    "understood_assertion": "Verstanden."
+    "understood_assertion": "Verstanden.",
+    "assertion_acknowledged": "Verstanden."
+  },
+  "localized_messages": {
+    "unsupported_language": "Die Sprache '{language}' wird nicht unterstützt.",
+    "permission_denied": "Zugriff für diesen Mandantenbereich verweigert.",
+    "parse_error": "Diese Eingabe konnte nicht eindeutig interpretiert werden.",
+    "clarification_needed": "Bitte präzisieren Sie, welches Objekt oder welche Aktion gemeint ist."
   }
 }

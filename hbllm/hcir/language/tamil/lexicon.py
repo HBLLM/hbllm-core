@@ -22,6 +22,7 @@ class TamilPOS(StrEnum):
     PRON = "pron"
     WH = "wh"
     PUNCT = "punct"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ class TamilLexicon:
                 "adj": TamilPOS.ADJ,
                 "postp": TamilPOS.POSTP,
             },
-            default_pos=TamilPOS.NOUN,
+            default_pos=TamilPOS.UNKNOWN,
             entry_factory=lambda lemma, pos, pred: TamilLexicalEntry(
                 lemma=lemma, pos=pos, semantic_predicate=pred
             ),

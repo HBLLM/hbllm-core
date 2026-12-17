@@ -69,37 +69,62 @@ class ExpositoryIngestionSummary:
     nodes_committed: int = 0
     edges_committed: int = 0
     summary_text: str = ""
+    status: str = "committed"
+    is_success: bool = True
+    proposed: int = 0
+    committed: int = 0
+    failed: int = 0
+    store_failed: bool = False
 
 
 class DiscourseSegmenter:
     """Segments multi-sentence paragraphs, lists, and sequential instruction sets."""
 
+    MAX_INPUT_BYTES: int = 200_000
+    MAX_PLACEHOLDERS: int = 512
+    MAX_SEGMENTS: int = 512
+
     @classmethod
     def segment(cls, text: str) -> list[str]:
-        """Split *text* into ordered, standalone clauses while protecting URLs/paths/decimals."""
+        """Split *text* into bounded ordered clauses while protecting URLs/paths/decimals."""
         raw = text.strip()
         if not raw:
             return []
+        raw_bytes = len(raw.encode("utf-8", errors="ignore"))
+        if raw_bytes > cls.MAX_INPUT_BYTES:
+            raw = raw.encode("utf-8", errors="ignore")[: cls.MAX_INPUT_BYTES].decode(
+                "utf-8", errors="ignore"
+            )
 
         placeholders: dict[str, str] = {}
 
         def _protect(pattern: re.Pattern[str], source: str, prefix: str) -> str:
             def _sub(match: re.Match[str]) -> str:
+                if len(placeholders) >= cls.MAX_PLACEHOLDERS:
+                    return match.group(0)
                 token = f"__{prefix}_{len(placeholders)}__"
                 placeholders[token] = match.group(0)
                 return token
 
             return pattern.sub(_sub, source)
 
+        restore_re = (
+            re.compile("|".join(re.escape(tok) for tok in placeholders)) if placeholders else None
+        )
+
         def _restore(piece: str) -> str:
-            out = piece
-            for token, original in placeholders.items():
-                out = out.replace(token, original)
-            return out
+            if not placeholders:
+                return piece
+            nonlocal restore_re
+            if restore_re is None:
+                restore_re = re.compile("|".join(re.escape(tok) for tok in placeholders))
+            return restore_re.sub(lambda m: placeholders[m.group(0)], piece)
 
         protected = _protect(_URL_RE, raw, "URL")
         protected = _protect(_ABBREV_RE, protected, "ABBR")
         protected = _protect(_FILE_OR_DECIMAL_RE, protected, "PATH")
+        if placeholders:
+            restore_re = re.compile("|".join(re.escape(tok) for tok in placeholders))
 
         # Turn inline numbered steps ("1. ... 2. ...") and bullet lines into newline boundaries,
         # skipping closing digits inside parenthesized expressions like "(10 + 5) * 2".
@@ -172,7 +197,9 @@ class DiscourseSegmenter:
             else:
                 final_segments.append(chunk)
 
-        return [_restore(seg).strip() for seg in final_segments if _restore(seg).strip()]
+        return [_restore(seg).strip() for seg in final_segments if _restore(seg).strip()][
+            : cls.MAX_SEGMENTS
+        ]
 
 
 def _humanize_relation(rel: str) -> str:
@@ -203,9 +230,21 @@ class ExpositoryProseProcessor:
         ontology_store: Any | None = None,
         reference_resolver: Any | None = None,
         parser: Any | None = None,
-        source_label: str = "dialogue_prose",
+        source_label: str = "expository_prose",
+        turn_context: Any | None = None,
+        origin: Any | None = None,
     ) -> ExpositoryIngestionSummary:
         """Extract extended propositions and commit Concept/Belief/Edge nodes transactionally."""
+        from hbllm.hcir.language.reading_curriculum import IngestionOrigin
+
+        # Untrusted by default: only an explicit TRUSTED_CURRICULUM origin grants trusted writes.
+        eff_origin = (
+            origin
+            if isinstance(origin, IngestionOrigin)
+            and origin in (IngestionOrigin.TRUSTED_CURRICULUM, IngestionOrigin.DIALOGUE_PROSE)
+            else IngestionOrigin.DIALOGUE_PROSE
+        )
+        trusted = eff_origin == IngestionOrigin.TRUSTED_CURRICULUM
         props = extract_propositions_from_text(
             text,
             source_file=source_label,
@@ -222,7 +261,12 @@ class ExpositoryProseProcessor:
             else getattr(workspace, "system_grant", None)
         )
         proc_committed = commit_procedural_definitions(
-            text, target_ws, grant=grant, author="discourse_expository", source_label=source_label
+            text,
+            target_ws,
+            grant=None if not trusted else grant,
+            author="discourse_expository",
+            source_label=source_label,
+            origin=eff_origin,
         )
         if not props:
             if tiered_workspace is not None and proc_committed > 0:
@@ -232,18 +276,38 @@ class ExpositoryProseProcessor:
                 summary_text=f"Learned {proc_committed // 2} procedural constructions."
                 if proc_committed
                 else "",
+                status="committed" if proc_committed else "empty",
+                is_success=True,
+                proposed=0,
+                committed=proc_committed,
             )
 
         nodes_committed, edges_committed, _ = commit_propositions(
             props,
             target_ws,
-            ontology_store=ontology_store,
+            ontology_store=ontology_store if trusted else None,
             grant=grant,
             author="discourse_expository",
+            origin=(IngestionOrigin.USER_ASSERTION if not trusted else eff_origin),
         )
         nodes_committed += proc_committed
         if tiered_workspace is not None and hasattr(tiered_workspace, "notify_commit"):
             tiered_workspace.notify_commit()
+
+        proposed_count = len(props)
+        if nodes_committed == 0 and edges_committed == 0:
+            return ExpositoryIngestionSummary(
+                propositions=props,
+                concepts=[],
+                nodes_committed=0,
+                edges_committed=0,
+                summary_text="Failed to store extracted facts in memory.",
+                status="failed",
+                is_success=False,
+                proposed=proposed_count,
+                committed=0,
+                failed=proposed_count,
+            )
 
         # Collect distinct concepts and register them for follow-up coreference
         concepts: list[str] = []
@@ -255,9 +319,9 @@ class ExpositoryProseProcessor:
                     seen_c.add(clean)
                     concepts.append(clean)
 
-        if reference_resolver is not None:
+        if reference_resolver is not None and nodes_committed > 0:
             for concept in reversed(concepts[:5]):
-                reference_resolver.register_topic(concept)
+                reference_resolver.register_topic(concept, turn_context=turn_context)
 
         sample_str = "; ".join(
             f"{p.subject.replace('_', ' ')} {_humanize_relation(p.relation)} {p.obj.replace('_', ' ')}"
@@ -270,4 +334,9 @@ class ExpositoryProseProcessor:
             nodes_committed=nodes_committed,
             edges_committed=edges_committed,
             summary_text=summary,
+            status="committed",
+            is_success=True,
+            proposed=proposed_count,
+            committed=proposed_count,
+            failed=0,
         )

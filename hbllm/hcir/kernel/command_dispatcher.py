@@ -67,6 +67,19 @@ class CommandExecutionReceipt:
     pending_intervention: bool = False
 
 
+@dataclass(frozen=True)
+class CommandPreflightDecision:
+    """Pure preflight authorization decision matching dispatcher governance checks."""
+
+    allowed: bool
+    capability: str = ""
+    target: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""
+    revision: tuple[int, int] = (0, 0)
+    requires_confirmation: bool = False
+
+
 @dataclass
 class DiscourseExecutionResult:
     """Result of dispatching a multi-clause discourse (sequential execution)."""
@@ -164,6 +177,10 @@ class CommandDispatcher:
         runtime_context: dict[str, Any] | None = None,
         delegations: Any = (),
         source_provenance: Any | None = None,
+        turn_context: Any | None = None,
+        expected_revision: tuple[int, int] | None = None,
+        frozen_capability: str | None = None,
+        expected_meaning_digest: str | None = None,
     ) -> CommandExecutionReceipt:
         """Dispatch a single COMMAND SemanticFrame to the appropriate capability.
 
@@ -177,8 +194,55 @@ class CommandDispatcher:
         verb = frame.predicate or "act"
         t0 = time.monotonic()
 
+        if expected_meaning_digest is not None:
+            mir = getattr(frame, "meaning_ir", None)
+            actual_digest = (
+                mir.canonical_digest()
+                if mir is not None and hasattr(mir, "canonical_digest")
+                else None
+            )
+            if actual_digest != expected_meaning_digest:
+                return CommandExecutionReceipt(
+                    command_id=command_id,
+                    verb=verb,
+                    capability=frozen_capability or "",
+                    target=self._extract_target(frame),
+                    success=False,
+                    error="Frozen MeaningIR digest drifted before dispatch; refusing execution.",
+                    latency_ms=(time.monotonic() - t0) * 1000,
+                )
+
+        if expected_revision is not None:
+            current_rev = self._policy_revision()
+            if current_rev != expected_revision:
+                return CommandExecutionReceipt(
+                    command_id=command_id,
+                    verb=verb,
+                    capability=frozen_capability or "",
+                    target=self._extract_target(frame),
+                    success=False,
+                    error=(
+                        f"Frozen command plan stale (expected rev={expected_revision}, "
+                        f"current={current_rev}); refusing reparse."
+                    ),
+                    latency_ms=(time.monotonic() - t0) * 1000,
+                )
+
         # 1. Resolve capability
         capability = self._resolve_capability(verb, frame=frame)
+        if frozen_capability is not None and capability != frozen_capability:
+            return CommandExecutionReceipt(
+                command_id=command_id,
+                verb=verb,
+                capability=frozen_capability,
+                target=self._extract_target(frame),
+                success=False,
+                error=(
+                    f"Command capability drifted from frozen plan "
+                    f"('{frozen_capability}' -> '{capability}'); refusing dispatch."
+                ),
+                latency_ms=(time.monotonic() - t0) * 1000,
+            )
         if capability is None:
             latency = (time.monotonic() - t0) * 1000
             return CommandExecutionReceipt(
@@ -195,6 +259,10 @@ class CommandDispatcher:
         # 2. Build execution params from frame arguments
         target = self._extract_target(frame)
         params = self._build_params(frame, capability, target)
+        if principal is not None and capability.startswith("memory."):
+            _pid = str(getattr(principal, "principal_id", "") or "").strip()
+            if _pid and _pid.lower() != "anonymous":
+                params["principal_id"] = _pid
 
         # 2b. Enforce ADR 009 epistemic taint, normative laws & principal authority gate
         if (
@@ -207,12 +275,15 @@ class CommandDispatcher:
                 InterventionKind,
                 parse_required_trust_tier,
             )
-            from hbllm.hcir.kernel.normative import NormativeEvaluator
+            from hbllm.hcir.kernel.normative import AuthorityDecision, NormativeEvaluator
             from hbllm.hcir.types import AuthorityDecision
 
             eff_delegations = list(delegations or ())
             if self._intervention_service is not None and principal is not None:
-                eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                raw_t = getattr(self._workspace, "tenant_id", None)
+                eff_tenant = (
+                    raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                )
                 active_grants = self._intervention_service.list_active_delegations(
                     tenant_id=eff_tenant,
                     principal_id=getattr(principal, "principal_id", None),
@@ -246,7 +317,10 @@ class CommandDispatcher:
                     verdict.decision == AuthorityDecision.CONFIRM_WITH_HIGHER_ROLE
                     and self._intervention_service is not None
                 ):
-                    eff_tenant = str(getattr(self._workspace, "tenant_id", None) or "default")
+                    raw_t = getattr(self._workspace, "tenant_id", None)
+                    eff_tenant = (
+                        raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                    )
                     req_tier = parse_required_trust_tier(verdict.requires_confirmation_from)
                     intv_record = self._intervention_service.request_intervention(
                         kind=InterventionKind.AUTHORITY_ESCALATION,
@@ -319,7 +393,142 @@ class CommandDispatcher:
                     principal=principal,
                 )
 
-        # 3. Execute through governed capability resolver
+        return await self._dispatch_after_gate(
+            command_id=command_id,
+            verb=verb,
+            capability=capability,
+            target=target,
+            params=params,
+            frame=frame,
+            principal=principal,
+            turn_context=turn_context,
+            t0=t0,
+        )
+
+    def _policy_revision(self) -> tuple[int, int]:
+        """Return a deterministic constraint/version tuple for stale-plan detection."""
+        eval_ws = getattr(self._intervention_service, "_tiered_workspace", None) or self._workspace
+        graphs = []
+        if eval_ws is not None:
+            for tier_name in ("working_state", "persistent", "brain"):
+                t_ws = getattr(eval_ws, tier_name, None)
+                if getattr(t_ws, "graph", None) is not None:
+                    graphs.append(t_ws.graph)
+            if getattr(eval_ws, "graph", None) is not None:
+                graphs.append(eval_ws.graph)
+        c_count = 0
+        ver = 0
+        for g in graphs:
+            if hasattr(g, "nodes_by_type"):
+                from hbllm.hcir.nodes import HCIRNodeType
+
+                c_count += len(list(g.nodes_by_type(HCIRNodeType.CONSTRAINT)))
+            ver += int(getattr(g, "version", 0) or 0)
+        return c_count, ver
+
+    def preflight_check(
+        self,
+        frame: SemanticFrame,
+        *,
+        principal: Any | None = None,
+        jurisdiction: str = "",
+        runtime_context: dict[str, Any] | None = None,
+        delegations: Any = (),
+        source_provenance: Any | None = None,
+    ) -> CommandPreflightDecision:
+        """Pure side-effect-free command resolution & governance preflight check."""
+        rev = self._policy_revision()
+        verb = frame.predicate or "act"
+        capability = self._resolve_capability(verb, frame=frame)
+        if capability is None:
+            return CommandPreflightDecision(
+                allowed=False,
+                target=self._extract_target(frame),
+                reason=f"No capability mapping for verb '{verb}'.",
+                revision=rev,
+            )
+        if self._resolver is not None and not self._resolver.has_capability(capability):
+            return CommandPreflightDecision(
+                allowed=False,
+                capability=capability,
+                target=self._extract_target(frame),
+                reason=f"Capability '{capability}' is not registered.",
+                revision=rev,
+            )
+        target = self._extract_target(frame)
+        params = self._build_params(frame, capability, target)
+        if principal is not None and capability.startswith("memory."):
+            _pid = str(getattr(principal, "principal_id", "") or "").strip()
+            if _pid and _pid.lower() != "anonymous":
+                params["principal_id"] = _pid
+
+        if (
+            principal is not None
+            or source_provenance is not None
+            or jurisdiction
+            or runtime_context is not None
+        ):
+            from hbllm.hcir.kernel.normative import AuthorityDecision, NormativeEvaluator
+
+            eff_delegations = list(delegations or ())
+            if self._intervention_service is not None and principal is not None:
+                raw_t = getattr(self._workspace, "tenant_id", None)
+                eff_tenant = (
+                    raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                )
+                eff_delegations.extend(
+                    self._intervention_service.list_active_delegations(
+                        tenant_id=eff_tenant,
+                        principal_id=getattr(principal, "principal_id", None),
+                    )
+                )
+            eval_workspace = (
+                getattr(self._intervention_service, "_tiered_workspace", None) or self._workspace
+            )
+            verdict = NormativeEvaluator().evaluate_action(
+                eval_workspace,
+                capability=capability,
+                target=target,
+                params=params,
+                principal=principal,
+                jurisdiction=jurisdiction,
+                runtime_context=runtime_context,
+                delegations=tuple(eff_delegations),
+                source_provenance=source_provenance,
+            )
+            if not verdict.allowed:
+                return CommandPreflightDecision(
+                    allowed=False,
+                    capability=capability,
+                    target=target,
+                    params=params,
+                    reason=verdict.reason,
+                    revision=rev,
+                    requires_confirmation=(
+                        verdict.decision == AuthorityDecision.CONFIRM_WITH_HIGHER_ROLE
+                    ),
+                )
+        return CommandPreflightDecision(
+            allowed=True,
+            capability=capability,
+            target=target,
+            params=params,
+            revision=rev,
+        )
+
+    async def _dispatch_after_gate(
+        self,
+        *,
+        command_id: str,
+        verb: str,
+        capability: str,
+        target: str,
+        params: dict[str, Any],
+        frame: SemanticFrame,
+        principal: Any | None,
+        turn_context: Any | None,
+        t0: float,
+    ) -> CommandExecutionReceipt:
         try:
             result = await self._resolver.resolve_and_execute(capability, params)
         except Exception as exc:
@@ -355,7 +564,9 @@ class CommandDispatcher:
         )
 
         # 4. Commit execution receipt as EvidenceNode
-        evidence_id = self._commit_receipt(receipt, frame)
+        evidence_id = self._commit_receipt(
+            receipt, frame, principal=principal, turn_context=turn_context
+        )
         receipt.evidence_node_id = evidence_id
 
         logger.info(
@@ -819,6 +1030,9 @@ class CommandDispatcher:
         self,
         receipt: CommandExecutionReceipt,
         frame: SemanticFrame,
+        *,
+        principal: Any | None = None,
+        turn_context: Any | None = None,
     ) -> str | None:
         """Commit an execution receipt as an EvidenceNode to the workspace."""
         if self._workspace is None:
@@ -853,7 +1067,20 @@ class CommandDispatcher:
 
         try:
             if hasattr(self._workspace, "commit_operations"):
-                self._workspace.commit_operations(
+                from hbllm.hcir.language.core.turn_context import (
+                    TurnContext,
+                    commit_language_operations,
+                )
+
+                raw_t = getattr(self._workspace, "tenant_id", None)
+                eff_tenant = (
+                    raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else "default"
+                )
+                eff_ctx = turn_context
+                if eff_ctx is None and principal is not None:
+                    eff_ctx = TurnContext(tenant_id=eff_tenant, principal=principal)
+                commit_language_operations(
+                    self._workspace,
                     [
                         TransactionOperation(
                             op=TransactionOp.UPSERT_NODE,
@@ -861,7 +1088,10 @@ class CommandDispatcher:
                             node_data=evidence.model_dump(),
                         )
                     ],
+                    turn_context=eff_ctx,
                     author="command_dispatcher",
+                    capability_name=f"command.receipt.{receipt.capability or 'dispatch'}",
+                    tenant_id=eff_tenant,
                 )
                 return evidence.id
             logger.warning("CommandDispatcher: workspace lacks commit_operations; receipt skipped")

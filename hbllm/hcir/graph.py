@@ -257,6 +257,7 @@ class CognitiveGraph:
         self._dirty_edges: set[str] | None = None
         self._fork_parent: CognitiveGraph | None = None
         self._fork_base_version: int | None = None
+        self._revision: int = 0
         if enable_native_substrate:
             try:
                 from hbllm.hcir.native_adapter import NativeGraphAdapter
@@ -271,6 +272,11 @@ class CognitiveGraph:
                 self._native_adapter = None
 
     # ── Node Operations ──────────────────────────────────────────────
+
+    @property
+    def revision(self) -> int:
+        """Monotonic graph mutation counter (increments on equal-count edits too)."""
+        return getattr(self, "_revision", 0)
 
     def _detach_nodes(self) -> None:
         """Copy-on-write: detach shared primary node dictionary before writing."""
@@ -335,6 +341,7 @@ class CognitiveGraph:
         self._nodes[node.id] = node
         self._index_node(node)
         self._track_digest(self._node_digests, "n", node)
+        self._revision = getattr(self, "_revision", 0) + 1
         if self._native_adapter is not None:
             ntype = (
                 node.node_type.value if hasattr(node.node_type, "value") else str(node.node_type)
@@ -377,6 +384,7 @@ class CognitiveGraph:
         self._nodes[node.id] = node
         self._index_node(node)
         self._track_digest(self._node_digests, "n", node)
+        self._revision = getattr(self, "_revision", 0) + 1
         if self._native_adapter is not None:
             ntype = (
                 node.node_type.value if hasattr(node.node_type, "value") else str(node.node_type)
@@ -416,6 +424,7 @@ class CognitiveGraph:
         self._mark_dirty_node(node_id)
         self._deindex_node(node)
         self._untrack_digest(self._node_digests, node_id)
+        self._revision = getattr(self, "_revision", 0) + 1
         if self._native_adapter is not None:
             try:
                 self._native_adapter.remove_node(node_id)
@@ -513,6 +522,7 @@ class CognitiveGraph:
         for tgt in edge.targets:
             self._edges_by_target.setdefault(tgt, set()).add(edge.id)
         self._track_digest(self._edge_digests, "e", edge)
+        self._revision = getattr(self, "_revision", 0) + 1
         if self._native_adapter is not None:
             etype = (
                 edge.edge_type.value if hasattr(edge.edge_type, "value") else str(edge.edge_type)
@@ -566,6 +576,7 @@ class CognitiveGraph:
             return None
         self._mark_dirty_edge(edge_id)
         self._untrack_digest(self._edge_digests, edge_id)
+        self._revision = getattr(self, "_revision", 0) + 1
         if self._native_adapter is not None:
             try:
                 self._native_adapter.remove_edge(edge_id)
@@ -1184,6 +1195,7 @@ class CognitiveGraph:
         forked._dirty_edges = set()
         forked._fork_parent = self
         forked._fork_base_version = None
+        forked._revision = getattr(self, "_revision", 0)
         if self._native_adapter is not None:
             try:
                 forked._native_adapter = self._native_adapter.snapshot()

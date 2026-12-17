@@ -149,17 +149,31 @@
     "location_known": "{theme} {location} {adposition} තියෙනවා.",
     "location_probable": "{theme} බොහෝ විට {location} {adposition} තියෙන්න පුළුවන්.",
     "location_plausible": "මම හිතන්නේ {theme} {location} {adposition} තියෙන්න පුළුවන්.",
+    "location_uncertain": "{theme} කොහෙද කියා මට විශ්වාස නැහැ.",
     "location_unknown": "{theme} කොහෙද කියා මම දන්නේ නැහැ.",
     "insufficient_evidence": "{theme} කොහෙද තියෙන්නේ කියලා තීරණය කිරීමට ප්‍රමාණවත් සාක්ෂි නැත.",
+    "insufficient_evidence_general": "{theme} පිළිබඳව තීරණය කිරීමට ප්‍රමාණවත් සාක්ෂි නැත.",
     "contradicted_evidence": "{theme} පිළිබඳව පරස්පර සාක්ෂි තිබේ.",
     "verification_true": "ඔව්, {theme} {location} {adposition} තියෙනවා.",
     "verification_true_probable": "ඔව්, {theme} බොහෝ විට {location} {adposition} තියෙන්න පුළුවන්.",
     "verification_true_plausible": "මම හිතන්නේ {theme} {location} {adposition} තියෙන්න පුළුවන්.",
     "verification_false": "නැහැ, {theme} {location} {adposition} නැහැ.",
+    "verification_false_probable": "නැහැ, බොහෝ විට {theme} {location} {adposition} නොතිබිය හැකිය.",
+    "verification_false_plausible": "{theme} {location} {adposition} ඇතැයි මම සිතන්නේ නැහැ.",
+    "verification_uncertain": "{theme} {location} {adposition} තිබේදැයි මට විශ්වාස නැහැ.",
+    "verification_unknown": "{theme} {location} {adposition} තිබේදැයි මම දන්නේ නැහැ.",
+    "verification_contradicted": "{theme} {location} {adposition} තිබේද යන්න පිළිබඳව පරස්පර සාක්ෂි තිබේ.",
     "definition_template": "{subject} යනු {definition}.",
     "cause_template": "{cause} නිසා {effect} සිදු වේ.",
     "procedure_template": "{target} සඳහා {step} අවශ්‍ය වේ.",
     "command_receipt": "තේරුම් ගත්තා. ඉලක්කය පිළිගත්තා.",
-    "understood_assertion": "තේරුම් ගත්තා."
+    "understood_assertion": "තේරුම් ගත්තා.",
+    "assertion_acknowledged": "තේරුම් ගත්තා."
+  },
+  "localized_messages": {
+    "unsupported_language": "'{language}' භාෂාව දැනට සහාය නොදක්වයි.",
+    "permission_denied": "මෙම පරිශීලක විෂය පථය සඳහා අවසර නැත.",
+    "parse_error": "මෙම ප්‍රකාශය පැහැදිලිව තේරුම් ගැනීමට නොහැකි විය.",
+    "clarification_needed": "කරුණාකර ඔබ අදහස් කරන දෙය තවදුරටත් පැහැදිලි කරන්න."
   }
 }

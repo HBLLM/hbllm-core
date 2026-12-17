@@ -31,7 +31,6 @@ from hbllm.runtime.store_wiring import (
 )
 
 logger = logging.getLogger("hbllm.runtime.bootstrap")
-
 _DEFAULT_DIR_MARKER = object()
 
 __all__ = [
@@ -125,11 +124,18 @@ class CognitiveSystem:
         speaker_id: str = "user",
         language: str | None = None,
         *,
+        session_id: str = "default",
         principal: Any | None = None,
+        **kwargs: Any,
     ) -> Any:
         """Delegate dialogue processing to DialogueService."""
         return self.dialogue_service.process_dialogue(
-            dialogue, speaker_id=speaker_id, language=language, principal=principal
+            dialogue,
+            speaker_id=speaker_id,
+            language=language,
+            session_id=session_id,
+            principal=principal,
+            **kwargs,
         )
 
     def consolidated_skills_count(self) -> int:
@@ -213,7 +219,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             default_scope=default_scope,
             constitutional_verifier=verifier,
         )
-
         pipeline.extend(cfg.custom_verification_stages or ())
         # 3. Provision kernel services & out-of-core span stores (Single composition root)
         services = KernelServices.create_default(
@@ -228,7 +233,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             **learning_storage_kwargs(cfg, _DEFAULT_DIR_MARKER),
         )
         services.commit_authority_registry = authority_registry
-
         innate_priors_count = 0
         if cfg.load_core_priors:
             from hbllm.hcir.seed.loader import hydrate_core_priors
@@ -248,7 +252,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                     grant=tiered_workspace.system_grant,
                     tenant_id=cfg.tenant_id,
                 )
-
         # 4. Instantiate Autonomous Epistemic Engine with shared KernelServices
         engine = AutonomousEpistemicEngine(
             exploration_budget=cfg.exploration_budget,
@@ -277,7 +280,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
         hydrate_and_recover_runtime(
             tiered_workspace, engine, services, tenant_id=cfg.tenant_id, log=logger
         )
-
         # 5. Wire Grounding Bridge with the exact same KernelServices only when enabled
         bridge: Any | None = None
         if cfg.enable_grounding:
@@ -291,7 +293,6 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                 enable_fuzzy_grounding=cfg.enable_fuzzy_grounding,
             )
             engine.attach_grounding_bridge(bridge)
-
         # 6. Instantiate Executive Runtime and wire dual rhythms + classical reasoning CPU + SNN/Language subsystems
         from hbllm.hcir.kernel.executive_runtime import ExecutiveRuntime
         from hbllm.hcir.language.acquisition import LexiconAcquisitionLoop
@@ -309,11 +310,14 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                 neuromodulation=neuromod,
             )
         )
-        lex_acq = LexiconAcquisitionLoop(workspace.graph)
         services.reasoning_runtime = reasoning_rt
-        services.lexicon_acquisition = lex_acq
+        services.lexicon_acquisition = LexiconAcquisitionLoop(
+            workspace.graph,
+            workspace=workspace,
+            tiered_workspace=tiered_workspace,
+            tenant_id=cfg.tenant_id or "default",
+        )
         services.extensions["enable_fuzzy_reasoning"] = bool(cfg.enable_fuzzy_reasoning)
-
         if cfg.enable_autonomous_curiosity:
             from hbllm.hcir.capabilities.epistemic_curiosity import EpistemicCuriosityController
 
@@ -322,8 +326,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
                 tiered_workspace=tiered_workspace,
                 neuromodulation=neuromod,
             )
-            services.curiosity_controller = curiosity_ctrl
-            services.epistemic_curiosity = curiosity_ctrl
+            services.curiosity_controller = services.epistemic_curiosity = curiosity_ctrl
             for cap_name in ("knowledge.explain", "knowledge.explain_why", "knowledge.explain_how"):
                 for impl in services.capability_resolver.list_implementations(cap_name):
                     if hasattr(impl.executor, "_curiosity_controller"):
@@ -343,12 +346,7 @@ def build_cognitive_system(config: CognitiveSystemConfig | None = None) -> Cogni
             runtime.attach_library_learner(engine.library_learner)
             services.extensions["library_learner"] = engine.library_learner
 
-        logger.info(
-            "Cognitive system booted successfully (world_id=%s, seed=%s, verifier=ConstitutionalVerifier)",
-            cfg.world_id,
-            cfg.seed,
-        )
-
+        logger.info("Cognitive system booted (world=%s, seed=%s)", cfg.world_id, cfg.seed)
         system = CognitiveSystem(
             services=services,
             engine=engine,

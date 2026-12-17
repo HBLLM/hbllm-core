@@ -256,6 +256,7 @@ def test_all_other_native_crates_abi() -> None:
             "extract_propositions_text",
             "extract_propositions_batch",
             "match_construction_templates",
+            "match_construction_templates_bounded",
             "anti_unify_surface_pairs",
         ),
         hbllm_data_tools_rs: ("Deduplicator", "fast_clean_text", "fast_clean_batch"),
