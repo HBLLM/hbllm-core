@@ -332,11 +332,7 @@ class AbductionOperator:
                         modality="abductive",
                         authority="hypothesis",
                     ),
-                    truth_value=(
-                        EpistemicTruthValue.CONFLICTED
-                        if len(competing) > 1
-                        else EpistemicTruthValue.UNKNOWN
-                    ),
+                    truth_value=EpistemicTruthValue.UNKNOWN,
                     kind=ConclusionKind.HYPOTHESIS,
                     confidence=score,
                     evidence_ids=tuple(candidate.evidence_for),

@@ -787,6 +787,46 @@ class UnifiedReasoningRuntime:
         merged_provenance: list[ProvenanceChain] = []
         conflicts: list[dict[str, Any]] = []
 
+        _SUMMARY_REPORT_KEYS = frozenset(
+            {
+                "top_chains",
+                "chains_found",
+                "hypotheses",
+                "hypotheses_count",
+                "competing_alternatives",
+                "discriminating_observations",
+                "total_candidates",
+                "scenarios",
+                "scenarios_evaluated",
+                "interventions",
+                "interventions_evaluated",
+                "most_impactful",
+                "max_structural_impact",
+                "contradictions",
+                "contradictions_found",
+                "new_proposals",
+                "derived_count",
+                "derived_claims",
+                "derived_degrees",
+                "proof_dag",
+                "patterns_found",
+                "generalizations",
+                "generalization_details",
+                "distinct_clusters",
+                "entity_count",
+                "has_mechanism_support",
+                "support_mode",
+                "blocked_conjunctive_hyperedges",
+            }
+        )
+        _NON_SUPPRESSED_KINDS = frozenset(
+            {
+                ConclusionKind.HYPOTHESIS,
+                ConclusionKind.ANALOGICAL_PROPOSAL,
+                ConclusionKind.CONFLICT_RECORD,
+            }
+        )
+
         # ── 1. TypedConclusions merge (order-independent) ────────────
         tc_groups: dict[str, list[TypedConclusion]] = {}
         disputed_tx_digests: set[str] = set()
@@ -819,9 +859,12 @@ class UnifiedReasoningRuntime:
             ]
             fused_conf = self._fuse_dependent_confidences(conf_items)
 
-            if len(signatures) > 1 or any(
-                tc.truth_value == EpistemicTruthValue.CONFLICTED for tc in group
-            ):
+            is_conflict_record_only = all(tc.kind == ConclusionKind.CONFLICT_RECORD for tc in group)
+            is_proposal_only = all(tc.kind in _NON_SUPPRESSED_KINDS for tc in group)
+            if (
+                len(signatures) > 1
+                or any(tc.truth_value == EpistemicTruthValue.CONFLICTED for tc in group)
+            ) and not is_conflict_record_only:
                 alts = tuple(
                     sorted(
                         (
@@ -843,6 +886,11 @@ class UnifiedReasoningRuntime:
                     )
                 )
                 rep = group[0]
+                kept_proposal_ops = (
+                    tuple(op for tc in group for op in tc.proposed_transitions)
+                    if is_proposal_only
+                    else ()
+                )
                 merged_typed.append(
                     TypedConclusion(
                         identity=rep.identity,
@@ -856,7 +904,7 @@ class UnifiedReasoningRuntime:
                             sorted({tc.operator_id for tc in group if tc.operator_id})
                         ),
                         alternatives=alts,
-                        proposed_transitions=(),
+                        proposed_transitions=kept_proposal_ops,
                     )
                 )
                 conflicts.append(
@@ -868,9 +916,12 @@ class UnifiedReasoningRuntime:
                         "alternatives": list(alts),
                     }
                 )
-                for tc in group:
-                    for op in tc.proposed_transitions:
-                        disputed_tx_digests.add(self._canonical_json(op.model_dump(mode="json")))
+                if not is_proposal_only:
+                    for tc in group:
+                        for op in tc.proposed_transitions:
+                            disputed_tx_digests.add(
+                                self._canonical_json(op.model_dump(mode="json"))
+                            )
             else:
                 rep = group[0]
                 non_disputed_ops = tuple(op for tc in group for op in tc.proposed_transitions)
@@ -890,7 +941,7 @@ class UnifiedReasoningRuntime:
                         operator_id=",".join(
                             sorted({tc.operator_id for tc in group if tc.operator_id})
                         ),
-                        alternatives=(),
+                        alternatives=rep.alternatives,
                         proposed_transitions=non_disputed_ops,
                     )
                 )
@@ -951,6 +1002,16 @@ class UnifiedReasoningRuntime:
             distinct_vals = {self._canonical_json(v) for _r, v in entries}
             if len(distinct_vals) == 1:
                 merged_conclusions[k] = entries[0][1]
+            elif k in _SUMMARY_REPORT_KEYS or all(isinstance(v, list) for _r, v in entries):
+                ranked_entries = sorted(
+                    entries,
+                    key=lambda item: (
+                        -sanitize_unit_float(item[0].confidence, default=0.0),
+                        1 if item[0].operator_id == "snn_reasoning" else 0,
+                        item[0].operator_id,
+                    ),
+                )
+                merged_conclusions[k] = ranked_entries[0][1]
             else:
                 alts = [
                     {

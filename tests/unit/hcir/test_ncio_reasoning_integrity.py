@@ -803,3 +803,213 @@ def test_ncio_026_registry_rejects_nan_can_handle() -> None:
     prob = ReasoningProblem(problem_id="p_nan", problem_type=ProblemType.CUSTOM)
     ctx = CognitiveContext(graph_view=FrozenGraphView.from_graph(g), problem=prob)
     assert reg.select(prob, ctx) == []
+
+
+def test_ncio_006_causal_hyperedge_confounder_lag_and_convergent() -> None:
+    from hbllm.hcir.graph import EventNode, HCIREdge, HCIREdgeType, PhysicalEntityNode
+    from hbllm.hcir.reasoning.operators.causal import CausalOperator
+
+    op = CausalOperator(max_depth=4, min_probability=0.1)
+
+    # 1. Conjunctive hyperedge {A, B} -> C must NOT fire when only A is active in focus/evidence
+    g_hyp = CognitiveGraph()
+    for nid in ("A", "B", "C"):
+        g_hyp.add_node(PhysicalEntityNode(id=nid, entity_name=nid))
+    g_hyp.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["A", "B"], targets=["C"], weight=0.9)
+    )
+
+    prob_alone = ReasoningProblem(
+        problem_type=ProblemType.CAUSAL,
+        focus_node_ids=("A",),
+    )
+    res_alone = op.execute(
+        prob_alone,
+        CognitiveContext(graph_view=FrozenGraphView.from_graph(g_hyp), problem=prob_alone),
+    )
+    assert res_alone.status == ResultStatus.NO_RESULT
+    assert res_alone.conclusions.get("blocked_conjunctive_hyperedges")
+
+    # Both A and B present -> conjunctive hyperedge fires cleanly
+    prob_both = ReasoningProblem(
+        problem_type=ProblemType.CAUSAL,
+        focus_node_ids=("A",),
+        evidence_node_ids=("B",),
+    )
+    res_both = op.execute(
+        prob_both, CognitiveContext(graph_view=FrozenGraphView.from_graph(g_hyp), problem=prob_both)
+    )
+    assert res_both.status == ResultStatus.SUCCESS
+    assert any(tc.kind == ConclusionKind.CAUSAL_CLAIM for tc in res_both.typed_conclusions)
+
+    # 2. Backdoor confounder Z -> X and Z -> Y marks identifiability as confounded_backdoor (HYPOTHESIS, not CAUSAL_CLAIM)
+    g_conf = CognitiveGraph()
+    for nid in ("Z", "X", "Y"):
+        g_conf.add_node(PhysicalEntityNode(id=nid, entity_name=nid))
+    g_conf.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["Z"], targets=["X"], weight=0.8)
+    )
+    g_conf.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["Z"], targets=["Y"], weight=0.8)
+    )
+    g_conf.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["X"], targets=["Y"], weight=0.7)
+    )
+
+    prob_conf = ReasoningProblem(problem_type=ProblemType.CAUSAL, focus_node_ids=("X",))
+    res_conf = op.execute(
+        prob_conf,
+        CognitiveContext(graph_view=FrozenGraphView.from_graph(g_conf), problem=prob_conf),
+    )
+    assert res_conf.status == ResultStatus.SUCCESS
+    assert res_conf.conclusions["top_chains"][0]["identifiability"] == "confounded_backdoor"
+    assert "Z" in res_conf.conclusions["top_chains"][0]["confounders"]
+    assert res_conf.typed_conclusions[0].kind == ConclusionKind.HYPOTHESIS
+
+    # 3. Anti-causal EventNode temporal order (src.timestamp > tgt.timestamp) is rejected
+    g_lag = CognitiveGraph()
+    e_late = EventNode(id="e_late", event_kind="after", event_timestamp=100.0)
+    e_early = EventNode(id="e_early", event_kind="before", event_timestamp=10.0)
+    g_lag.add_node(e_late)
+    g_lag.add_node(e_early)
+    g_lag.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["e_late"], targets=["e_early"], weight=0.9)
+    )
+    prob_lag = ReasoningProblem(problem_type=ProblemType.CAUSAL, focus_node_ids=("e_late",))
+    res_lag = op.execute(
+        prob_lag, CognitiveContext(graph_view=FrozenGraphView.from_graph(g_lag), problem=prob_lag)
+    )
+    assert res_lag.status == ResultStatus.NO_RESULT
+
+
+def test_ncio_007_counterfactual_do_intervention_and_derived_sensitivity() -> None:
+    from hbllm.hcir.graph import (
+        EvidenceNode,
+        HCIREdge,
+        HCIREdgeType,
+        HypothesisNode,
+        PhysicalEntityNode,
+    )
+    from hbllm.hcir.reasoning.operators.counterfactual import CounterfactualOperator
+
+    op = CounterfactualOperator()
+    g = CognitiveGraph()
+    n_conf = PhysicalEntityNode(id="weather", entity_name="weather", properties={"state": "sunny"})
+    n_switch = PhysicalEntityNode(id="valve", entity_name="valve", properties={"state": "open"})
+    n_alarm = PhysicalEntityNode(id="alarm", entity_name="alarm", properties={"state": "off"})
+    g.add_node(n_conf)
+    g.add_node(n_switch)
+    g.add_node(n_alarm)
+    # Incoming edge weather -> valve must be mutilated under do(valve="closed")
+    g.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["weather"], targets=["valve"], weight=0.9)
+    )
+    g.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["valve"], targets=["alarm"], weight=0.85)
+    )
+
+    hyp = HypothesisNode(
+        claim="valve sealed tightly", uncertainty=UncertaintyVector(confidence=0.6)
+    )
+    ev = EvidenceNode(
+        claim_id="pressure_drop_observed",
+        source_uri="sensor://p1",
+        uncertainty=UncertaintyVector(confidence=0.72),
+    )
+    bel = BeliefNode(claim="system nominal", uncertainty=UncertaintyVector(confidence=0.8))
+    g.add_node(hyp)
+    g.add_node(ev)
+    g.add_node(bel)
+    g.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.SUPPORTS, sources=[hyp.id], targets=[bel.id], weight=0.7)
+    )
+
+    view = FrozenGraphView.from_graph(g)
+    before_hash = view.content_hash
+    prob = ReasoningProblem(
+        problem_type=ProblemType.COUNTERFACTUAL,
+        parameters=(("do", {"valve": "closed"}),),
+    )
+    res = op.execute(prob, CognitiveContext(graph_view=view, problem=prob))
+
+    assert view.content_hash == before_hash
+    assert res.status == ResultStatus.SUCCESS
+    assert res.conclusions["interventions_evaluated"] >= 1
+    assert any(tc.kind == ConclusionKind.INTERVENTION_OUTCOME for tc in res.typed_conclusions)
+    assert any(tc.kind == ConclusionKind.SENSITIVITY for tc in res.typed_conclusions)
+    # Confidence is derived from evidence/weights, never hardcoded 0.8
+    assert res.confidence != 0.8
+
+
+def test_ncio_017_analogy_role_preserving_hypothesis_only() -> None:
+    from hbllm.hcir.graph import HCIREdge, HCIREdgeType, PhysicalEntityNode
+    from hbllm.hcir.reasoning.operators.analogy import AnalogyOperator
+
+    g = CognitiveGraph()
+    for nid in ("sun", "planet", "nucleus", "electron"):
+        g.add_node(PhysicalEntityNode(id=nid, entity_name=nid))
+    # Directed asymmetric roles: sun ATTRACTS planet & planet SUPPORTS/PREDICTS/CAUSES...
+    g.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.SUPPORTS, sources=["sun"], targets=["planet"], weight=0.9)
+    )
+    g.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CAUSES, sources=["sun"], targets=["planet"], weight=0.9)
+    )
+    g.add_edge(
+        HCIREdge(
+            edge_type=HCIREdgeType.SUPPORTS, sources=["nucleus"], targets=["electron"], weight=0.85
+        )
+    )
+
+    prob = ReasoningProblem(
+        problem_type=ProblemType.ANALOGY,
+        focus_node_ids=("sun", "planet", "nucleus", "electron"),
+    )
+    op = AnalogyOperator()
+    res = op.execute(prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g), problem=prob))
+
+    assert res.status == ResultStatus.SUCCESS
+    # sun -> nucleus (outbound role preserved), planet -> electron (inbound role preserved)
+    assert res.conclusions["entity_mappings"]["sun"] == "nucleus"
+    assert res.conclusions["entity_mappings"]["planet"] == "electron"
+    # Transfers propose OBSERVED HypothesisNodes rather than authoritative ADD_EDGE CAUSES mutations
+    assert all(
+        tx.op == TransactionOp.ADD_NODE
+        and tx.node_data.get("lifecycle") == NodeLifecycle.OBSERVED.value
+        for tx in res.proposed_transitions
+    )
+    assert all(tc.kind == ConclusionKind.ANALOGICAL_PROPOSAL for tc in res.typed_conclusions)
+
+
+def test_ncio_contradiction_no_self_amplifying_loop() -> None:
+    from hbllm.hcir.graph import HCIREdge, HCIREdgeType
+    from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
+
+    g = CognitiveGraph()
+    b1 = BeliefNode(claim="door is locked", uncertainty=UncertaintyVector(confidence=0.9))
+    b2 = BeliefNode(claim="door is not locked", uncertainty=UncertaintyVector(confidence=0.9))
+    g.add_node(b1)
+    g.add_node(b2)
+    g.add_edge(
+        HCIREdge(edge_type=HCIREdgeType.CONTRADICTS, sources=[b1.id], targets=[b2.id], weight=0.95)
+    )
+
+    op = ContradictionOperator()
+    prob = ReasoningProblem(problem_type=ProblemType.CONTRADICTION)
+
+    # First run proposes ContradictionNode, does NOT re-propose already-present CONTRADICTS edge
+    res1 = op.execute(
+        prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g), problem=prob)
+    )
+    assert res1.status == ResultStatus.SUCCESS
+    assert all(tx.op != TransactionOp.ADD_EDGE for tx in res1.proposed_transitions)
+
+    # Apply proposed ContradictionNode to workspace graph cleanly and verify second run emits 0 new proposals
+    ws = HCIRWorkspaceState(graph=g)
+    ws.commit_operations(res1.proposed_transitions, author="contradiction_test")
+    res2 = op.execute(
+        prob, CognitiveContext(graph_view=FrozenGraphView.from_graph(g), problem=prob)
+    )
+    assert res2.conclusions["contradictions_found"] >= 1
+    assert res2.conclusions["new_proposals"] == 0
+    assert res2.proposed_transitions == []
