@@ -321,12 +321,28 @@ class HCIRGateway:
         ]
         if is_negated:
             tags.append("negated")
+        ev_props: dict[str, Any] = {}
+        frame_mir = getattr(frame, "meaning_ir", None)
+        if frame_mir is not None:
+            from hbllm.hcir.language.core.meaning_reasoning import (
+                build_meaning_ir_evidence_properties,
+            )
+
+            ev_props = build_meaning_ir_evidence_properties(
+                frame_mir,
+                bindings=dict(getattr(grounded, "meaning_ir_bindings", {}) or {}),
+                grounding_status=(
+                    "grounded" if getattr(grounded, "grounding_success", False) else "unresolved"
+                ),
+                unresolved_mentions=list(getattr(grounded, "unresolved_mentions", ()) or ()),
+            )
         evidence = EvidenceNode(
             claim_id=claim_str,
             methodology=f"language_assertion:{frame.metadata.language}:{claim_str}",
             confidence=0.85,
             source_uri=f"language://{frame.metadata.language}/{speaker}/{frame.metadata.utterance_id}",
             tags=tags,
+            properties=ev_props,
             scope=Scope(tenant_id=tenant_id),
         )
 
@@ -972,11 +988,12 @@ class HCIRGateway:
         meaning: Any,
         *,
         turn_context: Any | None = None,
+        grounded: Any | None = None,
     ) -> tuple[str, Any, str | None]:
         """Lower a compositional MeaningIR into typed HCIR evidence/queries safely."""
         from hbllm.hcir.language.core.meaning_lowering import lower_meaning_ir
 
-        return lower_meaning_ir(self, meaning, turn_context=turn_context)
+        return lower_meaning_ir(self, meaning, turn_context=turn_context, grounded=grounded)
 
     # ── Query: Epistemic State Resolution ─────────────────────────────
 
@@ -1008,6 +1025,22 @@ class HCIRGateway:
     def process_query(self, grounded: GroundedSemanticFrame) -> CognitiveEpistemicState:
         """Query HCIR world model and epistemics for a grounded question."""
         frame = grounded.frame
+
+        # 0a. Compositional / persisted MeaningIR reasoning (quantifiers, OR, reports, temporal, units)
+        from dataclasses import replace as _dc_replace
+
+        from hbllm.hcir.language.core.meaning_reasoning import evaluate_meaning_query
+
+        tenant_id = getattr(self._workspace, "tenant_id", None) or "default"
+        mir_eval = evaluate_meaning_query(
+            self,
+            meaning=getattr(frame, "meaning_ir", None),
+            frame=frame,
+            tenant_id=tenant_id,
+        )
+        if mir_eval is not None:
+            ans_text, ep_res = mir_eval
+            return _dc_replace(ep_res, raw_belief_value=ans_text)
 
         # 0. Specialized query routing
         if frame.query_target == "verification":

@@ -352,6 +352,13 @@ class GroundingResolver:
                     # CONCEPTUAL / SVO QUERY: allow persistent conceptual/SVO resolution
                     elif is_conceptual_query:
                         pass
+                    elif frame.frame_type == FrameType.QUERY and any(
+                        ref.concept_name.lower() in (getattr(ev, "claim_id", "") or "").lower()
+                        for ev in self._graph.nodes_by_type(HCIRNodeType.EVIDENCE)
+                        if isinstance(getattr(ev, "properties", None), dict)
+                        and "meaning_ir_json" in ev.properties
+                    ):
+                        pass
                     else:
                         # QUERY: Strict grounding
                         grounded.grounding_success = False
@@ -717,3 +724,253 @@ class GroundingResolver:
             entity.id,
         )
         return entity
+
+    def ground_meaning_ir(
+        self,
+        meaning: Any,
+        frame: SemanticFrame,
+        *,
+        turn_context: Any | None = None,
+        reference_resolver: Any | None = None,
+    ) -> GroundedSemanticFrame:
+        """Recursively ground every EntitySpec/target in a compositional MeaningIR.
+
+        Never stamps ``grounding_success=True`` solely because parsing completed:
+        - Resolves anaphoric references via ``reference_resolver`` (detecting ambiguity
+          and failing closed on dangling anaphors).
+        - Detects ambiguous physical entity matches across subclauses.
+        - Fails closed when executable commands target unresolved concrete entities.
+        - Populates ``meaning_ir_bindings`` and ``unresolved_mentions`` honestly.
+        """
+        from hbllm.hcir.language.core.meaning_ir import (
+            ComparisonSpec,
+            CompoundClause,
+            ConditionalClause,
+            EntitySpec,
+            IllocutionaryAct,
+            InstructionPlanIR,
+            PropositionIR,
+            QuestionSpec,
+            QuotationAttribution,
+        )
+
+        grounded = GroundedSemanticFrame(frame=frame)
+        ref_res = reference_resolver or self._ref_resolver
+        lang = getattr(meaning, "language", None) or getattr(
+            getattr(frame, "metadata", None), "language", "en"
+        )
+        lex_rules = _merged_fuzzy_lexical_rules(str(lang or "en"))
+
+        collected: list[tuple[str, str, EntitySpec, bool]] = []
+
+        def _walk(node: Any, *, in_exec_cmd: bool = False) -> None:
+            if isinstance(node, PropositionIR):
+                for rname, ent in node.roles:
+                    collected.append(("prop", rname, ent, False))
+            elif isinstance(node, CompoundClause):
+                for op in node.operands:
+                    _walk(op, in_exec_cmd=in_exec_cmd)
+            elif isinstance(node, ConditionalClause):
+                _walk(node.condition, in_exec_cmd=False)
+                _walk(node.consequent, in_exec_cmd=False)
+                if node.alternative is not None:
+                    _walk(node.alternative, in_exec_cmd=False)
+            elif isinstance(node, QuotationAttribution):
+                collected.append(("quotation", "agent", node.speaker_ref, False))
+                if node.addressee_ref is not None:
+                    collected.append(("quotation", "recipient", node.addressee_ref, False))
+                _walk(node.embedded_meaning, in_exec_cmd=False)
+            elif isinstance(node, ComparisonSpec):
+                collected.append(("compare", "theme", node.left_ref, False))
+                if node.right_ref is not None:
+                    collected.append(("compare", "patient", node.right_ref, False))
+            elif isinstance(node, QuestionSpec):
+                if node.body is not None:
+                    _walk(node.body, in_exec_cmd=False)
+            elif isinstance(node, InstructionPlanIR):
+                is_live = bool(
+                    node.is_executable and not node.is_hypothetical and not node.is_reported
+                )
+                for tgt in node.target_specs:
+                    collected.append(("command", "patient", tgt, is_live))
+                if node.destination_spec is not None:
+                    collected.append(("command", "destination", node.destination_spec, is_live))
+
+        _walk(meaning.root)
+
+        anaphor_words = {"it", "this", "that", "they", "them", "he", "she", "him", "her"}
+        role_map = {
+            "theme": ThematicRole.THEME,
+            "agent": ThematicRole.AGENT,
+            "patient": ThematicRole.PATIENT,
+            "location": ThematicRole.LOCATION,
+            "destination": ThematicRole.DESTINATION,
+            "recipient": ThematicRole.RECIPIENT,
+            "instrument": ThematicRole.INSTRUMENT,
+        }
+        has_ev_or_concept = lambda cname: bool(  # noqa: E731
+            cname
+            and any(
+                cname.lower()
+                in (getattr(n, "concept_name", "").lower(), getattr(n, "label", "").lower())
+                or cname.lower() in str(getattr(n, "claim_id", "")).lower()
+                for n in list(self._graph.nodes_by_type(HCIRNodeType.GROUNDED_CONCEPT))
+                + list(self._graph.nodes_by_type(HCIRNodeType.CONCEPT))
+                + list(self._graph.nodes_by_type(HCIRNodeType.EVIDENCE))
+            )
+        )
+
+        is_assertion_act = getattr(meaning, "illocutionary_act", None) in (
+            IllocutionaryAct.ASSERT,
+            IllocutionaryAct.QUOTATION,
+            IllocutionaryAct.HYPOTHETICAL,
+        )
+
+        for ctx_kind, rname, ent, is_live_cmd in collected:
+            if ent.specifier == "numeric" or ent.ref_id.startswith(("?dim", "?q")):
+                continue
+            cname = (ent.concept_name or ent.raw_text or "").strip()
+            if not cname:
+                continue
+            role_enum = role_map.get(rname, ThematicRole.THEME)
+            ref = EntityReference(
+                concept_name=cname,
+                properties=dict(ent.properties),
+                specifier=ent.specifier,
+                raw_text=ent.raw_text or cname,
+            )
+
+            # 1. Anaphor resolution
+            if ent.specifier == "anaphoric" or cname.lower() in anaphor_words:
+                rank_res = ref_res.resolve_anaphor_ranked(ref, turn_context=turn_context)
+                if rank_res.is_ambiguous:
+                    grounded.candidate_entities[role_enum] = [
+                        c.entity.entity_id for c in rank_res.candidates
+                    ]
+                    grounded.grounding_candidates[role_enum] = [
+                        {
+                            "entity_id": c.entity.entity_id,
+                            "concept_name": c.entity.concept_name,
+                            "score": c.score,
+                            "reasons": list(c.reasons),
+                        }
+                        for c in rank_res.candidates
+                    ]
+                    grounded.unresolved_mentions.append(cname)
+                    grounded.grounding_success = False
+                    grounded.grounding_error = LanguageErrorType.AMBIGUOUS_REFERENCE
+                    grounded.grounding_error_detail = (
+                        f"Anaphoric reference '{cname}' is ambiguous across "
+                        f"{[c.entity.concept_name for c in rank_res.candidates]}."
+                    )
+                    return grounded
+                if rank_res.resolved is not None and self._graph.get_node(
+                    rank_res.resolved.entity_id
+                ):
+                    grounded.meaning_ir_bindings[ent.ref_id] = rank_res.resolved.entity_id
+                    if role_enum not in grounded.grounded_entities:
+                        grounded.grounded_entities[role_enum] = rank_res.resolved.entity_id
+                    continue
+                if rank_res.resolved is not None and rank_res.resolved.concept_name:
+                    grounded.meaning_ir_bindings[ent.ref_id] = rank_res.resolved.entity_id
+                    continue
+                grounded.unresolved_mentions.append(cname)
+                grounded.grounding_success = False
+                grounded.grounding_error = LanguageErrorType.GROUNDING_FAILED
+                grounded.grounding_error_detail = f"Anaphoric reference '{cname}' in compositional utterance could not be resolved."
+                return grounded
+
+            # 2. Match existing physical entities in graph
+            matching_entities: list[PhysicalEntityNode] = [
+                n
+                for n in self._graph.nodes_by_type(HCIRNodeType.PHYSICAL_ENTITY)
+                if isinstance(n, PhysicalEntityNode)
+                and self._entity_matches_reference(n, ref, lex_rules=lex_rules)
+            ]
+            if (
+                len(matching_entities) > 1
+                and ent.specifier == "definite"
+                and ent.quantifier is None
+                and not ent.is_generic
+            ):
+                ranked, scores, has_sig = self._score_candidate_referents(
+                    frame=frame,
+                    role=role_enum,
+                    ref=ref,
+                    candidates=matching_entities,
+                    grounded=grounded,
+                    lex_rules=lex_rules,
+                )
+                top_deg = scores[0] if scores else 0.0
+                sec_deg = scores[1] if len(scores) > 1 else 0.0
+                if not (
+                    has_sig
+                    and top_deg >= self._min_referent_degree
+                    and (top_deg - sec_deg) >= self._ambiguity_tie_margin
+                ):
+                    grounded.candidate_entities[role_enum] = [e.id for e in ranked]
+                    grounded.grounding_candidates[role_enum] = [
+                        {
+                            "entity_id": e.id,
+                            "entity_type": e.entity_type,
+                            "score": float(scores[idx]) if idx < len(scores) else 0.5,
+                            "reasons": [f"role={rname}", f"clause={ctx_kind}"],
+                        }
+                        for idx, e in enumerate(ranked)
+                    ]
+                    grounded.unresolved_mentions.append(cname)
+                    grounded.grounding_success = False
+                    grounded.grounding_error = LanguageErrorType.AMBIGUOUS_REFERENCE
+                    grounded.grounding_error_detail = f"Reference '{cname}' in compositional utterance is ambiguous ({len(ranked)} candidates)."
+                    return grounded
+                matching_entities = [ranked[0]]
+
+            if matching_entities:
+                chosen = matching_entities[0]
+                grounded.meaning_ir_bindings[ent.ref_id] = chosen.id
+                if role_enum not in grounded.grounded_entities:
+                    grounded.grounded_entities[role_enum] = chosen.id
+                grounded.pending_mentions.append(
+                    (chosen.id, ent.concept_name or chosen.entity_type, dict(ent.properties))
+                )
+                continue
+
+            if has_ev_or_concept(cname):
+                grounded.meaning_ir_bindings[ent.ref_id] = f"concept:{cname.lower()}"
+                continue
+
+            # Unresolved non-generic mention
+            is_generic_class = bool(
+                ent.is_generic
+                or (
+                    ent.quantifier is not None
+                    and ent.quantifier.kind.value
+                    in ("universal", "negative", "generic", "indefinite")
+                )
+            )
+            if not is_generic_class:
+                grounded.unresolved_mentions.append(cname)
+                if is_live_cmd and ent.specifier == "definite":
+                    grounded.grounding_success = False
+                    grounded.grounding_error = LanguageErrorType.GROUNDING_FAILED
+                    grounded.grounding_error_detail = (
+                        f"Command target '{cname}' could not be grounded to any entity or concept."
+                    )
+                    return grounded
+                if ctx_kind == "compare" and meaning.illocutionary_act == IllocutionaryAct.QUERY:
+                    # Dimensional query can still evaluate honestly to is_known=False (insufficient evidence),
+                    # while keeping unresolved_mentions explicit unless physical ambiguity occurred.
+                    pass
+                elif (
+                    not is_assertion_act
+                    and not (
+                        ctx_kind == "compare"
+                        and getattr(meaning, "illocutionary_act", None) == IllocutionaryAct.COMPARE
+                    )
+                    and rname not in ("dimension", "value")
+                ):
+                    # Keep conceptual/evidence queries flowing to MeaningIR evaluator while marking unresolved_mentions
+                    pass
+
+        grounded.grounding_success = True
+        return grounded

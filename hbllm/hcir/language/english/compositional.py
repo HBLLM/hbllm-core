@@ -80,6 +80,37 @@ _COMPARE_RE = re.compile(
     r"^\s*(?:please\s+)?compare\s+(.+?)\s+(?:and|with|to)\s+(.+?)(?:\s+(without\s+.+?))?[.!?]*$",
     re.IGNORECASE,
 )
+_REPORTED_YN_RE = re.compile(
+    r"^\s*(?:did|does)\s+([A-Z]?[a-zA-Z0-9_-]+)\s+(say|tell|ask|report|mention|write)\s+"
+    r"(?:(?:to\s+)?([A-Z]?[a-zA-Z0-9_-]+)\s+)?(that|if|whether)\s+(.+?)\s*\?*$",
+    re.IGNORECASE,
+)
+_DIM_ADJ_MAP: dict[str, str] = {
+    "long": "length",
+    "wide": "width",
+    "tall": "height",
+    "high": "height",
+    "heavy": "mass",
+    "dense": "density",
+    "hot": "temperature",
+    "warm": "temperature",
+    "cold": "temperature",
+    "cool": "temperature",
+    "fast": "speed",
+    "old": "age",
+}
+_MEASUREMENT_OF_RE = re.compile(
+    r"^\s*(?:the\s+)?(length|width|height|mass|weight|density|temperature|speed|velocity|volume|pressure|voltage|duration|age|size)\s+of\s+(.+?)\s+(?:is|was)\s+(-?\d+(?:\.\d+)?)\s*([a-zA-Z°/%^][a-zA-Z°/%^0-9-]*)[.!?]*$",
+    re.IGNORECASE,
+)
+_MEASUREMENT_SUBJ_DIM_RE = re.compile(
+    r"^\s*(.+?)\s+(?:has\s+)?(length|width|height|mass|weight|density|temperature|speed|velocity|volume|pressure|voltage|duration|age|size)(?:\s+of|\s+is|\s+was)?\s+(-?\d+(?:\.\d+)?)\s*([a-zA-Z°/%^][a-zA-Z°/%^0-9-]*)[.!?]*$",
+    re.IGNORECASE,
+)
+_MEASUREMENT_ADJ_RE = re.compile(
+    r"^\s*(.+?)\s+(?:is|are|was|were)\s+(-?\d+(?:\.\d+)?)\s*([a-zA-Z°/%^][a-zA-Z°/%^0-9-]*)\s+(long|wide|tall|high|heavy|hot|cold|warm|cool|dense|fast|old)[.!?]*$",
+    re.IGNORECASE,
+)
 _COMPARE_YN_RE = re.compile(
     r"^\s*(?:is|are|was|were)\s+(.+?)\s+(?:(slightly|somewhat|very|much|far|marginally)\s+)?"
     r"(smaller|larger|bigger|taller|shorter|wider|narrower|longer|heavier|lighter|faster|"
@@ -506,6 +537,124 @@ def analyze_english_meaning(
             token_coverage=1.0,
             confidence=0.95,
             derivation=("universal_except_clause",),
+            tokenization=tok_result,
+        )
+
+    # 3b. Reported-speech verification question ("Did Alice say that the valve is open?")
+    m_rep_yn = (
+        _REPORTED_YN_RE.match(cleaned_raw)
+        if cleaned_raw[:5].lower().startswith(("did ", "does "))
+        else None
+    )
+    if m_rep_yn:
+        spk_w, rverb, addr_w, comp_w, tail_clause = m_rep_yn.groups()
+        inner_res = analyze_english_meaning(parser, tail_clause, depth=depth + 1)
+        if inner_res.primary_meaning is not None and inner_res.status == ParseStatus.COMPLETE:
+            q_attr = QuotationAttribution(
+                speaker_ref=_extract_np_spec(spk_w, "?spk"),
+                reporting_verb=rverb.lower(),
+                embedded_meaning=inner_res.primary_meaning.root,
+                addressee_ref=_extract_np_spec(addr_w, "?addr") if addr_w else None,
+                tense="past" if cleaned_raw.lower().startswith("did ") else "present",
+                is_question_report=comp_w.lower() in ("if", "whether"),
+                span=full_span,
+            )
+            q_spec = QuestionSpec(
+                question_kind="yes_no",
+                query_target="quotation_verification",
+                target_variables=("?spk",),
+                body=q_attr,
+                span=full_span,
+            )
+            mir = MeaningIR(
+                meaning_id=_mid(cleaned_raw, "rep_yn"),
+                illocutionary_act=IllocutionaryAct.QUERY,
+                raw_text=cleaned_raw,
+                language="en",
+                root=q_spec,
+                source_spans=(full_span,),
+                confidence=round(min(0.95, inner_res.confidence), 4),
+            )
+            return ParseResult(
+                raw_text=text,
+                language="en",
+                status=ParseStatus.COMPLETE,
+                primary_meaning=mir,
+                consumed_spans=(full_span,),
+                token_coverage=1.0,
+                confidence=mir.confidence,
+                derivation=("quotation_yn_question",),
+                tokenization=tok_result,
+            )
+
+    # 3c. Quantitative dimensional measurement ("Pipe A length is 2 m.", "Pipe A is 2 m long.")
+    has_digit = any(ch.isdigit() for ch in cleaned_raw)
+    m_meas_of = _MEASUREMENT_OF_RE.match(cleaned_raw) if has_digit else None
+    m_meas_sd = (
+        _MEASUREMENT_SUBJ_DIM_RE.match(cleaned_raw) if (has_digit and not m_meas_of) else None
+    )
+    m_meas_adj = (
+        _MEASUREMENT_ADJ_RE.match(cleaned_raw)
+        if (has_digit and not m_meas_of and not m_meas_sd)
+        else None
+    )
+    meas_parts: tuple[str, str, float, str] | None = None
+    if m_meas_of:
+        dim_w, subj_s, num_s, unit_s = m_meas_of.groups()
+        meas_parts = (subj_s, dim_w.lower(), float(num_s), unit_s)
+    elif m_meas_sd:
+        subj_s, dim_w, num_s, unit_s = m_meas_sd.groups()
+        meas_parts = (subj_s, dim_w.lower(), float(num_s), unit_s)
+    elif m_meas_adj:
+        subj_s, num_s, unit_s, adj_w = m_meas_adj.groups()
+        meas_parts = (subj_s, _DIM_ADJ_MAP.get(adj_w.lower(), adj_w.lower()), float(num_s), unit_s)
+    if meas_parts is not None:
+        m_subj_s, m_dim, m_val, m_unit = meas_parts
+        subj_spec = _extract_np_spec(m_subj_s, "?x0")
+        dim_spec = EntitySpec(
+            ref_id="?dim0",
+            concept_name=m_dim,
+            specifier="generic",
+            is_generic=True,
+            properties=(("dimension", m_dim),),
+        )
+        val_spec = EntitySpec(
+            ref_id="?q0",
+            concept_name=f"{m_val:g} {m_unit}",
+            specifier="numeric",
+            quantifier=QuantifierScope(
+                kind=QuantifierKind.NUMERIC,
+                variable="?q0",
+                quantity=QuantitySpec(value=m_val, comparator="exact", unit=m_unit),
+            ),
+            properties=(("dimension", m_dim), ("unit", m_unit), ("value", str(m_val))),
+        )
+        prop_meas = PropositionIR(
+            prop_id="?m0",
+            predicate="has_measurement",
+            roles=(("theme", subj_spec), ("dimension", dim_spec), ("value", val_spec)),
+            tense="past" if " was " in cleaned_raw.lower() else "present",
+            span=full_span,
+        )
+        mir = MeaningIR(
+            meaning_id=_mid(cleaned_raw, "measure"),
+            illocutionary_act=IllocutionaryAct.ASSERT,
+            raw_text=cleaned_raw,
+            language="en",
+            root=prop_meas,
+            tense=prop_meas.tense,
+            source_spans=(full_span,),
+            confidence=0.95,
+        )
+        return ParseResult(
+            raw_text=text,
+            language="en",
+            status=ParseStatus.COMPLETE,
+            primary_meaning=mir,
+            consumed_spans=(full_span,),
+            token_coverage=1.0,
+            confidence=0.95,
+            derivation=("dimensional_measurement",),
             tokenization=tok_result,
         )
 

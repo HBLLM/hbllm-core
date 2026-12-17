@@ -141,6 +141,26 @@ class EnglishRealizer:
         pred = epistemic_state.target_predicate
         q_target = original_frame.query_target if original_frame else None
         is_verification = bool(original_frame and q_target == "verification")
+        if (
+            isinstance(epistemic_state.raw_belief_value, str)
+            and epistemic_state.raw_belief_value
+            and (epistemic_state.provenance or "").startswith(
+                (
+                    "meaning_ir_",
+                    "quantifier_",
+                    "partial_quantifier_",
+                    "disjunctive_",
+                    "temporal_",
+                    "conditional_",
+                    "attributed_",
+                    "reported_",
+                    "dimensional_",
+                    "incompatible_dimensions",
+                    "insufficient_dimensional_evidence",
+                )
+            )
+        ):
+            return epistemic_state.raw_belief_value
 
         decision = self._policy.decide(epistemic_state, is_verification=is_verification)
         level = decision.level

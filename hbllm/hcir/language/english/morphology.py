@@ -713,6 +713,17 @@ class EnglishMorphology:
                         features={},
                     )
                     continue
+                if (
+                    k + 1 < len(content_idxs)
+                    and out[content_idxs[k + 1]].pos == EnglishPOS.NOUN
+                    and (
+                        tok.pos == EnglishPOS.ADJ
+                        or self._has_alt_pos(tok, EnglishPOS.ADJ)
+                        or (tok.pos == EnglishPOS.VERB and tok.features.get("tense") == "past")
+                    )
+                ):
+                    out[idx] = self._with_pos(tok, EnglishPOS.ADJ)
+                    continue
                 if self._has_alt_pos(tok, EnglishPOS.NOUN) or tok.pos == EnglishPOS.VERB:
                     next_is_noun = (
                         k + 1 < len(content_idxs)
@@ -748,6 +759,12 @@ class EnglishMorphology:
                     EnglishPOS.PRON,
                     EnglishPOS.WH,
                 )
+            ):
+                out[idx] = self._with_pos(tok, EnglishPOS.NOUN)
+            elif (
+                prev_tok.pos == EnglishPOS.NOUN
+                and tok.surface in ("A", "B", "C", "D", "X", "Y", "Z")
+                and tok.surface.isupper()
             ):
                 out[idx] = self._with_pos(tok, EnglishPOS.NOUN)
 

@@ -1,136 +1,110 @@
-"""Compositional MeaningIR Lowering into Typed HCIR Nodes & Read-Only Queries (ADR 0019)."""
+"""Safe compositional MeaningIR lowering into HCIR evidence and typed reasoning (FINAL-02)."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from hbllm.hcir.graph import EvidenceNode
+from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
+from hbllm.hcir.language.core.meaning_ir import (
+    ComparisonSpec,
+    CompoundClause,
+    ConditionalClause,
+    ConditionalKind,
+    InstructionPlanIR,
+    LogicalOperator,
+    MeaningIR,
+    PropositionIR,
+    QuantifierKind,
+    QuestionSpec,
+    QuotationAttribution,
+)
+from hbllm.hcir.language.core.meaning_reasoning import (
+    build_meaning_ir_evidence_properties,
+    evaluate_meaning_query,
+)
+from hbllm.hcir.types import Scope
+
 
 def lower_meaning_ir(
     gateway: Any,
-    meaning: Any,
+    meaning: MeaningIR,
     *,
     turn_context: Any | None = None,
+    grounded: Any | None = None,
 ) -> tuple[str, Any, str | None]:
-    """Lower a compositional MeaningIR into typed HCIR evidence/queries safely.
+    """Lower a compositional MeaningIR into lossless HCIR evidence or typed query evaluation.
 
-    Never executes commands embedded in ConditionalClause, QuotationAttribution,
-    or non-executable InstructionPlanIR (Meaning != Permission).
-    Returns ``(response_text, epistemic_state, committed_node_id)``.
+    Preserves complete canonical MeaningIR (`schema_version`, children, variables, scope,
+    modality, tense, polarity, quantities/units, constraints, spans, attribution, and
+    grounding bindings) on every committed EvidenceNode without lossy flattening.
     """
-    from hbllm.hcir.graph import EvidenceNode
-    from hbllm.hcir.language.core.epistemic_policy import CognitiveEpistemicState
-    from hbllm.hcir.language.core.meaning_ir import (
-        ComparisonSpec,
-        CompoundClause,
-        ConditionalClause,
-        ConditionalKind,
-        IllocutionaryAct,
-        InstructionPlanIR,
-        PropositionIR,
-        QuantifierKind,
-        QuestionSpec,
-        QuotationAttribution,
+    tenant_id = (
+        (getattr(turn_context, "tenant_id", None) if turn_context is not None else None)
+        or getattr(gateway._workspace, "tenant_id", None)
+        or "default"
     )
-    from hbllm.hcir.types import Scope
+    speaker = getattr(turn_context, "speaker_id", "human") if turn_context is not None else "human"
+    bindings = (
+        dict(getattr(grounded, "meaning_ir_bindings", {}) or {}) if grounded is not None else {}
+    )
+    unresolved = (
+        list(getattr(grounded, "unresolved_mentions", ()) or ()) if grounded is not None else []
+    )
+    grounding_status = (
+        "unresolved"
+        if (grounded is not None and not getattr(grounded, "grounding_success", True))
+        else ("partial" if unresolved else "grounded")
+    )
 
-    root = meaning.root
-    speaker = turn_context.speaker_id if turn_context is not None else "human"
-    digest = meaning.canonical_digest()
-    workspace = gateway._workspace
-    graph = gateway._graph
-
-    def _commit_ev(
-        claim_text: str,
-        tags: list[str],
-        props: dict[str, Any],
-    ) -> str:
-        tenant_id = getattr(workspace, "tenant_id", None) or "default"
+    def _commit_ev(claim: str, tags: list[str], props: dict[str, Any], conf: float = 0.85) -> str:
+        full_props = build_meaning_ir_evidence_properties(
+            meaning,
+            bindings=bindings,
+            grounding_status=grounding_status,
+            unresolved_mentions=unresolved,
+        )
+        full_props.update(props)
         ev = EvidenceNode(
-            claim_id=claim_text,
-            methodology=f"meaning_ir:{meaning.language}:{claim_text[:80]}",
-            confidence=float(meaning.confidence),
+            claim_id=claim,
+            methodology=f"meaning_ir:{meaning.schema_version}:{claim}",
+            confidence=conf,
             source_uri=f"language://{meaning.language}/{speaker}/{meaning.meaning_id}",
             tags=["language_evidence", meaning.language, speaker, *tags],
+            properties=full_props,
             scope=Scope(tenant_id=tenant_id),
-            properties={
-                "meaning_digest": digest,
-                "schema_version": meaning.schema_version,
-                "raw_text": meaning.raw_text,
-                **props,
-            },
         )
         gateway._commit_node(ev, turn_context=turn_context)
-        return ev.id
+        return str(ev.id)
 
-    if isinstance(root, ComparisonSpec) or (
-        isinstance(root, QuestionSpec) and isinstance(root.body, ComparisonSpec)
-    ):
-        cmp_node = root if isinstance(root, ComparisonSpec) else root.body
-        assert isinstance(cmp_node, ComparisonSpec)
-        is_q = isinstance(root, QuestionSpec)
-        l_name = (
-            (cmp_node.left_ref.concept_name or cmp_node.left_ref.raw_text or "").strip().lower()
+    root = meaning.root
+
+    if isinstance(root, (ComparisonSpec, QuestionSpec)):
+        res = evaluate_meaning_query(gateway, meaning=meaning, tenant_id=tenant_id)
+        if res is not None:
+            return res[0], res[1], None
+        ep_unk = CognitiveEpistemicState(
+            target_predicate="meaning_ir_query",
+            target_subject=meaning.raw_text.strip(),
+            confidence=0.0,
+            uncertainty=1.0,
+            is_known=False,
+            provenance="meaning_ir_insufficient_evidence",
         )
-        r_name = (
-            (cmp_node.right_ref.concept_name or cmp_node.right_ref.raw_text or "").strip().lower()
-            if cmp_node.right_ref
-            else ""
-        )
-        matches_left = [
-            getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))
-            for n in graph.nodes.values()
-            if l_name
-            and l_name
-            in str(getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))).lower()
-            and (not is_q or cmp_node.dimension in str(getattr(n, "claim_id", "")).lower())
-        ]
-        matches_right = [
-            getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))
-            for n in graph.nodes.values()
-            if r_name
-            and r_name
-            in str(getattr(n, "claim_id", getattr(n, "statement", getattr(n, "label", "")))).lower()
-            and (not is_q or cmp_node.dimension in str(getattr(n, "claim_id", "")).lower())
-        ]
-        has_evidence = (
-            bool(matches_left and matches_right) if is_q else bool(matches_left or matches_right)
-        )
-        if has_evidence:
-            l_desc = matches_left[0] if matches_left else f"no recorded details for {l_name}"
-            r_desc = matches_right[0] if matches_right else f"no recorded details for {r_name}"
-            resp = f"Read-only comparison ({l_name} vs {r_name}): {l_desc}; {r_desc}."
-        elif is_q:
-            resp = (
-                f"I do not have enough evidence to determine whether '{l_name}' is "
-                f"{cmp_node.dimension} than '{r_name}'."
-            )
-        else:
-            resp = (
-                f"I do not have sufficient stored details to compare "
-                f"'{l_name or 'item_1'}' and '{r_name or 'item_2'}' (read-only)."
-            )
-        ep = CognitiveEpistemicState(
-            target_predicate="comparison",
-            target_subject=f"{l_name} vs {r_name}".strip(),
-            confidence=0.88 if has_evidence else 0.15,
-            uncertainty=0.12 if has_evidence else 0.85,
-            support_count=len(matches_left) + len(matches_right),
-            is_known=has_evidence,
-            provenance="read_only_meaning_ir_compare",
-        )
-        return resp, ep, None
+        return "I do not have enough verified evidence to answer that.", ep_unk, None
 
     if isinstance(root, QuotationAttribution):
-        spk = (root.speaker_ref.concept_name or root.speaker_ref.raw_text or speaker).strip()
+        spk = root.speaker_ref.concept_name or root.speaker_ref.raw_text or "someone"
         ev_id = _commit_ev(
             meaning.raw_text.strip(),
-            ["reported_speech", f"speaker:{spk}"],
+            ["quotation_attribution", spk.lower()],
             {
-                "illocutionary_act": IllocutionaryAct.QUOTATION.value,
                 "reported_speaker": spk,
                 "reporting_verb": root.reporting_verb,
                 "is_executable": False,
+                "embedded_truth_asserted": False,
             },
+            conf=0.80,
         )
         ep = CognitiveEpistemicState(
             target_predicate=f"reported:{root.reporting_verb}",
@@ -152,6 +126,7 @@ def lower_meaning_ir(
                 "conditional_kind": root.kind.value,
                 "is_executable": False,
                 "illocutionary_act": meaning.illocutionary_act.value,
+                "embedded_truth_asserted": not is_hyp,
             },
         )
         ep = CognitiveEpistemicState(
@@ -172,7 +147,11 @@ def lower_meaning_ir(
 
     if isinstance(root, PropositionIR):
         theme = root.get_role("theme") or root.get_role("agent")
-        subj_name = theme.concept_name if theme and theme.concept_name else "entity"
+        subj_name = (
+            (theme.concept_name or theme.raw_text)
+            if theme and (theme.concept_name or theme.raw_text)
+            else "entity"
+        )
         q_kind = (
             theme.quantifier.kind.value if theme and theme.quantifier else QuantifierKind.NONE.value
         )
@@ -187,6 +166,7 @@ def lower_meaning_ir(
                 "polarity": root.polarity,
                 "constraints": [c.description for c in root.constraints],
             },
+            conf=0.92,
         )
         ep = CognitiveEpistemicState(
             target_predicate=root.predicate,
@@ -200,10 +180,16 @@ def lower_meaning_ir(
         return "Understood.", ep, ev_id
 
     if isinstance(root, CompoundClause):
+        is_or = root.operator == LogicalOperator.OR
         ev_id = _commit_ev(
             meaning.raw_text.strip(),
             ["compound_clause", f"op:{root.operator.value}"],
-            {"operator": root.operator.value, "operand_count": len(root.operands)},
+            {
+                "operator": root.operator.value,
+                "operand_count": len(root.operands),
+                "embedded_truth_asserted": not is_or,
+            },
+            conf=0.90,
         )
         ep = CognitiveEpistemicState(
             target_predicate=f"compound:{root.operator.value}",

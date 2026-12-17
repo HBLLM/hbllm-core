@@ -59,7 +59,8 @@ def run_meaning_ir_dev_eval(
     core_ok = 0
     unseen_total = 0
     unseen_ok = 0
-    t0 = time.monotonic()
+    t_start = time.monotonic()
+    parse_elapsed_ms = 0.0
 
     for case in cases:
         cid = str(case["id"])
@@ -94,7 +95,9 @@ def run_meaning_ir_dev_eval(
             cat_base_ok[cat] += 1
 
         # 2. New Work Package B MeaningIR ParseResult
+        t_parse = time.monotonic()
         pr = parser.parse_meaning(utt)
+        parse_elapsed_ms += (time.monotonic() - t_parse) * 1000.0
         ok = pr.status.value == exp_status
         reason = "" if ok else f"status:{pr.status.value}!={exp_status}"
 
@@ -136,7 +139,7 @@ def run_meaning_ir_dev_eval(
         else:
             failures.append({"id": cid, "category": cat, "utterance": utt, "reason": reason})
 
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    elapsed_ms = (time.monotonic() - t_start) * 1000.0
     total = len(cases)
     new_passed = sum(cat_new_ok.values())
     base_passed_total = sum(cat_base_ok.values())
@@ -155,7 +158,8 @@ def run_meaning_ir_dev_eval(
         "unseen_passed": unseen_ok,
         "unseen_accuracy": round(unseen_ok / max(1, unseen_total), 4),
         "elapsed_ms": round(elapsed_ms, 2),
-        "ms_per_case": round(elapsed_ms / max(1, total), 4),
+        "parse_elapsed_ms": round(parse_elapsed_ms, 2),
+        "ms_per_case": round(parse_elapsed_ms / max(1, total), 4),
         "category_scores": {
             cat: {
                 "total": n,

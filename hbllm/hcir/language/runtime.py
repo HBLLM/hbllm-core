@@ -759,7 +759,12 @@ class MultilingualLanguageRuntime:
                     meaning_ir=mir,
                     parse_status=ParseStatus.COMPLETE.value,
                 )
-                grounded_comp = GroundedSemanticFrame(frame=comp_frame, grounding_success=True)
+                grounded_comp = self._grounding_resolver.ground_meaning_ir(
+                    mir,
+                    comp_frame,
+                    turn_context=turn_ctx,
+                    reference_resolver=ref_resolver,
+                )
                 return None, comp_frame, grounded_comp, turn_ctx
 
         frame = (
@@ -987,7 +992,7 @@ class MultilingualLanguageRuntime:
 
             try:
                 resp_text, ep_state, node_id = self._gateway.process_meaning_ir(
-                    frame.meaning_ir, turn_context=turn_ctx
+                    frame.meaning_ir, turn_context=turn_ctx, grounded=grounded
                 )
             except (HCIRPersistenceError, ValueError) as exc:
                 return LanguageTurnResult(

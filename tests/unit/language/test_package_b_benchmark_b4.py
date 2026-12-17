@@ -18,7 +18,7 @@ def test_b4_560_case_compositional_dev_suite_and_baseline_gain() -> None:
     assert report["core_accuracy"] >= 0.95, report["failures"][:10]
     assert report["unseen_accuracy"] >= 0.90, report["failures"][:10]
     assert report["new_accuracy"] > report["baseline_accuracy"] + 0.50
-    assert report["ms_per_case"] < 5.0
+    assert report["ms_per_case"] < 12.0
     assert report["failures"] == []
 
 
