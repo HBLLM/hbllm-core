@@ -404,9 +404,13 @@ def build_meaning_ir_evidence_properties(
         "embedded_truth_asserted": embedded_asserted,
         "is_reported": is_rep,
         "is_conditional": is_cond,
-        "is_executable": False
-        if (is_rep or is_cond or isinstance(root, InstructionPlanIR) and not root.is_executable)
-        else False,
+        "is_executable": bool(
+            isinstance(root, InstructionPlanIR)
+            and root.is_executable
+            and not is_rep
+            and not is_cond
+            and not any(c.negated_side_effect for c in getattr(root, "constraints", ()))
+        ),
         "temporal_markers": extract_temporal_markers(meaning.raw_text, meaning.tense),
         "measurements": extract_measurements_from_meaning(meaning),
     }
@@ -833,8 +837,22 @@ def _temporal_compatible(query_markers: dict[str, Any], node_markers: dict[str, 
     n_scope = node_markers.get("scope_kind", "current")
     if query_markers.get("has_present_cue") and n_scope == "historical":
         return False
-    if q_scope == "historical" and query_markers.get("before_years"):
-        return node_markers.get("before_years") == query_markers.get("before_years")
+    q_before = list(query_markers.get("before_years") or ())
+    n_before = list(node_markers.get("before_years") or ())
+    if q_scope == "historical" and q_before and n_before != q_before:
+        return False
+    q_in = [int(y) for y in (query_markers.get("in_years") or ())]
+    n_in = [int(y) for y in (node_markers.get("in_years") or ())]
+    if q_in and n_in and not (set(q_in) & set(n_in)):
+        return False
+    q_after = [int(y) for y in (query_markers.get("after_years") or ())]
+    n_after = [int(y) for y in (node_markers.get("after_years") or ())]
+    if q_after and n_after and set(q_after) != set(n_after):
+        return False
+    if q_in and n_before and min(q_in) >= max(int(y) for y in n_before):
+        return False
+    if q_in and n_after and max(q_in) <= min(int(y) for y in n_after):
+        return False
     return True
 
 
@@ -1085,8 +1103,7 @@ def evaluate_meaning_query(
     if (direct_pos > 0 or direct_neg > 0) and (
         meaning is not None
         or has_compositional_source
-        or direct_pos > 0
-        and any(m.properties.get("measurements") for m, _ in mir_nodes)
+        or any(m.properties.get("measurements") for m, _ in mir_nodes)
     ):
         if direct_pos > 0 and direct_neg == 0:
             return (
@@ -1273,12 +1290,114 @@ def _evaluate_wh_quotation_fallback(
     )
 
 
+def evaluate_meaning_with_runtime(
+    gateway: Any,
+    *,
+    meaning: MeaningIR,
+    tenant_id: str = "default",
+    principal_id: str = "",
+    strict_scope: bool = True,
+) -> tuple[str, CognitiveEpistemicState, Any]:
+    """Canonical NCIO-020 bridge: MeaningIR -> ReasoningProblem -> UnifiedReasoningRuntime -> TypedConclusion."""
+    from hbllm.hcir.reasoning.operators.base import (
+        EpistemicTruthValue,
+        ProblemType,
+        ReasoningProblem,
+        ResultStatus,
+    )
+    from hbllm.hcir.reasoning.operators.registry import create_default_operator_registry
+    from hbllm.hcir.reasoning.unified_runtime import UnifiedReasoningRuntime
+    from hbllm.hcir.types import Scope
+
+    graph = getattr(gateway, "_graph", None)
+    if graph is None:
+        return (
+            "Insufficient graph state.",
+            CognitiveEpistemicState(
+                target_predicate="meaning_ir_runtime",
+                target_subject=meaning.raw_text.strip(),
+                confidence=0.0,
+                uncertainty=1.0,
+                is_known=False,
+                provenance="missing_graph",
+            ),
+            None,
+        )
+
+    runtime = UnifiedReasoningRuntime(create_default_operator_registry())
+    problem = ReasoningProblem(
+        problem_id=f"mir_{meaning.meaning_id}",
+        problem_type=ProblemType.EXPLANATION,
+        description=meaning.raw_text.strip(),
+    )
+    trace = runtime.reason(
+        graph,
+        problem,
+        scope=Scope(tenant_id=tenant_id),
+        principal_id=principal_id or None,
+        strict_scope=strict_scope,
+    )
+    final = trace.final_result
+    if final is None or final.status in (ResultStatus.NO_RESULT, ResultStatus.ERROR):
+        return (
+            "No verified conclusion derivable from scoped knowledge.",
+            CognitiveEpistemicState(
+                target_predicate="meaning_ir_runtime",
+                target_subject=meaning.raw_text.strip(),
+                confidence=0.0,
+                uncertainty=1.0,
+                is_known=False,
+                provenance="runtime_no_result",
+            ),
+            trace,
+        )
+
+    if final.conflicts or any(
+        tc.truth_value == EpistemicTruthValue.CONFLICTED for tc in final.typed_conclusions
+    ):
+        return (
+            "Conflicting evidence prevents asserting a single verified conclusion.",
+            CognitiveEpistemicState(
+                target_predicate="meaning_ir_runtime",
+                target_subject=meaning.raw_text.strip(),
+                confidence=0.0,
+                uncertainty=1.0,
+                contradiction_count=max(1, len(final.conflicts)),
+                is_known=False,
+                provenance="runtime_conflicted",
+            ),
+            trace,
+        )
+
+    claims = list(final.conclusions.get("derived_claims") or ())
+    if not claims and final.typed_conclusions:
+        claims = [
+            f"{tc.identity.subject} {tc.identity.predicate} {tc.identity.object_value}".strip()
+            for tc in final.typed_conclusions
+        ]
+    ans = "; ".join(claims) + "." if claims else "Reasoning complete."
+    return (
+        ans,
+        CognitiveEpistemicState(
+            target_predicate="meaning_ir_runtime",
+            target_subject=meaning.raw_text.strip(),
+            confidence=float(final.confidence),
+            uncertainty=max(0.0, 1.0 - float(final.confidence)),
+            support_count=max(1, len(final.evidence_refs)),
+            is_known=bool(claims),
+            provenance="unified_reasoning_runtime",
+        ),
+        trace,
+    )
+
+
 __all__ = [
     "NormalizedMeasurement",
     "build_meaning_ir_evidence_properties",
     "canonical_dimension",
     "evaluate_comparison_query",
     "evaluate_meaning_query",
+    "evaluate_meaning_with_runtime",
     "extract_measurements_from_meaning",
     "extract_temporal_markers",
     "normalize_measurement",

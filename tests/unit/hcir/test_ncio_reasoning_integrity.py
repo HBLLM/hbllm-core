@@ -1013,3 +1013,85 @@ def test_ncio_contradiction_no_self_amplifying_loop() -> None:
     assert res2.conclusions["contradictions_found"] >= 1
     assert res2.conclusions["new_proposals"] == 0
     assert res2.proposed_transitions == []
+
+
+def test_ncio_1d_table_unsupported_row_never_counted_supported_without_auto_repair() -> None:
+    from hbllm.hcir.language.core.claim_verifier import verify_response_output
+    from hbllm.hcir.language.core.response_planner import (
+        AtomicClaim,
+        OutputFormat,
+        OutputMode,
+        ResponsePlan,
+    )
+
+    claim = AtomicClaim(
+        claim_id="c1",
+        subject="pump",
+        relation="is",
+        obj="running",
+        text="pump is running",
+        evidence_ids=("ev1",),
+    )
+    plan = ResponsePlan(
+        plan_id="p_tbl",
+        mode=OutputMode.GROUNDED_ANSWER,
+        output_format=OutputFormat.TABLE,
+        language="en",
+        topic="pump",
+        required_claims=(claim,),
+        evidence_ids=("ev1",),
+        proof_ids=(),
+        sections=(),
+    )
+    table = (
+        "| # | Topic | Detail | Evidence |\n"
+        "|---|---|---|---|\n"
+        "| 1 | pump | pump is running | ev1 |\n"
+        "| 2 | pump | pump never fails | invented |\n"
+    )
+    res = verify_response_output(table, plan, auto_repair=False)
+    assert any("never fails" in u for u in res["unsupported_claims"])
+    # Invented row is kept (no repair) but must NOT be counted as supported
+    assert res["claim_precision"] < 1.0
+
+
+def test_ncio_1d_instruction_plan_lowers_and_temporal_marker_logic() -> None:
+    from hbllm.hcir.language.core.meaning_reasoning import _temporal_compatible
+
+    # in-year / before-year / after-year compatibility is no longer ignored
+    assert _temporal_compatible({"in_years": [2020]}, {"in_years": [2021]}) is False
+    assert _temporal_compatible({"in_years": [2020]}, {"in_years": [2020]}) is True
+    assert _temporal_compatible({"in_years": [2020]}, {"before_years": [2019]}) is False
+    assert _temporal_compatible({"in_years": [2018]}, {"after_years": [2019]}) is False
+
+
+def test_ncio_020_typed_conclusions_compile_to_response_plan() -> None:
+    from hbllm.hcir.language.core.response_planner import typed_conclusions_to_response_plan
+
+    tc_true = TypedConclusion(
+        identity=CanonicalConclusionIdentity(subject="ball", predicate="is", object_value="round"),
+        truth_value=EpistemicTruthValue.TRUE,
+        evidence_ids=("n1",),
+        confidence=0.9,
+    )
+    tc_conflict = TypedConclusion(
+        identity=CanonicalConclusionIdentity(subject="door", predicate="is", object_value="locked"),
+        truth_value=EpistemicTruthValue.CONFLICTED,
+        kind=ConclusionKind.CONFLICT_RECORD,
+        confidence=0.5,
+    )
+    tc_hyp = TypedConclusion(
+        identity=CanonicalConclusionIdentity(subject="x", predicate="causes", object_value="y"),
+        truth_value=EpistemicTruthValue.UNKNOWN,
+        kind=ConclusionKind.HYPOTHESIS,
+        confidence=0.4,
+    )
+    plan = typed_conclusions_to_response_plan([tc_true, tc_conflict, tc_hyp])
+    texts = [c.text for c in plan.required_claims]
+    assert texts[0] == "ball is round."
+    assert texts[1].startswith("Conflicting evidence")
+    assert texts[2].startswith("Hypothetical/unverified")
+    assert plan.required_claims[0].grounded is True
+    assert plan.required_claims[1].grounded is False
+    assert plan.required_claims[2].grounded is False
+    assert len(plan.uncertainty_notes) == 2

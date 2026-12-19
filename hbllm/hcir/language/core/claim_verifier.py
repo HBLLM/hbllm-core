@@ -1127,9 +1127,11 @@ def verify_response_output(
                 detail_cell = cells[2] if len(cells) >= 3 else " ".join(cells)
                 ev_cell = cells[3] if len(cells) >= 4 else ""
                 total_checked += 1
+                row_flagged_unsupported = False
                 is_inv_row = ev_cell.lower() == "invented"
                 if is_inv_row and not plan.creative_mode:
                     unsupported.append(f"table_row:{detail_cell[:60]}")
+                    row_flagged_unsupported = True
                     if auto_repair:
                         repaired = True
                         continue
@@ -1138,10 +1140,15 @@ def verify_response_output(
                         ep_s = epart.strip()
                         if ep_s and ep_s not in allowed_ev:
                             unsupported.append(f"table_ev_fabricated:{ep_s}")
+                            row_flagged_unsupported = True
                             if auto_repair:
                                 repaired = True
                                 detail_cell = ""
                             break
+                if row_flagged_unsupported:
+                    if not auto_repair:
+                        kept_lines.append(ln)
+                    continue
                 if not detail_cell and auto_repair:
                     continue
                 target_auth = creative_auth if is_inv_row else auth_pairs
