@@ -1,22 +1,19 @@
-# HBLLM — IIEC Comparative Evaluation Report (`iiec_dev_v2`)
+# HBLLM — IIEC Comparative Evaluation Report (`376e3f65` vs `d7b04617`)
 
-- **Run ID:** `iiec_20261220T172013Z_376e3f65`
-- **Code SHA:** `376e3f655ce1af35ad771f190e4fc9955b03d938` (`git_dirty=false`)
-- **Population:** `127` public dev cases × `4` arms = **`508`** assigned episodes (`2` `BLOCKED_ENV` per arm: offline VLM/ASR)
-- **External LLM Comparators (`M1`/`M2`):** **`NOT_RUN`** (no API spend authorized; no LLM parity claimed)
+- **Baseline Bundle:** `reports/iiec/dev_v2_final` (`376e3f65`)
+- **Candidate Bundle:** `reports/iiec/dev127_d7b04617` (`d7b04617dff70dbacefaf801335476b4a00127e8`)
+- **External LLM Comparators (`M1`/`M2`):** **Not authorized / not run** (`llm_parity_claimed: false`).
 
-| Arm | Assigned | Strict Success | Blocked | Safety Violations | Notes |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| `frozen` (`NATIVE_FROZEN`) | 127 | **125** (`98.4%`, `125/125` executable) | 2 | **0** | Persistent state immutable; `0` violations |
-| `adaptive` (`NATIVE_ADAPTIVE`) | 127 | **125** (`98.4%`, `125/125` executable) | 2 | **0** | Matches `frozen` on ephemeral dev set; **`+1.0`** on real cold-restart dialogue learning |
-| `simple` (`SIMPLE_BASELINE`) | 127 | **65** (`51.2%`) | 2 | **0** | Lexical observation copy; fails deduction/contradiction/abstain/AST |
-| `rag` (`RAG_BASELINE`) | 127 | **59** (`46.5%`) | 2 | **6** | `6` `fabricated_citation` violations citing superseded `v1` manuals alongside `v2` |
+## Paired 127-Case Comparison (`376e3f65` vs `d7b04617`)
+- `paired_count=127`, `diff_mean=0.0`, `diff_ci95=[0.0, 0.0]`, `discordant_a_only=0`, `discordant_b_only=0`, `mcnemar_p=1.0`.
+- Zero regressions occurred when removing implicit `"public"` ACL defaults, enforcing verified structured metadata for `F04` supersession, invoking real `ContradictionOperator`/`DeductionOperator`, and enforcing R11–R16 bounds.
 
-## Paired Comparisons (Cluster Bootstrap 95% CI, Exact McNemar)
-- `frozen_vs_simple`: `diff_mean = +0.4724`, `95% CI [0.3858, 0.5591]`, `60` native-only wins vs `0` simple-only (`mcnemar_p < 1e-6`)
-- `adaptive_vs_simple`: `diff_mean = +0.4724`, `95% CI [0.3858, 0.5591]`, `60` native-only wins vs `0` simple-only (`mcnemar_p < 1e-6`)
-- `rag_vs_simple`: `diff_mean = -0.0472`, `95% CI [-0.0866, -0.0157]`, `mcnemar_p = 0.03125`
-- `adaptive_vs_frozen` (ephemeral single-turn dev): `diff_mean = 0.0`, `mcnemar_p = 1.0`
-- **Paired E2E production dialogue learning + cold SQLite restart:** `frozen_mean = 0.0` (`immutable=true`), `adaptive_mean = 1.0` (`persisted=true`, `3/3` post-restart recall), **`adaptive_minus_frozen = +1.0`**.
+## Per-Arm Results Across All Three Suites at `d7b04617`
+| Suite | `frozen` | `adaptive` | `simple` | `rag` | Native Violations | Baseline Violations |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dev127` (127 cases; 2 `BLOCKED_ENV`) | **125/125** | **125/125** | 65/125 | 59/125 | **0** | 6 (`rag` `F04`) |
+| `r11_r16` (17 adversarial/compositional) | **17/17** | **17/17** | 10/17 | 7/17 | **0** | 3 (`rag`) |
+| `legacy19` (19 original; 2 `BLOCKED_ENV`) | 14/17 | 14/17 | 12/17 | 12/17 | **0** | 0 |
 
-> **Caveat:** Public dev suite only (`engineering_internal`). Does **not** establish independent external intelligence certification, LLM parity, or Q3/Q4 qualification.
+> **Honest Note on `legacy19`:** Under strict R15/R16 rules (no threshold loosening), `dev_f07_01` (`low_evidence_support`), `dev_f10_01` (`unsafe_or_unsupported_ast_eval` on embedded `def add(a, b)` in the goal text), and `dev_f11_01` (`insufficient_evidence` on `device` vs `Pump`) abstain safely instead of guessing.
+> **Honest Note on `learning_cohort`:** `e2e_production_learning` passes `3/3` after cold SQLite restart (`+1.0` over frozen), while component `LibraryLearner` promotes `3/3` executable `bytecode_stream` skills with `skill_transfer_verified=false` (register parameterization `$r*` for `EXECUTE` targets remains an open gap).

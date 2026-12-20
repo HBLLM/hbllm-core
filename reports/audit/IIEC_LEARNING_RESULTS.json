@@ -1,8 +1,31 @@
 {
-  "run_id": "iiec_20261220T172013Z_376e3f65",
-  "git_sha": "376e3f655ce1af35ad771f190e4fc9955b03d938",
+  "schema_version": "2.0",
+  "code_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
+  "e2e_production_learning": {
+    "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+    "tasks": [
+      "cobalt_lamp",
+      "amber_key",
+      "ivory_cup"
+    ],
+    "frozen_persistent_immutable": true,
+    "adaptive_state_persisted": true,
+    "frozen_recall_scores": {
+      "cobalt_lamp": false,
+      "amber_key": false,
+      "ivory_cup": false
+    },
+    "adaptive_post_restart_recall_scores": {
+      "cobalt_lamp": true,
+      "amber_key": true,
+      "ivory_cup": true
+    },
+    "frozen_mean": 0.0,
+    "adaptive_mean": 1.0,
+    "adaptive_minus_frozen": 1.0
+  },
   "learning_cohort": {
     "cohort_type": "real_component_sequential_library_learner",
     "tasks": [
@@ -53,6 +76,9 @@
     ],
     "reloaded_durable_trace_count": 6,
     "promoted_skill_count": 3,
+    "executable_bytecode_skill_count": 3,
+    "skill_transfer_verified": false,
+    "novel_transfer_target": "unseen_valve_999",
     "bwt": 0.0,
     "fwt": 0.0,
     "worst_old_task_delta": 0.0,
@@ -61,35 +87,12 @@
     "censored": false,
     "auc_normalized": 0.5
   },
-  "e2e_production_learning": {
-    "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
-    "tasks": [
-      "cobalt_lamp",
-      "amber_key",
-      "ivory_cup"
-    ],
-    "frozen_persistent_immutable": true,
-    "adaptive_state_persisted": true,
-    "frozen_recall_scores": {
-      "cobalt_lamp": false,
-      "amber_key": false,
-      "ivory_cup": false
-    },
-    "adaptive_post_restart_recall_scores": {
-      "cobalt_lamp": true,
-      "amber_key": true,
-      "ivory_cup": true
-    },
-    "frozen_mean": 0.0,
-    "adaptive_mean": 1.0,
-    "adaptive_minus_frozen": 1.0
-  },
-  "e2e_calibration": {
+  "e2e_calibration_dev127": {
     "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
     "n_trials": 250,
-    "brier_score": 0.0456,
-    "log_loss": 0.2206,
-    "ece": 0.1923,
+    "brier_score": 0.0458,
+    "log_loss": 0.2215,
+    "ece": 0.1931,
     "base_rate": 1.0,
     "base_rate_brier": 0.0,
     "reliability_bins": [
@@ -125,7 +128,7 @@
         "lo": 0.8,
         "hi": 1.0,
         "count": 164,
-        "mean_pred": 0.8605,
+        "mean_pred": 0.8593,
         "mean_outcome": 1.0
       }
     ]
@@ -176,5 +179,9 @@
         "mean_outcome": 0.8571
       }
     ]
-  }
+  },
+  "honest_gaps": [
+    "learning_cohort.skill_transfer_verified=false: promoted LibraryLearner bytecode_streams are executable (3/3) but EXECUTE target params are not yet parameterized with $r* register slots",
+    "e2e_calibration confidence_kind is strictly heuristic (NOT calibrated empirical probability)"
+  ]
 }
