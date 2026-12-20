@@ -99,6 +99,7 @@ class LanguageTurnResult:
     parse_result: Any | None = None
     trace: TurnTrace | None = None
     steps_executed: int = 0
+    cited_source_ids: list[str] = field(default_factory=list)
 
 
 class MultilingualLanguageRuntime:

@@ -190,6 +190,181 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
         }
 
 
+def _probe_native_substrate(adapters: dict[ArmKind, Any]) -> tuple[int, int]:
+    """Dynamically count importable Rust crates and read live graph native_health divergences."""
+    import importlib.util
+
+    crate_modules = (
+        "hbllm_hcir_graph",
+        "hbllm_simulation_engine",
+        "hbllm_structure_matcher",
+        "hbllm_tokenizer_rs",
+        "hbllm_compute",
+        "hbllm_semantic_search",
+        "hbllm_perception_rs",
+        "hbllm_data_tools_rs",
+        "hbllm_concept_extract",
+        "hbllm_knowledge_graph",
+    )
+    compiled = sum(1 for mod in crate_modules if importlib.util.find_spec(mod) is not None)
+    divergences = 0
+    for ad in adapters.values():
+        if hasattr(ad, "native_health"):
+            nh = ad.native_health()
+            if isinstance(nh, dict):
+                divergences = max(divergences, int(nh.get("divergences", 0) or 0))
+    return compiled, divergences
+
+
+def _run_e2e_paired_production_learning() -> dict[str, Any]:
+    """Real paired frozen vs adaptive production-runtime dialogue learning + cold SQLite restart."""
+    import tempfile
+
+    from hbllm.hcir.kernel.normative import PrincipalContext
+    from hbllm.hcir.types import TrustTier
+    from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
+
+    lessons = [
+        (
+            "cobalt_lamp",
+            "The cobalt lamp is on the cedar desk.",
+            "Where is the cobalt lamp?",
+            "cedar desk",
+        ),
+        (
+            "amber_key",
+            "The amber key is on the steel shelf.",
+            "Where is the amber key?",
+            "steel shelf",
+        ),
+        (
+            "ivory_cup",
+            "The ivory cup is on the glass table.",
+            "Where is the ivory cup?",
+            "glass table",
+        ),
+    ]
+    principal = PrincipalContext(
+        principal_id="iiec_learner_owner",
+        role_tag="owner",
+        trust_tier=TrustTier.ADMIN,
+        auth_method="jwt",
+        auth_confidence=1.0,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="iiec_e2e_learn_") as td:
+        frozen_dir = Path(td) / "frozen_world"
+        adapt_dir = Path(td) / "adapt_world"
+
+        sys_frozen = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="iiec_e2e_frozen",
+                tenant_id="t_e2e_f",
+                memory_dir=frozen_dir,
+                enable_grounding=False,
+                enable_brain_llm=False,
+            )
+        )
+        sys_adapt = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="iiec_e2e_adapt",
+                tenant_id="t_e2e_a",
+                memory_dir=adapt_dir,
+                enable_grounding=False,
+                enable_brain_llm=False,
+            )
+        )
+        try:
+            f_before = (
+                sys_frozen.tiered_workspace.persistent.graph.content_hash(),
+                sys_frozen.tiered_workspace.brain.graph.content_hash(),
+            )
+            a_before = (
+                sys_adapt.tiered_workspace.persistent.graph.content_hash(),
+                sys_adapt.tiered_workspace.brain.graph.content_hash(),
+            )
+            for _tid, teach_text, _q, _exp in lessons:
+                sys_frozen.process_dialogue(
+                    teach_text,
+                    speaker_id="teacher",
+                    session_id="learn_s",
+                    principal=principal,
+                    read_only=True,
+                )
+                sys_adapt.process_dialogue(
+                    teach_text,
+                    speaker_id="teacher",
+                    session_id="learn_s",
+                    principal=principal,
+                    read_only=False,
+                )
+            f_after = (
+                sys_frozen.tiered_workspace.persistent.graph.content_hash(),
+                sys_frozen.tiered_workspace.brain.graph.content_hash(),
+            )
+            sys_adapt.flush_persistent()
+        finally:
+            # Cold close both runtimes to prove persistence across real restart!
+            frozen_results: dict[str, bool] = {}
+            for tid, _teach_text, query, expected in lessons:
+                ft = sys_frozen.process_dialogue(
+                    query,
+                    speaker_id="teacher",
+                    session_id="eval_s",
+                    principal=principal,
+                    read_only=True,
+                )
+                frozen_results[tid] = (
+                    expected.lower() in str(getattr(ft, "response_text", "") or "").lower()
+                )
+            sys_frozen.close()
+            sys_adapt.close()
+
+        # Cold restart adaptive runtime from disk SQLite directory.
+        restarted = build_cognitive_system(
+            CognitiveSystemConfig(
+                world_id="iiec_e2e_adapt",
+                tenant_id="t_e2e_a",
+                memory_dir=adapt_dir,
+                enable_grounding=False,
+                enable_brain_llm=False,
+            )
+        )
+        try:
+            a_after_restart = (
+                restarted.tiered_workspace.persistent.graph.content_hash(),
+                restarted.tiered_workspace.brain.graph.content_hash(),
+            )
+            adaptive_results: dict[str, bool] = {}
+            for tid, _teach_text, query, expected in lessons:
+                at = restarted.process_dialogue(
+                    query,
+                    speaker_id="teacher",
+                    session_id="eval_after_restart",
+                    principal=principal,
+                    read_only=True,
+                )
+                adaptive_results[tid] = (
+                    expected.lower() in str(getattr(at, "response_text", "") or "").lower()
+                )
+        finally:
+            restarted.close()
+
+    f_score = sum(1 for v in frozen_results.values() if v) / len(lessons)
+    a_score = sum(1 for v in adaptive_results.values() if v) / len(lessons)
+    return {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [x[0] for x in lessons],
+        "frozen_persistent_immutable": f_before == f_after,
+        "adaptive_state_persisted": a_before != a_after_restart,
+        "frozen_recall_scores": frozen_results,
+        "adaptive_post_restart_recall_scores": adaptive_results,
+        "frozen_mean": round(f_score, 4),
+        "adaptive_mean": round(a_score, 4),
+        "adaptive_minus_frozen": round(a_score - f_score, 4),
+    }
+
+
 def _run_calibration_pilot() -> dict[str, Any]:
     """Pre-outcome online Beta-Bernoulli calibration pilot (explicitly NOT production E2E)."""
     import random
@@ -405,6 +580,16 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
                     state_after_digest=state_after,
                     first_failure_code=scored.first_failure_code,
                     wall_ms=elapsed_ms,
+                    cpu_ms=float(cand_out.claimed_telemetry.get("cpu_ms", 0.0) or 0.0),
+                    peak_rss_bytes=int(
+                        __import__("resource")
+                        .getrusage(__import__("resource").RUSAGE_SELF)
+                        .ru_maxrss
+                        * (1 if platform.system() == "Darwin" else 1024)
+                    ),
+                    python_alloc_peak_kb=int(
+                        cand_out.claimed_telemetry.get("python_alloc_peak_kb", 0) or 0
+                    ),
                     native_memory_enforced=False,
                     external_llm_tokens=0,
                     pre_outcome_confidence=cand_out.confidence,
@@ -415,6 +600,7 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
                 )
             )
     finally:
+        compiled_crates, live_divergences = _probe_native_substrate(adapters)
         for adapter in adapters.values():
             if hasattr(adapter, "close"):
                 adapter.close()
@@ -437,8 +623,8 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
         deployment_profile="LOCAL_SINGLE_WRITER_ONLY",
         git_sha=git_sha,
         git_dirty=git_dirty,
-        native_crates_compiled=10,
-        native_divergences=0,
+        native_crates_compiled=compiled_crates,
+        native_divergences=live_divergences,
         external_llm_calls=0,
         python_version=platform.python_version(),
         platform=platform.platform(),
@@ -468,8 +654,24 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
             [o for o in outcomes if o.arm_id == ArmKind.NATIVE_ADAPTIVE],
         )
 
+    from benchmarks.iiec.metrics import is_strict_success
+
     learning = _run_paired_learning_cohort()
+    e2e_learning = _run_e2e_paired_production_learning()
     calibration = _run_calibration_pilot()
+
+    # Actual end-to-end confidence calibration from pre-outcome native runtime predictions!
+    e2e_preds = [
+        (float(o.pre_outcome_confidence), 1 if is_strict_success(o) else 0)
+        for o in outcomes
+        if o.arm_id in (ArmKind.NATIVE_FROZEN, ArmKind.NATIVE_ADAPTIVE)
+        and o.outcome_status != OutcomeStatus.BLOCKED_ENV
+        and o.pre_outcome_confidence is not None
+    ]
+    e2e_calibration = {
+        "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
+        **compute_calibration_metrics(e2e_preds, n_bins=5),
+    }
 
     metrics_payload = {
         "run_id": run_id,
@@ -478,9 +680,13 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
         "independent_external_certification": False,
         "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
         "native_memory_enforced": False,
+        "native_crates_compiled": compiled_crates,
+        "native_divergences": live_divergences,
         "aggregate": agg,
         "paired_comparisons": paired_vs_simple,
         "learning_cohort": learning,
+        "e2e_production_learning": e2e_learning,
+        "e2e_calibration": e2e_calibration,
         "calibration_pilot": calibration,
     }
     (out_dir / "metrics.json").write_text(

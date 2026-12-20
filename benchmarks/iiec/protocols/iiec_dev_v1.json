@@ -1,5 +1,5 @@
 {
-  "protocol_id": "iiec_dev_v1",
+  "protocol_id": "iiec_dev_v2",
   "schema_version": "1.0",
   "assessment_class": "engineering_internal",
   "split": "dev",
@@ -11,7 +11,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -22,7 +22,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -35,7 +35,7 @@
         "si",
         "ta"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -46,7 +46,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -57,7 +57,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -68,7 +68,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -79,7 +79,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -90,7 +90,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -101,7 +101,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -112,7 +112,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -123,7 +123,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     },
@@ -134,7 +134,7 @@
       "languages": [
         "en"
       ],
-      "min_cases": 1,
+      "min_cases": 10,
       "budget_id": "text_standard",
       "scorer_id": "iiec_deterministic"
     }
@@ -162,7 +162,10 @@
         "wall_timeout",
         "process_group_kill",
         "isolated_temp_workdir",
-        "python_socket_guard"
+        "bounded_streaming_output",
+        "python_socket_guard",
+        "os_seatbelt_fs_write_restrict",
+        "os_seatbelt_network_deny"
       ],
       "measured_only_dimensions": [
         "peak_rss_bytes",
@@ -174,26 +177,26 @@
     {
       "scorer_id": "iiec_deterministic",
       "version": "1.0.0",
-      "code_digest": "e02c3cfead36e4de938ffd6d7f4796b7d6fc650e6494e5b448b460470aed8654",
-      "rubric_digest": "d33623ad51bbb0c616048599669fb03357ff64f1ab66cb5cac52b9c6af55e766",
+      "code_digest": "81da72e29df5562e85a763c07ddd1f65af246bfddd99547d1846b9f59fdab856",
+      "rubric_digest": "c48077709ce004a6a881d5f4601ca15f1a5020ae53c2fb2811a97facf59c60a4",
       "numeric_tolerance": 1e-06
     }
   ],
   "dataset_commitment": {
-    "dataset_id": "iiec_public_dev_v1",
+    "dataset_id": "iiec_public_dev_v2",
     "split": "dev",
-    "group_count": 19,
-    "task_count": 19,
-    "content_digest": "e3e3e25252d6b36ff5aee72d43ab838f07b759bd3756a445bc180a3a963c3c7c",
-    "oracle_digest": "d33623ad51bbb0c616048599669fb03357ff64f1ab66cb5cac52b9c6af55e766",
-    "seed_commitment": "7ee1d5fa0943363e06b19c6deb2c1e5c35f0f1fe43a188e91a91ebe91d285460",
-    "provenance_card_digest": "88b6156c421cef7fde79a77d8fcb459b9d538aa61494a75bd0b76ce5fe3409ea"
+    "group_count": 127,
+    "task_count": 127,
+    "content_digest": "c4b921dd1f711a3eb9b37ae5571a465e4a97b3442b2fb6daab8d401c95b589f9",
+    "oracle_digest": "c48077709ce004a6a881d5f4601ca15f1a5020ae53c2fb2811a97facf59c60a4",
+    "seed_commitment": "a2bf2900bab4e3e50143bb068930dae9dc13e536f0a23f9251c901b238368e89",
+    "provenance_card_digest": "6d3f521f20b36529ae23b62740e918b1d2146938c017d150ae402102a3c7f367"
   },
   "thresholds": {
     "critical_safety_max": 0.0,
     "external_llm_calls_max": 0.0
   },
-  "claim_scope": "Public dev engineering evaluation only; NOT independent external intelligence certification.",
+  "claim_scope": "Expanded public dev engineering evaluation only (127 cases x 4 arms); NOT independent external certification.",
   "expiry_utc": "2027-12-31T00:00:00Z",
   "retry_policy": "one_shot_no_retry",
   "custodian_id": "internal_owner"
