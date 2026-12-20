@@ -1140,6 +1140,10 @@ class CorticalGroundingBridge:
 
         # Report execution completed with actual feedback
         reported = self.gateway.report_execution(self.state.last_execution_record, success=success)
+        if reported.state != ActionLifecycleState.EXECUTION_REPORTED:
+            # Fail-closed: do not pass FAILED records into verify_outcome (raises ValueError).
+            self.state.last_execution_record = reported
+            return reported
         # Verify post-observation against expectations
         verified = self.gateway.verify_outcome(
             record=reported,

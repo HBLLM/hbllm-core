@@ -181,8 +181,8 @@ class TestCorticalGroundingIntegration:
         assert bridge.state.last_execution_record is not None
         assert bridge.state.last_execution_record.state == ActionLifecycleState.DISPATCHED
 
-        # Outcome verification: post-observation shows box grasped
-        post_obs = {"e_box_77": {"grasped": True}}
+        # Outcome verification: post-observation explicitly confirms execution success + box grasped
+        post_obs = {"e_box_77": {"grasped": True}, "success": True}
         verified = bridge.verify_post_action_outcome(post_obs)
         assert verified is not None
         assert verified.state == ActionLifecycleState.COMPLETED
@@ -197,6 +197,18 @@ class TestCorticalGroundingIntegration:
         )
         assert action_bad is None
         assert rej_bad is not None
+
+        # Case C: Missing explicit execution confirmation fails closed (FAILED, no ValueError)
+        action_c, rej_c = bridge.process_motor(
+            ctx=None,  # type: ignore[arg-type]
+            proposed_action="GRASP",
+            action_data={"target_id": "e_box_77", "speed": 1.0},
+            world_state=world_state,
+        )
+        assert action_c == "GRASP" and rej_c is None
+        unconfirmed = bridge.verify_post_action_outcome({"e_box_77": {"grasped": True}})
+        assert unconfirmed is not None
+        assert unconfirmed.state == ActionLifecycleState.FAILED
         assert rej_bad["action_rejected_by_gateway"] is True
         assert bridge.state.rejected_actions_count == 1
 
