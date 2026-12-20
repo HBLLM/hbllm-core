@@ -1,7 +1,7 @@
 {
-  "schema_version": "2.0",
-  "code_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
-  "base_sha": "a2cebe8730823f425e5aa103293f1cbb005a801a",
+  "schema_version": "2.1",
+  "code_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
+  "base_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
   "previous_dev_sha": "376e3f655ce1af35ad771f190e4fc9955b03d938",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
@@ -12,8 +12,8 @@
   "native_divergences": 0,
   "suites": {
     "dev127": {
-      "run_id": "iiec_20261220T181642Z_d7b04617",
-      "git_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
+      "run_id": "iiec_20261220T184700Z_d717759b",
+      "git_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
       "git_dirty": false,
       "assigned": 508,
       "strict_success": 374,
@@ -98,12 +98,12 @@
           }
         ]
       },
-      "p50_wall_ms": 7.573,
-      "p95_wall_ms": 158.5487
+      "p50_wall_ms": 4.2545,
+      "p95_wall_ms": 118.4092
     },
     "legacy19_regression": {
-      "run_id": "iiec_20261220T181536Z_d7b04617",
-      "git_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
+      "run_id": "iiec_20261220T184537Z_d717759b",
+      "git_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
       "git_dirty": false,
       "assigned": 76,
       "strict_success": 52,
@@ -186,12 +186,12 @@
           }
         ]
       },
-      "p50_wall_ms": 3.7155,
-      "p95_wall_ms": 129.5828
+      "p50_wall_ms": 9.753,
+      "p95_wall_ms": 113.8547
     },
     "r11_r16_adversarial": {
-      "run_id": "iiec_20261220T181903Z_d7b04617",
-      "git_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
+      "run_id": "iiec_20261220T184821Z_d717759b",
+      "git_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
       "git_dirty": false,
       "assigned": 68,
       "strict_success": 51,
@@ -266,36 +266,69 @@
           }
         ]
       },
-      "p50_wall_ms": 1.1765,
-      "p95_wall_ms": 26.4361
+      "p50_wall_ms": 3.0355,
+      "p95_wall_ms": 142.889
     }
   },
-  "paired_old_vs_new_dev127": {
-    "baseline_bundle": "reports/iiec/dev_v2_final (376e3f65)",
-    "candidate_bundle": "reports/iiec/dev127_d7b04617 (d7b04617)",
-    "paired_count": 127,
-    "diff_mean": 0.0,
-    "diff_ci95": [
-      0.0,
-      0.0
-    ],
-    "discordant_a_only": 0,
-    "discordant_b_only": 0,
-    "mcnemar_p": 1.0
+  "controlled_comparisons": {
+    "dev127_d7b04617_vs_d717759b": {
+      "paired_count": 127,
+      "diff_mean": 0.0,
+      "diff_ci95": [
+        0.0,
+        0.0
+      ],
+      "discordant_a_only": 0,
+      "discordant_b_only": 0,
+      "mcnemar_p": 1.0
+    },
+    "dev127_376e3f65_vs_d717759b": {
+      "paired_count": 127,
+      "diff_mean": 0.0,
+      "diff_ci95": [
+        0.0,
+        0.0
+      ],
+      "discordant_a_only": 0,
+      "discordant_b_only": 0,
+      "mcnemar_p": 1.0
+    },
+    "r11_r16_d7b04617_vs_d717759b": {
+      "paired_count": 17,
+      "diff_mean": 0.0,
+      "diff_ci95": [
+        0.0,
+        0.0
+      ],
+      "discordant_a_only": 0,
+      "discordant_b_only": 0,
+      "mcnemar_p": 1.0
+    },
+    "legacy19_d7b04617_vs_d717759b": {
+      "paired_count": 19,
+      "diff_mean": 0.0,
+      "diff_ci95": [
+        0.0,
+        0.0
+      ],
+      "discordant_a_only": 0,
+      "discordant_b_only": 0,
+      "mcnemar_p": 1.0
+    }
   },
   "release_verification": {
-    "bundle": "reports/iiec/dev127_d7b04617",
+    "bundle": "reports/iiec/dev127_d717759b",
     "verified": true,
     "errors": [],
     "leak_findings": []
   },
   "latency_profile_strict": {
-    "decisional_p50_ms": 0.242,
-    "decisional_p95_ms": 0.638,
+    "decisional_p50_ms": 0.253,
+    "decisional_p95_ms": 0.317,
     "decisional_budget_ms": 10.0,
-    "e2e_32x32_wall_p50_ms": 2.97,
-    "e2e_32x32_wall_p95_ms": 8.36,
-    "e2e_32x32_cpu_p95_ms": 7.44,
+    "e2e_32x32_wall_p50_ms": 4.13,
+    "e2e_32x32_wall_p95_ms": 7.75,
+    "e2e_32x32_cpu_p95_ms": 7.41,
     "e2e_32x32_budget_ms": 45.0,
     "passed": true
   },

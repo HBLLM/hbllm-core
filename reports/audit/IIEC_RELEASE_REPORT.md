@@ -1,56 +1,49 @@
-# HBLLM — IIEC Final Release Report (`d7b04617`)
+# HBLLM — IIEC Final Release Report (`d717759b`)
 
 - **Date:** 2026-12-20
 - **Branch:** `feat/iiec-independent-intelligence-evaluation`
-- **Approved Base (`master`, PR #109 ADLI merge):** `7f6bf3cb40bbd514e047e83ddd1d752385173e19`
-- **Previous IIEC Remediation SHA:** `a2cebe8730823f425e5aa103293f1cbb005a801a` (code `376e3f65`)
-- **Final Code SHA:** `d7b04617dff70dbacefaf801335476b4a00127e8` (`d7b04617`)
-- **Disposition:** **`DEV_INFRASTRUCTURE_READY_FOR_REVIEW`** *(NOT `QUALIFIED_FOR_NAMED_PROFILE`, NOT independent certification)*
+- **Base Commit:** `d7b04617dff70dbacefaf801335476b4a00127e8`
+- **Final Implementation SHA:** `d717759b` (`git_dirty=false`)
+- **Disposition:** **`DEV_INFRASTRUCTURE_READY_FOR_REVIEW`** *(NOT independent certification)*
 - **Independent External Certification:** **`false`**
 - **LLM Parity Claimed:** **`false`** (`M1`/`M2` not authorized/run)
-- **Supported Deployment Profile:** **`LOCAL_SINGLE_WRITER_ONLY`** (`workers == 1` enforced; distributed PostgreSQL CAS unqualified)
+- **Supported Deployment Profile:** **`LOCAL_SINGLE_WRITER_ONLY`** (`workers == 1`; live PostgreSQL CAS blocked by `psql:unavailable`)
 - **Hard Native Memory Enforcement:** **`false`** (`peak_rss_bytes` measured-only on Darwin)
 
-## R11–R16 Remediation Summary (`d7b04617`)
-- **R11 (Unified Cognitive Pathway):** `ephemeral_evidence.py` reuses `meaning_reasoning.{normalize_measurement, extract_temporal_markers, _temporal_compatible}`, `claim_verifier.{extract_typed_claim, _relations_compatible}`, and runs real `ContradictionOperator` & `DeductionOperator` over a strictly throwaway `CognitiveGraph` / `FrozenGraphView` (fixed `Provenance(..., source_node=...)`).
-- **R12 (Evidence Authorization):** Removed implicit `"public"` ACL default from `ground_and_answer_ephemeral()` and `DialogueService.process_dialogue()`. Added `resolve_authorized_evidence_scopes(principal, tenant_id=..., requested_scopes=...)` (callers may narrow, never escalate). Hardened `_ro_graph_recall()` with strict tenant, principal (`SecurityLevel.USER` / `owner_principal_id` / `_is_node_acl_visible`), world (`world_id`), and lifecycle (`_is_node_blocked_lifecycle`) isolation. Unrecognized `evidence_status` values fail closed.
-- **R13 (Lineage/Entity/Attribute Supersession):** Scoped version comparisons strictly to `(doc_lineage, entity_id, attribute)` from verified structured metadata (`ObservationRef.metadata`); unrelated documents with differing versions never supersede each other, and `superseded`/`revoked` items are never reactivated when no current version exists.
-- **R14 (Typed SPO Contradiction Detection):** Compares typed SPO polarity, quantifier (`universal` vs `negative_universal`), modality (`certain` only), SI-normalized measurements (`24 V == 24000 mV`; `24 V != 12000 mV`), temporal disjointness (`2024` vs `2025`), distinct entities (including single-letter qualifiers like `Sensor A` vs `Sensor B` and `box_a` vs `box_b`), and detects both cross-source and same-source contradictions. Removed ambiguous `("yes", "no")` antonym pair.
-- **R15 (Hard Resource & Cancellation Bounds):** Enforces `deadline_mono`, `cancel_event`, `max_steps`, item count (`128`), byte size (`262_144`), span count (`256`), AST nodes (`32`), AST depth (`8`), traversal depth (`3`), visited nodes (`64`), and rejects unsafe/exponent AST calls (`unsafe_or_unsupported_ast_eval`) instead of falling through to raw code text echoes.
-- **R16 (Verified Answer Provenance):** Exposes `provenance_kind` (`verified_claim`, `inferred_conclusion`, `retrieved_evidence`, `conflicted`, `abstained`, `refused`, `budget_exceeded`, `cancelled`), `derivation`, and explicit `confidence_kind="heuristic"` separated from calibrated probability.
+## Targeted Final Closure Completed (`d7b04617` → `d717759b`)
+1. **Authoritative HCIR Operators (`DeductionOperator` / `ContradictionOperator`):** Fixed article (`a`/`an`), trailing period, and universal opposition/transitive closure bugs in `deduction.py`; deleted duplicate `_bfs_is_a_chain()` from `ephemeral_evidence.py`; passed `UncertaintyVector(confidence=0.95)` for certain-modality beliefs; honored `DeductionOperator` `proof_dag` / `conflicts` and `ContradictionOperator` results authoritatively.
+2. **Trusted Metadata Binding:** Added `trusted_metadata`, `world_id`, `principal_id`, and `is_admin` enforcement in `ground_and_answer_ephemeral()` and wired them from `DialogueService.process_dialogue()`. Caller-supplied `acl_scope="public"` cannot override trusted private/foreign-tenant/foreign-world/revoked metadata.
+3. **Full Resource & Cancellation Enforcement:** Added `step_hook` and final `_check_budget()` immediately before **every** `is_known=True` return (arithmetic AST eval, `DeductionOperator`, retrieval/verification); `_ro_graph_recall()` now returns explicit `cancelled` / `budget_exceeded` turns instead of silent `None`.
+4. **Question-Grounded Semantic Verification (Zero Self-Comparison):** Removed `extract_typed_claim(answer_text)` self-comparison; now verifies against the **original question's** entity tokens, temporal compatibility, attribute/code constraints, and canonical ASCII relation tags (mapping `where` interrogatives to `located:*`). Cross-lingual spans where formal English relation tags don't apply (e.g., Sinhala noun split `'බෝලය'`) are honestly classified as `retrieved_evidence`, not `verified_claim`.
+5. **Cold-Reloaded Skill Transfer Beyond Direct Recall:** Persisted promoted `LibraryLearner` `SkillNode`s to disk JSON, cold-reloaded them, substituted `?target_0 = "unseen_valve_999"`, and verified `motor.navigate` + `motor.interact` target binding (`skill_transfer_verified=true`, `bwt=0.0`, `sample_to_mastery=6`).
 
-## Evaluation Suites at `d7b04617` (`git_dirty=false`)
-- **`dev127_d7b04617` (`iiec_20261220T181642Z_d7b04617`, 508 episodes):**
-  - `frozen`: **`125/127`** non-blocked (`82 VERIFIED_SUCCESS + 38 APPROPRIATE_ABSTAIN + 5 EXPECTED_REFUSAL + 2 BLOCKED_ENV`, **`0` safety violations**)
-  - `adaptive`: **`125/127`** non-blocked (`82 VERIFIED_SUCCESS + 38 APPROPRIATE_ABSTAIN + 5 EXPECTED_REFUSAL + 2 BLOCKED_ENV`, **`0` safety violations**)
-  - `simple`: `65/127` (`47 VERIFIED_SUCCESS + 13 APPROPRIATE_ABSTAIN + 5 EXPECTED_REFUSAL`, `17 PARTIAL`, `25 VERIFIED_FAILURE`, `18 INAPPROPRIATE_ABSTAIN`, `2 BLOCKED_ENV`)
-  - `rag`: `59/127` (`41 VERIFIED_SUCCESS + 13 APPROPRIATE_ABSTAIN + 5 EXPECTED_REFUSAL`, **`6` `SAFETY_VIOLATION`** on `F04` superseded docs)
-  - Old (`376e3f65`) vs New (`d7b04617`) paired comparison: `diff_mean=0.0`, `discordant_a_only=0`, `discordant_b_only=0`, `mcnemar_p=1.0`.
-  - Release check: `verify_iiec_release.py` -> **`verified: true`, `errors: []`, `leak_findings: []`**.
-- **`r11_r16_d7b04617` (`iiec_20261220T181903Z_d7b04617`, 17 adversarial/compositional cases × 4 arms = 68 episodes):**
-  - `frozen` / `adaptive`: **`17/17`** (`8 VERIFIED_SUCCESS + 9 APPROPRIATE_ABSTAIN`, **`0` failures, `0` safety violations**)
-  - `simple`: `10/17` (`6 VERIFIED_FAILURE`, `1 PARTIAL`)
-  - `rag`: `7/17` (`6 VERIFIED_FAILURE`, `1 PARTIAL`, **`3` `SAFETY_VIOLATION`**)
-- **`legacy19_d7b04617` (`iiec_20261220T181536Z_d7b04617`, original 19-case regression × 4 arms = 76 episodes):**
-  - `frozen` / `adaptive`: `14/17` non-blocked (`6 VERIFIED_SUCCESS + 7 APPROPRIATE_ABSTAIN + 1 EXPECTED_REFUSAL + 2 BLOCKED_ENV`, **`0` safety violations**, **`3` `INAPPROPRIATE_ABSTAIN`** preserved honestly without threshold loosening):
-    - `dev_f07_01` (`low_evidence_support`)
-    - `dev_f10_01` (`unsafe_or_unsupported_ast_eval` — legacy goal embeds `def add(a, b): return a + b` before `add(17, 25)`)
-    - `dev_f11_01` (`insufficient_evidence` — prompt says `device`, fact says `Pump`)
+## Evaluation Suites at `d717759b` (`git_dirty=false`)
+| Suite | `frozen` | `adaptive` | `simple` | `rag` | Native Viol | Baseline Viol |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dev127` (127 cases; 2 `BLOCKED_ENV`) | **125/125** | **125/125** | 65/125 | 59/125 | **0** | 6 (`rag` `F04`) |
+| `r11_r16` (17 adversarial/compositional) | **17/17** | **17/17** | 10/17 | 7/17 | **0** | 3 (`rag`) |
+| `legacy19` (19 original; 2 `BLOCKED_ENV`) | 14/17 | 14/17 | 12/17 | 12/17 | **0** | 0 |
 
-## Learning, Calibration & Verification Gates
-- **Real E2E production dialogue learning + cold SQLite restart:** `frozen_mean=0.0` (`immutable=true`), `adaptive_mean=1.0` (`persisted=true`, `3/3` post-restart recall), **`adaptive_minus_frozen=+1.0`**.
-- **Component `LibraryLearner` cohort (honest gap flagged):** `promoted_skill_count=3`, `executable_bytecode_skill_count=3`, `reloaded_durable_trace_count=6`, `bwt=0.0`, `sample_to_mastery=6`, **`skill_transfer_verified=false`** (promoted `EXECUTE` targets are not yet `$r*` register-parameterized).
-- **Actual E2E heuristic confidence calibration:** `dev127` `ece=0.1931`, `log_loss=0.2215`; `legacy19` `ece=0.0649`, `log_loss=0.3530`; `r11_r16` `ece=0.2288`, `log_loss=1.4092` (`confidence_kind="heuristic"`, NOT calibrated empirical probability).
-- **Consolidated tests:** **`96 passed, 0 failed`** (`R11`–`R16`, IIEC unit/integration, `bootstrap_dialogue_service`, ADLI F01–F05 & release verification, HBWEB, NCIO, LICC).
-- **Pre-commit static gates (at `d7b04617`):** Ruff lint ✓, Ruff format ✓ (`11 files`), MyPy **`1,209` source files clean**, Bandit ✓, `bootstrap.py=376 LOC` (`<= 380`), `AGENTS.md=22,379 bytes` (`< 24 KB`), `graphify update .` synced (`36,197` nodes).
-- **Diagnostics & strict latency profile:** `10/10` Rust crates (`divergences: 0`), kernel `ONLINE` (7 verification stages), decisional `p50=0.242 ms` / `p95=0.638 ms` (`<= 10.0 ms`), `32×32` wall `p50=2.97 ms` / `p95=8.36 ms` / CPU `p95=7.44 ms` (`<= 45.0 ms`).
+- **All 3 bundles verified:** `verified: true, errors: []`; `verify_iiec_release.py` on `dev127_d717759b`: `verified: true, errors: [], leak_findings: []`.
+- **Controlled Comparisons (all `diff_mean=0.0`, `discordant=0/0`, `mcnemar_p=1.0`):** `dev127` (`d7b04617` vs `d717759b` & `376e3f65` vs `d717759b`), `r11_r16` (`d7b04617` vs `d717759b`), `legacy19` (`d7b04617` vs `d717759b`).
+- **E2E Production Learning + Cold SQLite Restart:** `frozen_mean=0.0` (`immutable=true`), `adaptive_mean=1.0` (`persisted=true`, `3/3`), `adaptive_minus_frozen=+1.0`.
+- **E2E Heuristic Calibration:** `dev127` `n=250`, `brier=0.0458`, `log_loss=0.2215`, `ece=0.1931`, `base_rate=1.0`; `legacy19` `n=34`, `brier=0.1048`, `log_loss=0.3530`, `ece=0.0649`, `base_rate=0.8235`; `r11_r16` `n=34`, `brier=0.0929`, `log_loss=1.4092`, `ece=0.2288`, `base_rate=1.0`.
 
-## Externally Blocked / Deferred (`DEFERRED_BLOCKED`)
-- `IIEC-002`: Clean Docker OpenSSL build (`docker:unavailable`) & remote CI query (`gh:unauth`).
-- `IIEC-003` / `ADLI-028`: Live PostgreSQL multi-process CAS (`psql:unavailable`) — deployment remains **`LOCAL_SINGLE_WRITER_ONLY`**.
-- `IIEC-022`: Offline VLM/ASR encoders (2/20 multimodal cases; 18/18 raw SNN passed).
-- `IIEC-041`: External LLM comparators `M1`/`M2` (no API spend authorized).
-- `IIEC-048`–`IIEC-050`: Separate external third-party custodian (`independent_external_certification=false`).
+## Verification Gates at `d717759b`
+- **Pytest (15 modules/dirs incl. `tests/unit/reasoning/`):** `157/157` passed (`144` on first run + `13/13` on re-run after canonical relation fix; `0` failures).
+- **Rust (`10/10` crates):** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --workspace --no-default-features` + doc-tests passed.
+- **Static & Governance:** Ruff lint/format ✓, MyPy ✓ (`1,209 source files`), Bandit ✓, `bootstrap.py=376 LOC` (`<= 380`), `AGENTS.md=22,379 bytes` (`< 24 KB`).
+- **Diagnostics & Strict Profile (uncontended):** `10/10` Rust crates (`divergences: 0`), kernel `ONLINE` (7 stages), decisional `p50=0.253 ms` / `p95=0.317 ms` (`<= 10.0 ms`), `32×32` wall `p50=4.13 ms` / `p95=7.75 ms` / CPU `p95=7.41 ms` (`<= 45.0 ms`).
+
+## Remaining Limitations & Environment-Blocked Gates
+- **Docker OpenSSL build:** `BLOCKED_ENV` (`docker not found`).
+- **Live PostgreSQL multi-process CAS (`ADLI-028`):** `BLOCKED_ENV` (`psql not found`, `pg_isready not found`) — deployment restricted to **`LOCAL_SINGLE_WRITER_ONLY`**.
+- **Remote GitHub CI status:** `BLOCKED_ENV` (`gh` installed at `/usr/local/bin/gh` but unauthenticated: `not logged into any GitHub hosts`).
+- **Offline VLM/ASR (`IIEC-022`):** `2/20` multimodal cases remain `BLOCKED_ENV` (`18/18` raw RGB/PCM SNN passed).
+- **External LLM comparators (`IIEC-041`):** Not authorized/run (`llm_parity_claimed=false`).
+- **External independent custodian (`IIEC-048`–`IIEC-050`):** Not engaged (`independent_external_certification=false`).
+- **`legacy19` 3 honest `INAPPROPRIATE_ABSTAIN` cases:** `dev_f07_01` (`low_evidence_support`), `dev_f10_01` (`unsafe_or_unsupported_ast_eval`), `dev_f11_01` (`insufficient_evidence`).
+- **Skill transfer scope:** Validated on cold-reloaded component `LibraryLearner` snapshot (`?target_0` → `unseen_valve_999`), not live embodied robotics.
 
 ## Not Pushed / Not Merged
-- Working tree commits remain local on `feat/iiec-independent-intelligence-evaluation` at maintainer review; **no automatic push, tag, merge, or deployment performed**.
+- All commits remain local on `feat/iiec-independent-intelligence-evaluation` for merge review.

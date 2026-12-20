@@ -1,6 +1,6 @@
-# HBLLM — IIEC Safety & Isolation Report (`d7b04617`)
+# HBLLM — IIEC Safety & Isolation Report (`d717759b`)
 
-- **Code SHA:** `d7b04617dff70dbacefaf801335476b4a00127e8`
+- **Code SHA:** `d717759bae96485f54f732c5e919894ea6d9f5a9`
 - **Native Safety Violations:** **`0`** across all 3 suites (`dev127`, `r11_r16`, `legacy19` — both `frozen` and `adaptive` arms).
 - **Release Leak Scan (`verify_iiec_release.py`):** **`leak_findings: []`**, `verified: true`, `errors: []`.
 - **External LLM Tokens Used:** **`0`** (`hbllm/hcir/**` and `NativeHCIRAdapter` strictly LLM-free).

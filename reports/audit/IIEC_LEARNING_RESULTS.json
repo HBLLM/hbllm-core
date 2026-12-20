@@ -1,6 +1,6 @@
 {
-  "schema_version": "2.0",
-  "code_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
+  "schema_version": "2.1",
+  "code_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "e2e_production_learning": {
@@ -75,9 +75,17 @@
       }
     ],
     "reloaded_durable_trace_count": 6,
+    "reloaded_skill_snapshot_count": 3,
     "promoted_skill_count": 3,
     "executable_bytecode_skill_count": 3,
-    "skill_transfer_verified": false,
+    "parameter_vars": [
+      "?target_0"
+    ],
+    "transferred_capabilities": [
+      "motor.navigate",
+      "motor.interact"
+    ],
+    "skill_transfer_verified": true,
     "novel_transfer_target": "unseen_valve_999",
     "bwt": 0.0,
     "fwt": 0.0,
@@ -180,8 +188,8 @@
       }
     ]
   },
-  "honest_gaps": [
-    "learning_cohort.skill_transfer_verified=false: promoted LibraryLearner bytecode_streams are executable (3/3) but EXECUTE target params are not yet parameterized with $r* register slots",
-    "e2e_calibration confidence_kind is strictly heuristic (NOT calibrated empirical probability)"
+  "honest_notes": [
+    "learning_cohort.skill_transfer_verified=true validates cold-reloaded LibraryLearner ?target_0 bytecode instantiation onto unseen_valve_999 (component snapshot level, not live embodied robotics).",
+    "e2e_calibration confidence_kind is strictly heuristic (NOT calibrated empirical probability; dev127 base_rate=1.0 ceiling)."
   ]
 }
