@@ -1,7 +1,7 @@
-# HBLLM — IIEC Remediation Report (Targeted Final Closure at `d717759b`)
+# HBLLM — IIEC Remediation Report (Final Closure at `e8a13d50`)
 
-- **Base Commit:** `d7b04617dff70dbacefaf801335476b4a00127e8`
-- **Final Implementation SHA:** `d717759b`
+- **Base Commit:** `788c8fa82d70ca7b8cf5bed34b8d4129a29cb8f2` (plus `3d5cd7a3`)
+- **Final Implementation SHA:** `e8a13d50b17eb8f7526203787dbc500cb01e73d1`
 
 ## Root-Cause Fixes Delivered
 1. **`DeductionOperator` authoritative inference (`hbllm/hcir/reasoning/operators/deduction.py`):** Normalized leading articles (`a`/`an`) and trailing `.` in `_normalize_category_token()`, added direct universal rule opposition detection (`All X are Y` vs `No X are Y`), and bounded transitive closure across universal rules. Removed duplicate `_bfs_is_a_chain()` from `ephemeral_evidence.py` and consumed `DeductionOperator` `proof_dag`/`conflicts` & `ContradictionOperator` outputs authoritatively.

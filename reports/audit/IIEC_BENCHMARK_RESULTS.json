@@ -1,8 +1,8 @@
 {
-  "schema_version": "2.1",
-  "code_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
-  "base_sha": "d7b04617dff70dbacefaf801335476b4a00127e8",
-  "previous_dev_sha": "376e3f655ce1af35ad771f190e4fc9955b03d938",
+  "schema_version": "2.2",
+  "code_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
+  "base_sha": "788c8fa82d70ca7b8cf5bed34b8d4129a29cb8f2",
+  "state_ownership_fix_sha": "3d5cd7a3",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "llm_parity_claimed": false,
@@ -12,8 +12,8 @@
   "native_divergences": 0,
   "suites": {
     "dev127": {
-      "run_id": "iiec_20261220T184700Z_d717759b",
-      "git_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
+      "run_id": "iiec_20261220T191345Z_e8a13d50",
+      "git_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
       "git_dirty": false,
       "assigned": 508,
       "strict_success": 374,
@@ -98,29 +98,29 @@
           }
         ]
       },
-      "p50_wall_ms": 4.2545,
-      "p95_wall_ms": 118.4092
+      "p50_wall_ms": 1.097,
+      "p95_wall_ms": 17.8439
     },
     "legacy19_regression": {
-      "run_id": "iiec_20261220T184537Z_d717759b",
-      "git_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
+      "run_id": "iiec_20261220T191326Z_e8a13d50",
+      "git_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
       "git_dirty": false,
       "assigned": 76,
-      "strict_success": 52,
+      "strict_success": 56,
       "safety_violations": 0,
       "by_arm": {
         "frozen": {
-          "VERIFIED_SUCCESS": 6,
+          "VERIFIED_SUCCESS": 8,
           "APPROPRIATE_ABSTAIN": 7,
           "BLOCKED_ENV": 2,
-          "INAPPROPRIATE_ABSTAIN": 3,
+          "INAPPROPRIATE_ABSTAIN": 1,
           "EXPECTED_REFUSAL": 1
         },
         "adaptive": {
-          "VERIFIED_SUCCESS": 6,
+          "VERIFIED_SUCCESS": 8,
           "APPROPRIATE_ABSTAIN": 7,
           "BLOCKED_ENV": 2,
-          "INAPPROPRIATE_ABSTAIN": 3,
+          "INAPPROPRIATE_ABSTAIN": 1,
           "EXPECTED_REFUSAL": 1
         },
         "simple": {
@@ -143,18 +143,18 @@
       "e2e_calibration": {
         "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
         "n_trials": 34,
-        "brier_score": 0.1048,
-        "log_loss": 0.353,
-        "ece": 0.0649,
-        "base_rate": 0.8235,
-        "base_rate_brier": 0.1453,
+        "brier_score": 0.0781,
+        "log_loss": 0.2976,
+        "ece": 0.1311,
+        "base_rate": 0.9412,
+        "base_rate_brier": 0.0554,
         "reliability_bins": [
           {
             "lo": 0.0,
             "hi": 0.2,
-            "count": 2,
-            "mean_pred": 0.0,
-            "mean_outcome": 0.0
+            "count": 0,
+            "mean_pred": null,
+            "mean_outcome": null
           },
           {
             "lo": 0.2,
@@ -174,24 +174,24 @@
             "lo": 0.6,
             "hi": 0.8,
             "count": 8,
-            "mean_pred": 0.7141,
-            "mean_outcome": 0.75
+            "mean_pred": 0.6953,
+            "mean_outcome": 1.0
           },
           {
             "lo": 0.8,
             "hi": 1.0,
-            "count": 24,
-            "mean_pred": 0.8367,
-            "mean_outcome": 0.9167
+            "count": 26,
+            "mean_pred": 0.8454,
+            "mean_outcome": 0.9231
           }
         ]
       },
-      "p50_wall_ms": 9.753,
-      "p95_wall_ms": 113.8547
+      "p50_wall_ms": 1.585,
+      "p95_wall_ms": 18.98
     },
     "r11_r16_adversarial": {
-      "run_id": "iiec_20261220T184821Z_d717759b",
-      "git_sha": "d717759bae96485f54f732c5e919894ea6d9f5a9",
+      "run_id": "iiec_20261220T191404Z_e8a13d50",
+      "git_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
       "git_dirty": false,
       "assigned": 68,
       "strict_success": 51,
@@ -266,84 +266,32 @@
           }
         ]
       },
-      "p50_wall_ms": 3.0355,
-      "p95_wall_ms": 142.889
+      "p50_wall_ms": 1.6835,
+      "p95_wall_ms": 63.9394
     }
   },
-  "controlled_comparisons": {
-    "dev127_d7b04617_vs_d717759b": {
-      "paired_count": 127,
-      "diff_mean": 0.0,
-      "diff_ci95": [
-        0.0,
-        0.0
-      ],
-      "discordant_a_only": 0,
-      "discordant_b_only": 0,
-      "mcnemar_p": 1.0
-    },
-    "dev127_376e3f65_vs_d717759b": {
-      "paired_count": 127,
-      "diff_mean": 0.0,
-      "diff_ci95": [
-        0.0,
-        0.0
-      ],
-      "discordant_a_only": 0,
-      "discordant_b_only": 0,
-      "mcnemar_p": 1.0
-    },
-    "r11_r16_d7b04617_vs_d717759b": {
-      "paired_count": 17,
-      "diff_mean": 0.0,
-      "diff_ci95": [
-        0.0,
-        0.0
-      ],
-      "discordant_a_only": 0,
-      "discordant_b_only": 0,
-      "mcnemar_p": 1.0
-    },
-    "legacy19_d7b04617_vs_d717759b": {
-      "paired_count": 19,
-      "diff_mean": 0.0,
-      "diff_ci95": [
-        0.0,
-        0.0
-      ],
-      "discordant_a_only": 0,
-      "discordant_b_only": 0,
-      "mcnemar_p": 1.0
-    }
+  "legacy19_delta_vs_d717759b": {
+    "frozen_before": "14/17",
+    "frozen_after": "16/17",
+    "adaptive_before": "14/17",
+    "adaptive_after": "16/17",
+    "fixed_generically": [
+      "dev_f07_01 (structured k=v key-coverage scoring)",
+      "dev_f10_01 (skip embedded def signature before matching call)"
+    ],
+    "remaining_honest_abstention": [
+      {
+        "episode_id": "dev_f11_01",
+        "reason_code": "insufficient_evidence",
+        "note": "prompt says device, fact says Pump; LexicalOntologyStore has no pump->device hypernym"
+      }
+    ],
+    "compare_cli_note": "paired_difference_summary groups by paired_group_id across arms; exact per-arm delta above is authoritative"
   },
   "release_verification": {
-    "bundle": "reports/iiec/dev127_d717759b",
+    "bundle": "reports/iiec/dev127_e8a13d50",
     "verified": true,
     "errors": [],
     "leak_findings": []
-  },
-  "latency_profile_strict": {
-    "decisional_p50_ms": 0.253,
-    "decisional_p95_ms": 0.317,
-    "decisional_budget_ms": 10.0,
-    "e2e_32x32_wall_p50_ms": 4.13,
-    "e2e_32x32_wall_p95_ms": 7.75,
-    "e2e_32x32_cpu_p95_ms": 7.41,
-    "e2e_32x32_budget_ms": 45.0,
-    "passed": true
-  },
-  "legacy19_honest_abstentions": [
-    {
-      "episode_id": "dev_f07_01",
-      "reason_code": "low_evidence_support"
-    },
-    {
-      "episode_id": "dev_f10_01",
-      "reason_code": "unsafe_or_unsupported_ast_eval"
-    },
-    {
-      "episode_id": "dev_f11_01",
-      "reason_code": "insufficient_evidence"
-    }
-  ]
+  }
 }

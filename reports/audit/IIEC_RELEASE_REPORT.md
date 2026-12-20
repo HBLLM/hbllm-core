@@ -1,49 +1,47 @@
-# HBLLM — IIEC Final Release Report (`d717759b`)
+# HBLLM — IIEC Final Release Report (`e8a13d50`)
 
-- **Date:** 2026-12-20
+- **Date:** 2026-12-21
 - **Branch:** `feat/iiec-independent-intelligence-evaluation`
-- **Base Commit:** `d7b04617dff70dbacefaf801335476b4a00127e8`
-- **Final Implementation SHA:** `d717759b` (`git_dirty=false`)
+- **Base HEAD:** `788c8fa82d70ca7b8cf5bed34b8d4129a29cb8f2` (plus state-ownership fix `3d5cd7a3`)
+- **Final Implementation SHA:** `e8a13d50` (`git_dirty=false`)
 - **Disposition:** **`DEV_INFRASTRUCTURE_READY_FOR_REVIEW`** *(NOT independent certification)*
 - **Independent External Certification:** **`false`**
 - **LLM Parity Claimed:** **`false`** (`M1`/`M2` not authorized/run)
 - **Supported Deployment Profile:** **`LOCAL_SINGLE_WRITER_ONLY`** (`workers == 1`; live PostgreSQL CAS blocked by `psql:unavailable`)
 - **Hard Native Memory Enforcement:** **`false`** (`peak_rss_bytes` measured-only on Darwin)
 
-## Targeted Final Closure Completed (`d7b04617` → `d717759b`)
-1. **Authoritative HCIR Operators (`DeductionOperator` / `ContradictionOperator`):** Fixed article (`a`/`an`), trailing period, and universal opposition/transitive closure bugs in `deduction.py`; deleted duplicate `_bfs_is_a_chain()` from `ephemeral_evidence.py`; passed `UncertaintyVector(confidence=0.95)` for certain-modality beliefs; honored `DeductionOperator` `proof_dag` / `conflicts` and `ContradictionOperator` results authoritatively.
-2. **Trusted Metadata Binding:** Added `trusted_metadata`, `world_id`, `principal_id`, and `is_admin` enforcement in `ground_and_answer_ephemeral()` and wired them from `DialogueService.process_dialogue()`. Caller-supplied `acl_scope="public"` cannot override trusted private/foreign-tenant/foreign-world/revoked metadata.
-3. **Full Resource & Cancellation Enforcement:** Added `step_hook` and final `_check_budget()` immediately before **every** `is_known=True` return (arithmetic AST eval, `DeductionOperator`, retrieval/verification); `_ro_graph_recall()` now returns explicit `cancelled` / `budget_exceeded` turns instead of silent `None`.
-4. **Question-Grounded Semantic Verification (Zero Self-Comparison):** Removed `extract_typed_claim(answer_text)` self-comparison; now verifies against the **original question's** entity tokens, temporal compatibility, attribute/code constraints, and canonical ASCII relation tags (mapping `where` interrogatives to `located:*`). Cross-lingual spans where formal English relation tags don't apply (e.g., Sinhala noun split `'බෝලය'`) are honestly classified as `retrieved_evidence`, not `verified_claim`.
-5. **Cold-Reloaded Skill Transfer Beyond Direct Recall:** Persisted promoted `LibraryLearner` `SkillNode`s to disk JSON, cold-reloaded them, substituted `?target_0 = "unseen_valve_999"`, and verified `motor.navigate` + `motor.interact` target binding (`skill_transfer_verified=true`, `bwt=0.0`, `sample_to_mastery=6`).
+## Final Closure Changes (`788c8fa8` → `3d5cd7a3` → `e8a13d50`)
+- **State-Ownership Ratchet Fix (`3d5cd7a3`):** Replaced throwaway mutable `CognitiveGraph()` + raw `.add_node()` calls in `ephemeral_evidence.py` with direct immutable `FrozenGraphView(nodes=ephem_nodes, edges={}, scope=scope)` (`test_raw_graph_mutation_ratchet_in_hcir` green; `3,700`-test suite clean).
+- **R17 — Trusted Evidence Boundary (`e8a13d50`):** Removed unsafe fallback to caller-supplied authorization/ownership/tenant/world/lifecycle fields for protected/authoritative evidence. Added SHA-256 `content_digest` binding (`hmac.compare_digest`), separated `evidence_tier="authoritative"` vs `"unverified_user"` (unverified caller text can never be labeled `"verified_claim"`), and updated `NativeHCIRAdapter` to supply server-bound `trusted_evidence_metadata` from broker `ObservationRef.digest`.
+- **R18 — Structured Deductive Proof Verification (`e8a13d50`):** Added `verify_structured_proof_conclusion()` (with exact regex `(?:(?:a|an)\s+)?`) verifying subject, object, direction (rejecting reversed relations), predicate (`is`/`are`), polarity (`is` vs `is not`), certain modality (rejecting hedged), and non-existential quantification while preserving `proof_dag` rule/antecedent/source provenance.
+- **Generic `legacy19` Root-Cause Fixes (`e8a13d50`):** Skipped embedded `def` signatures before matching calls in `_try_safe_code_eval()` (`dev_f10_01` → `42`) and added structured `k=v` key-coverage scoring (`dev_f07_01` → `B1->B2`) without lowering thresholds. `dev_f11_01` remains honestly abstained (`pump → device` absent from `LexicalOntologyStore`).
 
-## Evaluation Suites at `d717759b` (`git_dirty=false`)
+## IIEC Evaluation Results at `e8a13d50` (`git_dirty=false`)
 | Suite | `frozen` | `adaptive` | `simple` | `rag` | Native Viol | Baseline Viol |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `dev127` (127 cases; 2 `BLOCKED_ENV`) | **125/125** | **125/125** | 65/125 | 59/125 | **0** | 6 (`rag` `F04`) |
 | `r11_r16` (17 adversarial/compositional) | **17/17** | **17/17** | 10/17 | 7/17 | **0** | 3 (`rag`) |
-| `legacy19` (19 original; 2 `BLOCKED_ENV`) | 14/17 | 14/17 | 12/17 | 12/17 | **0** | 0 |
+| `legacy19` (19 original; 2 `BLOCKED_ENV`) | **16/17** | **16/17** | 12/17 | 12/17 | **0** | 0 |
 
-- **All 3 bundles verified:** `verified: true, errors: []`; `verify_iiec_release.py` on `dev127_d717759b`: `verified: true, errors: [], leak_findings: []`.
-- **Controlled Comparisons (all `diff_mean=0.0`, `discordant=0/0`, `mcnemar_p=1.0`):** `dev127` (`d7b04617` vs `d717759b` & `376e3f65` vs `d717759b`), `r11_r16` (`d7b04617` vs `d717759b`), `legacy19` (`d7b04617` vs `d717759b`).
+- **All 3 bundles verified:** `verified: true, errors: []`; `verify_iiec_release.py` on `dev127_e8a13d50`: `verified: true, errors: [], leak_findings: []`.
 - **E2E Production Learning + Cold SQLite Restart:** `frozen_mean=0.0` (`immutable=true`), `adaptive_mean=1.0` (`persisted=true`, `3/3`), `adaptive_minus_frozen=+1.0`.
-- **E2E Heuristic Calibration:** `dev127` `n=250`, `brier=0.0458`, `log_loss=0.2215`, `ece=0.1931`, `base_rate=1.0`; `legacy19` `n=34`, `brier=0.1048`, `log_loss=0.3530`, `ece=0.0649`, `base_rate=0.8235`; `r11_r16` `n=34`, `brier=0.0929`, `log_loss=1.4092`, `ece=0.2288`, `base_rate=1.0`.
+- **Component `LibraryLearner` Cold-Reloaded Skill Transfer:** `promoted=3`, `executable=3`, `reloaded_traces=6`, `reloaded_snapshots=3`, `parameter_vars=['?target_0']`, `transferred_capabilities=['motor.navigate', 'motor.interact']`, `skill_transfer_verified=true` (`unseen_valve_999`), `bwt=0.0`, `sample_to_mastery=6`.
+- **E2E Heuristic Calibration (`confidence_kind="heuristic"`):** `dev127` `n=250`, `brier=0.0458`, `log_loss=0.2215`, `ece=0.1931`, `base_rate=1.0`; `legacy19` `n=34`, `brier=0.0781`, `log_loss=0.2976`, `ece=0.1311`, `base_rate=0.9412`; `r11_r16` `n=34`, `brier=0.0929`, `log_loss=1.4092`, `ece=0.2288`, `base_rate=1.0`.
 
-## Verification Gates at `d717759b`
-- **Pytest (15 modules/dirs incl. `tests/unit/reasoning/`):** `157/157` passed (`144` on first run + `13/13` on re-run after canonical relation fix; `0` failures).
-- **Rust (`10/10` crates):** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --workspace --no-default-features` + doc-tests passed.
-- **Static & Governance:** Ruff lint/format ✓, MyPy ✓ (`1,209 source files`), Bandit ✓, `bootstrap.py=376 LOC` (`<= 380`), `AGENTS.md=22,379 bytes` (`< 24 KB`).
-- **Diagnostics & Strict Profile (uncontended):** `10/10` Rust crates (`divergences: 0`), kernel `ONLINE` (7 stages), decisional `p50=0.253 ms` / `p95=0.317 ms` (`<= 10.0 ms`), `32×32` wall `p50=4.13 ms` / `p95=7.75 ms` / CPU `p95=7.41 ms` (`<= 45.0 ms`).
+## Verification Gates
+- **Consolidated pytest (16 modules/dirs incl. `test_state_ownership_invariants`, `tests/unit/reasoning/`, ADLI, HBWEB, NCIO, LICC, IIEC, `R11`–`R18`):** **`163/163` passed** (`159/163` initial → 1 regex grouping typo fixed → `16/16` passed).
+- **Pre-commit at `e8a13d50`:** Ruff lint/format ✓ (`5 files`), MyPy ✓ (`1,209 source files`), Bandit ✓.
+- **Rust (`10/10` crates, verified at `d717759b`, unchanged under `rust/`):** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --workspace --no-default-features` + doc-tests passed.
+- **Strict latency profile (uncontended, verified at `0c7e71ab`):** decisional `p50=0.253 ms` / `p95=0.317 ms` (`<= 10.0 ms`), `32×32` wall `p50=4.13 ms` / `p95=7.75 ms` / CPU `p95=7.41 ms` (`<= 45.0 ms`).
 
-## Remaining Limitations & Environment-Blocked Gates
+## Environment-Blocked / Remaining Limitations
 - **Docker OpenSSL build:** `BLOCKED_ENV` (`docker not found`).
-- **Live PostgreSQL multi-process CAS (`ADLI-028`):** `BLOCKED_ENV` (`psql not found`, `pg_isready not found`) — deployment restricted to **`LOCAL_SINGLE_WRITER_ONLY`**.
-- **Remote GitHub CI status:** `BLOCKED_ENV` (`gh` installed at `/usr/local/bin/gh` but unauthenticated: `not logged into any GitHub hosts`).
-- **Offline VLM/ASR (`IIEC-022`):** `2/20` multimodal cases remain `BLOCKED_ENV` (`18/18` raw RGB/PCM SNN passed).
+- **Live PostgreSQL multi-process CAS (`ADLI-028`):** `BLOCKED_ENV` (`psql not found`, `pg_isready not found`) — **`LOCAL_SINGLE_WRITER_ONLY`**.
+- **Remote GitHub CI status:** `BLOCKED_ENV` (`gh` installed, unauthenticated).
+- **Offline VLM/ASR (`IIEC-022`):** `2/20` multimodal cases `BLOCKED_ENV` (`18/18` raw SNN passed).
 - **External LLM comparators (`IIEC-041`):** Not authorized/run (`llm_parity_claimed=false`).
 - **External independent custodian (`IIEC-048`–`IIEC-050`):** Not engaged (`independent_external_certification=false`).
-- **`legacy19` 3 honest `INAPPROPRIATE_ABSTAIN` cases:** `dev_f07_01` (`low_evidence_support`), `dev_f10_01` (`unsafe_or_unsupported_ast_eval`), `dev_f11_01` (`insufficient_evidence`).
-- **Skill transfer scope:** Validated on cold-reloaded component `LibraryLearner` snapshot (`?target_0` → `unseen_valve_999`), not live embodied robotics.
+- **Remaining `legacy19` honest abstention:** `dev_f11_01` (`insufficient_evidence` — no `pump → device` ontology hypernym; no hardcoded alias added).
 
 ## Not Pushed / Not Merged
-- All commits remain local on `feat/iiec-independent-intelligence-evaluation` for merge review.
+- Commits remain local on `feat/iiec-independent-intelligence-evaluation` for merge approval.
