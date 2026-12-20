@@ -360,3 +360,132 @@ class CurricularSkillGraph:
     def to_causal_predicates(self) -> list[CausalPredicate]:
         """Export all curricular skills as formal causal predicates."""
         return [node.to_causal_predicate() for node in self.nodes.values()]
+
+    def dependency_depth(self, skill_name: str, *, max_depth: int = 16) -> int:
+        """Compute DAG dependency depth (raises ValueError on cycle or depth overflow)."""
+        if skill_name not in self.nodes:
+            return 0
+        memo: dict[str, int] = {}
+
+        def _dfs(name: str, visiting: set[str], depth: int) -> int:
+            if depth > max_depth:
+                raise ValueError(f"Skill DAG depth exceeded {max_depth} at '{name}'")
+            if name in visiting:
+                raise ValueError(f"Cyclic skill dependency detected at '{name}'")
+            if name in memo:
+                return memo[name]
+            node = self.nodes.get(name)
+            if node is None:
+                return 0
+            visiting.add(name)
+            children = list(node.dependencies | set(node.subskills))
+            max_child = max((_dfs(c, visiting, depth + 1) for c in children), default=0)
+            visiting.discard(name)
+            memo[name] = 1 + max_child
+            return memo[name]
+
+        return _dfs(skill_name, set(), 0)
+
+    def compose_validated_macro(
+        self,
+        macro_name: str,
+        subskill_names: list[str],
+        *,
+        description: str = "",
+        max_depth: int = 8,
+        require_validated_subskills: bool = True,
+        tenant_id: str | None = None,
+    ) -> CurricularSkillNode:
+        """Compose L2->L3->L4 macro with scope, validation, cycle, and depth checks (ADLI-026)."""
+        if not subskill_names:
+            raise ValueError("Cannot compose macro without subskills")
+        eff_tenant = tenant_id if tenant_id is not None else self.tenant_id
+        missing = [name for name in subskill_names if name not in self.nodes]
+        if missing:
+            raise ValueError(f"Cannot compose '{macro_name}': missing subskills {missing}")
+        for name in subskill_names:
+            sub = self.nodes[name]
+            if require_validated_subskills and not sub.validated:
+                raise ValueError(
+                    f"Cannot compose '{macro_name}': subskill '{name}' is not validated"
+                )
+            if eff_tenant and sub.tenant_id and sub.tenant_id != eff_tenant:
+                raise PermissionError(
+                    f"Cannot compose '{macro_name}': scope mismatch on subskill '{name}'"
+                )
+            if self.dependency_depth(name, max_depth=max_depth) >= max_depth:
+                raise ValueError(
+                    f"Cannot compose '{macro_name}': depth limit {max_depth} exceeded via '{name}'"
+                )
+        macro_skill = self.compose_macro_skill(
+            macro_name=macro_name,
+            subskill_names=subskill_names,
+            description=description,
+        )
+        if macro_skill is None:
+            raise ValueError(f"Failed to compose macro '{macro_name}'")
+        node = self.nodes[macro_name]
+        node.tenant_id = eff_tenant
+        node.metadata["callee_versions"] = {
+            name: self.nodes[name].version for name in subskill_names
+        }
+        return node
+
+
+def compute_skill_contract_digest(skill_node: Any) -> str:
+    """Compute canonical SHA-256 contract digest for version/dependency pinning (ADLI-027)."""
+    import hashlib
+    import json
+
+    props = getattr(skill_node, "properties", None) or {}
+    payload = {
+        "id": str(getattr(skill_node, "id", "")),
+        "bytecode_stream": getattr(skill_node, "bytecode_stream", None),
+        "parameters": getattr(skill_node, "parameters", None) or [],
+        "precondition_pattern": getattr(skill_node, "precondition_pattern", None) or {},
+        "postcondition_pattern": getattr(skill_node, "postcondition_pattern", None) or {},
+        "callee_skills": sorted(str(s) for s in props.get("callee_skills", ())),
+        "capability_version": str(props.get("capability_version", "")),
+        "policy_version": str(props.get("policy_version", "")),
+    }
+    raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def is_skill_applicable_with_dependencies(
+    skill_node: Any,
+    active_skills: dict[str, Any],
+    *,
+    expected_tenant: str = "",
+    expected_policy_version: str = "",
+    expected_capability_version: str = "",
+) -> tuple[bool, str]:
+    """Verify a SkillNode is ACTIVE, scope-matched, and free of stale/drift deps (ADLI-027)."""
+    from hbllm.hcir.graph import NodeLifecycle
+
+    if getattr(skill_node, "lifecycle", None) != NodeLifecycle.ACTIVE:
+        return False, "skill_not_active"
+    scope = getattr(skill_node, "scope", None)
+    node_tenant = str(getattr(scope, "tenant_id", "") or "")
+    if expected_tenant and node_tenant != expected_tenant:
+        return False, "scope_mismatch"
+    props = getattr(skill_node, "properties", None) or {}
+    if expected_policy_version and str(props.get("policy_version", "") or "") not in (
+        "",
+        expected_policy_version,
+    ):
+        return False, "policy_version_drift"
+    if expected_capability_version and str(props.get("capability_version", "") or "") not in (
+        "",
+        expected_capability_version,
+    ):
+        return False, "capability_version_drift"
+    pinned_digests = props.get("dependency_digests") or {}
+    for callee_id in props.get("callee_skills", ()):
+        callee = active_skills.get(str(callee_id))
+        if callee is None or getattr(callee, "lifecycle", None) != NodeLifecycle.ACTIVE:
+            return False, f"missing_or_inactive_dependency:{callee_id}"
+        expected_dig = pinned_digests.get(str(callee_id))
+        if expected_dig and compute_skill_contract_digest(callee) != expected_dig:
+            return False, f"dependency_digest_drift:{callee_id}"
+    return True, "applicable"

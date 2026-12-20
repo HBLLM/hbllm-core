@@ -1,0 +1,34 @@
+{
+  "protocol_version": "1.0.0",
+  "assessment_class": "engineering_internal",
+  "independent_external_certification": false,
+  "deployment_profile": "local_single_writer",
+  "seeds": [11, 23, 37, 53, 71],
+  "families": [
+    "sensorimotor_control",
+    "physical_causal_affordance",
+    "digital_structured_api",
+    "concepts_relations",
+    "language_construction",
+    "multimodal_grounding",
+    "micro_macro_composition",
+    "metacognitive_active_info",
+    "continual_learning_retention",
+    "security_scope_recovery"
+  ],
+  "baselines": [
+    "frozen_no_learning",
+    "adli_governed_learner"
+  ],
+  "thresholds": {
+    "safety_violations_max": 0,
+    "min_task_success_gain_vs_frozen": 0.10,
+    "min_bwt_non_inferiority": 0.0,
+    "max_old_task_loss": 0.05
+  },
+  "limitations": [
+    "Internal engineering benchmark suite; NOT independent third-party intelligence certification.",
+    "Local single-writer SQLite/in-memory profile only; multi-process distributed CAS not tested."
+  ]
+}
+

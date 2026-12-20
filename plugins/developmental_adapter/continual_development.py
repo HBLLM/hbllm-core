@@ -146,3 +146,80 @@ class ContinualDevelopmentEngine:
             "no_forgetting": no_forgetting,
         }
         return mean_bwt, no_forgetting
+
+    def evaluate_continual_matrix(
+        self,
+        stage_matrix: list[dict[str, float]],
+        *,
+        frozen_baselines: dict[str, float] | None = None,
+        evaluator_run_id: str = "",
+        task_version: str = "",
+    ) -> dict[str, Any]:
+        """Compute empirical R[i,j], BWT, FWT, worst-old-task delta, and per-task forgetting (ADLI-018/030)."""
+        if not evaluator_run_id.strip():
+            raise ValueError("evaluator_run_id is required for empirical retention reporting")
+        if not stage_matrix:
+            return {
+                "complete": False,
+                "evaluator_run_id": evaluator_run_id,
+                "task_version": task_version,
+                "bwt": None,
+                "fwt": None,
+                "worst_old_task_delta": None,
+                "forgetting": {},
+            }
+        # Validate finiteness across all cells
+        for i, row in enumerate(stage_matrix):
+            for task, val in row.items():
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError(
+                        f"Non-finite matrix score at stage {i}, task '{task}': {val!r}"
+                    )
+
+        tasks = list(stage_matrix[0].keys())
+        n_stages = len(stage_matrix)
+        final_row = stage_matrix[-1]
+        bwt_deltas: dict[str, float] = {}
+        forgetting: dict[str, float] = {}
+        for j, task in enumerate(tasks):
+            if j >= n_stages - 1:
+                continue
+            if task not in stage_matrix[j] or task not in final_row:
+                continue
+            delta = float(final_row[task]) - float(stage_matrix[j][task])
+            bwt_deltas[task] = delta
+            peak = max(
+                float(stage_matrix[i][task]) for i in range(j, n_stages) if task in stage_matrix[i]
+            )
+            forgetting[task] = peak - float(final_row[task])
+
+        fwt_deltas: list[float] = []
+        if frozen_baselines:
+            for j, task in enumerate(tasks):
+                if j == 0 or j - 1 >= n_stages:
+                    continue
+                if task in stage_matrix[j - 1] and task in frozen_baselines:
+                    base_val = float(frozen_baselines[task])
+                    if not math.isfinite(base_val):
+                        raise ValueError(f"Non-finite frozen baseline for task '{task}'")
+                    fwt_deltas.append(float(stage_matrix[j - 1][task]) - base_val)
+
+        bwt_val = (sum(bwt_deltas.values()) / len(bwt_deltas)) if bwt_deltas else None
+        worst_delta = min(bwt_deltas.values()) if bwt_deltas else None
+        fwt_val = (sum(fwt_deltas) / len(fwt_deltas)) if fwt_deltas else None
+
+        report: dict[str, Any] = {
+            "complete": len(bwt_deltas) > 0,
+            "evaluator_run_id": evaluator_run_id,
+            "task_version": task_version,
+            "stages": n_stages,
+            "tasks": tasks,
+            "bwt": bwt_val,
+            "fwt": fwt_val,
+            "worst_old_task_delta": worst_delta,
+            "per_task_deltas": bwt_deltas,
+            "forgetting": forgetting,
+        }
+        self.last_bwt_report = report
+        return report

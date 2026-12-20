@@ -7,6 +7,8 @@ through active sensorimotor experimentation, strict falsification, and schema in
 from __future__ import annotations
 
 import logging
+import math
+import random
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -276,3 +278,116 @@ class BaseAffordanceDiscoveryEngine:
         for h in self.hypotheses:
             ops.extend(h.to_transaction_operations())
         return ops
+
+
+@dataclass(frozen=True)
+class ControlParameterSpec:
+    """Typed parameter constraint for a discoverable action interface (ADLI-024 / ADR 018)."""
+
+    name: str
+    param_type: str  # "float" | "int" | "enum" | "bool"
+    unit: str = ""
+    min_value: float | None = None
+    max_value: float | None = None
+    allowed_values: tuple[Any, ...] = ()
+
+    def validate_value(self, value: Any) -> bool:
+        """Return True iff *value* satisfies type, bounds, finiteness, and enum constraints."""
+        if self.param_type == "bool":
+            return isinstance(value, bool)
+        if self.param_type == "enum":
+            return value in self.allowed_values
+        if isinstance(value, bool):
+            return False
+        if self.param_type == "int":
+            if not isinstance(value, int):
+                return False
+            if self.min_value is not None and value < self.min_value:
+                return False
+            if self.max_value is not None and value > self.max_value:
+                return False
+            return True
+        if self.param_type == "float":
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                return False
+            fval = float(value)
+            if self.min_value is not None and fval < self.min_value:
+                return False
+            if self.max_value is not None and fval > self.max_value:
+                return False
+            return True
+        return False
+
+
+@dataclass(frozen=True)
+class ControlDescriptor:
+    """Read-only typed capability descriptor for safe bounded exploration (ADLI-024 / ADR 018)."""
+
+    capability_ref: str
+    version: str = "1.0"
+    parameters: tuple[ControlParameterSpec, ...] = ()
+    observables: tuple[str, ...] = ()
+    effect_class: str = "unknown"  # "simulation_only" | "read_only" | "external_effect" | "unknown"
+    supports_reset: bool = False
+    supports_parallel_controls: bool = False
+    safety_envelope_ref: str = ""
+    tenant_id: str = ""
+    principal_id: str = ""
+    world_id: str = ""
+
+    def is_autonomous_probe_allowed(self) -> bool:
+        """Fail-closed gate: only simulation_only/read_only with trusted safety envelope allowed."""
+        return (
+            bool(self.capability_ref.strip())
+            and bool(self.safety_envelope_ref.strip())
+            and self.effect_class in ("simulation_only", "read_only")
+        )
+
+    def validate_params(self, params: dict[str, Any]) -> bool:
+        """Verify all declared parameters are present and satisfy typed constraints."""
+        if not isinstance(params, dict):
+            return False
+        spec_map = {p.name: p for p in self.parameters}
+        for key in params:
+            if key not in spec_map:
+                return False
+        for name, spec in spec_map.items():
+            if name not in params or not spec.validate_value(params[name]):
+                return False
+        return True
+
+    def sample_legal_parameters(
+        self,
+        *,
+        seed: int = 0,
+        max_samples: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Generate deterministic, bounded, legal parameter samples for isolated probing."""
+        if not self.is_autonomous_probe_allowed() or max_samples <= 0:
+            return []
+        rng = random.Random(seed)
+        samples: list[dict[str, Any]] = []
+        seen: set[tuple[tuple[str, Any], ...]] = set()
+        max_attempts = max(1, int(max_samples) * 5)
+        for _ in range(max_attempts):
+            if len(samples) >= max_samples:
+                break
+            candidate: dict[str, Any] = {}
+            for spec in self.parameters:
+                if spec.param_type == "bool":
+                    candidate[spec.name] = rng.choice((False, True))
+                elif spec.param_type == "enum" and spec.allowed_values:
+                    candidate[spec.name] = rng.choice(spec.allowed_values)
+                elif spec.param_type == "int":
+                    lo = int(spec.min_value) if spec.min_value is not None else 0
+                    hi = int(spec.max_value) if spec.max_value is not None else 10
+                    candidate[spec.name] = rng.randint(min(lo, hi), max(lo, hi))
+                elif spec.param_type == "float":
+                    lo_f = float(spec.min_value) if spec.min_value is not None else 0.0
+                    hi_f = float(spec.max_value) if spec.max_value is not None else 1.0
+                    candidate[spec.name] = round(rng.uniform(min(lo_f, hi_f), max(lo_f, hi_f)), 4)
+            key = tuple(sorted(candidate.items()))
+            if key not in seen and self.validate_params(candidate):
+                seen.add(key)
+                samples.append(candidate)
+        return samples

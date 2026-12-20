@@ -6,7 +6,6 @@ import hashlib
 import inspect
 import json
 import math
-import sqlite3
 import threading
 import time
 import uuid
@@ -20,8 +19,8 @@ from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.receipt import ExecutionReceipt, ExecutionReceiptLookup
 from hbllm.hcir.skills.library_learner import LibraryLearner, StreamRecordOutcome
+from hbllm.hcir.stores.sql_adapters import STORE_IO_ERROR, open_option_dedup_connection
 from hbllm.hcir.types import EpistemicModality, Provenance
-from hbllm.persistence.sqlite_profiles import open_connection
 
 
 @dataclass
@@ -265,7 +264,7 @@ class _SQLiteOptionReceiptDedup:
             )
 
     def _connect(self) -> Any:
-        return open_connection(self._db_path, profile="event_log", isolation_level=None)
+        return open_option_dedup_connection(self._db_path)
 
     def _resolve_ttl(self, lease_ttl_s: float | None) -> float:
         ttl = self._default_lease_ttl_s if lease_ttl_s is None else float(lease_ttl_s)
@@ -856,7 +855,7 @@ class SymbolicOptionDiscovery:
             return None
         try:
             res = query_fn(receipt_key, tenant_id=tenant_id)
-        except (OSError, sqlite3.Error, RuntimeError) as exc:
+        except (*STORE_IO_ERROR, RuntimeError) as exc:
             return StreamRecordOutcome(
                 disposition="unknown",
                 accepted=False,
@@ -939,7 +938,7 @@ class SymbolicOptionDiscovery:
                         trial_id=trial_id,
                         fence_token=fence_token,
                     )
-        except (OSError, sqlite3.Error) as exc:
+        except STORE_IO_ERROR as exc:
             return StreamRecordOutcome(
                 disposition="unknown",
                 accepted=False,

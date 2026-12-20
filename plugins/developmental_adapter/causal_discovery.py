@@ -61,6 +61,51 @@ class InterventionalCausalDiscoveryEngine(BaseCausalDiscoveryEngine):
         probs = [c / total for c in active_confs]
         return -sum(p * math.log2(p) for p in probs if p > 0.0)
 
+    def build_typed_evidence_record(
+        self,
+        *,
+        experiment_id: str,
+        action_name: str,
+        target_id: str,
+        observed_features: dict[str, Any],
+        did_move: bool | None,
+        is_intervention: bool = True,
+        tenant_id: str = "",
+        world_id: str = "",
+        principal_id: str = "",
+    ) -> Any:
+        """Adapt a plugin probe outcome to NCIO's canonical typed CausalEvidenceRecord (ADLI-019).
+
+        Missing/unobserved outcomes (``did_move=None``) stay ``UNOBSERVED`` and never coerce to negative.
+        """
+        from hbllm.hcir.world.causal.predicates import CausalEvidenceRecord, CausalOutcomeType
+
+        if did_move is None:
+            outcome = CausalOutcomeType.UNOBSERVED
+            obs_val: Any = None
+            conf = 0.0
+        elif not isinstance(did_move, bool):
+            raise ValueError(f"did_move must be bool or None, got {type(did_move).__name__}")
+        else:
+            outcome = CausalOutcomeType.OBSERVED_EFFECT if did_move else CausalOutcomeType.NO_EFFECT
+            obs_val = {"did_move": did_move, "features": dict(observed_features)}
+            conf = 1.0
+
+        eff_tenant = tenant_id or self.tenant_id or "default"
+        eff_world = world_id or self.world_id or "default"
+        eff_principal = principal_id or self.principal_id or ""
+        return CausalEvidenceRecord(
+            evidence_id=f"plugin_ev_{experiment_id}",
+            tenant_id=eff_tenant,
+            world_id=eff_world,
+            principal_id=eff_principal,
+            target_id=target_id,
+            intervention_id=f"{action_name}:{experiment_id}" if is_intervention else "",
+            outcome_type=outcome,
+            outcome_confidence=conf,
+            observed_value=obs_val,
+        )
+
     def observe_and_generate_hypotheses(
         self,
         observation: SensoryObservation,

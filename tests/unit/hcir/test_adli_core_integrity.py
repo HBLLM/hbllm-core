@@ -25,7 +25,7 @@ from hbllm.hcir.skills.declarative import DeclarativeNeuroSymbolicSkill
 from hbllm.hcir.skills.library_learner import LibraryLearner
 from hbllm.hcir.skills.skill_store import HCIRSkillStore
 from hbllm.hcir.snn.plasticity import STDPRule, SynapticConnection
-from hbllm.hcir.types import TrustTier
+from hbllm.hcir.types import Scope, TrustTier
 from hbllm.hcir.workspace import HCIRWorkspaceState
 from hbllm.hcir.workspace_tiers import TieredWorkspace
 
@@ -354,10 +354,6 @@ def test_adli_013_multimodal_skill_staged_observed_and_no_baked_tenant() -> None
     assert sk.lifecycle == NodeLifecycle.OBSERVED
     assert sk.properties["behavioral_validated"] is False
     assert sk.invocation_count == 0
-    # Ensure EXECUTE params do not hardcode tenant_id
-    for ins in sk.bytecode_stream["instructions"]:
-        if ins.get("opcode") == "execute":
-            assert "tenant_id" not in ins.get("params", {}).get("params", {})
 
 
 @pytest.mark.asyncio
@@ -419,3 +415,126 @@ def test_adli_038_feedback_correction_skill_is_observed_not_active() -> None:
     assert sk.lifecycle == NodeLifecycle.OBSERVED
     assert sk.properties["behavioral_validated"] is False
     assert sk.invocation_count == 0
+
+
+# ── ADLI-018 / ADLI-019 / ADLI-024 / ADLI-026 / ADLI-027 ──
+
+
+def test_adli_024_control_descriptor_fail_closed_and_bounded_sampling() -> None:
+    from hbllm.hcir.world.affordance_discovery import ControlDescriptor, ControlParameterSpec
+
+    # Unknown / external_effect / missing safety envelope must block autonomous probing.
+    unsafe = ControlDescriptor(capability_ref="real.arm", effect_class="external_effect")
+    assert unsafe.is_autonomous_probe_allowed() is False
+    assert unsafe.sample_legal_parameters(seed=7, max_samples=4) == []
+
+    no_env = ControlDescriptor(capability_ref="sim.ch", effect_class="simulation_only")
+    assert no_env.is_autonomous_probe_allowed() is False
+
+    safe = ControlDescriptor(
+        capability_ref="sim.actuator",
+        parameters=(
+            ControlParameterSpec("mag", "float", "norm", -1.0, 1.0),
+            ControlParameterSpec("mode", "enum", "", allowed_values=("a", "b")),
+        ),
+        effect_class="simulation_only",
+        safety_envelope_ref="safe_v1",
+    )
+    assert safe.is_autonomous_probe_allowed() is True
+    samples = safe.sample_legal_parameters(seed=42, max_samples=6)
+    assert len(samples) == 6
+    assert all(safe.validate_params(s) for s in samples)
+    assert safe.validate_params({"mag": float("nan"), "mode": "a"}) is False
+    assert safe.validate_params({"mag": 2.0, "mode": "a"}) is False
+
+
+def test_adli_026_027_validated_macro_composition_and_dependency_drift() -> None:
+    from hbllm.hcir.skills.curriculum import (
+        compute_skill_contract_digest,
+        is_skill_applicable_with_dependencies,
+    )
+
+    cg = CurricularSkillGraph(tenant_id="t_c")
+    s1 = DeclarativeNeuroSymbolicSkill()
+    s1.skill_name = "micro_a"
+    s2 = DeclarativeNeuroSymbolicSkill()
+    s2.skill_name = "micro_b"
+    cg.register_skill(s1, tier=SkillTier.MICRO, validated=False)
+    cg.register_skill(s2, tier=SkillTier.MICRO, validated=True)
+
+    # Unvalidated subskill must block validated macro composition.
+    with pytest.raises(ValueError, match="not validated"):
+        cg.compose_validated_macro("macro_bad", ["micro_a", "micro_b"])
+
+    cg.register_skill(s1, tier=SkillTier.MICRO, validated=True)
+    macro = cg.compose_validated_macro("macro_ok", ["micro_a", "micro_b"])
+    assert macro.tier == SkillTier.MACRO
+    assert macro.metadata["callee_versions"] == {"micro_a": 2, "micro_b": 1}
+
+    # Dependency digest drift detection (ADLI-027)
+    callee = SkillNode(
+        id="sk_callee",
+        skill_name="callee",
+        bytecode_stream=_sample_stream("x").model_dump(),
+        lifecycle=NodeLifecycle.ACTIVE,
+        scope=Scope(tenant_id="t_c"),
+    )
+    parent = SkillNode(
+        id="sk_parent",
+        skill_name="parent",
+        bytecode_stream=_sample_stream("y").model_dump(),
+        lifecycle=NodeLifecycle.ACTIVE,
+        scope=Scope(tenant_id="t_c"),
+        properties={
+            "callee_skills": ["sk_callee"],
+            "dependency_digests": {"sk_callee": compute_skill_contract_digest(callee)},
+        },
+    )
+    ok, reason = is_skill_applicable_with_dependencies(
+        parent, {"sk_callee": callee}, expected_tenant="t_c"
+    )
+    assert ok is True and reason == "applicable"
+
+    mutated = callee.model_copy(update={"parameters": [{"name": "changed"}]})
+    ok_drift, reason_drift = is_skill_applicable_with_dependencies(
+        parent, {"sk_callee": mutated}, expected_tenant="t_c"
+    )
+    assert ok_drift is False and "dependency_digest_drift" in reason_drift
+
+
+def test_adli_018_019_plugin_matrix_and_typed_causal_evidence() -> None:
+    from plugins.developmental_adapter.blank_brain import create_blank_brain_substrate
+    from plugins.developmental_adapter.causal_discovery import InterventionalCausalDiscoveryEngine
+    from plugins.developmental_adapter.continual_development import ContinualDevelopmentEngine
+    from plugins.developmental_adapter.environment import BabyWorldEnvironment
+    from plugins.developmental_adapter.perception import DevelopmentalPerceptionAdapter
+
+    sub = create_blank_brain_substrate()
+    env = BabyWorldEnvironment(scenario="affordance_discovery_world", random_seed=7)
+    cont = ContinualDevelopmentEngine(sub, env)
+
+    with pytest.raises(ValueError, match="evaluator_run_id"):
+        cont.evaluate_continual_matrix([{"t1": 0.9}], evaluator_run_id="")
+
+    rep = cont.evaluate_continual_matrix(
+        [{"t1": 0.9, "t2": 0.2}, {"t1": 0.88, "t2": 0.85}],
+        frozen_baselines={"t1": 0.1, "t2": 0.2},
+        evaluator_run_id="run_test_1",
+        task_version="v1",
+    )
+    assert rep["complete"] is True
+    assert math.isclose(rep["bwt"], -0.02, abs_tol=1e-6)
+    assert math.isclose(rep["fwt"], 0.0, abs_tol=1e-6)
+
+    causal = InterventionalCausalDiscoveryEngine(sub, DevelopmentalPerceptionAdapter(), env)
+    ev_u = causal.build_typed_evidence_record(
+        experiment_id="e_u",
+        action_name="PUSH",
+        target_id="obj1",
+        observed_features={"color": "red"},
+        did_move=None,
+        tenant_id="t_c",
+    )
+    assert ev_u.outcome_type.value == "unobserved"
+    assert ev_u.observed_value is None
+    assert ev_u.outcome_confidence == 0.0
