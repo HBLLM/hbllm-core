@@ -1,5 +1,5 @@
 {
-  "code_sha": "6888aa1d0ae125a64ad56d6af4128270d858de74",
+  "code_sha": "d50ac776de30121da960b922eb26b095c464678e",
   "protocol_hash": "887618e950de9e7e",
   "evaluator_hash": "13b12e9ed1afa035",
   "assessment_class": "engineering_internal",
@@ -13,7 +13,7 @@
     53,
     71
   ],
-  "elapsed_ms": 1416.71,
+  "elapsed_ms": 813.22,
   "cases": {
     "assigned": 95,
     "executed": 95,
