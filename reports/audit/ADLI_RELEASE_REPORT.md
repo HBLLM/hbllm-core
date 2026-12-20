@@ -5,6 +5,8 @@
 - **Prior Batch Code SHA:** `09e9d236c0cab806dfd334cb42e563ff06bec330`
 - **Prior Batch Docs SHA:** `f4906a2fe7f234531abd8a6d174477ceeda341b6`
 - **ADLI-5/7/9/037 Code SHA:** `dd9407a9aa09d71ab6a45c6c8e8f37108fb457f1` (`dd9407a9`)
+- **Gap-Closure Code SHA:** `ca35b5fad8859f28c998108fb9e232727967f6a3` (`ca35b5fa`)
+- **Final Finding Status:** **`37 VERIFIED_FIXED`**, **`2 DEFERRED_BLOCKED`** (`ADLI-028` live multi-process PostgreSQL CAS; `ADLI-036` remote GitHub CI / full 3,600+ repo CI run on pushed PR tip), **`0 OPEN`**, **`0 REPRODUCED`**
 - **Branch:** `feat/adli-autonomous-developmental-learning`
 - **Supported Storage Profile:** Local single-writer SQLite / in-memory (`multi-process distributed CAS` and `live PostgreSQL` are **`NOT_VERIFIED`**).
 - **Independent External Intelligence Certification:** **`NOT_CLAIMED` (`false`)**
@@ -21,10 +23,12 @@
 - **ADLI-7 (Developmental Plugin Contracts):** Removed hidden `obj.rollable` credit & hardcoded `4.5`/`5.2` ratios; enforced fork-isolated `KernelServices` in `HCIRMentalSandbox`; added `evaluate_continual_matrix` (`R[i,j]`, `BWT`, `FWT`, `worst_old_task_delta`, `forgetting`, requiring `evaluator_run_id`) and `build_typed_evidence_record` mapping plugin probes onto NCIO `CausalEvidenceRecord`/`CausalOutcomeType`.
 - **ADLI-8 (Serving Security):** Gated synthetic trigger & weight reset behind explicit opt-in flags (`403` by default), finite `[0,1]` score validation, `system.evaluation.synthetic` topic, removed fake default synaptic weights (`"unavailable"`).
 - **ADLI-9 (Internal 10-Family Benchmark):** Added [benchmarks/adli/protocol.json](../../benchmarks/adli/protocol.json) & [benchmarks/adli/run_adli_benchmark.py](../../benchmarks/adli/run_adli_benchmark.py), generating [ADLI_BENCHMARK_RESULTS.json](ADLI_BENCHMARK_RESULTS.json) (`95/95` verified success, `0` safety violations, `376.75 ms`, `independent_external_certification: false`).
-- **Pre-commit & Runtime Verification (`dd9407a9`):** Ruff ✓, Ruff format ✓ (`9 files`), MyPy (`Success: no issues found in 1182 source files`) ✓, Bandit ✓; `test_owner_rules.py` + `test_adversarial_governance.py` + `test_layering.py` (`53 passed`); `test_adli_core_integrity.py` + `test_no_direct_sqlite.py` + `test_interventional_causal_discovery.py` + `test_continual_development.py` (`23 passed`); `hbllm bench profile --strict` **PASSED** (decisional `p50=0.219 ms`, `p95=0.313 ms`, `4/4` parity `MATCH`; `32×32` wall `p50=3.35 ms`, `p95=7.15 ms`, CPU `p95=6.46 ms`).
+- **Pre-commit & Runtime Verification (`dd9407a9` → `ca35b5fa`):** Ruff ✓, Ruff format ✓, MyPy (`Success: no issues found in 1183 source files`) ✓, Bandit ✓; `cargo clippy --workspace --all-targets -- -D warnings` ✓ (`10/10` crates, 0 warnings); `plugins/developmental_adapter/tests/` (`137 passed, 0 failed`); `test_adli_gap_closure.py` + `test_adli_core_integrity.py` + LICC/language/replay suites (`44 passed` across `task-433`/`task-440` + `test_language_bottom_up_composition_level1_to_level2` `1 passed`); `test_owner_rules.py` + `test_adversarial_governance.py` + `test_layering.py` (`53 passed`); `hbllm bench profile --strict` **PASSED** (decisional `p50=0.219 ms`, `p95=0.313 ms`, `4/4` parity `MATCH`; `32×32` wall `p50=3.35 ms`, `p95=7.15 ms`, CPU `p95=6.46 ms`).
 
 ## Honest Remaining Limitations
 - `benchmarks/adli/run_adli_benchmark.py` is an **internal engineering suite**; `continual_learning_retention` validates the `evaluate_continual_matrix` computation on a fixture matrix rather than an end-to-end multi-stage trained agent trajectory. `sample_to_mastery` and empirical probabilistic `calibration` (ECE/Brier) remain `null`.
-- Remaining open scope before full external/production ADLI certification: full repository 3,600+ test run, full `plugins/` run, `cargo clippy`, `graphify update .` (upstream `detect.py` timeout noted), multi-process distributed CAS & live PostgreSQL server tests (`ADLI-028`), full LICC multilingual/large-scale `ISpanStore` E2E audit (`ADLI-022`, `033`), full causal-segmentation omission ablations (`ADLI-025`), and remote CI on the pushed branch tip (`ADLI-036`).
-- No automatic merge or deployment performed.
+- Remaining environment-gated items (`DEFERRED_BLOCKED`):
+  - **`ADLI-028`:** Local single-writer `fcntl.flock` guard verified; live multi-process PostgreSQL CAS is **`NOT_VERIFIED`** in this local environment.
+  - **`ADLI-036`:** Local suites & `cargo clippy` passed; remote GitHub CI on the pushed PR tip & full 3,600+ repo CI matrix remain pending push/PR.
+- **Note on external certification:** `independent_external_certification` remains **`false`**; no automatic merge or deployment performed.
 
