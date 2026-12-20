@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import logging
 import math
+import threading
 import uuid
 from collections.abc import Sequence
 from enum import Enum
@@ -36,15 +39,133 @@ class BaseCausalDiscoveryEngine:
         *,
         tenant_id: str = "default",
         world_id: str = "default",
+        principal_id: str = "",
     ) -> None:
         self.causal_graph = causal_graph or WorldCausalGraph()
-        self.tenant_id = tenant_id
-        self.world_id = world_id
+        self.tenant_id = str(tenant_id or "default")
+        self.world_id = str(world_id or "default")
+        self.principal_id = str(principal_id or "")
         self.hypotheses: list[CausalHypothesis] = []
         self.belief_history: list[BeliefTransitionEvent] = []
         self.interventions_count: int = 0
         self.confirmed_causal_rules: list[dict[str, Any]] = []
         self._evidence_ledger: dict[str, CausalEvidenceRecord] = {}
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _hypothesis_node_id(tenant_id: str, world_id: str, hypothesis_id: str) -> str:
+        digest = hashlib.sha256(f"{tenant_id}:{world_id}:{hypothesis_id}".encode()).hexdigest()[:24]
+        return f"causal_hyp_{digest}"
+
+    @staticmethod
+    def _validate_typed_outcome(
+        probe_result: dict[str, Any],
+    ) -> tuple[CausalOutcomeType, bool | None]:
+        """Strictly validate ``did_move`` and ``outcome_type`` and reject contradictions."""
+        raw_did_move = probe_result.get("did_move")
+        raw_outcome_type = probe_result.get("outcome_type")
+
+        if raw_did_move is not None and not isinstance(raw_did_move, bool):
+            raise ValueError(
+                f"Causal probe 'did_move' must be strictly bool or None, got {type(raw_did_move).__name__}: {raw_did_move!r}"
+            )
+
+        parsed_outcome: CausalOutcomeType | None = None
+        if raw_outcome_type is not None:
+            if isinstance(raw_outcome_type, CausalOutcomeType):
+                parsed_outcome = raw_outcome_type
+            elif isinstance(raw_outcome_type, str):
+                try:
+                    parsed_outcome = CausalOutcomeType(raw_outcome_type)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid CausalOutcomeType: {raw_outcome_type!r}") from exc
+            else:
+                raise ValueError(
+                    f"Invalid CausalOutcomeType type: {type(raw_outcome_type).__name__}"
+                )
+
+        if parsed_outcome is None:
+            if raw_did_move is None:
+                return CausalOutcomeType.UNOBSERVED, None
+            return (
+                CausalOutcomeType.OBSERVED_EFFECT if raw_did_move else CausalOutcomeType.NO_EFFECT,
+                raw_did_move,
+            )
+
+        if parsed_outcome in (CausalOutcomeType.UNOBSERVED, CausalOutcomeType.AMBIGUOUS):
+            if raw_did_move is not None:
+                raise ValueError(
+                    f"Contradictory causal outcome: outcome_type={parsed_outcome.value!r} "
+                    f"cannot accompany did_move={raw_did_move!r}"
+                )
+            return parsed_outcome, None
+        if parsed_outcome == CausalOutcomeType.OBSERVED_EFFECT:
+            if raw_did_move is False:
+                raise ValueError(
+                    "Contradictory causal outcome: outcome_type='observed_effect' with did_move=False"
+                )
+            return parsed_outcome, True
+        if parsed_outcome == CausalOutcomeType.NO_EFFECT:
+            if raw_did_move is True:
+                raise ValueError(
+                    "Contradictory causal outcome: outcome_type='no_effect' with did_move=True"
+                )
+            return parsed_outcome, False
+        # CausalOutcomeType.COUNTEREXAMPLE requires explicit boolean direction.
+        if raw_did_move is None:
+            raise ValueError(
+                "Causal outcome_type='counterexample' requires explicit boolean 'did_move'"
+            )
+        return parsed_outcome, raw_did_move
+
+    def _resolve_authoritative_scope(
+        self,
+        *,
+        workspace: Any | None,
+        tenant_id: str | None,
+        world_id: str | None,
+        principal_id: str | None,
+    ) -> tuple[str, str, str]:
+        ws_tenant: str | None = None
+        if workspace is not None:
+            raw_ws_tenant = workspace.tenant_id
+            if raw_ws_tenant:
+                ws_tenant = str(raw_ws_tenant)
+        if ws_tenant and tenant_id is not None and str(tenant_id) != ws_tenant:
+            raise ValueError(
+                f"Authoritative causal evidence scope mismatch: caller tenant_id "
+                f"{tenant_id!r} != workspace tenant_id {ws_tenant!r}"
+            )
+        eff_tenant = ws_tenant or (str(tenant_id) if tenant_id is not None else self.tenant_id)
+        eff_world = str(world_id) if world_id is not None else self.world_id
+        eff_principal = str(principal_id) if principal_id is not None else self.principal_id
+        return eff_tenant, eff_world, eff_principal
+
+    def _check_existing_evidence_conflict(
+        self,
+        record: CausalEvidenceRecord,
+        workspace: Any | None,
+    ) -> CausalEvidenceRecord | None:
+        """Return existing matching record or raise ValueError on conflicting payload."""
+        existing = self._evidence_ledger.get(record.scoped_key())
+        if existing is not None:
+            if existing.conflicts_with(record):
+                raise ValueError(
+                    f"Conflicting causal evidence payload for identity {record.scoped_key()!r}"
+                )
+            return existing
+        if workspace is not None:
+            node = workspace.graph.get_node(record.storage_node_id())
+            if node is not None and isinstance(node.properties, dict):
+                persisted = CausalEvidenceRecord.from_dict(node.properties)
+                if persisted.conflicts_with(record):
+                    raise ValueError(
+                        f"Conflicting persisted causal evidence payload for identity "
+                        f"{record.scoped_key()!r}"
+                    )
+                self._evidence_ledger[persisted.scoped_key()] = persisted
+                return persisted
+        return None
 
     def persist_evidence_to_workspace(
         self,
@@ -58,7 +179,7 @@ class BaseCausalDiscoveryEngine:
         from hbllm.hcir.types import Scope
 
         ev_node = EvidenceNode(
-            id=f"causal_ev_{record.evidence_id}",
+            id=record.storage_node_id(),
             claim_id=hypothesis_id,
             source_uri=record.scoped_key(),
             scope=Scope(tenant_id=record.tenant_id),
@@ -75,6 +196,53 @@ class BaseCausalDiscoveryEngine:
             author="causal_discovery",
         )
         return bool(tx.is_committed)
+
+    def restore_from_workspace(
+        self,
+        workspace: Any,
+        *,
+        hypotheses: Sequence[CausalHypothesis] | None = None,
+        tenant_id: str | None = None,
+        world_id: str | None = None,
+        principal_id: str | None = None,
+    ) -> int:
+        """Restore durable evidence ledger and hypothesis replay state for authoritative scope."""
+        from hbllm.hcir.nodes import HCIRNodeType
+
+        eff_tenant, eff_world, eff_principal = self._resolve_authoritative_scope(
+            workspace=workspace,
+            tenant_id=tenant_id,
+            world_id=world_id,
+            principal_id=principal_id,
+        )
+        restored = 0
+        with self._lock:
+            for node in workspace.graph.nodes_by_type(HCIRNodeType.EVIDENCE):
+                props = node.properties if isinstance(node.properties, dict) else {}
+                if "evidence_id" not in props or "payload_digest" not in props:
+                    continue
+                rec = CausalEvidenceRecord.from_dict(props)
+                if rec.tenant_id != eff_tenant or rec.world_id != eff_world:
+                    continue
+                if eff_principal and rec.principal_id != eff_principal:
+                    continue
+                prior = self._evidence_ledger.get(rec.scoped_key())
+                if prior is not None and prior.conflicts_with(rec):
+                    raise ValueError(
+                        f"Conflicting causal evidence during restore for {rec.scoped_key()!r}"
+                    )
+                self._evidence_ledger[rec.scoped_key()] = rec
+                restored += 1
+
+            if hypotheses is not None:
+                for h in hypotheses:
+                    h_nid = self._hypothesis_node_id(eff_tenant, eff_world, h.hypothesis_id)
+                    h_node = workspace.graph.get_node(h_nid)
+                    if h_node is not None and isinstance(h_node.properties, dict):
+                        state = h_node.properties.get("causal_hypothesis_state")
+                        if isinstance(state, dict):
+                            h.restore_state(state)
+        return restored
 
     @staticmethod
     def compute_hypothesis_entropy(hypotheses: Sequence[CausalHypothesis]) -> float:
@@ -267,20 +435,14 @@ class BaseCausalDiscoveryEngine:
         *,
         tenant_id: str | None = None,
         world_id: str | None = None,
+        principal_id: str | None = None,
         session_id: str | None = None,
         outcome_confidence: float | None = None,
         strict_falsification_threshold: float = 0.85,
         workspace: Any | None = None,
     ) -> list[BeliefTransitionEvent]:
-        """Update posterior confidences with scoped replay protection and uncertainty-aware revision."""
-        raw_did_move = probe_result.get("did_move")
-        raw_outcome_type = probe_result.get("outcome_type")
-        if raw_did_move is None and raw_outcome_type is None:
-            logger.debug(
-                "Skipping causal hypothesis update: missing/unobserved did_move outcome (step=%s)",
-                step_index,
-            )
-            return []
+        """Atomically update posteriors with authoritative scope, typed outcomes, and durable replay protection."""
+        base_outcome, did_move_opt = self._validate_typed_outcome(probe_result)
 
         raw_conf = (
             outcome_confidence
@@ -293,21 +455,6 @@ class BaseCausalDiscoveryEngine:
         if not math.isfinite(eff_conf) or not (0.0 <= eff_conf <= 1.0):
             raise ValueError(f"outcome_confidence out of [0, 1]: {raw_conf!r}")
 
-        if isinstance(raw_outcome_type, CausalOutcomeType):
-            base_outcome = raw_outcome_type
-        elif isinstance(raw_outcome_type, str) and raw_outcome_type in {
-            o.value for o in CausalOutcomeType
-        }:
-            base_outcome = CausalOutcomeType(raw_outcome_type)
-        elif raw_did_move is None:
-            base_outcome = CausalOutcomeType.UNOBSERVED
-        else:
-            base_outcome = (
-                CausalOutcomeType.OBSERVED_EFFECT
-                if bool(raw_did_move)
-                else CausalOutcomeType.NO_EFFECT
-            )
-
         if base_outcome in (CausalOutcomeType.UNOBSERVED, CausalOutcomeType.AMBIGUOUS):
             logger.debug(
                 "Skipping causal hypothesis update: typed outcome=%s (step=%s)",
@@ -316,13 +463,16 @@ class BaseCausalDiscoveryEngine:
             )
             return []
 
-        did_move = (
-            bool(raw_did_move)
-            if raw_did_move is not None
-            else (base_outcome == CausalOutcomeType.OBSERVED_EFFECT)
+        if did_move_opt is None:
+            raise ValueError("Causal evidence outcome missing resolved boolean did_move")
+        did_move = did_move_opt
+
+        eff_tenant, eff_world, eff_principal = self._resolve_authoritative_scope(
+            workspace=workspace,
+            tenant_id=tenant_id,
+            world_id=world_id,
+            principal_id=principal_id,
         )
-        eff_tenant = tenant_id or self.tenant_id
-        eff_world = world_id or self.world_id
         eff_session = session_id or str(probe_result.get("session_id") or "default")
         ev_record = CausalEvidenceRecord.from_probe(
             probe_result,
@@ -330,150 +480,202 @@ class BaseCausalDiscoveryEngine:
             outcome_confidence=eff_conf,
             tenant_id=eff_tenant,
             world_id=eff_world,
+            principal_id=eff_principal,
             session_id=eff_session,
         )
         scoped_ev_key = ev_record.scoped_key()
         target_id = ev_record.target_id
-        self._evidence_ledger.setdefault(scoped_ev_key, ev_record)
-        events: list[BeliefTransitionEvent] = []
+        has_experiment_id = bool(
+            ev_record.intervention_id
+            or probe_result.get("evidence_id")
+            or probe_result.get("experiment_id")
+        )
 
-        for h in hypotheses:
-            if h.falsified:
-                continue
+        with self._lock:
+            # Check conflict against both in-memory ledger and durable workspace state.
+            self._check_existing_evidence_conflict(ev_record, workspace)
 
-            # Durable scoped replay protection (works even when target_id is omitted or across sessions)
-            if scoped_ev_key in h.seen_evidence_keys:
-                continue
-            if (
-                not ev_record.intervention_id
-                and "evidence_id" not in probe_result
-                and target_id
-                and target_id in h.supporting_episodes
-            ):
-                continue
+            # Stage ALL hypothesis mutations on isolated copies before any durable commit.
+            staged: list[
+                tuple[CausalHypothesis, CausalHypothesis, list[BeliefTransitionEvent]]
+            ] = []
+            for h in hypotheses:
+                if h.falsified:
+                    continue
+                if scoped_ev_key in h.seen_evidence_keys:
+                    continue
+                # Legacy target-only dedup only applies when no explicit experiment/intervention ID exists.
+                if not has_experiment_id and target_id and target_id in h.supporting_episodes:
+                    continue
 
-            prior_conf = h.confidence
-            predicted_move = self.predict_hypothesis(h, probe_result, context)
-            cond_str = (
-                h.predicate.describe()
-                if h.predicate is not None
-                else f"{h.variable} {h.operator} {h.value}"
-            )
+                cand = copy.deepcopy(h)
+                prior_conf = cand.confidence
+                predicted_move = self.predict_hypothesis(cand, probe_result, context)
+                cond_str = (
+                    cand.predicate.describe()
+                    if cand.predicate is not None
+                    else f"{cand.variable} {cand.operator} {cand.value}"
+                )
+                cand.seen_evidence_keys.add(scoped_ev_key)
+                cand.evidence_records.append(ev_record.to_dict())
+                h_events: list[BeliefTransitionEvent] = []
 
-            h.seen_evidence_keys.add(scoped_ev_key)
-            h.evidence_records.append(ev_record.to_dict())
-            if workspace is not None:
-                self.persist_evidence_to_workspace(workspace, ev_record, h.hypothesis_id)
-
-            if predicted_move != did_move:
-                h.interventions_tested += 1
-                if eff_conf >= strict_falsification_threshold:
-                    # High-certainty counterexample: strict falsification
-                    h.falsified = True
-                    h.confidence = 0.0
-                    h.beta_against += 4.0 * eff_conf
-                    if target_id and target_id not in h.counterexamples:
-                        h.counterexamples.append(target_id)
-                    events.append(
-                        BeliefTransitionEvent(
-                            event_type=BeliefTransitionType.HYPOTHESIS_FALSIFIED,
-                            step_index=step_index,
-                            hypothesis_id=h.hypothesis_id,
-                            variable=h.variable,
-                            condition=cond_str,
-                            prior_confidence=prior_conf,
-                            posterior_confidence=0.0,
-                            is_falsified=True,
-                            evidence={
-                                "counterexample": probe_result,
-                                "evidence_record": ev_record.to_dict(),
-                                "outcome_type": CausalOutcomeType.COUNTEREXAMPLE.value,
-                                "epistemic_uncertainty": h.epistemic_uncertainty,
-                            },
+                if predicted_move != did_move:
+                    cand.interventions_tested += 1
+                    if eff_conf >= strict_falsification_threshold:
+                        cand.falsified = True
+                        cand.confidence = 0.0
+                        cand.beta_against += 4.0 * eff_conf
+                        if target_id and target_id not in cand.counterexamples:
+                            cand.counterexamples.append(target_id)
+                        h_events.append(
+                            BeliefTransitionEvent(
+                                event_type=BeliefTransitionType.HYPOTHESIS_FALSIFIED,
+                                step_index=step_index,
+                                hypothesis_id=cand.hypothesis_id,
+                                variable=cand.variable,
+                                condition=cond_str,
+                                prior_confidence=prior_conf,
+                                posterior_confidence=0.0,
+                                is_falsified=True,
+                                evidence={
+                                    "counterexample": probe_result,
+                                    "evidence_record": ev_record.to_dict(),
+                                    "outcome_type": CausalOutcomeType.COUNTEREXAMPLE.value,
+                                    "epistemic_uncertainty": cand.epistemic_uncertainty,
+                                },
+                            )
                         )
-                    )
-                    logger.info(
-                        "Hypothesis falsified: %s (condition=%s, evidence=%s)",
-                        h.hypothesis_id,
-                        cond_str,
-                        scoped_ev_key,
-                        extra={"hypothesis_id": h.hypothesis_id, "variable": h.variable},
-                    )
+                    else:
+                        cand.beta_against += eff_conf
+                        cand.confidence = max(
+                            0.0,
+                            min(
+                                1.0,
+                                cand.alpha_support
+                                / max(1e-6, cand.alpha_support + cand.beta_against),
+                            ),
+                        )
+                        h_events.append(
+                            BeliefTransitionEvent(
+                                event_type=BeliefTransitionType.CONFIDENCE_CHANGED,
+                                step_index=step_index,
+                                hypothesis_id=cand.hypothesis_id,
+                                variable=cand.variable,
+                                condition=cond_str,
+                                prior_confidence=prior_conf,
+                                posterior_confidence=cand.confidence,
+                                is_falsified=False,
+                                evidence={
+                                    "noisy_counterexample": probe_result,
+                                    "evidence_record": ev_record.to_dict(),
+                                    "outcome_type": CausalOutcomeType.COUNTEREXAMPLE.value,
+                                    "epistemic_uncertainty": cand.epistemic_uncertainty,
+                                },
+                            )
+                        )
                 else:
-                    # Uncertainty-aware revision: noisy counterexample weakens posterior without permanent wipe
-                    h.beta_against += eff_conf
-                    h.confidence = max(
-                        0.0,
-                        min(
-                            1.0,
-                            h.alpha_support / max(1e-6, h.alpha_support + h.beta_against),
-                        ),
-                    )
-                    events.append(
+                    cand.interventions_tested += 1
+                    cand.alpha_support += eff_conf
+                    if target_id and target_id not in cand.supporting_episodes:
+                        cand.supporting_episodes.append(target_id)
+                    cand.confidence = min(1.0, cand.confidence + confidence_step * eff_conf)
+                    h_events.append(
                         BeliefTransitionEvent(
                             event_type=BeliefTransitionType.CONFIDENCE_CHANGED,
                             step_index=step_index,
-                            hypothesis_id=h.hypothesis_id,
-                            variable=h.variable,
+                            hypothesis_id=cand.hypothesis_id,
+                            variable=cand.variable,
                             condition=cond_str,
                             prior_confidence=prior_conf,
-                            posterior_confidence=h.confidence,
+                            posterior_confidence=cand.confidence,
                             is_falsified=False,
                             evidence={
-                                "noisy_counterexample": probe_result,
+                                "supporting_evidence": probe_result,
                                 "evidence_record": ev_record.to_dict(),
-                                "outcome_type": CausalOutcomeType.COUNTEREXAMPLE.value,
-                                "epistemic_uncertainty": h.epistemic_uncertainty,
+                                "outcome_type": base_outcome.value,
+                                "epistemic_uncertainty": cand.epistemic_uncertainty,
                             },
                         )
                     )
-            else:
-                h.interventions_tested += 1
-                h.alpha_support += eff_conf
-                if target_id and target_id not in h.supporting_episodes:
-                    h.supporting_episodes.append(target_id)
-                # Preserve confidence_step update scaled by observed outcome confidence
-                h.confidence = min(1.0, h.confidence + confidence_step * eff_conf)
-                events.append(
-                    BeliefTransitionEvent(
-                        event_type=BeliefTransitionType.CONFIDENCE_CHANGED,
-                        step_index=step_index,
-                        hypothesis_id=h.hypothesis_id,
-                        variable=h.variable,
-                        condition=cond_str,
-                        prior_confidence=prior_conf,
-                        posterior_confidence=h.confidence,
-                        is_falsified=False,
-                        evidence={
-                            "supporting_evidence": probe_result,
-                            "evidence_record": ev_record.to_dict(),
-                            "outcome_type": base_outcome.value,
-                            "epistemic_uncertainty": h.epistemic_uncertainty,
+                    if cand.confidence >= confirmation_threshold and not cand.confirmed:
+                        cand.confirmed = True
+                        h_events.append(
+                            BeliefTransitionEvent(
+                                event_type=BeliefTransitionType.HYPOTHESIS_CONFIRMED,
+                                step_index=step_index,
+                                hypothesis_id=cand.hypothesis_id,
+                                variable=cand.variable,
+                                condition=cond_str,
+                                prior_confidence=prior_conf,
+                                posterior_confidence=cand.confidence,
+                                is_falsified=False,
+                                evidence={
+                                    "confirmed_causal_law": cand.describe(),
+                                    "evidence_record": ev_record.to_dict(),
+                                    "epistemic_uncertainty": cand.epistemic_uncertainty,
+                                },
+                            )
+                        )
+                staged.append((h, cand, h_events))
+
+            if not staged:
+                return []
+
+            # Authoritative atomic commit BEFORE mutating any live hypothesis or ledger.
+            if workspace is not None:
+                from hbllm.hcir.nodes import EvidenceNode, HypothesisNode
+                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+                from hbllm.hcir.types import Scope, UncertaintyVector
+
+                ev_node = EvidenceNode(
+                    id=ev_record.storage_node_id(),
+                    claim_id=staged[0][1].hypothesis_id,
+                    source_uri=scoped_ev_key,
+                    scope=Scope(tenant_id=eff_tenant),
+                    properties=ev_record.to_dict(),
+                )
+                ops: list[TransactionOperation] = [
+                    TransactionOperation(
+                        op=TransactionOp.UPSERT_NODE,
+                        node_id=ev_node.id,
+                        node_data=ev_node.model_dump(),
+                    )
+                ]
+                for _, cand, _ in staged:
+                    h_nid = self._hypothesis_node_id(eff_tenant, eff_world, cand.hypothesis_id)
+                    h_node = HypothesisNode(
+                        id=h_nid,
+                        statement=cand.describe(),
+                        uncertainty=UncertaintyVector(confidence=cand.confidence),
+                        scope=Scope(tenant_id=eff_tenant),
+                        properties={
+                            "world_id": eff_world,
+                            "principal_id": eff_principal,
+                            "causal_hypothesis_state": cand.snapshot_state(),
                         },
                     )
-                )
-
-                if h.confidence >= confirmation_threshold and not h.confirmed:
-                    h.confirmed = True
-                    events.append(
-                        BeliefTransitionEvent(
-                            event_type=BeliefTransitionType.HYPOTHESIS_CONFIRMED,
-                            step_index=step_index,
-                            hypothesis_id=h.hypothesis_id,
-                            variable=h.variable,
-                            condition=cond_str,
-                            prior_confidence=prior_conf,
-                            posterior_confidence=h.confidence,
-                            is_falsified=False,
-                            evidence={
-                                "confirmed_causal_law": h.describe(),
-                                "evidence_record": ev_record.to_dict(),
-                                "epistemic_uncertainty": h.epistemic_uncertainty,
-                            },
+                    ops.append(
+                        TransactionOperation(
+                            op=TransactionOp.UPSERT_NODE,
+                            node_id=h_nid,
+                            node_data=h_node.model_dump(),
                         )
                     )
+                tx = workspace.commit_operations(ops, author="causal_discovery")
+                if not tx.is_committed:
+                    raise RuntimeError(
+                        f"Causal evidence atomic commit rejected (status={tx.status}, "
+                        f"evidence={scoped_ev_key})"
+                    )
 
-        return events
+            # Commit succeeded (or pure in-memory mode): apply staged revisions atomically.
+            self._evidence_ledger[scoped_ev_key] = ev_record
+            events: list[BeliefTransitionEvent] = []
+            for live_h, cand, h_events in staged:
+                live_h.restore_state(cand.snapshot_state())
+                events.extend(h_events)
+            return events
 
     def induce_causal_rule(
         self,

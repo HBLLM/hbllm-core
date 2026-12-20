@@ -26,27 +26,68 @@ class CausalOutcomeType(StrEnum):
     UNOBSERVED = "unobserved"
 
 
+def _compute_payload_digest(
+    *,
+    target_id: str,
+    intervention_id: str,
+    outcome_type: CausalOutcomeType,
+    observed_value: Any,
+) -> str:
+    """Compute canonical SHA-256 digest of immutable causal evidence payload fields."""
+    canon = json.dumps(
+        {
+            "target_id": target_id,
+            "intervention_id": intervention_id,
+            "outcome_type": outcome_type.value,
+            "observed_value": observed_value,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
 @dataclass(frozen=True)
 class CausalEvidenceRecord:
-    """Durable, tenant/world-scoped causal evidence identity for replay-safe revision."""
+    """Durable, tenant/world/principal-scoped causal evidence identity for replay-safe revision."""
 
     evidence_id: str
     tenant_id: str = "default"
     world_id: str = "default"
+    principal_id: str = ""
     session_id: str = "default"
     target_id: str = ""
     intervention_id: str = ""
     outcome_type: CausalOutcomeType = CausalOutcomeType.UNOBSERVED
     outcome_confidence: float = 1.0
     observed_value: Any = None
+    payload_digest: str = ""
     timestamp: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
+        if isinstance(self.outcome_confidence, bool) or not isinstance(
+            self.outcome_confidence, (int, float)
+        ):
+            raise ValueError(
+                f"CausalEvidenceRecord.outcome_confidence must be numeric, got {self.outcome_confidence!r}"
+            )
         if not math.isfinite(float(self.outcome_confidence)) or not (
             0.0 <= float(self.outcome_confidence) <= 1.0
         ):
             raise ValueError(
                 f"CausalEvidenceRecord.outcome_confidence out of [0, 1]: {self.outcome_confidence!r}"
+            )
+        if not self.payload_digest:
+            object.__setattr__(
+                self,
+                "payload_digest",
+                _compute_payload_digest(
+                    target_id=self.target_id,
+                    intervention_id=self.intervention_id,
+                    outcome_type=self.outcome_type,
+                    observed_value=self.observed_value,
+                ),
             )
 
     @classmethod
@@ -58,64 +99,136 @@ class CausalEvidenceRecord:
         outcome_confidence: float = 1.0,
         tenant_id: str = "default",
         world_id: str = "default",
+        principal_id: str = "",
         session_id: str = "default",
     ) -> CausalEvidenceRecord:
-        """Build a deterministic scoped identity from an interventional probe dictionary."""
-        eff_tenant = str(probe_result.get("tenant_id") or tenant_id or "default")
-        eff_world = str(probe_result.get("world_id") or world_id or "default")
+        """Build a deterministic authoritatively-scoped identity from a validated probe.
+
+        Caller-provided scope fields inside ``probe_result`` may NOT override the
+        authoritative scope arguments; mismatches raise ``ValueError``.
+        """
+        auth_tenant = str(tenant_id or "default")
+        auth_world = str(world_id or "default")
+        auth_principal = str(principal_id or "")
+
+        if "tenant_id" in probe_result and probe_result["tenant_id"] is not None:
+            if str(probe_result["tenant_id"]) != auth_tenant:
+                raise ValueError(
+                    f"Authoritative causal evidence scope mismatch: tenant_id "
+                    f"{probe_result['tenant_id']!r} != {auth_tenant!r}"
+                )
+        if "world_id" in probe_result and probe_result["world_id"] is not None:
+            if str(probe_result["world_id"]) != auth_world:
+                raise ValueError(
+                    f"Authoritative causal evidence scope mismatch: world_id "
+                    f"{probe_result['world_id']!r} != {auth_world!r}"
+                )
+        if (
+            auth_principal
+            and "principal_id" in probe_result
+            and probe_result["principal_id"] is not None
+        ):
+            if str(probe_result["principal_id"]) != auth_principal:
+                raise ValueError(
+                    f"Authoritative causal evidence scope mismatch: principal_id "
+                    f"{probe_result['principal_id']!r} != {auth_principal!r}"
+                )
+
         eff_session = str(probe_result.get("session_id") or session_id or "default")
         target_id = str(probe_result.get("target_id", "") or "")
-        intervention_id = str(probe_result.get("intervention_id", "") or "")
+        intervention_id = str(
+            probe_result.get("intervention_id") or probe_result.get("experiment_id") or ""
+        )
         explicit_id = str(probe_result.get("evidence_id", "") or "").strip()
         observed_value = probe_result.get("did_move")
+        digest = _compute_payload_digest(
+            target_id=target_id,
+            intervention_id=intervention_id,
+            outcome_type=outcome_type,
+            observed_value=observed_value,
+        )
         if explicit_id:
             ev_id = explicit_id
         else:
             # Exclude session_id from digest so cross-session replays collide deterministically.
             canon = json.dumps(
                 {
-                    "tenant_id": eff_tenant,
-                    "world_id": eff_world,
+                    "tenant_id": auth_tenant,
+                    "world_id": auth_world,
+                    "principal_id": auth_principal,
                     "target_id": target_id,
                     "intervention_id": intervention_id,
-                    "outcome_type": outcome_type.value,
-                    "observed_value": observed_value,
+                    "payload_digest": digest,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
-                default=str,
             ).encode("utf-8")
             ev_id = f"cev_{hashlib.sha256(canon).hexdigest()[:16]}"
         return cls(
             evidence_id=ev_id,
-            tenant_id=eff_tenant,
-            world_id=eff_world,
+            tenant_id=auth_tenant,
+            world_id=auth_world,
+            principal_id=auth_principal,
             session_id=eff_session,
             target_id=target_id,
             intervention_id=intervention_id,
             outcome_type=outcome_type,
             outcome_confidence=float(outcome_confidence),
             observed_value=observed_value,
+            payload_digest=digest,
         )
 
     def scoped_key(self) -> str:
-        """Return globally unique tenant+world+evidence replay-protection key."""
-        return f"{self.tenant_id}:{self.world_id}:{self.evidence_id}"
+        """Return globally unique tenant+world+principal+evidence replay-protection key."""
+        return f"{self.tenant_id}:{self.world_id}:{self.principal_id}:{self.evidence_id}"
+
+    def storage_node_id(self) -> str:
+        """Return collision-free HCIR EvidenceNode ID namespaced by authoritative scope."""
+        digest = hashlib.sha256(self.scoped_key().encode("utf-8")).hexdigest()[:24]
+        return f"causal_ev_{digest}"
+
+    def conflicts_with(self, other: CausalEvidenceRecord) -> bool:
+        """Return True if two records share identity but carry conflicting payloads."""
+        return self.scoped_key() == other.scoped_key() and (
+            self.payload_digest != other.payload_digest
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "evidence_id": self.evidence_id,
             "tenant_id": self.tenant_id,
             "world_id": self.world_id,
+            "principal_id": self.principal_id,
             "session_id": self.session_id,
             "target_id": self.target_id,
             "intervention_id": self.intervention_id,
             "outcome_type": self.outcome_type.value,
             "outcome_confidence": self.outcome_confidence,
             "observed_value": self.observed_value,
+            "payload_digest": self.payload_digest,
             "timestamp": self.timestamp,
             "scoped_key": self.scoped_key(),
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CausalEvidenceRecord:
+        """Reconstruct a validated ``CausalEvidenceRecord`` from persisted node properties."""
+        raw_ot = data.get("outcome_type", CausalOutcomeType.UNOBSERVED.value)
+        ot = raw_ot if isinstance(raw_ot, CausalOutcomeType) else CausalOutcomeType(str(raw_ot))
+        return cls(
+            evidence_id=str(data["evidence_id"]),
+            tenant_id=str(data.get("tenant_id", "default")),
+            world_id=str(data.get("world_id", "default")),
+            principal_id=str(data.get("principal_id", "")),
+            session_id=str(data.get("session_id", "default")),
+            target_id=str(data.get("target_id", "")),
+            intervention_id=str(data.get("intervention_id", "")),
+            outcome_type=ot,
+            outcome_confidence=float(data.get("outcome_confidence", 1.0)),
+            observed_value=data.get("observed_value"),
+            payload_digest=str(data.get("payload_digest", "")),
+            timestamp=float(data.get("timestamp", 0.0)),
+        )
 
 
 class TruthValue(StrEnum):
@@ -508,6 +621,37 @@ class CausalHypothesis:
         s = a + b
         var = (a * b) / (s * s * (s + 1.0))
         return max(0.0, min(1.0, 2.0 * math.sqrt(var)))
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of mutable revision state for atomic commit."""
+        return {
+            "hypothesis_id": self.hypothesis_id,
+            "confidence": float(self.confidence),
+            "interventions_tested": int(self.interventions_tested),
+            "falsified": bool(self.falsified),
+            "confirmed": bool(self.confirmed),
+            "alpha_support": float(self.alpha_support),
+            "beta_against": float(self.beta_against),
+            "supporting_episodes": list(self.supporting_episodes),
+            "counterexamples": list(self.counterexamples),
+            "seen_evidence_keys": sorted(self.seen_evidence_keys),
+            "evidence_records": copy.deepcopy(self.evidence_records),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restore hypothesis revision state from a durable snapshot dictionary."""
+        self.confidence = float(state.get("confidence", self.confidence))
+        self.interventions_tested = int(
+            state.get("interventions_tested", self.interventions_tested)
+        )
+        self.falsified = bool(state.get("falsified", self.falsified))
+        self.confirmed = bool(state.get("confirmed", self.confirmed))
+        self.alpha_support = float(state.get("alpha_support", self.alpha_support))
+        self.beta_against = float(state.get("beta_against", self.beta_against))
+        self.supporting_episodes = list(state.get("supporting_episodes", self.supporting_episodes))
+        self.counterexamples = list(state.get("counterexamples", self.counterexamples))
+        self.seen_evidence_keys = set(state.get("seen_evidence_keys", self.seen_evidence_keys))
+        self.evidence_records = copy.deepcopy(state.get("evidence_records", self.evidence_records))
 
     def get_predicate(self) -> CausalPredicate:
         """Return existing predicate or synthesize atomic CausalPredicate."""
