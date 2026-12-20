@@ -5,7 +5,7 @@
   "passed": 9,
   "total": 9,
   "pass_rate": 1.0,
-  "elapsed_ms": 87.46,
+  "elapsed_ms": 64.92,
   "probes": {
     "deduction_unseen_exception_and_syllogism": {
       "passed": true,
@@ -13,45 +13,45 @@
       "no_flask_false": true,
       "no_invalid_syll": true,
       "derived_count": 0,
-      "elapsed_ms": 13.96
+      "elapsed_ms": 16.26
     },
     "induction_cluster_dedup": {
       "passed": true,
       "status": "no_result",
       "confidence": 0.5,
-      "elapsed_ms": 9.73
+      "elapsed_ms": 3.74
     },
     "abduction_lexical_vs_mechanism": {
       "passed": true,
       "status": "no_result",
       "proposed_transitions": 0,
-      "elapsed_ms": 2.48
+      "elapsed_ms": 1.42
     },
     "counterfactual_do_mutilation": {
       "passed": true,
       "status": "success",
-      "elapsed_ms": 3.85
+      "elapsed_ms": 3.64
     },
     "causal_noisy_revision_and_replay": {
       "passed": true,
       "replay_blocked": true,
       "noisy_softened": true,
       "clean_falsified": true,
-      "elapsed_ms": 0.72
+      "elapsed_ms": 5.21
     },
     "executive_stale_revalidation_and_goal_learning": {
       "passed": true,
       "stale_blocked": true,
       "unverified_gated": true,
       "verified_ok": true,
-      "elapsed_ms": 54.62
+      "elapsed_ms": 33.47
     },
     "long_horizon_planning_contract": {
       "passed": true,
       "short_prob": 0.829172,
       "long_prob": 0.66871,
       "long_uncertainty": 0.365339,
-      "elapsed_ms": 0.13
+      "elapsed_ms": 0.1
     },
     "cross_task_voi_transfer": {
       "passed": true,
@@ -61,13 +61,13 @@
       ],
       "hi_ig": 0.8104,
       "lo_ig": 0.2006,
-      "elapsed_ms": 0.58
+      "elapsed_ms": 0.36
     },
     "multimodal_gateway_tenant_security": {
       "passed": true,
       "cross_tenant_state": "failed",
       "same_tenant_state": "dispatched",
-      "elapsed_ms": 0.89
+      "elapsed_ms": 0.37
     }
   }
 }

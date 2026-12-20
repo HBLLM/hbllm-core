@@ -1,11 +1,14 @@
 {
   "branch": "feat/ncio-native-cognitive-intelligence",
-  "verified_code_sha": "97e34487",
-  "generated_at": "2026-12-20T07:08:30Z",
+  "verified_code_sha": "9e17f432",
+  "verified_code_sha_full": "9e17f43213bcb2721f178f5c3c29ebc2b4d94a20",
+  "origin_sha": "2254fc5f1c1ef1b03d3d3e3b3b0e01378983fa39",
+  "generated_at": "2026-12-20T08:00:30Z",
   "release_certification": {
     "engineering_closure_status": "VERIFIED_INTERNAL",
     "independent_external_certification": false,
-    "note": "Internal engineering closure checks and sealed probes passed; third-party external intelligence certification and sealed heldout eval-* release tag run have NOT been performed."
+    "planning_calibration_status": "geometric_prior",
+    "note": "Internal engineering closure checks, F01-F05 persistence/concurrency/isolation regressions, and internal sealed probes passed on 9e17f432. Third-party external intelligence certification, empirically calibrated planning probabilities, remote CI on unpushed commit 9e17f432, and sealed heldout eval-* release tag run have NOT been performed."
   },
   "diagnostics": {
     "platform": "Darwin 24.6.0 (x86_64)",
@@ -35,17 +38,24 @@
   },
   "profile_strict": {
     "passed": true,
-    "empirical_decisional_cycle_p50_ms": 0.268,
-    "empirical_decisional_cycle_p95_ms": 0.656,
+    "verified_sha": "9e17f432",
+    "empirical_decisional_cycle_p50_ms": 0.220,
+    "empirical_decisional_cycle_p95_ms": 0.578,
     "decisional_target_p95_ms": 10.0,
     "e2e_32x32_steps": 40,
     "e2e_32x32_target_p95_ms": 45.0,
-    "wall_p50_ms": 3.20,
-    "wall_p95_ms": 6.52,
-    "wall_max_ms": 10.20,
-    "cpu_p50_ms": 3.18,
-    "cpu_p95_ms": 6.43,
-    "cpu_max_ms": 8.43
+    "wall_p50_ms": 3.91,
+    "wall_p95_ms": 9.61,
+    "wall_max_ms": 66.43,
+    "cpu_p50_ms": 3.51,
+    "cpu_p95_ms": 6.81,
+    "cpu_max_ms": 10.84,
+    "parity": {
+      "graph_snapshotting_500_nodes": "MATCH (284.6x, Python 9.106ms vs Rust 0.032ms)",
+      "topological_components_32x32": "MATCH (8.2x, Python 1.410ms vs Rust 0.172ms)",
+      "collision_cone_sweep_5_trajectories": "MATCH (1.1x, Python 0.002ms vs Rust 0.002ms)",
+      "astar_geodesic_path_30x30": "MATCH (49.2x, Python 5.072ms vs Rust 0.103ms)"
+    }
   },
   "bench_dev_fuzzy": {
     "git_sha": "1a6ba666",
@@ -87,24 +97,28 @@
   "internal_sealed_intelligence_probe": {
     "suite_classification": "internal_sealed_intelligence_probe",
     "independent_external_certification": false,
+    "verified_sha": "9e17f432",
     "source_sha256": "623a55602225b52877898b31d9e59e750cb43cd77e205e8e4c7cc6f7adada55c",
     "results_path": "benchmarks/ncio_sealed/results.json",
     "passed": 9,
     "total": 9,
     "pass_rate": 1.0,
-    "elapsed_ms": 87.46
+    "elapsed_ms": 64.92
   },
   "test_suites_verified": {
-    "rust_workspace_no_default_features": "154 passed; 0 failed (task-1922, all 10 crates)",
-    "closure_python_matrix": "1006 passed, 1 ratchet failure fixed -> 6/6 test_structural_debt_ratchet.py passed (task-1928 + task-1937)",
-    "closure_and_multimodal_e2e": "5 passed; 0 failed (task-1912)",
-    "plugins_suite": "359 passed; 0 failed (task-1709)",
-    "full_repo_baseline_b82f8de4": "3627 passed, 2 legacy contract tests updated and verified passing (2/2, task-1816)",
-    "pre_commit_97e34487": "ruff ✓, ruff format ✓, mypy (1177 files, 0 issues) ✓, bandit ✓"
+    "consolidated_python_matrix_9e17f432": "1041 passed, 0 failed, 11 warnings in 871.07s (task-2078: security, governance, tenant, kernel, world, reasoning, language, snn, perception, runtime, persistence, native, architecture, test_ncio_*, test_postgres_stores, test_event_store_envelope_integrity, causal discovery, test_cortical_grounding_integration)",
+    "f01_f05_targeted_and_ratchet_9e17f432": "35 passed, 0 failed, 3 warnings in 47.16s (task-2062)",
+    "rust_workspace_no_default_features_9e17f432": "154 passed, 0 failed (task-2073, all 10 crates)",
+    "diagnostics_kernel_profile_sealed_9e17f432": "PASS (task-2073)",
+    "pre_commit_9e17f432": "ruff ✓, ruff format ✓, mypy (1178 files, 0 issues) ✓, bandit ✓",
+    "plugins_suite_8a46585b": "359 passed, 0 failed (unchanged subsystem)",
+    "full_repo_baseline_b82f8de4": "3627 passed, 2 legacy contract tests updated and verified passing (2/2)"
   },
   "not_run": [
     "Sealed heldout benchmark suite (strictly excluded outside eval-* release tags)",
-    "Third-party independent external intelligence certification"
+    "Third-party independent external intelligence certification",
+    "Remote GitHub CI on local HEAD 9e17f432 (origin currently at 2254fc5f)",
+    "Live PostgreSQL server integration (only SQLite-shimmed psycopg guard & unit store tests ran)"
   ],
-  "known_tooling_note": "graphify update . timed out in upstream graphify detect.py per-file ignore evaluation; .graphifyignore added to prune target/, .venv/, graphify-out/, checkpoints/, reports/dev/, and reports/profile/."
+  "known_tooling_note": "graphify update . timed out in upstream graphify detect.py per-file ignore evaluation on Python 3.14; .graphifyignore added to prune target/, .venv/, graphify-out/, checkpoints/, reports/dev/, and reports/profile/."
 }
