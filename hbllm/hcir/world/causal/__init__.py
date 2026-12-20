@@ -21,7 +21,9 @@ from hbllm.hcir.world.causal.mediation import (
 from hbllm.hcir.world.causal.predicates import (
     BeliefTransitionEvent,
     BeliefTransitionType,
+    CausalEvidenceRecord,
     CausalHypothesis,
+    CausalOutcomeType,
     CausalPredicate,
     LogicOperator,
 )
@@ -44,8 +46,10 @@ __all__ = [
     "BeliefTransitionEvent",
     "BeliefTransitionType",
     "CausalEffectRule",
+    "CausalEvidenceRecord",
     "CausalHypothesis",
     "CausalMediationResult",
+    "CausalOutcomeType",
     "CausalPredicate",
     "ConditionalAffordance",
     "GovernedSetView",

@@ -1,5 +1,8 @@
 {
   "schema_version": "ncio_corpus_v1",
+  "suite_classification": "parameterized_integrity_regression_suite",
+  "certifies_independent_intelligence": false,
+  "classification_note": "Reclassified per NCIO Final Closure Cycle: tests parameterized integrity invariants across 10 synthetic families; NOT an independent intelligence certification.",
   "seed": 20261220,
   "dev_count": 500,
   "independent_count": 2000,

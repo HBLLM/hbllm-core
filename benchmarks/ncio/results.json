@@ -18,7 +18,9 @@
       "hash_direction_integrity"
     ],
     "dev_sha256": "b251c13fd77972829fc8fc44ae861cc835e6cfe540a75e8ed79e479dfcdfbee5",
-    "independent_sha256": "64ced2d4eea64dea35ae0a6710ab81f6dc705db76af8788824f5ed48be34e4a8"
+    "independent_sha256": "64ced2d4eea64dea35ae0a6710ab81f6dc705db76af8788824f5ed48be34e4a8",
+    "suite_classification": "parameterized_integrity_regression_suite",
+    "certifies_independent_intelligence": false
   },
   "dev": {
     "split_file": "benchmarks/ncio/dev_500.jsonl",
@@ -151,5 +153,7 @@
       }
     },
     "sample_failures": []
-  }
+  },
+  "suite_classification": "parameterized_integrity_regression_suite",
+  "certifies_independent_intelligence": false
 }

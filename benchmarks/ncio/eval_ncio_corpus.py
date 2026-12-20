@@ -1,8 +1,9 @@
-"""Frozen 500-dev + 2,000-independent disjoint evaluation corpus & harness (NCIO-7).
+"""Parameterized Integrity Regression Suite (NCIO-7 — reclassified).
 
-Generates deterministic, SHA-256 deduplicated cases across 10 cognitive integrity
-families and evaluates the live Pure-HCIR runtime/operators/calibration/governance
-stack with zero external LLM calls and zero hardcoded answer tables.
+NOTE: This suite is a deterministic, SHA-256 deduplicated parameterized integrity
+regression suite across 10 synthetic families. It does NOT certify independent
+general intelligence; see ``benchmarks/ncio_sealed/`` for the separately authored
+sealed intelligence evaluation probes.
 """
 
 from __future__ import annotations

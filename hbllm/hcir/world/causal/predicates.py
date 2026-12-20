@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import logging
 import math
 import time
@@ -12,6 +14,108 @@ from enum import Enum, StrEnum
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+class CausalOutcomeType(StrEnum):
+    """Typed causal intervention outcome separating clean effects from noise/missing data."""
+
+    OBSERVED_EFFECT = "observed_effect"
+    NO_EFFECT = "no_effect"
+    COUNTEREXAMPLE = "counterexample"
+    AMBIGUOUS = "ambiguous"
+    UNOBSERVED = "unobserved"
+
+
+@dataclass(frozen=True)
+class CausalEvidenceRecord:
+    """Durable, tenant/world-scoped causal evidence identity for replay-safe revision."""
+
+    evidence_id: str
+    tenant_id: str = "default"
+    world_id: str = "default"
+    session_id: str = "default"
+    target_id: str = ""
+    intervention_id: str = ""
+    outcome_type: CausalOutcomeType = CausalOutcomeType.UNOBSERVED
+    outcome_confidence: float = 1.0
+    observed_value: Any = None
+    timestamp: float = field(default_factory=time.time)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(float(self.outcome_confidence)) or not (
+            0.0 <= float(self.outcome_confidence) <= 1.0
+        ):
+            raise ValueError(
+                f"CausalEvidenceRecord.outcome_confidence out of [0, 1]: {self.outcome_confidence!r}"
+            )
+
+    @classmethod
+    def from_probe(
+        cls,
+        probe_result: dict[str, Any],
+        *,
+        outcome_type: CausalOutcomeType,
+        outcome_confidence: float = 1.0,
+        tenant_id: str = "default",
+        world_id: str = "default",
+        session_id: str = "default",
+    ) -> CausalEvidenceRecord:
+        """Build a deterministic scoped identity from an interventional probe dictionary."""
+        eff_tenant = str(probe_result.get("tenant_id") or tenant_id or "default")
+        eff_world = str(probe_result.get("world_id") or world_id or "default")
+        eff_session = str(probe_result.get("session_id") or session_id or "default")
+        target_id = str(probe_result.get("target_id", "") or "")
+        intervention_id = str(probe_result.get("intervention_id", "") or "")
+        explicit_id = str(probe_result.get("evidence_id", "") or "").strip()
+        observed_value = probe_result.get("did_move")
+        if explicit_id:
+            ev_id = explicit_id
+        else:
+            # Exclude session_id from digest so cross-session replays collide deterministically.
+            canon = json.dumps(
+                {
+                    "tenant_id": eff_tenant,
+                    "world_id": eff_world,
+                    "target_id": target_id,
+                    "intervention_id": intervention_id,
+                    "outcome_type": outcome_type.value,
+                    "observed_value": observed_value,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+            ev_id = f"cev_{hashlib.sha256(canon).hexdigest()[:16]}"
+        return cls(
+            evidence_id=ev_id,
+            tenant_id=eff_tenant,
+            world_id=eff_world,
+            session_id=eff_session,
+            target_id=target_id,
+            intervention_id=intervention_id,
+            outcome_type=outcome_type,
+            outcome_confidence=float(outcome_confidence),
+            observed_value=observed_value,
+        )
+
+    def scoped_key(self) -> str:
+        """Return globally unique tenant+world+evidence replay-protection key."""
+        return f"{self.tenant_id}:{self.world_id}:{self.evidence_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evidence_id": self.evidence_id,
+            "tenant_id": self.tenant_id,
+            "world_id": self.world_id,
+            "session_id": self.session_id,
+            "target_id": self.target_id,
+            "intervention_id": self.intervention_id,
+            "outcome_type": self.outcome_type.value,
+            "outcome_confidence": self.outcome_confidence,
+            "observed_value": self.observed_value,
+            "timestamp": self.timestamp,
+            "scoped_key": self.scoped_key(),
+        }
 
 
 class TruthValue(StrEnum):
@@ -391,6 +495,19 @@ class CausalHypothesis:
     supporting_episodes: list[str] = field(default_factory=list)
     counterexamples: list[str] = field(default_factory=list)
     predicate: CausalPredicate | None = None
+    alpha_support: float = 1.0
+    beta_against: float = 1.0
+    seen_evidence_keys: set[str] = field(default_factory=set)
+    evidence_records: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def epistemic_uncertainty(self) -> float:
+        """Beta posterior standard deviation scaled to ``[0.0, 1.0]`` (0.5 at max uncertainty)."""
+        a = max(1e-6, float(self.alpha_support))
+        b = max(1e-6, float(self.beta_against))
+        s = a + b
+        var = (a * b) / (s * s * (s + 1.0))
+        return max(0.0, min(1.0, 2.0 * math.sqrt(var)))
 
     def get_predicate(self) -> CausalPredicate:
         """Return existing predicate or synthesize atomic CausalPredicate."""

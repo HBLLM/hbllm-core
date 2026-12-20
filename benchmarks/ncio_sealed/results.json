@@ -1,0 +1,73 @@
+{
+  "suite_classification": "internal_sealed_intelligence_probe",
+  "independent_external_certification": false,
+  "source_sha256": "623a55602225b52877898b31d9e59e750cb43cd77e205e8e4c7cc6f7adada55c",
+  "passed": 9,
+  "total": 9,
+  "pass_rate": 1.0,
+  "elapsed_ms": 87.46,
+  "probes": {
+    "deduction_unseen_exception_and_syllogism": {
+      "passed": true,
+      "has_crucible": true,
+      "no_flask_false": true,
+      "no_invalid_syll": true,
+      "derived_count": 0,
+      "elapsed_ms": 13.96
+    },
+    "induction_cluster_dedup": {
+      "passed": true,
+      "status": "no_result",
+      "confidence": 0.5,
+      "elapsed_ms": 9.73
+    },
+    "abduction_lexical_vs_mechanism": {
+      "passed": true,
+      "status": "no_result",
+      "proposed_transitions": 0,
+      "elapsed_ms": 2.48
+    },
+    "counterfactual_do_mutilation": {
+      "passed": true,
+      "status": "success",
+      "elapsed_ms": 3.85
+    },
+    "causal_noisy_revision_and_replay": {
+      "passed": true,
+      "replay_blocked": true,
+      "noisy_softened": true,
+      "clean_falsified": true,
+      "elapsed_ms": 0.72
+    },
+    "executive_stale_revalidation_and_goal_learning": {
+      "passed": true,
+      "stale_blocked": true,
+      "unverified_gated": true,
+      "verified_ok": true,
+      "elapsed_ms": 54.62
+    },
+    "long_horizon_planning_contract": {
+      "passed": true,
+      "short_prob": 0.829172,
+      "long_prob": 0.66871,
+      "long_uncertainty": 0.365339,
+      "elapsed_ms": 0.13
+    },
+    "cross_task_voi_transfer": {
+      "passed": true,
+      "ranking": [
+        "op_transfer_hi",
+        "op_transfer_lo"
+      ],
+      "hi_ig": 0.8104,
+      "lo_ig": 0.2006,
+      "elapsed_ms": 0.58
+    },
+    "multimodal_gateway_tenant_security": {
+      "passed": true,
+      "cross_tenant_state": "failed",
+      "same_tenant_state": "dispatched",
+      "elapsed_ms": 0.89
+    }
+  }
+}

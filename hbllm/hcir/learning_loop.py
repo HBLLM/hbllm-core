@@ -194,21 +194,29 @@ class LearningLoopEngine:
         user_reward: float | None = None,
         *,
         source_stream: InstructionStream | None = None,
+        goal_verified: bool | None = None,
+        require_verified_goal: bool = False,
     ) -> CognitiveReflectionOutcome:
-        """Evaluate an ExecutionReceipt's utility score."""
+        """Evaluate an ExecutionReceipt's utility score with optional verified goal gating."""
         if not receipt.success:
             score = -1.0
+        elif goal_verified is False:
+            # Clean execution without verified goal achievement must never receive positive reward.
+            score = 0.0
         else:
             rejection_penalty = len(receipt.transactions_rejected) * 0.2
             eff = max(0.0, 1.0 - (receipt.metrics.tokens_consumed / 2000.0))
             score = 0.8 - rejection_penalty + (eff * 0.2)
         if user_reward is not None:
             score = (score + user_reward) / 2.0
+        if goal_verified is False:
+            score = min(0.0, score)
         score = max(-1.0, min(1.0, score))
         has_program = len(receipt.capabilities_used) > 0 or (
             source_stream is not None and source_stream.length > 0
         )
-        should_extract = score > 0.6 and receipt.success and has_program
+        goal_ok = (goal_verified is True) if require_verified_goal else (goal_verified is not False)
+        should_extract = score > 0.6 and receipt.success and has_program and goal_ok
         outcome = CognitiveReflectionOutcome(
             receipt_id=receipt.execution_id,
             utility_score=score,
@@ -228,10 +236,16 @@ class LearningLoopEngine:
         author: str = "learning_loop",
         *,
         source_stream: InstructionStream | None = None,
+        goal_verified: bool | None = None,
+        require_verified_goal: bool = False,
     ) -> HCIRTransaction | None:
         """Evaluate receipt and commit a homoiconic SkillNode transaction."""
         outcome = self.evaluate_receipt(
-            receipt, user_reward=user_reward, source_stream=source_stream
+            receipt,
+            user_reward=user_reward,
+            source_stream=source_stream,
+            goal_verified=goal_verified,
+            require_verified_goal=require_verified_goal,
         )
         if not outcome.should_extract_skill:
             return None
