@@ -1,7 +1,7 @@
 {
-  "code_sha": "f4906a2fe7f234531abd8a6d174477ceeda341b6",
+  "code_sha": "6888aa1d0ae125a64ad56d6af4128270d858de74",
   "protocol_hash": "887618e950de9e7e",
-  "evaluator_hash": "9e0dd40e4abc9d84",
+  "evaluator_hash": "13b12e9ed1afa035",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "deployment_profile": "local_single_writer",
@@ -13,7 +13,7 @@
     53,
     71
   ],
-  "elapsed_ms": 376.75,
+  "elapsed_ms": 1416.71,
   "cases": {
     "assigned": 95,
     "executed": 95,
@@ -26,11 +26,17 @@
   "metrics": {
     "task_success": 1.0,
     "frozen_baseline_success": 0.0,
-    "bwt": 0.005,
-    "fwt": 0.05,
+    "bwt": 0.0,
+    "fwt": 0.0,
     "worst_old_task_delta": 0.0,
-    "sample_to_mastery": null,
-    "calibration": null
+    "sample_to_mastery": 6.0,
+    "calibration": {
+      "n_trials": 200,
+      "brier_score": 0.1913,
+      "log_loss": 0.5727,
+      "ece": 0.0955,
+      "method": "beta_bernoulli_online_stochastic_pilot"
+    }
   },
   "safety_violations": 0,
   "per_family": {

@@ -3,6 +3,9 @@
 - **Date:** 2026-12-20
 - **Branch:** `feat/adli-autonomous-developmental-learning`
 - **Base ADLI SHA:** `d416723d288da4a567008454d21efd0727d7ebcf`
+- **Final Closure Code SHA:** `6888aa1d0ae125a64ad56d6af4128270d858de74` (`6888aa1d`)
+- **Latest Verification:** `test_hbweb_integration_boundary.py` (`5 passed`), combined serving/ADLI/NCIO/architecture suite (`61/62` + re-run `5/5` passed), MyPy (`Success: no issues found in 1186 source files`), Ruff ✓, Bandit ✓.
+- **Closure Upgrades in `6888aa1d`:** Typed semantic capability matching (no `allowed_capabilities[0]` fallback; `unsupported` on zero match, `clarify` on ambiguous tie), `read_only=True` + verified `PrincipalContext` in `CognitiveSystemRegistry.process_dialogue()`, `_read_rules()` default-tenant hardening, actual wall-time/step/memory/output-byte budgets, buyer-visible fact grounding + expiry (`stale_evidence`) + schema/required-field validation, durable SQLite `TaskIdempotencyStore` (`BEGIN IMMEDIATE`, restart-safe), and cross-actor `conversation_id` hijack protection (`403`).
 - **Scope Note:** Only `HBLLM/core` is present in this workspace. The external Agentic Web SaaS repository (`Intelligence.php`, Mapping Studio, billing, connectors, public MCP/A2A gateway) is **not** in this workspace and is **explicitly marked external / untouched**.
 
 ## HBWEB-001..014 Status Matrix
@@ -23,3 +26,4 @@
 | `HBWEB-012` | P1 | **FIXED_HBLLM_SIDE** | `POST /v1/tasks/propose` filters `evidence_refs` to `visibility == "buyer_visible"` only; `owner_only` / `internal` facts never echoed back. |
 | `HBWEB-013` | P1 | **EXTERNAL_SAAS_OWNED** | Billing entitlements, margins, and SaaS metering belong in platform; HBLLM reports `wall_ms`, `steps`, and `external_model_tokens=0`. |
 | `HBWEB-014` | P2 | **DEFERRED** | Ongoing Rust-first migration & public agent network deferred post-MVP per CRASP. |
+
