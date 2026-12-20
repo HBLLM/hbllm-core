@@ -105,8 +105,16 @@ async def test_hbweb_008_mcp_rejects_forged_principal_payload() -> None:
 
 
 def test_hbweb_001_002_tasks_propose_contract_and_isolation(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    import asyncio
+    from pathlib import Path
+
+    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
+    from hbllm.serving.routes.tasks import set_task_idempotency_store
+
+    db_path = Path(tmp_path) / "task_idem.db"
+    set_task_idempotency_store(TaskIdempotencyStore(db_path))
     _clear_task_run_cache()
     monkeypatch.setenv("HBLLM_ENV", "development")
     monkeypatch.setenv("HBLLM_UNSAFE_DEV_AUTH", "1")
@@ -123,12 +131,16 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
 
     from hbllm.serving import state as srv_state
 
-    fake_reg = MagicMock()
-    fake_reg.process_dialogue = AsyncMock(
-        return_value=SimpleNamespace(
+    seen_calls: list[dict] = []
+
+    async def _fake_process(tenant_id, message, **kw):
+        seen_calls.append({"tenant_id": tenant_id, "message": message, **kw})
+        return SimpleNamespace(
             is_success=True, confidence=0.0, pending_intervention=False, response_text="draft"
         )
-    )
+
+    fake_reg = MagicMock()
+    fake_reg.process_dialogue = AsyncMock(side_effect=_fake_process)
     monkeypatch.setitem(srv_state._state, "cognitive_registry", fake_reg)
 
     client = TestClient(app)
@@ -139,20 +151,28 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         "agent_id": "agt_a",
         "conversation_id": "conv_a",
         "site_scope": "site_a",
+        "actor_ref": "buyer_1",
         "mode": "proposal_only",
         "provider": "pure-hcir",
-        "goal": "respond_to_rfq",
-        "message": "Quote 10 units of SKU A17",
+        "goal": "request_calculation",
+        "message": "Please calculate sku quantity",
         "snapshot": {
             "mapping_version": "m1",
             "policy_version": "p1",
             "workflow_version": "w1",
             "facts": [
                 {
-                    "fact_id": "f_pub",
+                    "fact_id": "f_sku",
                     "entity_id": "sku_A17",
-                    "field": "qty",
-                    "value": 20,
+                    "field": "sku",
+                    "value": "A17",
+                    "visibility": "buyer_visible",
+                },
+                {
+                    "fact_id": "f_qty",
+                    "entity_id": "sku_A17",
+                    "field": "quantity",
+                    "value": 10,
                     "visibility": "buyer_visible",
                 },
                 {
@@ -164,51 +184,199 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
                 },
             ],
         },
-        "allowed_capabilities": [{"id": "quote.request_calculation", "version": "1"}],
+        "allowed_capabilities": [
+            {
+                "id": "unrelated.archive",
+                "version": "1",
+                "description": "archive old records",
+                "goal_tags": ["archive"],
+            },
+            {
+                "id": "quote.request_calculation",
+                "version": "2",
+                "description": "calculate quote from sku and quantity",
+                "goal_tags": ["request_calculation"],
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "sku": {"type": "string"},
+                        "quantity": {"type": "integer"},
+                    },
+                    "required": ["sku", "quantity"],
+                },
+            },
+        ],
     }
 
-    # Valid call preserves 0.0 confidence, hides owner_only fact, zero side effects/LLM tokens
-    r_ok = client.post("/v1/tasks/propose", json=base_payload, headers=headers)
-    assert r_ok.status_code == 200
-    body = r_ok.json()
-    assert body["confidence"] == 0.0
-    assert body["side_effects_executed"] is False
-    assert body["provider_used"] == "pure-hcir"
-    assert body["usage"]["external_model_tokens"] == 0
-    assert body["evidence_refs"] == ["f_pub"]
-    assert body["requires_review"] is True  # confidence 0.0 < 0.8
+    try:
+        # #4/#5/#7: Matches second capability (NOT [0]), grounds buyer_visible args only,
+        # calls registry with read_only=True & verified PrincipalContext, preserves 0.0 confidence.
+        r_ok = client.post("/v1/tasks/propose", json=base_payload, headers=headers)
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["status"] == "proposed"
+        assert body["confidence"] == 0.0
+        assert body["side_effects_executed"] is False
+        assert body["provider_used"] == "pure-hcir"
+        assert body["usage"]["external_model_tokens"] == 0
+        assert body["proposal"]["capability_id"] == "quote.request_calculation"
+        assert body["proposal"]["capability_version"] == "2"
+        assert body["proposal"]["arguments"] == {"sku": "A17", "quantity": 10}
+        assert body["evidence_refs"] == ["f_qty", "f_sku"]
+        assert body["requires_review"] is True  # confidence 0.0 < 0.8
+        assert seen_calls[-1]["read_only"] is True
+        assert isinstance(seen_calls[-1]["principal"], PrincipalContext)
 
-    # Duplicate run_id same payload is idempotent
-    r_dup = client.post("/v1/tasks/propose", json=base_payload, headers=headers)
-    assert r_dup.status_code == 200
-    assert r_dup.json()["trace_id"] == body["trace_id"]
+        # #8: Durable idempotency survives fresh store instance reload!
+        set_task_idempotency_store(TaskIdempotencyStore(db_path))
+        r_dup = client.post("/v1/tasks/propose", json=base_payload, headers=headers)
+        assert r_dup.status_code == 200
+        assert r_dup.json()["trace_id"] == body["trace_id"]
 
-    # Duplicate run_id differing payload -> 409 Conflict
-    r_conf = client.post(
-        "/v1/tasks/propose", json={**base_payload, "message": "Changed"}, headers=headers
-    )
-    assert r_conf.status_code == 409
+        # Duplicate run_id differing payload -> 409 Conflict
+        r_conf = client.post(
+            "/v1/tasks/propose", json={**base_payload, "message": "Changed"}, headers=headers
+        )
+        assert r_conf.status_code == 409
 
-    # Forged body tenant_id -> 403
-    r_forged = client.post(
-        "/v1/tasks/propose",
-        json={**base_payload, "run_id": "run_002", "tenant_id": "t_other"},
-        headers=headers,
-    )
-    assert r_forged.status_code == 403
+        # #9: Cross-actor hijack of same conversation_id -> 403
+        r_hijack = client.post(
+            "/v1/tasks/propose",
+            json={**base_payload, "run_id": "run_hijack", "actor_ref": "buyer_evil"},
+            headers=headers,
+        )
+        assert r_hijack.status_code == 403
 
-    # External provider rejected (422)
-    r_ext = client.post(
-        "/v1/tasks/propose",
-        json={**base_payload, "run_id": "run_003", "provider": "openai"},
-        headers=headers,
-    )
-    assert r_ext.status_code == 422
+        # #4: No matching capability -> unsupported (never falls back to [0])
+        r_nomatch = client.post(
+            "/v1/tasks/propose",
+            json={
+                **base_payload,
+                "run_id": "run_nomatch",
+                "goal": "quantum_teleport",
+                "message": "zzz",
+                "snapshot": {"facts": []},
+            },
+            headers=headers,
+        )
+        assert r_nomatch.status_code == 200
+        assert r_nomatch.json()["status"] == "unsupported"
+        assert r_nomatch.json()["proposal"] is None
 
-    # Unknown extra field rejected (422)
-    r_extra = client.post(
-        "/v1/tasks/propose",
-        json={**base_payload, "run_id": "run_004", "evil": True},
-        headers=headers,
-    )
-    assert r_extra.status_code == 422
+        # #4: Ambiguous tie -> clarify
+        r_ambig = client.post(
+            "/v1/tasks/propose",
+            json={
+                **base_payload,
+                "run_id": "run_ambig",
+                "goal": "do_thing",
+                "message": "do thing",
+                "allowed_capabilities": [
+                    {"id": "cap.alpha", "goal_tags": ["do_thing"]},
+                    {"id": "cap.beta", "goal_tags": ["do_thing"]},
+                ],
+            },
+            headers=headers,
+        )
+        assert r_ambig.status_code == 200
+        assert r_ambig.json()["status"] == "clarify"
+        assert "ambiguous_capability_match" in r_ambig.json()["reason_codes"]
+
+        # #7: Missing required field -> clarify with missing_fields
+        r_miss = client.post(
+            "/v1/tasks/propose",
+            json={
+                **base_payload,
+                "run_id": "run_miss",
+                "snapshot": {"facts": [base_payload["snapshot"]["facts"][0]]},
+            },
+            headers=headers,
+        )
+        assert r_miss.status_code == 200
+        assert r_miss.json()["status"] == "clarify"
+        assert r_miss.json()["missing_fields"] == ["quantity"]
+        assert r_miss.json()["proposal"] is None
+
+        # #7: Expired fact -> stale_evidence
+        expired_fact = {
+            **base_payload["snapshot"]["facts"][1],
+            "expires_at": "2020-01-01T00:00:00Z",
+        }
+        r_stale = client.post(
+            "/v1/tasks/propose",
+            json={
+                **base_payload,
+                "run_id": "run_stale",
+                "snapshot": {"facts": [base_payload["snapshot"]["facts"][0], expired_fact]},
+            },
+            headers=headers,
+        )
+        assert r_stale.status_code == 200
+        assert r_stale.json()["status"] == "stale_evidence"
+
+        # #7: Schema type mismatch -> clarify
+        bad_fact = {**base_payload["snapshot"]["facts"][1], "value": "not_an_int"}
+        r_badtype = client.post(
+            "/v1/tasks/propose",
+            json={
+                **base_payload,
+                "run_id": "run_badtype",
+                "snapshot": {"facts": [base_payload["snapshot"]["facts"][0], bad_fact]},
+            },
+            headers=headers,
+        )
+        assert r_badtype.status_code == 200
+        assert r_badtype.json()["status"] == "clarify"
+        assert "argument_schema_validation_failed" in r_badtype.json()["reason_codes"]
+
+        # #6: Wall-time timeout enforced -> budget_exceeded
+        async def _slow_process(*_a, **_kw):
+            await asyncio.sleep(0.5)
+            return SimpleNamespace(is_success=True, confidence=0.9)
+
+        fake_reg.process_dialogue = AsyncMock(side_effect=_slow_process)
+        r_to = client.post(
+            "/v1/tasks/propose",
+            json={**base_payload, "run_id": "run_timeout", "budget": {"wall_ms": 50}},
+            headers=headers,
+        )
+        assert r_to.status_code == 200
+        assert r_to.json()["status"] == "budget_exceeded"
+        assert "wall_budget_exceeded" in r_to.json()["reason_codes"]
+
+        # #6: Output-byte budget enforced -> budget_exceeded
+        fake_reg.process_dialogue = AsyncMock(side_effect=_fake_process)
+        r_out = client.post(
+            "/v1/tasks/propose",
+            json={**base_payload, "run_id": "run_out_cap", "budget": {"max_output_bytes": 256}},
+            headers=headers,
+        )
+        assert r_out.status_code == 200
+        assert r_out.json()["status"] == "budget_exceeded"
+        assert "output_budget_exceeded" in r_out.json()["reason_codes"]
+
+        # Forged body tenant_id -> 403
+        r_forged = client.post(
+            "/v1/tasks/propose",
+            json={**base_payload, "run_id": "run_002", "tenant_id": "t_other"},
+            headers=headers,
+        )
+        assert r_forged.status_code == 403
+
+        # External provider rejected (422)
+        r_ext = client.post(
+            "/v1/tasks/propose",
+            json={**base_payload, "run_id": "run_003", "provider": "openai"},
+            headers=headers,
+        )
+        assert r_ext.status_code == 422
+
+        # Unknown extra field rejected (422)
+        r_extra = client.post(
+            "/v1/tasks/propose",
+            json={**base_payload, "run_id": "run_004", "evil": True},
+            headers=headers,
+        )
+        assert r_extra.status_code == 422
+    finally:
+        set_task_idempotency_store(None)

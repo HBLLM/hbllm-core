@@ -199,9 +199,11 @@ class CognitiveSystemRegistry:
                 for node in ws.graph.nodes_by_type(HCIRNodeType.LEARNED_RULE):
                     if node.id in seen:
                         continue
-                    node_tenant = getattr(getattr(node, "scope", None), "tenant_id", tenant_id)
-                    sec_lvl = str(getattr(getattr(node, "scope", None), "security_level", "") or "")
-                    if node_tenant not in (tenant_id, "default") and sec_lvl.lower() != "system":
+                    node_tenant = str(getattr(getattr(node, "scope", None), "tenant_id", "") or "")
+                    sec_lvl = str(
+                        getattr(getattr(node, "scope", None), "security_level", "") or ""
+                    ).lower()
+                    if node_tenant != tenant_id and sec_lvl not in ("system", "public"):
                         continue
                     seen.add(node.id)
                     rules.append(
@@ -226,17 +228,45 @@ class CognitiveSystemRegistry:
         session_id: str = "default_session",
         speaker_id: str = "human",
         principal: Any | None = None,
+        read_only: bool = False,
     ) -> Any:
-        """Execute a synchronous HCIR dialogue turn on the tenant's owner thread."""
-        result = await asyncio.wrap_future(
-            self._submit(
-                tenant_id,
-                lambda system: system.process_dialogue(
+        """Execute a synchronous HCIR dialogue turn on the tenant's owner thread.
+
+        When ``read_only=True`` (proposal-only boundary), avoids recording session
+        turns and verifies no persistent graph mutation occurred during evaluation.
+        """
+        import inspect
+
+        def _invoke(system: Any) -> Any:
+            if not read_only:
+                return system.process_dialogue(
                     text, speaker_id=speaker_id, session_id=session_id, principal=principal
-                ),
-            )
-        )
-        if bool(getattr(result, "is_success", False)):
+                )
+            # Capture pre-call persistent state & pass read_only when supported.
+            tw = getattr(system, "tiered_workspace", None)
+            p_ws = getattr(tw, "persistent", None)
+            before_nodes = p_ws.graph.node_count if p_ws is not None else None
+            sig = inspect.signature(system.process_dialogue)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw: dict[str, Any] = {
+                "speaker_id": speaker_id,
+                "session_id": session_id,
+                "principal": principal,
+            }
+            if accepts_kw or "read_only" in params:
+                kw["read_only"] = True
+            res = system.process_dialogue(text, **kw)
+            if (
+                p_ws is not None
+                and before_nodes is not None
+                and p_ws.graph.node_count != before_nodes
+            ):
+                raise RuntimeError("read_only proposal pathway mutated persistent graph")
+            return res
+
+        result = await asyncio.wrap_future(self._submit(tenant_id, _invoke))
+        if not read_only and bool(getattr(result, "is_success", False)):
             resp_text = str(getattr(result, "response_text", "") or "")
             if resp_text:
                 self.record_session_turn(tenant_id, session_id, "user", text)
