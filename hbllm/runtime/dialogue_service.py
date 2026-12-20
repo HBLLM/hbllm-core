@@ -956,6 +956,7 @@ class DialogueService:
                 principal_id=eff_pid,
                 is_admin=eff_is_admin,
                 trusted_metadata=trusted_evidence_metadata,
+                require_trusted_metadata=trusted_evidence_metadata is not None,
                 max_steps=max_steps if max_steps is not None else 128,
                 deadline_mono=deadline_mono,
                 cancel_event=cancel_event,

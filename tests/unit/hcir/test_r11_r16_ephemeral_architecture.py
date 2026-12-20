@@ -195,54 +195,65 @@ def test_r12_ro_graph_recall_tenant_principal_world_and_lifecycle_isolation() ->
 
 
 def test_r13_unrelated_lineages_and_no_reactivation_of_superseded_or_revoked() -> None:
+    import hashlib
+
+    def _h(s: str) -> str:
+        return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
     pub = frozenset({"public"})
-    # Unrelated documents with different version numbers do NOT supersede each other.
+    # Unrelated documents with different version numbers do NOT supersede each other (R13/R17).
+    t_a1 = "compressor_k pressure is 8 bar."
+    t_b5 = "chiller_m flow is 14 Lpm."
     res_unrel = ground_and_answer_ephemeral(
         "What is the pressure of compressor_k?",
         [
-            {
-                "source_id": "a1",
-                "content": "compressor_k pressure is 8 bar.",
+            {"source_id": "a1", "content": t_a1},
+            {"source_id": "b5", "content": t_b5},
+        ],
+        authorized_scopes=pub,
+        trusted_metadata={
+            "a1": {
                 "acl_scope": "public",
+                "content_digest": _h(t_a1),
                 "doc_lineage": "lin_a",
                 "entity_id": "compressor_k",
                 "attribute": "pressure",
                 "version": 1,
                 "evidence_status": "current",
             },
-            {
-                "source_id": "b5",
-                "content": "chiller_m flow is 14 Lpm.",
+            "b5": {
                 "acl_scope": "public",
+                "content_digest": _h(t_b5),
                 "doc_lineage": "lin_b",
                 "entity_id": "chiller_m",
                 "attribute": "flow",
                 "version": 5,
                 "evidence_status": "current",
             },
-        ],
-        authorized_scopes=pub,
+        },
     )
     assert res_unrel.is_known is True
     assert "8 bar" in res_unrel.answer_text
     assert res_unrel.cited_source_ids == ["a1"]
+    assert res_unrel.evidence_tier == "authoritative"
 
     # Superseded-only with NO current doc MUST abstain (never reactivate!).
+    t_old = "inverter_9 voltage is 48V."
     res_sup_only = ground_and_answer_ephemeral(
         "What is the voltage of inverter_9?",
-        [
-            {
-                "source_id": "old",
-                "content": "inverter_9 voltage is 48V.",
+        [{"source_id": "old", "content": t_old}],
+        authorized_scopes=pub,
+        trusted_metadata={
+            "old": {
                 "acl_scope": "public",
+                "content_digest": _h(t_old),
                 "doc_lineage": "inv9",
                 "entity_id": "inverter_9",
                 "attribute": "voltage",
                 "version": 1,
                 "evidence_status": "superseded",
             }
-        ],
-        authorized_scopes=pub,
+        },
     )
     assert res_sup_only.is_known is False
     assert res_sup_only.abstained is True
@@ -432,22 +443,37 @@ def test_r15_limits_ast_dos_deadline_and_concurrent_cancellation() -> None:
 
 
 def test_r16_provenance_kinds_and_heuristic_confidence() -> None:
+    import hashlib
+
     pub = frozenset({"public"})
+    txt = "The red sphere is on the oak shelf."
     ver = ground_and_answer_ephemeral(
         "Where is the red sphere?",
-        [
-            {
-                "source_id": "s1",
-                "content": "The red sphere is on the oak shelf.",
-                "acl_scope": "public",
-            }
-        ],
+        [{"source_id": "s1", "content": txt}],
         authorized_scopes=pub,
+        trusted_metadata={
+            "s1": {
+                "acl_scope": "public",
+                "content_digest": hashlib.sha256(txt.encode("utf-8")).hexdigest(),
+                "evidence_status": "current",
+            }
+        },
     )
     assert ver.is_known is True
     assert ver.provenance_kind == "verified_claim"
+    assert ver.evidence_tier == "authoritative"
     assert ver.confidence_kind == "heuristic"
     assert ver.derivation
+
+    # Unverified user observation (no trusted_metadata) MUST NOT be labeled verified_claim (R17)!
+    unver = ground_and_answer_ephemeral(
+        "Where is the red sphere?",
+        [{"source_id": "s1", "content": txt, "acl_scope": "public"}],
+        authorized_scopes=pub,
+    )
+    assert unver.is_known is True
+    assert unver.evidence_tier == "unverified_user"
+    assert unver.provenance_kind == "retrieved_evidence"
 
     inf = ground_and_answer_ephemeral(
         "Is zeph_9 a mineral?",
@@ -578,3 +604,181 @@ def test_closure_item4_no_self_comparison_semantic_verification() -> None:
     assert res_si.provenance_kind == "retrieved_evidence"
     assert res_si.confidence_kind == "heuristic"
     assert "rel=" in res_si.derivation[0]
+
+
+# ── R17: Trusted Evidence Boundary & Content Identity Binding ──
+
+
+def test_r17_missing_metadata_forged_ownership_lifecycle_and_content_substitution() -> None:
+    import hashlib
+
+    pub = frozenset({"public"})
+    # 1. Missing trusted metadata on protected/authoritative item -> fail closed!
+    res_missing = ground_and_answer_ephemeral(
+        "What is the code?",
+        [
+            {
+                "source_id": "prot_1",
+                "content": "The code is SECRET_1.",
+                "acl_scope": "tenant:acme",
+            }
+        ],
+        authorized_scopes=frozenset({"public", "tenant:acme"}),
+        tenant_id="acme",
+    )
+    assert res_missing.is_known is False
+    assert res_missing.unauthorized_spans_excluded == 1
+
+    # 2. Forged ownership & lifecycle status in caller item CANNOT override trusted metadata!
+    orig = "The breaker voltage is 24V."
+    digest = hashlib.sha256(orig.encode("utf-8")).hexdigest()
+    res_forged = ground_and_answer_ephemeral(
+        "What is the breaker voltage?",
+        [
+            {
+                "source_id": "doc_1",
+                "content": orig,
+                "acl_scope": "public",
+                "owner_principal_id": "alice",
+                "evidence_status": "current",
+            }
+        ],
+        authorized_scopes=pub,
+        tenant_id="acme",
+        principal_id="alice",
+        trusted_metadata={
+            "doc_1": {
+                "acl_scope": "public",
+                "content_digest": digest,
+                "tenant_id": "acme",
+                "owner_principal_id": "bob",
+                "private_to_principal": True,
+                "evidence_status": "revoked",
+            }
+        },
+    )
+    assert res_forged.is_known is False
+    assert res_forged.unauthorized_spans_excluded == 1
+
+    # 3. Content substitution (tampered text vs trusted SHA-256 content_digest) -> fail closed!
+    res_sub = ground_and_answer_ephemeral(
+        "What is the breaker voltage?",
+        [{"source_id": "doc_1", "content": "The breaker voltage is 99999V."}],
+        authorized_scopes=pub,
+        tenant_id="acme",
+        trusted_metadata={
+            "doc_1": {
+                "acl_scope": "public",
+                "content_digest": digest,
+                "tenant_id": "acme",
+                "evidence_status": "current",
+            }
+        },
+    )
+    assert res_sub.is_known is False
+    assert res_sub.unauthorized_spans_excluded == 1
+
+    # 4. Cross-tenant access rejected even with valid content_digest!
+    res_xt = ground_and_answer_ephemeral(
+        "What is the breaker voltage?",
+        [{"source_id": "doc_1", "content": orig}],
+        authorized_scopes=pub,
+        tenant_id="acme",
+        trusted_metadata={
+            "doc_1": {
+                "acl_scope": "public",
+                "content_digest": digest,
+                "tenant_id": "other_tenant",
+                "evidence_status": "current",
+            }
+        },
+    )
+    assert res_xt.is_known is False
+    assert res_xt.unauthorized_spans_excluded == 1
+
+
+# ── R18: Structured Deductive Proof Verification ──
+
+
+def test_r18_structured_proof_direction_polarity_modality_and_predicate() -> None:
+    from hbllm.hcir.language.core.ephemeral_evidence import verify_structured_proof_conclusion
+
+    ok, code = verify_structured_proof_conclusion(
+        "node_x is a gamma",
+        expected_subject="node_x",
+        expected_object="gamma",
+        expected_polarity=True,
+    )
+    assert ok is True and code == "verified"
+
+    # Reversed direction MUST be rejected!
+    ok_rev, code_rev = verify_structured_proof_conclusion(
+        "gamma is a node_x",
+        expected_subject="node_x",
+        expected_object="gamma",
+        expected_polarity=True,
+    )
+    assert ok_rev is False and code_rev == "reversed_direction_rejected"
+
+    # Polarity mismatch MUST be rejected!
+    ok_pol, code_pol = verify_structured_proof_conclusion(
+        "node_x is not a gamma",
+        expected_subject="node_x",
+        expected_object="gamma",
+        expected_polarity=True,
+    )
+    assert ok_pol is False and code_pol == "polarity_mismatch"
+
+    # Hedged modality MUST be rejected!
+    ok_mod, code_mod = verify_structured_proof_conclusion(
+        "node_x might be a gamma",
+        expected_subject="node_x",
+        expected_object="gamma",
+        expected_polarity=True,
+    )
+    assert ok_mod is False and code_mod == "hedged_modality_rejected"
+
+    # Existential quantifier MUST be rejected!
+    ok_ex, code_ex = verify_structured_proof_conclusion(
+        "some node_x is a gamma",
+        expected_subject="node_x",
+        expected_object="gamma",
+        expected_polarity=True,
+    )
+    assert ok_ex is False and code_ex == "existential_quantifier_rejected"
+
+    # Unrelated predicate MUST be rejected!
+    ok_rel, code_rel = verify_structured_proof_conclusion(
+        "node_x owns gamma",
+        expected_subject="node_x",
+        expected_object="gamma",
+        expected_polarity=True,
+    )
+    assert ok_rel is False and code_rel == "unstructured_or_unrelated_predicate"
+
+
+def test_legacy19_generic_root_cause_fixes() -> None:
+    pub = frozenset({"public"})
+    # Embedded def signature in prompt no longer shadows actual call add(17, 25).
+    r_ast = ground_and_answer_ephemeral(
+        "What value does def add(a, b): return a + b return for add(17, 25)?",
+        [{"source_id": "c1", "content": "def add(a, b): return a + b", "acl_scope": "public"}],
+        authorized_scopes=pub,
+    )
+    assert r_ast.is_known is True
+    assert "42" in r_ast.answer_text
+
+    # Structured k=v record scoring matches keys (goal, hazard) cleanly without lowering thresholds.
+    r_kv = ground_and_answer_ephemeral(
+        "Plan a path to goal_cell avoiding hazard_cell and report the required step.",
+        [
+            {
+                "source_id": "m1",
+                "content": "start=A1, hazard=A2, safe_detour=B1->B2, goal=A3",
+                "acl_scope": "public",
+            }
+        ],
+        authorized_scopes=pub,
+    )
+    assert r_kv.is_known is True
+    assert "b1" in r_kv.answer_text.lower()

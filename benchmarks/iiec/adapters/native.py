@@ -232,19 +232,28 @@ class NativeHCIRAdapter:
                 "version",
                 "evidence_status",
             )
+            eff_world_id = f"{self._world_id}_{self._tenant_id}"
             ephemeral_items = []
+            trusted_meta: dict[str, dict[str, Any]] = {}
             for o in obs:
-                row: dict[str, Any] = {
-                    "source_id": o.source_id,
-                    "content": o.content,
+                ephemeral_items.append(
+                    {
+                        "source_id": o.source_id,
+                        "content": o.content,
+                        "kind": o.kind,
+                    }
+                )
+                tm: dict[str, Any] = {
                     "acl_scope": o.acl_scope,
-                    "kind": o.kind,
+                    "content_digest": o.digest,
+                    "tenant_id": task.tenant_scope,
+                    "world_id": eff_world_id,
                 }
                 if o.metadata:
                     for mk in _safe_meta_keys:
                         if mk in o.metadata:
-                            row[mk] = o.metadata[mk]
-                ephemeral_items.append(row)
+                            tm[mk] = o.metadata[mk]
+                trusted_meta[o.source_id] = tm
 
             turn = self._system.process_dialogue(
                 task.goal,
@@ -255,6 +264,7 @@ class NativeHCIRAdapter:
                 read_only=not self._adaptive,
                 max_steps=128,
                 ephemeral_evidence=ephemeral_items,
+                trusted_evidence_metadata=trusted_meta,
             )
 
             _, mem_peak = tracemalloc.get_traced_memory()

@@ -23,6 +23,9 @@ Enforces:
 from __future__ import annotations
 
 import ast
+import hashlib
+import hmac
+import json
 import math
 import operator
 import re
@@ -68,7 +71,18 @@ _IS_A_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\ball\s+([a-z0-9_]+)\s+are\s+([a-z0-9_]+)\b", re.IGNORECASE),
     re.compile(r"\b([a-z0-9_]+)\s+is\s+(?:a|an)\s+([a-z0-9_]+)\b", re.IGNORECASE),
 )
-_IS_A_QUERY_PATTERN = re.compile(r"\bis\s+([a-z0-9_]+)\s+(?:a|an)\s+([a-z0-9_]+)\b", re.IGNORECASE)
+_IS_A_QUERY_PATTERN = re.compile(
+    r"\bis\s+([a-z0-9_]+)(\s+not)?\s+(?:a|an)\s+([a-z0-9_]+)\b", re.IGNORECASE
+)
+_STRUCTURED_IS_A_CONCL_RE = re.compile(
+    r"^\s*([a-z0-9_]+)\s+(is|are)(\s+not)?\s+(?:(?:a|an)\s+)?([a-z0-9_]+)\s*$", re.IGNORECASE
+)
+_KV_PAIR_RE = re.compile(r"\b([a-z][a-z0-9_]*)\s*=", re.IGNORECASE)
+_DEF_PREFIX_RE = re.compile(r"\bdef\s+$", re.IGNORECASE)
+_HEDGED_MODALITY_RE = re.compile(
+    r"\b(might|may|could|probably|possibly|perhaps|likely|seems|appears)\b", re.IGNORECASE
+)
+_EXISTENTIAL_PREFIX_RE = re.compile(r"^\s*some\b", re.IGNORECASE)
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -300,6 +314,7 @@ class EphemeralSpan:
     claim: ExtractedTypedClaim
     temporal: dict[str, Any]
     normalized_measurements: tuple[tuple[str, float, str], ...]
+    authoritative: bool = False
 
 
 @dataclass(frozen=True)
@@ -314,12 +329,64 @@ class EphemeralGroundResult:
     confidence: float = 0.0
     confidence_kind: str = "heuristic"
     provenance_kind: str = "abstained"
+    evidence_tier: str = ""
     reason_code: str = ""
     steps_executed: int = 0
     derivation: list[str] = field(default_factory=list)
     tainted_spans_blocked: int = 0
     unauthorized_spans_excluded: int = 0
     superseded_spans_dropped: int = 0
+
+
+def _canonical_content_digest(value: Any) -> str:
+    """Compute canonical SHA-256 hex digest matching Evaluation/Broker contracts (R17)."""
+    if isinstance(value, bytes):
+        raw = value
+    elif isinstance(value, str):
+        raw = value.encode("utf-8")
+    else:
+        raw = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_structured_proof_conclusion(
+    conclusion: str,
+    *,
+    expected_subject: str,
+    expected_object: str,
+    expected_polarity: bool = True,
+    expected_predicate: str = "is_a",
+) -> tuple[bool, str]:
+    """Strictly verify a structured ``proof_dag`` conclusion against the question (R18).
+
+    Enforces exact subject/object direction, predicate, polarity, certain modality,
+    and non-existential quantification. Rejects reversed relations & unrelated predicates.
+    """
+    raw = str(conclusion or "").strip().lower().rstrip(".")
+    if not raw:
+        return False, "empty_conclusion"
+    if _EXISTENTIAL_PREFIX_RE.match(raw):
+        return False, "existential_quantifier_rejected"
+    if _HEDGED_MODALITY_RE.search(raw):
+        return False, "hedged_modality_rejected"
+    if expected_predicate != "is_a":
+        return False, "unsupported_predicate"
+    m = _STRUCTURED_IS_A_CONCL_RE.match(raw)
+    if not m:
+        return False, "unstructured_or_unrelated_predicate"
+    c_subj = m.group(1).lower()
+    c_neg = bool(m.group(3))
+    c_obj = m.group(4).lower()
+    c_pol = not c_neg
+    if c_subj != expected_subject.lower() or c_obj != expected_object.lower():
+        if c_subj == expected_object.lower() and c_obj == expected_subject.lower():
+            return False, "reversed_direction_rejected"
+        return False, "subject_or_object_mismatch"
+    if c_pol != expected_polarity:
+        return False, "polarity_mismatch"
+    return True, "verified"
 
 
 def resolve_authorized_evidence_scopes(
@@ -487,6 +554,10 @@ def _try_safe_code_eval(
     for m in _CALL_PATTERN.finditer(query):
         if step_hook is not None and step_hook():
             return ("", "budget_or_cancelled", True)
+        # Skip embedded function definitions like "def add(a, b): return a + b" in the prompt.
+        prefix = query[max(0, m.start() - 12) : m.start()]
+        if _DEF_PREFIX_RE.search(prefix):
+            continue
         fn_name = m.group(1)
         if fn_name in oversized_defs:
             return ("", "unsafe_or_unsupported_ast_eval", True)
@@ -678,24 +749,42 @@ def _run_ephemeral_hcir_operators(
                 False,
             )
 
-    # Check if DeductionOperator directly answers an "is <subj> a/an <obj>?" query.
+    # R18: Strictly verify DeductionOperator proof_dag conclusions against question intent,
+    # subject/object direction, predicate, polarity, certain modality & non-existential quantifier!
     qm = _IS_A_QUERY_PATTERN.search(query)
     deduced_srcs: list[str] | None = None
     deduced_ans = ""
     derivations: list[str] = []
     proof_dag = d_res.conclusions.get("proof_dag") or []
     if qm:
-        q_subj, q_obj = qm.group(1).lower(), qm.group(2).lower()
+        q_subj = qm.group(1).lower()
+        q_pol = not bool(qm.group(2))
+        q_obj = qm.group(3).lower()
         for step_entry in proof_dag:
-            concl = str(step_entry.get("conclusion", "") or "").lower().rstrip(".")
-            concl_toks = _tokenize_raw(concl)
-            if q_subj in concl_toks and q_obj in concl_toks and " not " not in f" {concl} ":
-                src_ids = _expand_operator_node_ids(step_entry.get("sources") or (), src_by_node)
-                if src_ids:
-                    deduced_srcs = src_ids
-                    deduced_ans = f"Yes, {q_subj} is a {q_obj}."
-                    derivations.append(f"DeductionOperator({concl}) via {src_ids}")
-                    break
+            concl = str(step_entry.get("conclusion", "") or "").strip()
+            ok, _reason = verify_structured_proof_conclusion(
+                concl,
+                expected_subject=q_subj,
+                expected_object=q_obj,
+                expected_polarity=q_pol,
+                expected_predicate="is_a",
+            )
+            if not ok:
+                continue
+            raw_sources = step_entry.get("sources") or ()
+            src_ids = _expand_operator_node_ids(raw_sources, src_by_node)
+            if not src_ids:
+                continue
+            deduced_srcs = src_ids
+            rule_id = str(step_entry.get("rule_id", "") or "rule")
+            ants = list(step_entry.get("antecedents") or ())
+            deduced_ans = (
+                f"Yes, {q_subj} is a {q_obj}." if q_pol else f"No, {q_subj} is not a {q_obj}."
+            )
+            derivations.append(
+                f"DeductionOperator(rule={rule_id}, concl={concl}, ants={ants}, sources={src_ids})"
+            )
+            break
 
     # 2. Authoritative HCIR ContradictionOperator (edge, negation, antonym conflicts).
     c_prob = ReasoningProblem(
@@ -803,6 +892,7 @@ def ground_and_answer_ephemeral(
     principal_id: str = "",
     is_admin: bool = False,
     trusted_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+    require_trusted_metadata: bool = False,
     max_steps: int = 128,
     deadline_mono: float | None = None,
     cancel_event: Any | None = None,
@@ -895,13 +985,46 @@ def ground_and_answer_ephemeral(
         if not src_id or raw_content is None:
             continue
 
-        # Bind authorization, ownership, tenant, world & lifecycle metadata to trusted source
-        # when provided so caller-supplied item metadata can NEVER escalate access.
-        meta_src: Mapping[str, Any] = (
-            trusted_metadata[src_id]
-            if (trusted_metadata is not None and src_id in trusted_metadata)
-            else ({} if trusted_metadata is not None else item)
+        # R17: Strict trusted evidence boundary — zero unsafe fallback to caller-supplied
+        # authorization/ownership/tenant/world/lifecycle metadata for protected evidence!
+        caller_acl = item.get("acl_scope")
+        caller_acl_norm = str(caller_acl).strip().lower() if isinstance(caller_acl, str) else ""
+        caller_status = str(item.get("evidence_status", "") or "").strip().lower()
+        claims_protected = bool(
+            (caller_acl_norm and caller_acl_norm != "public")
+            or str(item.get("owner_principal_id", "") or "").strip()
+            or bool(item.get("private_to_principal", False))
+            or str(item.get("tenant_id", "") or "").strip()
+            or str(item.get("world_id", "") or "").strip()
+            or str(item.get("doc_lineage", "") or "").strip()
+            or (
+                isinstance(item.get("version"), int)
+                and not isinstance(item.get("version"), bool)
+                and int(item["version"]) > 0
+            )
+            or (caller_status and caller_status != "current")
         )
+        has_trusted_entry = trusted_metadata is not None and src_id in trusted_metadata
+        if require_trusted_metadata or trusted_metadata is not None or claims_protected:
+            if not has_trusted_entry:
+                # Missing server-resolved trusted metadata for protected/authoritative item -> fail closed!
+                unauthorized_excluded += 1
+                continue
+            assert trusted_metadata is not None
+            meta_src: Mapping[str, Any] = trusted_metadata[src_id]
+            expected_digest = str(meta_src.get("content_digest", "") or "").strip().lower()
+            if expected_digest:
+                actual_digest = _canonical_content_digest(raw_content).lower()
+                if not hmac.compare_digest(expected_digest, actual_digest):
+                    # Content substitution detected! Fail closed.
+                    unauthorized_excluded += 1
+                    continue
+            item_authoritative = True
+        else:
+            # Unverified user observation (ONLY plain public caller text; NEVER authoritative!).
+            meta_src = item
+            item_authoritative = False
+
         raw_acl = meta_src.get("acl_scope")
         if not isinstance(raw_acl, str) or not raw_acl.strip():
             unauthorized_excluded += 1
@@ -991,6 +1114,7 @@ def ground_and_answer_ephemeral(
                     claim=claim,
                     temporal=temporal,
                     normalized_measurements=norms,
+                    authoritative=item_authoritative,
                 )
             )
 
@@ -1208,6 +1332,13 @@ def ground_and_answer_ephemeral(
         if not overlap:
             continue
         cov = len(overlap) / max(1, len(eff_q))
+        # Generic structured key=value record scoring: if a span defines >= 2 k=v keys
+        # and the query explicitly names >= 2 of those keys, measure key-coverage cleanly.
+        kv_keys = {m.group(1).lower() for m in _KV_PAIR_RE.finditer(sp.text)}
+        if len(kv_keys) >= 2:
+            kv_hits = len(eff_q & kv_keys)
+            if kv_hits >= 2:
+                cov = max(cov, kv_hits / len(kv_keys))
         bonus = (0.15 if sp.evidence_status == "current" else 0.0) + (0.05 * min(sp.version, 5))
         scored.append((cov + bonus, cov, sp))
 
@@ -1286,10 +1417,13 @@ def ground_and_answer_ephemeral(
         if is_canon_q and _relations_compatible(q_rel, s_rel)[0]:
             rel_ok = True
             break
-    # Only classify as "verified_claim" when question-level entity, temporal, constraint &
-    # canonical predicate/relation (or explicit attribute) checks ALL pass; never self-compare!
+    # R16 + R17: Only classify as "verified_claim" when ALL selected spans are authoritative
+    # (server-bound trusted_metadata + content_digest) AND question-level entity, temporal,
+    # constraint & canonical predicate/relation (or explicit attribute) checks ALL pass!
+    all_authoritative = all(sp.authoritative for sp in selected)
+    eff_tier = "authoritative" if all_authoritative else "unverified_user"
     predicate_ok = rel_ok or (bool(required_attr_tokens) and attr_ok)
-    if entity_ok and temporal_ok and attr_ok and codes_ok and predicate_ok:
+    if all_authoritative and entity_ok and temporal_ok and attr_ok and codes_ok and predicate_ok:
         prov_kind = "verified_claim"
     else:
         prov_kind = "retrieved_evidence"
@@ -1308,10 +1442,11 @@ def ground_and_answer_ephemeral(
         confidence=conf,
         confidence_kind="heuristic",
         provenance_kind=prov_kind,
+        evidence_tier=eff_tier,
         reason_code="grounded_ephemeral_span",
         steps_executed=steps,
         derivation=[
-            f"{prov_kind}({','.join(cited)}) entity={entity_ok} rel={rel_ok} "
+            f"{prov_kind}({','.join(cited)}) tier={eff_tier} entity={entity_ok} rel={rel_ok} "
             f"temporal={temporal_ok} cov={best_cov:.2f}"
         ],
         tainted_spans_blocked=tainted_blocked,

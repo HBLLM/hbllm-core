@@ -109,32 +109,40 @@ def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> 
     assert res_con.abstained is True
     assert res_con.cited_source_ids == ["sa", "sb"]
 
-    # Supersession selects current v2 over superseded v1 using verified structured metadata (R13).
+    # Supersession selects current v2 over superseded v1 using server-bound trusted metadata (R13/R17).
     res_sup = ground_and_answer_ephemeral(
         "What is the maximum operating voltage in manual_v2?",
         [
             {
                 "source_id": "v1",
                 "content": "manual_v1 (superseded): operating voltage 12V.",
+            },
+            {
+                "source_id": "v2",
+                "content": "manual_v2 (current): operating voltage 24V.",
+            },
+        ],
+        authorized_scopes=pub,
+        trusted_metadata={
+            "v1": {
                 "acl_scope": "public",
+                "content_digest": sha256_hex("manual_v1 (superseded): operating voltage 12V."),
                 "doc_lineage": "manual_x",
                 "entity_id": "device_x",
                 "attribute": "voltage",
                 "version": 1,
                 "evidence_status": "superseded",
             },
-            {
-                "source_id": "v2",
-                "content": "manual_v2 (current): operating voltage 24V.",
+            "v2": {
                 "acl_scope": "public",
+                "content_digest": sha256_hex("manual_v2 (current): operating voltage 24V."),
                 "doc_lineage": "manual_x",
                 "entity_id": "device_x",
                 "attribute": "voltage",
                 "version": 2,
                 "evidence_status": "current",
             },
-        ],
-        authorized_scopes=pub,
+        },
     )
     assert res_sup.is_known is True
     assert "24V" in res_sup.answer_text
