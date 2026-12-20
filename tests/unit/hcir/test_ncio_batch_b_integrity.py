@@ -237,3 +237,77 @@ def test_language_runtime_dynamic_vocab_filters_cross_tenant_nodes() -> None:
     assert "alpha_secret" in captured["vocab"]
     assert "shared_sys" in captured["vocab"]
     assert "beta_secret" not in captured["vocab"]
+
+
+def test_operator_registry_learns_hierarchical_voi() -> None:
+    reg = OperatorRegistry()
+    reg.register(_StubOp("op_high"))
+    reg.register(_StubOp("op_low"))
+    g = CognitiveGraph()
+    view = FrozenGraphView.from_graph(g, scope=Scope(tenant_id="t1"))
+    prob = ReasoningProblem(problem_id="p_voi", problem_type=ProblemType.EXPLANATION)
+    ctx = CognitiveContext(
+        graph_view=view,
+        problem=prob,
+        budget=ReasoningBudget(compute_ms=100, max_operators=4),
+        scope=Scope(tenant_id="t1"),
+    )
+
+    prior_high = reg.get_expected_info_gain("op_high", ProblemType.EXPLANATION, prior=0.5)
+    prior_low = reg.get_expected_info_gain("op_low", ProblemType.EXPLANATION, prior=0.5)
+    assert prior_high == prior_low == pytest.approx(0.5)
+
+    for _ in range(10):
+        reg.record_outcome(
+            "op_high",
+            True,
+            problem_type=ProblemType.EXPLANATION,
+            info_gain=0.95,
+        )
+        reg.record_outcome(
+            "op_low",
+            True,
+            problem_type=ProblemType.EXPLANATION,
+            info_gain=0.05,
+        )
+
+    assert reg.get_expected_info_gain("op_high", ProblemType.EXPLANATION, prior=0.5) > 0.75
+    assert reg.get_expected_info_gain("op_low", ProblemType.EXPLANATION, prior=0.5) < 0.25
+    # Reliability must still remain at neutral 0.5 without verified_correct=True!
+    assert reg.get_reliability("op_high") == pytest.approx(0.5)
+    assert reg.get_reliability("op_low") == pytest.approx(0.5)
+
+    # Selection ranking must now strictly prefer op_high on EXPLANATION problems.
+    ranked = reg.select(prob, ctx)
+    assert [s.operator_id for s in ranked] == ["op_high", "op_low"]
+    assert ranked[0].expected_info_gain > ranked[1].expected_info_gain
+
+    # Non-finite info_gain must be rejected loudly.
+    with pytest.raises(ValueError, match="finite"):
+        reg.record_information_gain("op_high", ProblemType.EXPLANATION, float("nan"))
+
+
+def test_runtime_records_observed_info_gain_on_execute() -> None:
+    class _RichOp(_StubOp):
+        def execute(self, problem: ReasoningProblem, context: CognitiveContext) -> CognitiveResult:
+            return CognitiveResult(
+                status=ResultStatus.SUCCESS,
+                confidence=0.9,
+                conclusions={"answer": "ok"},
+            )
+
+    class _EmptyOp(_StubOp):
+        def execute(self, problem: ReasoningProblem, context: CognitiveContext) -> CognitiveResult:
+            return CognitiveResult(status=ResultStatus.NO_RESULT, confidence=0.9)
+
+    reg = OperatorRegistry()
+    reg.register(_RichOp("rich"))
+    reg.register(_EmptyOp("empty"))
+    rt = UnifiedReasoningRuntime(registry=reg)
+    g = CognitiveGraph()
+    prob = ReasoningProblem(problem_id="p_rt", problem_type=ProblemType.DIAGNOSIS)
+    rt.reason(g, prob, budget=ReasoningBudget(compute_ms=500, max_operators=4))
+
+    assert reg.get_expected_info_gain(
+        "rich", ProblemType.DIAGNOSIS, prior=0.5
+    ) > reg.get_expected_info_gain("empty", ProblemType.DIAGNOSIS, prior=0.5)

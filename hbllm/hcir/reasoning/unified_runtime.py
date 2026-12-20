@@ -442,14 +442,24 @@ class UnifiedReasoningRuntime:
                     operator_id=score.operator_id,
                     metadata={"error": str(e)},
                 )
-                self._registry.record_outcome(score.operator_id, False)
+                self._registry.record_outcome(
+                    score.operator_id,
+                    False,
+                    problem_type=problem.problem_type,
+                    info_gain=0.0,
+                )
             else:
                 success = result.status in (ResultStatus.SUCCESS, ResultStatus.PARTIAL)
                 verified_flag: bool | None = (
                     False if (result.status == ResultStatus.ERROR or result.conflicts) else None
                 )
+                observed_gain = self._compute_observed_info_gain(result)
                 self._registry.record_outcome(
-                    score.operator_id, success, verified_correct=verified_flag
+                    score.operator_id,
+                    success,
+                    verified_correct=verified_flag,
+                    problem_type=problem.problem_type,
+                    info_gain=observed_gain,
                 )
 
             inv_end = time.monotonic()
@@ -717,6 +727,27 @@ class UnifiedReasoningRuntime:
                 if s.operator_id not in seen:
                     ordered.append(s)
         return ordered
+
+    @staticmethod
+    def _compute_observed_info_gain(result: CognitiveResult) -> float:
+        """Compute bounded empirical information gain from an operator execution result.
+
+        Rewards substantive, confident, conflict-free conclusions and transitions;
+        assigns ``0.0`` to errors, budgets exceeded, or empty ``NO_RESULT`` outcomes.
+        """
+        if result.status in (
+            ResultStatus.ERROR,
+            ResultStatus.NO_RESULT,
+            ResultStatus.BUDGET_EXCEEDED,
+        ):
+            return 0.0
+        has_substance = bool(result.conclusions) or bool(result.proposed_transitions)
+        if not has_substance:
+            return 0.0
+        conf = sanitize_unit_float(result.confidence, default=0.0, field_name="result.confidence")
+        status_scale = 1.0 if result.status == ResultStatus.SUCCESS else 0.6
+        conflict_penalty = 0.5 if result.conflicts else 1.0
+        return max(0.0, min(1.0, conf * status_scale * conflict_penalty))
 
     @staticmethod
     def _prerequisites_satisfied(

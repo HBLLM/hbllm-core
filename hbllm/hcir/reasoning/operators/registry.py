@@ -57,6 +57,9 @@ class OperatorRegistry:
         self._operators: dict[str, ReasoningOperator] = {}
         # Historical reliability tracking (operator_id → success rate)
         self._reliability_history: dict[str, float] = {}
+        # Hierarchical Empirical Bayes VOI stats: [decayed_gain_sum, decayed_weight]
+        self._op_voi_stats: dict[str, list[float]] = {}
+        self._voi_stats: dict[tuple[str, str], list[float]] = {}
 
     # ── Registration ─────────────────────────────────────────────────
 
@@ -106,14 +109,27 @@ class OperatorRegistry:
         decay: float = 0.05,
         *,
         verified_correct: bool | None = None,
+        problem_type: Any | None = None,
+        info_gain: float | None = None,
     ) -> None:
-        """Update reliability history for an operator using verified correctness when available.
+        """Update reliability and empirical VOI history for an operator.
 
         If ``verified_correct`` is ``None`` and ``success`` is ``True``, execution
         completion alone is NOT promoted as correctness (prevents fast-wrong operators
         from inflating reliability). Failures (``success=False`` or
         ``verified_correct=False``) lower reliability immediately.
+
+        When ``info_gain`` is provided, it updates the hierarchical Empirical Bayes
+        VOI statistics for ``(operator_id, problem_type)`` regardless of whether
+        external correctness verification has arrived yet.
         """
+        if info_gain is not None:
+            self.record_information_gain(
+                operator_id,
+                problem_type if problem_type is not None else "custom",
+                info_gain,
+                decay=decay,
+            )
         current = self._reliability_history.get(operator_id, 0.5)
         if verified_correct is not None:
             outcome = 1.0 if verified_correct else 0.0
@@ -124,6 +140,59 @@ class OperatorRegistry:
             return
         updated = (1.0 - decay) * current + decay * outcome
         self._reliability_history[operator_id] = max(0.0, min(1.0, updated))
+
+    def record_information_gain(
+        self,
+        operator_id: str,
+        problem_type: Any,
+        info_gain: float,
+        *,
+        decay: float = 0.05,
+    ) -> None:
+        """Record observed normalized information gain in ``[0.0, 1.0]`` for VOI learning."""
+        gain = sanitize_unit_float(info_gain, default=0.0, field_name=f"{operator_id}.info_gain")
+        keep = max(0.0, min(1.0, 1.0 - float(decay)))
+        op_acc = self._op_voi_stats.get(operator_id)
+        if op_acc is None:
+            self._op_voi_stats[operator_id] = [gain, 1.0]
+        else:
+            op_acc[0] = keep * op_acc[0] + gain
+            op_acc[1] = keep * op_acc[1] + 1.0
+
+        pt_key = str(getattr(problem_type, "value", problem_type) or "custom").lower()
+        key = (operator_id, pt_key)
+        pt_acc = self._voi_stats.get(key)
+        if pt_acc is None:
+            self._voi_stats[key] = [gain, 1.0]
+        else:
+            pt_acc[0] = keep * pt_acc[0] + gain
+            pt_acc[1] = keep * pt_acc[1] + 1.0
+
+    def get_expected_info_gain(
+        self,
+        operator_id: str,
+        problem_type: Any | None = None,
+        *,
+        prior: float = 0.5,
+        shrinkage: float = 2.0,
+    ) -> float:
+        """Return hierarchical Empirical Bayes VOI estimate for ``(operator_id, problem_type)``."""
+        m0 = sanitize_unit_float(prior, default=0.5, field_name="voi_prior")
+        k = max(0.1, float(shrinkage))
+        op_acc = self._op_voi_stats.get(operator_id)
+        if op_acc is not None and op_acc[1] > 0.0:
+            m_op = (k * m0 + op_acc[0]) / (k + op_acc[1])
+        else:
+            m_op = m0
+
+        if problem_type is None:
+            return max(0.0, min(1.0, m_op))
+        pt_key = str(getattr(problem_type, "value", problem_type) or "custom").lower()
+        pt_acc = self._voi_stats.get((operator_id, pt_key))
+        if pt_acc is not None and pt_acc[1] > 0.0:
+            m_pt = (k * m_op + pt_acc[0]) / (k + pt_acc[1])
+            return max(0.0, min(1.0, m_pt))
+        return max(0.0, min(1.0, m_op))
 
     def get_reliability(self, operator_id: str) -> float:
         """Get the current reliability score for an operator."""
@@ -206,9 +275,12 @@ class OperatorRegistry:
             # 4. Reliability — historical success rate
             reliability = self._reliability_history.get(oid, 0.5)
 
-            # 5. Expected information gain — placeholder heuristic
-            #    A19 will eventually learn to estimate this.
-            expected_info_gain = self._estimate_info_gain(operator, problem, context)
+            # 5. Expected information gain — hierarchical Empirical Bayes VOI
+            #    combining structural prior with recorded operator/problem-type outcomes.
+            prior_ig = self._estimate_info_gain(operator, problem, context)
+            expected_info_gain = self.get_expected_info_gain(
+                oid, problem.problem_type, prior=prior_ig
+            )
 
             # 6. Expected utility — placeholder
             expected_utility = applicability * reliability
@@ -284,15 +356,13 @@ class OperatorRegistry:
         problem: ReasoningProblem,
         context: CognitiveContext,
     ) -> float:
-        """Heuristic estimate of expected information gain.
+        """Structural prior estimate of expected information gain.
 
-        This is a placeholder.  A19 will learn to predict information
-        gain from problem structure + context features.
-
-        Current heuristic:
-        - Explanation/diagnosis problems → higher info gain
+        Serves as the weak prior for ``get_expected_info_gain()`` before empirical
+        ``(operator_id, problem_type)`` observations accumulate:
+        - Explanation/diagnosis problems → higher prior info gain
         - More evidence nodes → lower marginal gain
-        - Higher uncertainty tolerance → higher info gain (exploring)
+        - Higher uncertainty tolerance → higher prior info gain (exploring)
         """
         from hbllm.hcir.reasoning.operators.base import ProblemType
 
