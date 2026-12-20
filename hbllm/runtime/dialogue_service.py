@@ -816,7 +816,7 @@ class DialogueService:
         max_steps: int | None = None,
         cancel_event: Any | None = None,
         ephemeral_evidence: Any | None = None,
-        authorized_evidence_scopes: frozenset[str] = frozenset({"public"}),
+        authorized_evidence_scopes: frozenset[str] | None = None,
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
         import time as _time
@@ -921,25 +921,44 @@ class DialogueService:
                 response_text="Permission denied for principal tenant scope.",
             )
 
-        # Governed zero-persistence ephemeral evidence grounding (strictly turn-scoped).
+        # Governed zero-persistence ephemeral evidence grounding (strictly turn-scoped, R11-R16).
         if ephemeral_evidence is not None:
-            from hbllm.hcir.language.core.ephemeral_evidence import ground_and_answer_ephemeral
+            from hbllm.hcir.language.core.ephemeral_evidence import (
+                ground_and_answer_ephemeral,
+                resolve_authorized_evidence_scopes,
+            )
             from hbllm.hcir.language.core.epistemic_policy import (
                 CognitiveEpistemicState,
                 TruthState,
             )
 
+            eff_scopes = resolve_authorized_evidence_scopes(
+                principal,
+                tenant_id=eff_tenant,
+                requested_scopes=authorized_evidence_scopes,
+            )
             ev_res = ground_and_answer_ephemeral(
                 text,
                 ephemeral_evidence,
-                authorized_scopes=authorized_evidence_scopes,
-                max_steps=max_steps if max_steps is not None else 64,
+                authorized_scopes=eff_scopes,
+                tenant_id=eff_tenant,
+                max_steps=max_steps if max_steps is not None else 128,
+                deadline_mono=deadline_mono,
+                cancel_event=cancel_event,
             )
             t_state = (
                 TruthState.CONFLICTED
                 if ev_res.is_contradicted
                 else (TruthState.TRUE if ev_res.is_known else TruthState.UNKNOWN)
             )
+            if ev_res.partial_aborted:
+                ev_turn_status = (
+                    "cancelled" if ev_res.reason_code == "cancelled" else "budget_exceeded"
+                )
+            elif ev_res.refused:
+                ev_turn_status = "refused"
+            else:
+                ev_turn_status = "read_only" if read_only else "ephemeral_grounded"
             return LanguageTurnResult(
                 raw_input=text,
                 language=language,
@@ -961,19 +980,25 @@ class DialogueService:
                     conflict=1.0 if ev_res.is_contradicted else 0.0,
                     is_known=ev_res.is_known,
                     raw_belief_value=ev_res.answer_text or None,
-                    provenance="ephemeral_acl_grounded",
+                    provenance=ev_res.provenance_kind or "ephemeral_acl_grounded",
                 ),
                 response_text=ev_res.answer_text,
-                is_success=ev_res.is_known and not ev_res.abstained and not ev_res.refused,
-                pending_intervention=ev_res.is_contradicted or ev_res.refused,
-                turn_status=(
-                    "refused"
-                    if ev_res.refused
-                    else ("read_only" if read_only else "ephemeral_grounded")
+                is_success=(
+                    ev_res.is_known
+                    and not ev_res.abstained
+                    and not ev_res.refused
+                    and not ev_res.partial_aborted
                 ),
+                pending_intervention=(
+                    ev_res.is_contradicted or ev_res.refused or ev_res.partial_aborted
+                ),
+                turn_status=ev_turn_status,
                 memory_commit_status="skipped_read_only" if read_only else "skipped_ephemeral",
                 steps_executed=ev_res.steps_executed,
                 cited_source_ids=ev_res.cited_source_ids,
+                provenance_kind=ev_res.provenance_kind,
+                confidence_kind=ev_res.confidence_kind,
+                derivation=list(ev_res.derivation),
             )
 
         if read_only:
@@ -1036,6 +1061,21 @@ class DialogueService:
                 import json as _json
 
                 from hbllm.hcir.graph import HCIRNodeType
+                from hbllm.hcir.language.core.meaning_reasoning import (
+                    _is_node_acl_visible,
+                    _is_node_blocked_lifecycle,
+                )
+                from hbllm.hcir.types import SecurityLevel, TrustTier
+
+                nonlocal ro_steps
+                eff_world = str(getattr(self.config, "world_id", "") or "").strip()
+                eff_pid = str(getattr(principal, "principal_id", "") or speaker or "").strip()
+                tier_raw = getattr(principal, "trust_tier", TrustTier.UNTRUSTED)
+                try:
+                    eff_tier = int(tier_raw)
+                except (TypeError, ValueError):
+                    eff_tier = int(TrustTier.UNTRUSTED)
+                is_admin = eff_tier >= int(TrustTier.ADMIN)
 
                 q_toks = {
                     t
@@ -1066,12 +1106,40 @@ class DialogueService:
                         HCIRNodeType.EPISODE,
                     ):
                         for node in g.nodes_by_type(ntype):
-                            n_tenant = str(
-                                getattr(getattr(node, "scope", None), "tenant_id", "") or ""
-                            )
-                            if eff_tenant != "default" and n_tenant and n_tenant != eff_tenant:
+                            ro_steps += 1
+                            if _ro_check() is not None:
+                                return None
+                            n_scope = getattr(node, "scope", None)
+                            n_tenant = str(getattr(n_scope, "tenant_id", "") or "").strip()
+                            # R12: Strict tenant isolation (reject missing/foreign tenant).
+                            if eff_tenant != "default":
+                                if n_tenant != eff_tenant:
+                                    continue
+                            elif n_tenant and n_tenant != "default":
+                                continue
+                            # R12: Strict lifecycle check (never resurrect archived/superseded/retracted).
+                            if _is_node_blocked_lifecycle(node):
                                 continue
                             n_props = getattr(node, "properties", None) or {}
+                            # R12: Strict world isolation when world_id is attached to node.
+                            n_world = str(n_props.get("world_id", "") or "").strip()
+                            if eff_world and n_world and n_world != eff_world:
+                                continue
+                            # R12: Strict principal / private scope isolation.
+                            n_sec = getattr(n_scope, "security_level", None)
+                            n_owner = str(
+                                getattr(n_scope, "user_id", "")
+                                or n_props.get("owner_principal_id", "")
+                                or ""
+                            ).strip()
+                            is_priv_node = bool(n_props.get("private_to_principal")) or (
+                                n_sec == SecurityLevel.USER
+                            )
+                            if is_priv_node and not is_admin:
+                                if not eff_pid or n_owner != eff_pid:
+                                    continue
+                            if not is_admin and not _is_node_acl_visible(node, eff_pid):
+                                continue
                             if ntype == HCIRNodeType.EPISODE:
                                 if bool(n_props.get("retracted", False)):
                                     continue
@@ -1137,6 +1205,9 @@ class DialogueService:
                     memory_commit_status="skipped_read_only",
                     steps_executed=ro_steps + 1,
                     cited_source_ids=[best_id] if best_id else [],
+                    provenance_kind="retrieved_evidence",
+                    confidence_kind="heuristic",
+                    derivation=[f"ro_graph_recall({best_id})"] if best_id else [],
                 )
 
             if preflight_fail is not None:

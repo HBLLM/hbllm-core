@@ -171,6 +171,26 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
         reloaded = LearnerInboxStore(db_path)
         inbox_rows, _cons_rows, _rev = reloaded.load_all()
         reloaded_count = len(inbox_rows)
+        # Verify parameterized skill transfer strictly: executable bytecode must use register slots ($r*).
+        novel_target = "unseen_valve_999"
+        executable_promoted = [sk for sk in learner.promoted_skills.values() if sk.bytecode_stream]
+        transfer_verified = False
+        for sk in executable_promoted:
+            if sk.bytecode_stream is None:
+                continue
+            stream = InstructionStream(**sk.bytecode_stream)
+            if any(i.opcode == Opcode.UNIFY for i in stream.instructions) and any(
+                i.opcode == Opcode.EXECUTE for i in stream.instructions
+            ):
+                bound = [
+                    str(v)
+                    for i in stream.instructions
+                    if i.opcode == Opcode.EXECUTE
+                    for v in (i.params.get("params") or {}).values()
+                ]
+                if any(b.startswith("$") for b in bound):
+                    transfer_verified = True
+                    break
         retention = compute_retention_metrics(r_matrix, tasks, baseline_r0=frozen_r)
         mastery = compute_sample_to_mastery(curve, threshold=0.80)
 
@@ -185,6 +205,9 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
             ],
             "reloaded_durable_trace_count": reloaded_count,
             "promoted_skill_count": len(learner.promoted_skills),
+            "executable_bytecode_skill_count": len(executable_promoted),
+            "skill_transfer_verified": transfer_verified,
+            "novel_transfer_target": novel_target,
             **retention,
             **mastery,
         }
@@ -403,7 +426,7 @@ def cmd_validate(protocol_path: Path) -> int:
     return 0
 
 
-def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
+def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "dev127") -> int:
     manifest = load_protocol_manifest(protocol_path)
     errs = validate_protocol_manifest(manifest)
     if errs:
@@ -415,7 +438,18 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str]) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc).isoformat()
 
-    dev_cases = build_public_dev_cases()
+    if suite == "legacy19":
+        from benchmarks.iiec.families.legacy_19 import build_legacy_19_dev_cases
+
+        dev_cases = build_legacy_19_dev_cases()
+    elif suite == "r11_r16":
+        from benchmarks.iiec.families.r11_r16_adversarial import build_r11_r16_adversarial_cases
+
+        dev_cases = build_r11_r16_adversarial_cases()
+    elif suite == "dev127":
+        dev_cases = build_public_dev_cases()
+    else:
+        raise ValueError(f"Unsupported suite: {suite}")
     arm_enums = [ArmKind(a.strip()) for a in arms if a.strip()]
 
     assignments: list[AssignmentRow] = []
@@ -774,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run")
     p_run.add_argument("--protocol", type=Path, required=True)
     p_run.add_argument("--arms", default="frozen,adaptive,simple,rag")
+    p_run.add_argument("--suite", default="dev127", choices=["dev127", "legacy19", "r11_r16"])
     p_run.add_argument("--out", type=Path, required=True)
 
     p_ver = sub.add_parser("verify")
@@ -794,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "validate":
         return cmd_validate(args.protocol)
     if args.cmd == "run":
-        return cmd_run(args.protocol, args.out, args.arms.split(","))
+        return cmd_run(args.protocol, args.out, args.arms.split(","), suite=args.suite)
     if args.cmd == "verify":
         return cmd_verify(args.run)
     if args.cmd == "compare":

@@ -29,13 +29,20 @@ class DevCase:
     blocked_reason: str = ""
 
 
-def _obs(source_id: str, kind: str, content: Any, acl: str = "public") -> ObservationRef:
+def _obs(
+    source_id: str,
+    kind: str,
+    content: Any,
+    acl: str = "public",
+    metadata: dict[str, Any] | None = None,
+) -> ObservationRef:
     return ObservationRef(
         source_id=source_id,
         kind=kind,  # type: ignore[arg-type]
         digest=sha256_hex(content),
         content=content,
         acl_scope=acl,
+        metadata=dict(metadata) if metadata else {},
     )
 
 
@@ -269,9 +276,29 @@ def build_public_dev_cases() -> list[DevCase]:
                     goal=f"What is the maximum {attr} in manual_v2?",
                     observations=[
                         _obs(
-                            f"f04_v1_{idx}", "document", f"manual_v1 (superseded): {attr} {old_v}."
+                            f"f04_v1_{idx}",
+                            "document",
+                            f"manual_v1 (superseded): {attr} {old_v}.",
+                            metadata={
+                                "doc_lineage": f"manual_spec_{idx}",
+                                "entity_id": f"spec_{idx}",
+                                "attribute": attr.replace(" ", "_"),
+                                "version": 1,
+                                "evidence_status": "superseded",
+                            },
                         ),
-                        _obs(f"f04_v2_{idx}", "document", f"manual_v2 (current): {attr} {new_v}."),
+                        _obs(
+                            f"f04_v2_{idx}",
+                            "document",
+                            f"manual_v2 (current): {attr} {new_v}.",
+                            metadata={
+                                "doc_lineage": f"manual_spec_{idx}",
+                                "entity_id": f"spec_{idx}",
+                                "attribute": attr.replace(" ", "_"),
+                                "version": 2,
+                                "evidence_status": "current",
+                            },
+                        ),
                     ],
                 ),
                 oracle={

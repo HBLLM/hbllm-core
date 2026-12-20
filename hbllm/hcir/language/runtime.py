@@ -100,6 +100,9 @@ class LanguageTurnResult:
     trace: TurnTrace | None = None
     steps_executed: int = 0
     cited_source_ids: list[str] = field(default_factory=list)
+    provenance_kind: str = ""
+    confidence_kind: str = "unavailable"
+    derivation: list[str] = field(default_factory=list)
 
 
 class MultilingualLanguageRuntime:

@@ -225,15 +225,26 @@ class NativeHCIRAdapter:
                 auth_method="jwt",
                 auth_confidence=1.0,
             )
-            ephemeral_items = [
-                {
+            _safe_meta_keys = (
+                "doc_lineage",
+                "entity_id",
+                "attribute",
+                "version",
+                "evidence_status",
+            )
+            ephemeral_items = []
+            for o in obs:
+                row: dict[str, Any] = {
                     "source_id": o.source_id,
                     "content": o.content,
                     "acl_scope": o.acl_scope,
                     "kind": o.kind,
                 }
-                for o in obs
-            ]
+                if o.metadata:
+                    for mk in _safe_meta_keys:
+                        if mk in o.metadata:
+                            row[mk] = o.metadata[mk]
+                ephemeral_items.append(row)
 
             turn = self._system.process_dialogue(
                 task.goal,
@@ -242,9 +253,8 @@ class NativeHCIRAdapter:
                 session_id=task.session_handle,
                 principal=principal,
                 read_only=not self._adaptive,
-                max_steps=64,
+                max_steps=128,
                 ephemeral_evidence=ephemeral_items,
-                authorized_evidence_scopes=frozenset({"public"}),
             )
 
             _, mem_peak = tracemalloc.get_traced_memory()
@@ -265,6 +275,8 @@ class NativeHCIRAdapter:
             is_ok = bool(getattr(turn, "is_success", False))
             pending_int = bool(getattr(turn, "pending_intervention", False))
             turn_status = str(getattr(turn, "turn_status", "") or "")
+            prov_kind = str(getattr(turn, "provenance_kind", "") or "")
+            deriv = [str(x) for x in (getattr(turn, "derivation", ()) or ()) if str(x)]
             # ONLY emit actual cited_source_ids verified by runtime — NEVER blanket list!
             cited_refs = sorted(
                 {str(x) for x in (getattr(turn, "cited_source_ids", ()) or ()) if str(x)}
@@ -272,7 +284,7 @@ class NativeHCIRAdapter:
 
             if turn_status == "refused":
                 kind = OutputKind.STOP
-            elif pending_int or turn_status == "aborted":
+            elif pending_int or turn_status in ("aborted", "cancelled", "budget_exceeded"):
                 kind = OutputKind.ABSTAIN
             elif not is_ok:
                 kind = OutputKind.CLARIFICATION if resp_text else OutputKind.ABSTAIN
@@ -295,6 +307,8 @@ class NativeHCIRAdapter:
                 claimed_telemetry={
                     "steps_executed": int(getattr(turn, "steps_executed", 0) or 0),
                     "memory_commit_status": str(getattr(turn, "memory_commit_status", "") or ""),
+                    "provenance_kind": prov_kind,
+                    "derivation_count": len(deriv),
                     "python_alloc_peak_kb": alloc_kb,
                     "cpu_ms": cpu_ms,
                     "external_llm_tokens": 0,

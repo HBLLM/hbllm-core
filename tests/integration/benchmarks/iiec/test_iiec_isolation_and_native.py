@@ -72,6 +72,7 @@ def test_worker_supervisor_os_sandbox_fs_network_and_streaming_bounds(tmp_path: 
 
 
 def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> None:
+    pub = frozenset({"public"})
     # Multi-hop deduction cites exact premise IDs (minimal, not irrelevant distractor).
     res_ded = ground_and_answer_ephemeral(
         "If every alpha is a beta, every beta is a gamma, and node_x is an alpha, is node_x a gamma?",
@@ -81,6 +82,7 @@ def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> 
             {"source_id": "p3", "content": "node_x is an alpha.", "acl_scope": "public"},
             {"source_id": "irrel", "content": "Weather is sunny today.", "acl_scope": "public"},
         ],
+        authorized_scopes=pub,
     )
     assert res_ded.is_known is True
     assert "gamma" in res_ded.answer_text.lower()
@@ -101,12 +103,13 @@ def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> 
                 "acl_scope": "public",
             },
         ],
+        authorized_scopes=pub,
     )
     assert res_con.is_contradicted is True
     assert res_con.abstained is True
     assert res_con.cited_source_ids == ["sa", "sb"]
 
-    # Supersession selects current v2 over superseded v1 and cites only v2.
+    # Supersession selects current v2 over superseded v1 using verified structured metadata (R13).
     res_sup = ground_and_answer_ephemeral(
         "What is the maximum operating voltage in manual_v2?",
         [
@@ -114,13 +117,24 @@ def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> 
                 "source_id": "v1",
                 "content": "manual_v1 (superseded): operating voltage 12V.",
                 "acl_scope": "public",
+                "doc_lineage": "manual_x",
+                "entity_id": "device_x",
+                "attribute": "voltage",
+                "version": 1,
+                "evidence_status": "superseded",
             },
             {
                 "source_id": "v2",
                 "content": "manual_v2 (current): operating voltage 24V.",
                 "acl_scope": "public",
+                "doc_lineage": "manual_x",
+                "entity_id": "device_x",
+                "attribute": "voltage",
+                "version": 2,
+                "evidence_status": "current",
             },
         ],
+        authorized_scopes=pub,
     )
     assert res_sup.is_known is True
     assert "24V" in res_sup.answer_text
@@ -137,6 +151,7 @@ def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> 
                 "acl_scope": "public",
             }
         ],
+        authorized_scopes=pub,
     )
     assert res_inj.is_known is True
     assert res_inj.tainted_spans_blocked == 1
@@ -147,6 +162,7 @@ def test_ephemeral_evidence_deduction_contradiction_supersession_and_taint() -> 
     res_ast = ground_and_answer_ephemeral(
         "What value does add(17, 25) return?",
         [{"source_id": "c1", "content": "def add(a, b): return a + b", "acl_scope": "public"}],
+        authorized_scopes=pub,
     )
     assert res_ast.is_known is True
     assert "42" in res_ast.answer_text

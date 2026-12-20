@@ -228,6 +228,7 @@ class ObservationRef(_StrictModel):
     content: Any = None
     media_type: str = Field(default="application/json", max_length=128)
     acl_scope: str = Field(default="public", max_length=128)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskInput(_StrictModel):
