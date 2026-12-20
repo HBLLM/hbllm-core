@@ -409,6 +409,7 @@ class FeedbackAssimilator:
         )
         sanitized, extracted_params = sanitize_stream_for_cross_seed(raw_stream)
         skill_id = f"skill_corr_{uuid.uuid4().hex[:10]}"
+        # ADLI-038: Human correction compiles to candidate OBSERVED pending behavioral validation.
         skill = SkillNode(
             id=skill_id,
             skill_name=f"corrected_{_safe_slug(capability)}_{skill_id[-6:]}",
@@ -417,14 +418,14 @@ class FeedbackAssimilator:
             precondition_pattern={"capabilities": [capability]},
             postcondition_pattern={"corrected_from": signal.message_id},
             bytecode_stream=sanitized.model_dump(),
-            alpha_success=2.0,
+            alpha_success=1.0,
             beta_failure=1.0,
-            success_rate=2.0 / 3.0,
-            invocation_count=1,
-            lifecycle=NodeLifecycle.ACTIVE,
+            success_rate=0.0,
+            invocation_count=0,
+            lifecycle=NodeLifecycle.OBSERVED,
             provenance=Provenance(
                 created_by="feedback_assimilator",
-                source_type=ReliabilitySource.OBSERVED.value,
+                source_type=ReliabilitySource.REPORTED.value,
                 epistemic_modality=EpistemicModality.PROCEDURAL,
                 allowed_uses=[
                     KnowledgeUsage.LINGUISTIC_STYLE,
@@ -434,7 +435,12 @@ class FeedbackAssimilator:
                 reason=signal.comment or "Human correction",
             ),
             scope=Scope(tenant_id=tenant_id),
-            tags=["human_correction", "compiled_skill", capability],
+            properties={
+                "behavioral_validated": False,
+                "validation_status": "pending_validation",
+                "origin": "human_correction",
+            },
+            tags=["human_correction", "compiled_skill", "pending_validation", capability],
         )
         return skill, sanitized, ""
 
@@ -631,7 +637,16 @@ class FeedbackAssimilator:
                 reason=" ".join(notes) or "Soft preference updated.",
             )
 
-        # 2. SkillNode Beta posterior update (MEMBER+)
+        # 2. SkillNode Beta posterior update (MEMBER+) — reject non-finite ratings (ADLI-021).
+        import math
+
+        if not math.isfinite(float(signal.rating)):
+            return FeedbackAssimilationResult(
+                feedback_id=signal.feedback_id,
+                evidence_node_id=None,
+                accepted=False,
+                reason="Non-finite feedback rating rejected.",
+            )
         target_skill_id = self._resolve_linked_skill_id(signal)
         if target_skill_id and signal.rating != 0:
             skill = self._find_tenant_node(target_skill_id, SkillNode, tenant_id=eff_tenant)

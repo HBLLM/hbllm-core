@@ -100,7 +100,12 @@ class KernelExecutiveController:
         self._world_kernel = getattr(services, "world_kernel", None) or WorldKernel(self._workspace)
         self._cf_planner = CounterfactualPlanner(self._workspace, services)
         self._interpreter = HCIRInterpreter(self._workspace, services)
-        self._learning_engine = LearningLoopEngine(self._workspace, services.transaction_manager)
+        self._learning_engine = LearningLoopEngine(
+            self._workspace,
+            services.transaction_manager,
+            receipt_lookup=getattr(services, "receipt_lookup", None),
+            strict_mode=bool(getattr(services, "receipt_lookup", None) is not None),
+        )
         self._goal_verifier = goal_verifier
         self._reasoning_runtime: ReasoningRuntimeProtocol | None = (
             reasoning_runtime
@@ -291,11 +296,15 @@ class KernelExecutiveController:
                 )
 
         skills_before = len(self._workspace.graph.nodes_by_type(HCIRNodeType.SKILL))
+        rlookup = getattr(self._services, "receipt_lookup", None)
         self._learning_engine.process_and_learn(
             receipt,
             user_reward=computed_reward,
+            source_stream=stream,
             goal_verified=goal_verified,
             require_verified_goal=True,
+            receipt_lookup=rlookup,
+            require_issued_receipt=rlookup is not None,
         )
         skills_after = len(self._workspace.graph.nodes_by_type(HCIRNodeType.SKILL))
         skills_induced = max(0, skills_after - skills_before)

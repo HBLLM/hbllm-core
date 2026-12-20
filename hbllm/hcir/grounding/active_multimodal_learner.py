@@ -362,16 +362,28 @@ class ActiveMultimodalLearner:
         )
 
     def _validated_hypothesis(
-        self, hyp: HypothesisNode, *, tenant_id: str, label: str
+        self,
+        hyp: HypothesisNode,
+        *,
+        tenant_id: str,
+        label: str,
+        externally_verified: bool = False,
     ) -> HypothesisNode:
+        # ADLI-013: single co-occurrence/OCR match is candidate evidence, not validated certainty.
         return HypothesisNode(
             id=hyp.id,
             scope=Scope(tenant_id=tenant_id),
             provenance=hyp.provenance,
-            lifecycle=NodeLifecycle.VALIDATED,
-            statement=f"{hyp.statement} [resolved={label}]",
-            confidence=0.92,
-            properties={**dict(hyp.properties or {}), "resolved_label": label},
+            lifecycle=NodeLifecycle.VALIDATED if externally_verified else NodeLifecycle.OBSERVED,
+            statement=f"{hyp.statement} [candidate={label}]"
+            if not externally_verified
+            else f"{hyp.statement} [resolved={label}]",
+            confidence=0.85 if externally_verified else 0.55,
+            properties={
+                **dict(hyp.properties or {}),
+                "resolved_label": label,
+                "externally_verified": bool(externally_verified),
+            },
         )
 
     def self_teach_from_cross_modal_context(
@@ -479,9 +491,16 @@ class ActiveMultimodalLearner:
                     learned_ids.append(snode.id)
 
         if ops:
-            workspace.commit_operations(
+            tx = workspace.commit_operations(
                 ops, author="active_multimodal_learner", tenant_id=tenant_id
             )
+            if not getattr(tx, "is_committed", False):
+                return SelfTeachingOutcome(
+                    resolved_hypothesis_ids=(),
+                    learned_concept_ids=(),
+                    newly_bound_words=(),
+                    operations_count=0,
+                )
             kb = self._bridge.commit_scene_to_book_knowledge(
                 workspace, tenant_id=tenant_id, scene_id=scene_id
             )
@@ -597,10 +616,16 @@ class ActiveMultimodalLearner:
         ops.append(
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
-                node=self._validated_hypothesis(hyp, tenant_id=tenant_id, label=clean),
+                node=self._validated_hypothesis(
+                    hyp, tenant_id=tenant_id, label=clean, externally_verified=True
+                ),
             )
         )
-        workspace.commit_operations(ops, author="active_multimodal_learner", tenant_id=tenant_id)
+        tx = workspace.commit_operations(
+            ops, author="active_multimodal_learner", tenant_id=tenant_id
+        )
+        if not getattr(tx, "is_committed", False):
+            raise RuntimeError(f"ActiveMultimodalLearner commit rejected for hypothesis {hyp.id!r}")
         kb = self._bridge.commit_scene_to_book_knowledge(
             workspace, tenant_id=tenant_id, scene_id=scene_id
         )
@@ -660,7 +685,7 @@ class ActiveMultimodalLearner:
                     cost_estimate=10,
                     params={
                         "capability": "world.verify_beliefs",
-                        "params": {"tenant_id": tenant_id, "scene_id": "?scene_id"},
+                        "params": {"scene_id": "?scene_id"},
                         "bind": "$r3",
                     },
                 ),
@@ -668,6 +693,7 @@ class ActiveMultimodalLearner:
             ],
         )
 
+        # ADLI-013: Stage consolidated skill as candidate OBSERVED pending validation.
         node = SkillNode(
             id=skill_id,
             skill_name=clean_skill,
@@ -678,23 +704,32 @@ class ActiveMultimodalLearner:
                 {"name": "target", "role": "concept", "required": False, "default": clean_target},
             ],
             bytecode_stream=stream.model_dump(),
-            alpha_success=3.0,
+            alpha_success=1.0,
             beta_failure=1.0,
-            success_rate=0.75,
-            lifecycle=NodeLifecycle.ACTIVE,
+            success_rate=0.0,
+            invocation_count=0,
+            lifecycle=NodeLifecycle.OBSERVED,
             provenance=Provenance(
                 created_by="active_multimodal_learner",
                 source_node="active_multimodal_learner",
             ),
             scope=Scope(tenant_id=tenant_id),
-            properties={"scene_id": scene_id, "target_concept": clean_target, "hierarchy_level": 2},
-            tags=["multimodal_skill", "curiosity_consolidated", clean_target],
+            properties={
+                "scene_id": scene_id,
+                "target_concept": clean_target,
+                "hierarchy_level": 2,
+                "behavioral_validated": False,
+                "validation_status": "pending_validation",
+            },
+            tags=["multimodal_skill", "curiosity_consolidated", "pending_validation", clean_target],
         )
-        workspace.commit_operations(
+        tx = workspace.commit_operations(
             [TransactionOperation(op=TransactionOp.UPSERT_NODE, node=node)],
             author="active_multimodal_learner",
             tenant_id=tenant_id,
         )
+        if not getattr(tx, "is_committed", False):
+            raise RuntimeError(f"ActiveMultimodalLearner skill commit rejected for '{skill_id}'")
         return node
 
 

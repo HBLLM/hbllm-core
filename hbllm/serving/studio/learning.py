@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import pathlib
 import time
 from typing import Any
@@ -100,10 +102,11 @@ async def studio_learning() -> Any:
             else:
                 cluster_labels[cat] = cat
     else:
-        categories = ["physics", "math", "coding", "finance", "personal", "general"]
-        for cat in categories:
-            synaptic_weights[cat] = {other: 1.0 if cat == other else 0.0 for other in categories}
-            cluster_labels[cat] = cat
+        result["learner"] = {}
+        synaptic_weights = {}
+        cluster_stats = {}
+        cluster_labels = {}
+        result["synaptic_weights_status"] = "unavailable"
 
     if "learner" not in result or not isinstance(result["learner"], dict):
         result["learner"] = {}
@@ -130,12 +133,28 @@ async def studio_learning_trigger(request: Request) -> Any:
             "score": 0.15
         }
     """
+    # ADLI-020: Isolate synthetic evaluation trigger behind explicit opt-in flag.
+    if os.environ.get("HBLLM_ALLOW_SYNTHETIC_LEARNING_TRIGGER") != "1":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Synthetic learning trigger is disabled in production. "
+                "Set HBLLM_ALLOW_SYNTHETIC_LEARNING_TRIGGER=1 only in isolated test environments."
+            ),
+        )
+
     bus = require_bus()
 
     body = await request.json()
     query = body.get("query", "")
     response = body.get("response", "")
-    score = float(body.get("score", 0.5))
+    try:
+        score = float(body.get("score", 0.5))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="score must be a finite number") from exc
+
+    if not math.isfinite(score) or score < 0.0 or score > 1.0:
+        raise HTTPException(status_code=400, detail="score must be finite and in [0.0, 1.0]")
 
     if not query or not response:
         raise HTTPException(status_code=400, detail="query and response are required")
@@ -144,27 +163,29 @@ async def studio_learning_trigger(request: Request) -> Any:
 
     eval_msg = Message(
         type=MessageType.EVENT,
-        source_node_id="api_server",
-        topic="system.evaluation",
+        source_node_id="studio_synthetic_trigger",
+        topic="system.evaluation.synthetic",
         payload={
             "correlation_id": str(uuid.uuid4()),
             "timestamp": time.time(),
             "task_success": score,
             "plan_validity": score,
-            "tool_accuracy": 0.8,
-            "memory_usage": 0.5,
+            "tool_accuracy": 0.0,
+            "memory_usage": 0.0,
             "confidence_error": max(0.0, 1.0 - score),
             "overall_score": score,
             "query": query,
             "response": response,
-            "flags": ["synthetic_trigger"],
+            "synthetic_only": True,
+            "authoritative_evaluation": False,
+            "flags": ["synthetic_trigger", "non_authoritative"],
             "dimensions": {
                 "task_success": score,
                 "plan_validity": score,
             },
         },
     )
-    await bus.publish("system.evaluation", eval_msg)
+    await bus.publish("system.evaluation.synthetic", eval_msg)
 
     # Determine what should happen based on score
     node_map = get_node_map()
@@ -193,7 +214,15 @@ async def studio_learning_trigger(request: Request) -> Any:
 
 @router.post("/studio/learning/reset_weights")
 async def studio_learning_reset_weights() -> Any:
-    """Reset Hebbian synaptic weight matrix to defaults."""
+    """Reset Hebbian synaptic weight matrix to defaults (requires explicit opt-in)."""
+    if os.environ.get("HBLLM_ALLOW_STUDIO_WEIGHT_RESET") != "1":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Synaptic weight reset is disabled by default. "
+                "Set HBLLM_ALLOW_STUDIO_WEIGHT_RESET=1 with authorized admin access to reset."
+            ),
+        )
     brain = get_brain()
     memory_node = None
     if brain:

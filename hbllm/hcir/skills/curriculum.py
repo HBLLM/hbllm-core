@@ -44,26 +44,35 @@ class CurricularSkillNode:
     tier: SkillTier = SkillTier.MESO
     success_count: int = 0
     failure_count: int = 0
-    confidence: float = 1.0
+    unknown_count: int = 0
+    confidence: float = 0.5
     dependencies: set[str] = field(default_factory=set)  # Prerequisite skill names
     subskills: list[str] = field(default_factory=list)  # Component subskill names
     target_roles: set[str] = field(
         default_factory=set
     )  # Entity roles addressed (e.g. "goal", "key")
+    tenant_id: str = "default"
+    principal_id: str = ""
+    version: int = 1
+    validated: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def skill_name(self) -> str:
         return self.skill.skill_name
 
-    def record_outcome(self, success: bool) -> None:
-        """Update Bayesian confidence based on operational execution feedback."""
+    def record_outcome(self, success: bool | None) -> None:
+        """Update Beta(1,1) posterior from verified execution outcome (None = unknown)."""
+        if success is None:
+            self.unknown_count += 1
+            return
         if success:
             self.success_count += 1
-            self.confidence = min(1.0, self.confidence + 0.05)
         else:
             self.failure_count += 1
-            self.confidence = max(0.05, self.confidence - 0.20)
+        self.confidence = (1.0 + self.success_count) / (
+            2.0 + self.success_count + self.failure_count
+        )
 
     def to_causal_predicate(self) -> CausalPredicate:
         """Export curricular skill state as a declarative causal predicate."""
@@ -76,7 +85,17 @@ class CurricularSkillNode:
         )
 
     def to_transaction_operation(self) -> TransactionOperation:
-        """Propose atomic HCIR transaction updating skill node in cognitive workspace."""
+        """Propose atomic HCIR transaction with executable bytecode (never metadata-only)."""
+        from hbllm.hcir.graph import NodeLifecycle
+        from hbllm.hcir.types import Scope
+
+        stream_dict: dict[str, Any] | None = None
+        if hasattr(self.skill, "to_skill_node"):
+            compiled = self.skill.to_skill_node(tenant_id=self.tenant_id)
+            stream_dict = getattr(compiled, "bytecode_stream", None)
+        lifecycle = (
+            NodeLifecycle.ACTIVE if (self.validated and stream_dict) else NodeLifecycle.OBSERVED
+        )
         return TransactionOperation(
             op=TransactionOp.UPSERT_NODE,
             node_id=f"curricular_skill_{self.skill_name}",
@@ -85,22 +104,52 @@ class CurricularSkillNode:
                 "node_type": "skill",
                 "category": "procedural",
                 "skill_name": self.skill_name,
-                "tier": self.tier.value,
-                "confidence": self.confidence,
-                "success_count": self.success_count,
-                "failure_count": self.failure_count,
-                "dependencies": list(self.dependencies),
-                "subskills": list(self.subskills),
-                "target_roles": list(self.target_roles),
+                "bytecode_stream": stream_dict,
+                "lifecycle": lifecycle.value,
+                "alpha_success": 1.0 + float(self.success_count),
+                "beta_failure": 1.0 + float(self.failure_count),
+                "success_rate": self.confidence if self.validated else 0.0,
+                "invocation_count": self.success_count + self.failure_count,
+                "scope": Scope(tenant_id=self.tenant_id).model_dump(),
+                "properties": {
+                    "tier": self.tier.value,
+                    "version": self.version,
+                    "validated": self.validated,
+                    "executable": stream_dict is not None,
+                    "unknown_count": self.unknown_count,
+                    "dependencies": sorted(self.dependencies),
+                    "subskills": list(self.subskills),
+                    "target_roles": sorted(self.target_roles),
+                    "principal_id": self.principal_id,
+                },
             },
         )
 
 
 class CurricularSkillGraph:
-    """Hierarchical graph organizing and indexing declarative neuro-symbolic skills."""
+    """Hierarchical DAG organizing and indexing validated declarative neuro-symbolic skills."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, tenant_id: str = "default", principal_id: str = "") -> None:
+        self.tenant_id = tenant_id
+        self.principal_id = principal_id
         self.nodes: dict[str, CurricularSkillNode] = {}
+
+    def _has_cycle(self, start: str, edges: set[str]) -> bool:
+        """Return True iff adding ``start -> edges`` introduces a dependency/subskill cycle."""
+        stack = list(edges)
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == start:
+                return True
+            if cur in visited:
+                continue
+            visited.add(cur)
+            node = self.nodes.get(cur)
+            if node is not None:
+                stack.extend(node.dependencies)
+                stack.extend(node.subskills)
+        return False
 
     def register_skill(
         self,
@@ -109,13 +158,28 @@ class CurricularSkillGraph:
         dependencies: set[str] | None = None,
         subskills: list[str] | None = None,
         target_roles: set[str] | None = None,
-        confidence: float = 1.0,
+        confidence: float = 0.5,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        validated: bool = False,
+        require_existing_deps: bool = False,
     ) -> CurricularSkillNode:
-        """Register or update a declarative skill in the curricular graph."""
+        """Register or update a declarative skill with cycle and scope validation."""
         name = skill.skill_name
-        deps = dependencies or set()
-        subs = subskills or []
+        deps = set(dependencies or set())
+        subs = list(subskills or [])
         roles = set(target_roles or set())
+
+        if name in deps or name in subs or self._has_cycle(name, deps | set(subs)):
+            raise ValueError(f"Cyclic or self-dependency rejected for skill '{name}'")
+        if require_existing_deps:
+            missing = sorted((deps | set(subs)) - set(self.nodes.keys()))
+            if missing:
+                raise ValueError(f"Missing prerequisite skills for '{name}': {missing}")
+
+        eff_tenant = tenant_id if tenant_id is not None else self.tenant_id
+        eff_principal = principal_id if principal_id is not None else self.principal_id
 
         # Auto-extract target roles from program subgoals if not explicitly passed
         if not roles and skill.program and skill.program.subgoals:
@@ -125,24 +189,69 @@ class CurricularSkillGraph:
                     if role:
                         roles.add(str(role))
 
+        prev = self.nodes.get(name)
         node = CurricularSkillNode(
             skill=skill,
             tier=tier,
-            confidence=confidence,
+            confidence=max(0.0, min(1.0, float(confidence))),
             dependencies=deps,
             subskills=subs,
             target_roles=roles,
+            tenant_id=eff_tenant,
+            principal_id=eff_principal,
+            version=(prev.version + 1) if prev is not None else 1,
+            validated=bool(validated),
         )
         self.nodes[name] = node
         logger.info(
-            "CurricularSkillGraph: Registered skill '%s' [tier=%s, deps=%d, subs=%d, roles=%s]",
+            "CurricularSkillGraph: Registered skill '%s' [tier=%s, deps=%d, subs=%d, roles=%s, validated=%s]",
             name,
             tier.value,
             len(deps),
             len(subs),
             roles,
+            validated,
         )
         return node
+
+    def select_next_learning_goal(
+        self,
+        gaps: list[dict[str, Any]],
+        *,
+        budget_remaining: float = 1.0,
+        mastery_threshold: float = 0.85,
+    ) -> dict[str, Any] | None:
+        """Select highest-priority authorized gap whose prerequisites are mastered (ADLI-023)."""
+        if budget_remaining <= 0.0 or not gaps:
+            return None
+        eligible: list[tuple[float, dict[str, Any]]] = []
+        for gap in gaps:
+            if not bool(gap.get("authorized", True)):
+                continue
+            cost = float(gap.get("cost", 0.0))
+            if cost > budget_remaining:
+                continue
+            prereqs = list(gap.get("prerequisites", ()))
+            if any(
+                p not in self.nodes
+                or not self.nodes[p].validated
+                or self.nodes[p].confidence < mastery_threshold
+                for p in prereqs
+            ):
+                continue
+            score = (
+                float(gap.get("goal_relevance", 0.5))
+                + float(gap.get("info_gain", 0.0))
+                + float(gap.get("competence_gain", 0.0))
+                + float(gap.get("retention_need", 0.0))
+                - float(gap.get("risk", 0.0))
+                - cost
+            )
+            eligible.append((score, gap))
+        if not eligible:
+            return None
+        eligible.sort(key=lambda item: (-item[0], str(item[1].get("competency_id", ""))))
+        return eligible[0][1]
 
     def get_skill(self, skill_name: str) -> DeclarativeNeuroSymbolicSkill | None:
         """Retrieve declarative skill by name."""

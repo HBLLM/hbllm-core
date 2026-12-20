@@ -55,9 +55,10 @@ class HCIRMentalSandbox:
         *,
         tenant_id: str = "developmental",
     ) -> ExecutionResult:
-        """Execute an HCIR instruction stream on an isolated copy-on-write fork."""
+        """Execute an HCIR instruction stream on an isolated copy-on-write fork (ADLI-017)."""
         fork_ws = self.fork_workspace(workspace)
-        svc = self._services or KernelServices.create_default(workspace=fork_ws)
+        # Always bind fresh fork-isolated KernelServices so simulated effects never touch live state.
+        svc = KernelServices.create_default(workspace=fork_ws)
         interp = HCIRInterpreter(services=svc, workspace=fork_ws)
         return interp.execute_sync(stream, tenant_id=tenant_id)
 

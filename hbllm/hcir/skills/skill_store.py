@@ -181,7 +181,7 @@ class HCIRSkillStore:
                 "confidence_score": record.confidence_score,
             },
         )
-        self._ws.commit_operations(
+        res = self._ws.commit_operations(
             [
                 TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
@@ -191,10 +191,15 @@ class HCIRSkillStore:
             ],
             author=record.source or "hcir_skill_store",
         )
+        if not getattr(res, "is_committed", False):
+            raise RuntimeError(
+                f"HCIRSkillStore commit rejected for skill '{record.skill_id}' "
+                f"(status={getattr(res, 'status', 'unknown')})"
+            )
 
     def _store(self, skill: HCIRSkillRecord) -> None:
-        self._records[skill.skill_id] = skill
         self._commit_skill_node(skill)
+        self._records[skill.skill_id] = skill
 
     def store_skill(
         self,
@@ -307,7 +312,7 @@ class HCIRSkillStore:
                 "source": source,
             },
         )
-        self._ws.commit_operations(
+        res = self._ws.commit_operations(
             [
                 TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
@@ -318,6 +323,11 @@ class HCIRSkillStore:
             author=source,
             tenant_id=eff_tenant,
         )
+        if not getattr(res, "is_committed", False):
+            raise RuntimeError(
+                f"HCIRSkillStore motor skill commit rejected for '{skill_id}' "
+                f"(status={getattr(res, 'status', 'unknown')})"
+            )
         return node
 
     def get_skill(self, skill_id: str) -> HCIRSkillRecord | None:
