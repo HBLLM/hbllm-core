@@ -724,7 +724,10 @@ def match_multiscale_patch_bags(
     kq = max(1, min(len(q2p), int(math.ceil(len(q2p) * top_k_ratio))))
     kp = max(1, min(len(p2q), int(math.ceil(len(p2q) * top_k_ratio))))
     score = 0.60 * (sum(q2p[:kq]) / float(kq)) + 0.40 * (sum(p2q[:kp]) / float(kp))
-    return max(0.0, min(1.0, float(score)))
+    score_f = float(score)
+    if not math.isfinite(score_f):
+        return 0.0
+    return max(0.0, min(1.0, score_f))
 
 
 def _crop_png_bytes(image_bytes: bytes, bbox: tuple[float, float, float, float]) -> bytes:

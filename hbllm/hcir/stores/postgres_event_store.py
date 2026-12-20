@@ -365,11 +365,22 @@ class PostgresEventStore(IEventStore):
         with self._lock:
             cur = self._conn.cursor()
             try:
-                cur.execute(
-                    "SELECT sequence, event_type, author, tenant_id, timestamp, "
-                    "data_json, content_hash, previous_hash "
-                    "FROM hcir_events ORDER BY sequence ASC, id ASC"
-                )
+                # Acquire transaction-scoped advisory lock on PostgreSQL to serialize compactors
+                if type(self._conn).__module__.startswith("psycopg"):
+                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (0x48424C4C4D_4350,))
+                if self._tenant_id:
+                    cur.execute(
+                        "SELECT sequence, event_type, author, tenant_id, timestamp, "
+                        "data_json, content_hash, previous_hash "
+                        "FROM hcir_events WHERE tenant_id = %s ORDER BY sequence ASC, id ASC",
+                        (self._tenant_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT sequence, event_type, author, tenant_id, timestamp, "
+                        "data_json, content_hash, previous_hash "
+                        "FROM hcir_events ORDER BY sequence ASC, id ASC"
+                    )
                 rows = cur.fetchall()
             finally:
                 cur.close()
@@ -458,7 +469,10 @@ class PostgresEventStore(IEventStore):
 
             cur = self._conn.cursor()
             try:
-                cur.execute("DELETE FROM hcir_events")
+                if self._tenant_id:
+                    cur.execute("DELETE FROM hcir_events WHERE tenant_id = %s", (self._tenant_id,))
+                else:
+                    cur.execute("DELETE FROM hcir_events")
                 cur.executemany(
                     """
                     INSERT INTO hcir_events
@@ -528,7 +542,10 @@ class PostgresEventStore(IEventStore):
         with self._lock:
             cur = self._conn.cursor()
             try:
-                cur.execute("DELETE FROM hcir_events")
+                if self._tenant_id:
+                    cur.execute("DELETE FROM hcir_events WHERE tenant_id = %s", (self._tenant_id,))
+                else:
+                    cur.execute("DELETE FROM hcir_events")
                 self._conn.commit()
             finally:
                 cur.close()

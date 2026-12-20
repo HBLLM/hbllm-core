@@ -132,10 +132,17 @@ def test_snn_reasoning_operator_uses_spiking_network_and_rstdp() -> None:
     assert result.status == ResultStatus.SUCCESS
     assert result.metadata["snn_network_active"] is True
 
-    # Multiple evaluations should trigger R-STDP synaptic plasticity updates
+    # Read-only evaluations must NOT trigger STDP weight mutation (NCIO-010 purity)
     op.execute(problem, ctx)
     assert op._snn_network.network.step_count > 0
-    assert result.metadata["stdp_updates"] >= 0
+    assert result.metadata["stdp_updates"] == 0
+    assert op._snn_network.network.get_total_updates() == 0
+
+    # Explicit learn=True with elevated dopamine triggers R-STDP synaptic plasticity
+    op._snn_network.evaluate(
+        {"chain_probability": 0.95, "chain_length": 0.9, "recency": 0.9, "diversity": 0.8},
+        learn=True,
+    )
     assert op._snn_network.network.get_total_updates() > 0
 
     top = result.conclusions["top_chains"]

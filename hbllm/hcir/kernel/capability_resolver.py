@@ -357,11 +357,21 @@ class CapabilityResolver:
         else:
             policy = self.sandbox_manager.get_policy(capability_name, impl.implementation_id)
             effective_perms: set[str] = {str(p).lower() for p in impl.required_permissions}
+            if required_permissions:
+                effective_perms.update(str(p).lower() for p in required_permissions)
             param_keys = {str(k).lower() for k in params} if isinstance(params, dict) else set()
             if {"cmd", "command", "argv"} & param_keys:
                 effective_perms.add("subprocess")
             if {"url", "uri"} & param_keys:
                 effective_perms.add("network")
+            if {"path", "file", "file_path", "filename", "directory", "dir"} & param_keys:
+                effective_perms.add("filesystem")
+            if {"host", "hostname", "port"} & param_keys or (
+                "endpoint" in param_keys and not capability_name.startswith("agents.")
+            ):
+                effective_perms.add("network")
+            if {"sql", "dsn", "database_url"} & param_keys:
+                effective_perms.add("db_write")
             if "code" in param_keys and (
                 capability_name.startswith("code.") or "python" in capability_name
             ):

@@ -745,8 +745,13 @@ pub fn synthesize_audio_primitives(
 pub fn compute_audio_residual(wav_a_bytes: &[u8], wav_b_bytes: &[u8]) -> PyResult<f32> {
     let (sr_a, samples_a) =
         decode_wav_pcm16(wav_a_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
-    let (_sr_b, samples_b) =
+    let (sr_b, samples_b) =
         decode_wav_pcm16(wav_b_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    if sr_a != sr_b {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Sample rate mismatch: {sr_a} Hz != {sr_b} Hz"
+        )));
+    }
     compute_pcm_spectral_residual(&samples_a, &samples_b, sr_a)
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
@@ -760,8 +765,13 @@ pub fn compute_segmented_audio_residuals(
 ) -> PyResult<Vec<Py<PyDict>>> {
     let (sr_a, samples_a) =
         decode_wav_pcm16(wav_a_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
-    let (_sr_b, samples_b) =
+    let (sr_b, samples_b) =
         decode_wav_pcm16(wav_b_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    if sr_a != sr_b {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Sample rate mismatch: {sr_a} Hz != {sr_b} Hz"
+        )));
+    }
     let segments = compute_segmented_pcm_residuals(&samples_a, &samples_b, sr_a, &windows)
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let mut out = Vec::with_capacity(segments.len());
@@ -786,8 +796,13 @@ pub fn compute_audio_temporal_alignment(
 ) -> PyResult<Py<PyDict>> {
     let (sr_a, samples_a) =
         decode_wav_pcm16(wav_a_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
-    let (_sr_b, samples_b) =
+    let (sr_b, samples_b) =
         decode_wav_pcm16(wav_b_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    if sr_a != sr_b {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Sample rate mismatch: {sr_a} Hz != {sr_b} Hz"
+        )));
+    }
     let metrics = compute_pcm_temporal_alignment(&samples_a, &samples_b, sr_a, energy_threshold)
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let d = PyDict::new(py);

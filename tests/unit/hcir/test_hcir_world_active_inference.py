@@ -54,7 +54,7 @@ def test_active_inference_engine():
 
     afford_cand = evals[0].to_affordance()
     assert afford_cand.action_id == "use_cooling"
-    assert afford_cand.confidence == evals[0].utility_score
+    assert afford_cand.confidence == evals[0].action.uncertainty.confidence
 
     tx_cand = evals[0].to_transaction_operations()
     assert len(tx_cand) == 1

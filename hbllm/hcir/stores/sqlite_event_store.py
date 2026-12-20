@@ -460,6 +460,21 @@ class SQLiteEventStore(IEventStore):
         pre_hash = str(anchor_row["content_hash"])
         anchor_tenant = str(anchor_row["tenant_id"] or "default")
 
+        prefix_tenants = {
+            str(r[0] or "default")
+            for r in self._conn.execute(
+                "SELECT DISTINCT tenant_id FROM hcir_events "
+                "WHERE sequence <= ? ORDER BY sequence ASC, id ASC",
+                (anchor_seq,),
+            ).fetchall()
+        }
+        if len(prefix_tenants) > 1 or (
+            self._tenant_id and prefix_tenants and prefix_tenants != {str(self._tenant_id)}
+        ):
+            raise ValueError(
+                f"Cannot compact mixed-tenant events ({sorted(prefix_tenants)}) into a single tenant checkpoint"
+            )
+
         suffix_rows = self._conn.execute(
             "SELECT sequence, event_type, author, tenant_id, timestamp, data_json "
             "FROM hcir_events ORDER BY sequence ASC, id ASC LIMIT -1 OFFSET ?",

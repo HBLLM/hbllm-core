@@ -1197,12 +1197,8 @@ class SymbolicOptionDiscovery:
         effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
         outcomes: list[StreamRecordOutcome] = []
         for entry in self._dedup_store.pending_outbox_entries():
-            entry_tenant = entry["tenant_id"]
-            if (
-                effective_tenant is not None
-                and entry_tenant is not None
-                and entry_tenant != effective_tenant
-            ):
+            entry_tenant = entry.get("tenant_id")
+            if effective_tenant is not None and entry_tenant != effective_tenant:
                 continue
             receipt_key = str(entry["receipt_key"])
             trial_id = str(entry["trial_id"] or "") or receipt_key.split(":", 1)[0]

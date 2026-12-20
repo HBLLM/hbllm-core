@@ -264,13 +264,8 @@ class CommandDispatcher:
             if _pid and _pid.lower() != "anonymous":
                 params["principal_id"] = _pid
 
-        # 2b. Enforce ADR 009 epistemic taint, normative laws & principal authority gate
-        if (
-            principal is not None
-            or source_provenance is not None
-            or jurisdiction
-            or runtime_context is not None
-        ):
+        # 2b. Enforce ADR 009 epistemic taint, normative laws & principal authority gate unconditionally
+        if True:
             from hbllm.hcir.kernel.interventions import (
                 InterventionKind,
                 parse_required_trust_tier,

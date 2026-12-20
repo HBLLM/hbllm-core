@@ -295,26 +295,33 @@ class ContextFusionEngine:
 
     @staticmethod
     def world_state_provider(world_state: Any) -> Any:
-        """Create a context provider from a WorldStateEngine."""
+        """Create a tenant-scoped context provider from a WorldStateEngine."""
 
-        async def _provider(query: str, _tenant_id: str, budget: int) -> str:
+        async def _provider(query: str, tenant_id: str, budget: int) -> str:
             if not hasattr(world_state, "_graph"):
                 return ""
 
             parts = []
-            # Get high-confidence entities
+            # Get high-confidence entities visible to tenant_id
+            visible_entities = []
+            for entity in world_state._graph.values():
+                ent_scope = getattr(entity, "scope", None)
+                ent_tenant = getattr(entity, "tenant_id", None) or (
+                    getattr(ent_scope, "tenant_id", None) if ent_scope is not None else None
+                )
+                if tenant_id and ent_tenant not in (None, "", "default", tenant_id):
+                    continue
+                if getattr(entity, "confidence", 0.0) > 0.3:
+                    visible_entities.append(entity)
+
             entities = sorted(
-                world_state._graph.values(),
-                key=lambda e: e.confidence,
-                reverse=True,
+                visible_entities,
+                key=lambda e: (-e.confidence, str(getattr(e, "entity_id", ""))),
             )[:10]
 
             for entity in entities:
-                if entity.confidence > 0.3:
-                    props = ", ".join(f"{k}={v}" for k, v in list(entity.properties.items())[:5])
-                    parts.append(
-                        f"- {entity.entity_id}: {props} (confidence={entity.confidence:.0%})"
-                    )
+                props = ", ".join(f"{k}={v}" for k, v in list(entity.properties.items())[:5])
+                parts.append(f"- {entity.entity_id}: {props} (confidence={entity.confidence:.0%})")
 
             return "\n".join(parts) if parts else ""
 

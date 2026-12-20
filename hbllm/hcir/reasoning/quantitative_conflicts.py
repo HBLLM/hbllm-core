@@ -1088,15 +1088,18 @@ class CollectionConflictAnalyzer:
             return [], []
 
         policy = tolerance_policy or AcceptanceTolerancePolicy()
-        manifest_by_id: dict[str, DocumentManifest] = {m.doc_id: m for m in manifests}
-        doc_ids_list = [m.doc_id for m in manifests]
+        active_manifests = [m for m in manifests if m.approval_status != ApprovalStatus.REJECTED]
+        if not active_manifests:
+            return [], []
+        manifest_by_id: dict[str, DocumentManifest] = {m.doc_id: m for m in active_manifests}
+        doc_ids_list = [m.doc_id for m in active_manifests]
         doc_ids_set = frozenset(doc_ids_list)
         doc_full_texts: dict[str, str] = {}
         all_claims: list[QuantitativeClaim] = []
 
         if claim_store is not None:
             fresh_hashes = claim_store.get_indexed_doc_hashes(tenant_id, doc_ids_list)
-            for m in manifests:
+            for m in active_manifests:
                 if fresh_hashes.get(m.doc_id) != m.content_hash:
                     index_document_claims(
                         span_store,
@@ -1110,7 +1113,7 @@ class CollectionConflictAnalyzer:
                 if m_ref is not None:
                     all_claims.append(_hydrate_claim_from_record(rec, m_ref))
         else:
-            for m in manifests:
+            for m in active_manifests:
                 spans = span_store.list_document_spans(tenant_id, m.doc_id)
                 texts = span_store.read_spans_text_batch(
                     tenant_id, [s.span_id for s in spans], include_overlap=False

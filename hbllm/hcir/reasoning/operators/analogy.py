@@ -1,26 +1,10 @@
 """
 Analogy Operator — Structure-Mapping Theory over HCIR.
 
-Finds structural correspondences between a source domain and a target
-domain by comparing the relational structure of HCIR subgraphs rather
-than surface features.
-
-Based on Gentner's Structure-Mapping Theory:
-    1. Identify relational structure in source and target.
-    2. Find consistent one-to-one mappings between entities.
-    3. Prefer mappings that preserve higher-order relations.
-    4. Transfer candidate inferences from source to target.
-
-Example::
-
-    Source: solar system
-        sun ATTRACTS planets, planets ORBIT sun
-
-    Target: atom
-        nucleus ??? electrons, electrons ??? nucleus
-
-    Mapping: sun→nucleus, planets→electrons
-    Transfer: nucleus ATTRACTS electrons, electrons ORBIT nucleus
+Finds deterministic, role-preserving one-to-one structural correspondences
+between a source domain and a target domain, checks dimensional compatibility
+and counterexamples, and proposes unverified analogical transfers exclusively
+as OBSERVED HypothesisNodes (never direct authoritative CAUSES edges).
 
 Independence Level: L1 (no LLM execution)
 """
@@ -33,17 +17,23 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.hcir.graph import (
-    HCIREdge,
     HCIREdgeType,
+    HypothesisNode,
+    NodeLifecycle,
 )
 from hbllm.hcir.reasoning.operators.base import (
+    CanonicalConclusionIdentity,
     CognitiveContext,
     CognitiveResult,
+    ConclusionKind,
+    EpistemicTruthValue,
     ProblemType,
     ProvenanceChain,
     ReasoningProblem,
     ResourceCost,
     ResultStatus,
+    TypedConclusion,
+    sanitize_unit_float,
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance
@@ -53,21 +43,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class StructuralMapping:
-    """A mapping between source and target domain entities."""
+    """A role-preserving bijection between source and target domain entities."""
 
-    entity_map: dict[str, str]  # source_node_id → target_node_id
-    relation_map: dict[str, str]  # source_edge_type → target_edge_type
-    score: float = 0.0  # Quality of the mapping
+    entity_map: dict[str, str]  # source_node_id -> target_node_id
+    relation_map: dict[str, str]  # source_edge_type -> target_edge_type
+    score: float = 0.0
     transferred_inferences: list[dict[str, Any]] = field(default_factory=list)
 
 
 class AnalogyOperator:
-    """Structure-mapping analogy over HCIR subgraphs.
-
-    Given a problem specifying source and target domain nodes,
-    finds structural correspondences and proposes transferred
-    inferences as new HCIR edges.
-    """
+    """Structure-mapping analogy over HCIR subgraphs."""
 
     @property
     def operator_id(self) -> str:
@@ -93,16 +78,11 @@ class AnalogyOperator:
             ProblemType.CLASSIFICATION: 0.3,
         }
         base = type_scores.get(problem.problem_type, 0.05)
-
-        # Need at least some nodes with edges to compare structures
         view = context.graph_view
         if view.edge_count < 2:
             return 0.0
-
-        # Boost if problem specifies focus nodes (source/target domains)
         if problem.focus_node_ids:
             base += 0.2
-
         return min(1.0, base)
 
     def estimated_cost(
@@ -123,13 +103,11 @@ class AnalogyOperator:
         problem: ReasoningProblem,
         context: CognitiveContext,
     ) -> CognitiveResult:
-        """Find structural analogies between HCIR subgraphs."""
+        """Find deterministic structural analogies and propose OBSERVED hypotheses."""
         start = time.time()
         view = context.graph_view
 
-        # ── Identify source and target domains ───────────────────────
         source_ids, target_ids = self._identify_domains(view, problem)
-
         if not source_ids or not target_ids:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
@@ -141,10 +119,8 @@ class AnalogyOperator:
                 ),
             )
 
-        # ── Extract relational structure ─────────────────────────────
         source_structure = self._extract_structure(view, source_ids)
         target_structure = self._extract_structure(view, target_ids)
-
         if not source_structure or not target_structure:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
@@ -156,27 +132,25 @@ class AnalogyOperator:
                 ),
             )
 
-        # ── Find best structural mapping ─────────────────────────────
         mapping = self._find_mapping(
             source_structure,
             target_structure,
             source_ids,
             target_ids,
+            view=view,
         )
-
         if mapping is None or mapping.score < 0.1:
             return CognitiveResult(
                 status=ResultStatus.NO_RESULT,
                 operator_id=self.operator_id,
-                conclusions={"mapping_score": mapping.score if mapping else 0},
-                metadata={"reason": "No significant structural correspondence"},
+                conclusions={"mapping_score": mapping.score if mapping else 0.0},
+                metadata={"reason": "No role-consistent structural correspondence"},
                 resource_cost=ResourceCost(
                     wall_clock_ms=(time.time() - start) * 1000,
                     nodes_read=view.node_count,
                 ),
             )
 
-        # ── Transfer inferences ──────────────────────────────────────
         transfers = self._transfer_inferences(
             view,
             mapping,
@@ -185,62 +159,100 @@ class AnalogyOperator:
         )
         mapping.transferred_inferences = transfers
 
-        # ── Build result ─────────────────────────────────────────────
         proposed_ops: list[TransactionOperation] = []
+        typed_conclusions: list[TypedConclusion] = []
 
         for transfer in transfers:
-            edge = HCIREdge(
-                edge_type=HCIREdgeType(transfer["edge_type"]),
-                sources=[transfer["source"]],
-                targets=[transfer["target"]],
-                weight=transfer["confidence"],
-                properties={"origin": "analogy", "source_analogy": transfer.get("source_edge", "")},
+            conf = sanitize_unit_float(transfer["confidence"], default=0.0)
+            hyp = HypothesisNode(
+                claim=transfer["description"],
+                origin="analogy",
+                lifecycle=NodeLifecycle.OBSERVED,
+                plausibility=conf,
+                novelty=0.6,
+                properties={
+                    "kind": "analogical_proposal",
+                    "proposed_edge_type": transfer["edge_type"],
+                    "proposed_source": transfer["source"],
+                    "proposed_target": transfer["target"],
+                    "source_analogy": transfer.get("source_edge", ""),
+                    "requires_empirical_verification": True,
+                },
                 provenance=Provenance(
                     created_by=self.operator_id,
                     source_type="inferred",
-                    reason=f"Analogical transfer: {transfer['description']}",
+                    reason=f"Analogical hypothesis (unverified): {transfer['description']}",
                 ),
             )
-            proposed_ops.append(
-                TransactionOperation(
-                    op=TransactionOp.ADD_EDGE,
-                    edge_data=edge.model_dump(),
+            hyp.uncertainty.confidence = conf
+            tx_op = TransactionOperation(
+                op=TransactionOp.ADD_NODE,
+                node_data=hyp.model_dump(),
+            )
+            proposed_ops.append(tx_op)
+            typed_conclusions.append(
+                TypedConclusion(
+                    identity=CanonicalConclusionIdentity(
+                        subject=transfer["source"],
+                        predicate=f"analogically_{transfer['edge_type']}",
+                        object_value=transfer["target"],
+                        polarity=True,
+                        modality="analogical",
+                        authority="hypothesis",
+                    ),
+                    truth_value=EpistemicTruthValue.UNKNOWN,
+                    kind=ConclusionKind.ANALOGICAL_PROPOSAL,
+                    confidence=conf,
+                    evidence_ids=tuple(sorted(source_ids | target_ids)),
+                    operator_id=self.operator_id,
+                    proposed_transitions=(tx_op,),
+                    metadata=(
+                        ("source_analogy", transfer.get("source_edge", "")),
+                        ("mapping_score", round(mapping.score, 4)),
+                    ),
                 )
             )
 
+        sorted_ev = sorted(source_ids | target_ids)
         provenance = ProvenanceChain(
-            conclusion=f"Structural analogy: {len(mapping.entity_map)} entity mappings",
-            evidence_node_ids=list(source_ids | target_ids),
+            conclusion=f"Structural analogy: {len(mapping.entity_map)} role-preserving mappings",
+            evidence_node_ids=sorted_ev,
             operator_id=self.operator_id,
             reasoning_steps=[
                 f"Source domain: {len(source_ids)} nodes",
                 f"Target domain: {len(target_ids)} nodes",
                 f"Mapping score: {mapping.score:.3f}",
                 f"Entity mappings: {len(mapping.entity_map)}",
-                f"Transferred inferences: {len(transfers)}",
+                f"Proposed analogical hypotheses: {len(transfers)}",
             ],
             assumptions=[
-                "Structural similarity implies functional similarity",
-                "Relations in source domain transfer to target domain",
+                "Role-preserving structural isomorphism motivates experimental hypothesis only",
+                "Analogical transfers are never authoritative CAUSES edges without empirical confirmation",
             ],
             confidence=mapping.score,
         )
 
         elapsed_ms = (time.time() - start) * 1000
-
         return CognitiveResult(
             status=ResultStatus.SUCCESS,
+            status_detail="hypothesis_only",
             conclusions={
                 "mapping_score": round(mapping.score, 4),
                 "entity_mappings": mapping.entity_map,
                 "transferred_inferences": len(transfers),
                 "transfers": [
-                    {"from": t["description"], "confidence": round(t["confidence"], 3)}
+                    {
+                        "from": t["description"],
+                        "confidence": round(t["confidence"], 3),
+                        "edge_type": t["edge_type"],
+                        "proposal_only": True,
+                    }
                     for t in transfers
                 ],
             },
+            typed_conclusions=typed_conclusions,
             confidence=mapping.score,
-            evidence_refs=list(source_ids | target_ids),
+            evidence_refs=sorted_ev,
             proposed_transitions=proposed_ops,
             provenance_chains=[provenance],
             operator_id=self.operator_id,
@@ -251,39 +263,27 @@ class AnalogyOperator:
             ),
         )
 
-    # ── Internal ─────────────────────────────────────────────────────
+    # ── Internal Structure Mapping ───────────────────────────────────
 
     @staticmethod
     def _identify_domains(
         view: Any,
         problem: ReasoningProblem,
     ) -> tuple[set[str], set[str]]:
-        """Identify source and target domains from the problem.
-
-        Uses focus_node_ids: first half as source, second half as target.
-        If only 1 focus node, use it as target and everything else as source.
-        """
         focus = list(problem.focus_node_ids)
-        all_ids = view.all_node_ids()
+        all_ids = set(view.all_node_ids())
 
         if len(focus) >= 2:
             mid = len(focus) // 2
-            source = set(focus[:mid])
-            target = set(focus[mid:])
-            return source, target
-
+            return set(focus[:mid]), set(focus[mid:])
         if len(focus) == 1:
             target = {focus[0]}
-            source = all_ids - target
-            return source, target
+            return all_ids - target, target
 
-        # No focus — try to split by category
-        # Use first half of sorted IDs as source, second as target
         sorted_ids = sorted(all_ids)
         if len(sorted_ids) >= 4:
             mid = len(sorted_ids) // 2
             return set(sorted_ids[:mid]), set(sorted_ids[mid:])
-
         return set(), set()
 
     @staticmethod
@@ -291,14 +291,40 @@ class AnalogyOperator:
         view: Any,
         node_ids: set[str],
     ) -> list[tuple[str, str, str]]:
-        """Extract relational structure: list of (source, edge_type, target)."""
+        """Extract deterministic sorted relational structure: (source, edge_type, target)."""
         structure: list[tuple[str, str, str]] = []
-        for nid in node_ids:
-            for edge in view.edges_from(nid):
-                for target in edge.targets:
+        for nid in sorted(node_ids):
+            for edge in sorted(view.edges_from(nid), key=lambda e: e.id):
+                et = str(getattr(edge.edge_type, "value", edge.edge_type))
+                for target in sorted(edge.targets):
                     if target in node_ids:
-                        structure.append((nid, edge.edge_type, target))
+                        structure.append((nid, et, target))
         return structure
+
+    @staticmethod
+    def _compatible_dimensions(view: Any, node_a: str, node_b: str) -> bool:
+        """Reject cross-unit/dimension mismatches when explicit metadata exists."""
+        if view is None:
+            return True
+        na, nb = view.get_node(node_a), view.get_node(node_b)
+        if na is None or nb is None:
+            return True
+        pa = getattr(na, "properties", None) or {}
+        pb = getattr(nb, "properties", None) or {}
+        dim_a = str(pa.get("dimension") or pa.get("unit_dimension") or "").strip().lower()
+        dim_b = str(pb.get("dimension") or pb.get("unit_dimension") or "").strip().lower()
+        if dim_a and dim_b and dim_a != dim_b:
+            return False
+        cat_a = str(getattr(na, "node_type", "")).lower()
+        cat_b = str(getattr(nb, "node_type", "")).lower()
+        # Prevent cross-type mismatch between Event/Action and inanimate entities when distinct
+        if (
+            {"action", "event"} & {cat_a, cat_b}
+            and cat_a != cat_b
+            and not ({cat_a, cat_b} <= {"belief", "fact", "concept", "hypothesis"})
+        ):
+            return False
+        return True
 
     @staticmethod
     def _find_mapping(
@@ -306,78 +332,71 @@ class AnalogyOperator:
         target_struct: list[tuple[str, str, str]],
         source_ids: set[str],
         target_ids: set[str],
+        *,
+        view: Any = None,
     ) -> StructuralMapping | None:
-        """Find the best structural mapping using greedy matching.
+        """Deterministic role-oriented one-to-one mapping over directed edge multisets."""
 
-        Scores by matching edge-type patterns between domains.
-        """
-        # Build edge-type profiles for each node
-        source_profiles: dict[str, dict[str, int]] = {}
-        for src, etype, tgt in source_struct:
-            source_profiles.setdefault(src, {})
-            source_profiles[src][etype] = source_profiles[src].get(etype, 0) + 1
+        def _role_profiles(struct: list[tuple[str, str, str]]) -> dict[str, dict[str, int]]:
+            profs: dict[str, dict[str, int]] = {}
+            for src, etype, tgt in struct:
+                profs.setdefault(src, {})
+                profs[src][f"out:{etype}"] = profs[src].get(f"out:{etype}", 0) + 1
+                profs.setdefault(tgt, {})
+                profs[tgt][f"in:{etype}"] = profs[tgt].get(f"in:{etype}", 0) + 1
+            return profs
 
-        target_profiles: dict[str, dict[str, int]] = {}
-        for src, etype, tgt in target_struct:
-            target_profiles.setdefault(src, {})
-            target_profiles[src][etype] = target_profiles[src].get(etype, 0) + 1
-
+        source_profiles = _role_profiles(source_struct)
+        target_profiles = _role_profiles(target_struct)
         if not source_profiles or not target_profiles:
             return StructuralMapping(entity_map={}, relation_map={}, score=0.0)
 
-        # Greedy matching: for each source node, find best target match
+        def _multiset_jaccard(p1: dict[str, int], p2: dict[str, int]) -> float:
+            keys = set(p1.keys()) | set(p2.keys())
+            if not keys:
+                return 0.0
+            num = sum(min(p1.get(k, 0), p2.get(k, 0)) for k in keys)
+            den = sum(max(p1.get(k, 0), p2.get(k, 0)) for k in keys)
+            return num / den if den > 0 else 0.0
+
         entity_map: dict[str, str] = {}
         used_targets: set[str] = set()
 
-        for s_id, s_profile in source_profiles.items():
+        # Sort source nodes by descending role degree then ID for deterministic greedy binding
+        ranked_sources = sorted(
+            source_profiles.keys(),
+            key=lambda sid: (-sum(source_profiles[sid].values()), sid),
+        )
+        for s_id in ranked_sources:
+            s_prof = source_profiles[s_id]
             best_target: str | None = None
             best_similarity = 0.0
-
-            for t_id, t_profile in target_profiles.items():
+            for t_id in sorted(target_profiles.keys()):
                 if t_id in used_targets:
                     continue
-                # Jaccard similarity on edge type sets
-                s_types = set(s_profile.keys())
-                t_types = set(t_profile.keys())
-                if not s_types and not t_types:
+                if not AnalogyOperator._compatible_dimensions(view, s_id, t_id):
                     continue
-                intersection = s_types & t_types
-                union = s_types | t_types
-                similarity = len(intersection) / len(union) if union else 0.0
-
-                if similarity > best_similarity:
-                    best_similarity = similarity
+                sim = _multiset_jaccard(s_prof, target_profiles[t_id])
+                if sim > best_similarity:
+                    best_similarity = sim
                     best_target = t_id
-
-            if best_target is not None and best_similarity > 0:
+            if best_target is not None and best_similarity > 0.0:
                 entity_map[s_id] = best_target
                 used_targets.add(best_target)
 
         if not entity_map:
             return StructuralMapping(entity_map={}, relation_map={}, score=0.0)
 
-        # Compute overall mapping score
-        # Count how many source edges have a corresponding target edge
-        matched_edges = 0
-        total_source_edges = len(source_struct)
-
-        for src, etype, tgt in source_struct:
-            mapped_src = entity_map.get(src)
-            mapped_tgt = entity_map.get(tgt)
-            if mapped_src and mapped_tgt:
-                # Check if this edge exists in target
-                for t_src, t_etype, t_tgt in target_struct:
-                    if t_src == mapped_src and t_tgt == mapped_tgt and t_etype == etype:
-                        matched_edges += 1
-                        break
-
-        score = matched_edges / max(1, total_source_edges)
-
-        return StructuralMapping(
-            entity_map=entity_map,
-            relation_map={},
-            score=score,
+        target_edge_set = set(target_struct)
+        matched_edges = sum(
+            1
+            for src, etype, tgt in source_struct
+            if (ms := entity_map.get(src)) is not None
+            and (mt := entity_map.get(tgt)) is not None
+            and (ms, etype, mt) in target_edge_set
         )
+        score = matched_edges / max(1, len(source_struct))
+        return StructuralMapping(entity_map=entity_map, relation_map={}, score=score)
 
     @staticmethod
     def _transfer_inferences(
@@ -386,42 +405,64 @@ class AnalogyOperator:
         source_struct: list[tuple[str, str, str]],
         target_ids: set[str],
     ) -> list[dict[str, Any]]:
-        """Transfer source-domain relations to target domain.
-
-        For each edge in source that doesn't exist in target,
-        propose it as a transferred inference.
-        """
+        """Propose missing relations validated against contradiction/counterexample checks."""
         transfers: list[dict[str, Any]] = []
+        seen_transfers: set[tuple[str, str, str]] = set()
 
-        for src, etype, tgt in source_struct:
+        for src, etype, tgt in sorted(source_struct):
             mapped_src = mapping.entity_map.get(src)
             mapped_tgt = mapping.entity_map.get(tgt)
-
             if not mapped_src or not mapped_tgt:
                 continue
+            if not AnalogyOperator._compatible_dimensions(view, mapped_src, mapped_tgt):
+                continue
 
-            # Check if this edge already exists in target
-            existing = view.edges_from(mapped_src)
-            already_exists = any(e.edge_type == etype and mapped_tgt in e.targets for e in existing)
+            existing_out = view.edges_from(mapped_src)
+            already_exists = any(
+                str(getattr(e.edge_type, "value", e.edge_type)) == etype and mapped_tgt in e.targets
+                for e in existing_out
+            )
+            if already_exists:
+                continue
 
-            if not already_exists:
-                try:
-                    HCIREdgeType(etype)  # Validate edge type
-                except ValueError:
-                    continue
+            # Counterexample / contradiction check between mapped endpoints
+            contradicted = any(
+                e.edge_type == HCIREdgeType.CONTRADICTS
+                and (mapped_tgt in e.targets or mapped_tgt in e.sources)
+                for e in (*existing_out, *view.edges_to(mapped_src))
+            )
+            if contradicted:
+                continue
 
-                transfers.append(
-                    {
-                        "source": mapped_src,
-                        "target": mapped_tgt,
-                        "edge_type": etype,
-                        "confidence": mapping.score * 0.7,
-                        "source_edge": f"{src} --{etype}--> {tgt}",
-                        "description": (
-                            f"{mapped_src} --{etype}--> {mapped_tgt} "
-                            f"(by analogy with {src} --{etype}--> {tgt})"
-                        ),
-                    }
-                )
+            try:
+                HCIREdgeType(etype)
+            except ValueError:
+                continue
+
+            tkey = (mapped_src, etype, mapped_tgt)
+            if tkey in seen_transfers:
+                continue
+            seen_transfers.add(tkey)
+
+            src_weights = [
+                sanitize_unit_float(e.weight, default=0.8)
+                for e in view.edges_from(src)
+                if str(getattr(e.edge_type, "value", e.edge_type)) == etype and tgt in e.targets
+            ]
+            avg_w = sum(src_weights) / len(src_weights) if src_weights else 0.8
+            conf = max(0.0, min(0.85, mapping.score * avg_w * 0.7))
+            transfers.append(
+                {
+                    "source": mapped_src,
+                    "target": mapped_tgt,
+                    "edge_type": etype,
+                    "confidence": conf,
+                    "source_edge": f"{src} --{etype}--> {tgt}",
+                    "description": (
+                        f"{mapped_src} --{etype}--> {mapped_tgt} "
+                        f"(analogical hypothesis from {src} --{etype}--> {tgt})"
+                    ),
+                }
+            )
 
         return transfers

@@ -349,14 +349,14 @@ class CounterfactualPlanner:
             # 1. Create simulation branch fork
             self._workspace.fork_branch(branch_name)
 
-            # 2. Build simulation instruction stream (FORK -> ASSERT -> EXECUTE -> MERGE)
+            # 2. Build simulation instruction stream scoped strictly to simulation branch
             stream = InstructionStream(
                 author=author,
                 description=f"Simulate candidate: {action.intent}",
                 instructions=[
                     Instruction(
                         opcode=Opcode.ASSERT,
-                        params={"node_data": action.model_dump()},
+                        params={"node_data": action.model_dump(), "branch_name": branch_name},
                     ),
                     Instruction(
                         opcode=Opcode.EXECUTE,
@@ -373,11 +373,12 @@ class CounterfactualPlanner:
                 stream, process_id=f"proc_{branch_name}", thread_id=f"thr_{branch_name}"
             )
 
-            # 4. Predict forward outcome using WorldKernel
+            # 4. Predict forward outcome WITHOUT mutating main workspace
             prediction = self._world_kernel.predict(
                 action=action,
                 confidence=0.85 if res.success else 0.2,
                 author=author,
+                commit=False,
             )
 
             # 5. Compute utility score for step 1
@@ -394,13 +395,14 @@ class CounterfactualPlanner:
                     sub_branch = f"{branch_name}_s{step_idx}_{uuid.uuid4().hex[:4]}"
                     self._workspace.fork_branch(sub_branch)
 
-                    # Predict next action outcome from candidate set
+                    # Predict next action outcome from candidate set without mutating main workspace
                     best_next_utility = -999.0
                     for next_act in candidate_actions:
                         next_pred = self._world_kernel.predict(
                             action=next_act,
                             confidence=0.85,
                             author=author,
+                            commit=False,
                         )
                         next_u = self._compute_action_utility(next_act, next_pred, True)
                         if next_u > best_next_utility:
@@ -538,7 +540,7 @@ class CounterfactualPlanner:
                     instructions=[
                         Instruction(
                             opcode=Opcode.ASSERT,
-                            params={"node_data": sim_node_data},
+                            params={"node_data": sim_node_data, "branch_name": child_branch},
                         ),
                         Instruction(
                             opcode=Opcode.EXECUTE,
@@ -558,6 +560,7 @@ class CounterfactualPlanner:
                     action=action,
                     confidence=0.85 if res.success else 0.2,
                     author=author,
+                    commit=False,
                 )
                 step_utility = self._compute_action_utility(
                     action,

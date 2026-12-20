@@ -584,9 +584,11 @@ def _sandboxed_child_main(
             if not allow_fs:
                 if event == "open":
                     path = args[0]
+                    if isinstance(path, int):
+                        raise PermissionError(f"sandbox denied raw file-descriptor open({path})")
                     mode = args[1] if len(args) > 1 else "r"
                     flags = args[2] if len(args) > 2 else 0
-                    resolved = os.path.realpath(str(path))
+                    resolved = os.path.realpath(os.fsdecode(path))
                     write_flags = (
                         getattr(os, "O_WRONLY", 1)
                         | getattr(os, "O_RDWR", 2)

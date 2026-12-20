@@ -691,7 +691,7 @@ class LibraryLearner:
                 )
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_learner_inbox_receipt "
-                "ON learner_wake_inbox (receipt_key)"
+                "ON learner_wake_inbox (tenant_scope, receipt_key)"
             )
             conn.execute(
                 """
@@ -1504,16 +1504,11 @@ class LibraryLearner:
 
         if commit_ok:
             new_consolidated: list[tuple[str, str]] = []
-            for sid, node in staged_nodes.items():
-                self.promoted_skills[sid] = node
-                tids = self._consolidated_trace_ids_by_skill.setdefault(sid, set())
-                newly = staged_trace_ids.get(sid, set())
-                for tid in newly:
+            for sid in staged_nodes:
+                tids = self._consolidated_trace_ids_by_skill.get(sid, set())
+                for tid in staged_trace_ids.get(sid, set()):
                     if tid not in tids:
                         new_consolidated.append((sid, tid))
-                tids.update(newly)
-                if len(tids) > 512:
-                    self._consolidated_trace_ids_by_skill[sid] = set(sorted(tids)[-512:])
             if self._ledger_db_path is not None and new_consolidated:
                 now_c = time.time()
                 with closing(self._connect_inbox()) as conn:
@@ -1528,6 +1523,12 @@ class LibraryLearner:
                     except Exception:
                         conn.execute("ROLLBACK")
                         raise
+            for sid, node in staged_nodes.items():
+                self.promoted_skills[sid] = node
+                tids = self._consolidated_trace_ids_by_skill.setdefault(sid, set())
+                tids.update(staged_trace_ids.get(sid, set()))
+                if len(tids) > 512:
+                    self._consolidated_trace_ids_by_skill[sid] = set(sorted(tids)[-512:])
         else:
             newly_promoted = []
             total_mdl_gain = 0.0

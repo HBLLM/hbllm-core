@@ -112,10 +112,15 @@ class DependencyGroupEvidenceFusion:
             log_odds += group_strength * weighted_log_lr
 
         # Convert clamped log-odds back to posterior probability without overflow/NaN
-        log_odds_clamped = max(-30.0, min(30.0, log_odds))
-        posterior = 1.0 / (1.0 + math.exp(-log_odds_clamped))
-        posterior = max(0.001, min(0.999, posterior))
-        effective_strength = 1.0 - one_minus_strength_product
+        if not math.isfinite(log_odds):
+            posterior = 0.5
+        else:
+            log_odds_clamped = max(-30.0, min(30.0, log_odds))
+            posterior = 1.0 / (1.0 + math.exp(-log_odds_clamped))
+            posterior = max(0.001, min(0.999, posterior))
+        effective_strength = (
+            1.0 - one_minus_strength_product if math.isfinite(one_minus_strength_product) else 0.0
+        )
 
         return FusionResult(
             posterior_probability=posterior,

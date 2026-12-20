@@ -114,6 +114,7 @@ class GuiRenderer:
         payload_data = {
             "ui_action": intent.action_type.lower(),
             "coordinates": (target_x, target_y),
+            "target_coordinates": (target_x, target_y),
             "element_id": intent.target_ref.id,
             "text": intent.parameters.get("text", ""),
             "button": intent.parameters.get("button", "left"),
@@ -164,6 +165,7 @@ class DialogueRenderer:
         payload_data = {
             "dialogue_act": intent.action_type.lower(),
             "text": message,
+            "utterance_text": message,
             "addressed_to": intent.target_ref.id,
             "tone": intent.parameters.get("tone", "neutral"),
         }

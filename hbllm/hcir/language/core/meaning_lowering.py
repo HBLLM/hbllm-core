@@ -213,12 +213,15 @@ def lower_meaning_ir(
         return "Understood.", ep, ev_id
 
     if isinstance(root, InstructionPlanIR):
+        target_name = (
+            (root.target_specs[0].concept_name or root.target_specs[0].raw_text or "")
+            if root.target_specs
+            else ""
+        )
         if not root.is_executable or any(c.negated_side_effect for c in root.constraints):
             ep = CognitiveEpistemicState(
                 target_predicate=root.action_predicate,
-                target_subject=(
-                    (root.target_specs[0].concept_name or "") if root.target_specs else ""
-                ),
+                target_subject=target_name,
                 confidence=0.90,
                 uncertainty=0.10,
                 support_count=1,
@@ -230,5 +233,40 @@ def lower_meaning_ir(
                 ep,
                 None,
             )
+
+        dest_name = (
+            (root.destination_spec.concept_name or root.destination_spec.raw_text or "")
+            if root.destination_spec is not None
+            else ""
+        )
+        ev_id = _commit_ev(
+            meaning.raw_text.strip(),
+            ["instruction_plan", root.action_predicate.lower()],
+            {
+                "action_predicate": root.action_predicate,
+                "target": target_name,
+                "targets": [t.concept_name or t.raw_text or "" for t in root.target_specs],
+                "destination": dest_name,
+                "modality": root.modality,
+                "is_executable": True,
+                "constraints": [c.description for c in root.constraints],
+            },
+            conf=0.90,
+        )
+        ep = CognitiveEpistemicState(
+            target_predicate=root.action_predicate,
+            target_subject=target_name,
+            confidence=0.90,
+            uncertainty=0.10,
+            support_count=1,
+            is_known=True,
+            provenance="instruction_plan_ir",
+        )
+        return (
+            f"Planned executable action '{root.action_predicate}'"
+            + (f" on '{target_name}'." if target_name else "."),
+            ep,
+            ev_id,
+        )
 
     raise ValueError(f"Unsupported compositional MeaningNode: {type(root).__name__}")

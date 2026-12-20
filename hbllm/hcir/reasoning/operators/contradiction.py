@@ -37,13 +37,17 @@ from hbllm.hcir.reasoning.contradiction_utils import (
     detect_structural_contradiction,
 )
 from hbllm.hcir.reasoning.operators.base import (
+    CanonicalConclusionIdentity,
     CognitiveContext,
     CognitiveResult,
+    ConclusionKind,
+    EpistemicTruthValue,
     ProblemType,
     ProvenanceChain,
     ReasoningProblem,
     ResourceCost,
     ResultStatus,
+    TypedConclusion,
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance
@@ -142,53 +146,102 @@ class ContradictionOperator:
             )
 
         # ── Build result ─────────────────────────────────────────────
+        # Collect already-recorded contradictions & CONTRADICTS edges to prevent re-emission loops
+        existing_descriptions = {
+            getattr(n, "description", "").strip().lower()
+            for n in view.nodes_by_type(HCIRNodeType.CONTRADICTION)
+            if getattr(n, "description", "").strip()
+        }
+        existing_pairs: set[tuple[str, str]] = set()
+        for nid in view.all_node_ids():
+            for edge in view.edges_from(nid):
+                if edge.edge_type == HCIREdgeType.CONTRADICTS:
+                    for tgt in edge.targets:
+                        existing_pairs.add((min(nid, tgt), max(nid, tgt)))
+
+        contradictions.sort(
+            key=lambda c: (-float(c.get("severity", 0.0)), str(c.get("description", "")))
+        )
+
         proposed_ops: list[TransactionOperation] = []
         provenance_chains: list[ProvenanceChain] = []
         evidence_refs: list[str] = []
+        typed_conclusions: list[TypedConclusion] = []
 
         for c in contradictions:
-            # Propose a ContradictionNode
-            cnode = ContradictionNode(
-                description=c["description"],
-                provenance=Provenance(
-                    created_by=self.operator_id,
-                    source_type="inferred",
-                    reason=f"Detected via {c['strategy']}",
-                ),
+            desc_key = str(c["description"]).strip().lower()
+            na, nb = c.get("node_a"), c.get("node_b")
+            pair_key = (min(na, nb), max(na, nb)) if na and nb else None
+            already_recorded = desc_key in existing_descriptions or (
+                pair_key is not None
+                and pair_key in existing_pairs
+                and c.get("strategy") == "edge_contradiction"
             )
-            cnode.uncertainty.confidence = c["severity"]
 
-            proposed_ops.append(
-                TransactionOperation(
+            tx_ops_for_c: list[TransactionOperation] = []
+            if not already_recorded:
+                cnode = ContradictionNode(
+                    description=c["description"],
+                    provenance=Provenance(
+                        created_by=self.operator_id,
+                        source_type="inferred",
+                        reason=f"Detected via {c['strategy']}",
+                    ),
+                )
+                cnode.uncertainty.confidence = c["severity"]
+                add_cnode = TransactionOperation(
                     op=TransactionOp.ADD_NODE,
                     node_data=cnode.model_dump(),
                 )
-            )
+                proposed_ops.append(add_cnode)
+                tx_ops_for_c.append(add_cnode)
+                existing_descriptions.add(desc_key)
 
-            # Propose CONTRADICTS edges between involved nodes
-            if c.get("node_a") and c.get("node_b"):
+            if na and nb and pair_key is not None and pair_key not in existing_pairs:
                 edge = HCIREdge(
                     edge_type=HCIREdgeType.CONTRADICTS,
-                    sources=[c["node_a"]],
-                    targets=[c["node_b"]],
+                    sources=[na],
+                    targets=[nb],
                     weight=c["severity"],
                     provenance=Provenance(
                         created_by=self.operator_id,
                         source_type="inferred",
                     ),
                 )
-                proposed_ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge_data=edge.model_dump(),
-                    )
+                add_edge = TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge_data=edge.model_dump(),
                 )
-                evidence_refs.extend([c["node_a"], c["node_b"]])
+                proposed_ops.append(add_edge)
+                tx_ops_for_c.append(add_edge)
+                existing_pairs.add(pair_key)
+
+            if na and nb:
+                evidence_refs.extend([na, nb])
+
+            typed_conclusions.append(
+                TypedConclusion(
+                    identity=CanonicalConclusionIdentity(
+                        subject=str(na or "graph"),
+                        predicate="contradicts",
+                        object_value=str(nb or c["description"][:80]),
+                        polarity=True,
+                        modality="contradiction",
+                        authority="verified",
+                    ),
+                    truth_value=EpistemicTruthValue.CONFLICTED,
+                    kind=ConclusionKind.CONFLICT_RECORD,
+                    confidence=float(c["severity"]),
+                    evidence_ids=tuple(r for r in (na, nb) if r),
+                    operator_id=self.operator_id,
+                    proposed_transitions=tuple(tx_ops_for_c),
+                )
+            )
 
             provenance_chains.append(
                 ProvenanceChain(
                     conclusion=c["description"],
-                    evidence_node_ids=[c.get("node_a", ""), c.get("node_b", "")],
+                    evidence_node_ids=[na or "", nb or ""],
                     operator_id=self.operator_id,
                     reasoning_steps=[f"Strategy: {c['strategy']}"],
                     confidence=c["severity"],
@@ -200,13 +253,17 @@ class ContradictionOperator:
 
         return CognitiveResult(
             status=ResultStatus.SUCCESS,
+            status_detail="conflicted",
             conclusions={
                 "contradictions_found": len(contradictions),
+                "new_proposals": len(proposed_ops),
                 "contradictions": [
                     {"description": c["description"], "severity": c["severity"]}
                     for c in contradictions
                 ],
             },
+            typed_conclusions=typed_conclusions,
+            conflicts=contradictions,
             confidence=max(c["severity"] for c in contradictions),
             evidence_refs=evidence_refs,
             proposed_transitions=proposed_ops,
@@ -227,10 +284,10 @@ class ContradictionOperator:
         results: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
 
-        for node_id in view.all_node_ids():
-            for edge in view.edges_from(node_id):
+        for node_id in sorted(view.all_node_ids()):
+            for edge in sorted(view.edges_from(node_id), key=lambda e: e.id):
                 if edge.edge_type == HCIREdgeType.CONTRADICTS:
-                    for target in edge.targets:
+                    for target in sorted(edge.targets):
                         pair = (min(node_id, target), max(node_id, target))
                         if pair not in seen:
                             seen.add(pair)

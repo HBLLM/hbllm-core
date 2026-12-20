@@ -30,6 +30,7 @@ from hbllm.hcir.reasoning.operators.base import (
     ReasoningProblem,
     ResourceCost,
     ResultStatus,
+    sanitize_unit_float,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,26 +135,39 @@ class ActiveInferenceOperator:
             )
             raw_risk = props.get("risk")
             risk_factor = (
-                max(0.0, min(1.0, float(raw_risk)))
+                sanitize_unit_float(raw_risk, default=0.1, field_name="risk")
                 if isinstance(raw_risk, (int, float)) and not isinstance(raw_risk, bool)
                 else 0.1
             )
-            cost_val = float(node.estimated_cost) if node.estimated_cost else 10.0
+            raw_cost = float(node.estimated_cost) if node.estimated_cost is not None else 0.0
+            cost_val = raw_cost if math.isfinite(raw_cost) and raw_cost >= 0.0 else 0.0
 
             # Compute entropy-based info gain if predictive outcome distribution is supplied;
             # otherwise fall back to an explicitly labeled structural heuristic.
             outcome_dist = props.get("outcome_distribution")
-            if isinstance(props.get("expected_info_gain"), (int, float)):
-                info_gain = max(0.0, min(1.0, float(props["expected_info_gain"])))
+            if isinstance(props.get("expected_info_gain"), (int, float)) and not isinstance(
+                props.get("expected_info_gain"), bool
+            ):
+                info_gain = sanitize_unit_float(
+                    props["expected_info_gain"], default=0.0, field_name="expected_info_gain"
+                )
                 heuristic_ig = False
             elif isinstance(outcome_dist, dict) and outcome_dist:
-                probs = [max(0.0, float(p)) for p in outcome_dist.values()]
+                probs = [
+                    max(0.0, float(p))
+                    for p in outcome_dist.values()
+                    if isinstance(p, (int, float))
+                    and not isinstance(p, bool)
+                    and math.isfinite(float(p))
+                ]
                 tot_p = sum(probs)
                 if tot_p > 0.0:
                     norm_p = [p / tot_p for p in probs if p > 0.0]
                     entropy = -sum(p * math.log2(p) for p in norm_p)
                     max_ent = math.log2(max(2, len(norm_p)))
-                    info_gain = max(0.0, min(1.0, entropy / max_ent))
+                    info_gain = sanitize_unit_float(
+                        entropy / max_ent, default=0.0, field_name="info_gain"
+                    )
                     heuristic_ig = False
                 else:
                     info_gain = 0.0
@@ -169,18 +183,18 @@ class ActiveInferenceOperator:
 
             raw_reward = props.get("expected_reward")
             reward = (
-                max(0.0, min(1.0, float(raw_reward)))
+                sanitize_unit_float(raw_reward, default=0.0, field_name="expected_reward")
                 if isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool)
                 else (1.0 - (risk_factor * 0.5))
             )
-            future_val = 0.8 - (cost_val * 0.005)
+            future_val = max(0.0, 0.8 - (cost_val * 0.005))
             risk_penalty = risk_factor
             cost_norm = min(1.0, cost_val * 0.01)
 
             utility = (
                 self._w_reward * reward
                 + self._w_info_gain * info_gain
-                + self._w_future_val * max(0, future_val)
+                + self._w_future_val * future_val
                 - self._w_risk * risk_penalty
                 - self._w_cost * cost_norm
             )
@@ -188,10 +202,14 @@ class ActiveInferenceOperator:
             # Separate calibrated epistemic confidence from utility.
             raw_conf = props.get("epistemic_confidence")
             if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
-                epistemic_conf = max(0.0, min(1.0, float(raw_conf)))
+                epistemic_conf = sanitize_unit_float(
+                    raw_conf, default=0.0, field_name="epistemic_confidence"
+                )
                 calibrated = True
             else:
-                epistemic_conf = max(0.0, min(1.0, float(node.uncertainty.confidence)))
+                epistemic_conf = sanitize_unit_float(
+                    node.uncertainty.confidence, default=0.0, field_name="uncertainty.confidence"
+                )
                 calibrated = False
 
             evaluations.append(

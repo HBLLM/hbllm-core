@@ -399,7 +399,8 @@ class MemoryCapabilityExecutor:
             tenant_id = getattr(backend, "_resolve_tenant", lambda x: "default")(
                 params.get("tenant_id")
             )
-            admin_override = bool(params.get("admin_override", False))
+            # Never trust caller-supplied admin_override params for memory forget ACL checks
+            admin_override = False
 
             def _is_owner_authorized(node_owner: str) -> bool:
                 if admin_override:
@@ -525,11 +526,22 @@ class MemoryCapabilityExecutor:
         if not raw_path:
             return {"ok": False, "error": "knowledge.ingest requires 'path'"}
 
+        allowed_root = Path(
+            str(params.get("allowed_root") or getattr(self, "_ingest_root", None) or Path.cwd())
+        ).resolve()
+        target = Path(raw_path).resolve()
+        try:
+            target.relative_to(allowed_root)
+        except ValueError:
+            return {
+                "ok": False,
+                "error": f"Path escapes allowed ingest root: {raw_path}",
+            }
+
         backend = self._get_or_create_backend()
         if backend is None:
             return {"ok": False, "error": "No memory backend available"}
 
-        target = Path(raw_path)
         if not target.exists():
             return {"ok": False, "error": f"Path does not exist: {raw_path}"}
 

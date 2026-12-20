@@ -2422,7 +2422,25 @@ class UniversalSymbolicPlanner(UniversalWorkspaceMixin, UniversalSpatialPlanMixi
             return self._finalize_execution(comp_exec)
 
         candidates = _get_candidates()
-        first_aid, first_prm = candidates[0]
+        safe_candidates = [
+            (aid, prm)
+            for aid, prm in candidates
+            if aid not in reflex.vetoed_actions
+            and not self.is_dead_end(state_sig, aid, prm)
+            and not _blk(state_sig, aid, prm)
+        ]
+        if not safe_candidates:
+            # Fail safe rather than blindly dispatching a dead-end or reflex-vetoed action
+            return self._finalize_execution(
+                PlannedExecution(
+                    steps=[],
+                    goal_id="fallback_abstained",
+                    instruction_stream=compile_symbolic_plan_to_stream([], goal_id="fallback"),
+                    branch="exhausted_fallback_abstained",
+                    confidence=0.0,
+                )
+            )
+        first_aid, first_prm = safe_candidates[0]
         step = PlannedStep(action_id=first_aid, params=first_prm, rule_id="exhausted_fallback")
         stream = compile_symbolic_plan_to_stream([step], goal_id="fallback")
         return self._finalize_execution(

@@ -148,9 +148,12 @@ class LIFNeuron(BaseNeuron):
             rest = self.config.reset_potential
             self.v = rest + (self.v - rest) * decay_factor
 
-        # 3. Accumulate current if not in refractory period
+        # 3. Accumulate current if not in refractory period (floor prevents runaway silencing)
         if self.refractory_time_remaining <= 0.0:
             self.v += current
+            v_floor = self.config.reset_potential - abs(self._effective_threshold) * 2.0
+            if self.v < v_floor:
+                self.v = v_floor
 
         # 4. Check threshold crossing
         fired = False

@@ -10,7 +10,10 @@ from hbllm.hcir.stores import EventType, GraphEvent
 from hbllm.hcir.stores.sqlite_event_store import SQLiteEventStore
 
 
-def _append_sample_events(store: SQLiteEventStore, count: int) -> None:
+def _append_sample_events(
+    store: SQLiteEventStore, count: int, *, tenant_id: str | None = None
+) -> None:
+    eff_tenant = tenant_id or store._tenant_id or "tenant_alpha"
     for seq in range(1, count + 1):
         store.append(
             GraphEvent(
@@ -18,7 +21,7 @@ def _append_sample_events(store: SQLiteEventStore, count: int) -> None:
                 event_type=EventType.NODE_ADDED,
                 timestamp=1700000000.0 + seq,
                 author=f"agent_{seq}",
-                data={"node_id": f"n_{seq}", "tenant_id": "tenant_alpha"},
+                data={"node_id": f"n_{seq}", "tenant_id": eff_tenant},
             )
         )
 

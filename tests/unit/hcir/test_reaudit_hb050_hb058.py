@@ -970,8 +970,10 @@ async def test_hb058_hb019_receipt_version_migration_strict_replay_and_observati
     wbg.ingest_hypotheses([h2])  # new observation_id from same camera accepted!
     b = wbg.get_belief("b_door_state")
     assert b is not None
-    assert b.distribution["open"] == pytest.approx(0.8 / 1.8)
-    assert b.distribution["closed"] == pytest.approx(1.0 / 1.8)
+    # NCIO-008: calibrated accumulation retains unknown mass (0.6 + 0.8 known, 0.6 unknown over total 2.0)
+    assert b.distribution["open"] == pytest.approx(0.8 / 2.0)
+    assert b.distribution["closed"] == pytest.approx(0.6 / 2.0)
+    assert b.distribution["__unknown__"] == pytest.approx(0.6 / 2.0)
 
 
 # ── R1–R4 Verification & Fault-Injection Acceptance Tests ──────────────────

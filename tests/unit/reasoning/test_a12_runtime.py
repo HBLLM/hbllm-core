@@ -296,11 +296,20 @@ class TestOperatorRegistry:
         # Initial reliability should be neutral
         assert registry.get_reliability("deduction") == 0.5
 
-        # Record successes
-        for _ in range(10):
+        # Unverified execution completion must NOT inflate reliability (NCIO-012)
+        for _ in range(5):
             registry.record_outcome("deduction", True)
+        assert registry.get_reliability("deduction") == 0.5
 
+        # Verified correct outcomes raise reliability above prior
+        for _ in range(10):
+            registry.record_outcome("deduction", True, verified_correct=True)
         assert registry.get_reliability("deduction") > 0.5
+
+        # Failures immediately lower reliability
+        high_rel = registry.get_reliability("deduction")
+        registry.record_outcome("deduction", False)
+        assert registry.get_reliability("deduction") < high_rel
 
 
 # ═══════════════════════════════════════════════════════════════════════════

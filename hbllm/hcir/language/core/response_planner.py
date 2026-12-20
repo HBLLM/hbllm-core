@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from hbllm.hcir.language.core.evidence_retrieval import unicode_word_tokens
 
@@ -826,7 +826,14 @@ class ResponseVerifier:
             remaining_unrepaired.extend(post_res["unsupported_claims"])
             remaining_unrepaired.extend(post_res["contradictions"])
             remaining_unrepaired.extend(post_res["format_violations"])
+            remaining_unrepaired = list(dict.fromkeys(remaining_unrepaired))
             claim_cov = float(post_res["claim_coverage"])
+            claim_prec = float(post_res["claim_precision"])
+            format_violations = list(post_res["format_violations"])
+            creative_violations = list(post_res["creative_violations"])
+            post_contradictions = list(post_res["contradictions"])
+        else:
+            post_contradictions = contradictions
 
         # Length bounds check: enforce max_words strictly; enforce min_words only up to claim capacity (no fake padding)
         length_violations: list[str] = []
@@ -842,7 +849,7 @@ class ResponseVerifier:
 
         checks_total = 5
         eff_unsupported = remaining_unrepaired if auto_repair else unsupported
-        eff_contradictions = [] if auto_repair else contradictions
+        eff_contradictions = post_contradictions if auto_repair else contradictions
         failed_dims = sum(
             bool(x)
             for x in (
@@ -980,6 +987,83 @@ class ResponsePlanner:
         )
 
 
+def typed_conclusions_to_response_plan(
+    conclusions: Sequence[Any],
+    *,
+    topic: str = "reasoning",
+    language: str = "en",
+    output_format: OutputFormat = OutputFormat.PROSE,
+    mode: OutputMode = OutputMode.GROUNDED_ANSWER,
+) -> ResponsePlan:
+    """Compile verified ``TypedConclusion`` outputs into a grounded ``ResponsePlan``."""
+    claims: list[AtomicClaim] = []
+    ev_ids: list[str] = []
+    uncertainty_notes: list[str] = []
+    for idx, tc in enumerate(conclusions):
+        ident = tc.identity
+        subj = str(getattr(ident, "subject", "") or "entity").strip()
+        pred = str(getattr(ident, "predicate", "") or "holds").strip()
+        obj = str(getattr(ident, "object_value", "") or "").strip()
+        pol = bool(getattr(ident, "polarity", True))
+        tv = str(
+            getattr(getattr(tc, "truth_value", ""), "value", getattr(tc, "truth_value", ""))
+        ).lower()
+        kind = str(getattr(getattr(tc, "kind", ""), "value", getattr(tc, "kind", ""))).lower()
+        tc_ev = tuple(str(e) for e in (getattr(tc, "evidence_ids", ()) or ()) if str(e).strip())
+        ev_ids.extend(tc_ev)
+        if tv == "conflicted" or kind == "conflict_record":
+            text = f"Conflicting evidence on {subj} {pred} {obj}".strip() + "."
+            uncertainty_notes.append(f"Conflicted proposition on {subj} {pred}")
+        elif tv == "unknown" or kind in (
+            "hypothesis",
+            "analogical_proposal",
+            "intervention_outcome",
+        ):
+            text = f"Hypothetical/unverified: {subj} {pred} {obj}".strip() + "."
+            uncertainty_notes.append(f"Unverified {kind}: {subj} {pred}")
+        elif not pol or tv == "false":
+            text = f"{subj} is not {obj} ({pred})".strip() + "."
+        else:
+            text = f"{subj} {pred.replace('_', ' ')} {obj}".strip() + "."
+        cid = f"tc_{idx}"
+        claims.append(
+            AtomicClaim(
+                claim_id=cid,
+                subject=subj,
+                relation=pred,
+                obj=obj,
+                text=text,
+                polarity=pol,
+                evidence_ids=tc_ev,
+                proof_ids=tuple(str(d) for d in (getattr(tc, "derivation_ids", ()) or ())),
+                confidence=float(getattr(tc, "confidence", 0.5)),
+                grounded=(tv in ("true", "false") and bool(tc_ev)),
+                invented=False,
+            )
+        )
+    ev_unique = tuple(dict.fromkeys(ev_ids))
+    sec = ResponseSection(
+        section_id="sec_reasoning",
+        title="Reasoning Summary",
+        discourse_relation=DiscourseRelation.CONCLUSION,
+        claim_ids=tuple(c.claim_id for c in claims),
+        evidence_ids=ev_unique,
+        target_words=max(20, len(claims) * 20),
+    )
+    return ResponsePlan(
+        plan_id=f"plan_tc_{uuid.uuid4().hex[:8]}",
+        mode=mode,
+        output_format=output_format,
+        language=language,
+        topic=topic,
+        required_claims=tuple(claims),
+        evidence_ids=ev_unique,
+        proof_ids=(),
+        sections=(sec,) if claims else (),
+        uncertainty_notes=tuple(dict.fromkeys(uncertainty_notes)),
+    )
+
+
 __all__ = [
     "AtomicClaim",
     "ContentPlanner",
@@ -995,4 +1079,5 @@ __all__ = [
     "ResponseVerifier",
     "SurfaceRealizer",
     "TargetAudience",
+    "typed_conclusions_to_response_plan",
 ]

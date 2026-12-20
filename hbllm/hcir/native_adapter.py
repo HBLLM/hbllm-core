@@ -1700,13 +1700,13 @@ class NativeGraphAdapter:
         if self._native is not None:
             return str(self._native.canonical_hash())
 
-        # Exact Python fallback matching HCIR_STATE_V2 length-framed canonical specification
+        # Exact Python fallback matching HCIR_STATE_V3 length-framed canonical specification
         def _write_len_bytes(raw: bytes) -> None:
             buf.extend(struct.pack("<Q", len(raw)))
             buf.extend(raw)
 
         buf = bytearray()
-        buf.extend(b"HCIR_STATE_V2\n")
+        buf.extend(b"HCIR_STATE_V3\n")
 
         node_keys = sorted(self._py_nodes.keys())
         buf.extend(struct.pack("<Q", len(node_keys)))
@@ -1734,16 +1734,24 @@ class NativeGraphAdapter:
             buf.extend(b"E")
             _write_len_bytes(edge["id"].encode("utf-8"))
             _write_len_bytes(edge["edge_type"].encode("utf-8"))
-            sources = sorted(edge.get("sources", []))
+            # Preserve directed endpoint order for sources and targets.
+            sources = list(edge.get("sources", []))
             buf.extend(struct.pack("<Q", len(sources)))
             for s in sources:
                 _write_len_bytes(s.encode("utf-8"))
-            targets = sorted(edge.get("targets", []))
+            targets = list(edge.get("targets", []))
             buf.extend(struct.pack("<Q", len(targets)))
             for t in targets:
                 _write_len_bytes(t.encode("utf-8"))
             weight = float(edge.get("weight", 1.0))
             buf.extend(struct.pack("<d", weight))
+            edge_props = edge.get("properties", {})
+            edge_prop_keys = sorted(edge_props.keys())
+            buf.extend(struct.pack("<Q", len(edge_prop_keys)))
+            for pk in edge_prop_keys:
+                _write_len_bytes(str(pk).encode("utf-8"))
+                buf.extend(b"\x01")
+                _write_len_bytes(str(edge_props[pk]).encode("utf-8"))
 
         payload = bytes(buf)
         if _native_blake3_hash is not None:

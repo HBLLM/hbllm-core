@@ -97,6 +97,44 @@ class IOptimizerPass(ABC):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _relocate_branch_targets(
+    instructions: list[Instruction],
+    old_to_new: dict[int, int],
+    new_len: int,
+) -> list[Instruction]:
+    """Relocate numeric BRANCH target_pc parameters after instruction removal."""
+    relocated: list[Instruction] = []
+    for ins in instructions:
+        if ins.opcode != Opcode.BRANCH:
+            relocated.append(ins)
+            continue
+        tpc = ins.params.get("target_pc")
+        if tpc is None or isinstance(tpc, bool) or not isinstance(tpc, int):
+            relocated.append(ins)
+            continue
+        if tpc in old_to_new:
+            mapped_pc = old_to_new[tpc]
+        else:
+            # Map removed target to the next surviving instruction (or stream end).
+            next_candidates = [old_to_new[k] for k in sorted(old_to_new) if k > tpc]
+            mapped_pc = next_candidates[0] if next_candidates else new_len
+        if mapped_pc == tpc:
+            relocated.append(ins)
+            continue
+        new_params = dict(ins.params)
+        new_params["target_pc"] = mapped_pc
+        relocated.append(
+            Instruction(
+                id=ins.id,
+                opcode=ins.opcode,
+                params=new_params,
+                label=ins.label,
+                cost_estimate=ins.cost_estimate,
+            )
+        )
+    return relocated
+
+
 class DeadInstructionEliminationPass(IOptimizerPass):
     """Eliminates redundant or no-op instructions."""
 
@@ -106,8 +144,10 @@ class DeadInstructionEliminationPass(IOptimizerPass):
 
     def run(self, stream: InstructionStream) -> InstructionStream:
         optimized: list[Instruction] = []
-        for ins in stream.instructions:
+        old_to_new: dict[int, int] = {}
+        for old_idx, ins in enumerate(stream.instructions):
             if ins.label is not None:
+                old_to_new[old_idx] = len(optimized)
                 optimized.append(ins)
                 continue
             # Eliminate ASSERT with empty node_data and edge_data
@@ -126,8 +166,10 @@ class DeadInstructionEliminationPass(IOptimizerPass):
             ):
                 logger.debug("Pruned empty RETRACT instruction")
                 continue
+            old_to_new[old_idx] = len(optimized)
             optimized.append(ins)
 
+        optimized = _relocate_branch_targets(optimized, old_to_new, len(optimized))
         return InstructionStream(
             author=stream.author,
             description=f"{stream.description} [opt:dead_elim]",
@@ -145,10 +187,12 @@ class QueryMergingPass(IOptimizerPass):
     def run(self, stream: InstructionStream) -> InstructionStream:
         optimized: list[Instruction] = []
         prev_query: Instruction | None = None
+        old_to_new: dict[int, int] = {}
 
-        for ins in stream.instructions:
+        for old_idx, ins in enumerate(stream.instructions):
             if ins.label is not None:
                 prev_query = None
+                old_to_new[old_idx] = len(optimized)
                 optimized.append(ins)
                 continue
             if ins.opcode == Opcode.QUERY:
@@ -160,8 +204,10 @@ class QueryMergingPass(IOptimizerPass):
             else:
                 prev_query = None
 
+            old_to_new[old_idx] = len(optimized)
             optimized.append(ins)
 
+        optimized = _relocate_branch_targets(optimized, old_to_new, len(optimized))
         return InstructionStream(
             author=stream.author,
             description=f"{stream.description} [opt:query_merge]",
@@ -238,9 +284,46 @@ class CostPruningPass(IOptimizerPass):
     def run(self, stream: InstructionStream) -> InstructionStream:
         optimized: list[Instruction] = []
         accumulated_cost = 0
+        required_labels: set[str] = set()
+        seen_labels: set[str] = set()
+        max_required_pc = -1
+        pruned = False
 
-        for ins in stream.instructions:
+        for old_idx, ins in enumerate(stream.instructions):
+            if pruned:
+                if (ins.label is not None and ins.label in required_labels) or (
+                    old_idx <= max_required_pc
+                ):
+                    optimized.append(ins)
+                    if ins.label is not None:
+                        seen_labels.add(ins.label)
+                    if ins.opcode == Opcode.BRANCH:
+                        tlabel = ins.params.get("target_label")
+                        if isinstance(tlabel, str):
+                            required_labels.add(tlabel)
+                        tpc = ins.params.get("target_pc")
+                        if not isinstance(tpc, bool) and isinstance(tpc, int) and tpc >= 0:
+                            max_required_pc = max(max_required_pc, tpc)
+                elif not (required_labels - seen_labels) and old_idx > max_required_pc:
+                    break
+                continue
             if accumulated_cost + ins.cost_estimate > self._max_cost_budget:
+                # Never drop a target label or numeric target_pc required by an already-kept BRANCH.
+                if (ins.label is not None and ins.label in required_labels) or (
+                    old_idx <= max_required_pc
+                ):
+                    accumulated_cost += ins.cost_estimate
+                    optimized.append(ins)
+                    if ins.label is not None:
+                        seen_labels.add(ins.label)
+                    if ins.opcode == Opcode.BRANCH:
+                        tlabel = ins.params.get("target_label")
+                        if isinstance(tlabel, str):
+                            required_labels.add(tlabel)
+                        tpc = ins.params.get("target_pc")
+                        if not isinstance(tpc, bool) and isinstance(tpc, int) and tpc >= 0:
+                            max_required_pc = max(max_required_pc, tpc)
+                    continue
                 logger.warning(
                     "CostPruningPass: Pruned instruction %s due to budget (%d + %d > %d)",
                     ins.opcode,
@@ -248,9 +331,21 @@ class CostPruningPass(IOptimizerPass):
                     ins.cost_estimate,
                     self._max_cost_budget,
                 )
-                break
+                pruned = True
+                if not (required_labels - seen_labels) and old_idx > max_required_pc:
+                    break
+                continue
             accumulated_cost += ins.cost_estimate
             optimized.append(ins)
+            if ins.label is not None:
+                seen_labels.add(ins.label)
+            if ins.opcode == Opcode.BRANCH:
+                tlabel = ins.params.get("target_label")
+                if isinstance(tlabel, str):
+                    required_labels.add(tlabel)
+                tpc = ins.params.get("target_pc")
+                if not isinstance(tpc, bool) and isinstance(tpc, int) and tpc >= 0:
+                    max_required_pc = max(max_required_pc, tpc)
 
         return InstructionStream(
             author=stream.author,

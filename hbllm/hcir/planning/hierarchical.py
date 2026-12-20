@@ -30,6 +30,114 @@ from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspace
 
 
 @dataclass(frozen=True)
+class PlanEvaluationContract:
+    """Explicit planning decision contract separating utility, probability, and uncertainty."""
+
+    expected_utility: float
+    outcome_probability: float
+    epistemic_uncertainty: float
+    risk_penalty: float
+    horizon_steps: int
+    calibration_status: str = "geometric_prior"
+    constraints_verified: bool = False
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("expected_utility", self.expected_utility),
+            ("outcome_probability", self.outcome_probability),
+            ("epistemic_uncertainty", self.epistemic_uncertainty),
+            ("risk_penalty", self.risk_penalty),
+        ):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"PlanEvaluationContract.{name} must be finite, got {val!r}")
+        if not (0.0 <= self.outcome_probability <= 1.0):
+            raise ValueError(
+                f"PlanEvaluationContract.outcome_probability out of [0, 1]: {self.outcome_probability!r}"
+            )
+        if not (0.0 <= self.epistemic_uncertainty <= 1.0):
+            raise ValueError(
+                f"PlanEvaluationContract.epistemic_uncertainty out of [0, 1]: {self.epistemic_uncertainty!r}"
+            )
+        if not (0.0 <= self.risk_penalty <= 1.0):
+            raise ValueError(
+                f"PlanEvaluationContract.risk_penalty out of [0, 1]: {self.risk_penalty!r}"
+            )
+        if self.horizon_steps < 1:
+            raise ValueError(
+                f"PlanEvaluationContract.horizon_steps must be >= 1, got {self.horizon_steps!r}"
+            )
+
+
+def _build_plan_evaluation(
+    *,
+    base: float,
+    waypoints: Sequence[tuple[float, float]] = (),
+    obstacle_count: int = 0,
+    peer_count: int = 0,
+    speed_limit: float | None = None,
+    clearance: float = 0.0,
+    horizon_steps: int | None = None,
+    constraints_verified: bool = False,
+    calibration_status: str = "geometric_prior",
+) -> PlanEvaluationContract:
+    """Build an explicit utility/probability/uncertainty contract from geometric plan signals."""
+    p_base = max(0.05, min(0.98, base if math.isfinite(base) else 0.5))
+    h_steps = max(1, int(horizon_steps if horizon_steps is not None else max(1, len(waypoints))))
+    obs_pen = min(0.18, 0.015 * math.log1p(max(0, obstacle_count)))
+    peer_pen = min(0.12, 0.03 * max(0, peer_count))
+    clr_bonus = min(0.04, 0.02 * clearance) if math.isfinite(clearance) and clearance > 0.0 else 0.0
+    stop_bonus = (
+        0.03
+        if (speed_limit is not None and math.isfinite(speed_limit) and speed_limit <= 0.05)
+        else 0.0
+    )
+    step_prob = max(0.50, min(0.99, p_base - obs_pen - peer_pen + clr_bonus + stop_bonus))
+    # Horizon compounding decays long-horizon outcome probability honestly.
+    horizon_decay = 0.992 ** max(0, h_steps - 1)
+    outcome_prob = max(0.05, min(0.98, step_prob * horizon_decay))
+    risk_penalty = max(0.0, min(1.0, obs_pen + peer_pen + (0.0 if constraints_verified else 0.05)))
+    epistemic_uncertainty = max(
+        0.02,
+        min(
+            0.95,
+            (1.0 - outcome_prob) * 0.65
+            + (0.0 if constraints_verified else 0.10)
+            + min(0.15, 0.01 * max(0, h_steps - 1)),
+        ),
+    )
+    expected_utility = outcome_prob * (1.0 - risk_penalty) - 0.1 * epistemic_uncertainty
+    return PlanEvaluationContract(
+        expected_utility=round(expected_utility, 6),
+        outcome_probability=round(outcome_prob, 6),
+        epistemic_uncertainty=round(epistemic_uncertainty, 6),
+        risk_penalty=round(risk_penalty, 6),
+        horizon_steps=h_steps,
+        calibration_status=calibration_status,
+        constraints_verified=constraints_verified,
+    )
+
+
+def _derive_plan_confidence(
+    *,
+    base: float,
+    waypoints: Sequence[tuple[float, float]] = (),
+    obstacle_count: int = 0,
+    peer_count: int = 0,
+    speed_limit: float | None = None,
+    clearance: float = 0.0,
+) -> float:
+    """Derive bounded finite outcome probability from plan geometry and constraints."""
+    return _build_plan_evaluation(
+        base=base,
+        waypoints=waypoints,
+        obstacle_count=obstacle_count,
+        peer_count=peer_count,
+        speed_limit=speed_limit,
+        clearance=clearance,
+    ).outcome_probability
+
+
+@dataclass(frozen=True)
 class HierarchicalPlanDecision:
     """Output of a 4-layer hierarchical planning step passed down to execution."""
 
@@ -44,6 +152,7 @@ class HierarchicalPlanDecision:
     bounds_hw: tuple[int, int] = (32, 32)
     threats: tuple[tuple[float, float, float, float, float], ...] = ()
     confidence: float = 0.88
+    evaluation: PlanEvaluationContract | None = None
 
 
 class HierarchicalPlannerCoordinator:
@@ -339,12 +448,30 @@ class HierarchicalPlannerCoordinator:
     ) -> set[tuple[int, int]]:
         obs = set(base_obstacles)
         h_cells, w_cells = bounds_hw
-        if h_cells <= 64 and w_cells <= 64 and (geom.boxes or geom.spheres):
-            for rr in range(h_cells):
+        if not (geom.boxes or geom.spheres) or h_cells <= 0 or w_cells <= 0:
+            return obs
+        # Rasterize only obstacle bounding boxes so grids larger than 64x64 never drop obstacles
+        clearance = 0.2
+        for x0, y0, x1, y1 in geom.boxes:
+            r_min = max(0, int(float(h_cells) - (float(y1) + clearance)))
+            r_max = min(h_cells - 1, int(float(h_cells) - (float(y0) - clearance)))
+            c_min = max(0, int(float(x0) - clearance))
+            c_max = min(w_cells - 1, int(float(x1) + clearance))
+            for rr in range(r_min, r_max + 1):
                 cy_c = (float(h_cells) - 0.5) - float(rr)
-                for cc in range(w_cells):
-                    cx_c = float(cc) + 0.5
-                    if not geom.point_free(cx_c, cy_c, clearance=0.2):
+                for cc in range(c_min, c_max + 1):
+                    if not geom.point_free(float(cc) + 0.5, cy_c, clearance=clearance):
+                        obs.add((rr, cc))
+        for cx, cy, radius in geom.spheres:
+            rad = float(radius) + clearance
+            r_min = max(0, int(float(h_cells) - (float(cy) + rad)))
+            r_max = min(h_cells - 1, int(float(h_cells) - (float(cy) - rad)))
+            c_min = max(0, int(float(cx) - rad))
+            c_max = min(w_cells - 1, int(float(cx) + rad))
+            for rr in range(r_min, r_max + 1):
+                cy_c = (float(h_cells) - 0.5) - float(rr)
+                for cc in range(c_min, c_max + 1):
+                    if not geom.point_free(float(cc) + 0.5, cy_c, clearance=clearance):
                         obs.add((rr, cc))
         return obs
 
@@ -427,6 +554,17 @@ class HierarchicalPlannerCoordinator:
             )
 
         obs_grid = self._geometry_to_obstacles(fin_geom, base_obs, bounds_hw)
+        eval_contract = _build_plan_evaluation(
+            base=fin_conf,
+            waypoints=fin_wps,
+            obstacle_count=len(obs_grid),
+            peer_count=len(peers),
+            speed_limit=fin_lim,
+            clearance=fin_geom.clearance,
+            horizon_steps=max(1, len(fin_wps)),
+            constraints_verified=bool(fin_lim is None or fin_lim >= 0.0),
+            calibration_status="geometric_prior",
+        )
         return HierarchicalPlanDecision(
             mode="continuous_control",
             branch=fin_branch,
@@ -436,7 +574,8 @@ class HierarchicalPlannerCoordinator:
             obstacles=obs_grid,
             bounds_hw=bounds_hw,
             threats=fin_threats,
-            confidence=fin_conf,
+            confidence=eval_contract.outcome_probability,
+            evaluation=eval_contract,
         )
 
     def plan_step(
@@ -494,12 +633,20 @@ class HierarchicalPlannerCoordinator:
                                 assigned_goal_xy = (float(tp[0]), float(tp[1]))
                                 break
                 if assigned_goal_xy is None and avail_ids:
+                    sched_eval = _build_plan_evaluation(
+                        base=0.72 + (0.12 if assigns else 0.0),
+                        peer_count=len(peers),
+                        horizon_steps=max(1, len(assigns)),
+                        constraints_verified=True,
+                        calibration_status="deterministic_constraint",
+                    )
                     return HierarchicalPlanDecision(
                         mode="schedule_only",
                         branch="temporal_milp_scheduler",
                         action_id=avail_ids[0],
                         params=dict(sched_res["solution"]),
-                        confidence=0.92,
+                        confidence=sched_eval.outcome_probability,
+                        evaluation=sched_eval,
                     )
 
         if pose is None:
@@ -565,12 +712,22 @@ class HierarchicalPlannerCoordinator:
                 extra_spheres.append((gx, gy, max(0.5, g_rad)))
                 stop_act = gate.get("wait_action_id")
                 if not has_continuous_actuators and stop_act in avail_set:
+                    wait_p = min(0.95, max(0.6, p_blocked))
+                    wait_eval = _build_plan_evaluation(
+                        base=wait_p,
+                        peer_count=len(peers),
+                        speed_limit=0.0,
+                        horizon_steps=1,
+                        constraints_verified=True,
+                        calibration_status="geometric_prior",
+                    )
                     return HierarchicalPlanDecision(
                         mode="discrete_wait",
                         branch="hierarchical_belief_gate_wait",
                         action_id=stop_act,
                         params=None,
-                        confidence=min(0.95, max(0.6, p_blocked)),
+                        confidence=wait_eval.outcome_probability,
+                        evaluation=wait_eval,
                     )
 
         if len(extra_spheres) != len(geom.spheres):
@@ -591,7 +748,14 @@ class HierarchicalPlannerCoordinator:
                 base_obs=base_obs,
                 bounds_hw=bounds_hw,
                 threats=threats_t,
-                confidence=0.90,
+                confidence=_derive_plan_confidence(
+                    base=0.80,
+                    waypoints=macro_wps,
+                    obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                    peer_count=len(peers),
+                    speed_limit=speed_limit,
+                    clearance=geom.clearance,
+                ),
                 ego_id=ego_id,
                 ego_priority=ego_priority,
                 ego_pos=start_xy,
@@ -668,12 +832,22 @@ class HierarchicalPlannerCoordinator:
                             meta=meta,
                             workspace=workspace,
                         )
+                    sym_eval = _build_plan_evaluation(
+                        base=0.82,
+                        obstacle_count=len(geom.boxes) + len(geom.spheres),
+                        peer_count=len(peers),
+                        clearance=geom.clearance,
+                        horizon_steps=1,
+                        constraints_verified=True,
+                        calibration_status="geometric_prior",
+                    )
                     return HierarchicalPlanDecision(
                         mode="symbolic_action",
                         branch=str(tamp_cmd.get("branch", "tamp_symbolic_action")),
                         action_id=tamp_cmd["action_id"],
                         params=tamp_cmd.get("params"),
-                        confidence=0.90,
+                        confidence=sym_eval.outcome_probability,
+                        evaluation=sym_eval,
                     )
                 if tamp_cmd["mode"] == "motion_waypoints" and has_continuous_actuators:
                     wps = tuple((float(p[0]), float(p[1])) for p in tamp_cmd["waypoints"])
@@ -691,7 +865,14 @@ class HierarchicalPlannerCoordinator:
                         base_obs=base_obs,
                         bounds_hw=bounds_hw,
                         threats=threats_t,
-                        confidence=0.89,
+                        confidence=_derive_plan_confidence(
+                            base=0.81,
+                            waypoints=wps,
+                            obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            speed_limit=speed_limit,
+                            clearance=geom.clearance,
+                        ),
                         ego_id=ego_id,
                         ego_priority=ego_priority,
                         ego_pos=start_xy,
@@ -729,7 +910,14 @@ class HierarchicalPlannerCoordinator:
                         base_obs=base_obs,
                         bounds_hw=bounds_hw,
                         threats=threats_t,
-                        confidence=0.82,
+                        confidence=_derive_plan_confidence(
+                            base=0.72,
+                            waypoints=wps_f,
+                            obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            speed_limit=speed_limit,
+                            clearance=geom.clearance,
+                        ),
                         ego_id=ego_id,
                         ego_priority=ego_priority,
                         ego_pos=start_xy,
@@ -771,7 +959,14 @@ class HierarchicalPlannerCoordinator:
                         base_obs=base_obs,
                         bounds_hw=bounds_hw,
                         threats=threats_t,
-                        confidence=0.88,
+                        confidence=_derive_plan_confidence(
+                            base=0.79,
+                            waypoints=merged_wps,
+                            obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            speed_limit=speed_limit,
+                            clearance=geom.clearance,
+                        ),
                         ego_id=ego_id,
                         ego_priority=ego_priority,
                         ego_pos=start_xy,
@@ -801,7 +996,14 @@ class HierarchicalPlannerCoordinator:
                 base_obs=base_obs,
                 bounds_hw=bounds_hw,
                 threats=threats_t,
-                confidence=0.87,
+                confidence=_derive_plan_confidence(
+                    base=0.78,
+                    waypoints=macro_wps,
+                    obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                    peer_count=len(peers),
+                    speed_limit=speed_limit,
+                    clearance=geom.clearance,
+                ),
                 ego_id=ego_id,
                 ego_priority=ego_priority,
                 ego_pos=start_xy,

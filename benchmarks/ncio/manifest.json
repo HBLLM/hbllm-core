@@ -1,0 +1,24 @@
+{
+  "schema_version": "ncio_corpus_v1",
+  "suite_classification": "parameterized_integrity_regression_suite",
+  "certifies_independent_intelligence": false,
+  "classification_note": "Reclassified per NCIO Final Closure Cycle: tests parameterized integrity invariants across 10 synthetic families; NOT an independent intelligence certification.",
+  "seed": 20261220,
+  "dev_count": 500,
+  "independent_count": 2000,
+  "disjoint_verified": true,
+  "families": [
+    "deduction_zero_conf",
+    "deduction_word_boundary",
+    "induction_calibration",
+    "causal_and_hyperedge",
+    "tenant_isolation_view",
+    "belief_calibration_order",
+    "nan_calibrator_resilience",
+    "plan_confidence_geometry",
+    "optimizer_branch_reloc",
+    "hash_direction_integrity"
+  ],
+  "dev_sha256": "b251c13fd77972829fc8fc44ae861cc835e6cfe540a75e8ed79e479dfcdfbee5",
+  "independent_sha256": "64ced2d4eea64dea35ae0a6710ab81f6dc705db76af8788824f5ed48be34e4a8"
+}

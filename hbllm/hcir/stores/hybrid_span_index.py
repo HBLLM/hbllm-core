@@ -8,6 +8,7 @@ identical pure-Python parity fallback.
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import re
@@ -1066,11 +1067,62 @@ class PythonHybridSpanIndex:
                     candidates.add(str(sid))
 
         qv_norm = _l2_norm(query_vec) if query_vec else 0.0
-        if (q_trim and not q_tokens) or qv_norm > 0.0:
+        if qv_norm > 0.0 and query_vec is not None:
+            # Bound memory during out-of-core dense scan using cursor batches + top-k heap.
+            qv_list = [float(x) for x in query_vec]
+            dense_cap = max(cand_limit, top_k * 8, 64)
+            top_dense: list[tuple[float, str]] = []
+            last_rowid = -1
+            batch_size = 512
+            while True:
+                if doc_filter is not None:
+                    rows = self._conn.execute(
+                        "SELECT rowid, span_id, dense_json, dense_blob FROM hybrid_spans "
+                        "WHERE tenant_id = ? AND active = 1 AND doc_id = ? AND rowid > ? "
+                        "AND (dense_blob IS NOT NULL OR dense_json != '[]') "
+                        "ORDER BY rowid LIMIT ?",
+                        (tenant_id, doc_filter, last_rowid, batch_size),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT rowid, span_id, dense_json, dense_blob FROM hybrid_spans "
+                        "WHERE tenant_id = ? AND active = 1 AND rowid > ? "
+                        "AND (dense_blob IS NOT NULL OR dense_json != '[]') "
+                        "ORDER BY rowid LIMIT ?",
+                        (tenant_id, last_rowid, batch_size),
+                    ).fetchall()
+                if not rows:
+                    break
+                for rowid_val, sid, dense_json, dense_blob in rows:
+                    last_rowid = int(rowid_val)
+                    if dense_blob is not None:
+                        d_arr = array("f")
+                        d_arr.frombytes(bytes(dense_blob))
+                        d_vec: Sequence[float] = d_arr
+                    else:
+                        d_vec = json.loads(dense_json)
+                    if len(d_vec) != len(qv_list) or not d_vec:
+                        continue
+                    dot = math.fsum(a * float(b) for a, b in zip(qv_list, d_vec, strict=False))
+                    d_norm = _l2_norm(d_vec)
+                    if d_norm <= 0.0:
+                        continue
+                    sim = dot / (qv_norm * d_norm)
+                    if not math.isfinite(sim):
+                        continue
+                    item = (sim, str(sid))
+                    if len(top_dense) < dense_cap:
+                        heapq.heappush(top_dense, item)
+                    elif item > top_dense[0]:
+                        heapq.heapreplace(top_dense, item)
+                if len(rows) < batch_size:
+                    break
+            for _, sid in top_dense:
+                candidates.add(sid)
+        elif q_trim and not q_tokens:
             for (sid,) in self._conn.execute(
-                "SELECT span_id FROM hybrid_spans WHERE tenant_id = ? AND active = 1 "
-                "AND (dense_blob IS NOT NULL OR dense_json != '[]' OR ?)",
-                (tenant_id, 1 if (q_trim and not q_tokens) else 0),
+                "SELECT span_id FROM hybrid_spans WHERE tenant_id = ? AND active = 1 LIMIT ?",
+                (tenant_id, cand_limit),
             ).fetchall():
                 candidates.add(str(sid))
 

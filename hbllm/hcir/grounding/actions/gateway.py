@@ -68,6 +68,7 @@ class ActionValidationGateway:
             "expires_at": val.expires_at,
             "requires_human_confirmation": val.requires_human_confirmation,
             "is_authorized": val.is_authorized,
+            "approval_ticket_id": val.approval_ticket_id,
         }
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hmac.new(self._hmac_secret, canonical, hashlib.sha256).hexdigest()
@@ -204,7 +205,7 @@ class ActionValidationGateway:
         *,
         human_confirmed: bool = False,
         approval_ticket_id: str = "",
-        tenant_id: str = "",
+        tenant_id: str = "default",
         principal_id: str = "",
     ) -> ActionExecutionRecord:
         """Transitions action to DISPATCHED state if bound, unexpired, unused, and authorized."""
@@ -249,11 +250,7 @@ class ActionValidationGateway:
             payload
         ):
             binding_errors.append("Rendered payload digest missing or mutated after validation")
-        if validation.tenant_id not in ("", "default") and tenant_id != validation.tenant_id:
-            binding_errors.append(
-                f"validation tenant '{validation.tenant_id}' mismatches dispatch tenant '{tenant_id}'"
-            )
-        elif tenant_id and validation.tenant_id and tenant_id != validation.tenant_id:
+        if validation.tenant_id and tenant_id != validation.tenant_id:
             binding_errors.append(
                 f"validation tenant '{validation.tenant_id}' mismatches dispatch tenant '{tenant_id}'"
             )
@@ -482,7 +479,10 @@ class CommunicationValidationGateway:
         payload: RenderedActionPayload,
     ) -> CommunicationValidationResult:
         reasons: list[str] = []
-        text = str(payload.payload_data.get("utterance_text", ""))
+        raw_utt = payload.payload_data.get("utterance_text")
+        if raw_utt is None:
+            raw_utt = payload.payload_data.get("text", "")
+        text = str(raw_utt)
 
         if len(text) > self._max_len:
             reasons.append(f"Utterance length {len(text)} exceeds maximum limit {self._max_len}")

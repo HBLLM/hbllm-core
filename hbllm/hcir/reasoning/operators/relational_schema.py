@@ -243,16 +243,20 @@ class RelationalSchemaInducer:
         self,
         pred_strings: list[str],
         entity_types: dict[str, str] | None = None,
+        *,
+        shared_var_map: dict[str, str] | None = None,
+        shared_var_types: dict[str, str] | None = None,
     ) -> tuple[list[FirstOrderPredicate], dict[str, str], list[PredicateTerm]]:
         """Convert list of ground condition strings into typed variabilized predicates."""
         types = entity_types or {}
-        var_map: dict[str, str] = {}  # ground_name -> "?var_name"
-        var_types: dict[str, str] = {}  # "?var_name" -> "Type"
+        var_map: dict[str, str] = shared_var_map if shared_var_map is not None else {}
+        var_types: dict[str, str] = shared_var_types if shared_var_types is not None else {}
         predicates: list[FirstOrderPredicate] = []
 
-        # 1. Identify all ground arguments and allocate variable names
-        var_counter = 1
-        for s in pred_strings:
+        # 1. Identify all ground arguments and allocate variable names without resetting
+        var_counter = len(var_map) + 1
+        ordered_strings = sorted(pred_strings)
+        for s in ordered_strings:
             p = FirstOrderPredicate.from_string(s)
             for term in p.terms:
                 if not term.is_variable and term.name not in var_map:
@@ -262,8 +266,8 @@ class RelationalSchemaInducer:
                     var_types[var_name] = t_type
                     var_counter += 1
 
-        # 2. Re-create predicates with variables substituted
-        for s in pred_strings:
+        # 2. Re-create predicates with shared variables substituted
+        for s in ordered_strings:
             p = FirstOrderPredicate.from_string(s)
             new_terms: list[PredicateTerm] = []
             for term in p.terms:
@@ -310,10 +314,18 @@ class RelationalSchemaInducer:
             if any(t.name in delta_entities for t in p.terms) or not p.terms:
                 relevant_pre.append(c)
 
-        # 3. Variabilize the transition components
-        var_pre, var_map_pre, params = self._variabilize(relevant_pre, entity_types)
-        var_add, _, _ = self._variabilize(list(added), entity_types)
-        var_del, _, _ = self._variabilize(list(deleted), entity_types)
+        # 3. Variabilize transition components with ONE shared variable table across pre/add/del
+        shared_map: dict[str, str] = {}
+        shared_types: dict[str, str] = {}
+        var_pre, _var_map_pre, _ = self._variabilize(
+            relevant_pre, entity_types, shared_var_map=shared_map, shared_var_types=shared_types
+        )
+        var_add, _, _ = self._variabilize(
+            list(added), entity_types, shared_var_map=shared_map, shared_var_types=shared_types
+        )
+        var_del, _, params = self._variabilize(
+            list(deleted), entity_types, shared_var_map=shared_map, shared_var_types=shared_types
+        )
 
         # Normalize schema signature
         action_base = action_name.split("(")[0].strip()
