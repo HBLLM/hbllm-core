@@ -11,6 +11,7 @@ Isolates all SQLite access inside ``hbllm/hcir/stores/`` (ADLI-037) and enforces
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import sqlite3
@@ -23,12 +24,59 @@ from typing import Any
 from hbllm.persistence.sqlite_profiles import open_connection
 
 
+class SingleWriterGuard:
+    """Process-level non-blocking exclusive lock enforcing single-writer local profile (ADLI-028)."""
+
+    def __init__(self, lock_path: str | Path) -> None:
+        self._lock_path = Path(lock_path)
+        self._fh: Any = None
+
+    def acquire(self) -> None:
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = self._lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            fh.close()
+            raise RuntimeError(
+                f"Single-writer lock already held for '{self._lock_path}'; "
+                "multi-process writers are unsupported on local SQLite profile."
+            ) from exc
+        self._fh = fh
+
+    def release(self) -> None:
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+    def __enter__(self) -> SingleWriterGuard:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.release()
+
+
 class LearnerInboxStore:
     """Durable SQLite-backed inbox, support ledger, and revocation store for ``LibraryLearner``."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, enforce_single_writer: bool = False) -> None:
         self._db_path = Path(db_path)
+        self._writer_guard: SingleWriterGuard | None = None
+        if enforce_single_writer:
+            guard = SingleWriterGuard(f"{self._db_path}.writer.lock")
+            guard.acquire()
+            self._writer_guard = guard
         self._init_schema()
+
+    def close(self) -> None:
+        """Release any held single-writer lock cleanly."""
+        if self._writer_guard is not None:
+            self._writer_guard.release()
+            self._writer_guard = None
 
     @property
     def db_path(self) -> Path:

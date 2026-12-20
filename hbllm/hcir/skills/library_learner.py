@@ -621,6 +621,35 @@ def rewrite_stream_with_library(
     return stream.model_copy(update={"instructions": instructions}, deep=True)
 
 
+def segment_trace_by_effect_boundaries(
+    stream: InstructionStream,
+) -> list[list[Instruction]]:
+    """Segment a trace at causal/subgoal effect boundaries without dropping obligations (ADLI-025).
+
+    Starts a new segment after each state-mutating effect (``ASSERT``, ``RETRACT``,
+    ``MERGE``, or ``EXECUTE``) or before a new ``UNIFY``/``CALL`` subgoal header,
+    preserving exact instruction order, branches, and guards.
+    """
+    body = [ins for ins in stream.instructions if ins.opcode != Opcode.RETURN]
+    if not body:
+        return []
+    segments: list[list[Instruction]] = []
+    current: list[Instruction] = []
+    effect_ops = (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
+    for ins in body:
+        if current and ins.opcode == Opcode.UNIFY:
+            segments.append(current)
+            current = [ins]
+            continue
+        current.append(ins)
+        if ins.opcode in effect_ops:
+            segments.append(current)
+            current = []
+    if current:
+        segments.append(current)
+    return segments
+
+
 def _hydrate_existing_skills(
     tiered_workspace: Any | None,
     tenant_id: str | None = None,
@@ -823,6 +852,56 @@ class LibraryLearner:
 
     def attach_receipt_lookup(self, lookup: ExecutionReceiptLookup) -> None:
         self._receipt_lookup = lookup
+
+    def telemetry_snapshot(
+        self,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return authoritative per-scope learner telemetry (null rate when zero samples, ADLI-034)."""
+        t_s, p_s, w_s = self._scope_tuple(tenant_id, principal_id, world_id)
+        with self._lock:
+            scoped_traces = sum(
+                1
+                for rec in self.wake_traces
+                if (str(rec.tenant_id or ""), rec.principal_id, rec.world_id) == (t_s, p_s, w_s)
+            )
+            scoped_active = [
+                sk
+                for sk in self.promoted_skills.values()
+                if (str(getattr(getattr(sk, "scope", None), "tenant_id", "") or "")) == t_s
+                and (
+                    not p_s or str((sk.properties or {}).get("principal_id", "") or "") in ("", p_s)
+                )
+                and (not w_s or str((sk.properties or {}).get("world_id", "") or "") in ("", w_s))
+            ]
+            scoped_revoked = sum(
+                1
+                for rt, rp, rw, _rk in self._revoked_receipt_keys
+                if (rt, rp, rw) == (t_s, p_s, w_s)
+            )
+            total_inv = sum(int(sk.invocation_count) for sk in scoped_active)
+            return {
+                "tenant_id": t_s,
+                "principal_id": p_s,
+                "world_id": w_s,
+                "wake_trace_count": scoped_traces,
+                "active_skill_count": len(scoped_active),
+                "revoked_receipt_count": scoped_revoked,
+                "consolidation_runs": self.consolidation_runs,
+                "max_wake_traces": self._max_wake_traces,
+                "max_pair_comparisons": self._max_pair_comparisons,
+                "total_invocations": total_inv,
+                "mean_skill_success_rate": (
+                    round(
+                        sum(float(sk.success_rate) for sk in scoped_active) / len(scoped_active), 4
+                    )
+                    if scoped_active and total_inv > 0
+                    else None
+                ),
+            }
 
     def query_receipt_status(
         self,

@@ -114,6 +114,18 @@ async def studio_learning() -> Any:
     result["learner"]["cluster_stats"] = cluster_stats
     result["learner"]["cluster_labels"] = cluster_labels
 
+    # ── Scoped ADLI learning telemetry (ADLI-034: null rate when zero samples) ──
+    lib_learner = node_map.get("LibraryLearner")
+    if lib_learner is not None and callable(getattr(lib_learner, "telemetry_snapshot", None)):
+        result["learning_telemetry"] = lib_learner.telemetry_snapshot()
+    else:
+        result["learning_telemetry"] = {
+            "status": "unavailable",
+            "wake_trace_count": 0,
+            "active_skill_count": 0,
+            "mean_skill_success_rate": None,
+        }
+
     return result
 
 

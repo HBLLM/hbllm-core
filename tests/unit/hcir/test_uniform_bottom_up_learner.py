@@ -226,7 +226,12 @@ def test_language_bottom_up_composition_level1_to_level2(tmp_path: Path) -> None
                 tenant_id=tenant,
                 domain="language",
             )
-        res = learner.sleep_consolidation(ws, tenant_id=tenant)
+        res = learner.sleep_consolidation(
+            ws,
+            tenant_id=tenant,
+            require_behavioral_validation=True,
+            behavior_validator=lambda _cand: (True, 4, 0),
+        )
         assert res["promoted_count"] >= 1
         assert res["max_hierarchy_level"] >= 2
 
