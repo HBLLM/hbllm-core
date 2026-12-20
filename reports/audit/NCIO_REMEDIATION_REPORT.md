@@ -18,4 +18,6 @@ All changes strengthen and integrate HBLLM's existing Pure-HCIR cognitive archit
    - **Benchmarks & Disjoint Corpus:** `protocol.py` consistent cross-seed transfer denominator, `profiler.py` & `runner.py` event-driven (`asyncio.Event`) throughput timing (no sleep inside timed loops), `bench_cognitive.py` honest comparison labels, and frozen disjoint **500-dev + 2,000-independent** NCIO integrity corpus (`benchmarks/ncio/`).
 
 ### Residual Open Note
-- **NCIO-012 (`PARTIAL`):** `verified_correct` reliability gate and Kahn topological prerequisite DAG are both verified fixed; replacing the placeholder expected-information-gain heuristic with learned VOI remains future work (out of scope for CRASP Phase 1).
+- **NCIO-012 (`VERIFIED_FIXED`):** Completed with hierarchical Empirical Bayes VOI learning (`record_information_gain`, `get_expected_info_gain`, `UnifiedReasoningRuntime._compute_observed_info_gain`), verified alongside `verified_correct` reliability gating and Kahn topological prerequisite ordering.
+- **Full `plugins/` Suite:** Verified passing (**359 passed, 0 failed**).
+- **Tooling Note (`graphify update .`):** Added `.graphifyignore` excluding `target/`, `.venv/`, `graphify-out/`, `checkpoints/`, `reports/dev/`, `reports/profile/`, caches, and binaries. Upstream `graphify` (`detect.py`) still times out due to linear/quadratic per-file ignore evaluation in Python 3.14; `graphify-out/graph.json` remains at its Dec 17 build.

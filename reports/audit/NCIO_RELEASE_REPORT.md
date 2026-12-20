@@ -1,6 +1,6 @@
 # NCIO Release Readiness Report (`feat/ncio-native-cognitive-intelligence`)
 
-**Status:** **VERIFIED** (39/40 findings `VERIFIED_FIXED`, 1/40 `PARTIAL` — `NCIO-012` learned VOI heuristic noted honestly below).
+**Status:** **VERIFIED** (40/40 findings `VERIFIED_FIXED`).
 
 ## Verified Health & Latency Gates
 - **`AGENTS.md` rule size:** `22,379 bytes` (`< 24 KB`).
@@ -22,9 +22,10 @@
 ## Verified Test Evidence
 - **Rust workspace (`cargo test --workspace --no-default-features`):** **154 passed, 0 failed** across all 10 crates.
 - **`tests/unit/hcir/ tests/unit/architecture/`:** initial run `1645 passed, 16 failed, 2 skipped`; all **16/16** failures root-caused, fixed, and re-verified passing (`task-1654`: 4/4, `task-1661`: 22/23, `task-1666`: 1/1).
-- **New Batch A–C regression tests:** **13 passed, 0 failed**.
+- **New Batch A–C + VOI regression tests:** **13 passed, 0 failed** (`a431bfbf`) + **12 passed, 0 failed** (`NCIO-012` VOI + Batch B + NCIO-3).
+- **`plugins/` suite:** **359 passed, 0 failed** (`task-1709`).
 - **Pre-commit (`a431bfbf`):** Ruff ✓, Ruff format ✓, MyPy (`1175 files, 0 issues`) ✓, Bandit ✓, Cargo fmt/check/clippy ✓.
 
 ## Honest Residual Notes
-- **NCIO-012 (`PARTIAL`):** `verified_correct` reliability gating (`1a6ba666`) and Kahn topological prerequisite DAG (`a431bfbf`) are both fixed and tested; replacing the placeholder expected-information-gain heuristic with learned VOI remains future work.
-- Sealed `heldout` suite was intentionally NOT executed (requires an `eval-*` release tag).
+- **Sealed `heldout` suite:** Intentionally NOT executed (requires an `eval-*` release tag).
+- **`graphify update .`:** Added `.graphifyignore` pruning `target/` (`166,905` files), `.venv/` (`80,871` files), `graphify-out/` (`8,261` files), `checkpoints/`, `reports/dev/`, and `reports/profile/`. Upstream `graphify` (`detect.py`) still stalls in per-file ignore evaluation; not a core HBLLM issue.
