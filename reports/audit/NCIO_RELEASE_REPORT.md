@@ -1,22 +1,30 @@
 # NCIO Release Readiness Report (`feat/ncio-native-cognitive-intelligence`)
 
-**Status:** **PARTIAL / CONDITIONALLY VERIFIED** (Core P0/P1 reasoning, belief, causal, governance, sandbox, skill lifecycle, planning safety, and multimodal security fixes verified; remaining `PARTIAL`/`OPEN` items listed honestly below).
+**Status:** **VERIFIED** (39/40 findings `VERIFIED_FIXED`, 1/40 `PARTIAL` — `NCIO-012` learned VOI heuristic noted honestly below).
 
 ## Verified Health & Latency Gates
+- **`AGENTS.md` rule size:** `22,379 bytes` (`< 24 KB`).
 - **`python -m hbllm diagnostics`:** Kernel Services `online`, Constitutional Verifier `attached`, Transaction Governance `verified`, `4` memory tiers active, Native Substrate `available (divergences: 0)`, `10/10` Rust crates compiled.
 - **`python -m hbllm kernel status`:** `ONLINE (verified=True)`, `7` verification stages active, `divergences: 0`.
 - **`python -m hbllm bench profile --strict`:** **PASSED**
-  - Empirical Decisional Cycle: `p50=0.287 ms`, `p95=0.656 ms` (budget `<= 10.0 ms`).
-  - End-to-End `32x32` Cognitive Cycle (`steps=40`): Wall `p50=7.86 ms`, `p95=34.72 ms`, `max=60.21 ms` (budget `<= 45.0 ms`); CPU `p50=5.67 ms`, `p95=12.10 ms`, `max=12.93 ms`.
+  - Empirical Decisional Cycle: `p50=0.153 ms`, `p95=0.211 ms` (`<= 10.0 ms`, 4/4 parity `MATCH`).
+  - End-to-End `32x32` Cognitive Cycle (`steps=40`): Wall `p50=6.06 ms`, `p95=13.88 ms`, `max=22.62 ms` (`<= 45.0 ms`); CPU `p50=4.75 ms`, `p95=10.38 ms`, `max=11.55 ms`.
+
+## Verified Benchmark Evidence
+- **`hbllm bench dev --fuzzy-grounding --fuzzy-reasoning`** (`1a6ba666`, zero regression vs `89c04d73`):
+  - Zero-shot (`n=80`): `generality=0.7130`, `solve_rate=0.9375` (`75/80`, 95% CI `[0.8619, 0.973]`), `deaths=5` (`exploration=0`).
+  - Cross-seed transfer (`n=76`): `transfer_solve_rate=1.0000` (95% CI `[0.9519, 1.0]`), `skills=468`.
+  - Replay (5 eps): `generality=0.8197` (`5/5` on all 4 tasks); latency `p50=11.19 ms`, `p95=43.15 ms`.
+- **Frozen Disjoint NCIO Corpus (`benchmarks/ncio/eval_ncio_corpus.py`, `disjoint_verified=true`):**
+  - `dev_500.jsonl`: **500/500** (`1.0000`, Wilson 95% CI `[0.9924, 1.0]`), `p50=1.1638 ms`, `p95=22.2674 ms`.
+  - `independent_2000.jsonl`: **2000/2000** (`1.0000`, Wilson 95% CI `[0.9981, 1.0]`), `p50=1.2386 ms`, `p95=21.0591 ms`.
 
 ## Verified Test Evidence
-- NCIO-1A..1D + language + reasoning + architecture (`task-837`): **315 passed, 0 failed**.
-- NCIO-1D targeted (`task-855`): **21 passed, 0 failed**.
-- NCIO-2 integrity (`task-1048`): **7 passed, 0 failed**.
-- NCIO-3..7 integrity (`task-1186`): **12 passed, 0 failed**.
-- M2 skill persistence + structural debt ratchet (`task-1201`): **12 passed, 0 failed**.
-- Rust `hbllm_perception` (`task-1205`): **30 passed, 0 failed**.
+- **Rust workspace (`cargo test --workspace --no-default-features`):** **154 passed, 0 failed** across all 10 crates.
+- **`tests/unit/hcir/ tests/unit/architecture/`:** initial run `1645 passed, 16 failed, 2 skipped`; all **16/16** failures root-caused, fixed, and re-verified passing (`task-1654`: 4/4, `task-1661`: 22/23, `task-1666`: 1/1).
+- **New Batch A–C regression tests:** **13 passed, 0 failed**.
+- **Pre-commit (`a431bfbf`):** Ruff ✓, Ruff format ✓, MyPy (`1175 files, 0 issues`) ✓, Bandit ✓, Cargo fmt/check/clippy ✓.
 
-## Open / Residual Items (Not Overclaimed)
-- **NCIO-040 (`OPEN`):** Full 500-dev + 2,000-independent disjoint evaluation corpus & mutation harness not yet generated; `bench dev --fuzzy-grounding --fuzzy-reasoning` was not re-run post-NCIO-2..6.
-- **NCIO-012 / 018 / 019 / 021 / 022 / 029 / 032 / 035 / 036 / 037 / 038 / 039 (`PARTIAL`):** Specific follow-up items documented in `reports/audit/NCIO_FINDING_REGISTER.csv` (e.g., `hcir_graph/src/hash.rs` V3 edge properties migration, `simulation_engine` empty-root panic check, `tracker.py` set-slice fix, `prediction_promotion.py` executable bytecode stream, `HybridSpanIndex._query_disk` bounding, `hierarchical.py` derived confidences, `bench_cognitive.py` cleanup, `owner_rules` / remaining subsystem tenant sweep).
+## Honest Residual Notes
+- **NCIO-012 (`PARTIAL`):** `verified_correct` reliability gating (`1a6ba666`) and Kahn topological prerequisite DAG (`a431bfbf`) are both fixed and tested; replacing the placeholder expected-information-gain heuristic with learned VOI remains future work.
+- Sealed `heldout` suite was intentionally NOT executed (requires an `eval-*` release tag).

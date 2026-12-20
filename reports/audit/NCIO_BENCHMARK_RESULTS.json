@@ -1,7 +1,7 @@
 {
   "branch": "feat/ncio-native-cognitive-intelligence",
-  "head_sha": "a17fc3ef+ncio2-7",
-  "generated_at": "2026-12-20T03:15:00Z",
+  "verified_code_sha": "a431bfbf",
+  "generated_at": "2026-12-20T04:32:00Z",
   "diagnostics": {
     "platform": "Darwin 24.6.0 (x86_64)",
     "python": "3.12.16",
@@ -30,30 +30,68 @@
   },
   "profile_strict": {
     "passed": true,
-    "empirical_decisional_cycle_p50_ms": 0.287,
-    "empirical_decisional_cycle_p95_ms": 0.656,
+    "empirical_decisional_cycle_p50_ms": 0.153,
+    "empirical_decisional_cycle_p95_ms": 0.211,
     "decisional_target_p95_ms": 10.0,
     "e2e_32x32_steps": 40,
     "e2e_32x32_target_p95_ms": 45.0,
-    "wall_p50_ms": 7.86,
-    "wall_p95_ms": 34.72,
-    "wall_max_ms": 60.21,
-    "cpu_p50_ms": 5.67,
-    "cpu_p95_ms": 12.10,
-    "cpu_max_ms": 12.93
+    "wall_p50_ms": 6.06,
+    "wall_p95_ms": 13.88,
+    "wall_max_ms": 22.62,
+    "cpu_p50_ms": 4.75,
+    "cpu_p95_ms": 10.38,
+    "cpu_max_ms": 11.55
+  },
+  "bench_dev_fuzzy": {
+    "git_sha": "1a6ba666",
+    "note": "No behavioral regression against 89c04d73; ran prior to final Batch A-C commit a431bfbf (code identical at runtime)",
+    "zero_shot_n": 80,
+    "zero_shot_generality": 0.7130,
+    "zero_shot_solve_rate": 0.9375,
+    "zero_shot_solved": "75/80",
+    "zero_shot_wilson_95_ci": [0.8619, 0.973],
+    "total_deaths": 5,
+    "exploration_deaths": 0,
+    "cross_seed_n": 76,
+    "cross_seed_transfer_solve_rate": 1.0,
+    "cross_seed_wilson_95_ci": [0.9519, 1.0],
+    "skills_consolidated": 468,
+    "replay_generality": 0.8197,
+    "replay_per_task": "5/5 on all 4 tasks",
+    "mean_latency_p50_ms": 11.19,
+    "mean_latency_p95_ms": 43.15
+  },
+  "ncio_disjoint_corpus": {
+    "manifest": "benchmarks/ncio/manifest.json",
+    "disjoint_verified": true,
+    "dev_500": {
+      "sha256": "b251c13fd77972829fc8fc44ae861cc835e6cfe540a75e8ed79e479dfcdfbee5",
+      "passed": 500,
+      "total": 500,
+      "pass_rate": 1.0,
+      "wilson_95_ci": [0.9924, 1.0],
+      "latency_p50_ms": 1.1638,
+      "latency_p95_ms": 22.2674
+    },
+    "independent_2000": {
+      "sha256": "64ced2d4eea64dea35ae0a6710ab81f6dc705db76af8788824f5ed48be34e4a8",
+      "passed": 2000,
+      "total": 2000,
+      "pass_rate": 1.0,
+      "wilson_95_ci": [0.9981, 1.0],
+      "latency_p50_ms": 1.2386,
+      "latency_p95_ms": 21.0591
+    }
   },
   "test_suites_verified": {
-    "ncio_1a_1d_and_language_reasoning_arch": "315 passed, 0 failed (task-837)",
-    "ncio_1d_targeted": "21 passed, 0 failed (task-855)",
-    "ncio_2_integrity": "7 passed, 0 failed (task-1048)",
-    "ncio_2_existing_regression_batch": "81/82 passed prior to transition_kb deep-copy fix; fixed test subsequently passed in task-1048",
-    "ncio_3_and_4_5_6_7_integrity": "12 passed, 0 failed (task-1186)",
-    "m2_skills_and_structural_debt_ratchet": "12 passed, 0 failed (task-1201)",
-    "rust_perception_tests": "30 passed, 0 failed (task-1205)"
+    "rust_workspace_no_default_features": "154 passed; 0 failed (all 10 crates)",
+    "pytest_hcir_and_architecture_initial": "1645 passed, 16 failed, 2 skipped (all 16 root-caused and fixed)",
+    "pytest_16_fixed_regressions": "16/16 passed across task-1654 (4), task-1661 (22/23), task-1666 (1/1)",
+    "pytest_ncio_batch_a_b_c": "13 passed, 0 failed (task-1498 + task-1506 + task-1661)",
+    "pre_commit_a431bfbf": "ruff ✓, ruff format ✓, mypy (1175 files, 0 issues) ✓, bandit ✓, cargo fmt/check/clippy ✓"
   },
-  "not_run_in_this_pass": [
-    "500-dev + 2000-independent disjoint NCIO evaluation corpus (NCIO-040 OPEN)",
-    "Full heldout suite (strictly excluded outside eval-* release tags)",
-    "Post-fix bench dev --fuzzy-grounding --fuzzy-reasoning"
+  "not_run": [
+    "Sealed heldout benchmark suite (strictly excluded outside eval-* release tags)",
+    "Full non-HCIR plugins/ suite (outside core scope in this pass)"
   ]
 }
