@@ -170,10 +170,13 @@ async def test_epistemic_curiosity_neuromodulation_feedback_loop() -> None:
     assert ctrl.should_research("quantum_optics", uncertainty=0.65) is True
 
     baseline_da = neuro.state.dopamine
+    baseline_ach = neuro.state.acetylcholine
     res = await ctrl.research_concept("quantum_optics", uncertainty=0.65)
     assert res.researched is True
     assert res.propositions_ingested == 2
-    assert neuro.state.dopamine > baseline_da
+    # ADLI-014: unverified web snippet ingestion is testimony, NOT dopamine reward.
+    assert neuro.state.dopamine == baseline_da
+    assert neuro.state.acetylcholine > baseline_ach
 
     # Failed lookup raises novelty instead of reward
     fail_neuro = NeuromodulationEngine()

@@ -274,17 +274,19 @@ class ExecutiveRuntime:
         if fb is not None:
             fb.attach_library_learner(learner)
 
-    def _run_guarded(self, label: str, fn: Any) -> None:
+    def _run_guarded(self, label: str, fn: Any) -> tuple[bool, Any, str]:
         try:
-            fn()
+            res = fn()
+            return True, res, ""
         except Exception as exc:
-            logger.debug("%s error during offline consolidation: %s", label, exc)
+            logger.warning("%s error during offline consolidation: %s", label, exc)
+            return False, None, str(exc)
 
     async def run_offline_consolidation(self) -> Any | None:
-        """Execute an offline idle consolidation cycle.
+        """Execute an offline idle consolidation cycle with honest stage/commit accounting.
 
         Executes:
-        1. Hippocampal replay of recent episodic traces
+        1. Hippocampal replay of recent verified episodic traces (never positive reward on unknown)
         2. Concept maintenance (splits/merges) in ConceptLearner
         3. Schema and hypothesis pruning in HCIRSymbolicWorldTheory
         4. Procedural skill & wake-sleep DreamCoder anti-unification consolidation
@@ -306,33 +308,62 @@ class ExecutiveRuntime:
             consolidation_factor = float(neuromod.get_consolidation_aggressiveness())
             replay_window = max(1, min(8, round(3 * consolidation_factor)))
 
+        stage_outcomes: dict[str, dict[str, Any]] = {}
+        had_failure = False
+
         try:
-            # 1. Hippocampal replay & mPFC schema consolidation (CLS)
+            # 1. Hippocampal replay & mPFC schema consolidation (CLS) — ADLI-009:
+            # Only replay verified successful trajectories with positive reward; never assign
+            # terminal_reward=1.0 to arbitrary past_episodes.
             if isinstance(self._episodic_cortex, Replayable):
 
-                def _replay_step() -> None:
-                    trajs = getattr(
-                        self._episodic_cortex, "successful_trajectories", []
-                    ) or getattr(self._episodic_cortex, "past_episodes", [])
+                def _replay_step() -> int:
+                    succ_trajs = (
+                        getattr(self._episodic_cortex, "successful_trajectories", None) or []
+                    )
                     mpfc = getattr(self._engine, "mpfc_schema_engine", None)
-                    for traj in trajs[-replay_window:]:
-                        if traj:
-                            self._episodic_cortex.replay_forward_and_reverse(
-                                traj, terminal_reward=1.0
-                            )
-                            if mpfc is not None:
-                                mpfc.consolidate_replayed_trajectory(traj, terminal_reward=1.0)
+                    replayed = 0
+                    for traj in succ_trajs[-replay_window:]:
+                        if not traj:
+                            continue
+                        raw_reward = getattr(traj, "terminal_reward", 1.0)
+                        try:
+                            rew = float(raw_reward)
+                        except (TypeError, ValueError):
+                            rew = 0.0
+                        if rew <= 0.0:
+                            continue
+                        self._episodic_cortex.replay_forward_and_reverse(traj, terminal_reward=rew)
+                        if mpfc is not None:
+                            mpfc.consolidate_replayed_trajectory(traj, terminal_reward=rew)
+                        replayed += 1
+                    return replayed
 
-                self._run_guarded("Hippocampal replay", _replay_step)
+                ok, val, err = self._run_guarded("Hippocampal replay", _replay_step)
+                stage_outcomes["hippocampal_replay"] = {
+                    "ok": ok,
+                    "replayed": val or 0,
+                    "error": err,
+                }
+                if not ok:
+                    had_failure = True
 
             # 2. Concept maintenance
             if isinstance(self._concept_learner, ConceptMaintainable):
-                self._run_guarded("Concept maintenance", self._concept_learner.maintain)
+                ok, _, err = self._run_guarded(
+                    "Concept maintenance", self._concept_learner.maintain
+                )
+                stage_outcomes["concept_maintenance"] = {"ok": ok, "error": err}
+                if not ok:
+                    had_failure = True
 
             # 3. Schema pruning
             theory = getattr(self._engine, "symbolic_theory", None)
             if isinstance(theory, Prunable):
-                self._run_guarded("Schema pruning", theory.prune_stale_hypotheses)
+                ok, _, err = self._run_guarded("Schema pruning", theory.prune_stale_hypotheses)
+                stage_outcomes["schema_pruning"] = {"ok": ok, "error": err}
+                if not ok:
+                    had_failure = True
 
             # 4. Procedural skill, option consolidation, & DreamCoder sleep library learning
             if self._engine is not None:
@@ -348,14 +379,17 @@ class ExecutiveRuntime:
                             ):
                                 wm.register_procedural_skill(oid, fn())
 
-                    self._run_guarded("Procedural skill consolidation", _proc_step)
+                    ok, _, err = self._run_guarded("Procedural skill consolidation", _proc_step)
+                    stage_outcomes["procedural_skills"] = {"ok": ok, "error": err}
+                    if not ok:
+                        had_failure = True
 
             learner = self._library_learner or (
                 getattr(self._engine, "library_learner", None) if self._engine else None
             )
             if isinstance(learner, SleepConsolidatable):
 
-                def _sleep_step() -> None:
+                def _sleep_step() -> Any:
                     if self._episodic_cortex is not None and callable(
                         ingest_fn := getattr(learner, "ingest_episodic_trajectories", None)
                     ):
@@ -363,18 +397,38 @@ class ExecutiveRuntime:
                             getattr(self._episodic_cortex, "successful_trajectories", None) or [],
                             abstract_surface=True,
                         )
-                    learner.sleep_consolidation(
+                    return learner.sleep_consolidation(
                         self._services.tiered_workspace or self._services.workspace,
                         tenant_id=self._state.tenant_id,
                     )
 
-                self._run_guarded("Library learning sleep consolidation", _sleep_step)
+                ok, sleep_res, err = self._run_guarded(
+                    "Library learning sleep consolidation", _sleep_step
+                )
+                commit_rej = bool(
+                    isinstance(sleep_res, dict) and sleep_res.get("commit_rejected", False)
+                )
+                rb_failed = bool(
+                    isinstance(sleep_res, dict) and sleep_res.get("rollback_failed", False)
+                )
+                stage_ok = ok and not commit_rej and not rb_failed
+                stage_outcomes["library_learning"] = {
+                    "ok": stage_ok,
+                    "commit_rejected": commit_rej,
+                    "rollback_failed": rb_failed,
+                    "error": err,
+                }
+                if not stage_ok:
+                    had_failure = True
 
             # 5. Memory hygiene & principled forgetting
             if self._services.tiered_workspace is not None:
-                self._run_guarded(
+                ok, _, err = self._run_guarded(
                     "Memory hygiene", self._services.tiered_workspace.run_memory_hygiene_cycle
                 )
+                stage_outcomes["memory_hygiene"] = {"ok": ok, "error": err}
+                if not ok:
+                    had_failure = True
 
             # 6. Propose and commit consolidation state
             dest_ws = None
@@ -387,6 +441,7 @@ class ExecutiveRuntime:
                 dest_ws = self._services.workspace
 
             tx = None
+            commit_ok = True
             if dest_ws is not None:
                 ops: list[Any] = []
                 if isinstance(self._engine, Consolidatable):
@@ -406,6 +461,7 @@ class ExecutiveRuntime:
                         "timestamp": time.time(),
                         "consolidation_index": self._consolidation_count + 1,
                         "cycle_count": self._state.cycle_count,
+                        "partial_failure": had_failure,
                     },
                 )
                 ops.append(
@@ -439,23 +495,35 @@ class ExecutiveRuntime:
                                 nd["scope"] = dict(target_scope)
                 batch_size = 400
                 for i in range(0, len(ops), batch_size):
-                    tx = dest_ws.commit_operations(
+                    batch_tx = dest_ws.commit_operations(
                         ops[i : i + batch_size],
                         author="offline_consolidation",
                         grant=grant,
                         tenant_id=self._state.tenant_id,
                     )
-                if tiered is not None:
+                    tx = batch_tx
+                    if getattr(batch_tx, "is_committed", False) is not True:
+                        commit_ok = False
+                        had_failure = True
+                        break
+                if commit_ok and tiered is not None:
                     tiered.notify_commit()
 
-            self._consolidation_count += 1
-            self._is_idle_consolidated = True
+            if commit_ok and not had_failure:
+                self._consolidation_count += 1
+                self._is_idle_consolidated = True
+                event_name = "offline_consolidation_completed"
+            else:
+                self._is_idle_consolidated = False
+                event_name = "offline_consolidation_partial_or_failed"
 
             journal_data: dict[str, Any] = {
-                "event": "offline_consolidation_completed",
+                "event": event_name,
                 "consolidation_count": self._consolidation_count,
                 "replay_window": replay_window,
                 "transaction_id": getattr(tx, "id", ""),
+                "commit_ok": commit_ok,
+                "stages": stage_outcomes,
             }
             if neuromod is not None:
                 journal_data["neuromodulation"] = neuromod.state.to_dict()
@@ -467,8 +535,10 @@ class ExecutiveRuntime:
             )
 
             logger.info(
-                "Offline consolidation #%d committed (author='offline_consolidation')",
+                "Offline consolidation event=%s #%d (commit_ok=%s, author='offline_consolidation')",
+                event_name,
                 self._consolidation_count,
+                commit_ok,
             )
             return tx
         finally:

@@ -424,7 +424,7 @@ class LargeIOService:
         agg_pattern: str | None = None,
         audit_rules: Sequence[tuple[str, str]] = (),
         seed_symbols: Sequence[str] = (),
-        use_transducer: bool = True,
+        use_transducer: bool = False,
     ) -> dict[str, Any]:
         """Navigate *doc_id* via P2 ContextNavigatorOperator and optionally realize via provider."""
         nav_mode = (
@@ -503,7 +503,7 @@ class LargeIOService:
         session_id: str = "default",
         doc_id: str | None = None,
         mode: NavigatorTaskMode | str = NavigatorTaskMode.LOCAL,
-        use_transducer: bool = True,
+        use_transducer: bool = False,
     ) -> dict[str, Any]:
         """Auto-route an oversized chat/API prompt natively through P0–P2 (+ optional P4)."""
         body = text

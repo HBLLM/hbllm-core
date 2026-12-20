@@ -50,7 +50,7 @@ class ChatResponse(BaseModel):
     correlation_id: str
     response_text: str
     source_node: str = "decision"
-    confidence: float = 0.0
+    confidence: float | None = None
     provider_used: str | None = None
     usage: dict[str, int] | None = None
     intervention_id: str | None = None
@@ -97,7 +97,7 @@ class LargeIOQueryRequest(BaseModel):
     enum_pattern: str | None = Field(default=None, max_length=512)
     agg_pattern: str | None = Field(default=None, max_length=512)
     seed_symbols: list[str] = Field(default_factory=list)
-    use_transducer: bool = True
+    use_transducer: bool = False
 
 
 class LargeIOCompileRequest(BaseModel):

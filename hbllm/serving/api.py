@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import inspect
 import logging
+import math
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -323,6 +324,13 @@ async def lifespan(app: FastAPI) -> Any:
     if os.getenv("HBLLM_LARGE_IO_DB", "").strip():
         _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
 
+    trusted_caps_path = os.getenv("HBLLM_TRUSTED_CAPABILITIES_PATH", "").strip()
+    if trusted_caps_path:
+        from hbllm.serving.routes.tasks import load_trusted_capabilities_from_file
+
+        loaded_caps = load_trusted_capabilities_from_file(trusted_caps_path)
+        logger.info("Loaded %d trusted capability definitions", loaded_caps)
+
     try:
         bus_type = os.getenv("HBLLM_BUS_BACKEND", "inprocess").strip().lower() or "inprocess"
         redis_url = os.getenv("HBLLM_REDIS_URL", "").strip() or None
@@ -444,6 +452,7 @@ from hbllm.serving.routes import (
     notification_router,
     personalization_router,
 )
+from hbllm.serving.routes.tasks import router as tasks_router
 from hbllm.serving.studio import router as studio_router
 
 app.include_router(studio_router)
@@ -454,6 +463,7 @@ app.include_router(interventions_router)
 app.include_router(memory_router)
 app.include_router(notification_router)
 app.include_router(personalization_router)
+app.include_router(tasks_router)
 
 
 # Health, metrics, and routing stats are now in routes/health.py (health_router)
@@ -719,13 +729,26 @@ async def receive_federated_envelope(request: FederatedEnvelopeRequest) -> dict[
     return result
 
 
+def _normalize_confidence(raw: Any) -> float | None:
+    """Preserve genuine 0.0; map missing, non-finite, or out-of-range values to None (HBWEB-003)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        return None
+    return val
+
+
 async def _try_pure_hcir_chat_result(
     tenant_id: str,
     text: str,
     *,
     session_id: str = "default_session",
     principal: Any | None = None,
-) -> tuple[str, float, str | None, bool] | None:
+) -> tuple[str, float | None, str | None, bool] | None:
     """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`."""
     from starlette.concurrency import run_in_threadpool
 
@@ -763,7 +786,7 @@ async def _try_pure_hcir_chat_result(
         pending_intv = bool(getattr(hcir_result, "pending_intervention", False))
         intv_id = getattr(hcir_result, "intervention_id", None)
         if (hcir_ok or pending_intv) and hcir_text:
-            conf = float(getattr(hcir_result, "confidence", 1.0) or 1.0)
+            conf = _normalize_confidence(getattr(hcir_result, "confidence", None))
             return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv
         logger.debug(
             "HCIR fallback to brain pipeline: %s",
@@ -787,7 +810,7 @@ async def _try_pure_hcir_chat(
     *,
     session_id: str = "default_session",
     principal: Any | None = None,
-) -> tuple[str, float] | None:
+) -> tuple[str, float | None] | None:
     """Backward-compatible wrapper returning ``(response_text, confidence)``."""
     res = await _try_pure_hcir_chat_result(
         tenant_id,

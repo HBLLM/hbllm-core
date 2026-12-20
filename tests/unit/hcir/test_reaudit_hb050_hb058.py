@@ -687,6 +687,7 @@ async def test_hb056_uncommitted_rollback_not_reported_as_compensated() -> None:
                     Instruction(opcode=Opcode.RETURN, params={"yield": ["$r1"]}),
                 ],
             ),
+            tenant_id="default",
             episode_epoch=ep,
         )
     tw.persistent.commit_operations = lambda *a, **kw: HCIRTransaction(  # type: ignore[method-assign]

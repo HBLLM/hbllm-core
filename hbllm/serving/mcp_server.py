@@ -389,7 +389,16 @@ class HBLLMMcpServer:
             except (TimeoutError, asyncio.TimeoutError):
                 return {"response": "Processing timed out", "error": True}
 
-        principal = args.get("principal") if isinstance(args.get("principal"), object) else None
+        from hbllm.hcir.kernel.normative import PrincipalContext
+
+        raw_principal = args.get("principal")
+        if raw_principal is None:
+            principal = None
+        elif isinstance(raw_principal, PrincipalContext):
+            principal = raw_principal
+        else:
+            # HBWEB-008: Never accept untrusted/forged non-PrincipalContext payloads.
+            raise PermissionError("Invalid 'principal': untrusted principal payload rejected")
         res = await self._get_registry().process_dialogue(
             tenant_id, text, session_id=session_id, principal=principal
         )

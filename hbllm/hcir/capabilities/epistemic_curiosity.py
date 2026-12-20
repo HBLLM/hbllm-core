@@ -18,12 +18,14 @@ Invariants:
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 from hbllm.hcir.graph import BeliefNode, ConceptNode
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+from hbllm.hcir.types import EpistemicModality, Provenance, ReliabilitySource
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,7 @@ class CuriosityResult:
     sources: list[str] = field(default_factory=list)
     summary: str = ""
     error: str = ""
+    disposition: str = "unknown"
 
 
 class EpistemicCuriosityController:
@@ -57,21 +60,31 @@ class EpistemicCuriosityController:
         self._resolver = capability_resolver
         self._tiered_workspace = tiered_workspace
         self._uncertainty_threshold = uncertainty_threshold
+        self._max_session_queries = max(0, int(max_session_queries))
+        self._session_query_count: int = 0
         self._fetch_top_result = fetch_top_result
         self._grant = grant
         self._neuromodulation = neuromodulation
-        self._recent_queries: deque[str] = deque(maxlen=max_session_queries)
+        self._recent_queries: deque[str] = deque(maxlen=max(1, self._max_session_queries))
+
+    @property
+    def session_query_count(self) -> int:
+        return self._session_query_count
 
     def should_research(self, concept: str, uncertainty: float = 1.0) -> bool:
-        """Return True if epistemic uncertainty justifies an autonomous web lookup."""
+        """Return True if epistemic uncertainty and hard session quota justify lookup."""
         clean = concept.strip().lower()
         if not clean or len(clean) < 2:
+            return False
+        if not math.isfinite(float(uncertainty)):
+            return False
+        if self._session_query_count >= self._max_session_queries:
             return False
         threshold = self._uncertainty_threshold
         if self._neuromodulation is not None:
             attention = float(self._neuromodulation.get_attention_factor())
             threshold = min(0.95, max(0.25, threshold / max(0.5, attention)))
-        if uncertainty < threshold:
+        if float(uncertainty) < threshold:
             return False
         if clean in self._recent_queries:
             return False
@@ -86,18 +99,20 @@ class EpistemicCuriosityController:
         query_mode: str = "definition",
         uncertainty: float = 1.0,
     ) -> CuriosityResult:
-        """Execute a governed web search (+ optional fetch) and ingest findings.
-
-        Args:
-            concept: Normalized concept/topic to research.
-            query_mode: ``"definition"`` | ``"why"`` | ``"how"``.
-            uncertainty: Epistemic uncertainty score in ``[0.0, 1.0]``.
-        """
+        """Execute a governed web search (+ optional fetch) and ingest findings."""
         clean = concept.strip().lower()
+        if self._session_query_count >= self._max_session_queries:
+            return CuriosityResult(
+                researched=False,
+                concept=clean,
+                error="session_query_quota_exhausted",
+                disposition="quota_exhausted",
+            )
         if not self.should_research(clean, uncertainty=uncertainty):
-            return CuriosityResult(researched=False, concept=clean)
+            return CuriosityResult(researched=False, concept=clean, disposition="deferred")
 
         self._recent_queries.append(clean)
+        self._session_query_count += 1
 
         search_query = clean
         if query_mode == "why":
@@ -170,10 +185,10 @@ class EpistemicCuriosityController:
             if stored:
                 total_ingested = 1
 
+        # ADLI-014: Ingestion of unverified web snippets is testimony, NOT verified learning reward.
         if self._neuromodulation is not None:
             if total_ingested > 0:
-                self._neuromodulation.signal_reward(0.25)
-                self._neuromodulation.signal_attention_focus(0.7)
+                self._neuromodulation.signal_attention_focus(0.6)
             else:
                 self._neuromodulation.signal_novelty(0.6)
 
@@ -183,10 +198,11 @@ class EpistemicCuriosityController:
             propositions_ingested=total_ingested,
             sources=sources,
             summary=lead_snippet,
+            disposition="ingested_testimony" if total_ingested > 0 else "no_evidence_found",
         )
 
     def _commit_summary_belief(self, concept: str, snippet: str, source_url: str) -> bool:
-        """Transactionally store a provenance-backed summary belief for ``concept``."""
+        """Transactionally store a provenance-backed testimony belief and verify commit ack."""
         if self._tiered_workspace is None:
             return False
 
@@ -196,19 +212,32 @@ class EpistemicCuriosityController:
 
         grant = self._grant or getattr(workspace, "system_grant", None)
         cid = f"web_concept_{concept.replace(' ', '_')}"
+        prov = Provenance(
+            created_by="epistemic_curiosity",
+            source_type=ReliabilitySource.REPORTED.value,
+            epistemic_modality=EpistemicModality.EXTERNAL_DATA,
+            non_executable=True,
+            reason=f"Reported external snippet from {source_url}",
+        )
         cnode = ConceptNode(
             id=cid,
             label=concept,
             definition=snippet[:300],
             domain="web_curiosity",
-            tags=["web_curiosity", "autonomous_research"],
+            provenance=prov,
+            tags=["web_curiosity", "autonomous_research", "unverified_testimony"],
         )
         belief = BeliefNode(
             id=f"web_curiosity_belief_{concept.replace(' ', '_')}",
             statement=f"{concept}: {snippet[:260]}",
-            confidence=0.75,
-            tags=["web_curiosity", "autonomous_research", source_url],
-            properties={"source_uri": source_url, "concept": concept},
+            confidence=0.45,
+            provenance=prov,
+            tags=["web_curiosity", "autonomous_research", "unverified_testimony", source_url],
+            properties={
+                "source_uri": source_url,
+                "concept": concept,
+                "verified_evidence": False,
+            },
         )
 
         ops = [
@@ -224,12 +253,13 @@ class EpistemicCuriosityController:
             ),
         ]
         try:
-            workspace.commit_operations(ops, author="epistemic_curiosity", grant=grant)
-            return True
+            tx = workspace.commit_operations(ops, author="epistemic_curiosity", grant=grant)
+            return bool(getattr(tx, "is_committed", False))
         except Exception as exc:
             logger.warning("EpistemicCuriosity: failed to commit summary belief: %s", exc)
             return False
 
     def reset_session(self) -> None:
-        """Clear session deduplication cache."""
+        """Clear session deduplication cache and query counter."""
         self._recent_queries.clear()
+        self._session_query_count = 0

@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -30,7 +29,7 @@ from hbllm.hcir.kernel.governance.policies.policy_engine import (
     PolicyEngine,
     PolicyType,
 )
-from hbllm.persistence.sqlite_profiles import open_connection
+from hbllm.hcir.stores.sql_adapters import open_owner_rule_connection
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +261,7 @@ class OwnerRuleStore:
         self._init_db()
 
     def _init_db(self) -> None:
-        with open_connection(self.db_path) as conn:
+        with open_owner_rule_connection(self.db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS owner_rules (
                     id TEXT PRIMARY KEY,
@@ -307,7 +306,7 @@ class OwnerRuleStore:
 
         conditions_json = json.dumps([c.to_dict() for c in parsed.conditions])
 
-        with open_connection(self.db_path) as conn:
+        with open_owner_rule_connection(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO owner_rules
@@ -347,8 +346,7 @@ class OwnerRuleStore:
 
     def list_rules(self, tenant_id: str) -> list[dict[str, Any]]:
         """List all rules for a tenant."""
-        with open_connection(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_owner_rule_connection(self.db_path, row_factory=True) as conn:
             rows = conn.execute(
                 "SELECT * FROM owner_rules WHERE tenant_id = ? ORDER BY created_at DESC",
                 (tenant_id,),
@@ -373,7 +371,7 @@ class OwnerRuleStore:
 
     def remove_rule(self, rule_id: str) -> bool:
         """Remove a rule by ID."""
-        with open_connection(self.db_path) as conn:
+        with open_owner_rule_connection(self.db_path) as conn:
             cursor = conn.execute(
                 "DELETE FROM owner_rules WHERE id = ?",
                 (rule_id,),
@@ -382,7 +380,7 @@ class OwnerRuleStore:
 
     def toggle_rule(self, rule_id: str, enabled: bool) -> bool:
         """Enable or disable a rule."""
-        with open_connection(self.db_path) as conn:
+        with open_owner_rule_connection(self.db_path) as conn:
             cursor = conn.execute(
                 "UPDATE owner_rules SET enabled = ?, updated_at = ? WHERE id = ?",
                 (int(enabled), datetime.now(timezone.utc).isoformat(), rule_id),
@@ -395,8 +393,7 @@ class OwnerRuleStore:
 
         Returns the number of policies loaded.
         """
-        with open_connection(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_owner_rule_connection(self.db_path, row_factory=True) as conn:
             rows = conn.execute(
                 "SELECT * FROM owner_rules WHERE tenant_id = ? AND enabled = 1",
                 (tenant_id,),
@@ -425,7 +422,7 @@ class OwnerRuleStore:
 
     def clear_tenant(self, tenant_id: str) -> int:
         """Remove all rules for a tenant."""
-        with open_connection(self.db_path) as conn:
+        with open_owner_rule_connection(self.db_path) as conn:
             cursor = conn.execute(
                 "DELETE FROM owner_rules WHERE tenant_id = ?",
                 (tenant_id,),

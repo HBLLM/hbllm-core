@@ -176,6 +176,8 @@ class SkillInductionEngine:
             if callee_skills
             else 1
         )
+        from hbllm.hcir.graph import NodeLifecycle
+
         return SkillNode(
             id=f"skill_ind_{skill_name}",
             skill_name=skill_name,
@@ -184,6 +186,11 @@ class SkillInductionEngine:
             precondition_pattern={"goal_id": goal_id, "step_count": len(planned)},
             postcondition_pattern={"goal_id": goal_id, "completed": True},
             bytecode_stream=stream.model_dump(),
+            alpha_success=1.0,
+            beta_failure=1.0,
+            success_rate=0.0,
+            invocation_count=0,
+            lifecycle=NodeLifecycle.OBSERVED,
             provenance=Provenance(created_by="skill_induction"),
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             properties={
@@ -193,8 +200,10 @@ class SkillInductionEngine:
                 "goal_id": goal_id,
                 "hierarchy_level": hierarchy_level,
                 "callee_skills": callee_skills,
+                "behavioral_validated": False,
+                "validation_status": "pending_validation",
             },
-            tags=["induced_symbolic", "bottom_up"],
+            tags=["induced_symbolic", "bottom_up", "pending_validation"],
         )
 
     def emit_to_library_learner(

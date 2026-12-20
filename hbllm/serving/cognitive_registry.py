@@ -199,9 +199,11 @@ class CognitiveSystemRegistry:
                 for node in ws.graph.nodes_by_type(HCIRNodeType.LEARNED_RULE):
                     if node.id in seen:
                         continue
-                    node_tenant = getattr(getattr(node, "scope", None), "tenant_id", tenant_id)
-                    sec_lvl = str(getattr(getattr(node, "scope", None), "security_level", "") or "")
-                    if node_tenant not in (tenant_id, "default") and sec_lvl.lower() != "system":
+                    node_tenant = str(getattr(getattr(node, "scope", None), "tenant_id", "") or "")
+                    sec_lvl = str(
+                        getattr(getattr(node, "scope", None), "security_level", "") or ""
+                    ).lower()
+                    if node_tenant != tenant_id and sec_lvl not in ("system", "public"):
                         continue
                     seen.add(node.id)
                     rules.append(
@@ -226,17 +228,93 @@ class CognitiveSystemRegistry:
         session_id: str = "default_session",
         speaker_id: str = "human",
         principal: Any | None = None,
+        read_only: bool = False,
+        deadline_mono: float | None = None,
+        max_steps: int | None = None,
+        cancel_event: Any | None = None,
     ) -> Any:
-        """Execute a synchronous HCIR dialogue turn on the tenant's owner thread."""
-        result = await asyncio.wrap_future(
-            self._submit(
-                tenant_id,
-                lambda system: system.process_dialogue(
+        """Execute a synchronous HCIR dialogue turn on the tenant's owner thread.
+
+        When ``read_only=True`` (proposal-only boundary), fails closed if the
+        underlying runtime does not declare ``read_only`` support, never records
+        session turns, and verifies payload-aware graph/memory/learning isolation
+        across every tier before and after evaluation (including on exceptions).
+        """
+        import inspect
+
+        def _snapshot_isolation_state(system: Any) -> dict[str, Any]:
+            snap: dict[str, Any] = {}
+            tw = getattr(system, "tiered_workspace", None)
+            for tier_name in ("working_state", "brain", "persistent"):
+                ws = getattr(tw, tier_name, None) if tw is not None else None
+                graph = getattr(ws, "graph", None) if ws is not None else None
+                if graph is None:
+                    continue
+                if hasattr(graph, "content_hash"):
+                    snap[f"graph:{tier_name}"] = str(graph.content_hash())
+                else:
+                    snap[f"graph:{tier_name}"] = (
+                        int(getattr(graph, "node_count", 0)),
+                        int(getattr(graph, "edge_count", 0)),
+                    )
+            services = getattr(system, "services", None)
+            resolver = getattr(services, "capability_resolver", None)
+            exec_count = getattr(resolver, "execution_count", None)
+            if isinstance(exec_count, int):
+                snap["tool_exec_count"] = exec_count
+            engine = getattr(system, "engine", None)
+            learner = getattr(engine, "library_learner", None) if engine is not None else None
+            if learner is not None and hasattr(learner, "telemetry_snapshot"):
+                try:
+                    t = learner.telemetry_snapshot()
+                    snap["learner_traces"] = int(t.get("wake_traces_seen", 0))
+                    snap["learner_skills"] = int(t.get("skills_committed", 0))
+                except Exception:
+                    pass
+            with self._lock:
+                snap["session_turns"] = len(self._session_turns.get((tenant_id, session_id), ()))
+            return snap
+
+        def _invoke(system: Any) -> Any:
+            if not read_only:
+                return system.process_dialogue(
                     text, speaker_id=speaker_id, session_id=session_id, principal=principal
-                ),
-            )
-        )
-        if bool(getattr(result, "is_success", False)):
+                )
+
+            sig = inspect.signature(system.process_dialogue)
+            params = sig.parameters
+            if "read_only" not in params:
+                raise PermissionError("read_only_pathway_unavailable")
+
+            kw: dict[str, Any] = {
+                "speaker_id": speaker_id,
+                "session_id": session_id,
+                "principal": principal,
+                "read_only": True,
+            }
+            if "deadline_mono" in params and deadline_mono is not None:
+                kw["deadline_mono"] = deadline_mono
+            if "max_steps" in params and max_steps is not None:
+                kw["max_steps"] = max_steps
+            if "cancel_event" in params and cancel_event is not None:
+                kw["cancel_event"] = cancel_event
+
+            before = _snapshot_isolation_state(system)
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("cancelled")
+                res = system.process_dialogue(text, **kw)
+            finally:
+                after = _snapshot_isolation_state(system)
+                changed = sorted(
+                    k for k in set(before) | set(after) if before.get(k) != after.get(k)
+                )
+                if changed:
+                    raise RuntimeError(f"read_only_violation:{','.join(changed)}")
+            return res
+
+        result = await asyncio.wrap_future(self._submit(tenant_id, _invoke))
+        if not read_only and bool(getattr(result, "is_success", False)):
             resp_text = str(getattr(result, "response_text", "") or "")
             if resp_text:
                 self.record_session_turn(tenant_id, session_id, "user", text)

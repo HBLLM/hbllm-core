@@ -1,9 +1,4 @@
-"""Canonical composition root for the HBLLM Cognitive OS.
-
-Provides `build_cognitive_system()` as the single factory for instantiating
-a fully-governed, verified cognitive architecture. All entry points
-(Mind CLI, Serve, MyAgent, CognitiveBlackbox) must boot through this root.
-"""
+"""Canonical composition root (`build_cognitive_system`) for the HBLLM Cognitive OS."""
 
 from __future__ import annotations
 
@@ -106,12 +101,7 @@ class CognitiveSystem:
         self.dialogue_service.attach_ontology_store(store)
 
     def _execute_language_turn(
-        self,
-        turn: Any,
-        lang_rt: Any,
-        speaker: str,
-        *,
-        principal: Any | None = None,
+        self, turn: Any, lang_rt: Any, speaker: str, *, principal: Any | None = None
     ) -> Any:
         """Delegate post-parse cognitive actions to DialogueService."""
         return self.dialogue_service.execute_language_turn(
@@ -126,6 +116,10 @@ class CognitiveSystem:
         *,
         session_id: str = "default",
         principal: Any | None = None,
+        read_only: bool = False,
+        deadline_mono: float | None = None,
+        max_steps: int | None = None,
+        cancel_event: Any | None = None,
         **kwargs: Any,
     ) -> Any:
         """Delegate dialogue processing to DialogueService."""
@@ -135,6 +129,10 @@ class CognitiveSystem:
             language=language,
             session_id=session_id,
             principal=principal,
+            read_only=read_only,
+            deadline_mono=deadline_mono,
+            max_steps=max_steps,
+            cancel_event=cancel_event,
             **kwargs,
         )
 

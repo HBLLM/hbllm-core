@@ -11,7 +11,10 @@ FROM python:3.11-slim AS rust-builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    ca-certificates \
     curl \
+    libssl-dev \
+    pkg-config \
     && rm -rf /var/lib/apt/lists/* \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
     && pip install --no-cache-dir maturin
@@ -69,8 +72,12 @@ LABEL org.opencontainers.image.title="HBLLM Core" \
       org.opencontainers.image.vendor="HBLLM" \
       org.opencontainers.image.source="https://github.com/hbllm/core"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && \
+    LIBSSL_PKG="$(apt-cache show libssl3 >/dev/null 2>&1 && echo libssl3 || echo libssl3t64)" && \
+    apt-get install -y --no-install-recommends \
+    ca-certificates \
     libgomp1 \
+    "${LIBSSL_PKG}" \
     curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 1000 hbllm && useradd -r -u 1000 -g hbllm -d /app -s /sbin/nologin hbllm

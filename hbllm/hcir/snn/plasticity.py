@@ -180,6 +180,11 @@ class STDPRule:
         Returns:
             The weight delta applied (can be 0.0 if no update).
         """
+        # ADLI-021: Reject non-finite timestamp/reward and bound reward to contract [-1.0, 2.0].
+        if not math.isfinite(float(timestamp)) or not math.isfinite(float(reward_signal)):
+            return 0.0
+        reward_signal = max(-1.0, min(2.0, float(reward_signal)))
+
         # Update timing records
         if pre_active:
             conn.last_pre_time = timestamp

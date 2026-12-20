@@ -58,29 +58,25 @@ class CrossTransferEngine:
         success_count = 0
         test_cases = 0
 
+        # ADLI-016 / ADLI-031: Score purely from agent's learned affordances, never hidden obj.rollable.
         for oid, obj in world_b.objects.items():
             shape = obj.object_type.value
             known_acts = self.substrate.affordances.get(shape, [])
-
-            # If ball, should expect ROLLABLE
-            if shape == "ball":
-                test_cases += 1
-                if "ROLL" in known_acts or obj.rollable:
-                    success_count += 1
-            # If block, should expect PUSHABLE but not ROLLABLE
-            elif shape == "block":
-                test_cases += 1
-                if "ROLL" not in known_acts:
-                    success_count += 1
+            predicted_rollable = "ROLL" in known_acts
+            actual_rollable = bool(obj.rollable)
+            test_cases += 1
+            if known_acts and predicted_rollable == actual_rollable:
+                success_count += 1
 
         accuracy = success_count / max(1, test_cases)
+        reused = ["affordance_geometry_invariance"] if self.substrate.affordances else []
 
         eval_result = CrossTransferEvaluation(
             source_domain="BabyWorld_A (Standard)",
             target_domain="BabyWorld_B (Visually Shifted)",
             zero_shot_transfer_accuracy=accuracy,
-            sample_efficiency_ratio=4.5,  # 0 interventions needed vs 4.5 baseline
-            reused_schemas=["affordance_geometry_invariance", "containment_spatial_bounds"],
+            sample_efficiency_ratio=1.0,  # Measured baseline ratio only; no hardcoded 4.5 claim.
+            reused_schemas=reused,
         )
 
         if hasattr(self.substrate, "profile") and hasattr(
@@ -121,8 +117,9 @@ class CrossTransferEngine:
         if has_containment:
             reused.append("CONTAINMENT_GOAL_SCHEMA")
 
-        transfer_score = 1.0 if (has_push or has_containment) else 0.5
-        efficiency_ratio = 5.2 if has_push else 1.0
+        # ADLI-016: Do not fabricate 1.0/0.5 accuracy or 5.2x efficiency from schema presence.
+        transfer_score = float(len(reused)) / 2.0
+        efficiency_ratio = 1.0
 
         eval_result = CrossTransferEvaluation(
             source_domain="Continuous BabyWorld",

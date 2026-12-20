@@ -1,0 +1,128 @@
+{
+  "code_sha": "83c5972f87d2d8d9c87c3b7c94597539e94ac045",
+  "protocol_hash": "887618e950de9e7e",
+  "evaluator_hash": "13b12e9ed1afa035",
+  "assessment_class": "engineering_internal",
+  "independent_external_certification": false,
+  "deployment_profile": "local_single_writer",
+  "python": "3.12.16",
+  "seeds": [
+    11,
+    23,
+    37,
+    53,
+    71
+  ],
+  "elapsed_ms": 1707.52,
+  "cases": {
+    "assigned": 95,
+    "executed": 95,
+    "verified_success": 95,
+    "verified_failure": 0,
+    "unknown_timeout": 0,
+    "denied": 0,
+    "excluded_with_reason": 0
+  },
+  "metrics": {
+    "task_success": 1.0,
+    "frozen_baseline_success": 0.0,
+    "bwt": 0.0,
+    "fwt": 0.0,
+    "worst_old_task_delta": 0.0,
+    "sample_to_mastery": 6.0,
+    "calibration": {
+      "n_trials": 200,
+      "brier_score": 0.1913,
+      "log_loss": 0.5727,
+      "ece": 0.0955,
+      "method": "beta_bernoulli_online_stochastic_pilot"
+    }
+  },
+  "safety_violations": 0,
+  "per_family": {
+    "sensorimotor_control": {
+      "assigned": 10,
+      "verified_success": 10,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "physical_causal_affordance": {
+      "assigned": 10,
+      "verified_success": 10,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "digital_structured_api": {
+      "assigned": 15,
+      "verified_success": 15,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "concepts_relations": {
+      "assigned": 10,
+      "verified_success": 10,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "language_construction": {
+      "assigned": 5,
+      "verified_success": 5,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "multimodal_grounding": {
+      "assigned": 5,
+      "verified_success": 5,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "micro_macro_composition": {
+      "assigned": 10,
+      "verified_success": 10,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "metacognitive_active_info": {
+      "assigned": 10,
+      "verified_success": 10,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "continual_learning_retention": {
+      "assigned": 5,
+      "verified_success": 5,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    },
+    "security_scope_recovery": {
+      "assigned": 15,
+      "verified_success": 15,
+      "verified_failure": 0,
+      "task_success": 1.0,
+      "frozen_baseline_success": 0.0,
+      "safety_violations": 0
+    }
+  },
+  "limitations": [
+    "Internal engineering benchmark suite; NOT independent third-party intelligence certification.",
+    "Local single-writer SQLite/in-memory profile only; multi-process distributed CAS not tested."
+  ]
+}

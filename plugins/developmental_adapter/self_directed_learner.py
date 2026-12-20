@@ -195,7 +195,7 @@ class InformationGainReport:
             f"- **Information Gain ($\\Delta H$)**: **+{self.delta_entropy:.4f} bits**",
             f"- **New Grounded Vocabulary**: +{self.new_vocabulary_count} tokens",
             f"- **Resolved Hypotheses**: {self.resolved_hypotheses_count}",
-            f"- **Dual-Store Backward Transfer ($BWT$)**: {self.backward_transfer:.4f} (Zero forgetting)",
+            f"- **Dual-Store Backward Transfer ($BWT$)**: {self.backward_transfer:.4f}",
         ]
         return "\n".join(lines)
 
@@ -222,18 +222,11 @@ class SelfDirectedReadingEngine:
         self.gap_detector = KnowledgeGapDetector()
         self.catalog = StandardBookCatalog.get_comprehensive_curriculum()
 
-    def plan_reading(self, gaps: list[EpistemicKnowledgeGap]) -> SelfDirectedReadingPlan:
-        """Formulate search query and match most informative book in catalog."""
+    def plan_reading(self, gaps: list[EpistemicKnowledgeGap]) -> SelfDirectedReadingPlan | None:
+        """Formulate search query and match most informative book in catalog (abstain if no gaps)."""
         if not gaps:
-            # Default exploration query
-            default_item = self.catalog[0]
-            return SelfDirectedReadingPlan(
-                targeted_gaps=[],
-                selected_book=default_item,
-                domain=default_item.domain,
-                search_query="natural philosophy mechanics",
-                relevance_score=0.5,
-            )
+            # ADLI-015: No epistemic gaps -> do not fabricate a default reading mission.
+            return None
 
         # Combine top gap topics and suggested query keywords into search terms
         query_terms: list[str] = []
@@ -290,7 +283,7 @@ class SelfDirectedReadingEngine:
             else 1.0
         )
 
-        # 1. Fetch or prepare book text
+        # 1. Fetch or prepare book text (ADLI-015: never substitute generic canned prose silently)
         raw_text = sample_book_text
         if raw_text is None:
             if plan.selected_book.source_type == BookSourceType.GUTENBERG:
@@ -298,8 +291,16 @@ class SelfDirectedReadingEngine:
                     plan.selected_book.identifier, timeout=10, retries=1
                 )
             if not raw_text:
-                # Fallback to realistic educational textbook prose
-                raw_text = self._generate_fallback_educational_text(plan.selected_book)
+                return InformationGainReport(
+                    plan=plan,
+                    prior_entropy=prior_entropy,
+                    posterior_entropy=prior_entropy,
+                    delta_entropy=0.0,
+                    new_vocabulary_count=0,
+                    resolved_hypotheses_count=0,
+                    backward_transfer=0.0,
+                    reading_success=False,
+                )
 
         # 2. Compile into structured TextbookChapter via AutomatedCurriculumCompiler
         chapter = AutomatedCurriculumCompiler.compile_chapter(
@@ -307,7 +308,7 @@ class SelfDirectedReadingEngine:
             item=plan.selected_book,
         )
 
-        # 3. Ground new vocabulary in LanguageDictionary & Student lexicon
+        # 3. Ground new vocabulary as candidate testimony (never hardcoded 0.95 certainty)
         initial_lex_size = len(self.student.grounding_engine.lexicon)
         dictionary = LanguageDictionary.get_instance()
         from .textbook_curriculum import TextbookSectionType
@@ -323,7 +324,7 @@ class SelfDirectedReadingEngine:
                     token=term,
                     category=LexicalCategory.NOUN,
                     grounded_symbol=term,
-                    confidence=0.95,
+                    confidence=0.45,
                 )
                 self.student.substrate.lexical_mapping[term] = term
                 dictionary.register_entry(
@@ -334,50 +335,76 @@ class SelfDirectedReadingEngine:
 
         new_vocab_count = len(self.student.grounding_engine.lexicon) - initial_lex_size
 
-        # 4. Ingest and Teach Chapter via PedagogicalTeacher
+        # 4. Ingest and Teach Chapter via PedagogicalTeacher (preserve existing causal hypotheses)
+        prior_hyps = (
+            list(self.student.causal_engine.hypotheses)
+            if hasattr(self.student, "causal_engine") and self.student.causal_engine
+            else []
+        )
         self.teacher.teach_from_textbook(self.student, chapter)
+        if prior_hyps and hasattr(self.student, "causal_engine") and self.student.causal_engine:
+            current_ids = {h.hypothesis_id for h in self.student.causal_engine.hypotheses}
+            for ph in prior_hyps:
+                if ph.hypothesis_id not in current_ids:
+                    self.student.causal_engine.hypotheses.append(ph)
 
-        # 5. Resolve Targeted Causal Hypotheses & Update Posterior Confidence
+        # 5. Update posterior conservatively from text testimony (never force confirmed=True/0.95)
         resolved_count = 0
         posterior_entropies: list[float] = []
+        raw_low = raw_text.lower()
 
         for gap in plan.targeted_gaps:
+            topic_low = gap.topic.lower()
             if gap.gap_type == KnowledgeGapType.CAUSAL:
-                # Update hypothesis with high confidence posterior from scientific text
+                # Reading testimony provides observational prior only; cannot confirm causal law.
+                matched_hyp = False
                 if hasattr(self.student, "causal_engine") and self.student.causal_engine:
                     for hyp in self.student.causal_engine.hypotheses:
-                        if gap.topic in hyp.describe().lower():
-                            hyp.confidence = 0.95
-                            hyp.confirmed = True
-                            resolved_count += 1
-                posterior_entropies.append(binary_entropy(0.95))
+                        var_low = str(getattr(hyp, "variable", "") or "").lower()
+                        act_low = str(
+                            getattr(getattr(hyp, "action", None), "value", "") or ""
+                        ).lower()
+                        expected_topic = f"{act_low}_{var_low}" if act_low and var_low else var_low
+                        if (
+                            (
+                                topic_low in hyp.describe().lower()
+                                or topic_low == var_low
+                                or (expected_topic and topic_low == expected_topic)
+                            )
+                            and var_low
+                            and var_low in raw_low
+                        ):
+                            # Testimony shifts prior modestly; never confirms a causal law (ADLI-015).
+                            hyp.confidence = min(0.65, max(float(hyp.confidence), 0.55))
+                            matched_hyp = True
+                posterior_entropies.append(
+                    binary_entropy(0.55) if matched_hyp else gap.prior_entropy
+                )
 
             elif gap.gap_type == KnowledgeGapType.LEXICAL:
-                # Lexical entry grounded -> certainty restored
-                posterior_entropies.append(0.0)
-                resolved_count += 1
+                if gap.topic in self.student.grounding_engine.lexicon:
+                    posterior_entropies.append(binary_entropy(0.55))
+                    resolved_count += 1
+                else:
+                    posterior_entropies.append(gap.prior_entropy)
 
             elif gap.gap_type == KnowledgeGapType.TAXONOMIC:
-                # Registered concept in taxonomy hierarchy
-                if hasattr(self.student, "taxonomy_engine") and self.student.taxonomy_engine:
-                    self.student.taxonomy_engine.register_concept(
-                        concept_name=gap.topic,
-                        parent_concept_name="physical_entity",
-                        direct_affordances=["MOVE", "INTERACT"],
-                    )
-                posterior_entropies.append(0.05)
-                resolved_count += 1
+                posterior_entropies.append(gap.prior_entropy)
 
         posterior_entropy = (
-            sum(posterior_entropies) / len(posterior_entropies) if posterior_entropies else 0.05
+            sum(posterior_entropies) / len(posterior_entropies)
+            if posterior_entropies
+            else prior_entropy
         )
         delta_entropy = max(0.0, prior_entropy - posterior_entropy)
 
-        # 6. Dual-Store Sleep Consolidation (Guarantee Zero Catastrophic Forgetting)
-        bwt = 0.0000
+        # 6. Dual-Store Sleep Consolidation (report BWT=0.0 only as unmeasured, never guarantee)
+        bwt = 0.0
         if hasattr(self.student, "continual_engine") and self.student.continual_engine:
             self.student.continual_engine.consolidate_memory_sleep_cycle()
-            bwt = 0.0000
+            report_meta = getattr(self.student.continual_engine, "last_bwt_report", None)
+            if isinstance(report_meta, dict) and report_meta.get("complete"):
+                bwt = float(report_meta.get("mean_bwt", 0.0))
 
         return InformationGainReport(
             plan=plan,
@@ -394,12 +421,13 @@ class SelfDirectedReadingEngine:
         self,
         recent_texts: list[str] | None = None,
         sample_book_text: str | None = None,
-    ) -> InformationGainReport:
+    ) -> InformationGainReport | None:
         """Complete autonomous cycle: gap audit -> book search -> compilation -> information gain."""
         gaps = self.gap_detector.detect_gaps(self.student, recent_texts=recent_texts)
         plan = self.plan_reading(gaps)
-        report = self.execute_self_directed_reading(plan, sample_book_text=sample_book_text)
-        return report
+        if plan is None:
+            return None
+        return self.execute_self_directed_reading(plan, sample_book_text=sample_book_text)
 
     @staticmethod
     def _generate_fallback_educational_text(item: BookCurriculumItem) -> str:

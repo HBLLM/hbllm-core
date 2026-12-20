@@ -122,9 +122,10 @@ def _node_label(node: Any) -> str:
 
 
 def _node_visible_to_tenant(node: Any, tenant_id: str) -> bool:
-    node_tenant = getattr(getattr(node, "scope", None), "tenant_id", tenant_id)
+    """Enforce strict tenant isolation; only explicitly marked system/public priors are shared (HBWEB-005)."""
+    node_tenant = str(getattr(getattr(node, "scope", None), "tenant_id", "") or "")
     sec_lvl = str(getattr(getattr(node, "scope", None), "security_level", "") or "").lower()
-    return node_tenant in (tenant_id, "default") or sec_lvl == "system"
+    return node_tenant == tenant_id or sec_lvl in ("system", "public")
 
 
 def _collect_tenant_graph(system: Any, tenant_id: str) -> tuple[dict[str, Any], list[Any]]:

@@ -811,8 +811,14 @@ class DialogueService:
         persist_long_term: bool = True,
         session_only: bool = False,
         preference_conflict_policy: str = "latest_wins",
+        read_only: bool = False,
+        deadline_mono: float | None = None,
+        max_steps: int | None = None,
+        cancel_event: Any | None = None,
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
+        import time as _time
+
         from hbllm.hcir.grounding.contracts.observation import ObservationEnvelope
         from hbllm.hcir.language.core.discourse import (
             DiscourseSegmenter,
@@ -826,7 +832,13 @@ class DialogueService:
         from hbllm.hcir.language.runtime import LanguageTurnResult, MultilingualLanguageRuntime
 
         if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None:
+            if read_only:
+                raise PermissionError("read_only_observation_envelope_unsupported")
             return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
+
+        if read_only:
+            persist_long_term = False
+            session_only = True
 
         social_recorded = False
 
@@ -905,6 +917,148 @@ class DialogueService:
                 error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
                 error_detail=str(exc),
                 response_text="Permission denied for principal tenant scope.",
+            )
+
+        if read_only:
+            ro_steps = 1  # segmentation & language detection
+
+            def _ro_abort(detail: str, status: str) -> LanguageTurnResult:
+                return LanguageTurnResult(
+                    raw_input=text,
+                    language=language,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                        error_detail=detail,
+                        metadata=LanguageMetadata(language=language, raw_text=text),
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                    error_detail=detail,
+                    response_text="",
+                    turn_status=status,
+                    memory_commit_status="skipped_read_only",
+                    steps_executed=ro_steps,
+                )
+
+            def _ro_check() -> LanguageTurnResult | None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return _ro_abort("cancelled", "cancelled")
+                if deadline_mono is not None and _time.monotonic() > deadline_mono:
+                    return _ro_abort("wall_budget_exceeded", "budget_exceeded")
+                if max_steps is not None and ro_steps > max_steps:
+                    return _ro_abort("step_budget_exceeded", "budget_exceeded")
+                return None
+
+            aborted = _ro_check()
+            if aborted is not None:
+                return aborted
+
+            eval_segments = segments if segments else [text]
+            ro_steps += len(eval_segments)
+            aborted = _ro_check()
+            if aborted is not None:
+                return aborted
+
+            # Read-only preflight uses an overlay ReferenceResolver and performs zero mutations.
+            preflight_fail, frozen_plans = self._preflight_and_freeze(
+                lang_rt,
+                eval_segments,
+                language=language,
+                speaker=speaker,
+                session_id=session_id,
+                turn_ctx=turn_ctx,
+                raw_text=text,
+                principal=principal,
+            )
+            aborted = _ro_check()
+            if aborted is not None:
+                return aborted
+
+            if preflight_fail is not None:
+                preflight_fail.turn_status = "read_only"
+                preflight_fail.memory_commit_status = "skipped_read_only"
+                preflight_fail.pending_social_plan = None
+                preflight_fail.steps_executed = ro_steps
+                return preflight_fail
+
+            if self._is_natural_question(text, language=language):
+                ro_steps += 1
+                aborted = _ro_check()
+                if aborted is not None:
+                    return aborted
+                bundle = self._retrieve_evidence_bundle(
+                    text,
+                    language=language,
+                    principal=principal,
+                    turn_context=turn_ctx,
+                )
+                if bundle is not None and (bundle.is_known or bundle.is_contradicted):
+                    from hbllm.hcir.language.core.epistemic_policy import (
+                        CognitiveEpistemicState,
+                        TruthState,
+                    )
+
+                    return LanguageTurnResult(
+                        raw_input=text,
+                        language=language,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.QUERY,
+                            predicate="span_retrieval",
+                            query_target="span_evidence",
+                            metadata=LanguageMetadata(language=language, raw_text=text),
+                        ),
+                        epistemic_state=CognitiveEpistemicState(
+                            target_predicate="span_retrieval",
+                            target_subject=text.strip(),
+                            confidence=bundle.calibrated_confidence,
+                            uncertainty=bundle.uncertainty,
+                            support_count=len(bundle.supporting_hits),
+                            contradiction_count=len(bundle.contradicting_hits),
+                            freshness=max(
+                                (h.freshness_score for h in bundle.supporting_hits), default=1.0
+                            ),
+                            truth_state=(
+                                TruthState.CONFLICTED if bundle.is_contradicted else TruthState.TRUE
+                            ),
+                            conflict=1.0 if bundle.is_contradicted else 0.0,
+                            is_known=bundle.is_known,
+                            raw_belief_value=bundle.synthesized_answer,
+                            provenance="out_of_core_span_store",
+                        ),
+                        response_text=bundle.synthesized_answer,
+                        is_success=True,
+                        pending_intervention=bool(bundle.is_contradicted),
+                        turn_status="read_only",
+                        memory_commit_status="skipped_read_only",
+                        steps_executed=ro_steps,
+                    )
+
+            first_plan = frozen_plans[0] if frozen_plans else {}
+            early = first_plan.get("early")
+            if early is not None:
+                early.pending_social_plan = None
+                early.turn_status = "read_only"
+                early.memory_commit_status = "skipped_read_only"
+                early.steps_executed = ro_steps
+                return early
+            frame = first_plan.get("frame") or SemanticFrame(
+                frame_type=FrameType.ERROR,
+                error_type=LanguageErrorType.UNRESOLVED_LANGUAGE,
+                metadata=LanguageMetadata(language=language, raw_text=text),
+            )
+            grounded = first_plan.get("grounded")
+            return LanguageTurnResult(
+                raw_input=text,
+                language=language,
+                semantic_frame=frame,
+                grounded_frame=grounded,
+                response_text="",
+                is_success=True,
+                pending_intervention=False,
+                turn_status="read_only",
+                memory_commit_status="skipped_read_only",
+                steps_executed=ro_steps,
             )
 
         if len(segments) <= 1:

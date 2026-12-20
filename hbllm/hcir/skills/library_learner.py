@@ -12,14 +12,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
-import sqlite3
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -27,10 +26,10 @@ from typing import Any, Literal
 from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle, SkillNode
 from hbllm.hcir.nodes import HCIRNodeType
-from hbllm.hcir.receipt import ExecutionReceipt
+from hbllm.hcir.receipt import ExecutionReceipt, ExecutionReceiptLookup
+from hbllm.hcir.stores.learner_inbox_store import LearnerInboxStore
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import EpistemicModality, Provenance, Scope
-from hbllm.persistence.sqlite_profiles import open_connection
 
 logger = logging.getLogger(__name__)
 
@@ -230,14 +229,18 @@ class WakeTraceRecord:
     success: bool = True
     episode_epoch: int = 0
     tenant_id: str | None = None
+    principal_id: str = ""
+    world_id: str = ""
     capabilities_used: list[str] = field(default_factory=list)
     sanitized_for_transfer: bool = False
     domain: str = ""
     epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED
     non_executable: bool = False
     human_reward: float | None = None
+    goal_verified: bool | None = None
     receipt_key: str | None = None
     trial_id: str | None = None
+    dependence_group: str | None = None
     fence_token: int | None = None
 
 
@@ -258,8 +261,30 @@ class AntiUnifiedCandidate:
     hierarchy_level: int = 1
     callee_skills: list[str] = field(default_factory=list)
 
-    def to_skill_node(self, tenant_id: str | None = None) -> SkillNode:
-        """Materialize candidate as a homoiconic executable `SkillNode`."""
+    def to_skill_node(
+        self,
+        tenant_id: str | None = None,
+        *,
+        principal_id: str = "",
+        world_id: str = "",
+        behavioral_validated: bool = False,
+        validation_positive: int = 0,
+        validation_negative: int = 0,
+        lifecycle: NodeLifecycle | None = None,
+        evidence_trace_ids: Sequence[str] = (),
+        dependence_groups: Sequence[str] = (),
+        shared: bool = False,
+    ) -> SkillNode:
+        """Materialize candidate as a homoiconic executable `SkillNode` with honest stats."""
+        eff_lifecycle = (
+            lifecycle
+            if lifecycle is not None
+            else (NodeLifecycle.ACTIVE if behavioral_validated else NodeLifecycle.OBSERVED)
+        )
+        # Honest Beta-Bernoulli posterior: separate validation outcomes from training support.
+        alpha_s = 1.0 + float(max(0, validation_positive))
+        beta_f = 1.0 + float(max(0, validation_negative))
+        posterior_mean = alpha_s / (alpha_s + beta_f)
         description = (
             f"Wake-sleep macro '{self.skill_name}' "
             f"(level={self.hierarchy_level}, support={self.support_count}, mdl={self.mdl_gain:.2f})"
@@ -267,6 +292,8 @@ class AntiUnifiedCandidate:
         tags = ["wake_sleep_macro", "anti_unified", self.skill_name]
         if self.hierarchy_level > 1:
             tags.append("composed_skill")
+        if not behavioral_validated:
+            tags.append("pending_validation")
         return SkillNode(
             id=f"skill_ws_{self.candidate_id}",
             skill_name=self.skill_name,
@@ -275,11 +302,11 @@ class AntiUnifiedCandidate:
             precondition_pattern=dict(self.precondition_pattern),
             postcondition_pattern=dict(self.postcondition_pattern),
             bytecode_stream=self.stream.model_dump(),
-            alpha_success=1.0 + float(self.support_count),
-            beta_failure=1.0,
-            success_rate=1.0,
-            invocation_count=self.support_count,
-            lifecycle=NodeLifecycle.ACTIVE,
+            alpha_success=alpha_s,
+            beta_failure=beta_f,
+            success_rate=posterior_mean if behavioral_validated else 0.0,
+            invocation_count=0,
+            lifecycle=eff_lifecycle,
             provenance=Provenance(created_by="library_learner"),
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             tags=tags,
@@ -287,8 +314,18 @@ class AntiUnifiedCandidate:
                 "candidate_id": self.candidate_id,
                 "mdl_gain": self.mdl_gain,
                 "support_count": self.support_count,
+                "unique_training_support": self.support_count,
+                "validation_positive": int(max(0, validation_positive)),
+                "validation_negative": int(max(0, validation_negative)),
+                "behavioral_validated": bool(behavioral_validated),
+                "validation_status": "validated" if behavioral_validated else "pending_validation",
                 "hierarchy_level": self.hierarchy_level,
                 "callee_skills": list(self.callee_skills),
+                "evidence_trace_ids": sorted(set(evidence_trace_ids)),
+                "dependence_groups": sorted(set(d for d in dependence_groups if d)),
+                "principal_id": str(principal_id or ""),
+                "world_id": str(world_id or ""),
+                "shared": bool(shared),
             },
         )
 
@@ -584,11 +621,43 @@ def rewrite_stream_with_library(
     return stream.model_copy(update={"instructions": instructions}, deep=True)
 
 
+def segment_trace_by_effect_boundaries(
+    stream: InstructionStream,
+) -> list[list[Instruction]]:
+    """Segment a trace at causal/subgoal effect boundaries without dropping obligations (ADLI-025).
+
+    Starts a new segment after each state-mutating effect (``ASSERT``, ``RETRACT``,
+    ``MERGE``, or ``EXECUTE``) or before a new ``UNIFY``/``CALL`` subgoal header,
+    preserving exact instruction order, branches, and guards.
+    """
+    body = [ins for ins in stream.instructions if ins.opcode != Opcode.RETURN]
+    if not body:
+        return []
+    segments: list[list[Instruction]] = []
+    current: list[Instruction] = []
+    effect_ops = (Opcode.ASSERT, Opcode.RETRACT, Opcode.MERGE)
+    for ins in body:
+        if current and ins.opcode == Opcode.UNIFY:
+            segments.append(current)
+            current = [ins]
+            continue
+        current.append(ins)
+        if ins.opcode in effect_ops:
+            segments.append(current)
+            current = []
+    if current:
+        segments.append(current)
+    return segments
+
+
 def _hydrate_existing_skills(
     tiered_workspace: Any | None,
     tenant_id: str | None = None,
+    *,
+    principal_id: str = "",
+    world_id: str = "",
 ) -> dict[str, SkillNode]:
-    """Load active consolidated ``SkillNode``s from ``persistent`` and ``brain`` tiers."""
+    """Load active consolidated ``SkillNode``s matching authoritative scope (fail-closed)."""
     skills: dict[str, SkillNode] = {}
     if tiered_workspace is None:
         return skills
@@ -601,6 +670,10 @@ def _hydrate_existing_skills(
     if not tier_candidates:
         tier_candidates.append(tiered_workspace)
 
+    eff_tenant = str(tenant_id or "")
+    eff_principal = str(principal_id or "")
+    eff_world = str(world_id or "")
+
     for tier in tier_candidates:
         graph = getattr(tier, "graph", None)
         if graph is None:
@@ -612,8 +685,21 @@ def _hydrate_existing_skills(
                 continue
             if node.provenance.created_by == "skill_compiler":
                 continue
-            node_tid = node.scope.tenant_id if node.scope is not None else None
-            if tenant_id and node_tid is not None and node_tid != tenant_id:
+            node_tid = str(node.scope.tenant_id or "") if node.scope is not None else ""
+            if eff_tenant and node_tid != eff_tenant:
+                continue
+            props = node.properties if isinstance(node.properties, dict) else {}
+            is_shared = bool(props.get("shared", False))
+            node_principal = str(props.get("principal_id", "") or "")
+            node_world = str(props.get("world_id", "") or "")
+            if (
+                not is_shared
+                and eff_principal
+                and node_principal
+                and node_principal != eff_principal
+            ):
+                continue
+            if not is_shared and eff_world and node_world and node_world != eff_world:
                 continue
             skills[node.id] = node
     return skills
@@ -627,12 +713,24 @@ class LibraryLearner:
         *,
         tiered_workspace: Any | None = None,
         tenant_id: str | None = None,
+        principal_id: str = "",
+        world_id: str = "",
         min_mdl_gain: float = 0.01,
         ledger_db_path: str | Path | None = None,
+        receipt_lookup: ExecutionReceiptLookup | None = None,
+        strict_mode: bool = False,
+        max_wake_traces: int = 2048,
+        max_pair_comparisons: int = 10000,
     ) -> None:
         self._tiered_workspace = tiered_workspace
         self._tenant_id = tenant_id
+        self._principal_id = str(principal_id or "")
+        self._world_id = str(world_id or "")
         self.min_mdl_gain = min_mdl_gain
+        self._receipt_lookup = receipt_lookup
+        self._strict_mode = bool(strict_mode)
+        self._max_wake_traces = max(1, int(max_wake_traces))
+        self._max_pair_comparisons = max(1, int(max_pair_comparisons))
         self._episodic_cortex: Any | None = None
         self._ingested_trajectory_count: int = 0
         self._lock = threading.RLock()
@@ -642,104 +740,70 @@ class LibraryLearner:
         self._seen_receipt_ids: set[str] = set()
         self._seen_receipt_order: deque[str] = deque()
         self._max_seen_receipts: int = 4096
-        self._accepted_receipt_tenants: dict[tuple[str, str], str] = {}
-        self._accepted_receipt_meta: dict[tuple[str, str], StreamRecordOutcome] = {}
-        self._receipt_bound_tenants: dict[str, str] = {}
+        self._accepted_receipt_tenants: dict[tuple[str, str, str, str], str] = {}
+        self._accepted_receipt_meta: dict[tuple[str, str, str, str], StreamRecordOutcome] = {}
+        self._receipt_bound_scopes: dict[str, tuple[str, str, str]] = {}
+        self._revoked_receipt_keys: set[tuple[str, str, str, str]] = set()
         self._consolidated_trace_ids_by_skill: dict[str, set[str]] = {}
+        self._skill_evidence_traces: dict[str, set[str]] = {}
         self._ledger_db_path: Path | None = (
             Path(ledger_db_path) if ledger_db_path is not None else None
         )
-        if self._ledger_db_path is not None:
-            self._init_inbox_ledger()
+        self._inbox_store: LearnerInboxStore | None = (
+            LearnerInboxStore(self._ledger_db_path) if self._ledger_db_path is not None else None
+        )
+        if self._inbox_store is not None:
             self.hydrate_inbox()
 
-    def _connect_inbox(self) -> Any:
-        assert self._ledger_db_path is not None
-        return open_connection(self._ledger_db_path, profile="event_log", isolation_level=None)
-
-    def _init_inbox_ledger(self) -> None:
-        if self._ledger_db_path is None:
-            return
-        self._ledger_db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect_inbox()) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS learner_wake_inbox (
-                    tenant_scope TEXT NOT NULL DEFAULT '',
-                    receipt_key TEXT NOT NULL,
-                    trace_id TEXT NOT NULL,
-                    trial_id TEXT NOT NULL DEFAULT '',
-                    fence_token INTEGER,
-                    stream_digest TEXT NOT NULL DEFAULT '',
-                    domain TEXT NOT NULL DEFAULT '',
-                    episode_epoch INTEGER NOT NULL DEFAULT 0,
-                    capabilities_json TEXT NOT NULL DEFAULT '[]',
-                    epistemic_modality TEXT NOT NULL DEFAULT 'observed',
-                    human_reward REAL,
-                    stream_json TEXT NOT NULL,
-                    accepted_at REAL NOT NULL,
-                    PRIMARY KEY (tenant_scope, receipt_key)
-                )
-                """
-            )
-            cols = {
-                row[1] for row in conn.execute("PRAGMA table_info(learner_wake_inbox)").fetchall()
-            }
-            if "stream_digest" not in cols:
-                conn.execute(
-                    "ALTER TABLE learner_wake_inbox ADD COLUMN stream_digest TEXT NOT NULL DEFAULT ''"
-                )
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_learner_inbox_receipt "
-                "ON learner_wake_inbox (tenant_scope, receipt_key)"
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS learner_consolidated_traces (
-                    skill_id TEXT NOT NULL,
-                    trace_id TEXT NOT NULL,
-                    consolidated_at REAL NOT NULL,
-                    PRIMARY KEY (skill_id, trace_id)
-                )
-                """
-            )
+    def _scope_tuple(
+        self,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
+    ) -> tuple[str, str, str]:
+        eff_t = str(tenant_id if tenant_id is not None else (self._tenant_id or ""))
+        eff_p = str(principal_id if principal_id is not None else self._principal_id)
+        eff_w = str(world_id if world_id is not None else self._world_id)
+        return (eff_t, eff_p, eff_w)
 
     def hydrate_inbox(self) -> int:
-        """Reload durable wake traces and consolidation state from SQLite after restart."""
-        if self._ledger_db_path is None:
+        """Reload durable wake traces, support ledger, and revocation tombstones after restart."""
+        if self._inbox_store is None:
             return 0
         loaded = 0
         with self._lock:
-            with closing(self._connect_inbox()) as conn:
-                rows = conn.execute(
-                    "SELECT tenant_scope, receipt_key, trace_id, trial_id, fence_token, domain, "
-                    "episode_epoch, capabilities_json, epistemic_modality, human_reward, stream_json, "
-                    "stream_digest "
-                    "FROM learner_wake_inbox ORDER BY accepted_at ASC, trace_id ASC"
-                ).fetchall()
-                consolidated_rows = conn.execute(
-                    "SELECT skill_id, trace_id FROM learner_consolidated_traces"
-                ).fetchall()
-            for skill_id, trace_id in consolidated_rows:
-                self._consolidated_trace_ids_by_skill.setdefault(str(skill_id), set()).add(
-                    str(trace_id)
-                )
-            for row in rows:
+            inbox_rows, consolidated_rows, revoked = self._inbox_store.load_all()
+            self._revoked_receipt_keys.update(revoked)
+            for row in consolidated_rows:
+                skill_id, trace_id = str(row[0]), str(row[1])
+                self._consolidated_trace_ids_by_skill.setdefault(skill_id, set()).add(trace_id)
+                self._skill_evidence_traces.setdefault(skill_id, set()).add(trace_id)
+            for row in inbox_rows:
                 tenant_scope = str(row[0] or "")
-                rkey = str(row[1])
-                tid_key = (tenant_scope, rkey)
-                if tid_key in self._accepted_receipt_tenants:
+                principal_scope = str(row[1] or "")
+                world_scope = str(row[2] or "")
+                rkey = str(row[3])
+                if (tenant_scope, principal_scope, world_scope, rkey) in self._revoked_receipt_keys:
                     continue
-                trace_id = str(row[2])
-                stream = InstructionStream.model_validate_json(str(row[10]))
-                s_digest = str(row[11] or "") or hashlib.sha256(str(row[10]).encode()).hexdigest()
-                caps = list(json.loads(str(row[7] or "[]")))
-                modality = EpistemicModality(str(row[8] or EpistemicModality.OBSERVED.value))
+                scope_key = (tenant_scope, principal_scope, world_scope, rkey)
+                if scope_key in self._accepted_receipt_tenants:
+                    continue
+                trace_id = str(row[4])
+                trial_val = str(row[5]) if row[5] else None
+                dep_group = str(row[6]) if row[6] else None
+                fence_val = int(row[7]) if row[7] is not None else None
+                domain = str(row[8] or "")
+                ep_epoch = int(row[9] or 0)
+                caps = list(json.loads(str(row[10] or "[]")))
+                modality = EpistemicModality(str(row[11] or EpistemicModality.OBSERVED.value))
+                h_reward = float(row[12]) if row[12] is not None else None
+                g_verified = None if row[13] is None else bool(row[13])
+                stream_json = str(row[14])
+                stream = InstructionStream.model_validate_json(stream_json)
+                s_digest = str(row[15] or "") or hashlib.sha256(stream_json.encode()).hexdigest()
                 tenant_val = tenant_scope or None
-                fence_val = int(row[4]) if row[4] is not None else None
-                trial_val = str(row[3]) if row[3] else None
-                self._accepted_receipt_tenants[tid_key] = trace_id
-                self._accepted_receipt_meta[tid_key] = StreamRecordOutcome(
+                self._accepted_receipt_tenants[scope_key] = trace_id
+                self._accepted_receipt_meta[scope_key] = StreamRecordOutcome(
                     disposition="accepted",
                     accepted=True,
                     reason="durable_inbox_hydrated",
@@ -750,22 +814,28 @@ class LibraryLearner:
                     durable_persisted=True,
                     stream_digest=s_digest,
                 )
-                self._receipt_bound_tenants.setdefault(rkey, tenant_scope)
+                self._receipt_bound_scopes.setdefault(
+                    rkey, (tenant_scope, principal_scope, world_scope)
+                )
                 self._seen_receipt_ids.add(rkey)
                 self.wake_traces.append(
                     WakeTraceRecord(
                         trace_id=trace_id,
                         stream=stream,
                         success=True,
-                        episode_epoch=int(row[6] or 0),
+                        episode_epoch=ep_epoch,
                         tenant_id=tenant_val,
+                        principal_id=principal_scope,
+                        world_id=world_scope,
                         capabilities_used=caps,
-                        domain=str(row[5] or ""),
+                        domain=domain,
                         epistemic_modality=modality,
                         non_executable=False,
-                        human_reward=float(row[9]) if row[9] is not None else None,
+                        human_reward=h_reward,
+                        goal_verified=g_verified,
                         receipt_key=rkey,
                         trial_id=trial_val,
+                        dependence_group=dep_group,
                         fence_token=fence_val,
                     )
                 )
@@ -780,13 +850,68 @@ class LibraryLearner:
     def attach_episodic_cortex(self, cortex: Any) -> None:
         self._episodic_cortex = cortex
 
+    def attach_receipt_lookup(self, lookup: ExecutionReceiptLookup) -> None:
+        self._receipt_lookup = lookup
+
+    def telemetry_snapshot(
+        self,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return authoritative per-scope learner telemetry (null rate when zero samples, ADLI-034)."""
+        t_s, p_s, w_s = self._scope_tuple(tenant_id, principal_id, world_id)
+        with self._lock:
+            scoped_traces = sum(
+                1
+                for rec in self.wake_traces
+                if (str(rec.tenant_id or ""), rec.principal_id, rec.world_id) == (t_s, p_s, w_s)
+            )
+            scoped_active = [
+                sk
+                for sk in self.promoted_skills.values()
+                if (str(getattr(getattr(sk, "scope", None), "tenant_id", "") or "")) == t_s
+                and (
+                    not p_s or str((sk.properties or {}).get("principal_id", "") or "") in ("", p_s)
+                )
+                and (not w_s or str((sk.properties or {}).get("world_id", "") or "") in ("", w_s))
+            ]
+            scoped_revoked = sum(
+                1
+                for rt, rp, rw, _rk in self._revoked_receipt_keys
+                if (rt, rp, rw) == (t_s, p_s, w_s)
+            )
+            total_inv = sum(int(sk.invocation_count) for sk in scoped_active)
+            return {
+                "tenant_id": t_s,
+                "principal_id": p_s,
+                "world_id": w_s,
+                "wake_trace_count": scoped_traces,
+                "active_skill_count": len(scoped_active),
+                "revoked_receipt_count": scoped_revoked,
+                "consolidation_runs": self.consolidation_runs,
+                "max_wake_traces": self._max_wake_traces,
+                "max_pair_comparisons": self._max_pair_comparisons,
+                "total_invocations": total_inv,
+                "mean_skill_success_rate": (
+                    round(
+                        sum(float(sk.success_rate) for sk in scoped_active) / len(scoped_active), 4
+                    )
+                    if scoped_active and total_inv > 0
+                    else None
+                ),
+            }
+
     def query_receipt_status(
         self,
         receipt_key: str,
         *,
         tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
     ) -> StreamRecordOutcome:
-        """Query authoritative durable/in-memory acceptance state for a receipt key."""
+        """Query acceptance state strictly inside caller's scope (never leaks foreign records)."""
         clean_rkey = receipt_key.strip() if isinstance(receipt_key, str) else ""
         if not clean_rkey:
             return StreamRecordOutcome(
@@ -794,44 +919,38 @@ class LibraryLearner:
                 accepted=False,
                 reason="empty_receipt_key",
             )
-        effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
-        tenant_scope = str(effective_tenant or "")
+        tenant_scope, principal_scope, world_scope = self._scope_tuple(
+            tenant_id, principal_id, world_id
+        )
         with self._lock:
-            if self._ledger_db_path is not None:
-                with closing(self._connect_inbox()) as conn:
-                    row = conn.execute(
-                        "SELECT trace_id, tenant_scope, trial_id, fence_token, stream_digest, stream_json "
-                        "FROM learner_wake_inbox WHERE receipt_key = ?",
-                        (clean_rkey,),
-                    ).fetchone()
-                if row is not None:
-                    row_tid = str(row[1] or "")
-                    if tenant_scope and row_tid and row_tid != tenant_scope:
-                        return StreamRecordOutcome(
-                            disposition="rejected",
-                            accepted=False,
-                            reason="tenant_mismatch_for_receipt",
-                            receipt_key=clean_rkey,
-                        )
-                    s_dig = str(row[4] or "") or hashlib.sha256(str(row[5]).encode()).hexdigest()
+            if self._inbox_store is not None:
+                found = self._inbox_store.query_receipt(
+                    tenant_scope=tenant_scope,
+                    principal_scope=principal_scope,
+                    world_scope=world_scope,
+                    receipt_key=clean_rkey,
+                )
+                if found is not None:
                     return StreamRecordOutcome(
                         disposition="already_accepted",
                         accepted=True,
                         reason="durable_inbox_hit",
-                        trace_id=str(row[0]),
+                        trace_id=found["trace_id"],
                         receipt_key=clean_rkey,
-                        trial_id=str(row[2] or "") or None,
-                        fence_token=int(row[3]) if row[3] is not None else None,
+                        trial_id=found["trial_id"],
+                        fence_token=found["fence_token"],
                         durable_persisted=True,
-                        stream_digest=s_dig,
+                        stream_digest=found["stream_digest"],
                     )
                 return StreamRecordOutcome(
                     disposition="unknown",
                     accepted=False,
-                    reason="not_present_in_durable_inbox",
+                    reason="not_found",
                     receipt_key=clean_rkey,
                 )
-            cached = self._accepted_receipt_meta.get((tenant_scope, clean_rkey))
+            cached = self._accepted_receipt_meta.get(
+                (tenant_scope, principal_scope, world_scope, clean_rkey)
+            )
             if cached is not None:
                 return StreamRecordOutcome(
                     disposition="already_accepted",
@@ -847,7 +966,7 @@ class LibraryLearner:
             return StreamRecordOutcome(
                 disposition="unknown",
                 accepted=False,
-                reason="not_present",
+                reason="not_found",
                 receipt_key=clean_rkey,
                 durable_persisted=False,
             )
@@ -859,13 +978,17 @@ class LibraryLearner:
         success: bool = True,
         episode_epoch: int = 0,
         tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
         capabilities_used: Sequence[str] = (),
         domain: str = "",
         epistemic_modality: EpistemicModality = EpistemicModality.OBSERVED,
         non_executable: bool = False,
         human_reward: float | None = None,
+        goal_verified: bool | None = None,
         receipt_key: str | None = None,
         trial_id: str | None = None,
+        dependence_group: str | None = None,
         fence_token: int | None = None,
         fence_checker: Callable[[], bool] | None = None,
     ) -> StreamRecordOutcome:
@@ -876,9 +999,44 @@ class LibraryLearner:
         clean_trial_id = (
             trial_id.strip() if isinstance(trial_id, str) and trial_id.strip() else None
         )
-        effective_tenant = tenant_id if tenant_id is not None else self._tenant_id
-        tenant_scope = str(effective_tenant or "")
+        clean_dep_group = (
+            dependence_group.strip()
+            if isinstance(dependence_group, str) and dependence_group.strip()
+            else clean_trial_id
+        )
+        tenant_scope, principal_scope, world_scope = self._scope_tuple(
+            tenant_id, principal_id, world_id
+        )
+        effective_tenant = tenant_scope or None
+        scope_quad = (tenant_scope, principal_scope, world_scope, clean_receipt_key or "")
 
+        if human_reward is not None and not math.isfinite(float(human_reward)):
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="non_finite_human_reward",
+                receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
+            )
+        if goal_verified is False:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="goal_not_achieved",
+                receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
+            )
+        if self._strict_mode and (not clean_receipt_key or goal_verified is not True):
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="strict_mode_requires_receipt_and_verified_goal",
+                receipt_key=clean_receipt_key,
+                trial_id=clean_trial_id,
+                fence_token=fence_token,
+            )
         if not success or len(stream.instructions) < 2:
             return StreamRecordOutcome(
                 disposition="rejected",
@@ -923,17 +1081,31 @@ class LibraryLearner:
 
         with self._lock:
             if clean_receipt_key:
-                bound_owner_tenant = self._receipt_bound_tenants.get(clean_receipt_key)
-                if bound_owner_tenant is not None and bound_owner_tenant != tenant_scope:
+                if scope_quad in self._revoked_receipt_keys:
                     return StreamRecordOutcome(
                         disposition="rejected",
                         accepted=False,
-                        reason="tenant_mismatch_for_receipt",
+                        reason="receipt_revoked",
                         receipt_key=clean_receipt_key,
                         trial_id=clean_trial_id,
                         fence_token=fence_token,
                     )
-                cached_meta = self._accepted_receipt_meta.get((tenant_scope, clean_receipt_key))
+                bound_owner = self._receipt_bound_scopes.get(clean_receipt_key)
+                if bound_owner is not None and bound_owner != (
+                    tenant_scope,
+                    principal_scope,
+                    world_scope,
+                ):
+                    # Indistinguishable scope conflict rejection (ADLI-039: leak no owner details).
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="receipt_not_admissible",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+                cached_meta = self._accepted_receipt_meta.get(scope_quad)
                 if cached_meta is not None:
                     if cached_meta.stream_digest and cached_meta.stream_digest != computed_digest:
                         return StreamRecordOutcome(
@@ -958,6 +1130,23 @@ class LibraryLearner:
                         stream_digest=cached_meta.stream_digest,
                     )
 
+            # Bounded per-scope wake buffer quota (ADLI-012)
+            scoped_count = sum(
+                1
+                for rec in self.wake_traces
+                if (str(rec.tenant_id or ""), rec.principal_id, rec.world_id)
+                == (tenant_scope, principal_scope, world_scope)
+            )
+            if scoped_count >= self._max_wake_traces:
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason="quota_exceeded",
+                    receipt_key=clean_receipt_key,
+                    trial_id=clean_trial_id,
+                    fence_token=fence_token,
+                )
+
             caps = list(capabilities_used) or [
                 str(ins.params["capability"])
                 for ins in stream.instructions
@@ -966,135 +1155,108 @@ class LibraryLearner:
             trace_id = f"wt_{len(self.wake_traces)}_{uuid.uuid4().hex[:6]}"
             durable_persisted = False
 
-            if self._ledger_db_path is not None and clean_receipt_key:
-                now_ts = time.time()
-                with closing(self._connect_inbox()) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        row = conn.execute(
-                            "SELECT trace_id, tenant_scope, trial_id, fence_token, stream_digest, stream_json "
-                            "FROM learner_wake_inbox WHERE receipt_key = ?",
-                            (clean_receipt_key,),
-                        ).fetchone()
-                        if row is not None:
-                            row_trace_id = str(row[0])
-                            row_tenant = str(row[1] or "")
-                            row_trial = str(row[2] or "") or None
-                            row_fence = int(row[3]) if row[3] is not None else None
-                            row_digest = (
-                                str(row[4] or "")
-                                or hashlib.sha256(str(row[5]).encode()).hexdigest()
-                            )
-                            conn.execute("COMMIT")
-                            if row_tenant != tenant_scope:
-                                return StreamRecordOutcome(
-                                    disposition="rejected",
-                                    accepted=False,
-                                    reason="tenant_mismatch_for_receipt",
-                                    receipt_key=clean_receipt_key,
-                                    trial_id=clean_trial_id,
-                                    fence_token=fence_token,
-                                    durable_persisted=True,
-                                    stream_digest=row_digest,
-                                )
-                            if row_digest != computed_digest:
-                                return StreamRecordOutcome(
-                                    disposition="rejected",
-                                    accepted=False,
-                                    reason="stream_digest_mismatch_for_receipt",
-                                    receipt_key=clean_receipt_key,
-                                    trial_id=row_trial,
-                                    fence_token=row_fence,
-                                    durable_persisted=True,
-                                    stream_digest=row_digest,
-                                )
-                            stored_meta = StreamRecordOutcome(
-                                disposition="already_accepted",
-                                accepted=True,
-                                reason="duplicate_receipt_key",
-                                trace_id=row_trace_id,
-                                receipt_key=clean_receipt_key,
-                                trial_id=row_trial,
-                                fence_token=row_fence,
-                                durable_persisted=True,
-                                stream_digest=row_digest,
-                            )
-                            self._accepted_receipt_tenants[(tenant_scope, clean_receipt_key)] = (
-                                row_trace_id
-                            )
-                            self._accepted_receipt_meta[(tenant_scope, clean_receipt_key)] = (
-                                stored_meta
-                            )
-                            self._receipt_bound_tenants.setdefault(clean_receipt_key, tenant_scope)
-                            if not any(wt.trace_id == row_trace_id for wt in self.wake_traces):
-                                self.wake_traces.append(
-                                    WakeTraceRecord(
-                                        trace_id=row_trace_id,
-                                        stream=InstructionStream.model_validate_json(str(row[5])),
-                                        success=True,
-                                        episode_epoch=episode_epoch,
-                                        tenant_id=effective_tenant,
-                                        capabilities_used=caps,
-                                        domain=domain,
-                                        epistemic_modality=epistemic_modality,
-                                        non_executable=non_executable,
-                                        human_reward=human_reward,
-                                        receipt_key=clean_receipt_key,
-                                        trial_id=row_trial,
-                                        fence_token=row_fence,
-                                    )
-                                )
-                            return stored_meta
-
-                        if fence_checker is not None:
-                            try:
-                                fence_valid = bool(fence_checker())
-                            except Exception:
-                                fence_valid = False
-                            if not fence_valid:
-                                conn.execute("ROLLBACK")
-                                return StreamRecordOutcome(
-                                    disposition="rejected",
-                                    accepted=False,
-                                    reason="stale_or_invalid_fence",
-                                    receipt_key=clean_receipt_key,
-                                    trial_id=clean_trial_id,
-                                    fence_token=fence_token,
-                                    durable_persisted=False,
-                                )
-
-                        try:
-                            conn.execute(
-                                "INSERT INTO learner_wake_inbox "
-                                "(tenant_scope, receipt_key, trace_id, trial_id, fence_token, stream_digest, "
-                                "domain, episode_epoch, capabilities_json, epistemic_modality, human_reward, "
-                                "stream_json, accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                (
-                                    tenant_scope,
-                                    clean_receipt_key,
-                                    trace_id,
-                                    clean_trial_id or "",
-                                    fence_token,
-                                    computed_digest,
-                                    domain,
-                                    int(episode_epoch),
-                                    json.dumps(caps),
-                                    epistemic_modality.value,
-                                    float(human_reward) if human_reward is not None else None,
-                                    stream_json_str,
-                                    now_ts,
+            if self._inbox_store is not None and clean_receipt_key:
+                status, existing = self._inbox_store.insert_receipt_if_absent(
+                    tenant_scope=tenant_scope,
+                    principal_scope=principal_scope,
+                    world_scope=world_scope,
+                    receipt_key=clean_receipt_key,
+                    trace_id=trace_id,
+                    trial_id=clean_trial_id,
+                    dependence_group=clean_dep_group,
+                    fence_token=fence_token,
+                    stream_digest=computed_digest,
+                    domain=domain,
+                    episode_epoch=int(episode_epoch),
+                    capabilities=caps,
+                    epistemic_modality=epistemic_modality.value,
+                    human_reward=human_reward,
+                    goal_verified=goal_verified,
+                    stream_json=stream_json_str,
+                    fence_checker=fence_checker,
+                )
+                if status == "revoked":
+                    self._revoked_receipt_keys.add(scope_quad)
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="receipt_revoked",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+                if status == "scope_conflict":
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="receipt_not_admissible",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+                if status == "stale_fence":
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="stale_or_invalid_fence",
+                        receipt_key=clean_receipt_key,
+                        trial_id=clean_trial_id,
+                        fence_token=fence_token,
+                    )
+                if status == "payload_conflict" and existing is not None:
+                    return StreamRecordOutcome(
+                        disposition="rejected",
+                        accepted=False,
+                        reason="stream_digest_mismatch_for_receipt",
+                        receipt_key=clean_receipt_key,
+                        trial_id=existing["trial_id"],
+                        fence_token=existing["fence_token"],
+                        durable_persisted=True,
+                        stream_digest=existing["stream_digest"],
+                    )
+                if status == "duplicate_match" and existing is not None:
+                    stored_meta = StreamRecordOutcome(
+                        disposition="already_accepted",
+                        accepted=True,
+                        reason="duplicate_receipt_key",
+                        trace_id=existing["trace_id"],
+                        receipt_key=clean_receipt_key,
+                        trial_id=existing["trial_id"],
+                        fence_token=existing["fence_token"],
+                        durable_persisted=True,
+                        stream_digest=existing["stream_digest"],
+                    )
+                    self._accepted_receipt_tenants[scope_quad] = existing["trace_id"]
+                    self._accepted_receipt_meta[scope_quad] = stored_meta
+                    self._receipt_bound_scopes.setdefault(
+                        clean_receipt_key, (tenant_scope, principal_scope, world_scope)
+                    )
+                    if not any(wt.trace_id == existing["trace_id"] for wt in self.wake_traces):
+                        self.wake_traces.append(
+                            WakeTraceRecord(
+                                trace_id=existing["trace_id"],
+                                stream=InstructionStream.model_validate_json(
+                                    existing["stream_json"]
                                 ),
+                                success=True,
+                                episode_epoch=episode_epoch,
+                                tenant_id=effective_tenant,
+                                principal_id=principal_scope,
+                                world_id=world_scope,
+                                capabilities_used=caps,
+                                domain=domain,
+                                epistemic_modality=epistemic_modality,
+                                non_executable=non_executable,
+                                human_reward=human_reward,
+                                goal_verified=existing["goal_verified"],
+                                receipt_key=clean_receipt_key,
+                                trial_id=existing["trial_id"],
+                                dependence_group=existing["dependence_group"],
+                                fence_token=existing["fence_token"],
                             )
-                            conn.execute("COMMIT")
-                            durable_persisted = True
-                        except sqlite3.IntegrityError:
-                            conn.execute("ROLLBACK")
-                            return self.query_receipt_status(
-                                clean_receipt_key, tenant_id=effective_tenant
-                            )
-                    except Exception:
-                        conn.execute("ROLLBACK")
-                        raise
+                        )
+                    return stored_meta
+                durable_persisted = True
             elif fence_checker is not None:
                 try:
                     fence_valid = bool(fence_checker())
@@ -1129,9 +1291,11 @@ class LibraryLearner:
                     self._seen_receipt_ids.discard(evicted)
                 self._seen_receipt_ids.add(clean_receipt_key)
                 self._seen_receipt_order.append(clean_receipt_key)
-                self._accepted_receipt_tenants[(tenant_scope, clean_receipt_key)] = trace_id
-                self._accepted_receipt_meta[(tenant_scope, clean_receipt_key)] = accepted_outcome
-                self._receipt_bound_tenants.setdefault(clean_receipt_key, tenant_scope)
+                self._accepted_receipt_tenants[scope_quad] = trace_id
+                self._accepted_receipt_meta[scope_quad] = accepted_outcome
+                self._receipt_bound_scopes.setdefault(
+                    clean_receipt_key, (tenant_scope, principal_scope, world_scope)
+                )
 
             self.wake_traces.append(
                 WakeTraceRecord(
@@ -1140,38 +1304,114 @@ class LibraryLearner:
                     success=True,
                     episode_epoch=episode_epoch,
                     tenant_id=effective_tenant,
+                    principal_id=principal_scope,
+                    world_id=world_scope,
                     capabilities_used=caps,
                     domain=domain,
                     epistemic_modality=epistemic_modality,
                     non_executable=non_executable,
                     human_reward=human_reward,
+                    goal_verified=goal_verified,
                     receipt_key=clean_receipt_key,
                     trial_id=clean_trial_id,
+                    dependence_group=clean_dep_group,
                     fence_token=fence_token,
                 )
             )
             return accepted_outcome
 
-    def apply_feedback_weight(self, trace_id: str, reward: float) -> bool:
-        """Attach or update a human reward weight on a buffered wake trace."""
+    def apply_feedback_weight(
+        self,
+        trace_id: str,
+        reward: float,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
+    ) -> bool:
+        """Attach or update a finite human reward weight on a scoped buffered wake trace."""
+        if not math.isfinite(float(reward)):
+            return False
+        tenant_scope, principal_scope, world_scope = self._scope_tuple(
+            tenant_id, principal_id, world_id
+        )
         with self._lock:
             for rec in self.wake_traces:
-                if rec.trace_id == trace_id:
-                    rec.human_reward = float(reward)
-                    if self._ledger_db_path is not None and rec.receipt_key:
-                        with closing(self._connect_inbox()) as conn:
-                            conn.execute("BEGIN IMMEDIATE")
-                            try:
-                                conn.execute(
-                                    "UPDATE learner_wake_inbox SET human_reward = ? WHERE trace_id = ?",
-                                    (float(reward), trace_id),
-                                )
-                                conn.execute("COMMIT")
-                            except Exception:
-                                conn.execute("ROLLBACK")
-                                raise
-                    return True
+                if rec.trace_id != trace_id:
+                    continue
+                if (str(rec.tenant_id or ""), rec.principal_id, rec.world_id) != (
+                    tenant_scope,
+                    principal_scope,
+                    world_scope,
+                ):
+                    return False
+                rec.human_reward = float(reward)
+                if self._inbox_store is not None and rec.receipt_key:
+                    self._inbox_store.update_human_reward(
+                        trace_id=trace_id,
+                        tenant_scope=tenant_scope,
+                        principal_scope=principal_scope,
+                        world_scope=world_scope,
+                        reward=float(reward),
+                    )
+                return True
             return False
+
+    def revoke_receipt(
+        self,
+        receipt_key: str,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
+        reason: str = "revoked",
+    ) -> dict[str, Any]:
+        """Revoke a receipt, purge derived wake traces/support, and invalidate dependent skills."""
+        clean_rkey = receipt_key.strip() if isinstance(receipt_key, str) else ""
+        if not clean_rkey:
+            return {"revoked": False, "deleted_traces": [], "invalidated_skills": []}
+        tenant_scope, principal_scope, world_scope = self._scope_tuple(
+            tenant_id, principal_id, world_id
+        )
+        scope_quad = (tenant_scope, principal_scope, world_scope, clean_rkey)
+        deleted_traces: set[str] = set()
+        invalidated_skills: list[str] = []
+        with self._lock:
+            self._revoked_receipt_keys.add(scope_quad)
+            self._accepted_receipt_tenants.pop(scope_quad, None)
+            self._accepted_receipt_meta.pop(scope_quad, None)
+            kept: list[WakeTraceRecord] = []
+            for rec in self.wake_traces:
+                if rec.receipt_key == clean_rkey and (
+                    str(rec.tenant_id or ""),
+                    rec.principal_id,
+                    rec.world_id,
+                ) == (tenant_scope, principal_scope, world_scope):
+                    deleted_traces.add(rec.trace_id)
+                else:
+                    kept.append(rec)
+            self.wake_traces = kept
+            if self._inbox_store is not None:
+                store_deleted = self._inbox_store.revoke_receipt(
+                    tenant_scope=tenant_scope,
+                    principal_scope=principal_scope,
+                    world_scope=world_scope,
+                    receipt_key=clean_rkey,
+                    reason=reason,
+                )
+                deleted_traces.update(store_deleted)
+            for sid in list(self._consolidated_trace_ids_by_skill.keys()):
+                if self._consolidated_trace_ids_by_skill[sid] & deleted_traces:
+                    self._consolidated_trace_ids_by_skill[sid] -= deleted_traces
+                    self._skill_evidence_traces.get(sid, set()).difference_update(deleted_traces)
+                    if sid in self.promoted_skills:
+                        sk = self.promoted_skills.pop(sid)
+                        invalidated_skills.append(sk.id)
+        return {
+            "revoked": True,
+            "deleted_traces": sorted(deleted_traces),
+            "invalidated_skills": sorted(invalidated_skills),
+        }
 
     def record_receipt(
         self,
@@ -1180,28 +1420,97 @@ class LibraryLearner:
         *,
         episode_epoch: int = 0,
         tenant_id: str | None = None,
+        principal_id: str | None = None,
+        world_id: str | None = None,
         human_reward: float | None = None,
+        goal_verified: bool | None = None,
+        require_verified_goal: bool | None = None,
+        receipt_lookup: ExecutionReceiptLookup | None = None,
+        require_issued_receipt: bool | None = None,
+        dependence_group: str | None = None,
     ) -> StreamRecordOutcome | None:
-        """Buffer a successful ExecutionReceipt + its InstructionStream from wake phase."""
+        """Buffer a verified ExecutionReceipt + its InstructionStream from wake phase."""
+        eff_lookup = receipt_lookup if receipt_lookup is not None else self._receipt_lookup
+        eff_req_goal = (
+            self._strict_mode if require_verified_goal is None else bool(require_verified_goal)
+        )
+        eff_req_issued = (
+            self._strict_mode if require_issued_receipt is None else bool(require_issued_receipt)
+        )
+        tenant_scope, principal_scope, world_scope = self._scope_tuple(
+            tenant_id, principal_id, world_id
+        )
+        if not isinstance(receipt, ExecutionReceipt) or not receipt.execution_id.strip():
+            return StreamRecordOutcome(
+                disposition="rejected", accepted=False, reason="invalid_receipt"
+            )
+        rkey = f"{receipt.execution_id}:{receipt.compute_certificate_hash()}"
+        if eff_lookup is not None:
+            if not isinstance(eff_lookup, ExecutionReceiptLookup) or not eff_lookup.verify_issued(
+                receipt
+            ):
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason="unissued_or_tampered_receipt",
+                    receipt_key=rkey,
+                    trial_id=receipt.execution_id,
+                )
+            rec = eff_lookup.get_issued_record(receipt.execution_id)
+            if rec is not None and tenant_scope and rec[1] and rec[1] != tenant_scope:
+                return StreamRecordOutcome(
+                    disposition="rejected",
+                    accepted=False,
+                    reason="receipt_not_admissible",
+                    receipt_key=rkey,
+                    trial_id=receipt.execution_id,
+                )
+        elif eff_req_issued:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="missing_receipt_lookup",
+                receipt_key=rkey,
+                trial_id=receipt.execution_id,
+            )
+        if goal_verified is False:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="goal_not_achieved",
+                receipt_key=rkey,
+                trial_id=receipt.execution_id,
+            )
+        if eff_req_goal and goal_verified is not True:
+            return StreamRecordOutcome(
+                disposition="rejected",
+                accepted=False,
+                reason="goal_unverified",
+                receipt_key=rkey,
+                trial_id=receipt.execution_id,
+            )
         if receipt.execution_id in self._seen_receipt_ids:
             return StreamRecordOutcome(
                 disposition="already_accepted",
                 accepted=True,
                 reason="duplicate_execution_id",
-                receipt_key=f"{receipt.execution_id}:{receipt.compute_certificate_hash()}",
+                receipt_key=rkey,
                 trial_id=receipt.execution_id,
             )
-        if receipt.success and source_stream is not None:
-            rkey = f"{receipt.execution_id}:{receipt.compute_certificate_hash()}"
+        if receipt.success and receipt.error is None and source_stream is not None:
             return self.record_stream(
                 source_stream,
                 success=True,
                 episode_epoch=episode_epoch,
-                tenant_id=tenant_id,
+                tenant_id=tenant_scope or None,
+                principal_id=principal_scope,
+                world_id=world_scope,
                 capabilities_used=receipt.capabilities_used,
                 human_reward=human_reward,
+                goal_verified=goal_verified,
                 receipt_key=rkey,
                 trial_id=receipt.execution_id,
+                dependence_group=dependence_group or receipt.execution_id,
             )
         return None
 
@@ -1254,19 +1563,35 @@ class LibraryLearner:
         episode_epoch: int = 0,
         abstract_surface: bool = True,
     ) -> int:
-        """Ingest newly completed winning trajectories from HippocampalEpisodicCortex."""
+        """Ingest newly completed winning trajectories; advance cursor only on accepted ack."""
         added = 0
         while self._ingested_trajectory_count < len(trajectories):
-            trajectory = trajectories[self._ingested_trajectory_count]
-            self._ingested_trajectory_count += 1
+            idx = self._ingested_trajectory_count
+            trajectory = trajectories[idx]
             stream = self.trajectory_to_stream(
                 trajectory, episode_epoch=episode_epoch, abstract_surface=abstract_surface
             )
-            if stream is not None:
-                self.record_stream(
-                    stream, success=True, episode_epoch=episode_epoch, tenant_id=self._tenant_id
-                )
-                added += 1
+            if stream is None:
+                # Non-actionable short trajectory: skip cleanly.
+                self._ingested_trajectory_count += 1
+                continue
+            outcome = self.record_stream(
+                stream,
+                success=True,
+                episode_epoch=episode_epoch,
+                tenant_id=self._tenant_id,
+                principal_id=self._principal_id,
+                world_id=self._world_id,
+                dependence_group=f"episodic_traj_{episode_epoch}_{idx}",
+            )
+            if not outcome.accepted:
+                if outcome.reason in ("quota_exceeded", "stale_or_invalid_fence"):
+                    # Do NOT advance cursor when admission deferred/failed transiently.
+                    break
+                self._ingested_trajectory_count += 1
+                continue
+            self._ingested_trajectory_count += 1
+            added += 1
         return added
 
     def _sync_cortex(self) -> None:
@@ -1293,32 +1618,91 @@ class LibraryLearner:
         tiered_workspace: Any | None,
         tenant_id: str | None = None,
         *,
+        principal_id: str | None = None,
+        world_id: str | None = None,
         max_hierarchy_passes: int = 3,
+        max_pair_comparisons: int | None = None,
+        deadline_s: float | None = None,
+        behavior_validator: Callable[[AntiUnifiedCandidate], tuple[bool, int, int]] | None = None,
+        require_behavioral_validation: bool | None = None,
+        require_durable_commit: bool | None = None,
         grant: Any | None = None,
     ) -> dict[str, Any]:
         """Fold traces with pre-learned skills, anti-unify bottom-up, and commit via MDL gate."""
         self._sync_cortex()
-        eff_tenant = tenant_id or self._tenant_id
+        tenant_scope, principal_scope, world_scope = self._scope_tuple(
+            tenant_id, principal_id, world_id
+        )
+        eff_tenant = tenant_scope or None
+        eff_req_val = (
+            self._strict_mode
+            if require_behavioral_validation is None
+            else bool(require_behavioral_validation)
+        )
+        eff_req_commit = (
+            self._strict_mode if require_durable_commit is None else bool(require_durable_commit)
+        )
+        pair_budget = (
+            self._max_pair_comparisons
+            if max_pair_comparisons is None
+            else max(1, int(max_pair_comparisons))
+        )
+        deadline_mono = (
+            time.monotonic() + float(deadline_s)
+            if deadline_s is not None and deadline_s > 0
+            else None
+        )
+
+        # Strict scope isolation on wake traces: never leak null-tenant or foreign-principal traces.
         traces = [
             record
             for record in self.wake_traces
             if record.success
             and (record.human_reward is None or record.human_reward >= 0.0)
-            and (not eff_tenant or record.tenant_id is None or record.tenant_id == eff_tenant)
+            and record.goal_verified is not False
+            and (not tenant_scope or str(record.tenant_id or "") == tenant_scope)
+            and (not principal_scope or record.principal_id == principal_scope)
+            and (not world_scope or record.world_id == world_scope)
         ]
 
-        known_skills = _hydrate_existing_skills(tiered_workspace, eff_tenant)
-        known_skills.update(self.promoted_skills)
+        known_skills = _hydrate_existing_skills(
+            tiered_workspace,
+            eff_tenant,
+            principal_id=principal_scope,
+            world_id=world_scope,
+        )
+        for sid, sk in self.promoted_skills.items():
+            sk_tid = str(sk.scope.tenant_id or "") if sk.scope is not None else ""
+            if tenant_scope and sk_tid != tenant_scope:
+                continue
+            sk_props = sk.properties if isinstance(sk.properties, dict) else {}
+            if not bool(sk_props.get("shared", False)):
+                sk_p = str(sk_props.get("principal_id", "") or "")
+                sk_w = str(sk_props.get("world_id", "") or "")
+                if principal_scope and sk_p and sk_p != principal_scope:
+                    continue
+                if world_scope and sk_w and sk_w != world_scope:
+                    continue
+            known_skills[sid] = sk
 
         newly_promoted: list[SkillNode] = []
+        staged_candidates: list[SkillNode] = []
         staged_nodes: dict[str, SkillNode] = {}
+        staged_active_ids: set[str] = set()
         staged_trace_ids: dict[str, set[str]] = {}
+        staged_dep_groups: dict[str, set[str]] = {}
         total_mdl_gain = 0.0
         ops_by_id: dict[str, TransactionOperation] = {}
         touched_in_call: set[str] = set()
         passes_run = 0
+        pairs_checked = 0
+        budget_exhausted = False
+        deferred_pairs = 0
+        validation_rejected_ids: list[str] = []
 
         for _ in range(max(1, int(max_hierarchy_passes))):
+            if budget_exhausted:
+                break
             passes_run += 1
             skill_list = list(known_skills.values())
             skill_levels = {
@@ -1331,11 +1715,25 @@ class LibraryLearner:
             ]
             candidates: dict[str, AntiUnifiedCandidate] = {}
             matched_trace_ids: dict[str, set[str]] = {}
+            matched_dep_groups: dict[str, set[str]] = {}
 
             for idx, stream_a in enumerate(working_streams):
+                if budget_exhausted:
+                    break
                 trace_a_id = traces[idx].trace_id
+                dep_a = traces[idx].dependence_group or traces[idx].trial_id or trace_a_id
                 for j_offset, stream_b in enumerate(working_streams[idx + 1 :]):
-                    trace_b_id = traces[idx + 1 + j_offset].trace_id
+                    if pairs_checked >= pair_budget or (
+                        deadline_mono is not None and time.monotonic() >= deadline_mono
+                    ):
+                        budget_exhausted = True
+                        total_pairs = len(working_streams) * (len(working_streams) - 1) // 2
+                        deferred_pairs = max(0, total_pairs - pairs_checked)
+                        break
+                    pairs_checked += 1
+                    trace_b = traces[idx + 1 + j_offset]
+                    trace_b_id = trace_b.trace_id
+                    dep_b = trace_b.dependence_group or trace_b.trial_id or trace_b_id
                     cand = anti_unify_streams(
                         stream_a,
                         stream_b,
@@ -1348,17 +1746,21 @@ class LibraryLearner:
                     cid = cand.candidate_id
                     if cid not in matched_trace_ids:
                         matched_trace_ids[cid] = {trace_a_id, trace_b_id}
+                        matched_dep_groups[cid] = {dep_a, dep_b}
                         candidates[cid] = cand
                     else:
                         matched_trace_ids[cid].add(trace_a_id)
                         matched_trace_ids[cid].add(trace_b_id)
-                        prev = candidates[cid]
-                        unique_sup = len(matched_trace_ids[cid])
-                        if unique_sup != prev.support_count:
-                            prev.support_count = unique_sup
-                            prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
-                                prev.stream.instructions, len(prev.parameters), prev.support_count
-                            )
+                        matched_dep_groups[cid].add(dep_a)
+                        matched_dep_groups[cid].add(dep_b)
+                    # Count independent dependence groups as support, not raw pair multiplicity (ADLI-005).
+                    indep_sup = len(matched_dep_groups[cid])
+                    prev = candidates[cid]
+                    if indep_sup != prev.support_count:
+                        prev.support_count = max(1, indep_sup)
+                        prev.raw_cost, prev.compressed_cost, prev.mdl_gain = compute_mdl_gain(
+                            prev.stream.instructions, len(prev.parameters), prev.support_count
+                        )
 
             pass_promoted = False
             from hbllm.hcir.stream_verifier import verify_stream
@@ -1375,39 +1777,90 @@ class LibraryLearner:
                 if skill_id in touched_in_call:
                     continue
                 cand_traces = matched_trace_ids.get(cid, set())
+                cand_deps = matched_dep_groups.get(cid, set())
                 prior_traces = self._consolidated_trace_ids_by_skill.get(skill_id, set())
                 new_traces = cand_traces - prior_traces
                 if skill_id in self.promoted_skills:
                     if not new_traces:
                         continue
                     existing = self.promoted_skills[skill_id]
-                    node = existing.model_copy(
-                        update={
-                            "alpha_success": existing.alpha_success + float(len(new_traces)),
-                            "invocation_count": existing.invocation_count + len(new_traces),
-                        }
+                    existing_props = dict(existing.properties or {})
+                    new_sup = int(existing_props.get("unique_training_support", 0)) + len(
+                        new_traces
                     )
+                    existing_props["unique_training_support"] = new_sup
+                    existing_props["support_count"] = new_sup
+                    existing_props["evidence_trace_ids"] = sorted(
+                        set(existing_props.get("evidence_trace_ids", ())) | cand_traces
+                    )
+                    existing_props["dependence_groups"] = sorted(
+                        set(existing_props.get("dependence_groups", ())) | cand_deps
+                    )
+                    node = existing.model_copy(update={"properties": existing_props})
+                    staged_active_ids.add(node.id)
                 elif skill_id in known_skills:
                     if not new_traces:
                         continue
                     existing = known_skills[skill_id]
-                    node = existing.model_copy(
-                        update={
-                            "alpha_success": existing.alpha_success + float(len(new_traces)),
-                            "invocation_count": existing.invocation_count + len(new_traces),
-                        }
+                    existing_props = dict(existing.properties or {})
+                    new_sup = int(existing_props.get("unique_training_support", 0)) + len(
+                        new_traces
                     )
+                    existing_props["unique_training_support"] = new_sup
+                    existing_props["support_count"] = new_sup
+                    existing_props["evidence_trace_ids"] = sorted(
+                        set(existing_props.get("evidence_trace_ids", ())) | cand_traces
+                    )
+                    existing_props["dependence_groups"] = sorted(
+                        set(existing_props.get("dependence_groups", ())) | cand_deps
+                    )
+                    node = existing.model_copy(update={"properties": existing_props})
+                    staged_active_ids.add(node.id)
                     pass_promoted = True
                 else:
-                    node = cand.to_skill_node(tenant_id=eff_tenant)
-                    newly_promoted.append(node)
-                    total_mdl_gain += cand.mdl_gain
-                    pass_promoted = True
+                    # Behavioral validation gate (ADLI-003)
+                    val_ok = False
+                    val_pos = 0
+                    val_neg = 0
+                    if behavior_validator is not None:
+                        v_res = behavior_validator(cand)
+                        val_ok, val_pos, val_neg = bool(v_res[0]), int(v_res[1]), int(v_res[2])
+                        if not val_ok:
+                            validation_rejected_ids.append(skill_id)
+                    elif not eff_req_val:
+                        # Compatibility mode stages ACTIVE only when caller did not mandate strict validation;
+                        # still marks behavioral_validated=False and keeps honest Beta posterior.
+                        val_ok = False
+                    eff_lc = (
+                        NodeLifecycle.ACTIVE
+                        if (val_ok or (not eff_req_val and behavior_validator is None))
+                        else NodeLifecycle.OBSERVED
+                    )
+                    node = cand.to_skill_node(
+                        tenant_id=eff_tenant,
+                        principal_id=principal_scope,
+                        world_id=world_scope,
+                        behavioral_validated=val_ok,
+                        validation_positive=val_pos,
+                        validation_negative=val_neg,
+                        lifecycle=eff_lc,
+                        evidence_trace_ids=sorted(cand_traces),
+                        dependence_groups=sorted(cand_deps),
+                    )
+                    if eff_lc == NodeLifecycle.ACTIVE:
+                        newly_promoted.append(node)
+                        staged_active_ids.add(node.id)
+                        total_mdl_gain += cand.mdl_gain
+                        pass_promoted = True
+                    else:
+                        staged_candidates.append(node)
 
                 touched_in_call.add(node.id)
-                known_skills[node.id] = node
+                if node.lifecycle == NodeLifecycle.ACTIVE:
+                    known_skills[node.id] = node
                 staged_nodes[node.id] = node
                 staged_trace_ids[node.id] = set(cand_traces)
+                staged_dep_groups[node.id] = set(cand_deps)
                 ops_by_id[node.id] = TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
                     node_id=node.id,
@@ -1419,9 +1872,26 @@ class LibraryLearner:
 
         ops = list(ops_by_id.values())
         commit_ok = True
+        if ops and tiered_workspace is None and eff_req_commit:
+            commit_ok = False
         committed_tiers: list[tuple[Any, str]] = []
         failed_rollbacks: list[dict[str, str]] = []
+        intent_id = f"pub_{uuid.uuid4().hex[:12]}"
+        payload_digest = hashlib.sha256(
+            json.dumps(sorted(staged_nodes.keys())).encode()
+        ).hexdigest()
+
         if ops and tiered_workspace is not None:
+            if self._inbox_store is not None:
+                self._inbox_store.record_publication_intent(
+                    intent_id=intent_id,
+                    tenant_scope=tenant_scope,
+                    principal_scope=principal_scope,
+                    world_scope=world_scope,
+                    payload_digest=payload_digest,
+                    status="pending",
+                    skill_ids=sorted(staged_nodes.keys()),
+                )
             effective_grant = (
                 grant if grant is not None else getattr(tiered_workspace, "system_grant", None)
             )
@@ -1432,6 +1902,7 @@ class LibraryLearner:
                 if (brain is not None and persistent is not None)
                 else (tiered_workspace,)
             )
+            tier_acks: list[str] = []
             for ws in targets:
                 if hasattr(ws, "commit_operations"):
                     try:
@@ -1442,7 +1913,9 @@ class LibraryLearner:
                             tenant_id=eff_tenant,
                         )
                         if getattr(res, "is_committed", False) is True:
-                            committed_tiers.append((ws, str(getattr(res, "id", ""))))
+                            tx_id = str(getattr(res, "id", ""))
+                            committed_tiers.append((ws, tx_id))
+                            tier_acks.append(f"{getattr(ws, 'tier', 'workspace')}:{tx_id}")
                             continue
                         commit_ok = False
                         logger.warning(
@@ -1501,36 +1974,43 @@ class LibraryLearner:
                 and hasattr(tiered_workspace, "notify_commit")
             ):
                 tiered_workspace.notify_commit()
+            if self._inbox_store is not None:
+                self._inbox_store.record_publication_intent(
+                    intent_id=intent_id,
+                    tenant_scope=tenant_scope,
+                    principal_scope=principal_scope,
+                    world_scope=world_scope,
+                    payload_digest=payload_digest,
+                    status="published"
+                    if commit_ok
+                    else ("quarantined" if failed_rollbacks else "rolled_back"),
+                    skill_ids=sorted(staged_nodes.keys()),
+                    tier_acks=tier_acks,
+                )
 
         if commit_ok:
-            new_consolidated: list[tuple[str, str]] = []
+            new_consolidated: list[tuple[str, str, str, str, str, str]] = []
             for sid in staged_nodes:
                 tids = self._consolidated_trace_ids_by_skill.get(sid, set())
+                dep_label = ",".join(sorted(staged_dep_groups.get(sid, set())))
                 for tid in staged_trace_ids.get(sid, set()):
                     if tid not in tids:
-                        new_consolidated.append((sid, tid))
-            if self._ledger_db_path is not None and new_consolidated:
-                now_c = time.time()
-                with closing(self._connect_inbox()) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        conn.executemany(
-                            "INSERT OR IGNORE INTO learner_consolidated_traces "
-                            "(skill_id, trace_id, consolidated_at) VALUES (?, ?, ?)",
-                            [(sid, tid, now_c) for sid, tid in new_consolidated],
+                        new_consolidated.append(
+                            (sid, tid, tenant_scope, principal_scope, world_scope, dep_label)
                         )
-                        conn.execute("COMMIT")
-                    except Exception:
-                        conn.execute("ROLLBACK")
-                        raise
+            if self._inbox_store is not None and new_consolidated:
+                self._inbox_store.record_consolidated_traces(new_consolidated)
             for sid, node in staged_nodes.items():
-                self.promoted_skills[sid] = node
+                if sid in staged_active_ids:
+                    self.promoted_skills[sid] = node
                 tids = self._consolidated_trace_ids_by_skill.setdefault(sid, set())
                 tids.update(staged_trace_ids.get(sid, set()))
-                if len(tids) > 512:
-                    self._consolidated_trace_ids_by_skill[sid] = set(sorted(tids)[-512:])
+                self._skill_evidence_traces.setdefault(sid, set()).update(
+                    staged_trace_ids.get(sid, set())
+                )
         else:
             newly_promoted = []
+            staged_candidates = []
             total_mdl_gain = 0.0
 
         self.consolidation_runs += 1
@@ -1540,10 +2020,16 @@ class LibraryLearner:
         )
         return {
             "promoted_count": len(newly_promoted),
+            "candidate_count": len(staged_candidates),
+            "validation_rejected_ids": validation_rejected_ids,
             "total_skills": len(self.promoted_skills),
             "skill_ids": [skill.id for skill in newly_promoted],
+            "candidate_skill_ids": [skill.id for skill in staged_candidates],
             "total_mdl_gain": round(total_mdl_gain, 4),
             "traces_processed": len(traces),
+            "pairs_checked": pairs_checked,
+            "deferred_pairs": deferred_pairs,
+            "budget_exhausted": budget_exhausted,
             "max_hierarchy_level": max_level,
             "hierarchy_passes": passes_run,
             "commit_rejected": not commit_ok,

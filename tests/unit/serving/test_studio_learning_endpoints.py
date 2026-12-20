@@ -32,14 +32,30 @@ class TestPlasticityServingEndpoints:
 
         assert "learner" in data
         assert "synaptic_weights" in data["learner"]
-        # Default weight for coding-coding should be present and equal 1.0
-        assert data["learner"]["synaptic_weights"]["coding"]["coding"] == pytest.approx(1.0)
+        # ADLI-034: When no MemoryNode is attached, never return fabricated default weights.
+        assert data["synaptic_weights_status"] == "unavailable"
+        assert data["learner"]["synaptic_weights"] == {}
 
-    def test_studio_learning_reset_weights(self, client):
+    def test_studio_learning_reset_weights(self, client, monkeypatch):
+        # ADLI-020: Reset requires explicit opt-in flag.
+        monkeypatch.delenv("HBLLM_ALLOW_STUDIO_WEIGHT_RESET", raising=False)
+        blocked = client.post("/studio/learning/reset_weights")
+        assert blocked.status_code == 403
+
+        monkeypatch.setenv("HBLLM_ALLOW_STUDIO_WEIGHT_RESET", "1")
         response = client.post("/studio/learning/reset_weights")
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
+
+    def test_studio_learning_trigger_gated_and_validated(self, client, monkeypatch):
+        # ADLI-020: Synthetic trigger is disabled by default (403).
+        monkeypatch.delenv("HBLLM_ALLOW_SYNTHETIC_LEARNING_TRIGGER", raising=False)
+        resp = client.post(
+            "/studio/learning/trigger",
+            json={"query": "q", "response": "r", "score": 0.9},
+        )
+        assert resp.status_code == 403
 
 
 class TestSNNServingEndpoints:
