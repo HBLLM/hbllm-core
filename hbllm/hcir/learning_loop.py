@@ -287,7 +287,12 @@ class SkillCompiler:
         tags = (
             ["compiled_skill", "surface_sanitized", "pending_validation", skill_name]
             if verified_from_source
-            else ["compiled_skill", "non_executable_observation", skill_name]
+            else [
+                "compiled_skill",
+                "observational_candidate",
+                "non_executable_observation",
+                skill_name,
+            ]
         )
         return SkillNode(
             id=f"skill_{uuid.uuid4().hex[:8]}",

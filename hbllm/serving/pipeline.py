@@ -244,6 +244,8 @@ class CognitivePipeline:
                         tenant_id=tenant_id,
                         text=text,
                         session_id=session_id,
+                        use_transducer=getattr(self._large_io_service, "_cognition_provider", None)
+                        is not None,
                     )
                     stages.extend(["large_io_ingest", "large_io_hierarchy", "large_io_navigate"])
                     latency_ms = (time.monotonic() - start_time) * 1000
