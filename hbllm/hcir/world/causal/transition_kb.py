@@ -395,6 +395,10 @@ class CausalEffectRule:
     occurrences: int = 1
     confidence: float = 0.8
     evidence: str = ""
+    status: str = (
+        "verified"  # "hypothesis" for correlational traces, "verified" for confirmed/interventional
+    )
+    is_interventional: bool = False
 
     def to_learned_rule_node(self) -> LearnedRuleNode:
         """Serialize this causal operator as a canonical HCIR ``LearnedRuleNode``."""
@@ -412,6 +416,8 @@ class CausalEffectRule:
                 "key_kind": key_kind,
                 "tagged_trigger": tagged_trig,
                 "effect_signature": self.effect_signature,
+                "status": self.status,
+                "is_interventional": bool(self.is_interventional),
                 "precondition_tokens": list(self.precondition_tokens),
                 "occurrences": int(self.occurrences),
                 "evidence": self.evidence,
@@ -675,14 +681,24 @@ class TransitionKnowledgeBase:
         precondition_tokens: Sequence[str] = (),
         evidence: str = "",
         confidence: float = 0.8,
+        status: str | None = None,
+        is_interventional: bool = False,
     ) -> CausalEffectRule:
-        """Register or reinforce a learned state-transition causal rule."""
+        """Register or reinforce a learned state-transition causal rule or correlational hypothesis."""
+        eff_status = status or (
+            "hypothesis"
+            if evidence == "snn_eligibility_trace" and not is_interventional
+            else "verified"
+        )
         _, _, token = _encode_context_key(trigger_key)
         rule_key = (token, effect_signature)
         existing = self._causal_rules.get(rule_key)
         if existing is not None:
             existing.occurrences += 1
             existing.confidence = max(existing.confidence, float(confidence))
+            if is_interventional or eff_status == "verified":
+                existing.status = "verified"
+                existing.is_interventional = existing.is_interventional or is_interventional
             if precondition_tokens:
                 existing.precondition_tokens = tuple(precondition_tokens)
             if evidence:
@@ -696,6 +712,8 @@ class TransitionKnowledgeBase:
             occurrences=1,
             confidence=float(confidence),
             evidence=evidence,
+            status=eff_status,
+            is_interventional=is_interventional,
         )
         self._causal_rules[rule_key] = rule
         self._invalidate_caches()
@@ -1149,9 +1167,11 @@ class TransitionKnowledgeBase:
         return node_ids
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
-        """Export all transition beliefs and causal rules as HCIR graph transactions."""
+        """Export all transition beliefs and causal rules as isolated HCIR graph transactions."""
+        import copy
+
         if self._cached_tx_ops is not None and self._cached_tx_version == self._version:
-            return list(self._cached_tx_ops)
+            return [op.model_copy(deep=True) for op in copy.deepcopy(self._cached_tx_ops)]
         ops: list[TransactionOperation] = []
         for belief in (
             *self._feature_beliefs.values(),
@@ -1180,7 +1200,7 @@ class TransitionKnowledgeBase:
             )
         self._cached_tx_ops = ops
         self._cached_tx_version = self._version
-        return list(ops)
+        return [op.model_copy(deep=True) for op in copy.deepcopy(ops)]
 
     def hydrate_from_nodes_with_keys(self, nodes: Sequence[Any]) -> tuple[int, set[Any]]:
         """Hydrate beliefs and causal rules from HCIR nodes, returning (count, feature_keys)."""

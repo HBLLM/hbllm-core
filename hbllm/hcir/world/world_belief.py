@@ -39,10 +39,30 @@ class WorldBeliefNode:
     distribution: dict[str, float] = field(default_factory=dict)
     contradicted: bool = False
 
-    def update_distribution(self, likelihoods: dict[str, float]) -> dict[str, float]:
-        """Perform normalized Bayesian posterior update on discrete state distribution."""
+    def update_distribution(
+        self,
+        likelihoods: dict[str, float],
+        *,
+        absent_likelihood: float = 0.0,
+        include_unseen: bool = False,
+    ) -> dict[str, float]:
+        """Perform normalized Bayesian posterior update on discrete state distribution.
+
+        Absent states default to ``absent_likelihood=0.0`` (never silently 1.0) so
+        excluded hypotheses lose mass instead of keeping full prior weight.
+        """
+        if (
+            isinstance(absent_likelihood, bool)
+            or not math.isfinite(float(absent_likelihood))
+            or float(absent_likelihood) < 0.0
+        ):
+            raise ValueError(
+                f"absent_likelihood must be finite and non-negative, got {absent_likelihood!r}"
+            )
         validated: dict[str, float] = {}
         for k, raw_lh in likelihoods.items():
+            if isinstance(raw_lh, bool):
+                raise ValueError(f"Likelihood for state {k!r} cannot be bool")
             lh = float(raw_lh)
             if not math.isfinite(lh) or lh < 0.0:
                 raise ValueError(
@@ -54,7 +74,7 @@ class WorldBeliefNode:
             total = sum(validated.values())
             if total > 0.0:
                 self.distribution = {k: v / total for k, v in validated.items()}
-                map_state = max(self.distribution.items(), key=lambda x: x[1])
+                map_state = max(self.distribution.items(), key=lambda x: (x[1], x[0]))
                 self.value = map_state[0]
                 self.confidence = map_state[1]
                 self.contradicted = False
@@ -66,13 +86,23 @@ class WorldBeliefNode:
             self.last_updated = time.time()
             return self.distribution
 
-        unnormalized = {
-            state: prior * validated.get(state, 1.0) for state, prior in self.distribution.items()
+        prior_map = dict(self.distribution)
+        unnormalized: dict[str, float] = {
+            state: max(0.0, float(prior)) * validated.get(state, float(absent_likelihood))
+            for state, prior in prior_map.items()
         }
+        if include_unseen:
+            unseen = sorted(set(validated.keys()) - set(prior_map.keys()))
+            if unseen:
+                residual_prior = max(0.0, float(prior_map.get("__unknown__", 0.0)))
+                share = (residual_prior if residual_prior > 0.0 else 1e-6) / len(unseen)
+                for st in unseen:
+                    unnormalized[st] = share * validated[st]
+
         total = sum(unnormalized.values())
         if total > 0.0:
             self.distribution = {k: v / total for k, v in unnormalized.items()}
-            map_state = max(self.distribution.items(), key=lambda x: x[1])
+            map_state = max(self.distribution.items(), key=lambda x: (x[1], x[0]))
             self.value = map_state[0]
             self.confidence = map_state[1]
             self.contradicted = False
@@ -178,6 +208,7 @@ class WorldBeliefGraph:
     def __init__(self, world_id: str = "default_world") -> None:
         self.world_id = world_id
         self._beliefs: dict[str, WorldBeliefNode] = {}
+        self._evidence_counts: dict[str, dict[str, float]] = {}
         self._seen_hypotheses: deque[tuple[str, str, str]] = deque()
         self._seen_hypothesis_set: set[tuple[str, str, str]] = set()
         self._max_seen_hypotheses: int = 4096
@@ -195,7 +226,8 @@ class WorldBeliefGraph:
         )
 
     def ingest_hypotheses(self, hypotheses: list[InterpretedBeliefHypothesis]) -> None:
-        """Incorporate interpreted hypotheses into belief graph without dropping provenance."""
+        """Incorporate interpreted hypotheses using commutative, calibrated mass accumulation."""
+        unknown_key = "__unknown__"
         for hyp in hypotheses:
             belief_id = f"b_{hyp.subject}_{hyp.predicate}"
             if hyp.observation_id:
@@ -216,42 +248,42 @@ class WorldBeliefGraph:
                     self._seen_hypothesis_set.discard(evicted)
                 self._seen_hypotheses.append(dedup_sig)
                 self._seen_hypothesis_set.add(dedup_sig)
+
             existing = self._beliefs.get(belief_id)
             sources = list(existing.evidence_sources) if existing is not None else []
             if hyp.evidence_source and hyp.evidence_source not in sources:
                 sources.append(hyp.evidence_source)
 
-            dist: dict[str, float] = (
-                dict(existing.distribution)
-                if existing is not None and existing.distribution
-                else {}
-            )
-            if existing is not None and not dist and existing.value is not None:
-                dist[str(existing.value)] = max(0.0, min(1.0, float(existing.confidence)))
+            raw_conf = float(hyp.confidence)
+            if isinstance(hyp.confidence, bool) or not math.isfinite(raw_conf):
+                raise ValueError(f"Hypothesis confidence must be finite, got {hyp.confidence!r}")
+            hyp_conf = max(0.0, min(1.0, raw_conf))
 
+            counts = self._evidence_counts.setdefault(belief_id, {})
             val_key = str(hyp.value)
-            hyp_conf = max(0.0, min(1.0, float(hyp.confidence)))
-            if dist:
-                # Merge competing alternative mass and renormalize rather than erasing prior beliefs.
-                dist[val_key] = dist.get(val_key, 0.0) + hyp_conf
-                tot = sum(dist.values())
-                if tot > 0.0:
-                    dist = {k: v / tot for k, v in dist.items()}
-                best_k, best_p = max(dist.items(), key=lambda kv: kv[1])
-                eff_val: Any = (
-                    hyp.value
-                    if best_k == val_key
-                    else (
-                        existing.value
-                        if existing is not None and best_k == str(existing.value)
-                        else best_k
-                    )
-                )
-                eff_conf = best_p
+            if hyp.value is not None:
+                counts[val_key] = counts.get(val_key, 0.0) + hyp_conf
+                rem = 1.0 - hyp_conf
+                if rem > 0.0:
+                    counts[unknown_key] = counts.get(unknown_key, 0.0) + rem
+
+            tot = sum(counts.values())
+            if tot > 0.0:
+                dist = {k: v / tot for k, v in sorted(counts.items()) if v > 0.0}
+                known_items = [(k, p) for k, p in dist.items() if k != unknown_key]
+                if known_items:
+                    # Deterministic tie-break by key ascending
+                    known_items.sort(key=lambda kv: (-kv[1], kv[0]))
+                    best_k, best_p = known_items[0]
+                    eff_val: Any = hyp.value if best_k == val_key else best_k
+                    eff_conf = best_p
+                else:
+                    eff_val = None
+                    eff_conf = 0.0
             else:
-                dist = {val_key: 1.0} if hyp.value is not None else {}
+                dist = {}
                 eff_val = hyp.value
-                eff_conf = hyp_conf
+                eff_conf = 0.0
 
             self._beliefs[belief_id] = WorldBeliefNode(
                 belief_id=belief_id,

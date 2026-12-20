@@ -1128,12 +1128,13 @@ class CorticalGroundingBridge:
         if not self.state.last_execution_record or not self.state.last_dispatched_intent:
             return None
 
-        success = True
+        # Fail-closed unless explicit confirmation of success is observed
+        success = False
         if driver_feedback is not None:
             try:
                 success = bool(driver_feedback.success)
             except AttributeError:
-                success = True
+                success = False
         elif isinstance(post_observation, dict) and "success" in post_observation:
             success = bool(post_observation["success"])
 

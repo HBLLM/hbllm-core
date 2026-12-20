@@ -89,9 +89,9 @@ def _python_sparse_wta_topk(
         return []
     inhib = lateral_inhibition * (pos_sum / pos_cnt)
     hits = [
-        (idx, val - inhib)
+        (idx, act)
         for idx, val in enumerate(raw)
-        if val > 0.0 and (val - inhib) >= threshold
+        if val > 0.0 and (act := max(0.0, val - inhib)) >= threshold
     ]
     hits.sort(key=lambda item: (-item[1], item[0]))
     return hits[:top_k]

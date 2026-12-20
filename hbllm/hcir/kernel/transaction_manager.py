@@ -715,6 +715,9 @@ class TransactionManager:
 
         eff_require_context = self._require_context or bool(require_context)
         eff_require_envelope = self._require_envelope or bool(require_envelope)
+        if getattr(self._local, "in_kernel_rollback", False):
+            eff_require_context = False
+            eff_require_envelope = False
         if authority_registry is not None:
             if self._authority_registry is None:
                 return _reject_ctx("TransactionManager has no attached authority_registry")
@@ -929,12 +932,15 @@ class TransactionManager:
         )
 
     def _drain_events(self) -> None:
-        """Publish queued kernel events (called only after lock release)."""
-        if self._event_bus is None:
+        """Publish queued kernel events atomically drained under lock, published unlocked."""
+        with self._lock:
+            if self._event_bus is None:
+                self._event_queue.clear()
+                return
+            pending = list(self._event_queue)
             self._event_queue.clear()
-            return
-        while self._event_queue:
-            self._event_bus.publish(self._event_queue.pop(0))
+        for evt in pending:
+            self._event_bus.publish(evt)
 
     def commit_with_verification(
         self,
@@ -970,12 +976,21 @@ class TransactionManager:
         transaction: HCIRTransaction,
         context: Any,
         stages: list[IVerificationStage],
+        *,
+        require_context: bool | None = None,
+        require_envelope: bool | None = None,
     ) -> HCIRTransaction:
         with self._lock:
             depth = getattr(self._local, "commit_depth", 0)
             self._local.commit_depth = depth + 1
             try:
-                res = self._commit(transaction, context, stages)
+                res = self._commit(
+                    transaction,
+                    context,
+                    stages,
+                    require_context=require_context,
+                    require_envelope=require_envelope,
+                )
             finally:
                 self._local.commit_depth = depth
         if getattr(self._local, "commit_depth", 0) == 0:
@@ -1070,6 +1085,8 @@ class TransactionManager:
         self,
         original_tx_id: str,
         reason: str = "acid_rollback",
+        *,
+        context: Any = None,
     ) -> HCIRTransaction | None:
         """Full ACID rollback restoring all pre-mutation state (before-images).
 
@@ -1094,20 +1111,27 @@ class TransactionManager:
         if not inverse:
             return None
 
-        return self._commit_guarded(
-            self._kernel_transaction(
-                inverse,
-                reason=f"Rollback tx {original_tx_id}: {reason}",
-                assertion=f"Rollback transaction for {original_tx_id}: {reason}",
-            ),
-            None,
-            [],
-        )
+        if context is None:
+            self._local.in_kernel_rollback = True
+        try:
+            return self._commit_guarded(
+                self._kernel_transaction(
+                    inverse,
+                    reason=f"Rollback tx {original_tx_id}: {reason}",
+                    assertion=f"Rollback transaction for {original_tx_id}: {reason}",
+                ),
+                context,
+                [],
+            )
+        finally:
+            self._local.in_kernel_rollback = False
 
     def rollback_to_version(
         self,
         target_version: int,
         reason: str = "isa_rollback",
+        *,
+        context: Any = None,
     ) -> list[HCIRTransaction]:
         """Restore the workspace to the state it had at snapshot ``target_version``.
 
@@ -1160,17 +1184,22 @@ class TransactionManager:
                 )
                 return []
 
-            restore = self._commit(
-                self._kernel_transaction(
-                    inverse,
-                    reason=f"Rollback to version {target_version}: {reason}",
-                    assertion=f"Atomic rollback of {len(to_revert)} transaction(s) "
-                    f"to version {target_version}: {reason}",
-                ),
-                None,
-                [],
-                normalize=False,
-            )
+            if context is None:
+                self._local.in_kernel_rollback = True
+            try:
+                restore = self._commit(
+                    self._kernel_transaction(
+                        inverse,
+                        reason=f"Rollback to version {target_version}: {reason}",
+                        assertion=f"Atomic rollback of {len(to_revert)} transaction(s) "
+                        f"to version {target_version}: {reason}",
+                    ),
+                    context,
+                    [],
+                    normalize=False,
+                )
+            finally:
+                self._local.in_kernel_rollback = False
             self._workspace.snapshot_manager.record_kernel_event(
                 EventType.ROLLBACK,
                 {

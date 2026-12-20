@@ -138,9 +138,12 @@ class SkillCompiler:
                 f"Compiled skill stream failed static verification: {stream_issues[0].message}"
             )
 
-        lifecycle = NodeLifecycle.ACTIVE if verified_from_source else NodeLifecycle.OBSERVED
+        lifecycle = NodeLifecycle.OBSERVED
+        alpha_s = 2.0 if (receipt.success and verified_from_source) else 1.0
+        beta_f = 1.0 if receipt.success else 2.0
+        calibrated_rate = alpha_s / (alpha_s + beta_f)
         tags = (
-            ["compiled_skill", "surface_sanitized", skill_name]
+            ["compiled_skill", "surface_sanitized", "pending_validation", skill_name]
             if verified_from_source
             else ["compiled_skill", "observational_candidate", skill_name]
         )
@@ -152,9 +155,9 @@ class SkillCompiler:
             precondition_pattern={"capabilities": list(receipt.capabilities_used)},
             postcondition_pattern={"skill_name": skill_name, "target": "?target"},
             bytecode_stream=compiled_stream.model_dump(),
-            alpha_success=2.0 if (receipt.success and verified_from_source) else 1.0,
-            beta_failure=1.0 if receipt.success else 2.0,
-            success_rate=1.0 if (receipt.success and verified_from_source) else 0.0,
+            alpha_success=alpha_s,
+            beta_failure=beta_f,
+            success_rate=calibrated_rate if (receipt.success and verified_from_source) else 0.0,
             invocation_count=1 if verified_from_source else 0,
             lifecycle=lifecycle,
             provenance=Provenance(
@@ -163,6 +166,7 @@ class SkillCompiler:
             scope=Scope(tenant_id=tenant_id) if tenant_id else Scope(),
             properties={
                 "verified_from_source": verified_from_source,
+                "behavioral_validated": False,
                 "observed_capabilities": list(receipt.capabilities_used),
             },
             tags=tags,

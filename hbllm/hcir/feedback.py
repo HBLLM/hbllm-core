@@ -444,7 +444,7 @@ class FeedbackAssimilator:
         eff_tier = (
             signal.principal.effective_trust_tier(now=signal.timestamp)
             if signal.principal is not None
-            else TrustTier.MEMBER
+            else TrustTier.UNTRUSTED
         )
         is_untrusted = eff_tier <= TrustTier.UNTRUSTED
 

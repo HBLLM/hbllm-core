@@ -147,7 +147,10 @@ class CrossModalBindingEngine:
                     not same_scene_obs or isinstance(na, EventNode) or isinstance(nb, EventNode)
                 ):
                     # Same synchronized scene snapshot across relative clip time & epoch observation time.
-                    score = 0.75
+                    # Decay monotonically with temporal gap rather than using a fixed 0.75 constant.
+                    score = max(
+                        0.0, min(0.5, 1.0 / (1.0 + (dt / max(self._max_temporal_gap_s, 1e-6))))
+                    )
                 else:
                     continue
 

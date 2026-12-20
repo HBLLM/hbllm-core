@@ -172,8 +172,11 @@ class ReasoningNetwork:
             stdp_rule=stdp_rule,
         )
 
-    def evaluate(self, chain_features: dict[str, float]) -> float:
+    def evaluate(self, chain_features: dict[str, float], *, learn: bool = False) -> float:
         """Evaluate a causal chain and return confidence score.
+
+        Read-side evaluation defaults to ``learn=False`` so inference never
+        silently mutates STDP weights unless plasticity is explicitly requested.
 
         Args:
             chain_features: Dict with keys:
@@ -181,6 +184,7 @@ class ReasoningNetwork:
                 - ``chain_length``: normalized depth (1/depth) [0,1]
                 - ``recency``: how recent the links are [0,1]
                 - ``diversity``: variety of unique nodes [0,1]
+            learn: Whether to apply online STDP weight updates during settling.
 
         Returns:
             Confidence score in [0.0, 1.0].
@@ -211,7 +215,7 @@ class ReasoningNetwork:
             last_result = self._network.step(
                 {"evidence": input_currents},
                 t + step * 0.001,
-                learn=True,
+                learn=learn,
                 reward_signal=reward_factor,
             )
             conf_spikes = last_result.get("confidence")

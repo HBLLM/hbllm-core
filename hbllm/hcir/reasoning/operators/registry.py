@@ -104,21 +104,26 @@ class OperatorRegistry:
         operator_id: str,
         success: bool,
         decay: float = 0.05,
+        *,
+        verified_correct: bool | None = None,
     ) -> None:
-        """Update reliability history for an operator.
+        """Update reliability history for an operator using verified correctness when available.
 
-        Uses exponential moving average:
-            reliability = (1 - decay) * old + decay * outcome
-
-        Args:
-            operator_id: The operator.
-            success: Whether the execution was successful.
-            decay: Learning rate for the moving average.
+        If ``verified_correct`` is ``None`` and ``success`` is ``True``, execution
+        completion alone is NOT promoted as correctness (prevents fast-wrong operators
+        from inflating reliability). Failures (``success=False`` or
+        ``verified_correct=False``) lower reliability immediately.
         """
         current = self._reliability_history.get(operator_id, 0.5)
-        outcome = 1.0 if success else 0.0
+        if verified_correct is not None:
+            outcome = 1.0 if verified_correct else 0.0
+        elif not success:
+            outcome = 0.0
+        else:
+            # Unverified execution completion leaves correctness estimate unchanged.
+            return
         updated = (1.0 - decay) * current + decay * outcome
-        self._reliability_history[operator_id] = updated
+        self._reliability_history[operator_id] = max(0.0, min(1.0, updated))
 
     def get_reliability(self, operator_id: str) -> float:
         """Get the current reliability score for an operator."""
@@ -260,14 +265,16 @@ class OperatorRegistry:
         fit = 1.0
 
         if est_cost.wall_clock_ms > 0:
+            if est_cost.wall_clock_ms > budget.compute_ms:
+                return 0.0
             ratio = est_cost.wall_clock_ms / budget.compute_ms
-            if ratio > 1.0:
-                fit *= max(0.0, 1.0 - (ratio - 1.0))
+            fit *= max(0.0, 1.0 - 0.5 * ratio)
 
         if budget.simulation_steps > 0 and est_cost.simulation_steps_used > 0:
+            if est_cost.simulation_steps_used > budget.simulation_steps:
+                return 0.0
             ratio = est_cost.simulation_steps_used / budget.simulation_steps
-            if ratio > 1.0:
-                fit *= max(0.0, 1.0 - (ratio - 1.0))
+            fit *= max(0.0, 1.0 - 0.5 * ratio)
 
         return max(0.0, min(1.0, fit))
 

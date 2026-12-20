@@ -1,0 +1,59 @@
+{
+  "branch": "feat/ncio-native-cognitive-intelligence",
+  "head_sha": "a17fc3ef+ncio2-7",
+  "generated_at": "2026-12-20T03:15:00Z",
+  "diagnostics": {
+    "platform": "Darwin 24.6.0 (x86_64)",
+    "python": "3.12.16",
+    "sqlite": "v3.55.0",
+    "kernel_services": "online",
+    "constitutional_verifier": "attached",
+    "transaction_governance": "verified",
+    "memory_tiers": 4,
+    "native_substrate": "available",
+    "divergences": 0,
+    "rust_crates_compiled": "10/10"
+  },
+  "kernel_status": {
+    "status": "ONLINE",
+    "verified": true,
+    "verification_stages": [
+      "BranchModeVerifier",
+      "ScopeVerifier",
+      "SchemaVerifier",
+      "NormativeMonotonicityVerifier",
+      "ResourceVerifier",
+      "ConstitutionalVerifier",
+      "PolicyVerifier"
+    ],
+    "divergences": 0
+  },
+  "profile_strict": {
+    "passed": true,
+    "empirical_decisional_cycle_p50_ms": 0.287,
+    "empirical_decisional_cycle_p95_ms": 0.656,
+    "decisional_target_p95_ms": 10.0,
+    "e2e_32x32_steps": 40,
+    "e2e_32x32_target_p95_ms": 45.0,
+    "wall_p50_ms": 7.86,
+    "wall_p95_ms": 34.72,
+    "wall_max_ms": 60.21,
+    "cpu_p50_ms": 5.67,
+    "cpu_p95_ms": 12.10,
+    "cpu_max_ms": 12.93
+  },
+  "test_suites_verified": {
+    "ncio_1a_1d_and_language_reasoning_arch": "315 passed, 0 failed (task-837)",
+    "ncio_1d_targeted": "21 passed, 0 failed (task-855)",
+    "ncio_2_integrity": "7 passed, 0 failed (task-1048)",
+    "ncio_2_existing_regression_batch": "81/82 passed prior to transition_kb deep-copy fix; fixed test subsequently passed in task-1048",
+    "ncio_3_and_4_5_6_7_integrity": "12 passed, 0 failed (task-1186)",
+    "m2_skills_and_structural_debt_ratchet": "12 passed, 0 failed (task-1201)",
+    "rust_perception_tests": "30 passed, 0 failed (task-1205)"
+  },
+  "not_run_in_this_pass": [
+    "500-dev + 2000-independent disjoint NCIO evaluation corpus (NCIO-040 OPEN)",
+    "Full heldout suite (strictly excluded outside eval-* release tags)",
+    "Post-fix bench dev --fuzzy-grounding --fuzzy-reasoning"
+  ]
+}

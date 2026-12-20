@@ -251,6 +251,8 @@ class WorldKernel:
         confidence: float = 0.82,
         author: str = "world_kernel",
         tenant_id: str | None = None,
+        *,
+        commit: bool = True,
     ) -> PredictionNode:
         """Forward state transition: state + action -> predicted_outcome."""
         self.sync_from_workspace()
@@ -298,9 +300,13 @@ class WorldKernel:
             properties={"predicted_state": _to_json_native(ensemble_pred.predicted_state)},
         )
 
-        self._commit_upsert(pred_node, author)
+        if commit:
+            self._commit_upsert(pred_node, author)
         logger.info(
-            "WorldKernel generated PredictionNode '%s' for action '%s'", node_id, action.intent
+            "WorldKernel generated PredictionNode '%s' for action '%s' (committed=%s)",
+            node_id,
+            action.intent,
+            commit,
         )
         return pred_node
 

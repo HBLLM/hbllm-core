@@ -424,7 +424,12 @@ class UnifiedReasoningRuntime:
                 self._registry.record_outcome(score.operator_id, False)
             else:
                 success = result.status in (ResultStatus.SUCCESS, ResultStatus.PARTIAL)
-                self._registry.record_outcome(score.operator_id, success)
+                verified_flag: bool | None = (
+                    False if (result.status == ResultStatus.ERROR or result.conflicts) else None
+                )
+                self._registry.record_outcome(
+                    score.operator_id, success, verified_correct=verified_flag
+                )
 
             inv_end = time.monotonic()
             inv_wall_end = time.time()

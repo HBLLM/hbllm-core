@@ -339,12 +339,30 @@ class HierarchicalPlannerCoordinator:
     ) -> set[tuple[int, int]]:
         obs = set(base_obstacles)
         h_cells, w_cells = bounds_hw
-        if h_cells <= 64 and w_cells <= 64 and (geom.boxes or geom.spheres):
-            for rr in range(h_cells):
+        if not (geom.boxes or geom.spheres) or h_cells <= 0 or w_cells <= 0:
+            return obs
+        # Rasterize only obstacle bounding boxes so grids larger than 64x64 never drop obstacles
+        clearance = 0.2
+        for x0, y0, x1, y1 in geom.boxes:
+            r_min = max(0, int(float(h_cells) - (float(y1) + clearance)))
+            r_max = min(h_cells - 1, int(float(h_cells) - (float(y0) - clearance)))
+            c_min = max(0, int(float(x0) - clearance))
+            c_max = min(w_cells - 1, int(float(x1) + clearance))
+            for rr in range(r_min, r_max + 1):
                 cy_c = (float(h_cells) - 0.5) - float(rr)
-                for cc in range(w_cells):
-                    cx_c = float(cc) + 0.5
-                    if not geom.point_free(cx_c, cy_c, clearance=0.2):
+                for cc in range(c_min, c_max + 1):
+                    if not geom.point_free(float(cc) + 0.5, cy_c, clearance=clearance):
+                        obs.add((rr, cc))
+        for cx, cy, radius in geom.spheres:
+            rad = float(radius) + clearance
+            r_min = max(0, int(float(h_cells) - (float(cy) + rad)))
+            r_max = min(h_cells - 1, int(float(h_cells) - (float(cy) - rad)))
+            c_min = max(0, int(float(cx) - rad))
+            c_max = min(w_cells - 1, int(float(cx) + rad))
+            for rr in range(r_min, r_max + 1):
+                cy_c = (float(h_cells) - 0.5) - float(rr)
+                for cc in range(c_min, c_max + 1):
+                    if not geom.point_free(float(cc) + 0.5, cy_c, clearance=clearance):
                         obs.add((rr, cc))
         return obs
 

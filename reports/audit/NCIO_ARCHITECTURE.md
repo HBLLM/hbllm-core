@@ -68,12 +68,13 @@ flowchart TD
 
 ## 3. Target Extension Strategy (No Parallel Architecture)
 
-| Package | Canonical Contracts Extended | Existing Subsystems Reused (Not Duplicated) |
-|---|---|---|
-| **NCIO-1** | `CognitiveResult`, `FrozenGraphView`, `ProvenanceChain`, `DeductionOperator`, `MeaningReasoningBridge` | `UnifiedReasoningRuntime`, `OperatorRegistry`, `term_algebra.py`, `TruthState` |
-| **NCIO-2** | `EvidenceRecord`, `WorldBeliefNode` (log-space posterior + dependence groups), `CausalHypothesis`, `TransitionKnowledgeBase` | `WorldBeliefGraph`, `BaseCausalDiscoveryEngine`, `EpistemicExperimentSelector`, `TransactionManager` |
-| **NCIO-3** | `ReasoningBudget`, `OperatorSelectionScore`, `KernelExecutiveController` cycle receipt correlation | `KernelExecutiveController`, `ExecutiveRuntime`, `KernelInstructionScheduler`, `CognitiveBudget`, `ActiveInferenceEngine` |
-| **NCIO-4** | `SkillNode` lifecycle (`OBSERVED->VALIDATED->ACTIVE`), `SkillCompiler`, `LibraryLearner` | `LibraryLearner` (Plotkin LGG + MDL + inbox), `BaseCausalDiscoveryEngine`, `OptionDiscovery` |
-| **NCIO-5** | `BeliefTreePlanner`, `HierarchicalPlanDecision`, `SimulationOperator`, `UniversalSymbolicPlanner` | `planning/` (`universal`, `belief_tree`, `hierarchical`, `plan_composer`, `tamp_rrt`, `contract_registry`) |
-| **NCIO-6** | `ObservationEnvelope`, `ActionValidationGateway`, `DialogueService`, `MeaningReasoningBridge` | `grounding/contracts/*`, `grounding/actions/*`, `grounding/tracking/*`, `language/*` |
-| **NCIO-7** | `hbllm/benchmarks/`, disjoint evaluation manifests, mutation harnesses | `hbllm.benchmarks.*`, `final_release_eval.py`, `benchmarks/suites/*.yaml` |
+| Package    | Canonical Contracts Extended                                                                                                 | Existing Subsystems Reused (Not Duplicated)                                                                               |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **NCIO-1** | `CognitiveResult`, `FrozenGraphView`, `ProvenanceChain`, `DeductionOperator`, `MeaningReasoningBridge`                       | `UnifiedReasoningRuntime`, `OperatorRegistry`, `term_algebra.py`, `TruthState`                                            |
+| **NCIO-2** | `EvidenceRecord`, `WorldBeliefNode` (log-space posterior + dependence groups), `CausalHypothesis`, `TransitionKnowledgeBase` | `WorldBeliefGraph`, `BaseCausalDiscoveryEngine`, `EpistemicExperimentSelector`, `TransactionManager`                      |
+| **NCIO-3** | `ReasoningBudget`, `OperatorSelectionScore`, `KernelExecutiveController` cycle receipt correlation                           | `KernelExecutiveController`, `ExecutiveRuntime`, `KernelInstructionScheduler`, `CognitiveBudget`, `ActiveInferenceEngine` |
+| **NCIO-4** | `SkillNode` lifecycle (`OBSERVED->VALIDATED->ACTIVE`), `SkillCompiler`, `LibraryLearner`                                     | `LibraryLearner` (Plotkin LGG + MDL + inbox), `BaseCausalDiscoveryEngine`, `OptionDiscovery`                              |
+| **NCIO-5** | `BeliefTreePlanner`, `HierarchicalPlanDecision`, `SimulationOperator`, `UniversalSymbolicPlanner`                            | `planning/` (`universal`, `belief_tree`, `hierarchical`, `plan_composer`, `tamp_rrt`, `contract_registry`)                |
+| **NCIO-6** | `ObservationEnvelope`, `ActionValidationGateway`, `DialogueService`, `MeaningReasoningBridge`                                | `grounding/contracts/*`, `grounding/actions/*`, `grounding/tracking/*`, `language/*`                                      |
+| **NCIO-7** | `hbllm/benchmarks/`, disjoint evaluation manifests, mutation harnesses                                                       | `hbllm.benchmarks.*`, `final_release_eval.py`, `benchmarks/suites/*.yaml`                                                 |
+

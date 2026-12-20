@@ -228,7 +228,14 @@ class BaseCausalDiscoveryEngine:
         context: dict[str, Any] | None = None,
     ) -> list[BeliefTransitionEvent]:
         """Update posterior confidences and falsify invalidated hypotheses on counterexample."""
-        did_move = bool(probe_result.get("did_move", False))
+        raw_did_move = probe_result.get("did_move")
+        if raw_did_move is None:
+            logger.debug(
+                "Skipping causal hypothesis update: missing/unobserved did_move outcome (step=%s)",
+                step_index,
+            )
+            return []
+        did_move = bool(raw_did_move)
         target_id = str(probe_result.get("target_id", ""))
         events: list[BeliefTransitionEvent] = []
 
@@ -238,8 +245,6 @@ class BaseCausalDiscoveryEngine:
 
             prior_conf = h.confidence
             predicted_move = self.predict_hypothesis(h, probe_result, context)
-            h.interventions_tested += 1
-
             cond_str = (
                 h.predicate.describe()
                 if h.predicate is not None
@@ -247,10 +252,12 @@ class BaseCausalDiscoveryEngine:
             )
 
             if predicted_move != did_move:
+                h.interventions_tested += 1
                 # Prediction Error / Counterexample: Strict Falsification
                 h.falsified = True
                 h.confidence = 0.0
-                h.counterexamples.append(target_id)
+                if target_id and target_id not in h.counterexamples:
+                    h.counterexamples.append(target_id)
                 events.append(
                     BeliefTransitionEvent(
                         event_type=BeliefTransitionType.HYPOTHESIS_FALSIFIED,
@@ -271,8 +278,12 @@ class BaseCausalDiscoveryEngine:
                     extra={"hypothesis_id": h.hypothesis_id, "variable": h.variable},
                 )
             else:
-                # Evidence consistent with hypothesis
-                h.supporting_episodes.append(target_id)
+                # Deduplicate repeated identical probes on the same target_id so replay never inflates confidence
+                if target_id and target_id in h.supporting_episodes:
+                    continue
+                h.interventions_tested += 1
+                if target_id:
+                    h.supporting_episodes.append(target_id)
                 h.confidence = min(1.0, h.confidence + confidence_step)
                 events.append(
                     BeliefTransitionEvent(

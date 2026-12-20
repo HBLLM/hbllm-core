@@ -266,9 +266,9 @@ class BeliefTreePlanner:
                     except (TypeError, ValueError, KeyError, ZeroDivisionError):
                         continue_imm = 0.0
                         imm += continue_imm
-                is_term = (sample.success_count + sample.failure_count) > 0 and (
-                    sample.next_sig == sig
-                    or (sample.success_count + sample.failure_count) >= sample.count
+                # Only treat a transition as terminal when every observation in this bucket terminated
+                is_term = (sample.success_count + sample.failure_count) >= sample.count and (
+                    sample.count > 0
                 )
                 future = 0.0 if is_term else _simulate(sample.next_sig, depth + 1)
                 ret = imm + gamma * future
@@ -280,7 +280,11 @@ class BeliefTreePlanner:
             node.action_values[chosen_k] = old_q + (ret - old_q) / float(nv_new)
             return ret
 
-        for sim in range(max(16, int(num_simulations))):
+        # Explicit zero/negative simulation budget must be honored (never inflated to 16)
+        eff_sims = int(num_simulations)
+        if eff_sims <= 0:
+            return None
+        for sim in range(eff_sims):
             p_sig = root_particles[sim % len(root_particles)]
             _simulate(p_sig, 0)
 

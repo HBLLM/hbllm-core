@@ -52,12 +52,15 @@ class ActiveInferenceCandidateResult:
         """Synthesize action affordance corresponding to evaluated candidate."""
         from hbllm.hcir.world.causal import ActionAffordance
 
+        unc = self.action.uncertainty
+        action_conf = float(unc.confidence) if unc is not None else 0.5
         return ActionAffordance(
             action_id=self.action.intent,
             name=f"active_inf_{self.action.intent}",
-            confidence=max(0.01, min(1.0, self.utility_score)),
+            confidence=max(0.01, min(1.0, action_conf)),
             metadata={
                 "action_id": self.action.id,
+                "utility_score": self.utility_score,
                 "expected_reward": self.expected_reward,
                 "information_gain": self.information_gain,
             },
@@ -116,16 +119,21 @@ class ActiveInferenceEngine:
             # Expected reward heuristic
             if isinstance(action, ActionNode):
                 risk_factor = float(action.risk_factor)
-                cost_val = float(action.estimated_cost) if action.estimated_cost else 10.0
+                cost_val = (
+                    float(action.estimated_cost) if action.estimated_cost is not None else 0.0
+                )
+                props = action.properties if isinstance(action.properties, dict) else {}
+                future_val = float(props.get("future_value", 0.0))
             else:
                 risk_factor = 0.1
-                cost_val = 10.0
+                cost_val = 0.0
+                future_val = 0.0
 
             reward = 1.0 - (risk_factor * 0.5)
-            info_gain = info_map.get(action.id, 0.4)
-            future_val = 0.8
+            # Never invent default epistemic gain or future value when no model estimate exists
+            info_gain = max(0.0, float(info_map.get(action.id, 0.0)))
             risk_penalty = risk_factor
-            cost = min(1.0, cost_val * 0.01)
+            cost = min(1.0, max(0.0, cost_val) * 0.01)
 
             # Normalized Active Inference Utility formula
             utility = (

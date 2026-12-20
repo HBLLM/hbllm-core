@@ -131,6 +131,7 @@ class KernelExecutiveController:
             if active_goals
             else GoalNode(id="goal_default", description="Maintain baseline stability")
         )
+        cycle_goal_ids = {primary_goal.id}
 
         # Invoke formal reasoning operators over immutable FrozenGraphView when graph has state
         if self._reasoning_runtime is not None and self._workspace.graph.node_count > 0:
@@ -144,10 +145,16 @@ class KernelExecutiveController:
                 snapshot_sequence=self._cycle_count,
             )
             if trace.proposed_transaction and trace.proposed_transaction.operations:
-                self._workspace.commit_operations(
+                tx = self._workspace.commit_operations(
                     list(trace.proposed_transaction.operations),
                     author="reasoning_runtime",
                 )
+                if not getattr(tx, "is_committed", False):
+                    logger.warning(
+                        "ExecutiveController cycle #%d: reasoning commit rejected (status=%s)",
+                        self._cycle_count,
+                        getattr(tx, "status", "unknown"),
+                    )
 
         selected_action_id = None
         selected_action = None
@@ -180,13 +187,26 @@ class KernelExecutiveController:
             stream, process_id=process_id, thread_id=f"thr_cycle_{self._cycle_count}"
         )
 
-        # Phase 7: REFLECT — Measure prediction variance & detect PredictionErrorNodes
-        error_nodes = self._workspace.graph.nodes_by_type(HCIRNodeType.PREDICTION_ERROR)
+        # Phase 7: REFLECT — Check cycle-scoped prediction errors (never unrelated global nodes)
+        cycle_trace_id = getattr(receipt, "execution_id", "") or ""
+        error_nodes = [
+            n
+            for n in self._workspace.graph.nodes_by_type(HCIRNodeType.PREDICTION_ERROR)
+            if (
+                str(getattr(getattr(n, "provenance", None), "trace_id", "") or "") == cycle_trace_id
+                or str(getattr(getattr(n, "provenance", None), "goal_id", "") or "")
+                in cycle_goal_ids
+                or int(getattr(getattr(n, "provenance", None), "reasoning_step", -1))
+                == self._cycle_count
+            )
+        ]
         has_errors = len(error_nodes) > 0
 
-        # Phase 8: LEARN — Induce SkillNodes from execution experience certificate
+        # Phase 8: LEARN — Derive reward strictly from execution success and cycle error status
+        cycle_ok = bool(exec_res.success) and bool(getattr(receipt, "success", exec_res.success))
+        computed_reward = (1.0 if not has_errors else 0.25) if cycle_ok else -1.0
         skills_before = len(self._workspace.graph.nodes_by_type(HCIRNodeType.SKILL))
-        self._learning_engine.process_and_learn(receipt, user_reward=1.0)
+        self._learning_engine.process_and_learn(receipt, user_reward=computed_reward)
         skills_after = len(self._workspace.graph.nodes_by_type(HCIRNodeType.SKILL))
         skills_induced = max(0, skills_after - skills_before)
 

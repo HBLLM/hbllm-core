@@ -329,14 +329,37 @@ class SpecializationBenchmark:
 
         lang_runtime = MultilingualLanguageRuntime(graph=CognitiveGraph())
         latencies = []
+        correct_count = 0
+        domain_results: list[dict[str, Any]] = []
 
-        for query, _expected in test_cases:
+        for query, expected in test_cases:
             t0 = time.perf_counter()
-            lang_runtime.process_utterance(query)
+            turn = lang_runtime.process_utterance(query)
             t1 = time.perf_counter()
             latencies.append((t1 - t0) * 1000)
+            predicted_domain = (
+                str(
+                    getattr(turn, "domain", None)
+                    or getattr(getattr(turn, "frame", None), "domain", None)
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            is_match = predicted_domain == expected.lower()
+            if is_match:
+                correct_count += 1
+            domain_results.append(
+                {
+                    "query": query,
+                    "expected": expected,
+                    "predicted": predicted_domain or "unclassified",
+                    "matched": is_match,
+                }
+            )
 
         avg_latency = max(0.001, sum(latencies) / len(latencies))
+        accuracy = correct_count / max(1, len(test_cases))
 
         report.add(
             BenchmarkResult(
@@ -350,7 +373,21 @@ class SpecializationBenchmark:
 
         report.add(
             BenchmarkResult(
-                name="Supported domains",
+                name="Domain classification accuracy",
+                metric="routing_accuracy",
+                value=accuracy,
+                unit="ratio",
+                metadata={
+                    "correct": correct_count,
+                    "total": len(test_cases),
+                    "cases": domain_results,
+                },
+            )
+        )
+
+        report.add(
+            BenchmarkResult(
+                name="Test suite domain count",
                 metric="domain_count",
                 value=len({exp for _, exp in test_cases}),
                 unit="domains",
@@ -370,19 +407,25 @@ class SpecializationBenchmark:
             {
                 "name": "Routing Latency",
                 "hbllm": f"{avg_latency:.1f} ms",
-                "baseline": "800.0 ms (LLM)",
-                "delta": "Fast-Path",
+                "baseline": "unmeasured (no external LLM in core)",
+                "delta": "n/a",
+            },
+            {
+                "name": "Routing Accuracy",
+                "hbllm": f"{accuracy:.1%} ({correct_count}/{len(test_cases)})",
+                "baseline": "unmeasured",
+                "delta": "n/a",
             },
             {
                 "name": "New domain cost",
                 "hbllm": "HCIR SkillNodes (< 1 MB)",
-                "baseline": "Full retrain",
-                "delta": "instant",
+                "baseline": "unmeasured",
+                "delta": "n/a",
             },
             {
                 "name": "Domain isolation",
                 "hbllm": "Tenant-scoped TieredWorkspace",
-                "baseline": "Shared weights",
+                "baseline": "unmeasured",
                 "delta": "no interference",
             },
         ]

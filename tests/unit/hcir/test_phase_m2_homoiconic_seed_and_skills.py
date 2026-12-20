@@ -264,6 +264,15 @@ class TestPersistentHomoiconicSkillRoundTrip:
             ),
         )
 
+        # NCIO-014: static compilation alone keeps SkillNode OBSERVED until behavioral validation
+        assert compiled_skill.lifecycle == NodeLifecycle.OBSERVED
+        compiled_skill = compiled_skill.model_copy(
+            update={
+                "lifecycle": NodeLifecycle.ACTIVE,
+                "properties": {**compiled_skill.properties, "behavioral_validated": True},
+            }
+        )
+
         # 3. SkillInductionEngine produces parameterized SkillNode + DeclarativeNeuroSymbolicSkill conversion
         tx_trace = HCIRTransaction(
             author="trace",

@@ -519,6 +519,41 @@ class NormativeEvaluator:
                             f"Principal tier {principal_tier} cannot remove Tier-2 policy '{existing.id}'.",
                         )
 
+            if op.op == TransactionOp.MODIFY_NODE and isinstance(existing, ConstraintNode):
+                changes = op.changes if isinstance(getattr(op, "changes", None), dict) else {}
+                ex_tier = _extract_tier(existing)
+                ex_props = dict(existing.properties or {})
+                new_props = dict(changes.get("properties") or ex_props)
+                new_enf = str(changes.get("enforcement", existing.enforcement)).upper()
+                new_tier = int(new_props.get("normative_tier", ex_tier))
+                weakened = (
+                    new_enf != "HARD"
+                    or new_tier > ex_tier
+                    or new_props.get("enabled", True) is False
+                )
+                if str(existing.enforcement).upper() == "HARD":
+                    if ex_tier == int(NormativeTier.UNIVERSAL_SAFETY) and weakened:
+                        return (
+                            False,
+                            f"Normative monotonicity: cannot weaken Tier-0 constraint '{existing.id}'.",
+                        )
+                    if ex_tier == int(NormativeTier.JURISDICTION_LAW) and (
+                        principal_tier is None or principal_tier < int(TrustTier.SYSTEM)
+                    ):
+                        return (
+                            False,
+                            f"Normative monotonicity: cannot modify Tier-1 law '{existing.id}'.",
+                        )
+                    if (
+                        ex_tier == int(NormativeTier.LOCAL_OWNER_POLICY)
+                        and principal_tier is not None
+                        and principal_tier < int(TrustTier.ADMIN)
+                    ):
+                        return (
+                            False,
+                            f"Principal tier {principal_tier} cannot modify Tier-2 policy '{existing.id}'.",
+                        )
+
             if op.op in (TransactionOp.ADD_NODE, TransactionOp.UPSERT_NODE) and op.node_data:
                 if op.node_data.get("node_type") != HCIRNodeType.CONSTRAINT.value:
                     continue

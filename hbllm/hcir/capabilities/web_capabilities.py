@@ -191,8 +191,13 @@ class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _build_safe_opener() -> urllib.request.OpenerDirector:
-    """Opener with per-hop SSRF redirect checks and DNS-pinned connections."""
-    return urllib.request.build_opener(_SSRFRedirectHandler, _SafeHTTPHandler, _SafeHTTPSHandler)
+    """Opener with ProxyHandler disabled, per-hop SSRF redirect checks, and DNS-pinned connections."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _SSRFRedirectHandler,
+        _SafeHTTPHandler,
+        _SafeHTTPSHandler,
+    )
 
 
 _SAFE_OPENER = _build_safe_opener()
@@ -558,7 +563,10 @@ class WebCapabilityExecutor:
         if not safe:
             return {"ok": False, "error": f"URL safety rejection: {reason}"}
 
-        max_bytes = int(params.get("max_bytes", self._max_read_bytes))
+        raw_max = int(params.get("max_bytes", self._max_read_bytes))
+        if raw_max <= 0:
+            return {"ok": False, "error": "max_bytes must be a positive integer"}
+        max_bytes = min(raw_max, self._max_read_bytes)
         auto_ingest = bool(params.get("auto_ingest", True))
         timeout = float(params.get("timeout", self._timeout))
 

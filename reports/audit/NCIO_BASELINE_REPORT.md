@@ -87,3 +87,4 @@ Executed via standalone probe on pinned `89c04d73`:
 1. **macOS Host vs Linux/PostgreSQL CI:** Live PostgreSQL (`test_postgres_stores_live.py`) and Linux `bwrap` / `RLIMIT_AS` namespace isolation require Ubuntu/Linux CI (`tests/integration/`).
 2. **Pre-existing Synthetic Benchmark Gaps:** `hbllm/benchmarks/runner.py` (`SpecializationBenchmark`) and `language_suite_f.py` (`450` constant-probe loop iterations) are non-certifying baselines (`NCIO-019`, `NCIO-040`).
 3. **Human Evaluation Panel & External LLM Comparator:** Not yet executed; remains deferred until NCIO-7 with explicit opt-in isolation.
+
