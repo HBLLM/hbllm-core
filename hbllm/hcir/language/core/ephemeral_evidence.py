@@ -31,7 +31,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.language.core.claim_verifier import (
     ExtractedTypedClaim,
     _relations_compatible,
@@ -42,7 +41,7 @@ from hbllm.hcir.language.core.meaning_reasoning import (
     extract_temporal_markers,
     normalize_measurement,
 )
-from hbllm.hcir.nodes import BeliefNode, FactNode
+from hbllm.hcir.nodes import BeliefNode, FactNode, HCIRNode
 from hbllm.hcir.reasoning.operators.base import (
     CognitiveContext,
     FrozenGraphView,
@@ -604,9 +603,9 @@ def _run_ephemeral_hcir_operators(
     *,
     step_hook: Callable[[], bool] | None = None,
 ) -> tuple[bool, list[str], str, list[str] | None, str, list[str], bool]:
-    """Run authoritative HCIR ``ContradictionOperator`` & ``DeductionOperator`` on a throwaway graph."""
-    g = CognitiveGraph()
+    """Run authoritative HCIR ``ContradictionOperator`` & ``DeductionOperator`` on an immutable snapshot."""
     scope = Scope(tenant_id=tenant_id or "default", security_level=SecurityLevel.TENANT)
+    ephem_nodes: dict[str, HCIRNode] = {}
     src_by_node: dict[str, str] = {}
     span_by_node: dict[str, EphemeralSpan] = {}
     for idx, sp in enumerate(active_spans):
@@ -618,33 +617,30 @@ def _run_ephemeral_hcir_operators(
         nid = f"ephem_b_{idx}"
         src_by_node[nid] = sp.source_id
         span_by_node[nid] = sp
-        g.add_node(
-            BeliefNode(
-                id=nid,
-                claim=sp.text,
-                scope=scope,
-                provenance=Provenance(created_by="ephemeral_evidence", source_node=sp.source_id),
-                uncertainty=UncertaintyVector(confidence=0.95),
-                properties={
-                    "source_id": sp.source_id,
-                    "temporal_markers": sp.temporal,
-                    "polarity": sp.claim.polarity,
-                },
-            )
+        ephem_nodes[nid] = BeliefNode(
+            id=nid,
+            claim=sp.text,
+            scope=scope,
+            provenance=Provenance(created_by="ephemeral_evidence", source_node=sp.source_id),
+            uncertainty=UncertaintyVector(confidence=0.95),
+            properties={
+                "source_id": sp.source_id,
+                "temporal_markers": sp.temporal,
+                "polarity": sp.claim.polarity,
+            },
         )
-        g.add_node(
-            FactNode(
-                id=f"ephem_f_{idx}",
-                claim=sp.text,
-                scope=scope,
-                provenance=Provenance(created_by="ephemeral_evidence", source_node=sp.source_id),
-            )
+        fid = f"ephem_f_{idx}"
+        ephem_nodes[fid] = FactNode(
+            id=fid,
+            claim=sp.text,
+            scope=scope,
+            provenance=Provenance(created_by="ephemeral_evidence", source_node=sp.source_id),
         )
 
     if not src_by_node:
         return False, [], "", None, "", [], False
 
-    view = FrozenGraphView.from_graph(g)
+    view = FrozenGraphView(nodes=ephem_nodes, edges={}, scope=scope)
     if step_hook is not None and step_hook():
         return False, [], "", None, "", [], True
 
