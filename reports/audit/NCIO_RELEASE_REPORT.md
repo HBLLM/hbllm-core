@@ -1,31 +1,38 @@
-# NCIO Release Readiness Report (`feat/ncio-native-cognitive-intelligence`)
+# NCIO Final Closure Report (`feat/ncio-native-cognitive-intelligence`)
 
-**Status:** **VERIFIED** (40/40 findings `VERIFIED_FIXED`).
+- **Verified Code SHA:** `97e34487` (continuing from `b82f8de4b7dfe956d5d5caf01398859257c23016`)
+- **Engineering Closure Status:** **VERIFIED_INTERNAL** (`40/40` findings `VERIFIED_FIXED`)
+- **Independent External Intelligence Certification:** **`NOT_CLAIMED` (`false`)** — no external third-party evaluation or `eval-*` release-tagged held-out suite has been run.
 
-## Verified Health & Latency Gates
-- **`AGENTS.md` rule size:** `22,379 bytes` (`< 24 KB`).
-- **`python -m hbllm diagnostics`:** Kernel Services `online`, Constitutional Verifier `attached`, Transaction Governance `verified`, `4` memory tiers active, Native Substrate `available (divergences: 0)`, `10/10` Rust crates compiled.
-- **`python -m hbllm kernel status`:** `ONLINE (verified=True)`, `7` verification stages active, `divergences: 0`.
-- **`python -m hbllm bench profile --strict`:** **PASSED**
-  - Empirical Decisional Cycle: `p50=0.153 ms`, `p95=0.211 ms` (`<= 10.0 ms`, 4/4 parity `MATCH`).
-  - End-to-End `32x32` Cognitive Cycle (`steps=40`): Wall `p50=6.06 ms`, `p95=13.88 ms`, `max=22.62 ms` (`<= 45.0 ms`); CPU `p50=4.75 ms`, `p95=10.38 ms`, `max=11.55 ms`.
+## Closure Requirements Delivered (`97e34487`)
+1. **Commit-Time Reasoning Revalidation & Blocking:** [executive_controller.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/hbllm/hcir/kernel/executive_controller.py) now routes proposed reasoning transactions through `revalidate_and_commit(..., require_snapshot_match=True)` and blocks dependent action selection/execution (`execution_blocked=True`, `selected_action=None`) on rejection. Also fixed an existing invalid `Opcode.ASSERT(condition="system_healthy")` fallback to valid `Opcode.RETURN(yield=[])`.
+2. **Verified Goal-Outcome Learning:** Replaced execution-only reward with `goal_verified` gating (`reward_basis` = `verified_goal_achieved` / `unverified_execution` / `execution_failure_or_error`), propagated verified correctness back to `OperatorRegistry`, and enforced `require_verified_goal=True` in [learning_loop.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/hbllm/hcir/learning_loop.py).
+3. **Durable Scoped Causal Evidence & Uncertainty-Aware Revision:** Added `CausalOutcomeType`, deterministic tenant/world-scoped `CausalEvidenceRecord` (excluding `session_id` from digest so cross-session replays collide), transactional workspace `EvidenceNode` persistence, and Beta posterior softening on noisy counterexamples vs strict falsification on high-confidence counterexamples in [predicates.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/hbllm/hcir/world/causal/predicates.py) and [discovery.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/hbllm/hcir/world/causal/discovery.py).
+4. **Explicit Planning Utility, Probability & Uncertainty Contracts:** Added `PlanEvaluationContract` (`expected_utility`, `outcome_probability`, `epistemic_uncertainty`, `risk_penalty`, `horizon_steps`, `calibration_status="geometric_prior"`, `constraints_verified`) with horizon compounding on `HierarchicalPlanDecision` in [hierarchical.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/hbllm/hcir/planning/hierarchical.py).
+5. **Regression Suite Reclassification:** Reclassified [benchmarks/ncio/](file:///Users/Dumith_Salinda/Projects/HBLLM/core/benchmarks/ncio/manifest.json) explicitly as `parameterized_integrity_regression_suite` (`certifies_independent_intelligence: false`).
+6. **Separately Authored Sealed Probes:** Added [eval_sealed_intelligence.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/benchmarks/ncio_sealed/eval_sealed_intelligence.py) (`9/9` passed, `1.0`, `87.46 ms`, `independent_external_certification: false`) covering unseen deduction exceptions/syllogisms, induction cluster dedup, abduction mechanism gating, Pearl `do(X=v)` counterfactuals, noisy causal revision & replay, executive stale revalidation & goal learning, long-horizon planning contracts, cross-task VOI transfer, and multimodal gateway tenant security.
+7. **Regression, Mutation & Production Multimodal E2E Tests:** Added [test_ncio_closure_cycle.py](file:///Users/Dumith_Salinda/Projects/HBLLM/core/tests/unit/hcir/test_ncio_closure_cycle.py) (`5/5` passed), including production `build_cognitive_system()` multimodal visual/audio SNN gating through `PerceptionFuser`, language grounding, and tenant-scoped `ActionValidationGateway` dispatch.
 
-## Verified Benchmark Evidence
-- **`hbllm bench dev --fuzzy-grounding --fuzzy-reasoning`** (`1a6ba666`, zero regression vs `89c04d73`):
-  - Zero-shot (`n=80`): `generality=0.7130`, `solve_rate=0.9375` (`75/80`, 95% CI `[0.8619, 0.973]`), `deaths=5` (`exploration=0`).
-  - Cross-seed transfer (`n=76`): `transfer_solve_rate=1.0000` (95% CI `[0.9519, 1.0]`), `skills=468`.
-  - Replay (5 eps): `generality=0.8197` (`5/5` on all 4 tasks); latency `p50=11.19 ms`, `p95=43.15 ms`.
-- **Frozen Disjoint NCIO Corpus (`benchmarks/ncio/eval_ncio_corpus.py`, `disjoint_verified=true`):**
-  - `dev_500.jsonl`: **500/500** (`1.0000`, Wilson 95% CI `[0.9924, 1.0]`), `p50=1.1638 ms`, `p95=22.2674 ms`.
-  - `independent_2000.jsonl`: **2000/2000** (`1.0000`, Wilson 95% CI `[0.9981, 1.0]`), `p50=1.2386 ms`, `p95=21.0591 ms`.
+## Final Verification Matrix
+| Suite / Gate | Exact Result |
+| :--- | :--- |
+| Rust workspace (`cargo test --workspace --no-default-features`) | **154 passed, 0 failed** (10/10 crates) |
+| Closure Python matrix (`security`, `governance`, `tenant`, `kernel`, `world`, `reasoning`, `language`, `snn`, `perception`, `runtime`, `architecture`, NCIO/exec/causal) | **1,006 passed**, 1 ratchet failure fixed → **6/6** `test_structural_debt_ratchet.py` passed |
+| Closure + mutation + multimodal E2E (`test_ncio_closure_cycle.py`) | **5 passed, 0 failed** |
+| Sealed internal probes (`benchmarks/ncio_sealed/`) | **9/9 passed (`1.0`, `87.46 ms`)** |
+| `plugins/` suite (`8a46585b`) | **359 passed, 0 failed** |
+| Full repo baseline (`b82f8de4`) | **3,627 passed**, 2 legacy tests aligned & passed (`2/2`) |
+| `hbllm bench profile --strict` | **PASSED** — decisional `p50=0.268 ms`, `p95=0.656 ms` (`<= 10.0 ms`); `32×32` wall `p50=3.20 ms`, `p95=6.52 ms`, `max=10.20 ms`; CPU `p50=3.18 ms`, `p95=6.43 ms` |
+| `hbllm diagnostics` / `kernel status` | `ONLINE (verified=True, 7 stages, divergences: 0, 10/10 Rust crates)` |
+| Pre-commit (`97e34487`) | Ruff ✓, Ruff format ✓, MyPy (`1,177 files, 0 issues`) ✓, Bandit ✓ |
 
-## Verified Test Evidence
-- **Rust workspace (`cargo test --workspace --no-default-features`):** **154 passed, 0 failed** across all 10 crates.
-- **`tests/unit/hcir/ tests/unit/architecture/`:** initial run `1645 passed, 16 failed, 2 skipped`; all **16/16** failures root-caused, fixed, and re-verified passing (`task-1654`: 4/4, `task-1661`: 22/23, `task-1666`: 1/1).
-- **New Batch A–C + VOI regression tests:** **13 passed, 0 failed** (`a431bfbf`) + **12 passed, 0 failed** (`NCIO-012` VOI + Batch B + NCIO-3).
-- **`plugins/` suite:** **359 passed, 0 failed** (`task-1709`).
-- **Pre-commit (`a431bfbf`):** Ruff ✓, Ruff format ✓, MyPy (`1175 files, 0 issues`) ✓, Bandit ✓, Cargo fmt/check/clippy ✓.
+## Performance Comparison (`32×32` E2E & Decisional Cycle)
+- **Prior pass (`a431bfbf`):** decisional `p95=0.211 ms`; `32×32` wall `p50=6.06 ms`, `p95=13.88 ms`, CPU `p95=10.38 ms`.
+- **Closure pass (`97e34487`):** decisional `p95=0.656 ms`; `32×32` wall `p50=3.20 ms`, `p95=6.52 ms`, CPU `p95=6.43 ms` (well within `<= 45.0 ms` target).
 
-## Honest Residual Notes
-- **Sealed `heldout` suite:** Intentionally NOT executed (requires an `eval-*` release tag).
-- **`graphify update .`:** Added `.graphifyignore` pruning `target/` (`166,905` files), `.venv/` (`80,871` files), `graphify-out/` (`8,261` files), `checkpoints/`, `reports/dev/`, and `reports/profile/`. Upstream `graphify` (`detect.py`) still stalls in per-file ignore evaluation; not a core HBLLM issue.
+## Remaining Limitations & Honest Release Readiness
+- **No External Intelligence Certification:** `benchmarks/ncio/` is a parameterized integrity regression suite, and `benchmarks/ncio_sealed/` is an internal probe suite authored in the same cycle. External third-party evaluation is required before claiming independent intelligence certification.
+- **Sealed Held-Out Suite:** Intentionally not executed on this branch outside an `eval-*` release tag.
+- **Geometric Planning Calibration:** `PlanEvaluationContract.calibration_status` is honestly marked `"geometric_prior"` rather than empirically calibrated posterior probabilities.
+- **Tooling (`graphify update .`):** `.graphifyignore` prunes `target/`, `.venv/`, `graphify-out/`, `checkpoints/`, `reports/dev/`, and `reports/profile/`, but upstream `graphify` (`detect.py`) still times out during per-file ignore evaluation on Python 3.14.
+- **Release Readiness:** **Ready for internal review / PR merge** (all code, safety, latency, and regression gates green; push local commits ahead of `origin/feat/ncio-native-cognitive-intelligence` when ready).

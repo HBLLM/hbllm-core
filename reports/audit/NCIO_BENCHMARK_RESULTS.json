@@ -1,7 +1,12 @@
 {
   "branch": "feat/ncio-native-cognitive-intelligence",
-  "verified_code_sha": "8fc0539f",
-  "generated_at": "2026-12-20T04:32:00Z",
+  "verified_code_sha": "97e34487",
+  "generated_at": "2026-12-20T07:08:30Z",
+  "release_certification": {
+    "engineering_closure_status": "VERIFIED_INTERNAL",
+    "independent_external_certification": false,
+    "note": "Internal engineering closure checks and sealed probes passed; third-party external intelligence certification and sealed heldout eval-* release tag run have NOT been performed."
+  },
   "diagnostics": {
     "platform": "Darwin 24.6.0 (x86_64)",
     "python": "3.12.16",
@@ -30,82 +35,76 @@
   },
   "profile_strict": {
     "passed": true,
-    "empirical_decisional_cycle_p50_ms": 0.153,
-    "empirical_decisional_cycle_p95_ms": 0.211,
+    "empirical_decisional_cycle_p50_ms": 0.268,
+    "empirical_decisional_cycle_p95_ms": 0.656,
     "decisional_target_p95_ms": 10.0,
     "e2e_32x32_steps": 40,
     "e2e_32x32_target_p95_ms": 45.0,
-    "wall_p50_ms": 6.06,
-    "wall_p95_ms": 13.88,
-    "wall_max_ms": 22.62,
-    "cpu_p50_ms": 4.75,
-    "cpu_p95_ms": 10.38,
-    "cpu_max_ms": 11.55
+    "wall_p50_ms": 3.20,
+    "wall_p95_ms": 6.52,
+    "wall_max_ms": 10.20,
+    "cpu_p50_ms": 3.18,
+    "cpu_p95_ms": 6.43,
+    "cpu_max_ms": 8.43
   },
   "bench_dev_fuzzy": {
     "git_sha": "1a6ba666",
-    "note": "No behavioral regression against 89c04d73; ran prior to final Batch A-C commit a431bfbf (code identical at runtime)",
     "zero_shot_n": 80,
-    "zero_shot_generality": 0.713,
+    "zero_shot_generality": 0.7130,
     "zero_shot_solve_rate": 0.9375,
     "zero_shot_solved": "75/80",
-    "zero_shot_wilson_95_ci": [
-      0.8619,
-      0.973
-    ],
+    "zero_shot_wilson_95_ci": [0.8619, 0.973],
     "total_deaths": 5,
     "exploration_deaths": 0,
     "cross_seed_n": 76,
     "cross_seed_transfer_solve_rate": 1.0,
-    "cross_seed_wilson_95_ci": [
-      0.9519,
-      1.0
-    ],
+    "cross_seed_wilson_95_ci": [0.9519, 1.0],
     "skills_consolidated": 468,
     "replay_generality": 0.8197,
     "replay_per_task": "5/5 on all 4 tasks",
     "mean_latency_p50_ms": 11.19,
     "mean_latency_p95_ms": 43.15
   },
-  "ncio_disjoint_corpus": {
+  "parameterized_integrity_regression_suite": {
+    "suite_classification": "parameterized_integrity_regression_suite",
+    "certifies_independent_intelligence": false,
     "manifest": "benchmarks/ncio/manifest.json",
-    "disjoint_verified": true,
     "dev_500": {
       "sha256": "b251c13fd77972829fc8fc44ae861cc835e6cfe540a75e8ed79e479dfcdfbee5",
       "passed": 500,
       "total": 500,
       "pass_rate": 1.0,
-      "wilson_95_ci": [
-        0.9924,
-        1.0
-      ],
-      "latency_p50_ms": 1.1638,
-      "latency_p95_ms": 22.2674
+      "wilson_95_ci": [0.9924, 1.0]
     },
     "independent_2000": {
       "sha256": "64ced2d4eea64dea35ae0a6710ab81f6dc705db76af8788824f5ed48be34e4a8",
       "passed": 2000,
       "total": 2000,
       "pass_rate": 1.0,
-      "wilson_95_ci": [
-        0.9981,
-        1.0
-      ],
-      "latency_p50_ms": 1.2386,
-      "latency_p95_ms": 21.0591
+      "wilson_95_ci": [0.9981, 1.0]
     }
   },
+  "internal_sealed_intelligence_probe": {
+    "suite_classification": "internal_sealed_intelligence_probe",
+    "independent_external_certification": false,
+    "source_sha256": "623a55602225b52877898b31d9e59e750cb43cd77e205e8e4c7cc6f7adada55c",
+    "results_path": "benchmarks/ncio_sealed/results.json",
+    "passed": 9,
+    "total": 9,
+    "pass_rate": 1.0,
+    "elapsed_ms": 87.46
+  },
   "test_suites_verified": {
-    "rust_workspace_no_default_features": "154 passed; 0 failed (all 10 crates)",
-    "pytest_hcir_and_architecture_initial": "1645 passed, 16 failed, 2 skipped (all 16 root-caused and fixed)",
-    "pytest_16_fixed_regressions": "16/16 passed across task-1654 (4), task-1661 (22/23), task-1666 (1/1)",
-    "pytest_ncio_batch_a_b_c": "13 passed, 0 failed (task-1498 + task-1506 + task-1661)",
-    "pre_commit_a431bfbf": "ruff \u2713, ruff format \u2713, mypy (1175 files, 0 issues) \u2713, bandit \u2713, cargo fmt/check/clippy \u2713",
-    "plugins_suite": "359 passed, 0 failed (task-1709)",
-    "ncio_012_voi_and_batch_b": "12 passed, 0 failed (task-1725)"
+    "rust_workspace_no_default_features": "154 passed; 0 failed (task-1922, all 10 crates)",
+    "closure_python_matrix": "1006 passed, 1 ratchet failure fixed -> 6/6 test_structural_debt_ratchet.py passed (task-1928 + task-1937)",
+    "closure_and_multimodal_e2e": "5 passed; 0 failed (task-1912)",
+    "plugins_suite": "359 passed; 0 failed (task-1709)",
+    "full_repo_baseline_b82f8de4": "3627 passed, 2 legacy contract tests updated and verified passing (2/2, task-1816)",
+    "pre_commit_97e34487": "ruff ✓, ruff format ✓, mypy (1177 files, 0 issues) ✓, bandit ✓"
   },
   "not_run": [
-    "Sealed heldout benchmark suite (strictly excluded outside eval-* release tags)"
+    "Sealed heldout benchmark suite (strictly excluded outside eval-* release tags)",
+    "Third-party independent external intelligence certification"
   ],
-  "known_tooling_note": "graphify update . timed out due to upstream graphify detect.py quadratic per-file ignore evaluation; .graphifyignore added to prune target/, .venv/, graphify-out/, checkpoints/, reports/dev/, and reports/profile/."
+  "known_tooling_note": "graphify update . timed out in upstream graphify detect.py per-file ignore evaluation; .graphifyignore added to prune target/, .venv/, graphify-out/, checkpoints/, reports/dev/, and reports/profile/."
 }
