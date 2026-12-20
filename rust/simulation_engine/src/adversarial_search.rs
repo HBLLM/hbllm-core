@@ -1415,6 +1415,10 @@ pub fn run_adversarial_search_cached(
         }
     }
 
+    if root_moves.is_empty() {
+        return (0, 0, 0, 0, stand_pat_root, 0);
+    }
+
     let mut best_mv = (
         root_moves[0].fr,
         root_moves[0].fc,
@@ -1554,4 +1558,31 @@ pub fn run_adversarial_search_cached(
         best_score,
         completed_depth,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adversarial_search_empty_root_moves_returns_sentinel() {
+        let mut cache = AdversarialSearchCache::default();
+        let res = run_adversarial_search_cached(
+            vec![0; 4],
+            2,
+            2,
+            1,
+            0,
+            0,
+            &[],
+            Vec::new(),
+            Vec::new(),
+            &[],
+            1.25,
+            2,
+            10.0,
+            &mut cache,
+        );
+        assert_eq!(res, (0, 0, 0, 0, 1.25, 0));
+    }
 }

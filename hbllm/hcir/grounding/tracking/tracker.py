@@ -511,10 +511,22 @@ class ThreeTierEntityTracker:
 
             for cid, cand in self._candidates.items():
                 if len(cand.associated_tracklet_ids) > max_tracklets_per_candidate:
-                    stale_tids = cand.associated_tracklet_ids[:-max_tracklets_per_candidate]
-                    cand.associated_tracklet_ids = cand.associated_tracklet_ids[
-                        -max_tracklets_per_candidate:
-                    ]
+                    keep_n = max(0, max_tracklets_per_candidate)
+                    ordered_tids = sorted(
+                        cand.associated_tracklet_ids,
+                        key=lambda tid: (
+                            self._tracklets[tid].last_update_time
+                            if tid in self._tracklets
+                            else float("-inf"),
+                            tid,
+                        ),
+                    )
+                    if keep_n == 0:
+                        stale_tids = ordered_tids
+                        cand.associated_tracklet_ids = set()
+                    else:
+                        stale_tids = ordered_tids[:-keep_n]
+                        cand.associated_tracklet_ids = set(ordered_tids[-keep_n:])
                     for tid in stale_tids:
                         if self._tracklet_to_candidate.get(tid) == cid:
                             self._tracklet_to_candidate.pop(tid, None)

@@ -768,19 +768,11 @@ class WebCapabilityExecutor:
                     )
                 )
 
-        if self._ontology_store is not None and store_records:
-            try:
-                self._ontology_store.upsert_many(
-                    store_records, source="web_ingestion", preserve_existing=True
-                )
-            except Exception as exc:
-                logger.warning("WebCapabilityExecutor: failed to update ontology store: %s", exc)
-
         all_ops = node_ops + edge_ops + revision_ops
         if all_ops:
             try:
                 tx = workspace.commit_operations(all_ops, author="web_ingestion", grant=grant)
-                if getattr(tx, "is_committed", True) is False:
+                if getattr(tx, "is_committed", False) is not True:
                     logger.warning(
                         "WebCapabilityExecutor: commit rejected (%s)",
                         getattr(tx, "status", "rejected"),
@@ -789,5 +781,13 @@ class WebCapabilityExecutor:
             except Exception as exc:
                 logger.warning("WebCapabilityExecutor: failed to commit operations: %s", exc)
                 return 0
+
+        if self._ontology_store is not None and store_records:
+            try:
+                self._ontology_store.upsert_many(
+                    store_records, source="web_ingestion", preserve_existing=True
+                )
+            except Exception as exc:
+                logger.warning("WebCapabilityExecutor: failed to update ontology store: %s", exc)
 
         return len(propositions)

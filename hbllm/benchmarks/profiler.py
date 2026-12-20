@@ -162,14 +162,17 @@ async def profile_throughput() -> BenchmarkReport:
         await bus.start()
 
         count = 0
+        n_messages = 5000
+        all_delivered = asyncio.Event()
 
         async def counter(msg: Message) -> None:
             nonlocal count
             count += 1
+            if count >= n_messages:
+                all_delivered.set()
 
         await bus.subscribe("perf.throughput", counter)
 
-        n_messages = 5000
         t0 = time.perf_counter()
 
         for _ in range(n_messages):
@@ -181,7 +184,10 @@ async def profile_throughput() -> BenchmarkReport:
             )
             await bus.publish("perf.throughput", msg)
 
-        await asyncio.sleep(0.5)
+        try:
+            await asyncio.wait_for(all_delivered.wait(), timeout=5.0)
+        except TimeoutError:
+            pass
         elapsed = time.perf_counter() - t0
 
         throughput = count / elapsed if elapsed > 0 else 0

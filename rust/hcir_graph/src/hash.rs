@@ -1,15 +1,16 @@
 //! Versioned Canonical HCIR State Hashing with BLAKE3.
 //!
-//! Enforces deterministic length-framed serialization (`HCIR_STATE_V2`):
-//! 1. Header prefix `HCIR_STATE_V2`
+//! Enforces deterministic length-framed serialization (`HCIR_STATE_V3`):
+//! 1. Header prefix `HCIR_STATE_V3`
 //! 2. Nodes sorted deterministically by canonical Node ID
 //! 3. Node attributes sorted by key with u64 length prefixes
-//! 4. Edges sorted deterministically by canonical Edge ID with u64 length prefixes
+//! 4. Edges sorted deterministically by canonical Edge ID with u64 length prefixes,
+//!    preserving directed endpoint order and hashing sorted edge properties.
 //! 5. Direct streaming into BLAKE3 hasher without JSON allocation overhead.
 
 use crate::graph::{FastEdge, FastNode, GraphState};
 
-pub const CANONICAL_HASH_VERSION: &str = "HCIR_STATE_V2";
+pub const CANONICAL_HASH_VERSION: &str = "HCIR_STATE_V3";
 
 #[inline]
 fn write_len_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -77,19 +78,29 @@ fn hash_edge(hasher: &mut blake3::Hasher, edge: &FastEdge) {
     write_len_bytes(hasher, edge.id.as_bytes());
     write_len_bytes(hasher, edge.edge_type.as_bytes());
 
-    let mut sorted_sources = edge.sources.clone();
-    sorted_sources.sort_unstable();
-    hasher.update((sorted_sources.len() as u64).to_le_bytes().as_slice());
-    for s in sorted_sources {
+    // Preserve directed endpoint order for sources and targets.
+    hasher.update((edge.sources.len() as u64).to_le_bytes().as_slice());
+    for s in &edge.sources {
         write_len_bytes(hasher, s.as_bytes());
     }
 
-    let mut sorted_targets = edge.targets.clone();
-    sorted_targets.sort_unstable();
-    hasher.update((sorted_targets.len() as u64).to_le_bytes().as_slice());
-    for t in sorted_targets {
+    hasher.update((edge.targets.len() as u64).to_le_bytes().as_slice());
+    for t in &edge.targets {
         write_len_bytes(hasher, t.as_bytes());
     }
 
     hasher.update(edge.weight.to_bits().to_le_bytes().as_slice());
+
+    let mut prop_keys: Vec<&String> = edge.properties.keys().collect();
+    prop_keys.sort_unstable();
+    hasher.update((prop_keys.len() as u64).to_le_bytes().as_slice());
+    for pk in prop_keys {
+        write_len_bytes(hasher, pk.as_bytes());
+        if let Some(val) = edge.properties.get(pk) {
+            hasher.update(&[1u8]);
+            write_len_bytes(hasher, val.as_bytes());
+        } else {
+            hasher.update(&[0u8]);
+        }
+    }
 }

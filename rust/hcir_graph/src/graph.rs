@@ -89,15 +89,33 @@ impl GraphState {
     pub fn with_node_added(&self, node: FastNode) -> Self {
         let node_id = node.id.clone();
         let node_type = node.node_type.clone();
+        let prev_type = self.nodes.get(&node_id).map(|old| old.node_type.clone());
 
         let new_nodes = self.nodes.with_inserted(node_id.clone(), node);
 
-        // Update type index
-        let mut current_type_ids = self.type_index.get(&node_type).cloned().unwrap_or_default();
+        // Update type index, removing stale entry if node_type changed on upsert
+        let mut new_type_index = self.type_index.clone();
+        if let Some(old_type) = prev_type {
+            if old_type != node_type {
+                if let Some(old_ids) = new_type_index.get(&old_type) {
+                    let filtered: Vec<String> = old_ids
+                        .iter()
+                        .filter(|id| id.as_str() != node_id.as_str())
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        new_type_index = new_type_index.with_removed(&old_type);
+                    } else {
+                        new_type_index = new_type_index.with_inserted(old_type, filtered);
+                    }
+                }
+            }
+        }
+        let mut current_type_ids = new_type_index.get(&node_type).cloned().unwrap_or_default();
         if !current_type_ids.contains(&node_id) {
             current_type_ids.push(node_id);
         }
-        let new_type_index = self.type_index.with_inserted(node_type, current_type_ids);
+        new_type_index = new_type_index.with_inserted(node_type, current_type_ids);
 
         Self {
             nodes: new_nodes,
@@ -548,5 +566,45 @@ mod tests {
             .with_node_added(make_node("A", "Node"))
             .with_node_added(make_node("C", "Node"));
         assert_eq!(g_no_b.canonical_hash(), g_direct.canonical_hash());
+    }
+
+    #[test]
+    fn test_node_type_change_cleans_old_type_index() {
+        let g = GraphState::new()
+            .with_node_added(make_node("n1", "Fact"))
+            .with_node_added(make_node("n1", "Rule"));
+        assert!(g.nodes_of_type("Fact").is_empty());
+        let rule_ids: Vec<&str> = g
+            .nodes_of_type("Rule")
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(rule_ids, vec!["n1"]);
+    }
+
+    #[test]
+    fn test_canonical_hash_v3_direction_and_edge_properties() {
+        let mut e_ab = make_edge("e1", "CAUSES", "A", "B");
+        e_ab.sources = vec!["A".to_string(), "B".to_string()];
+        e_ab.properties
+            .insert("mode".to_string(), "and".to_string());
+
+        let mut e_ba = e_ab.clone();
+        e_ba.sources = vec!["B".to_string(), "A".to_string()];
+
+        let mut e_or = e_ab.clone();
+        e_or.properties.insert("mode".to_string(), "or".to_string());
+
+        let base = GraphState::new()
+            .with_node_added(make_node("A", "Node"))
+            .with_node_added(make_node("B", "Node"));
+        assert_ne!(
+            base.with_edge_added(e_ab.clone()).canonical_hash(),
+            base.with_edge_added(e_ba).canonical_hash()
+        );
+        assert_ne!(
+            base.with_edge_added(e_ab).canonical_hash(),
+            base.with_edge_added(e_or).canonical_hash()
+        );
     }
 }

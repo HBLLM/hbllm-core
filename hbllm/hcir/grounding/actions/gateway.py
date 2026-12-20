@@ -205,7 +205,7 @@ class ActionValidationGateway:
         *,
         human_confirmed: bool = False,
         approval_ticket_id: str = "",
-        tenant_id: str = "",
+        tenant_id: str = "default",
         principal_id: str = "",
     ) -> ActionExecutionRecord:
         """Transitions action to DISPATCHED state if bound, unexpired, unused, and authorized."""

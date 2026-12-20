@@ -431,20 +431,42 @@ class MultilingualLanguageRuntime:
             ) or {}
             self._seed_command_verbs = tuple(sorted(str(k).strip().lower() for k in seed_vmap if k))
         learned_verbs.update(self._seed_command_verbs)
+
+        def _visible_to_tenant(node: Any) -> bool:
+            if not tenant_id:
+                return True
+            scope = getattr(node, "scope", None)
+            if scope is None:
+                return True
+            sec = getattr(scope, "security_level", None)
+            sec_val = str(getattr(sec, "value", sec) or "").lower()
+            if sec_val in ("system", "public"):
+                return True
+            node_tenant = getattr(scope, "tenant_id", None)
+            return node_tenant in (None, tenant_id, "system")
+
         for node in self._graph.nodes_by_type(HCIRNodeType.PHYSICAL_ENTITY):
-            if isinstance(node, PhysicalEntityNode) and node.entity_type:
+            if (
+                isinstance(node, PhysicalEntityNode)
+                and node.entity_type
+                and _visible_to_tenant(node)
+            ):
                 vocab.append(node.entity_type)
         for node in self._graph.nodes_by_type(HCIRNodeType.GROUNDED_CONCEPT):
-            if isinstance(node, GroundedConceptNode) and node.concept_name:
+            if (
+                isinstance(node, GroundedConceptNode)
+                and node.concept_name
+                and _visible_to_tenant(node)
+            ):
                 vocab.append(node.concept_name)
         for g_src in (self._graph, p_graph):
             if g_src is None:
                 continue
             for node in g_src.nodes_by_type(HCIRNodeType.CONCEPT):
-                if isinstance(node, ConceptNode) and node.label:
+                if isinstance(node, ConceptNode) and node.label and _visible_to_tenant(node):
                     vocab.append(node.label)
             for node in g_src.nodes_by_type(HCIRNodeType.CONSTRUCTION):
-                if isinstance(node, ConstructionNode):
+                if isinstance(node, ConstructionNode) and _visible_to_tenant(node):
                     # Promote triggers as command verbs ONLY for verified executable command schemas
                     intent = str(getattr(node, "intent_type", "") or "").lower()
                     mapping = getattr(node, "semantic_mapping", None) or {}
@@ -452,7 +474,7 @@ class MultilingualLanguageRuntime:
                     if has_exec_cap:
                         learned_verbs.update(node.trigger_tokens)
             for node in g_src.nodes_by_type(HCIRNodeType.SKILL):
-                if isinstance(node, SkillNode) and node.skill_name:
+                if isinstance(node, SkillNode) and node.skill_name and _visible_to_tenant(node):
                     bstream = getattr(node, "bytecode_stream", None) or {}
                     instrs = bstream.get("instructions", []) if isinstance(bstream, dict) else []
                     has_execute = any(

@@ -29,6 +29,30 @@ from hbllm.hcir.planning.resource_scheduler import TemporalResourceScheduler
 from hbllm.hcir.planning.tamp_rrt import BilevelTAMPPlanner, ContinuousWorkspaceGeometry
 
 
+def _derive_plan_confidence(
+    *,
+    base: float,
+    waypoints: Sequence[tuple[float, float]] = (),
+    obstacle_count: int = 0,
+    peer_count: int = 0,
+    speed_limit: float | None = None,
+    clearance: float = 0.0,
+) -> float:
+    """Derive a bounded finite confidence score from plan geometry and constraints."""
+    score = base if math.isfinite(base) else 0.5
+    if obstacle_count > 0:
+        score -= min(0.18, 0.015 * math.log1p(obstacle_count))
+    if peer_count > 0:
+        score -= min(0.12, 0.03 * peer_count)
+    if len(waypoints) >= 2:
+        score += min(0.05, 0.01 * min(5, len(waypoints) - 1))
+    if math.isfinite(clearance) and clearance > 0.0:
+        score += min(0.04, 0.02 * clearance)
+    if speed_limit is not None and math.isfinite(speed_limit) and speed_limit <= 0.05:
+        score += 0.03
+    return max(0.05, min(0.98, score))
+
+
 @dataclass(frozen=True)
 class HierarchicalPlanDecision:
     """Output of a 4-layer hierarchical planning step passed down to execution."""
@@ -517,7 +541,10 @@ class HierarchicalPlannerCoordinator:
                         branch="temporal_milp_scheduler",
                         action_id=avail_ids[0],
                         params=dict(sched_res["solution"]),
-                        confidence=0.92,
+                        confidence=_derive_plan_confidence(
+                            base=0.72 + (0.12 if assigns else 0.0),
+                            peer_count=len(peers),
+                        ),
                     )
 
         if pose is None:
@@ -609,7 +636,14 @@ class HierarchicalPlannerCoordinator:
                 base_obs=base_obs,
                 bounds_hw=bounds_hw,
                 threats=threats_t,
-                confidence=0.90,
+                confidence=_derive_plan_confidence(
+                    base=0.80,
+                    waypoints=macro_wps,
+                    obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                    peer_count=len(peers),
+                    speed_limit=speed_limit,
+                    clearance=geom.clearance,
+                ),
                 ego_id=ego_id,
                 ego_priority=ego_priority,
                 ego_pos=start_xy,
@@ -691,7 +725,12 @@ class HierarchicalPlannerCoordinator:
                         branch=str(tamp_cmd.get("branch", "tamp_symbolic_action")),
                         action_id=tamp_cmd["action_id"],
                         params=tamp_cmd.get("params"),
-                        confidence=0.90,
+                        confidence=_derive_plan_confidence(
+                            base=0.82,
+                            obstacle_count=len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            clearance=geom.clearance,
+                        ),
                     )
                 if tamp_cmd["mode"] == "motion_waypoints" and has_continuous_actuators:
                     wps = tuple((float(p[0]), float(p[1])) for p in tamp_cmd["waypoints"])
@@ -709,7 +748,14 @@ class HierarchicalPlannerCoordinator:
                         base_obs=base_obs,
                         bounds_hw=bounds_hw,
                         threats=threats_t,
-                        confidence=0.89,
+                        confidence=_derive_plan_confidence(
+                            base=0.81,
+                            waypoints=wps,
+                            obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            speed_limit=speed_limit,
+                            clearance=geom.clearance,
+                        ),
                         ego_id=ego_id,
                         ego_priority=ego_priority,
                         ego_pos=start_xy,
@@ -747,7 +793,14 @@ class HierarchicalPlannerCoordinator:
                         base_obs=base_obs,
                         bounds_hw=bounds_hw,
                         threats=threats_t,
-                        confidence=0.82,
+                        confidence=_derive_plan_confidence(
+                            base=0.72,
+                            waypoints=wps_f,
+                            obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            speed_limit=speed_limit,
+                            clearance=geom.clearance,
+                        ),
                         ego_id=ego_id,
                         ego_priority=ego_priority,
                         ego_pos=start_xy,
@@ -789,7 +842,14 @@ class HierarchicalPlannerCoordinator:
                         base_obs=base_obs,
                         bounds_hw=bounds_hw,
                         threats=threats_t,
-                        confidence=0.88,
+                        confidence=_derive_plan_confidence(
+                            base=0.79,
+                            waypoints=merged_wps,
+                            obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                            peer_count=len(peers),
+                            speed_limit=speed_limit,
+                            clearance=geom.clearance,
+                        ),
                         ego_id=ego_id,
                         ego_priority=ego_priority,
                         ego_pos=start_xy,
@@ -819,7 +879,14 @@ class HierarchicalPlannerCoordinator:
                 base_obs=base_obs,
                 bounds_hw=bounds_hw,
                 threats=threats_t,
-                confidence=0.87,
+                confidence=_derive_plan_confidence(
+                    base=0.78,
+                    waypoints=macro_wps,
+                    obstacle_count=len(base_obs) + len(geom.boxes) + len(geom.spheres),
+                    peer_count=len(peers),
+                    speed_limit=speed_limit,
+                    clearance=geom.clearance,
+                ),
                 ego_id=ego_id,
                 ego_priority=ego_priority,
                 ego_pos=start_xy,

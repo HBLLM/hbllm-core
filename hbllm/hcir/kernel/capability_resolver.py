@@ -365,11 +365,13 @@ class CapabilityResolver:
             if {"url", "uri"} & param_keys:
                 effective_perms.add("network")
             if {"path", "file", "file_path", "filename", "directory", "dir"} & param_keys:
-                effective_perms.add("fs")
-            if {"host", "hostname", "endpoint", "port"} & param_keys:
+                effective_perms.add("filesystem")
+            if {"host", "hostname", "port"} & param_keys or (
+                "endpoint" in param_keys and not capability_name.startswith("agents.")
+            ):
                 effective_perms.add("network")
-            if {"sql", "query", "dsn", "database_url"} & param_keys:
-                effective_perms.add("database")
+            if {"sql", "dsn", "database_url"} & param_keys:
+                effective_perms.add("db_write")
             if "code" in param_keys and (
                 capability_name.startswith("code.") or "python" in capability_name
             ):

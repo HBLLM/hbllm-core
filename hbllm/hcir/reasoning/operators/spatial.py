@@ -52,6 +52,7 @@ from hbllm.hcir.reasoning.operators.base import (
     ReasoningProblem,
     ResourceCost,
     ResultStatus,
+    sanitize_unit_float,
 )
 from hbllm.hcir.seed.loader import load_seeded_composition_policy
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
@@ -371,12 +372,16 @@ class SpatialOperator:
         for nid in entity_ids:
             for edge in view.edges_from(nid):
                 props = edge.properties if isinstance(edge.properties, dict) else {}
-                sem_deg = float(props.get("semantic_degree", edge.weight))
-                post_conf = float(
-                    props.get("posterior_belief", props.get("confidence", edge.weight))
+                sem_deg = sanitize_unit_float(
+                    props.get("semantic_degree", edge.weight),
+                    default=0.0,
+                    field_name="semantic_degree",
                 )
-                sem_deg = max(0.0, min(1.0, sem_deg))
-                post_conf = max(0.0, min(1.0, post_conf))
+                post_conf = sanitize_unit_float(
+                    props.get("posterior_belief", props.get("confidence", edge.weight)),
+                    default=0.0,
+                    field_name="posterior_belief",
+                )
 
                 if "spatial_relation" in props:
                     rel_str = str(props["spatial_relation"]).lower()

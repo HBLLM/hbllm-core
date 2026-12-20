@@ -1,0 +1,155 @@
+{
+  "manifest": {
+    "schema_version": "ncio_corpus_v1",
+    "seed": 20261220,
+    "dev_count": 500,
+    "independent_count": 2000,
+    "disjoint_verified": true,
+    "families": [
+      "deduction_zero_conf",
+      "deduction_word_boundary",
+      "induction_calibration",
+      "causal_and_hyperedge",
+      "tenant_isolation_view",
+      "belief_calibration_order",
+      "nan_calibrator_resilience",
+      "plan_confidence_geometry",
+      "optimizer_branch_reloc",
+      "hash_direction_integrity"
+    ],
+    "dev_sha256": "b251c13fd77972829fc8fc44ae861cc835e6cfe540a75e8ed79e479dfcdfbee5",
+    "independent_sha256": "64ced2d4eea64dea35ae0a6710ab81f6dc705db76af8788824f5ed48be34e4a8"
+  },
+  "dev": {
+    "split_file": "benchmarks/ncio/dev_500.jsonl",
+    "n_cases": 500,
+    "passed": 500,
+    "failed": 0,
+    "pass_rate": 1.0,
+    "wilson_95_ci": [
+      0.9924,
+      1.0
+    ],
+    "latency_p50_ms": 1.1638,
+    "latency_p95_ms": 22.2674,
+    "by_family": {
+      "belief_calibration_order": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "causal_and_hyperedge": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "deduction_word_boundary": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "deduction_zero_conf": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "hash_direction_integrity": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "induction_calibration": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "nan_calibrator_resilience": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "optimizer_branch_reloc": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "plan_confidence_geometry": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      },
+      "tenant_isolation_view": {
+        "passed": 50,
+        "total": 50,
+        "rate": 1.0
+      }
+    },
+    "sample_failures": []
+  },
+  "independent": {
+    "split_file": "benchmarks/ncio/independent_2000.jsonl",
+    "n_cases": 2000,
+    "passed": 2000,
+    "failed": 0,
+    "pass_rate": 1.0,
+    "wilson_95_ci": [
+      0.9981,
+      1.0
+    ],
+    "latency_p50_ms": 1.2386,
+    "latency_p95_ms": 21.0591,
+    "by_family": {
+      "belief_calibration_order": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "causal_and_hyperedge": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "deduction_word_boundary": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "deduction_zero_conf": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "hash_direction_integrity": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "induction_calibration": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "nan_calibrator_resilience": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "optimizer_branch_reloc": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "plan_confidence_geometry": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      },
+      "tenant_isolation_view": {
+        "passed": 200,
+        "total": 200,
+        "rate": 1.0
+      }
+    },
+    "sample_failures": []
+  }
+}

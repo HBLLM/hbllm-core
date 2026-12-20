@@ -37,6 +37,7 @@ from hbllm.hcir.reasoning.operators.base import (
     EpistemicTruthValue,
     FrozenGraphView,
     OperatorInvocation,
+    OperatorSelectionScore,
     OperatorTrace,
     ProblemType,
     ProvenanceChain,
@@ -347,6 +348,7 @@ class UnifiedReasoningRuntime:
             context_hash=frozen_view.content_hash,
         )
 
+        selection = self._order_by_prerequisites(selection)
         results: list[CognitiveResult] = []
         operators_run = 0
         total_sim_steps = 0
@@ -402,6 +404,25 @@ class UnifiedReasoningRuntime:
                 scope=_scope,
                 cognitive_mode=cognitive_mode,
             )
+            try:
+                est_step_cost = operator.estimated_cost(problem, step_context)
+                if (
+                    _budget.simulation_steps > 0
+                    and est_step_cost.simulation_steps_used > remaining_sim
+                ) or est_step_cost.wall_clock_ms > remaining_ms:
+                    budget_exhausted = True
+                    logger.info(
+                        "Skipping operator '%s' — estimated cost exceeds remaining budget",
+                        score.operator_id,
+                    )
+                    continue
+            except Exception:
+                logger.debug(
+                    "Operator '%s' raised during step-budget cost check; skipping",
+                    score.operator_id,
+                    exc_info=True,
+                )
+                continue
 
             # Execute
             inv_wall_start = time.time()
@@ -647,6 +668,55 @@ class UnifiedReasoningRuntime:
         return {nid for nid in expanded if graph.has_node(nid)}
 
     # ── Pipeline Helpers ─────────────────────────────────────────────
+
+    def _order_by_prerequisites(
+        self,
+        selection: list[OperatorSelectionScore],
+    ) -> list[OperatorSelectionScore]:
+        """Topologically sort selected operators so prerequisites run first.
+
+        Uses Kahn's algorithm with deterministic ``(-composite_score, operator_id)``
+        priority. Cyclic or unresolvable subsets fall back to their original score order.
+        """
+        if len(selection) <= 1:
+            return selection
+        import heapq
+
+        by_id = {s.operator_id: s for s in selection}
+        in_deg: dict[str, int] = {s.operator_id: 0 for s in selection}
+        dependents: dict[str, list[str]] = {s.operator_id: [] for s in selection}
+        for s in selection:
+            op = self._registry.get(s.operator_id)
+            if op is None:
+                continue
+            for pre in op.prerequisites:
+                if pre in by_id and pre != s.operator_id:
+                    in_deg[s.operator_id] += 1
+                    dependents[pre].append(s.operator_id)
+
+        ready: list[tuple[float, str]] = [
+            (-s.composite_score, s.operator_id) for s in selection if in_deg[s.operator_id] == 0
+        ]
+        heapq.heapify(ready)
+        ordered: list[OperatorSelectionScore] = []
+        seen: set[str] = set()
+        while ready:
+            _, oid = heapq.heappop(ready)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            ordered.append(by_id[oid])
+            for dep in dependents[oid]:
+                in_deg[dep] -= 1
+                if in_deg[dep] == 0:
+                    dep_s = by_id[dep]
+                    heapq.heappush(ready, (-dep_s.composite_score, dep_s.operator_id))
+
+        if len(ordered) < len(selection):
+            for s in selection:
+                if s.operator_id not in seen:
+                    ordered.append(s)
+        return ordered
 
     @staticmethod
     def _prerequisites_satisfied(

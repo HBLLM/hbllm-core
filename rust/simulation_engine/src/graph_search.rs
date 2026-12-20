@@ -1291,12 +1291,6 @@ pub fn run_weighted_min_cut(
                 break;
             }
             max_flow += pushed;
-            if max_flow > 10_000.0 {
-                break;
-            }
-        }
-        if max_flow > 10_000.0 {
-            break;
         }
     }
 

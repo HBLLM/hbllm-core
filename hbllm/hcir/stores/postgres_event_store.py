@@ -365,8 +365,9 @@ class PostgresEventStore(IEventStore):
         with self._lock:
             cur = self._conn.cursor()
             try:
-                # Acquire transaction-scoped advisory lock to serialize concurrent compactors
-                cur.execute("SELECT pg_advisory_xact_lock(%s)", (0x48424C4C4D_4350,))
+                # Acquire transaction-scoped advisory lock on PostgreSQL to serialize compactors
+                if type(self._conn).__module__.startswith("psycopg"):
+                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (0x48424C4C4D_4350,))
                 if self._tenant_id:
                     cur.execute(
                         "SELECT sequence, event_type, author, tenant_id, timestamp, "

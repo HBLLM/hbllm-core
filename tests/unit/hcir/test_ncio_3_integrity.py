@@ -126,7 +126,7 @@ def test_ncio_027_capability_resolver_infers_fs_and_explicit_perms() -> None:
         )
     )
     out = asyncio.run(resolver.resolve_and_execute("custom.read", {"path": "/etc/passwd"}))
-    assert "error" in out and "fs" in out["error"]
+    assert "error" in out and "filesystem" in out["error"]
 
     out2 = asyncio.run(
         resolver.resolve_and_execute("custom.read", {}, required_permissions=["network"])

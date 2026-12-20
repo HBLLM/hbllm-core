@@ -36,15 +36,15 @@ class CognitiveBenchmark:
         report.comparisons = [
             {
                 "name": "SNN reasoning latency",
-                "hbllm": f"{report.results[0].value:.2f}ms" if report.results else "N/A",
-                "baseline": "0ms (no SNN)",
-                "delta": "< 1ms added",
+                "hbllm": f"{report.results[0].value:.3f}ms" if report.results else "N/A",
+                "baseline": "unmeasured (no comparative run)",
+                "delta": "absolute measurement only",
             },
             {
                 "name": "Perception gating savings",
                 "hbllm": "LIF spike-gated",
-                "baseline": "Full frame embedding",
-                "delta": "Skips static frames",
+                "baseline": "unmeasured (no comparative run)",
+                "delta": "requires ablation run",
             },
         ]
 

@@ -43,13 +43,22 @@ class EvidenceCalibrator:
 
     def calibrate(self, raw_score: float, model_name: str = "default") -> float:
         """Applies Platt scaling to map a raw score [0.0, 1.0] to a calibrated likelihood."""
-        clamped_score = max(0.0, min(1.0, raw_score))
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            return 0.5
+        score_f = float(raw_score)
+        if not math.isfinite(score_f):
+            return 0.5
+        clamped_score = max(0.0, min(1.0, score_f))
         profile = self.get_profile(model_name)
 
         logit = profile.slope * clamped_score + profile.intercept
+        if not math.isfinite(logit):
+            return 0.5
         # Sigmoid with numerical stability clipping
         clipped_logit = max(-15.0, min(15.0, logit))
         calibrated = 1.0 / (1.0 + math.exp(-clipped_logit))
+        if not math.isfinite(calibrated):
+            return 0.5
 
         # Clamp to [0.001, 0.999] to prevent zero or infinite odds in Bayesian updates
         return max(0.001, min(0.999, calibrated))

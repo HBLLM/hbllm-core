@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 
+from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
 from hbllm.hcir.graph import NodeLifecycle
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.world.causal_discovery import CausalPredicate
@@ -136,6 +137,49 @@ class PromotedSkillReceipt:
 
     def to_transaction_operations(self) -> list[TransactionOperation]:
         tenant = self.scope_key.split(":", 1)[0] if self.scope_key else "default"
+        executable_stream = InstructionStream(
+            author="prediction_promotion",
+            description=(
+                f"Verified causal prediction skill for '{self.action_intent}' "
+                f"expecting '{self.confirmed_outcome}'"
+            ),
+            instructions=[
+                Instruction(
+                    opcode=Opcode.UNIFY,
+                    params={
+                        "pattern": {
+                            "intent": self.action_intent,
+                            "expected_outcome": self.confirmed_outcome,
+                        },
+                        "bind": "$r0",
+                    },
+                ),
+                Instruction(
+                    opcode=Opcode.BRANCH,
+                    params={
+                        "condition": "if_empty",
+                        "register": "$r0",
+                        "target_label": "skip_exec",
+                    },
+                ),
+                Instruction(
+                    opcode=Opcode.EXECUTE,
+                    params={
+                        "capability": "motor.interact",
+                        "params": {
+                            "intent": self.action_intent,
+                            "context": "$r0",
+                        },
+                    },
+                ),
+                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
+                Instruction(
+                    opcode=Opcode.RETURN,
+                    label="skip_exec",
+                    params={"yield": []},
+                ),
+            ],
+        )
         return [
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
@@ -149,6 +193,7 @@ class PromotedSkillReceipt:
                     "success_rate": float(self.confidence),
                     "lifecycle": NodeLifecycle.OBSERVED.value,
                     "scope": {"tenant_id": tenant},
+                    "bytecode_stream": executable_stream.model_dump(),
                     "properties": {
                         "prediction_id": self.prediction_id,
                         "confirmed_outcome": self.confirmed_outcome,

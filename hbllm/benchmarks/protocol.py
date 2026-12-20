@@ -542,7 +542,9 @@ class EvaluationProtocol:
             xs_fam_tot: dict[str, int] = {}
             for t in xs_tasks:
                 s_list = [bool(x) for x in t.cross_seed_transfer["successes"]]
-                tr_list = s_list[1:] if len(s_list) > 1 else s_list
+                if len(s_list) <= 1:
+                    continue
+                tr_list = s_list[1:]
                 xs_fam_ok[t.family] = xs_fam_ok.get(t.family, 0) + sum(tr_list)
                 xs_fam_tot[t.family] = xs_fam_tot.get(t.family, 0) + len(tr_list)
             all_eps = sum(len(t.cross_seed_transfer["successes"]) for t in xs_tasks)
