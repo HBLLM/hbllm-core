@@ -43,6 +43,8 @@ class TaskIdempotencyStore:
                     tenant_id TEXT NOT NULL,
                     site_scope TEXT NOT NULL,
                     run_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL DEFAULT '',
+                    actor_ref TEXT NOT NULL DEFAULT '',
                     payload_digest TEXT NOT NULL,
                     status TEXT NOT NULL,
                     response_json TEXT NOT NULL DEFAULT '',
@@ -52,6 +54,17 @@ class TaskIdempotencyStore:
                 )
                 """
             )
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(task_proposal_runs)").fetchall()
+            }
+            if "principal_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE task_proposal_runs ADD COLUMN principal_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "actor_ref" not in cols:
+                conn.execute(
+                    "ALTER TABLE task_proposal_runs ADD COLUMN actor_ref TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS task_conversation_owners (
@@ -111,28 +124,35 @@ class TaskIdempotencyStore:
         site_scope: str,
         run_id: str,
         payload_digest: str,
+        principal_id: str = "",
+        actor_ref: str = "",
     ) -> tuple[str, dict[str, Any] | None]:
         """Atomically reserve ``(tenant_id, site_scope, run_id)`` or return prior outcome.
 
         Returns ``(state, response_dict_or_none)`` where state is one of:
-        ``"reserved"``, ``"completed"``, ``"in_progress"``, ``"conflict"``.
+        ``"reserved"``, ``"completed"``, ``"in_progress"``, ``"conflict"``, ``"forbidden"``.
         """
+        clean_principal = str(principal_id or "").strip()
+        clean_actor = str(actor_ref or "").strip()
         now_ts = time.time()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(
-                    "SELECT payload_digest, status, response_json FROM task_proposal_runs "
+                    "SELECT payload_digest, status, response_json, principal_id, actor_ref "
+                    "FROM task_proposal_runs "
                     "WHERE tenant_id = ? AND site_scope = ? AND run_id = ?",
                     (tenant_id, site_scope, run_id),
                 ).fetchone()
                 if row is not None:
-                    prev_digest, prev_status, resp_json = (
-                        str(row[0]),
-                        str(row[1]),
-                        str(row[2] or ""),
-                    )
+                    prev_digest = str(row[0])
+                    prev_status = str(row[1])
+                    resp_json = str(row[2] or "")
+                    prev_principal = str(row[3] or "")
+                    prev_actor = str(row[4] or "")
                     conn.execute("COMMIT")
+                    if prev_principal != clean_principal or prev_actor != clean_actor:
+                        return "forbidden", None
                     if prev_digest != payload_digest:
                         return "conflict", None
                     if prev_status == "completed" and resp_json:
@@ -140,9 +160,18 @@ class TaskIdempotencyStore:
                     return "in_progress", None
                 conn.execute(
                     "INSERT INTO task_proposal_runs "
-                    "(tenant_id, site_scope, run_id, payload_digest, status, response_json, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, 'in_progress', '', ?, ?)",
-                    (tenant_id, site_scope, run_id, payload_digest, now_ts, now_ts),
+                    "(tenant_id, site_scope, run_id, principal_id, actor_ref, payload_digest, status, response_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'in_progress', '', ?, ?)",
+                    (
+                        tenant_id,
+                        site_scope,
+                        run_id,
+                        clean_principal,
+                        clean_actor,
+                        payload_digest,
+                        now_ts,
+                        now_ts,
+                    ),
                 )
                 conn.execute("COMMIT")
                 return "reserved", None
@@ -161,15 +190,20 @@ class TaskIdempotencyStore:
         run_id: str,
         payload_digest: str,
         response: dict[str, Any],
+        principal_id: str = "",
+        actor_ref: str = "",
     ) -> None:
         """Persist completed response for idempotent replays."""
+        clean_principal = str(principal_id or "").strip()
+        clean_actor = str(actor_ref or "").strip()
         now_ts = time.time()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
                     "UPDATE task_proposal_runs SET status = 'completed', response_json = ?, updated_at = ? "
-                    "WHERE tenant_id = ? AND site_scope = ? AND run_id = ? AND payload_digest = ?",
+                    "WHERE tenant_id = ? AND site_scope = ? AND run_id = ? "
+                    "AND payload_digest = ? AND principal_id = ? AND actor_ref = ?",
                     (
                         json.dumps(response, sort_keys=True, separators=(",", ":")),
                         now_ts,
@@ -177,6 +211,8 @@ class TaskIdempotencyStore:
                         site_scope,
                         run_id,
                         payload_digest,
+                        clean_principal,
+                        clean_actor,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -191,16 +227,28 @@ class TaskIdempotencyStore:
         site_scope: str,
         run_id: str,
         payload_digest: str,
+        principal_id: str = "",
+        actor_ref: str = "",
     ) -> None:
         """Remove an incomplete reservation after an unexpected pre-response abort."""
+        clean_principal = str(principal_id or "").strip()
+        clean_actor = str(actor_ref or "").strip()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
                     "DELETE FROM task_proposal_runs "
                     "WHERE tenant_id = ? AND site_scope = ? AND run_id = ? "
-                    "AND payload_digest = ? AND status = 'in_progress'",
-                    (tenant_id, site_scope, run_id, payload_digest),
+                    "AND payload_digest = ? AND principal_id = ? AND actor_ref = ? "
+                    "AND status = 'in_progress'",
+                    (
+                        tenant_id,
+                        site_scope,
+                        run_id,
+                        payload_digest,
+                        clean_principal,
+                        clean_actor,
+                    ),
                 )
                 conn.execute("COMMIT")
             except Exception:

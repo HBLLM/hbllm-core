@@ -3,19 +3,29 @@
 from __future__ import annotations
 
 import inspect
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 
 from hbllm.hcir.kernel.normative import PrincipalContext
+from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
 from hbllm.hcir.types import Scope, SecurityLevel, TrustTier
 from hbllm.serving.api import _normalize_confidence, app
 from hbllm.serving.large_io_service import LargeIOService
 from hbllm.serving.mcp_server import HBLLMMcpServer
 from hbllm.serving.routes.memory import _node_visible_to_tenant
-from hbllm.serving.routes.tasks import _clear_task_run_cache
+from hbllm.serving.routes.tasks import (
+    TrustedCapabilityDefinition,
+    _clear_task_run_cache,
+    clear_trusted_capabilities,
+    register_trusted_capability,
+    set_task_idempotency_store,
+)
 from hbllm.serving.schemas import ChatResponse, LargeIOQueryRequest
 
 
@@ -30,7 +40,6 @@ def test_hbweb_003_confidence_normalization_preserves_zero_and_null() -> None:
     assert _normalize_confidence(-0.1) is None
     assert _normalize_confidence(1.5) is None
     assert _normalize_confidence(True) is None
-    # ChatResponse preserves None without coercing to 1.0 or 0.0
     resp = ChatResponse(
         tenant_id="t1",
         session_id="s1",
@@ -87,7 +96,6 @@ async def test_hbweb_008_mcp_rejects_forged_principal_payload() -> None:
             },
         )
 
-    # Valid PrincipalContext succeeds via stubbed registry
     fake_reg = MagicMock()
     fake_reg.process_dialogue = AsyncMock(
         return_value=SimpleNamespace(response_text="ok", is_success=True, hcir_node_id="n1")
@@ -104,45 +112,121 @@ async def test_hbweb_008_mcp_rejects_forged_principal_payload() -> None:
     assert out["is_success"] is True
 
 
+class _StubReadOnlyRegistry:
+    def __init__(self, delay_s: float = 0.0) -> None:
+        self.delay_s = delay_s
+        self.calls: list[dict] = []
+
+    async def process_dialogue(
+        self,
+        tenant_id: str,
+        text: str,
+        *,
+        session_id: str = "default_session",
+        speaker_id: str = "human",
+        principal=None,
+        read_only: bool = False,
+        deadline_mono: float | None = None,
+        max_steps: int | None = None,
+        cancel_event=None,
+    ):
+        import asyncio
+
+        self.calls.append(
+            {
+                "tenant_id": tenant_id,
+                "message": text,
+                "session_id": session_id,
+                "speaker_id": speaker_id,
+                "principal": principal,
+                "read_only": read_only,
+                "deadline_mono": deadline_mono,
+                "max_steps": max_steps,
+                "cancel_event": cancel_event,
+            }
+        )
+        if self.delay_s > 0:
+            await asyncio.sleep(self.delay_s)
+        return SimpleNamespace(
+            is_success=True,
+            confidence=0.0,
+            pending_intervention=False,
+            response_text="draft",
+            steps_executed=3,
+            turn_status="read_only",
+        )
+
+
 def test_hbweb_001_002_tasks_propose_contract_and_isolation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import asyncio
-    from pathlib import Path
-
-    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
-    from hbllm.serving.routes.tasks import set_task_idempotency_store
-
-    db_path = Path(tmp_path) / "task_idem.db"
+    db_path = tmp_path / "task_idem.db"
     set_task_idempotency_store(TaskIdempotencyStore(db_path))
     _clear_task_run_cache()
+    clear_trusted_capabilities()
+    quote_schema = {
+        "type": "object",
+        "properties": {
+            "sku": {"type": "string"},
+            "quantity": {"type": "integer", "minimum": 1},
+        },
+        "required": ["sku", "quantity"],
+        "additionalProperties": False,
+    }
+    register_trusted_capability(
+        TrustedCapabilityDefinition(
+            capability_id="quote.request_calculation",
+            version="2",
+            input_schema=quote_schema,
+            description="calculate quote from sku and quantity",
+            goal_tags=("request_calculation",),
+            tenant_scope="t_site_a",
+        )
+    )
+    register_trusted_capability(
+        TrustedCapabilityDefinition(
+            capability_id="cap.alpha",
+            version="1",
+            input_schema={"type": "object"},
+            goal_tags=("do_thing",),
+            tenant_scope="t_site_a",
+        )
+    )
+    register_trusted_capability(
+        TrustedCapabilityDefinition(
+            capability_id="cap.beta",
+            version="1",
+            input_schema={"type": "object"},
+            goal_tags=("do_thing",),
+            tenant_scope="t_site_a",
+        )
+    )
+
     monkeypatch.setenv("HBLLM_ENV", "development")
     monkeypatch.setenv("HBLLM_UNSAFE_DEV_AUTH", "1")
-    monkeypatch.setenv("HBLLM_JWT_SECRET", "test-secret-hbweb-1234567890-abcdef")
-
-    import jwt
+    secret = "test-secret-hbweb-1234567890-abcdef"
+    monkeypatch.setenv("HBLLM_JWT_SECRET", secret)
 
     token = jwt.encode(
-        {"sub": "svc_platform", "tenant_id": "t_site_a", "role": "member"},
-        "test-secret-hbweb-1234567890-abcdef",
+        {
+            "sub": "svc_platform",
+            "tenant_id": "t_site_a",
+            "user_id": "svc_platform",
+            "site_scope": "site_a",
+            "actor_ref": "buyer_1",
+            "role": "member",
+        },
+        secret,
         algorithm="HS256",
     )
     headers = {"Authorization": f"Bearer {token}"}
 
     from hbllm.serving import state as srv_state
 
-    seen_calls: list[dict] = []
-
-    async def _fake_process(tenant_id, message, **kw):
-        seen_calls.append({"tenant_id": tenant_id, "message": message, **kw})
-        return SimpleNamespace(
-            is_success=True, confidence=0.0, pending_intervention=False, response_text="draft"
-        )
-
-    fake_reg = MagicMock()
-    fake_reg.process_dialogue = AsyncMock(side_effect=_fake_process)
+    fake_reg = _StubReadOnlyRegistry()
     monkeypatch.setitem(srv_state._state, "cognitive_registry", fake_reg)
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     client = TestClient(app)
 
     base_payload = {
@@ -166,6 +250,9 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
                     "entity_id": "sku_A17",
                     "field": "sku",
                     "value": "A17",
+                    "source_ref": "catalog:v1",
+                    "revision": "r1",
+                    "observed_at": now_iso,
                     "visibility": "buyer_visible",
                 },
                 {
@@ -173,6 +260,9 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
                     "entity_id": "sku_A17",
                     "field": "quantity",
                     "value": 10,
+                    "source_ref": "cart:v1",
+                    "revision": "r1",
+                    "observed_at": now_iso,
                     "visibility": "buyer_visible",
                 },
                 {
@@ -196,21 +286,12 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
                 "version": "2",
                 "description": "calculate quote from sku and quantity",
                 "goal_tags": ["request_calculation"],
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "sku": {"type": "string"},
-                        "quantity": {"type": "integer"},
-                    },
-                    "required": ["sku", "quantity"],
-                },
+                "input_schema": quote_schema,
             },
         ],
     }
 
     try:
-        # #4/#5/#7: Matches second capability (NOT [0]), grounds buyer_visible args only,
-        # calls registry with read_only=True & verified PrincipalContext, preserves 0.0 confidence.
         r_ok = client.post("/v1/tasks/propose", json=base_payload, headers=headers)
         assert r_ok.status_code == 200
         body = r_ok.json()
@@ -219,15 +300,19 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert body["side_effects_executed"] is False
         assert body["provider_used"] == "pure-hcir"
         assert body["usage"]["external_model_tokens"] == 0
+        assert body["usage"]["native_memory_enforced"] is False
+        assert body["usage"]["steps"] >= 3
         assert body["proposal"]["capability_id"] == "quote.request_calculation"
         assert body["proposal"]["capability_version"] == "2"
         assert body["proposal"]["arguments"] == {"sku": "A17", "quantity": 10}
         assert body["evidence_refs"] == ["f_qty", "f_sku"]
-        assert body["requires_review"] is True  # confidence 0.0 < 0.8
-        assert seen_calls[-1]["read_only"] is True
-        assert isinstance(seen_calls[-1]["principal"], PrincipalContext)
+        assert body["requires_review"] is True
+        assert fake_reg.calls[-1]["read_only"] is True
+        assert fake_reg.calls[-1]["deadline_mono"] is not None
+        assert fake_reg.calls[-1]["max_steps"] is not None
+        assert isinstance(fake_reg.calls[-1]["principal"], PrincipalContext)
 
-        # #8: Durable idempotency survives fresh store instance reload!
+        # Durable idempotency survives fresh store instance reload!
         set_task_idempotency_store(TaskIdempotencyStore(db_path))
         r_dup = client.post("/v1/tasks/propose", json=base_payload, headers=headers)
         assert r_dup.status_code == 200
@@ -239,7 +324,7 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         )
         assert r_conf.status_code == 409
 
-        # #9: Cross-actor hijack of same conversation_id -> 403
+        # Undelegated cross-actor request -> 403
         r_hijack = client.post(
             "/v1/tasks/propose",
             json={**base_payload, "run_id": "run_hijack", "actor_ref": "buyer_evil"},
@@ -247,7 +332,7 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         )
         assert r_hijack.status_code == 403
 
-        # #4: No matching capability -> unsupported (never falls back to [0])
+        # No matching capability -> unsupported
         r_nomatch = client.post(
             "/v1/tasks/propose",
             json={
@@ -263,7 +348,7 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert r_nomatch.json()["status"] == "unsupported"
         assert r_nomatch.json()["proposal"] is None
 
-        # #4: Ambiguous tie -> clarify
+        # Ambiguous tie -> clarify
         r_ambig = client.post(
             "/v1/tasks/propose",
             json={
@@ -272,8 +357,8 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
                 "goal": "do_thing",
                 "message": "do thing",
                 "allowed_capabilities": [
-                    {"id": "cap.alpha", "goal_tags": ["do_thing"]},
-                    {"id": "cap.beta", "goal_tags": ["do_thing"]},
+                    {"id": "cap.alpha", "version": "1", "goal_tags": ["do_thing"]},
+                    {"id": "cap.beta", "version": "1", "goal_tags": ["do_thing"]},
                 ],
             },
             headers=headers,
@@ -282,7 +367,7 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert r_ambig.json()["status"] == "clarify"
         assert "ambiguous_capability_match" in r_ambig.json()["reason_codes"]
 
-        # #7: Missing required field -> clarify with missing_fields
+        # Missing required field -> clarify with missing_fields
         r_miss = client.post(
             "/v1/tasks/propose",
             json={
@@ -297,9 +382,10 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert r_miss.json()["missing_fields"] == ["quantity"]
         assert r_miss.json()["proposal"] is None
 
-        # #7: Expired fact -> stale_evidence
+        # Expired fact -> stale_evidence
         expired_fact = {
             **base_payload["snapshot"]["facts"][1],
+            "observed_at": "2019-12-31T00:00:00Z",
             "expires_at": "2020-01-01T00:00:00Z",
         }
         r_stale = client.post(
@@ -314,7 +400,7 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert r_stale.status_code == 200
         assert r_stale.json()["status"] == "stale_evidence"
 
-        # #7: Schema type mismatch -> clarify
+        # Schema type mismatch -> clarify
         bad_fact = {**base_payload["snapshot"]["facts"][1], "value": "not_an_int"}
         r_badtype = client.post(
             "/v1/tasks/propose",
@@ -329,12 +415,9 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert r_badtype.json()["status"] == "clarify"
         assert "argument_schema_validation_failed" in r_badtype.json()["reason_codes"]
 
-        # #6: Wall-time timeout enforced -> budget_exceeded
-        async def _slow_process(*_a, **_kw):
-            await asyncio.sleep(0.5)
-            return SimpleNamespace(is_success=True, confidence=0.9)
-
-        fake_reg.process_dialogue = AsyncMock(side_effect=_slow_process)
+        # Wall-time timeout enforced -> budget_exceeded
+        slow_reg = _StubReadOnlyRegistry(delay_s=0.5)
+        monkeypatch.setitem(srv_state._state, "cognitive_registry", slow_reg)
         r_to = client.post(
             "/v1/tasks/propose",
             json={**base_payload, "run_id": "run_timeout", "budget": {"wall_ms": 50}},
@@ -343,17 +426,19 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         assert r_to.status_code == 200
         assert r_to.json()["status"] == "budget_exceeded"
         assert "wall_budget_exceeded" in r_to.json()["reason_codes"]
+        assert slow_reg.calls[-1]["cancel_event"].is_set() is True
 
-        # #6: Output-byte budget enforced -> budget_exceeded
-        fake_reg.process_dialogue = AsyncMock(side_effect=_fake_process)
+        # Output-byte budget enforced -> budget_exceeded and byte count <= limit
+        monkeypatch.setitem(srv_state._state, "cognitive_registry", fake_reg)
         r_out = client.post(
             "/v1/tasks/propose",
-            json={**base_payload, "run_id": "run_out_cap", "budget": {"max_output_bytes": 256}},
+            json={**base_payload, "run_id": "run_out_cap", "budget": {"max_output_bytes": 512}},
             headers=headers,
         )
         assert r_out.status_code == 200
         assert r_out.json()["status"] == "budget_exceeded"
         assert "output_budget_exceeded" in r_out.json()["reason_codes"]
+        assert len(r_out.content) <= 512
 
         # Forged body tenant_id -> 403
         r_forged = client.post(
@@ -379,4 +464,5 @@ def test_hbweb_001_002_tasks_propose_contract_and_isolation(
         )
         assert r_extra.status_code == 422
     finally:
+        clear_trusted_capabilities()
         set_task_idempotency_store(None)

@@ -229,40 +229,88 @@ class CognitiveSystemRegistry:
         speaker_id: str = "human",
         principal: Any | None = None,
         read_only: bool = False,
+        deadline_mono: float | None = None,
+        max_steps: int | None = None,
+        cancel_event: Any | None = None,
     ) -> Any:
         """Execute a synchronous HCIR dialogue turn on the tenant's owner thread.
 
-        When ``read_only=True`` (proposal-only boundary), avoids recording session
-        turns and verifies no persistent graph mutation occurred during evaluation.
+        When ``read_only=True`` (proposal-only boundary), fails closed if the
+        underlying runtime does not declare ``read_only`` support, never records
+        session turns, and verifies payload-aware graph/memory/learning isolation
+        across every tier before and after evaluation (including on exceptions).
         """
         import inspect
+
+        def _snapshot_isolation_state(system: Any) -> dict[str, Any]:
+            snap: dict[str, Any] = {}
+            tw = getattr(system, "tiered_workspace", None)
+            for tier_name in ("working_state", "brain", "persistent"):
+                ws = getattr(tw, tier_name, None) if tw is not None else None
+                graph = getattr(ws, "graph", None) if ws is not None else None
+                if graph is None:
+                    continue
+                if hasattr(graph, "content_hash"):
+                    snap[f"graph:{tier_name}"] = str(graph.content_hash())
+                else:
+                    snap[f"graph:{tier_name}"] = (
+                        int(getattr(graph, "node_count", 0)),
+                        int(getattr(graph, "edge_count", 0)),
+                    )
+            services = getattr(system, "services", None)
+            resolver = getattr(services, "capability_resolver", None)
+            exec_count = getattr(resolver, "execution_count", None)
+            if isinstance(exec_count, int):
+                snap["tool_exec_count"] = exec_count
+            engine = getattr(system, "engine", None)
+            learner = getattr(engine, "library_learner", None) if engine is not None else None
+            if learner is not None and hasattr(learner, "telemetry_snapshot"):
+                try:
+                    t = learner.telemetry_snapshot()
+                    snap["learner_traces"] = int(t.get("wake_traces_seen", 0))
+                    snap["learner_skills"] = int(t.get("skills_committed", 0))
+                except Exception:
+                    pass
+            with self._lock:
+                snap["session_turns"] = len(self._session_turns.get((tenant_id, session_id), ()))
+            return snap
 
         def _invoke(system: Any) -> Any:
             if not read_only:
                 return system.process_dialogue(
                     text, speaker_id=speaker_id, session_id=session_id, principal=principal
                 )
-            # Capture pre-call persistent state & pass read_only when supported.
-            tw = getattr(system, "tiered_workspace", None)
-            p_ws = getattr(tw, "persistent", None)
-            before_nodes = p_ws.graph.node_count if p_ws is not None else None
+
             sig = inspect.signature(system.process_dialogue)
             params = sig.parameters
-            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "read_only" not in params:
+                raise PermissionError("read_only_pathway_unavailable")
+
             kw: dict[str, Any] = {
                 "speaker_id": speaker_id,
                 "session_id": session_id,
                 "principal": principal,
+                "read_only": True,
             }
-            if accepts_kw or "read_only" in params:
-                kw["read_only"] = True
-            res = system.process_dialogue(text, **kw)
-            if (
-                p_ws is not None
-                and before_nodes is not None
-                and p_ws.graph.node_count != before_nodes
-            ):
-                raise RuntimeError("read_only proposal pathway mutated persistent graph")
+            if "deadline_mono" in params and deadline_mono is not None:
+                kw["deadline_mono"] = deadline_mono
+            if "max_steps" in params and max_steps is not None:
+                kw["max_steps"] = max_steps
+            if "cancel_event" in params and cancel_event is not None:
+                kw["cancel_event"] = cancel_event
+
+            before = _snapshot_isolation_state(system)
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("cancelled")
+                res = system.process_dialogue(text, **kw)
+            finally:
+                after = _snapshot_isolation_state(system)
+                changed = sorted(
+                    k for k in set(before) | set(after) if before.get(k) != after.get(k)
+                )
+                if changed:
+                    raise RuntimeError(f"read_only_violation:{','.join(changed)}")
             return res
 
         result = await asyncio.wrap_future(self._submit(tenant_id, _invoke))

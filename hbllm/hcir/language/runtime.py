@@ -98,6 +98,7 @@ class LanguageTurnResult:
     meaning_ir: Any | None = None
     parse_result: Any | None = None
     trace: TurnTrace | None = None
+    steps_executed: int = 0
 
 
 class MultilingualLanguageRuntime:

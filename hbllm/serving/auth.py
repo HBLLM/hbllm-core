@@ -173,6 +173,14 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                     auth_method="upstream_middleware",
                     auth_confidence=0.9,
                 )
+            if not hasattr(request.state, "site_scope"):
+                request.state.site_scope = None
+            if not hasattr(request.state, "authorized_site_scopes"):
+                request.state.authorized_site_scopes = None
+            if not hasattr(request.state, "actor_ref"):
+                request.state.actor_ref = None
+            if not hasattr(request.state, "delegated_actor_refs"):
+                request.state.delegated_actor_refs = None
             from hbllm.security.tenant_guard import TenantContext
 
             async with TenantContext(tenant_id, user_id=user_id, device_id=device_id):
@@ -264,6 +272,66 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 )
             else:
                 request.state.authorized_project_ids = None
+
+            raw_site_scope = payload.get("site_scope")
+            if raw_site_scope is not None:
+                if not isinstance(raw_site_scope, str) or not raw_site_scope.strip():
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Invalid 'site_scope' claim in token"},
+                    )
+                request.state.site_scope = raw_site_scope.strip()
+            else:
+                request.state.site_scope = None
+
+            has_site_claim = "authorized_site_scopes" in payload or "site_scopes" in payload
+            raw_sites_claim = (
+                payload["authorized_site_scopes"]
+                if "authorized_site_scopes" in payload
+                else payload.get("site_scopes")
+            )
+            if has_site_claim and raw_sites_claim is not None:
+                if not isinstance(raw_sites_claim, list) or not all(
+                    isinstance(item, str) and item.strip() for item in raw_sites_claim
+                ):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Invalid 'site_scopes' claim in token"},
+                    )
+                request.state.authorized_site_scopes = tuple(
+                    item.strip() for item in raw_sites_claim
+                )
+            else:
+                request.state.authorized_site_scopes = None
+
+            raw_actor = payload.get("actor_ref")
+            if raw_actor is not None:
+                if not isinstance(raw_actor, str) or not raw_actor.strip():
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Invalid 'actor_ref' claim in token"},
+                    )
+                request.state.actor_ref = raw_actor.strip()
+            else:
+                request.state.actor_ref = None
+
+            has_deleg_claim = "delegated_actor_refs" in payload or "act_as" in payload
+            raw_deleg = (
+                payload["delegated_actor_refs"]
+                if "delegated_actor_refs" in payload
+                else payload.get("act_as")
+            )
+            if has_deleg_claim and raw_deleg is not None:
+                if not isinstance(raw_deleg, list) or not all(
+                    isinstance(item, str) and item.strip() for item in raw_deleg
+                ):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Invalid 'delegated_actor_refs' claim in token"},
+                    )
+                request.state.delegated_actor_refs = tuple(item.strip() for item in raw_deleg)
+            else:
+                request.state.delegated_actor_refs = None
 
             raw_exp = payload.get("exp")
             expires_at: float | None = None

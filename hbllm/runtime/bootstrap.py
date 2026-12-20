@@ -126,6 +126,10 @@ class CognitiveSystem:
         *,
         session_id: str = "default",
         principal: Any | None = None,
+        read_only: bool = False,
+        deadline_mono: float | None = None,
+        max_steps: int | None = None,
+        cancel_event: Any | None = None,
         **kwargs: Any,
     ) -> Any:
         """Delegate dialogue processing to DialogueService."""
@@ -135,6 +139,10 @@ class CognitiveSystem:
             language=language,
             session_id=session_id,
             principal=principal,
+            read_only=read_only,
+            deadline_mono=deadline_mono,
+            max_steps=max_steps,
+            cancel_event=cancel_event,
             **kwargs,
         )
 
