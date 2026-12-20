@@ -7,3 +7,4 @@ claim,family_or_profile,run_id,metric,value,assessment_class,status,limitations,
 "Independent external intelligence certification",All families,none,certified,false,external_independent,NOT_CLAIMED,"Requires separate authorized third-party custodian",false
 "Distributed multi-writer PostgreSQL deployment",PostgreSQL CAS,none,qualified,false,engineering_internal,NOT_CLAIMED,"LOCAL_SINGLE_WRITER_ONLY enforced (workers==1)",false
 "Hard OS/cgroup native Rust memory enforcement",Darwin local,none,native_memory_enforced,false,engineering_internal,NOT_CLAIMED,"peak_rss_bytes is measured_only on Darwin",false
+

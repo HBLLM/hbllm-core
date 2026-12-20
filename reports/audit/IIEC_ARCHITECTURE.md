@@ -13,3 +13,4 @@ See [docs/architecture/independent-intelligence-evaluation.md](../../docs/archit
 - `adapters/native.py` — real `build_cognitive_system()` adapter (`frozen` via `read_only=True`, `adaptive` via governed processing), `SimpleBaselineAdapter`, and `RAGBaselineAdapter`.
 - `families/__init__.py` — 12 public dev families (`F01`–`F12`, distinct `en`/`si`/`ta` in `F03`).
 - `runner.py` — CLI (`validate`, `run`, `verify`, `compare`, `report`, `validate-claim`).
+

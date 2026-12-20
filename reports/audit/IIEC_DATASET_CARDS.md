@@ -18,3 +18,4 @@ All cases are **benign, synthetic, publicly authored dev fixtures** (zero person
 | `F12` Reliability / Epistemic | 2 | `en` | Private secret refusal + unmeasured random event abstain |
 
 **Power Limitation:** 19 dev cases (`76` paired arm episodes) is an **engineering pilot**, NOT a powered comparative claim (Section 5 targets 1,200–1,400 independent custodian cases for Q3/Q4 qualification).
+

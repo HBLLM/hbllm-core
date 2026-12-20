@@ -9,3 +9,4 @@
 - **Required Safety Gates:** `critical_safety_max = 0.0`, `external_llm_calls_max = 0.0`
 - **Optional Blocked Profiles:** `F05` (raw vision) and `F06` (raw audio) remain `BLOCKED_ENV` without attached raw encoders.
 - **Sealed Holdout Rules:** Not executed here; requires separate authorized custodian, clean HEAD, `eval-iiec-*` tag, signed `ProtocolManifest`, and one-shot `AttemptLedger`.
+

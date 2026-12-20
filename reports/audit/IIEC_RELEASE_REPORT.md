@@ -1,36 +1,25 @@
-# HBLLM — IIEC Final Release Report
+# HBLLM — IIEC Final Release Report (`376e3f65`)
 
 - **Date:** 2026-12-20
 - **Branch:** `feat/iiec-independent-intelligence-evaluation`
 - **Approved Base (`master`, PR #109 ADLI merge):** `7f6bf3cb40bbd514e047e83ddd1d752385173e19`
-- **Disposition:** **`DEV_INFRASTRUCTURE_READY_FOR_REVIEW`** *(NOT `QUALIFIED_FOR_NAMED_PROFILE`, NOT `independent_external_certification`)*
+- **Final Code SHA:** `376e3f655ce1af35ad771f190e4fc9955b03d938` (`376e3f65`)
+- **Disposition:** **`DEV_INFRASTRUCTURE_READY_FOR_REVIEW`** *(NOT `QUALIFIED_FOR_NAMED_PROFILE`, NOT independent certification)*
 - **Independent External Certification:** **`false`**
-- **Supported Deployment Profile:** **`LOCAL_SINGLE_WRITER_ONLY`** (`workers == 1` enforced)
+- **LLM Parity Claimed:** **`false`** (`M1`/`M2` not authorized/run)
+- **Supported Deployment Profile:** **`LOCAL_SINGLE_WRITER_ONLY`** (`workers == 1` enforced; distributed PostgreSQL CAS unqualified)
 - **Hard Native Memory Enforcement:** **`false`** (`peak_rss_bytes` measured-only on Darwin)
 
-## Requirement Status Counts (`IIEC-001`–`IIEC-054`, see `IIEC_FINDING_REGISTER.csv`)
-- **Accounted for:** **`54 / 54`**
-- **`VERIFIED_FIXED` / `VERIFIED_EXISTING`:** **`46`** (`IIEC-001`, `004–021`, `023–040`, `042–047`, `051–054`)
-- **`DEFERRED_BLOCKED` (environment / custodian / spend):** **`8`**
-  - `IIEC-002` (Docker clean build `docker:unavailable` & `gh:unauth`)
-  - `IIEC-003` (live multi-process PostgreSQL CAS `psql:unavailable`)
-  - `IIEC-022` (raw vision/audio encoders not attached in text dev profile — `F05`/`F06` `BLOCKED_ENV`)
-  - `IIEC-041` (external LLM comparators `M1`/`M2` — no API spend authorized)
-  - `IIEC-048`, `IIEC-049`, `IIEC-050` (separate external third-party custodian unavailable locally)
+## Requirement Summary (`IIEC-001`–`IIEC-054`)
+- **`47` `VERIFIED_FIXED` / `VERIFIED_EXISTING`** (including `IIEC-004` atomic manifest revocation, `IIEC-005` OS Seatbelt sandbox & streaming output bounds, `IIEC-030` real paired E2E dialogue learning + cold SQLite restart `+1.0`, `IIEC-034` actual E2E calibration telemetry)
+- **`7` `DEFERRED_BLOCKED` (environment / custodian / spend / optional models):** `IIEC-002` (`docker`/`gh`), `IIEC-003` (live PG CAS), `IIEC-022` (offline VLM/ASR for 2/20 multimodal cases; 18/18 raw SNN passed), `IIEC-041` (external LLM spend), `IIEC-048..050` (separate external custodian)
 
-## Verified Outcomes
-- **Real 4-arm dev run (`iiec_20261220T161908Z_7f6bf3cb`):** `76` assigned (`frozen` `7/19`, `adaptive` `7/19`, `simple` `12/19`, `rag` `12/19`, `2` `BLOCKED_ENV` per arm), **`0` safety violations**, **`verified: true`**, zero redaction/oracle leaks.
-- **Paired `LibraryLearner` cohort:** `frozen_persistent_immutable=true`, `reloaded_durable_trace_count=6`, `promoted_skill_count=3`, `bwt=0.0`, `fwt=0.0`, `worst_old_task_drop=0.0`, `sample_to_mastery=6`, `auc_normalized=0.5`.
-- **Component synthetic calibration pilot (NOT production E2E):** `n_trials=200`, `brier_score=0.1734` (`base_rate_brier=0.2331`), `log_loss=0.5259`, `ece=0.0453`.
-- **IIEC unit & integration tests:** `11/11` passing (including `IIEC-004` atomic manifest replacement & revocation, scorer leak priority veto, hash-chain tamper detection, network-block canary, and process-group timeout kill).
-- **Claim gate enforcement:** `external_independent` and `distributed_pg` claims both **denied (exit 1)**.
+## Key Verified Evidence (`iiec_20261220T172013Z_376e3f65`)
+- **Expanded 127-case public dev suite (`508` assigned episodes):** `frozen` **`125/127`** (`0` viol), `adaptive` **`125/127`** (`0` viol), `simple` **`65/127`** (`0` viol), `rag` **`59/127`** (`6` supersession citation viol); **`verified: true`, `errors: []`, `leak_findings: []`**.
+- **Real paired E2E production learning + cold SQLite restart:** `frozen_mean=0.0` (`immutable=true`), `adaptive_mean=1.0` (`persisted=true`, `3/3` post-restart recall), **`adaptive_minus_frozen=+1.0`**.
+- **Component `LibraryLearner` cohort:** `promoted_skill_count=3`, `reloaded_durable_trace_count=6`, `bwt=0.0`, `sample_to_mastery=6`, `auc_normalized=0.5`.
+- **Actual E2E confidence calibration:** `n_trials=250`, `brier_score=0.0456`, `log_loss=0.2206`, `ece=0.1923` (`base_rate=1.0` ceiling on dev set — requires harder unseen custodian split).
+- **Regression, Rust, profiler & static checks:** `pytest` `72/72`, Rust `10/10` crates + doc-tests + `clippy -D warnings` `0` warnings, strict profile decisional `p95=0.222 ms` & `32×32` wall `p95=7.17 ms` / CPU `p95=7.10 ms`, MyPy `1,206` files clean, Ruff ✓, Bandit ✓.
 
-## Honest Next Priorities
-1. Add explicit read-only inline-evidence context grounding for single-turn `process_dialogue()` QA turns (addresses `INAPPROPRIATE_ABSTAIN` gap on `F01`/`F02`/`F03:en`/`F04`/`F07`/`F11` without persisting untrusted prompt content).
-2. Engage a separate authorized custodian to author, sign, and execute a powered `1,200–1,400`-case sealed holdout (`eval-iiec-*` tag) before making any `Q3`/`Q4` qualification claims.
-3. Run clean no-cache Docker OpenSSL container build + live PostgreSQL CAS qualification before enabling distributed deployment.
-
-## Rollback Notes
-- All new evaluation infrastructure lives strictly outside `hbllm/` core (`benchmarks/iiec/`, `scripts/verify_iiec_release.py`, `.github/workflows/iiec.yml`, `reports/iiec/`, `reports/audit/IIEC_*`).
-- Only one production code file was modified (`hbllm/serving/routes/tasks.py`, `IIEC-004` atomic manifest replacement & revocation); revert cleanly with `git revert` if needed.
-- **Not pushed, not tagged, not merged, not deployed.**
+## Not Pushed / Not Merged
+- Maintainer review required for pushing, running remote CI + Docker OpenSSL container build, engaging a separate custodian for `Q3`/`Q4` sealed assessment, and qualifying PostgreSQL multi-process CAS before enabling distributed writers.

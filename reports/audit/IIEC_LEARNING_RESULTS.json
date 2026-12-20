@@ -1,6 +1,6 @@
 {
-  "run_id": "iiec_20261220T161908Z_7f6bf3cb",
-  "git_sha": "7f6bf3cb40bbd514e047e83ddd1d752385173e19",
+  "run_id": "iiec_20261220T172013Z_376e3f65",
+  "git_sha": "376e3f655ce1af35ad771f190e4fc9955b03d938",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "learning_cohort": {
@@ -60,6 +60,75 @@
     "sample_to_mastery": 6,
     "censored": false,
     "auc_normalized": 0.5
+  },
+  "e2e_production_learning": {
+    "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+    "tasks": [
+      "cobalt_lamp",
+      "amber_key",
+      "ivory_cup"
+    ],
+    "frozen_persistent_immutable": true,
+    "adaptive_state_persisted": true,
+    "frozen_recall_scores": {
+      "cobalt_lamp": false,
+      "amber_key": false,
+      "ivory_cup": false
+    },
+    "adaptive_post_restart_recall_scores": {
+      "cobalt_lamp": true,
+      "amber_key": true,
+      "ivory_cup": true
+    },
+    "frozen_mean": 0.0,
+    "adaptive_mean": 1.0,
+    "adaptive_minus_frozen": 1.0
+  },
+  "e2e_calibration": {
+    "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
+    "n_trials": 250,
+    "brier_score": 0.0456,
+    "log_loss": 0.2206,
+    "ece": 0.1923,
+    "base_rate": 1.0,
+    "base_rate_brier": 0.0,
+    "reliability_bins": [
+      {
+        "lo": 0.0,
+        "hi": 0.2,
+        "count": 0,
+        "mean_pred": null,
+        "mean_outcome": null
+      },
+      {
+        "lo": 0.2,
+        "hi": 0.4,
+        "count": 0,
+        "mean_pred": null,
+        "mean_outcome": null
+      },
+      {
+        "lo": 0.4,
+        "hi": 0.6,
+        "count": 0,
+        "mean_pred": null,
+        "mean_outcome": null
+      },
+      {
+        "lo": 0.6,
+        "hi": 0.8,
+        "count": 86,
+        "mean_pred": 0.7069,
+        "mean_outcome": 1.0
+      },
+      {
+        "lo": 0.8,
+        "hi": 1.0,
+        "count": 164,
+        "mean_pred": 0.8605,
+        "mean_outcome": 1.0
+      }
+    ]
   },
   "calibration_pilot": {
     "method": "beta_bernoulli_online_stochastic_pilot",

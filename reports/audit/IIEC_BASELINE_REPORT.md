@@ -18,3 +18,4 @@
 - **`ADLI-028` (live multi-process PostgreSQL CAS):** `DEFERRED_BLOCKED` (`psql:unavailable`, `pg_isready:unavailable`).
 - **Remote CI re-check:** `BLOCKED_ENV` (`gh:unauth`).
 - **Independent External Custodian:** Unavailable locally (`independent_external_certification: false`).
+
