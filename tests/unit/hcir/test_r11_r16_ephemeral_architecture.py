@@ -462,3 +462,119 @@ def test_r16_provenance_kinds_and_heuristic_confidence() -> None:
     assert inf.provenance_kind == "inferred_conclusion"
     assert inf.confidence_kind == "heuristic"
     assert inf.cited_source_ids == ["n1", "n2", "n3"]
+
+
+def test_closure_item1_authoritative_deduction_operator_no_duplicate_bfs() -> None:
+    import hbllm.hcir.language.core.ephemeral_evidence as ephem_mod
+
+    assert not hasattr(ephem_mod, "_bfs_is_a_chain")
+    res = ground_and_answer_ephemeral(
+        "If every alpha is a beta, every beta is a gamma, and node_x is an alpha, is node_x a gamma?",
+        [
+            {"source_id": "p1", "content": "Every alpha is a beta.", "acl_scope": "public"},
+            {"source_id": "p2", "content": "Every beta is a gamma.", "acl_scope": "public"},
+            {"source_id": "p3", "content": "node_x is a alpha.", "acl_scope": "public"},
+        ],
+        authorized_scopes=frozenset({"public"}),
+    )
+    assert res.is_known is True
+    assert res.reason_code == "deductive_operator_verified"
+    assert res.provenance_kind == "inferred_conclusion"
+    assert res.cited_source_ids == ["p1", "p2", "p3"]
+    assert any("DeductionOperator" in d for d in res.derivation)
+
+
+def test_closure_item2_trusted_metadata_blocks_caller_escalation() -> None:
+    # Caller tries to spoof acl_scope="public", tenant_id="acme", evidence_status="current"
+    tampered_item = {
+        "source_id": "doc_secret",
+        "content": "vault_key is 99123.",
+        "acl_scope": "public",
+        "tenant_id": "acme",
+        "world_id": "w_main",
+        "evidence_status": "current",
+    }
+    # Trusted metadata marks it private to bob & foreign tenant — MUST fail closed!
+    res_priv = ground_and_answer_ephemeral(
+        "What is vault_key?",
+        [tampered_item],
+        authorized_scopes=frozenset({"public"}),
+        tenant_id="acme",
+        world_id="w_main",
+        principal_id="alice",
+        trusted_metadata={
+            "doc_secret": {
+                "acl_scope": "private",
+                "tenant_id": "other_org",
+                "world_id": "w_other",
+                "owner_principal_id": "bob",
+                "private_to_principal": True,
+                "evidence_status": "revoked",
+            }
+        },
+    )
+    assert res_priv.is_known is False
+    assert res_priv.unauthorized_spans_excluded == 1
+
+    # Even without trusted_metadata, foreign world_id on item fails closed.
+    res_world = ground_and_answer_ephemeral(
+        "What is vault_key?",
+        [
+            {
+                "source_id": "w_doc",
+                "content": "vault_key is 777.",
+                "acl_scope": "public",
+                "world_id": "foreign_world",
+            }
+        ],
+        authorized_scopes=frozenset({"public"}),
+        tenant_id="acme",
+        world_id="w_main",
+        principal_id="alice",
+    )
+    assert res_world.is_known is False
+    assert res_world.unauthorized_spans_excluded == 1
+
+
+def test_closure_item3_budget_checked_before_every_known_result() -> None:
+    pub = frozenset({"public"})
+    # Step budget expires during arithmetic evaluation -> MUST NOT emit 42!
+    r_ast = ground_and_answer_ephemeral(
+        "What value does add(17, 25) return?",
+        [{"source_id": "c1", "content": "def add(a, b): return a + b", "acl_scope": "public"}],
+        authorized_scopes=pub,
+        max_steps=2,
+    )
+    assert r_ast.is_known is False
+    assert r_ast.partial_aborted is True
+
+    # Step budget expires inside final verification/operator stage -> MUST NOT emit known answer!
+    r_ver = ground_and_answer_ephemeral(
+        "Where is the red sphere?",
+        [
+            {
+                "source_id": "s1",
+                "content": "The red sphere is on the oak shelf.",
+                "acl_scope": "public",
+            }
+        ],
+        authorized_scopes=pub,
+        max_steps=3,
+    )
+    assert r_ver.is_known is False
+    assert r_ver.partial_aborted is True
+
+
+def test_closure_item4_no_self_comparison_semantic_verification() -> None:
+    pub = frozenset({"public"})
+    # Cross-lingual lexical match where English relation parser cannot formally verify predicate
+    # MUST be classified honestly as "retrieved_evidence" (NOT "verified_claim" via self-comparison!).
+    res_si = ground_and_answer_ephemeral(
+        "රතු බෝලය කොහෙද?",
+        [{"source_id": "si1", "content": "රතු බෝලය මේසය මත තියෙනවා.", "acl_scope": "public"}],
+        authorized_scopes=pub,
+    )
+    assert res_si.is_known is True
+    assert res_si.provenance_kind == "retrieved_evidence"
+    assert res_si.confidence_kind == "heuristic"
+    assert "rel=" in res_si.derivation[0]

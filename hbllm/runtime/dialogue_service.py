@@ -817,6 +817,7 @@ class DialogueService:
         cancel_event: Any | None = None,
         ephemeral_evidence: Any | None = None,
         authorized_evidence_scopes: frozenset[str] | None = None,
+        trusted_evidence_metadata: dict[str, dict[str, Any]] | None = None,
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
         import time as _time
@@ -931,7 +932,16 @@ class DialogueService:
                 CognitiveEpistemicState,
                 TruthState,
             )
+            from hbllm.hcir.types import TrustTier as _TrustTier
 
+            eff_world = str(getattr(self.config, "world_id", "") or "").strip()
+            eff_pid = str(getattr(principal, "principal_id", "") or "").strip()
+            try:
+                eff_is_admin = int(getattr(principal, "trust_tier", _TrustTier.UNTRUSTED)) >= int(
+                    _TrustTier.ADMIN
+                )
+            except (TypeError, ValueError):
+                eff_is_admin = False
             eff_scopes = resolve_authorized_evidence_scopes(
                 principal,
                 tenant_id=eff_tenant,
@@ -942,6 +952,10 @@ class DialogueService:
                 ephemeral_evidence,
                 authorized_scopes=eff_scopes,
                 tenant_id=eff_tenant,
+                world_id=eff_world,
+                principal_id=eff_pid,
+                is_admin=eff_is_admin,
+                trusted_metadata=trusted_evidence_metadata,
                 max_steps=max_steps if max_steps is not None else 128,
                 deadline_mono=deadline_mono,
                 cancel_event=cancel_event,
@@ -1107,8 +1121,9 @@ class DialogueService:
                     ):
                         for node in g.nodes_by_type(ntype):
                             ro_steps += 1
-                            if _ro_check() is not None:
-                                return None
+                            ro_abort = _ro_check()
+                            if ro_abort is not None:
+                                return ro_abort
                             n_scope = getattr(node, "scope", None)
                             n_tenant = str(getattr(n_scope, "tenant_id", "") or "").strip()
                             # R12: Strict tenant isolation (reject missing/foreign tenant).

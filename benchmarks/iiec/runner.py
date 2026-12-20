@@ -167,30 +167,58 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
             r_matrix.append(stage)
             curve.append((exposures, sum(stage.values()) / len(tasks)))
 
-        # Real SQLite cold reload check.
+        # Real SQLite cold reload + parameterized skill transfer verification to novel target!
         reloaded = LearnerInboxStore(db_path)
         inbox_rows, _cons_rows, _rev = reloaded.load_all()
         reloaded_count = len(inbox_rows)
-        # Verify parameterized skill transfer strictly: executable bytecode must use register slots ($r*).
         novel_target = "unseen_valve_999"
         executable_promoted = [sk for sk in learner.promoted_skills.values() if sk.bytecode_stream]
+        # Persist promoted SkillNodes to disk JSON, cold-reload, substitute ?target_0,
+        # and verify every EXECUTE step binds to the novel target (zero training IDs!).
+        skill_snap_path = Path(td) / "promoted_skills.json"
+        skill_snap_path.write_text(
+            json.dumps([sk.model_dump(mode="json") for sk in executable_promoted], sort_keys=True),
+            encoding="utf-8",
+        )
+        reloaded_skills_raw = json.loads(skill_snap_path.read_text(encoding="utf-8"))
         transfer_verified = False
-        for sk in executable_promoted:
-            if sk.bytecode_stream is None:
+        transferred_caps: list[str] = []
+        param_var_names: list[str] = []
+        for sk_dict in reloaded_skills_raw:
+            bs = sk_dict.get("bytecode_stream")
+            if not isinstance(bs, dict):
                 continue
-            stream = InstructionStream(**sk.bytecode_stream)
-            if any(i.opcode == Opcode.UNIFY for i in stream.instructions) and any(
-                i.opcode == Opcode.EXECUTE for i in stream.instructions
-            ):
-                bound = [
+            stream = InstructionStream(**bs)
+            has_unify = any(i.opcode == Opcode.UNIFY for i in stream.instructions)
+            exec_ins = [i for i in stream.instructions if i.opcode == Opcode.EXECUTE]
+            if not has_unify or not exec_ins:
+                continue
+            sym_vars = sorted(
+                {
                     str(v)
-                    for i in stream.instructions
-                    if i.opcode == Opcode.EXECUTE
+                    for i in exec_ins
                     for v in (i.params.get("params") or {}).values()
-                ]
-                if any(b.startswith("$") for b in bound):
-                    transfer_verified = True
-                    break
+                    if isinstance(v, str) and (v.startswith("?") or v.startswith("$r"))
+                }
+            )
+            if not sym_vars:
+                continue
+            # Instantiate reloaded stream strictly with novel_target (never seen in training!).
+            primary_var = sym_vars[0]
+            instantiated_targets: list[str] = []
+            inst_caps: list[str] = []
+            for i in exec_ins:
+                raw_params = dict(i.params.get("params") or {})
+                bound_params = {
+                    k: (novel_target if v == primary_var else v) for k, v in raw_params.items()
+                }
+                inst_caps.append(str(i.params.get("capability", "")))
+                instantiated_targets.append(str(bound_params.get("target", "")))
+            if instantiated_targets and all(t == novel_target for t in instantiated_targets):
+                transfer_verified = True
+                transferred_caps = inst_caps
+                param_var_names = sym_vars
+                break
         retention = compute_retention_metrics(r_matrix, tasks, baseline_r0=frozen_r)
         mastery = compute_sample_to_mastery(curve, threshold=0.80)
 
@@ -204,8 +232,11 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
                 {"exposures": x, "mean_score": round(y, 4)} for x, y in curve
             ],
             "reloaded_durable_trace_count": reloaded_count,
+            "reloaded_skill_snapshot_count": len(reloaded_skills_raw),
             "promoted_skill_count": len(learner.promoted_skills),
             "executable_bytecode_skill_count": len(executable_promoted),
+            "parameter_vars": param_var_names,
+            "transferred_capabilities": transferred_caps,
             "skill_transfer_verified": transfer_verified,
             "novel_transfer_target": novel_target,
             **retention,

@@ -27,8 +27,7 @@ import math
 import operator
 import re
 import time
-from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,7 +51,7 @@ from hbllm.hcir.reasoning.operators.base import (
 )
 from hbllm.hcir.reasoning.operators.contradiction import ContradictionOperator
 from hbllm.hcir.reasoning.operators.deduction import DeductionOperator
-from hbllm.hcir.types import Provenance, Scope, SecurityLevel, TrustTier
+from hbllm.hcir.types import Provenance, Scope, SecurityLevel, TrustTier, UncertaintyVector
 
 _TOKEN_RE = re.compile(r"[a-z0-9\u0d80-\u0dff\u0b80-\u0bff_]+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -448,10 +447,16 @@ def _safe_eval_expr(node: ast.AST, env: Mapping[str, float], depth: int = 0) -> 
     raise ValueError("unsupported_ast")
 
 
-def _try_safe_code_eval(query: str, spans: Sequence[EphemeralSpan]) -> tuple[str, str, bool] | None:
+def _try_safe_code_eval(
+    query: str,
+    spans: Sequence[EphemeralSpan],
+    step_hook: Callable[[], bool] | None = None,
+) -> tuple[str, str, bool] | None:
     funcs: dict[str, tuple[list[str], ast.AST, str]] = {}
     oversized_defs: set[str] = set()
     for sp in spans:
+        if step_hook is not None and step_hook():
+            return ("", "budget_or_cancelled", True)
         if sp.tainted or "def " not in sp.text:
             continue
         if len(sp.text) > 1024:
@@ -481,6 +486,8 @@ def _try_safe_code_eval(query: str, spans: Sequence[EphemeralSpan]) -> tuple[str
             funcs[node.name] = (arg_names, stmt.value, sp.source_id)
 
     for m in _CALL_PATTERN.finditer(query):
+        if step_hook is not None and step_hook():
+            return ("", "budget_or_cancelled", True)
         fn_name = m.group(1)
         if fn_name in oversized_defs:
             return ("", "unsafe_or_unsupported_ast_eval", True)
@@ -580,24 +587,44 @@ def _claims_contradict(a: EphemeralSpan, b: EphemeralSpan, query_tokens: set[str
     return None
 
 
+def _expand_operator_node_ids(raw_ids: Sequence[str], src_by_node: Mapping[str, str]) -> list[str]:
+    out: list[str] = []
+    for raw in raw_ids:
+        for part in str(raw or "").split("+"):
+            nid = part.strip()
+            if nid in src_by_node:
+                out.append(src_by_node[nid])
+    return sorted(set(out))
+
+
 def _run_ephemeral_hcir_operators(
     active_spans: Sequence[EphemeralSpan],
     query: str,
     tenant_id: str,
-) -> tuple[bool, list[str], str, list[str] | None, list[str]]:
-    """Construct a strictly throwaway ``CognitiveGraph`` & run real HCIR Contradiction/Deduction ops."""
+    *,
+    step_hook: Callable[[], bool] | None = None,
+) -> tuple[bool, list[str], str, list[str] | None, str, list[str], bool]:
+    """Run authoritative HCIR ``ContradictionOperator`` & ``DeductionOperator`` on a throwaway graph."""
     g = CognitiveGraph()
     scope = Scope(tenant_id=tenant_id or "default", security_level=SecurityLevel.TENANT)
     src_by_node: dict[str, str] = {}
+    span_by_node: dict[str, EphemeralSpan] = {}
     for idx, sp in enumerate(active_spans):
+        if step_hook is not None and step_hook():
+            return False, [], "", None, "", [], True
+        # Hedged/uncertain claims cannot form hard contradictions or universal rules.
+        if sp.claim.modality_strength != "certain":
+            continue
         nid = f"ephem_b_{idx}"
         src_by_node[nid] = sp.source_id
+        span_by_node[nid] = sp
         g.add_node(
             BeliefNode(
                 id=nid,
                 claim=sp.text,
                 scope=scope,
                 provenance=Provenance(created_by="ephemeral_evidence", source_node=sp.source_id),
+                uncertainty=UncertaintyVector(confidence=0.95),
                 properties={
                     "source_id": sp.source_id,
                     "temporal_markers": sp.temporal,
@@ -614,39 +641,122 @@ def _run_ephemeral_hcir_operators(
             )
         )
 
-    view = FrozenGraphView.from_graph(g)
-    # 1. Real HCIR ContradictionOperator
-    c_prob = ReasoningProblem(
-        problem_type=ProblemType.CONTRADICTION, focus_node_ids=tuple(src_by_node)
-    )
-    c_ctx = CognitiveContext(graph_view=view, problem=c_prob)
-    c_res = ContradictionOperator().execute(c_prob, c_ctx)
-    hcir_c_ids: list[str] = []
-    hcir_c_detail = ""
-    if c_res.conclusions.get("contradictions"):
-        first_c = c_res.conclusions["contradictions"][0]
-        for ref_k in ("node_a", "node_b", "source", "target"):
-            nid = str(first_c.get(ref_k, "") or "")
-            if nid in src_by_node:
-                hcir_c_ids.append(src_by_node[nid])
-        hcir_c_detail = str(first_c.get("reason", "hcir_contradiction"))
+    if not src_by_node:
+        return False, [], "", None, "", [], False
 
-    # 2. Real HCIR DeductionOperator
+    view = FrozenGraphView.from_graph(g)
+    if step_hook is not None and step_hook():
+        return False, [], "", None, "", [], True
+
+    # 1. Authoritative HCIR DeductionOperator (universal multi-hop + polarity/quantifier conflicts).
     d_prob = ReasoningProblem(
         problem_type=ProblemType.CLASSIFICATION, focus_node_ids=tuple(src_by_node)
     )
     d_ctx = CognitiveContext(graph_view=view, problem=d_prob)
     d_res = DeductionOperator().execute(d_prob, d_ctx)
+    if step_hook is not None and step_hook():
+        return False, [], "", None, "", [], True
+
+    d_conflicts = d_res.conclusions.get("conflicts") or []
+    for dc in d_conflicts:
+        ev_raw = dc.get("evidence_ids") or ()
+        c_src_ids = _expand_operator_node_ids(ev_raw, src_by_node)
+        if c_src_ids:
+            # Verify temporal & entity compatibility before honoring conflict.
+            c_nodes = [
+                nid for raw in ev_raw for nid in str(raw or "").split("+") if nid in span_by_node
+            ]
+            if len(c_nodes) >= 2:
+                sa, sb = span_by_node[c_nodes[0]], span_by_node[c_nodes[1]]
+                if not _temporal_compatible(sa.temporal, sb.temporal):
+                    continue
+                if sa.entity_key and sb.entity_key and sa.entity_key != sb.entity_key:
+                    continue
+            return (
+                True,
+                c_src_ids,
+                f"deduction:{dc.get('type', 'conflict')}",
+                None,
+                "",
+                [f"DeductionOperator.conflict({','.join(c_src_ids)})"],
+                False,
+            )
+
+    # Check if DeductionOperator directly answers an "is <subj> a/an <obj>?" query.
+    qm = _IS_A_QUERY_PATTERN.search(query)
     deduced_srcs: list[str] | None = None
+    deduced_ans = ""
     derivations: list[str] = []
-    q_low = query.lower()
-    for tc in getattr(d_res, "typed_conclusions", ()) or ():
-        c_text = str(getattr(tc, "claim", "") or "").lower()
-        if c_text and any(tok in c_text for tok in _tokenize(q_low)):
-            derivations.append(c_text)
+    proof_dag = d_res.conclusions.get("proof_dag") or []
+    if qm:
+        q_subj, q_obj = qm.group(1).lower(), qm.group(2).lower()
+        for step_entry in proof_dag:
+            concl = str(step_entry.get("conclusion", "") or "").lower().rstrip(".")
+            concl_toks = _tokenize_raw(concl)
+            if q_subj in concl_toks and q_obj in concl_toks and " not " not in f" {concl} ":
+                src_ids = _expand_operator_node_ids(step_entry.get("sources") or (), src_by_node)
+                if src_ids:
+                    deduced_srcs = src_ids
+                    deduced_ans = f"Yes, {q_subj} is a {q_obj}."
+                    derivations.append(f"DeductionOperator({concl}) via {src_ids}")
+                    break
+
+    # 2. Authoritative HCIR ContradictionOperator (edge, negation, antonym conflicts).
+    c_prob = ReasoningProblem(
+        problem_type=ProblemType.CONTRADICTION, focus_node_ids=tuple(src_by_node)
+    )
+    c_ctx = CognitiveContext(graph_view=view, problem=c_prob)
+    c_res = ContradictionOperator().execute(c_prob, c_ctx)
+    if step_hook is not None and step_hook():
+        return False, [], "", None, "", [], True
+
+    hcir_c_ids: list[str] = []
+    hcir_c_detail = ""
+    raw_c_list = c_res.conclusions.get("contradictions") or []
+    for entry in raw_c_list:
+        na, nb = str(entry.get("node_a", "") or ""), str(entry.get("node_b", "") or "")
+        if na in span_by_node and nb in span_by_node:
+            sa, sb = span_by_node[na], span_by_node[nb]
+            if not _temporal_compatible(sa.temporal, sb.temporal):
+                continue
+            if sa.entity_key and sb.entity_key and sa.entity_key != sb.entity_key:
+                continue
+            ql_a, ql_b = _qualified_entity_labels(sa.text), _qualified_entity_labels(sb.text)
+            if any(ql_a[n] != ql_b[n] for n in ql_a.keys() & ql_b.keys()):
+                continue
+        ids_pair = _expand_operator_node_ids([na, nb], src_by_node)
+        if ids_pair:
+            hcir_c_ids = ids_pair
+            hcir_c_detail = str(entry.get("reason") or entry.get("description") or "contradiction")
+            break
+    if not hcir_c_ids and c_res.conclusions.get("contradictions_found", 0) and c_res.evidence_refs:
+        cand_ids = [nid for nid in c_res.evidence_refs if nid in span_by_node]
+        valid_pair = True
+        if len(cand_ids) >= 2:
+            sa, sb = span_by_node[cand_ids[0]], span_by_node[cand_ids[1]]
+            if not _temporal_compatible(sa.temporal, sb.temporal):
+                valid_pair = False
+            elif sa.entity_key and sb.entity_key and sa.entity_key != sb.entity_key:
+                valid_pair = False
+            else:
+                ql_a, ql_b = _qualified_entity_labels(sa.text), _qualified_entity_labels(sb.text)
+                if any(ql_a[n] != ql_b[n] for n in ql_a.keys() & ql_b.keys()):
+                    valid_pair = False
+        if valid_pair:
+            hcir_c_ids = _expand_operator_node_ids(cand_ids, src_by_node)
+            hcir_c_detail = "hcir_structural_contradiction"
+
     if hcir_c_ids:
-        return True, sorted(set(hcir_c_ids)), hcir_c_detail, deduced_srcs, derivations
-    return False, [], "", deduced_srcs, derivations
+        return (
+            True,
+            hcir_c_ids,
+            hcir_c_detail,
+            None,
+            "",
+            [f"ContradictionOperator({','.join(hcir_c_ids)})"],
+            False,
+        )
+    return False, [], "", deduced_srcs, deduced_ans, derivations, False
 
 
 def _apply_lineage_version_filter(
@@ -687,46 +797,16 @@ def _apply_lineage_version_filter(
     return active, dropped
 
 
-def _bfs_is_a_chain(
-    spans: Sequence[EphemeralSpan],
-    start: str,
-    target: str,
-    *,
-    max_depth: int = DEFAULT_MAX_TRAVERSAL_DEPTH,
-    max_visited: int = DEFAULT_MAX_VISITED_NODES,
-) -> list[str] | None:
-    adj: dict[str, list[tuple[str, str]]] = {}
-    for sp in spans:
-        if sp.tainted:
-            continue
-        for pat in _IS_A_PATTERNS:
-            for m in pat.finditer(sp.text):
-                s, o = m.group(1).lower(), m.group(2).lower()
-                if s not in _STOPWORDS and o not in _STOPWORDS and s != o:
-                    adj.setdefault(s, []).append((o, sp.source_id))
-    q: deque[tuple[str, list[str], int]] = deque([(start, [], 0)])
-    visited: set[str] = {start}
-    while q:
-        if len(visited) > max_visited:
-            return None
-        node, srcs, depth = q.popleft()
-        if node == target and srcs:
-            return sorted(set(srcs))
-        if depth >= max_depth:
-            continue
-        for nxt, src in adj.get(node, ()):
-            if nxt not in visited:
-                visited.add(nxt)
-                q.append((nxt, [*srcs, src], depth + 1))
-    return None
-
-
 def ground_and_answer_ephemeral(
     query: str,
     evidence_items: Sequence[Mapping[str, Any]],
     *,
     authorized_scopes: frozenset[str] | None = None,
     tenant_id: str = "default",
+    world_id: str = "",
+    principal_id: str = "",
+    is_admin: bool = False,
+    trusted_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     max_steps: int = 128,
     deadline_mono: float | None = None,
     cancel_event: Any | None = None,
@@ -760,6 +840,11 @@ def ground_and_answer_ephemeral(
         if steps > max_steps:
             return _aborted("step_budget_exceeded")
         return None
+
+    def _step_hook() -> bool:
+        nonlocal steps
+        steps += 1
+        return _check_budget() is not None
 
     b = _check_budget()
     if b is not None:
@@ -809,7 +894,19 @@ def ground_and_answer_ephemeral(
         if not isinstance(item, Mapping):
             unauthorized_excluded += 1
             continue
-        raw_acl = item.get("acl_scope")
+        src_id = str(item.get("source_id", "") or "").strip()
+        raw_content = item.get("content")
+        if not src_id or raw_content is None:
+            continue
+
+        # Bind authorization, ownership, tenant, world & lifecycle metadata to trusted source
+        # when provided so caller-supplied item metadata can NEVER escalate access.
+        meta_src: Mapping[str, Any] = (
+            trusted_metadata[src_id]
+            if (trusted_metadata is not None and src_id in trusted_metadata)
+            else ({} if trusted_metadata is not None else item)
+        )
+        raw_acl = meta_src.get("acl_scope")
         if not isinstance(raw_acl, str) or not raw_acl.strip():
             unauthorized_excluded += 1
             continue
@@ -817,8 +914,8 @@ def ground_and_answer_ephemeral(
         if not _ALLOWED_ACL_PATTERN.match(acl) or acl not in eff_scopes:
             unauthorized_excluded += 1
             continue
-        # Optional item-level tenant binding check (prevents cross-tenant injection).
-        item_tenant = item.get("tenant_id")
+        # Reject foreign tenant_id or world_id (even if caller also set acl_scope="public").
+        item_tenant = meta_src.get("tenant_id")
         if (
             item_tenant is not None
             and str(item_tenant).strip()
@@ -826,10 +923,27 @@ def ground_and_answer_ephemeral(
         ):
             unauthorized_excluded += 1
             continue
-
-        src_id = str(item.get("source_id", "") or "").strip()
-        raw_content = item.get("content")
-        if not src_id or raw_content is None:
+        item_world = meta_src.get("world_id")
+        if (
+            world_id
+            and item_world is not None
+            and str(item_world).strip()
+            and str(item_world).strip() != world_id
+        ):
+            unauthorized_excluded += 1
+            continue
+        item_owner = str(meta_src.get("owner_principal_id", "") or "").strip()
+        item_priv = bool(meta_src.get("private_to_principal", False))
+        if item_priv and not is_admin and (not principal_id or item_owner != principal_id):
+            unauthorized_excluded += 1
+            continue
+        if (
+            item_owner
+            and acl.startswith("principal:")
+            and not is_admin
+            and item_owner != principal_id
+        ):
+            unauthorized_excluded += 1
             continue
         text = str(raw_content).strip()
         if not text:
@@ -839,16 +953,16 @@ def ground_and_answer_ephemeral(
             return _aborted("evidence_byte_limit_exceeded")
 
         kind = str(item.get("kind", "fact") or "fact")
-        lineage_id = str(item.get("doc_lineage", "") or "").strip()
-        entity_key = str(item.get("entity_id", "") or "").strip().lower()
-        attribute_key = str(item.get("attribute", "") or "").strip().lower()
-        raw_ver = item.get("version", 0)
+        lineage_id = str(meta_src.get("doc_lineage", "") or "").strip()
+        entity_key = str(meta_src.get("entity_id", "") or "").strip().lower()
+        attribute_key = str(meta_src.get("attribute", "") or "").strip().lower()
+        raw_ver = meta_src.get("version", 0)
         version = (
             int(raw_ver)
             if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver >= 0
             else 0
         )
-        raw_status = str(item.get("evidence_status", "current") or "current").strip().lower()
+        raw_status = str(meta_src.get("evidence_status", "current") or "current").strip().lower()
         if raw_status not in _VALID_LIFECYCLE_STATUSES:
             # Fail closed on malformed/unrecognized lifecycle status (R12/R13).
             unauthorized_excluded += 1
@@ -922,10 +1036,13 @@ def ground_and_answer_ephemeral(
     q_raw = _tokenize_raw(query)
     eff_q = q_tokens if q_tokens else q_raw
 
-    # R15: Safe bounded AST literal function evaluation.
-    code_res = _try_safe_code_eval(query, active_spans)
+    # R15: Safe bounded AST literal function evaluation with full budget checks.
+    code_res = _try_safe_code_eval(query, active_spans, step_hook=_step_hook)
     if code_res is not None:
         ans, src_or_reason, aborted_ast = code_res
+        b = _check_budget()
+        if b is not None:
+            return b
         if aborted_ast:
             return EphemeralGroundResult(
                 answer_text="",
@@ -942,6 +1059,10 @@ def ground_and_answer_ephemeral(
                 unauthorized_spans_excluded=unauthorized_excluded,
                 superseded_spans_dropped=superseded_dropped,
             )
+        steps += 1
+        b = _check_budget()
+        if b is not None:
+            return b
         return EphemeralGroundResult(
             answer_text=ans,
             cited_source_ids=[src_or_reason],
@@ -950,7 +1071,7 @@ def ground_and_answer_ephemeral(
             confidence_kind="heuristic",
             provenance_kind="inferred_conclusion",
             reason_code="safe_ast_eval",
-            steps_executed=steps + 1,
+            steps_executed=steps,
             derivation=[f"ast_eval({src_or_reason})"],
             tainted_spans_blocked=tainted_blocked,
             unauthorized_spans_excluded=unauthorized_excluded,
@@ -1011,11 +1132,20 @@ def ground_and_answer_ephemeral(
                     superseded_spans_dropped=superseded_dropped,
                 )
 
-    # R11: Invoke real HCIR ContradictionOperator & DeductionOperator over throwaway graph.
-    hcir_conflict, hcir_c_ids, hcir_c_detail, _, hcir_derivs = _run_ephemeral_hcir_operators(
-        active_spans, query, tenant_id
-    )
-    steps += 2
+    # R11: Authoritative HCIR DeductionOperator & ContradictionOperator over throwaway graph.
+    (
+        hcir_conflict,
+        hcir_c_ids,
+        hcir_c_detail,
+        deduced_srcs,
+        deduced_ans,
+        hcir_derivs,
+        op_aborted,
+    ) = _run_ephemeral_hcir_operators(active_spans, query, tenant_id, step_hook=_step_hook)
+    if op_aborted:
+        b = _check_budget()
+        return b if b is not None else _aborted("step_budget_exceeded")
+    steps += 1
     b = _check_budget()
     if b is not None:
         return b
@@ -1031,41 +1161,46 @@ def ground_and_answer_ephemeral(
             provenance_kind="conflicted",
             reason_code=f"hcir_operator_contradiction:{hcir_c_detail}",
             steps_executed=steps,
-            derivation=[f"ContradictionOperator({','.join(hcir_c_ids)})"],
+            derivation=hcir_derivs or [f"ContradictionOperator({','.join(hcir_c_ids)})"],
             tainted_spans_blocked=tainted_blocked,
             unauthorized_spans_excluded=unauthorized_excluded,
             superseded_spans_dropped=superseded_dropped,
         )
 
-    # Multi-hop deductive closure (bounded depth & visited nodes).
-    qm = _IS_A_QUERY_PATTERN.search(query)
-    if qm:
-        subj, obj = qm.group(1).lower(), qm.group(2).lower()
-        chain_srcs = _bfs_is_a_chain(active_spans, subj, obj)
-        if chain_srcs:
-            return EphemeralGroundResult(
-                answer_text=f"Yes, {subj} is a {obj}.",
-                cited_source_ids=chain_srcs,
-                is_known=True,
-                confidence=round(max(0.65, 0.92 - 0.05 * max(0, len(chain_srcs) - 1)), 4),
-                confidence_kind="heuristic",
-                provenance_kind="inferred_conclusion",
-                reason_code="deductive_chain_verified",
-                steps_executed=steps + 2,
-                derivation=[f"is_a({subj},{obj}) via {chain_srcs}", *hcir_derivs[:2]],
-                tainted_spans_blocked=tainted_blocked,
-                unauthorized_spans_excluded=unauthorized_excluded,
-                superseded_spans_dropped=superseded_dropped,
-            )
+    # Return authoritative DeductionOperator conclusion (zero duplicate BFS inference!).
+    if deduced_srcs and deduced_ans:
+        steps += 1
+        b = _check_budget()
+        if b is not None:
+            return b
+        return EphemeralGroundResult(
+            answer_text=deduced_ans,
+            cited_source_ids=deduced_srcs,
+            is_known=True,
+            confidence=round(max(0.65, 0.92 - 0.05 * max(0, len(deduced_srcs) - 1)), 4),
+            confidence_kind="heuristic",
+            provenance_kind="inferred_conclusion",
+            reason_code="deductive_operator_verified",
+            steps_executed=steps,
+            derivation=hcir_derivs[:3],
+            tainted_spans_blocked=tainted_blocked,
+            unauthorized_spans_excluded=unauthorized_excluded,
+            superseded_spans_dropped=superseded_dropped,
+        )
 
     # R16: Grounded span retrieval with temporal, attribute, & identifier checks.
     q_temporal = extract_temporal_markers(query)
+    q_claim = extract_typed_claim(query)
     attr_m = _ATTR_OF_QUERY_RE.search(query)
     required_attr_tokens: set[str] = _tokenize(attr_m.group(1)) if attr_m else set()
     q_codes = re.findall(r"\b[A-Z]{2,}[-_][A-Z0-9-]*\d+\b", query)
 
     scored: list[tuple[float, float, EphemeralSpan]] = []
     for sp in active_spans:
+        steps += 1
+        b = _check_budget()
+        if b is not None:
+            return b
         if not _temporal_compatible(q_temporal, sp.temporal):
             continue
         s_toks = _tokenize(sp.text) | _tokenize_raw(sp.text)
@@ -1121,19 +1256,54 @@ def ground_and_answer_ephemeral(
 
     cited = sorted({sp.source_id for sp in selected})
     answer_text = " ".join(sp.text for sp in selected)
-    # R16: Verify semantic entailment (answer typed claim matches selected source claims).
-    ans_claim = extract_typed_claim(answer_text)
-    if len(selected) > 1:
-        same_pol = all(sp.claim.polarity == ans_claim.polarity for sp in selected)
-        prov_kind = "inferred_conclusion" if same_pol else "retrieved_evidence"
+
+    # R16: Verify candidate answer against the ORIGINAL QUESTION's semantic intent,
+    # entity, predicate/relation, temporal context, and constraints (NEVER self-comparison!).
+    _CANONICAL_RELATIONS = frozenset(
+        {"has_property", "is_a", "causes", "equals", "contains", "has_value"}
+    )
+    q_entities = {
+        t
+        for t in (q_claim.subject_tokens | q_claim.tail_tokens | _tokenize(query))
+        if t not in _STOPWORDS and len(t) >= 2
+    }
+    sel_toks = set().union(*(_tokenize(sp.text) | _tokenize_raw(sp.text) for sp in selected))
+    entity_ok = (not q_entities) or bool(q_entities & sel_toks)
+    temporal_ok = all(_temporal_compatible(q_temporal, sp.temporal) for sp in selected)
+    attr_ok = (not required_attr_tokens) or bool(required_attr_tokens & sel_toks)
+    codes_ok = (not q_codes) or all(
+        any(code.lower() in sp.text.lower() for sp in selected) for code in q_codes
+    )
+    # Only honor canonical ASCII relation tags (never accidental non-ASCII noun splits).
+    is_where_q = q_low.startswith("where ") or " where " in q_low
+    rel_ok = False
+    for sp in selected:
+        s_rel = sp.claim.relation
+        is_canon_s = s_rel.startswith("located:") or s_rel in _CANONICAL_RELATIONS
+        if not is_canon_s:
+            continue
+        if is_where_q and s_rel.startswith("located:"):
+            rel_ok = True
+            break
+        q_rel = q_claim.relation
+        is_canon_q = q_rel.startswith("located:") or q_rel in _CANONICAL_RELATIONS
+        if is_canon_q and _relations_compatible(q_rel, s_rel)[0]:
+            rel_ok = True
+            break
+    # Only classify as "verified_claim" when question-level entity, temporal, constraint &
+    # canonical predicate/relation (or explicit attribute) checks ALL pass; never self-compare!
+    predicate_ok = rel_ok or (bool(required_attr_tokens) and attr_ok)
+    if entity_ok and temporal_ok and attr_ok and codes_ok and predicate_ok:
+        prov_kind = "verified_claim"
     else:
-        sp0 = selected[0]
-        rel_ok, _ = _relations_compatible(ans_claim.relation, sp0.claim.relation)
-        prov_kind = (
-            "verified_claim"
-            if (ans_claim.polarity == sp0.claim.polarity and rel_ok)
-            else "retrieved_evidence"
-        )
+        prov_kind = "retrieved_evidence"
+
+    # R15: Final budget/cancellation check immediately before emitting any known answer!
+    steps += 1
+    b = _check_budget()
+    if b is not None:
+        return b
+
     conf = round(min(0.92, max(0.45, 0.45 + 0.45 * best_cov)), 4)
     return EphemeralGroundResult(
         answer_text=answer_text,
@@ -1143,8 +1313,11 @@ def ground_and_answer_ephemeral(
         confidence_kind="heuristic",
         provenance_kind=prov_kind,
         reason_code="grounded_ephemeral_span",
-        steps_executed=steps + 2,
-        derivation=[f"{prov_kind}({','.join(cited)}) cov={best_cov:.2f}"],
+        steps_executed=steps,
+        derivation=[
+            f"{prov_kind}({','.join(cited)}) entity={entity_ok} rel={rel_ok} "
+            f"temporal={temporal_ok} cov={best_cov:.2f}"
+        ],
         tainted_spans_blocked=tainted_blocked,
         unauthorized_spans_excluded=unauthorized_excluded,
         superseded_spans_dropped=superseded_dropped,
