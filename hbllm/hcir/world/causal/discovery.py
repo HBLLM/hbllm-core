@@ -8,6 +8,7 @@ import logging
 import math
 import threading
 import uuid
+import weakref
 from collections.abc import Sequence
 from enum import Enum
 from typing import Any
@@ -28,6 +29,24 @@ from hbllm.hcir.world.causal.predicates import (
 from hbllm.hcir.world.world_causal import CausalEdgeType, WorldCausalGraph
 
 logger = logging.getLogger(__name__)
+
+_WORKSPACE_LOCKS_GUARD = threading.Lock()
+_WORKSPACE_LOCKS: dict[int, threading.RLock] = {}
+
+
+def _get_workspace_lock(workspace: Any) -> threading.RLock:
+    """Return canonical re-entrant lock keyed by authoritative workspace instance."""
+    ws_key = id(workspace)
+    with _WORKSPACE_LOCKS_GUARD:
+        lock = _WORKSPACE_LOCKS.get(ws_key)
+        if lock is None:
+            lock = threading.RLock()
+            _WORKSPACE_LOCKS[ws_key] = lock
+            try:
+                weakref.finalize(workspace, _WORKSPACE_LOCKS.pop, ws_key, None)
+            except TypeError:
+                pass
+        return lock
 
 
 class BaseCausalDiscoveryEngine:
@@ -53,9 +72,51 @@ class BaseCausalDiscoveryEngine:
         self._lock = threading.RLock()
 
     @staticmethod
-    def _hypothesis_node_id(tenant_id: str, world_id: str, hypothesis_id: str) -> str:
-        digest = hashlib.sha256(f"{tenant_id}:{world_id}:{hypothesis_id}".encode()).hexdigest()[:24]
+    def _hypothesis_node_id(
+        tenant_id: str,
+        world_id: str,
+        hypothesis_id: str,
+        *,
+        principal_id: str = "",
+        shared: bool = False,
+    ) -> str:
+        """Return principal-private (default) or explicitly shared persistent hypothesis node ID."""
+        scope_principal = "__shared__" if shared else str(principal_id or "")
+        digest = hashlib.sha256(
+            f"{tenant_id}:{world_id}:{scope_principal}:{hypothesis_id}".encode()
+        ).hexdigest()[:24]
         return f"causal_hyp_{digest}"
+
+    @staticmethod
+    def _authorize_hypothesis_access(
+        h_node: Any,
+        *,
+        tenant_id: str,
+        world_id: str,
+        principal_id: str,
+        hypothesis_id: str,
+    ) -> None:
+        """Enforce principal-private hypothesis access control unless explicitly shared."""
+        props = h_node.properties if isinstance(h_node.properties, dict) else {}
+        node_tenant = str(h_node.scope.tenant_id or "default")
+        if node_tenant != tenant_id:
+            raise PermissionError(
+                f"Unauthorized causal hypothesis access across tenant boundary "
+                f"({principal_id!r}/{tenant_id!r} -> {hypothesis_id!r})"
+            )
+        node_world = str(props.get("world_id", ""))
+        if node_world and node_world != world_id:
+            raise PermissionError(
+                f"Unauthorized causal hypothesis access across world boundary "
+                f"({world_id!r} -> {node_world!r})"
+            )
+        is_shared = bool(props.get("shared", False))
+        owner = str(props.get("principal_id", "") or props.get("owner_principal", "") or "")
+        if not is_shared and owner and owner != principal_id:
+            raise PermissionError(
+                f"Unauthorized causal hypothesis access: principal {principal_id!r} "
+                f"cannot access private hypothesis {hypothesis_id!r} owned by {owner!r}"
+            )
 
     @staticmethod
     def _validate_typed_outcome(
@@ -215,8 +276,9 @@ class BaseCausalDiscoveryEngine:
             world_id=world_id,
             principal_id=principal_id,
         )
+        ws_lock = _get_workspace_lock(workspace)
         restored = 0
-        with self._lock:
+        with ws_lock, self._lock:
             for node in workspace.graph.nodes_by_type(HCIRNodeType.EVIDENCE):
                 props = node.properties if isinstance(node.properties, dict) else {}
                 if "evidence_id" not in props or "payload_digest" not in props:
@@ -224,7 +286,7 @@ class BaseCausalDiscoveryEngine:
                 rec = CausalEvidenceRecord.from_dict(props)
                 if rec.tenant_id != eff_tenant or rec.world_id != eff_world:
                     continue
-                if eff_principal and rec.principal_id != eff_principal:
+                if rec.principal_id != eff_principal:
                     continue
                 prior = self._evidence_ledger.get(rec.scoped_key())
                 if prior is not None and prior.conflicts_with(rec):
@@ -236,9 +298,27 @@ class BaseCausalDiscoveryEngine:
 
             if hypotheses is not None:
                 for h in hypotheses:
-                    h_nid = self._hypothesis_node_id(eff_tenant, eff_world, h.hypothesis_id)
+                    if h.owner_principal and not h.shared and h.owner_principal != eff_principal:
+                        raise PermissionError(
+                            f"Unauthorized restore of hypothesis {h.hypothesis_id!r} "
+                            f"owned by {h.owner_principal!r} for principal {eff_principal!r}"
+                        )
+                    h_nid = self._hypothesis_node_id(
+                        eff_tenant,
+                        eff_world,
+                        h.hypothesis_id,
+                        principal_id=eff_principal,
+                        shared=h.shared,
+                    )
                     h_node = workspace.graph.get_node(h_nid)
                     if h_node is not None and isinstance(h_node.properties, dict):
+                        self._authorize_hypothesis_access(
+                            h_node,
+                            tenant_id=eff_tenant,
+                            world_id=eff_world,
+                            principal_id=eff_principal,
+                            hypothesis_id=h.hypothesis_id,
+                        )
                         state = h_node.properties.get("causal_hypothesis_state")
                         if isinstance(state, dict):
                             h.restore_state(state)
@@ -440,6 +520,7 @@ class BaseCausalDiscoveryEngine:
         outcome_confidence: float | None = None,
         strict_falsification_threshold: float = 0.85,
         workspace: Any | None = None,
+        expected_versions: dict[str, int] | None = None,
     ) -> list[BeliefTransitionEvent]:
         """Atomically update posteriors with authoritative scope, typed outcomes, and durable replay protection."""
         base_outcome, did_move_opt = self._validate_typed_outcome(probe_result)
@@ -491,24 +572,80 @@ class BaseCausalDiscoveryEngine:
             or probe_result.get("experiment_id")
         )
 
-        with self._lock:
+        eff_lock = _get_workspace_lock(workspace) if workspace is not None else self._lock
+        with eff_lock, self._lock:
             # Check conflict against both in-memory ledger and durable workspace state.
             self._check_existing_evidence_conflict(ev_record, workspace)
 
-            # Stage ALL hypothesis mutations on isolated copies before any durable commit.
+            # Stage ALL hypothesis mutations on isolated copies, auto-reconciling
+            # against authoritative persisted state (no lost updates & restart-safe replay).
             staged: list[
                 tuple[CausalHypothesis, CausalHypothesis, list[BeliefTransitionEvent]]
             ] = []
             for h in hypotheses:
-                if h.falsified:
-                    continue
-                if scoped_ev_key in h.seen_evidence_keys:
-                    continue
-                # Legacy target-only dedup only applies when no explicit experiment/intervention ID exists.
-                if not has_experiment_id and target_id and target_id in h.supporting_episodes:
-                    continue
+                if h.owner_principal and not h.shared and h.owner_principal != eff_principal:
+                    raise PermissionError(
+                        f"Unauthorized modification of hypothesis {h.hypothesis_id!r} "
+                        f"owned by {h.owner_principal!r} for principal {eff_principal!r}"
+                    )
 
                 cand = copy.deepcopy(h)
+                if workspace is not None:
+                    h_nid = self._hypothesis_node_id(
+                        eff_tenant,
+                        eff_world,
+                        cand.hypothesis_id,
+                        principal_id=eff_principal,
+                        shared=cand.shared,
+                    )
+                    h_node = workspace.graph.get_node(h_nid)
+                    if h_node is not None and isinstance(h_node.properties, dict):
+                        self._authorize_hypothesis_access(
+                            h_node,
+                            tenant_id=eff_tenant,
+                            world_id=eff_world,
+                            principal_id=eff_principal,
+                            hypothesis_id=cand.hypothesis_id,
+                        )
+                        p_state = h_node.properties.get("causal_hypothesis_state")
+                        if isinstance(p_state, dict):
+                            persisted_ver = int(p_state.get("version", 0))
+                            if expected_versions is not None and (
+                                cand.hypothesis_id in expected_versions
+                                and persisted_ver != expected_versions[cand.hypothesis_id]
+                            ):
+                                raise RuntimeError(
+                                    f"Stale hypothesis CAS mismatch for {cand.hypothesis_id!r}: "
+                                    f"expected v{expected_versions[cand.hypothesis_id]}, "
+                                    f"found v{persisted_ver}"
+                                )
+                            # Reconcile automatically onto authoritative persisted state.
+                            if persisted_ver >= cand.version:
+                                cand.restore_state(p_state)
+                elif (
+                    expected_versions is not None
+                    and cand.hypothesis_id in expected_versions
+                    and cand.version != expected_versions[cand.hypothesis_id]
+                ):
+                    raise RuntimeError(
+                        f"Stale hypothesis CAS mismatch for {cand.hypothesis_id!r}: "
+                        f"expected v{expected_versions[cand.hypothesis_id]}, found v{cand.version}"
+                    )
+
+                cand.owner_principal = "" if cand.shared else eff_principal
+                if cand.falsified:
+                    continue
+                if scoped_ev_key in cand.seen_evidence_keys:
+                    # Keep caller's in-memory view reconciled with authoritative persisted state.
+                    if cand.version > h.version:
+                        h.restore_state(cand.snapshot_state())
+                    continue
+                # Legacy target-only dedup only applies when no explicit experiment/intervention ID exists.
+                if not has_experiment_id and target_id and target_id in cand.supporting_episodes:
+                    if cand.version > h.version:
+                        h.restore_state(cand.snapshot_state())
+                    continue
+
                 prior_conf = cand.confidence
                 predicted_move = self.predict_hypothesis(cand, probe_result, context)
                 cond_str = (
@@ -518,6 +655,7 @@ class BaseCausalDiscoveryEngine:
                 )
                 cand.seen_evidence_keys.add(scoped_ev_key)
                 cand.evidence_records.append(ev_record.to_dict())
+                cand.version += 1
                 h_events: list[BeliefTransitionEvent] = []
 
                 if predicted_move != did_move:
@@ -626,13 +764,18 @@ class BaseCausalDiscoveryEngine:
             if workspace is not None:
                 from hbllm.hcir.nodes import EvidenceNode, HypothesisNode
                 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
-                from hbllm.hcir.types import Scope, UncertaintyVector
+                from hbllm.hcir.types import Scope, SecurityLevel, UncertaintyVector
 
+                ev_sec = SecurityLevel.USER if eff_principal else SecurityLevel.TENANT
                 ev_node = EvidenceNode(
                     id=ev_record.storage_node_id(),
                     claim_id=staged[0][1].hypothesis_id,
                     source_uri=scoped_ev_key,
-                    scope=Scope(tenant_id=eff_tenant),
+                    scope=Scope(
+                        tenant_id=eff_tenant,
+                        user_id=eff_principal or "default",
+                        security_level=ev_sec,
+                    ),
                     properties=ev_record.to_dict(),
                 )
                 ops: list[TransactionOperation] = [
@@ -643,15 +786,33 @@ class BaseCausalDiscoveryEngine:
                     )
                 ]
                 for _, cand, _ in staged:
-                    h_nid = self._hypothesis_node_id(eff_tenant, eff_world, cand.hypothesis_id)
+                    h_nid = self._hypothesis_node_id(
+                        eff_tenant,
+                        eff_world,
+                        cand.hypothesis_id,
+                        principal_id=eff_principal,
+                        shared=cand.shared,
+                    )
+                    h_sec = (
+                        SecurityLevel.TENANT
+                        if cand.shared or not eff_principal
+                        else SecurityLevel.USER
+                    )
                     h_node = HypothesisNode(
                         id=h_nid,
                         statement=cand.describe(),
                         uncertainty=UncertaintyVector(confidence=cand.confidence),
-                        scope=Scope(tenant_id=eff_tenant),
+                        scope=Scope(
+                            tenant_id=eff_tenant,
+                            user_id="shared" if cand.shared else (eff_principal or "default"),
+                            security_level=h_sec,
+                        ),
                         properties={
                             "world_id": eff_world,
-                            "principal_id": eff_principal,
+                            "principal_id": "" if cand.shared else eff_principal,
+                            "owner_principal": "" if cand.shared else eff_principal,
+                            "shared": bool(cand.shared),
+                            "version": int(cand.version),
                             "causal_hypothesis_state": cand.snapshot_state(),
                         },
                     )

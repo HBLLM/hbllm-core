@@ -279,3 +279,205 @@ def test_f03_independent_experiments_same_target_and_concurrent_idempotency() ->
 
     assert errors == []
     assert hyp.interventions_tested == 3
+
+
+def test_f04_separate_engines_concurrent_cas_conflict_and_auto_replay(tmp_path: Path) -> None:
+    ws = HCIRWorkspaceState(tenant_id="t_f04")
+    # 1. Distinct concurrent updates from SEPARATE engine instances must NOT lose updates.
+    errors: list[Exception] = []
+    barrier = threading.Barrier(4)
+
+    def _run_distinct(idx: int) -> None:
+        try:
+            eng = BaseCausalDiscoveryEngine(tenant_id="t_f04", world_id="w_f04")
+            h = _make_hyp("h_cas")
+            barrier.wait()
+            eng.update_hypotheses_from_evidence(
+                [h],
+                {
+                    "material": "steel",
+                    "did_move": True,
+                    "target_id": "rod_shared",
+                    "intervention_id": f"exp_d_{idx}",
+                    "outcome_confidence": 0.4,
+                },
+                workspace=ws,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run_distinct, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+    probe_eng = BaseCausalDiscoveryEngine(tenant_id="t_f04", world_id="w_f04")
+    h_check = _make_hyp("h_cas")
+    probe_eng.restore_from_workspace(ws, hypotheses=[h_check])
+    assert h_check.interventions_tested == 4
+    assert h_check.version == 4
+
+    # 2. Explicit stale expected_versions CAS check must fail loudly.
+    with pytest.raises(RuntimeError, match="CAS mismatch"):
+        probe_eng.update_hypotheses_from_evidence(
+            [h_check],
+            {
+                "material": "steel",
+                "did_move": True,
+                "target_id": "rod_shared",
+                "intervention_id": "exp_stale",
+            },
+            workspace=ws,
+            expected_versions={"h_cas": 1},
+        )
+
+    # 3. Identical concurrent submissions across SEPARATE engine instances apply ONCE.
+    same_probe = {
+        "material": "steel",
+        "did_move": True,
+        "target_id": "rod_shared",
+        "intervention_id": "exp_dup_multi",
+        "outcome_confidence": 0.2,
+    }
+    dup_errors: list[Exception] = []
+    barrier2 = threading.Barrier(4)
+
+    def _run_same(idx: int) -> None:
+        try:
+            eng = BaseCausalDiscoveryEngine(tenant_id="t_f04", world_id="w_f04")
+            h = _make_hyp("h_cas")
+            barrier2.wait()
+            eng.update_hypotheses_from_evidence(
+                [h], same_probe, session_id=f"s_{idx}", workspace=ws
+            )
+        except Exception as exc:
+            dup_errors.append(exc)
+
+    threads2 = [threading.Thread(target=_run_same, args=(i,)) for i in range(4)]
+    for t in threads2:
+        t.start()
+    for t in threads2:
+        t.join()
+    assert dup_errors == []
+
+    h_after = _make_hyp("h_cas")
+    probe_eng.restore_from_workspace(ws, hypotheses=[h_after])
+    assert h_after.interventions_tested == 5
+    assert h_after.version == 5
+
+    # 4. Conflicting concurrent payloads sharing evidence_id: exactly one succeeds, others raise.
+    conflict_outcomes: list[str] = []
+    barrier3 = threading.Barrier(2)
+
+    def _run_conflict(val: bool) -> None:
+        try:
+            eng = BaseCausalDiscoveryEngine(tenant_id="t_f04", world_id="w_f04")
+            barrier3.wait()
+            eng.update_hypotheses_from_evidence(
+                [_make_hyp("h_cas")],
+                {
+                    "material": "steel",
+                    "did_move": val,
+                    "evidence_id": "ev_race_conflict",
+                    "target_id": "rod_shared",
+                    "intervention_id": "exp_race",
+                    "outcome_confidence": 0.5,
+                },
+                workspace=ws,
+            )
+            conflict_outcomes.append("ok")
+        except ValueError:
+            conflict_outcomes.append("conflict")
+
+    tc1 = threading.Thread(target=_run_conflict, args=(True,))
+    tc2 = threading.Thread(target=_run_conflict, args=(False,))
+    tc1.start()
+    tc2.start()
+    tc1.join()
+    tc2.join()
+    assert sorted(conflict_outcomes) == ["conflict", "ok"]
+
+    # 5. Restart replay protection works AUTOMATICALLY without manual restore_from_workspace().
+    snap_path = tmp_path / "f04_auto_replay.json"
+    store = JsonFileGraphStore(snap_path)
+    store.save_graph(ws.graph)
+    ws_restarted = HCIRWorkspaceState(graph=store.load_graph(), tenant_id="t_f04")
+    fresh_eng = BaseCausalDiscoveryEngine(tenant_id="t_f04", world_id="w_f04")
+    fresh_h = _make_hyp("h_cas")
+    auto_events = fresh_eng.update_hypotheses_from_evidence(
+        [fresh_h], same_probe, session_id="post_restart", workspace=ws_restarted
+    )
+    assert auto_events == []
+    assert (
+        fresh_h.interventions_tested == h_after.interventions_tested + 1
+    )  # reconciled with race winner
+
+
+def test_f05_principal_private_hypothesis_isolation_and_unauthorized_rejection(
+    tmp_path: Path,
+) -> None:
+    ws = HCIRWorkspaceState(tenant_id="tenant_shared")
+    eng_a = BaseCausalDiscoveryEngine(tenant_id="tenant_shared", world_id="w1", principal_id="p_a")
+    eng_b = BaseCausalDiscoveryEngine(tenant_id="tenant_shared", world_id="w1", principal_id="p_b")
+
+    # Both principals use the EXACT SAME hypothesis_id inside the same tenant and world.
+    h_a = _make_hyp("h_same")
+    h_b = _make_hyp("h_same")
+    eng_a.update_hypotheses_from_evidence(
+        [h_a],
+        {
+            "material": "steel",
+            "did_move": True,
+            "intervention_id": "i_a",
+            "outcome_confidence": 0.9,
+        },
+        workspace=ws,
+    )
+    eng_b.update_hypotheses_from_evidence(
+        [h_b],
+        {
+            "material": "steel",
+            "did_move": False,
+            "intervention_id": "i_b",
+            "outcome_confidence": 0.95,
+        },
+        workspace=ws,
+    )
+    # Principal A stays confirmed/active while Principal B's private hypothesis is falsified.
+    assert h_a.falsified is False and h_a.owner_principal == "p_a"
+    assert h_b.falsified is True and h_b.owner_principal == "p_b"
+
+    id_a = eng_a._hypothesis_node_id("tenant_shared", "w1", "h_same", principal_id="p_a")
+    id_b = eng_b._hypothesis_node_id("tenant_shared", "w1", "h_same", principal_id="p_b")
+    assert id_a != id_b
+
+    # Unauthorized restoration and modification of Principal A's hypothesis by Principal B MUST raise.
+    with pytest.raises(PermissionError, match="Unauthorized restore"):
+        eng_b.restore_from_workspace(ws, hypotheses=[h_a])
+    with pytest.raises(PermissionError, match="Unauthorized modification"):
+        eng_b.update_hypotheses_from_evidence(
+            [h_a],
+            {"material": "steel", "did_move": True, "intervention_id": "i_steal"},
+            workspace=ws,
+        )
+
+    # After restart persistence, each principal restores ONLY its own private hypothesis state.
+    snap = tmp_path / "f05_isolation.json"
+    JsonFileGraphStore(snap).save_graph(ws.graph)
+    ws_r = HCIRWorkspaceState(
+        graph=JsonFileGraphStore(snap).load_graph(), tenant_id="tenant_shared"
+    )
+    h_a_r = _make_hyp("h_same")
+    h_b_r = _make_hyp("h_same")
+    eng_a_r = BaseCausalDiscoveryEngine(
+        tenant_id="tenant_shared", world_id="w1", principal_id="p_a"
+    )
+    eng_b_r = BaseCausalDiscoveryEngine(
+        tenant_id="tenant_shared", world_id="w1", principal_id="p_b"
+    )
+    assert eng_a_r.restore_from_workspace(ws_r, hypotheses=[h_a_r]) == 1
+    assert eng_b_r.restore_from_workspace(ws_r, hypotheses=[h_b_r]) == 1
+    assert h_a_r.falsified is False
+    assert h_b_r.falsified is True

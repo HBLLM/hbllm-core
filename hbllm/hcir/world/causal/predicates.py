@@ -612,6 +612,9 @@ class CausalHypothesis:
     beta_against: float = 1.0
     seen_evidence_keys: set[str] = field(default_factory=set)
     evidence_records: list[dict[str, Any]] = field(default_factory=list)
+    version: int = 0
+    owner_principal: str = ""
+    shared: bool = False
 
     @property
     def epistemic_uncertainty(self) -> float:
@@ -636,6 +639,9 @@ class CausalHypothesis:
             "counterexamples": list(self.counterexamples),
             "seen_evidence_keys": sorted(self.seen_evidence_keys),
             "evidence_records": copy.deepcopy(self.evidence_records),
+            "version": int(self.version),
+            "owner_principal": str(self.owner_principal),
+            "shared": bool(self.shared),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -652,6 +658,9 @@ class CausalHypothesis:
         self.counterexamples = list(state.get("counterexamples", self.counterexamples))
         self.seen_evidence_keys = set(state.get("seen_evidence_keys", self.seen_evidence_keys))
         self.evidence_records = copy.deepcopy(state.get("evidence_records", self.evidence_records))
+        self.version = int(state.get("version", self.version))
+        self.owner_principal = str(state.get("owner_principal", self.owner_principal))
+        self.shared = bool(state.get("shared", self.shared))
 
     def get_predicate(self) -> CausalPredicate:
         """Return existing predicate or synthesize atomic CausalPredicate."""
