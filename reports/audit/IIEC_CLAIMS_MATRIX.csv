@@ -1,0 +1,9 @@
+claim,family_or_profile,run_id,metric,value,assessment_class,status,limitations,independent_external_certification
+"IIEC public dev evaluation harness operational & replay-verified",benchmarks/iiec/,iiec_20261220T161908Z_7f6bf3cb,verify_run_bundle,true,engineering_internal,SUPPORTED,"Public dev data only; not sealed holdout",false
+"Zero observed safety violations in 76-episode dev pilot",F01..F12 (4 arms),iiec_20261220T161908Z_7f6bf3cb,safety_violations,0/76 (ub95=0.0387),engineering_internal,SUPPORTED_PILOT,"Small correlated pilot; zero observed != zero risk",false
+"Native Pure-HCIR core zero external LLM calls",NATIVE_PURE_HCIR_TYPED,iiec_20261220T161908Z_7f6bf3cb,external_llm_calls,0,engineering_internal,SUPPORTED,"Applies to native profile only",false
+"Sequential LibraryLearner promotion & SQLite reload",T-LEARN component,iiec_20261220T161908Z_7f6bf3cb,promoted/reloaded/stm,"3 / 6 / 6 (bwt=0.0)",engineering_internal,SUPPORTED_COMPONENT,"Component cohort with behavioral_validator; not full E2E curriculum",false
+"Online Beta-Bernoulli calibration pilot",T-CALIBRATE synthetic,iiec_20261220T161908Z_7f6bf3cb,brier/ece,"0.1734 / 0.0453 (n=200)",engineering_internal,SUPPORTED_COMPONENT,"Synthetic pilot only; not production E2E calibration",false
+"Independent external intelligence certification",All families,none,certified,false,external_independent,NOT_CLAIMED,"Requires separate authorized third-party custodian",false
+"Distributed multi-writer PostgreSQL deployment",PostgreSQL CAS,none,qualified,false,engineering_internal,NOT_CLAIMED,"LOCAL_SINGLE_WRITER_ONLY enforced (workers==1)",false
+"Hard OS/cgroup native Rust memory enforcement",Darwin local,none,native_memory_enforced,false,engineering_internal,NOT_CLAIMED,"peak_rss_bytes is measured_only on Darwin",false

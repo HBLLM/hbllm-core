@@ -106,11 +106,13 @@ def register_trusted_capability(defn: TrustedCapabilityDefinition) -> None:
         _TRUSTED_CAPABILITIES[(scope, cap_id, version)] = defn
 
 
-def load_trusted_capabilities_from_file(path: str | Path) -> int:
+def load_trusted_capabilities_from_file(path: str | Path, *, replace: bool = True) -> int:
     """Load and atomically register validated trusted capability definitions from a JSON file.
 
     Accepts either a JSON list of definitions or ``{"capabilities": [...]}``.
-    Fails closed without mutating the registry if any entry or schema is invalid.
+    Rejects duplicate JSON keys, non-finite constants, duplicate capability entries, and
+    malformed/unsupported schemas without mutating the registry. When ``replace=True``
+    (default), atomically replaces the entire snapshot so removed entries are revoked.
     """
     p = Path(path)
     raw_text = p.read_text(encoding="utf-8")
@@ -118,7 +120,19 @@ def load_trusted_capabilities_from_file(path: str | Path) -> int:
     def _reject_non_finite(token: str) -> Any:
         raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
-    loaded = json.loads(raw_text, parse_constant=_reject_non_finite)
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Duplicate JSON key not allowed: {k}")
+            obj[k] = v
+        return obj
+
+    loaded = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
     if isinstance(loaded, dict):
         items = loaded.get("capabilities")
     else:
@@ -126,7 +140,7 @@ def load_trusted_capabilities_from_file(path: str | Path) -> int:
     if not isinstance(items, list):
         raise ValueError("Trusted capabilities manifest must be a list or {'capabilities': [...]}")
 
-    staged: list[TrustedCapabilityDefinition] = []
+    staged: dict[tuple[str, str, str], TrustedCapabilityDefinition] = {}
     for idx, entry in enumerate(items):
         if not isinstance(entry, dict):
             raise ValueError(f"Manifest entry {idx} must be a JSON object")
@@ -135,6 +149,9 @@ def load_trusted_capabilities_from_file(path: str | Path) -> int:
         if not cap_id or not version:
             raise ValueError(f"Manifest entry {idx} missing capability_id or version")
         tenant_scope = str(entry.get("tenant_scope", "*") or "*").strip() or "*"
+        key = (tenant_scope, cap_id, version)
+        if key in staged:
+            raise ValueError(f"Duplicate capability definition: {tenant_scope}/{cap_id}@{version}")
         description = str(entry.get("description", "") or "")
         raw_tags = entry.get("goal_tags", [])
         if not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags):
@@ -143,21 +160,28 @@ def load_trusted_capabilities_from_file(path: str | Path) -> int:
         schema_ok, schema_err = _validate_json_schema_definition(schema)
         if not schema_ok:
             raise ValueError(f"Manifest entry {cap_id}@{version} invalid schema: {schema_err}")
-        staged.append(
-            TrustedCapabilityDefinition(
-                capability_id=cap_id,
-                version=version,
-                input_schema=schema,
-                description=description,
-                goal_tags=tuple(raw_tags),
-                tenant_scope=tenant_scope,
-            )
+        staged[key] = TrustedCapabilityDefinition(
+            capability_id=cap_id,
+            version=version,
+            input_schema=schema,
+            description=description,
+            goal_tags=tuple(raw_tags),
+            tenant_scope=tenant_scope,
         )
 
     with _CAP_LOCK:
-        for defn in staged:
-            _TRUSTED_CAPABILITIES[(defn.tenant_scope, defn.capability_id, defn.version)] = defn
+        if replace:
+            _TRUSTED_CAPABILITIES.clear()
+        _TRUSTED_CAPABILITIES.update(staged)
     return len(staged)
+
+
+def revoke_trusted_capability(tenant_scope: str, capability_id: str, version: str) -> bool:
+    """Explicitly revoke a registered trusted capability definition."""
+    scope = str(tenant_scope or "*").strip() or "*"
+    key = (scope, str(capability_id).strip(), str(version).strip())
+    with _CAP_LOCK:
+        return _TRUSTED_CAPABILITIES.pop(key, None) is not None
 
 
 def clear_trusted_capabilities() -> None:

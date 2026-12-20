@@ -1,0 +1,55 @@
+iiec_id,priority,package,base_sha,status,evidence_note
+IIEC-001,P0,A,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-002,P0,A,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,docker:unavailable & gh:unauth locally; CI #703 succeeded at ADLI HEAD per handoff
+IIEC-003,P0,A,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,LOCAL_SINGLE_WRITER_ONLY enforced (workers==1); live PG CAS blocked (psql:unavailable)
+IIEC-004,P0,A,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"load_trusted_capabilities_from_file hardened with dup-key/dup-entry reject, replace=True & revoke_trusted_capability"
+IIEC-005,P0,A,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"workers.py process-group SIGKILL, RLIMIT_CPU/FSIZE, socket guard; peak_rss_bytes honestly measured_only on Darwin"
+IIEC-006,P1,B,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-007,P0,B,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-008,P0,B,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-009,P0,B,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-010,P0,B,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-011,P0,C,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-012,P1,C,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-013,P0,C,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-014,P0,C,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-015,P0,C,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-016,P0,D,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-017,P0,D,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-018,P1,D,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-019,P1,D,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-020,P1,D,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-021,P1,E,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-022,P1,D,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,F05/F06 raw vision/audio encoders not attached in text dev profile; marked BLOCKED_ENV
+IIEC-023,P1,E,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-024,P1,E,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-025,P1,E,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-026,P1,F,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-027,P1,F,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-028,P1,F,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-029,P1,F,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Public dev slice executed via real runtime in iiec_20261220T161908Z_7f6bf3cb; gaps triaged honestly in IIEC_REMEDIATION_REPORT.md
+IIEC-030,P0,F,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-031,P1,G,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-032,P1,G,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-033,P1,G,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-034,P1,G,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-035,P0,G,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-036,P0,H,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-037,P0,H,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-038,P0,H,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-039,P1,H,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-040,P1,H,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-041,P1,H,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,External LLM comparators M1/M2 not authorized/run (no API spend)
+IIEC-042,P1,I,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-043,P1,I,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_EXISTING,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-044,P1,I,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-045,P0,I,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-046,P1,J,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Refined IIEC-004 + scorer leak priority + documented inline-QA abstention root cause for next cycle
+IIEC-047,P1,J,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-048,P0,J,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,No external third-party custodian available locally; independent_external_certification=false
+IIEC-049,P0,J,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,No external third-party custodian available locally; independent_external_certification=false
+IIEC-050,P0,J,7f6bf3cb40bbd514e047e83ddd1d752385173e19,DEFERRED_BLOCKED,No external third-party custodian available locally; independent_external_certification=false
+IIEC-051,P0,K,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-052,P2,K,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-053,P0,K,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,"Implemented/verified in benchmarks/iiec/, tests/*/benchmarks/iiec/, and reports/iiec/dev_baseline_v1/"
+IIEC-054,P0,K,7f6bf3cb40bbd514e047e83ddd1d752385173e19,VERIFIED_FIXED,Disposition DEV_INFRASTRUCTURE_READY_FOR_REVIEW; not auto-merged; independent certification false
