@@ -99,8 +99,65 @@ def register_trusted_capability(defn: TrustedCapabilityDefinition) -> None:
     version = str(defn.version).strip()
     if not cap_id or not version:
         raise ValueError("capability_id and version must be non-empty")
+    schema_ok, schema_err = _validate_json_schema_definition(defn.input_schema)
+    if not schema_ok:
+        raise ValueError(f"Invalid capability schema for {cap_id}@{version}: {schema_err}")
     with _CAP_LOCK:
         _TRUSTED_CAPABILITIES[(scope, cap_id, version)] = defn
+
+
+def load_trusted_capabilities_from_file(path: str | Path) -> int:
+    """Load and atomically register validated trusted capability definitions from a JSON file.
+
+    Accepts either a JSON list of definitions or ``{"capabilities": [...]}``.
+    Fails closed without mutating the registry if any entry or schema is invalid.
+    """
+    p = Path(path)
+    raw_text = p.read_text(encoding="utf-8")
+
+    def _reject_non_finite(token: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+    loaded = json.loads(raw_text, parse_constant=_reject_non_finite)
+    if isinstance(loaded, dict):
+        items = loaded.get("capabilities")
+    else:
+        items = loaded
+    if not isinstance(items, list):
+        raise ValueError("Trusted capabilities manifest must be a list or {'capabilities': [...]}")
+
+    staged: list[TrustedCapabilityDefinition] = []
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Manifest entry {idx} must be a JSON object")
+        cap_id = str(entry.get("capability_id", "")).strip()
+        version = str(entry.get("version", "")).strip()
+        if not cap_id or not version:
+            raise ValueError(f"Manifest entry {idx} missing capability_id or version")
+        tenant_scope = str(entry.get("tenant_scope", "*") or "*").strip() or "*"
+        description = str(entry.get("description", "") or "")
+        raw_tags = entry.get("goal_tags", [])
+        if not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags):
+            raise ValueError(f"Manifest entry {idx} has invalid goal_tags")
+        schema = entry.get("input_schema", {})
+        schema_ok, schema_err = _validate_json_schema_definition(schema)
+        if not schema_ok:
+            raise ValueError(f"Manifest entry {cap_id}@{version} invalid schema: {schema_err}")
+        staged.append(
+            TrustedCapabilityDefinition(
+                capability_id=cap_id,
+                version=version,
+                input_schema=schema,
+                description=description,
+                goal_tags=tuple(raw_tags),
+                tenant_scope=tenant_scope,
+            )
+        )
+
+    with _CAP_LOCK:
+        for defn in staged:
+            _TRUSTED_CAPABILITIES[(defn.tenant_scope, defn.capability_id, defn.version)] = defn
+    return len(staged)
 
 
 def clear_trusted_capabilities() -> None:

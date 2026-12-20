@@ -324,6 +324,13 @@ async def lifespan(app: FastAPI) -> Any:
     if os.getenv("HBLLM_LARGE_IO_DB", "").strip():
         _get_large_io_service(data_dir=os.getenv("HBLLM_DATA_DIR", "data"))
 
+    trusted_caps_path = os.getenv("HBLLM_TRUSTED_CAPABILITIES_PATH", "").strip()
+    if trusted_caps_path:
+        from hbllm.serving.routes.tasks import load_trusted_capabilities_from_file
+
+        loaded_caps = load_trusted_capabilities_from_file(trusted_caps_path)
+        logger.info("Loaded %d trusted capability definitions", loaded_caps)
+
     try:
         bus_type = os.getenv("HBLLM_BUS_BACKEND", "inprocess").strip().lower() or "inprocess"
         redis_url = os.getenv("HBLLM_REDIS_URL", "").strip() or None
